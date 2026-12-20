@@ -38,11 +38,6 @@ import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
-class _MockSshService extends Mock implements SshService {}
-
-class _MockLaunchPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
-
 class _ProvidersManager extends FakeAcpSessionManager {
   _ProvidersManager({super.sessions});
 
@@ -82,11 +77,11 @@ List<Override> _overrides(
   SshService? sshService,
   List<Override> extraOverrides = const <Override>[],
 }) {
-  final ssh = sshService ?? _MockSshService();
+  final ssh = sshService ?? MockSshService();
   if (sshService == null) {
     when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   }
-  final launchPreferences = _MockLaunchPreferences();
+  final launchPreferences = MockHostCliLaunchPreferencesService();
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());
   return [
@@ -704,7 +699,7 @@ void registerWidgetAcpAuthProvidersTests() {
         registerFallbackValue(const SSHPtyConfig());
         registerFallbackValue(Uint8List(0));
         final key = fakeAcpKey();
-        final ssh = _MockSshService();
+        final ssh = MockSshService();
         final sshSession = MockSshSession();
         final channel = MockSSHSession();
         final stdout = StreamController<Uint8List>.broadcast();

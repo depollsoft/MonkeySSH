@@ -26,13 +26,9 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
-
-class _MockSshService extends Mock implements SshService {}
-
-class _MockLaunchPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 AcpSessionState _session() => fakeAcpSession(
   title: 'Flaky test hunt',
@@ -85,8 +81,8 @@ Widget _chat(
   MediaQueryData media = const MediaQueryData(size: Size(390, 800)),
   bool appShortcuts = false,
 }) {
-  final ssh = _MockSshService();
-  final launchPreferences = _MockLaunchPreferences();
+  final ssh = MockSshService();
+  final launchPreferences = MockHostCliLaunchPreferencesService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());

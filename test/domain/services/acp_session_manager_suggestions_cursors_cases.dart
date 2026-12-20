@@ -241,7 +241,11 @@ class _Connector implements AcpBridgeConnector {
   ) async => null;
 }
 
-Future<void> _pump() => Future<void>.delayed(const Duration(milliseconds: 20));
+Future<void> _pump() async {
+  for (var i = 0; i < 4; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
 
 Map<String, Object?> _suggestions(List<String> texts) => {
   'sessionUpdate': 'prompt_suggestions_update',

@@ -21,9 +21,6 @@ import 'package:monkeyssh/presentation/widgets/terminal_port_forwards_sheet.dart
 
 import '../helpers/mocks.dart';
 
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
-
 class _LiveTestSession extends SshSession {
   _LiveTestSession({
     required super.connectionId,
@@ -249,7 +246,7 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('a link hold shows detection paused with a start action', (
       tester,
     ) async {
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
       final session = _LiveTestSession(
         connectionId: 7,
@@ -318,7 +315,7 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('closing releases host streams and reopening loads again', (
       tester,
     ) async {
-      final repository = _MockPortForwardRepository();
+      final repository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
       final session = _LiveTestSession(
         connectionId: 7,
@@ -380,7 +377,7 @@ void registerTerminalPortForwardsSheetTests() {
           ..resetPhysicalSize()
           ..resetDevicePixelRatio();
       });
-      final repository = _MockPortForwardRepository();
+      final repository = MockPortForwardRepository();
       when(() => repository.getById(1)).thenAnswer((_) async => _portForward());
       when(() => repository.getById(11)).thenAnswer(
         (_) async => _portForward().copyWith(
@@ -592,7 +589,7 @@ void registerTerminalPortForwardsSheetTests() {
             ..resetPhysicalSize()
             ..resetDevicePixelRatio();
         });
-        final portForwardRepository = _MockPortForwardRepository();
+        final portForwardRepository = MockPortForwardRepository();
         final hostRepository = MockHostRepository();
         final session = _LiveTestSession(
           connectionId: 7,
@@ -683,7 +680,7 @@ void registerTerminalPortForwardsSheetTests() {
         'turning off detection keeps share holds (disconnect=$disconnect)',
         (tester) async {
           final hostRepository = MockHostRepository();
-          final portForwardRepository = _MockPortForwardRepository();
+          final portForwardRepository = MockPortForwardRepository();
           final session = _LiveTestSession(
             connectionId: 7,
             hostId: 10,
@@ -752,7 +749,7 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('auto-forward switch stays usable while saved forwards load', (
       tester,
     ) async {
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
       final session = _LiveTestSession(
         connectionId: 7,
@@ -802,7 +799,7 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('auto-forward subtitle reflects a disconnected session', (
       tester,
     ) async {
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
       final session = _LiveTestSession(
         connectionId: 7,
@@ -838,7 +835,7 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('dismissing the sheet mid-save still reconfigures sessions', (
       tester,
     ) async {
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
       final session = _LiveTestSession(
         connectionId: 7,
@@ -890,7 +887,7 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('SOCKS rule shows its listener and opens the routed browser', (
       tester,
     ) async {
-      final repository = _MockPortForwardRepository();
+      final repository = MockPortForwardRepository();
       final session = _LiveTestSession(
         connectionId: 7,
         hostId: 10,
@@ -981,7 +978,7 @@ void registerTerminalPortForwardsSheetTests() {
       tester,
     ) async {
       final semantics = tester.ensureSemantics();
-      final repository = _MockPortForwardRepository();
+      final repository = MockPortForwardRepository();
       final session = _LiveTestSession(
         connectionId: 7,
         hostId: 10,

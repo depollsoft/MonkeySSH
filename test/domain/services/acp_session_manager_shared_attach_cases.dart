@@ -27,6 +27,18 @@ import '../../helpers/acp_test_fakes.dart';
 
 Future<void> _pump() => pumpAcpEventLoop();
 
+Future<void> _waitUntil(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 2),
+  Duration poll = const Duration(milliseconds: 2),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  await _pump();
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(poll);
+  }
+}
+
 final class _GatedRemoteFileSystem implements AcpRemoteFileSystem {
   final Completer<void> canonicalizeStarted = Completer<void>();
   final Completer<void> canonicalizeGate = Completer<void>();
@@ -115,7 +127,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         recentSessions: AcpRecentSessionsService(SettingsService(database)),
         isProUnlocked: () => true,
         diagnostics: const NoopDiagnosticsLogger(),
-        detachedTurnPollInterval: const Duration(milliseconds: 10),
+        detachedTurnPollInterval: const Duration(milliseconds: 5),
       );
       addTearDown(() async {
         await manager.dispose();
@@ -197,7 +209,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       // No response for that request arrives here; the bridge says when
       // the turn is over.
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _waitUntil(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
@@ -215,7 +227,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _waitUntil(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
@@ -225,7 +237,8 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       // The bridge counts a turn, and says it is not this chat's.
       otherChatBusy = true;
       peerPrompt(key, 'from the phone');
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _pump();
+      await _waitUntil(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(userMessages(key), hasLength(1));
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
@@ -291,7 +304,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         });
       };
       await reopen(key);
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await Future<void>.delayed(const Duration(milliseconds: 15));
       expect(userMessages(key), isEmpty);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
@@ -326,7 +339,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _waitUntil(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
@@ -365,12 +378,12 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       await _pump();
       wire.reply(promptIds.single, const {'stopReason': 'cancelled'});
       await first;
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await Future<void>.delayed(const Duration(milliseconds: 15));
       expect(promptIds, hasLength(1));
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _waitUntil(() => promptIds.length == 2);
       expect(promptIds, hasLength(2));
       wire.reply(promptIds.last, const {'stopReason': 'end_turn'});
       await second;
@@ -413,7 +426,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       // Asked again until it answers.
       statusReadsFail = false;
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _waitUntil(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
@@ -436,7 +449,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _waitUntil(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
@@ -455,14 +468,14 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         });
       };
       await reopen(key);
-      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await _pump();
 
       expect(userMessages(key), hasLength(1));
       // The turn it started still runs.
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _waitUntil(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
@@ -481,13 +494,13 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         peerPrompt(key, 'continue', on: wire);
       };
       await reopen(key);
-      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await _pump();
 
       expect(userMessages(key), hasLength(2));
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _waitUntil(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 

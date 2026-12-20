@@ -1,17 +1,24 @@
 // Shared one-line mocktail doubles. Register fallback values per test file.
 
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:cross_file/cross_file.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
+import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
@@ -81,3 +88,24 @@ class MockSecureTransferService extends Mock implements SecureTransferService {}
 
 /// Mock [XFile].
 class MockXFile extends Mock implements XFile {}
+
+/// Mock [MonkeyMuxInstallerService].
+class MockMonkeyMuxInstallerService extends Mock
+    implements MonkeyMuxInstallerService {}
+
+/// Mock byte [StreamSink].
+class MockByteSink extends Mock implements StreamSink<Uint8List> {}
+
+/// Mock [AcpRecentSessionsService].
+class MockAcpRecentSessionsService extends Mock
+    implements AcpRecentSessionsService {}
+
+/// Mock [LocalAuthentication].
+class MockLocalAuthentication extends Mock implements LocalAuthentication {}
+
+/// Mock dartssh2 [SSHRemoteForward].
+class MockSshRemoteForward extends Mock implements SSHRemoteForward {}
+
+/// Mock [AgentManagementService].
+class MockAgentManagementService extends Mock
+    implements AgentManagementService {}

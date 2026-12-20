@@ -10,12 +10,12 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/port_forward_runtime_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../../helpers/mocks.dart';
+
 class _MockSshClient extends Mock implements SSHClient {
   @override
   Future<void> close() async {}
 }
-
-class _MockRemoteForward extends Mock implements SSHRemoteForward {}
 
 class _MockServerSocket extends Mock implements ServerSocket {}
 
@@ -198,7 +198,7 @@ PortForward _portForward({
 );
 
 void _stubRemoteForward(
-  _MockRemoteForward remoteForward, {
+  MockSshRemoteForward remoteForward, {
   required int port,
   Stream<SSHForwardChannel> connections =
       const Stream<SSHForwardChannel>.empty(),
@@ -791,7 +791,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
     test('delete waits for and stops a pending remote forward', () async {
       const portForwardId = 60;
       final client = _MockSshClient();
-      final remoteForward = _MockRemoteForward();
+      final remoteForward = MockSshRemoteForward();
       final pendingForward = Completer<SSHRemoteForward?>();
       _stubRemoteForward(remoteForward, port: 8022);
       when(() => client.forwardRemote(host: 'localhost', port: 8022))
@@ -841,8 +841,8 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
     test('edit replaces a pending remote forward atomically', () async {
       const portForwardId = 61;
       final client = _MockSshClient();
-      final oldRemoteForward = _MockRemoteForward();
-      final newRemoteForward = _MockRemoteForward();
+      final oldRemoteForward = MockSshRemoteForward();
+      final newRemoteForward = MockSshRemoteForward();
       final pendingOldForward = Completer<SSHRemoteForward?>();
       _stubRemoteForward(oldRemoteForward, port: 8022);
       _stubRemoteForward(newRemoteForward, port: 9022);
@@ -895,7 +895,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       'remote timeout releases the gate and closes a late forward',
       () async {
         final client = _MockSshClient();
-        final lateRemoteForward = _MockRemoteForward();
+        final lateRemoteForward = MockSshRemoteForward();
         final pendingForward = Completer<SSHRemoteForward?>();
         _stubRemoteForward(lateRemoteForward, port: 8022);
         when(() => client.forwardRemote(host: 'localhost', port: 8022))
@@ -957,7 +957,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
 
     test('closing cancels a pending remote-forward request', () async {
       final client = _MockSshClient();
-      final lateRemoteForward = _MockRemoteForward();
+      final lateRemoteForward = MockSshRemoteForward();
       final pendingForward = Completer<SSHRemoteForward?>();
       _stubRemoteForward(lateRemoteForward, port: 8022);
       when(() => client.forwardRemote(host: 'localhost', port: 8022))
@@ -988,7 +988,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
 
     test('does not classify an in-flight stop as a pending start', () async {
       final client = _MockSshClient();
-      final remoteForward = _MockRemoteForward();
+      final remoteForward = MockSshRemoteForward();
       final cancelCompleter = Completer<void>();
       final connections = StreamController<SSHForwardChannel>(
         onCancel: () => cancelCompleter.future,

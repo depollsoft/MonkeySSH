@@ -287,8 +287,8 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
         final search = TerminalScrollbackSearchController(
           terminal: terminal,
           typingDebounce: Duration.zero,
-          refreshDelay: const Duration(milliseconds: 20),
-          regexBudget: const Duration(milliseconds: 150),
+          refreshDelay: const Duration(milliseconds: 10),
+          regexBudget: const Duration(milliseconds: 50),
         );
         addTearDown(search.dispose);
         search
@@ -304,7 +304,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
         // Each retried search would report again.
         var updates = 0;
         search.addListener(() => updates++);
-        await Future<void>.delayed(const Duration(milliseconds: 700));
+        await Future<void>.delayed(const Duration(milliseconds: 120));
         writer.cancel();
 
         expect(search.status, TerminalSearchStatus.tooSlow);
@@ -320,8 +320,8 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
           final search = TerminalScrollbackSearchController(
             terminal: terminal,
             typingDebounce: Duration.zero,
-            refreshDelay: const Duration(milliseconds: 20),
-            regexBudget: const Duration(milliseconds: 150),
+            refreshDelay: const Duration(milliseconds: 10),
+            regexBudget: const Duration(milliseconds: 50),
           );
           addTearDown(search.dispose);
           search
@@ -334,7 +334,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
           // Both screens' text would match at once, so only a rerun of the
           // pattern could find anything.
           terminal.write('\x1b[?1049h\x1b[Haaa');
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await Future<void>.delayed(const Duration(milliseconds: 100));
           expect(search.status, TerminalSearchStatus.tooSlow);
           expect(search.matchCount, 0);
           expect(search.searchesAlternateScreen, isTrue);
@@ -343,7 +343,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
           search.terminal = Terminal()
             ..resize(80, 10)
             ..write('aaa');
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await Future<void>.delayed(const Duration(milliseconds: 100));
           expect(search.status, TerminalSearchStatus.tooSlow);
           expect(search.matchCount, 0);
           expect(search.searchesAlternateScreen, isFalse);
@@ -365,13 +365,13 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
             ..write('needle\r\n');
           final search = TerminalScrollbackSearchController(
             terminal: terminal,
-            typingDebounce: const Duration(milliseconds: 50),
+            typingDebounce: const Duration(milliseconds: 15),
             refreshDelay: const Duration(milliseconds: 10),
           )..setQuery('needle');
           addTearDown(search.dispose);
           // A program switches screens before the typing pause ends.
           terminal.write('\x1b[?1049h\x1b[Hneedle on screen');
-          await Future<void>.delayed(const Duration(milliseconds: 80));
+          await _until(() => search.matchCount == 1);
           await _settle(search);
 
           expect(search.matchCount, 1);
@@ -400,7 +400,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
         search.addListener(() => statuses.add(search.status));
 
         terminal.write('more output\r\n');
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
         await _settle(search);
 
         expect(statuses, isNot(contains(TerminalSearchStatus.searching)));
@@ -417,7 +417,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
 
         search.paused = true;
         terminal.write('needle two\r\n');
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+        await Future<void>.delayed(const Duration(milliseconds: 30));
         expect(search.matchCount, 1);
 
         search.paused = false;

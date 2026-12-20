@@ -2129,10 +2129,7 @@ cwd: /tmp/demo
     test(
       'OpenCode discovery reads Windows JSON storage without sqlite3',
       () async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-
+        final harness = _DiscoveryHarness(windows: true);
         const storagePath =
             'C:/Users/demo/.local/share/opencode/storage/session/project/'
             'ses_123.json';
@@ -2143,32 +2140,25 @@ cwd: /tmp/demo
           'time': {'updated': 1770000000000},
         });
 
-        _stubDiscoveryExec(client, (command) async {
+        harness.stubStdout((command) {
           final script = decodeEncodedPowerShell(command);
           if (script.contains('session list --format json')) {
-            return _buildExecSession();
+            return null;
           }
           if (script.contains('.local/share/opencode/storage/session') &&
               !script.contains('[char]0x1f')) {
-            return _buildExecSession(stdout: '$storagePath\n');
+            return '$storagePath\n';
           }
           if (script.contains('[char]0x1f') && script.contains(storagePath)) {
-            return _buildExecSession(
-              stdout: _remoteSnapshotLine(storagePath, sessionJson),
-            );
+            return _remoteSnapshotLine(storagePath, sessionJson);
           }
-          return _buildExecSession();
+          return null;
         });
 
-        final discovery = AgentSessionDiscoveryService();
-        final session = _buildDiscoverySession(client);
-        final result = await discovery
-            .discoverSessionsStream(
-              session,
-              workingDirectory: r'C:\Users\demo\repo',
-              toolName: 'OpenCode',
-            )
-            .last;
+        final result = await harness.discover(
+          workingDirectory: r'C:\Users\demo\repo',
+          toolName: 'OpenCode',
+        );
 
         expect(result.sessions, hasLength(1));
         expect(result.sessions.single.toolName, 'OpenCode');
@@ -2176,17 +2166,15 @@ cwd: /tmp/demo
         expect(result.sessions.single.summary, 'Review Windows discovery');
         expect(result.sessions.single.workingDirectory, r'C:\Users\demo\repo');
         expect(
-          verify(() => client.execute(captureAny())).captured.cast<String>(),
+          verify(() => harness.client.execute(captureAny())).captured
+              .cast<String>(),
           everyElement(contains('-EncodedCommand ')),
         );
       },
     );
 
     test('Antigravity discovery reads Windows JSON sessions', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-
+      final harness = _DiscoveryHarness(windows: true);
       const antigravityPath = 'C:/Users/demo/.antigravity/sessions/ag-123.json';
       final sessionJson = jsonEncode({
         'id': 'ag-123',
@@ -2195,29 +2183,22 @@ cwd: /tmp/demo
         'updatedAt': '2026-07-05T20:15:00.000Z',
       });
 
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         final script = decodeEncodedPowerShell(command);
         if (script.contains('.antigravity/sessions') &&
             !script.contains('[char]0x1f')) {
-          return _buildExecSession(stdout: '$antigravityPath\n');
+          return '$antigravityPath\n';
         }
         if (script.contains('[char]0x1f') && script.contains(antigravityPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(antigravityPath, sessionJson),
-          );
+          return _remoteSnapshotLine(antigravityPath, sessionJson);
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: r'C:\Users\demo\repo',
-            toolName: 'Antigravity',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: r'C:\Users\demo\repo',
+        toolName: 'Antigravity',
+      );
 
       expect(result.sessions, hasLength(1));
       expect(result.sessions.single.toolName, 'Antigravity');
@@ -2227,50 +2208,25 @@ cwd: /tmp/demo
     });
 
     test('Copilot discovery uses ACP session/list when available', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
+      final harness = _DiscoveryHarness();
       final requestedCwds = <String?>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
+      harness.stubWorktreeAndAcp(
+        extraWorktrees: const ['/Users/depoll/Code/flutty.worktrees/feature'],
+        requestedCwds: requestedCwds,
+        acpSessions: const [
+          {
+            'sessionId': '12345678-1234-1234-1234-1234567890ab',
+            'cwd': '/Users/depoll/Code/flutty',
+            'title': 'Fix tmux ACP discovery',
+            'updatedAt': '2026-05-04T05:48:19.955Z',
+          },
+        ],
+      );
 
-worktree /Users/depoll/Code/flutty.worktrees/feature
-HEAD 1234567
-branch refs/heads/feature
-''',
-          );
-        }
-        if (command.contains('--acp')) {
-          return _buildAcpSessionListExecSession(
-            requestedCwds: requestedCwds,
-            sessions: const [
-              {
-                'sessionId': '12345678-1234-1234-1234-1234567890ab',
-                'cwd': '/Users/depoll/Code/flutty',
-                'title': 'Fix tmux ACP discovery',
-                'updatedAt': '2026-05-04T05:48:19.955Z',
-              },
-            ],
-          );
-        }
-        return _buildExecSession();
-      });
-
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'Copilot CLI',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/flutty',
+        toolName: 'Copilot CLI',
+      );
 
       expect(result.sessions, hasLength(1));
       expect(result.sessions.single.toolName, 'Copilot CLI');
@@ -2287,11 +2243,11 @@ branch refs/heads/feature
         }),
       );
       expect(
-        commands.where((command) => command.contains('--acp')),
+        harness.commands.where((command) => command.contains('--acp')),
         hasLength(1),
       );
       expect(
-        commands.where((command) => command.contains('workspace.yaml')),
+        harness.commands.where((command) => command.contains('workspace.yaml')),
         isEmpty,
       );
     });
@@ -2299,77 +2255,9 @@ branch refs/heads/feature
     test(
       'ACP discovery preserves earlier pages when a later page is malformed',
       () async {
-        final client = MockSshClient();
-        final commands = <String>[];
-        _stubDiscoveryExec(client, (command) async {
-          commands.add(command);
-          if (command.contains('worktree list --porcelain')) {
-            return _buildExecSession(
-              stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-            );
-          }
-          if (command.contains('--acp')) {
-            return _buildAcpSessionListExecSession(
-              sessions: const [
-                {
-                  'sessionId': '12345678-1234-1234-1234-1234567890ab',
-                  'cwd': '/Users/depoll/Code/flutty',
-                  'title': 'Preserve partial ACP discovery',
-                  'updatedAt': '2026-05-04T05:48:19.955Z',
-                },
-              ],
-              malformedSecondPage: true,
-            );
-          }
-          return _buildExecSession();
-        });
-
-        final discovery = AgentSessionDiscoveryService();
-        final result = await discovery
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              workingDirectory: '/Users/depoll/Code/flutty',
-              toolName: 'Copilot CLI',
-            )
-            .last;
-
-        expect(result.sessions, hasLength(1));
-        expect(
-          result.sessions.single.summary,
-          'Preserve partial ACP discovery',
-        );
-        expect(
-          commands.where((command) => command.contains('workspace.yaml')),
-          isEmpty,
-        );
-      },
-    );
-
-    test('ACP discovery preserves sessions and stops repeated cursors per directory', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      final requestedCwds = <String?>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty.worktrees/feature
-HEAD afdab6c
-branch refs/heads/main
-''',
-          );
-        }
-        if (command.contains('--acp')) {
-          return _buildAcpSessionListExecSession(
-            sessions: const [
+        final harness = _DiscoveryHarness()
+          ..stubWorktreeAndAcp(
+            acpSessions: const [
               {
                 'sessionId': '12345678-1234-1234-1234-1234567890ab',
                 'cwd': '/Users/depoll/Code/flutty',
@@ -2377,21 +2265,49 @@ branch refs/heads/main
                 'updatedAt': '2026-05-04T05:48:19.955Z',
               },
             ],
-            repeatedCursor: true,
-            requestedCwds: requestedCwds,
+            malformedSecondPage: true,
           );
-        }
-        return _buildExecSession();
-      });
 
-      final discovery = AgentSessionDiscoveryService();
-      final result = await discovery
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'Copilot CLI',
-          )
-          .last;
+        final result = await harness.discover(
+          workingDirectory: '/Users/depoll/Code/flutty',
+          toolName: 'Copilot CLI',
+        );
+
+        expect(result.sessions, hasLength(1));
+        expect(
+          result.sessions.single.summary,
+          'Preserve partial ACP discovery',
+        );
+        expect(
+          harness.commands.where(
+            (command) => command.contains('workspace.yaml'),
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    test('ACP discovery preserves sessions and stops repeated cursors per directory', () async {
+      final harness = _DiscoveryHarness();
+      final requestedCwds = <String?>[];
+      harness.stubWorktreeAndAcp(
+        extraWorktrees: const ['/Users/depoll/Code/flutty.worktrees/feature'],
+        acpSessions: const [
+          {
+            'sessionId': '12345678-1234-1234-1234-1234567890ab',
+            'cwd': '/Users/depoll/Code/flutty',
+            'title': 'Preserve partial ACP discovery',
+            'updatedAt': '2026-05-04T05:48:19.955Z',
+          },
+        ],
+        repeatedCursor: true,
+        requestedCwds: requestedCwds,
+      );
+
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/flutty',
+        toolName: 'Copilot CLI',
+      );
 
       expect(result.sessions, hasLength(1));
       expect(result.failedTools, isEmpty);
@@ -2411,60 +2327,45 @@ branch refs/heads/main
       );
       expect(result.sessions.single.summary, 'Preserve partial ACP discovery');
       expect(
-        commands.where((command) => command.contains('workspace.yaml')),
+        harness.commands.where((command) => command.contains('workspace.yaml')),
         isEmpty,
       );
     });
 
     for (final windows in [false, true]) {
       test('OpenCode V2 discovers API sessions, windows=$windows', () async {
-        final client = MockSshClient();
-        if (windows) {
-          when(() => client.remoteVersion)
-              .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        }
+        final harness = _DiscoveryHarness(windows: windows);
         final commands = <String>[];
-        _stubDiscoveryExec(client, (command) async {
+        harness.stubStdout((command) {
           final script = windows ? decodeEncodedPowerShell(command) : command;
           commands.add(script);
           if (script.contains('api v2.session.list')) {
-            return _buildExecSession(
-              stdout: jsonEncode({
-                'data': [
-                  {
-                    'id': 'ses_v2',
-                    'title': 'V2 session',
-                    'location': {'directory': '/project'},
-                    'time': {'updated': 1783405351000},
-                  },
-                  {
-                    'id': 'ses_child',
-                    'parentID': 'ses_v2',
-                    'location': {'directory': '/project'},
-                    'time': {'updated': 1783405352000},
-                  },
-                  {
-                    'id': 'ses_archived',
-                    'location': {'directory': '/project'},
-                    'time': {
-                      'updated': 1783405353000,
-                      'archived': 1783405353000,
-                    },
-                  },
-                ],
-                'cursor': {},
-              }),
-            );
+            return jsonEncode({
+              'data': [
+                {
+                  'id': 'ses_v2',
+                  'title': 'V2 session',
+                  'location': {'directory': '/project'},
+                  'time': {'updated': 1783405351000},
+                },
+                {
+                  'id': 'ses_child',
+                  'parentID': 'ses_v2',
+                  'location': {'directory': '/project'},
+                  'time': {'updated': 1783405352000},
+                },
+                {
+                  'id': 'ses_archived',
+                  'location': {'directory': '/project'},
+                  'time': {'updated': 1783405353000, 'archived': 1783405353000},
+                },
+              ],
+              'cursor': {},
+            });
           }
-          return _buildExecSession();
+          return null;
         });
-        final discovery = AgentSessionDiscoveryService();
-        final result = await discovery
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              toolName: 'OpenCode',
-            )
-            .last;
+        final result = await harness.discover(toolName: 'OpenCode');
         expect(result.sessions, hasLength(1));
         expect(result.sessions.single.sessionId, 'ses_v2');
         expect(result.sessions.single.summary, 'V2 session');
@@ -2481,55 +2382,36 @@ branch refs/heads/main
     }
 
     test('OpenCode discovery uses ACP session/list when available', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-          );
-        }
-        if (command.contains(r'"$__fl_opencode" acp')) {
-          return _buildAcpSessionListExecSession(
-            sessions: const [
-              {
-                'sessionId': 'ses_123',
-                'cwd': '/Users/depoll/Code/flutty',
-                'title': 'Review tmux panel',
-                'updatedAt': '2026-05-04T05:48:19.955Z',
-              },
-            ],
-          );
-        }
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness()
+        ..stubWorktreeAndAcp(
+          acpCommandMatch: r'"$__fl_opencode" acp',
+          acpSessions: const [
+            {
+              'sessionId': 'ses_123',
+              'cwd': '/Users/depoll/Code/flutty',
+              'title': 'Review tmux panel',
+              'updatedAt': '2026-05-04T05:48:19.955Z',
+            },
+          ],
+        );
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'OpenCode',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/flutty',
+        toolName: 'OpenCode',
+      );
 
       expect(result.sessions, hasLength(1));
       expect(result.sessions.single.toolName, 'OpenCode');
       expect(result.sessions.single.sessionId, 'ses_123');
       expect(result.sessions.single.summary, 'Review tmux panel');
       expect(
-        commands.where((command) => command.contains(r'"$__fl_opencode" acp')),
+        harness.commands.where(
+          (command) => command.contains(r'"$__fl_opencode" acp'),
+        ),
         hasLength(1),
       );
       expect(
-        commands.where(
+        harness.commands.where(
           (command) => command.contains('session list --format json'),
         ),
         isEmpty,
@@ -2539,11 +2421,7 @@ branch refs/heads/main
     for (final windows in [false, true]) {
       test('Antigravity snapshots preserve metadata precedence on '
           '${windows ? 'Windows' : 'POSIX'}', () async {
-        final client = MockSshClient();
-        if (windows) {
-          when(() => client.remoteVersion)
-              .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        }
+        final harness = _DiscoveryHarness(windows: windows);
         final home = windows ? 'C:/Users/demo' : '/Users/demo';
         final cwd = windows ? r'C:\audit\My Project' : '/audit/My Project';
         final uri = windows
@@ -2586,23 +2464,19 @@ branch refs/heads/main
           '$root/annotations/annotation.pbtxt': r'title: "Quoted \"title\""',
           for (final path in conversations) path: '',
         };
-        final commands = <String>[];
-        _stubDecodedDiscoveryExec(client, (command) async {
-          commands.add(command);
+        harness.stubStdout((command) {
           if (command.contains('[char]0x1f') || command.contains('SEP=')) {
-            return _buildExecSession(
-              stdout: contents.entries
-                  .where(
-                    (entry) => command.contains(
-                      entry.key.replaceAll("'", windows ? "''" : r"'\''"),
-                    ),
-                  )
-                  .map((entry) => _remoteSnapshotLine(entry.key, entry.value))
-                  .join(),
-            );
+            return contents.entries
+                .where(
+                  (entry) => command.contains(
+                    entry.key.replaceAll("'", windows ? "''" : r"'\''"),
+                  ),
+                )
+                .map((entry) => _remoteSnapshotLine(entry.key, entry.value))
+                .join();
           }
           if (command.contains('.antigravity/sessions')) {
-            return _buildExecSession(stdout: jsonPaths.join('\n'));
+            return jsonPaths.join('\n');
           }
           if (command.contains('history.jsonl')) {
             final isRecentHistoryRead = windows
@@ -2652,26 +2526,19 @@ branch refs/heads/main
                       'display': 'First prompt',
                     }),
                   ];
-            return _buildExecSession(stdout: historyEntries.join('\n'));
+            return historyEntries.join('\n');
           }
           if (command.contains('antigravity-cli')) {
-            return _buildExecSession(
-              stdout: conversations
-                  .map((path) => _listedFileLine(path, mtime: 1700000000))
-                  .join('\n'),
-            );
+            return conversations
+                .map((path) => _listedFileLine(path, mtime: 1700000000))
+                .join('\n');
           }
-          return _buildExecSession();
-        });
-        final session = _buildDiscoverySession(client);
-        final discovery = AgentSessionDiscoveryService();
-        final result = await discovery
-            .discoverSessionsStream(
-              session,
-              toolName: 'Antigravity',
-              maxPerTool: 20,
-            )
-            .last;
+          return null;
+        }, decodePowerShell: true);
+        final result = await harness.discover(
+          toolName: 'Antigravity',
+          maxPerTool: 20,
+        );
         final byId = {for (final info in result.sessions) info.sessionId: info};
         expect(
           byId.keys,
@@ -2706,17 +2573,14 @@ branch refs/heads/main
           byId['fallback']!.lastActive,
           DateTime.fromMillisecondsSinceEpoch(1700000000000),
         );
-        final scoped = await discovery
-            .discoverSessionsStream(
-              session,
-              workingDirectory: cwd,
-              toolName: 'Antigravity',
-              maxPerTool: 1,
-            )
-            .last;
+        final scoped = await harness.discover(
+          workingDirectory: cwd,
+          toolName: 'Antigravity',
+          maxPerTool: 1,
+        );
         expect(scoped.sessions.single.sessionId, 'encoded');
         expect(scoped.sessions.single.workingDirectory, cwd);
-        final firstPromptCommands = commands
+        final firstPromptCommands = harness.commands
             .where(
               (command) => windows
                   ? command.contains('[System.IO.File]::ReadLines')
@@ -2746,10 +2610,16 @@ branch refs/heads/main
         if (!windows) {
           // Legacy roots must resolve under the home directory: MonkeyMux runs
           // client commands from the active window's cwd, where `./` is wrong.
-          expect(commands, anyElement(contains('~/.antigravitycli ~/.agycli')));
-          expect(commands, isNot(anyElement(contains('./.antigravitycli'))));
-          expect(commands, anyElement(contains('~/.agy/sessions')));
-          expect(commands, isNot(anyElement(contains('python3 -c'))));
+          expect(
+            harness.commands,
+            anyElement(contains('~/.antigravitycli ~/.agycli')),
+          );
+          expect(
+            harness.commands,
+            isNot(anyElement(contains('./.antigravitycli'))),
+          );
+          expect(harness.commands, anyElement(contains('~/.agy/sessions')));
+          expect(harness.commands, isNot(anyElement(contains('python3 -c'))));
         }
       });
 
@@ -2872,44 +2742,29 @@ branch refs/heads/main
     test(
       'all-provider discovery skips ACP probes for fast panel loads',
       () async {
-        final client = MockSshClient();
-        final commands = <String>[];
-        _stubDiscoveryExec(client, (command) async {
-          commands.add(command);
-          if (command.contains('worktree list --porcelain')) {
-            return _buildExecSession(
-              stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-            );
-          }
-          if (command.contains('opencode.db')) {
-            return _buildExecSession(
-              stdout: 'session-1\x1fOpenCode fast path\x1f/Users/depoll/Code/flutty\x1f1770000000\n',
-            );
-          }
-          return _buildExecSession();
-        });
+        final harness = _DiscoveryHarness()
+          ..stubWorktreeAndAcp(
+            onCommand: (command) => command.contains('opencode.db')
+                ? _buildExecSession(
+                    stdout: 'session-1\x1fOpenCode fast path\x1f/Users/depoll/Code/flutty\x1f1770000000\n',
+                  )
+                : null,
+          );
 
-        final discovery = AgentSessionDiscoveryService();
-        final session = _buildDiscoverySession(client);
-        final result = await discovery
-            .discoverSessionsStream(
-              session,
-              workingDirectory: '/Users/depoll/Code/flutty',
-            )
-            .last;
+        final result = await harness.discover(
+          workingDirectory: '/Users/depoll/Code/flutty',
+        );
 
         expect(
           result.sessions.map((session) => session.toolName),
           contains('OpenCode'),
         );
-        expect(commands.where((command) => command.contains(' acp')), isEmpty);
         expect(
-          commands.where((command) => command.contains('opencode.db')),
+          harness.commands.where((command) => command.contains(' acp')),
+          isEmpty,
+        );
+        expect(
+          harness.commands.where((command) => command.contains('opencode.db')),
           isNotEmpty,
         );
       },
@@ -2918,159 +2773,102 @@ branch refs/heads/main
     test(
       'MonkeyMux discovery uses control-channel commands and skips ACP exec',
       () async {
-        final client = MockSshClient();
-        final backendService = _MockTerminalConnectionBackendService();
-        final backend = _MockTerminalConnectionBackend();
-        final commands = <String>[];
-        final session = _buildDiscoverySession(client)
-          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-          ..remoteMuxSessionName = 'dev';
-
-        when(() => backendService.resolve(session)).thenReturn(backend);
-        when(() => backend.capabilities).thenReturn(
-          const TerminalBackendCapabilities(
-            clientCommandsUseControlChannel: true,
-          ),
-        );
-        when(
-          () =>
-              backend.runClientCommand(any(), priority: any(named: 'priority')),
-        ).thenAnswer((invocation) async {
-          final command = invocation.positionalArguments.first as String;
-          commands.add(command);
-          final output = command.contains('opencode.db')
+        final harness = _createControlChannelHarness(
+          onCommand: (command) => command.contains('opencode.db')
               ? 'session-1\x1fOpenCode mmux\x1f/Users/depoll/Code/flutty\x1f1770000000\n'
-              : '';
-          return TerminalClientCommandResult(
-            output: _markedDiscoveryOutput(output),
-            exitCode: 0,
-          );
-        });
-
-        final discovery = AgentSessionDiscoveryService(
-          terminalBackendService: backendService,
+              : '',
         );
-        final result = await discovery
-            .discoverSessionsStream(
-              session,
-              workingDirectory: '/Users/depoll/Code/flutty',
-              toolName: 'OpenCode',
-            )
-            .last;
+
+        final result = await harness.discover(
+          workingDirectory: '/Users/depoll/Code/flutty',
+          toolName: 'OpenCode',
+        );
 
         expect(result.sessions.map((session) => session.sessionId), [
           'session-1',
         ]);
         expect(
-          commands.where(
+          harness.commands.where(
             (command) => command.contains(r'"$__fl_opencode" acp'),
           ),
           isEmpty,
         );
         expect(
-          commands.where((command) => command.contains('opencode.db')),
+          harness.commands.where((command) => command.contains('opencode.db')),
           hasLength(1),
         );
-        verifyNever(() => client.execute(any()));
+        verifyNever(() => harness.client.execute(any()));
       },
     );
 
     test('Pi expands a tilde scope before MonkeyMux bucket lookup', () async {
-      final client = MockSshClient();
-      final backendService = _MockTerminalConnectionBackendService();
-      final backend = _MockTerminalConnectionBackend();
-      final commands = <String>[];
-      final session = _buildDiscoverySession(client)
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = 'MonkeySSH';
       const sessionPath =
           '/Users/depoll/.pi/agent/sessions/'
           '--Users-depoll-Code-MonkeySSH--/'
           '2026-08-21T08-10-51-425Z_REAL.jsonl';
-
-      when(() => backendService.resolve(session)).thenReturn(backend);
-      when(() => backend.capabilities).thenReturn(
-        const TerminalBackendCapabilities(
-          clientCommandsUseControlChannel: true,
-        ),
-      );
-      when(
-        () => backend.runClientCommand(any(), priority: any(named: 'priority')),
-      ).thenAnswer((invocation) async {
-        final command = invocation.positionalArguments.first as String;
-        commands.add(command);
-        var output = '';
-        if (command.contains('__monkeyssh_agent_discovery_home__:')) {
-          output = '__monkeyssh_agent_discovery_home__:/Users/depoll\n';
-        } else if (command.contains('worktree list --porcelain')) {
-          output = '''
-root=/Users/depoll/Code/MonkeySSH
-worktree /Users/depoll/Code/MonkeySSH
-HEAD abc123
-branch refs/heads/main
-''';
-        } else if (command.contains(r'$HEAD_BIN -n 1 "$path"') &&
-            command.contains(sessionPath)) {
-          output = _remoteSnapshotLine(sessionPath, '''
+      final harness = _createControlChannelHarness(
+        muxSessionName: 'MonkeySSH',
+        onCommand: (command) {
+          if (command.contains('__monkeyssh_agent_discovery_home__:')) {
+            return '__monkeyssh_agent_discovery_home__:/Users/depoll\n';
+          }
+          if (command.contains('worktree list --porcelain')) {
+            return _gitWorktreePorcelain('/Users/depoll/Code/MonkeySSH');
+          }
+          if (command.contains(r'$HEAD_BIN -n 1 "$path"') &&
+              command.contains(sessionPath)) {
+            return _remoteSnapshotLine(sessionPath, '''
 {"type":"session","id":"REAL","timestamp":"2026-08-21T08:12:27.194Z","cwd":"/Users/depoll/Code/MonkeySSH"}
 ''');
-        } else if (command.contains('Buffer.from(process.argv[1]') &&
-            command.contains(sessionPath)) {
-          output =
-              '$sessionPath\x1f${base64Encode(utf8.encode('Fix recent Pi session discovery'))}\n';
-        } else if (command.contains('--Users-depoll-Code-MonkeySSH--')) {
-          output = sessionPath;
-        }
-        return TerminalClientCommandResult(
-          output: _markedDiscoveryOutput(output),
-          exitCode: 0,
-        );
-      });
+          }
+          if (command.contains('Buffer.from(process.argv[1]') &&
+              command.contains(sessionPath)) {
+            return '$sessionPath\x1f${base64Encode(utf8.encode('Fix recent Pi session discovery'))}\n';
+          }
+          if (command.contains('--Users-depoll-Code-MonkeySSH--')) {
+            return sessionPath;
+          }
+          return '';
+        },
+      );
 
-      final result =
-          await AgentSessionDiscoveryService(
-                terminalBackendService: backendService,
-              )
-              .discoverSessionsStream(
-                session,
-                workingDirectory: '~/Code/MonkeySSH',
-                toolName: 'Pi',
-              )
-              .last;
+      final result = await harness.discover(
+        workingDirectory: '~/Code/MonkeySSH',
+        toolName: 'Pi',
+      );
 
       expect(result.sessions.map((info) => info.sessionId), ['REAL']);
       expect(result.sessions.single.summary, 'Fix recent Pi session discovery');
       expect(
-        commands,
+        harness.commands,
         anyElement(contains("git -C '/Users/depoll/Code/MonkeySSH'")),
       );
-      expect(commands, anyElement(contains('--Users-depoll-Code-MonkeySSH--')));
-      expect(commands, isNot(anyElement(contains('--~-Code-MonkeySSH--'))));
-      verifyNever(() => client.execute(any()));
+      expect(
+        harness.commands,
+        anyElement(contains('--Users-depoll-Code-MonkeySSH--')),
+      );
+      expect(
+        harness.commands,
+        isNot(anyElement(contains('--~-Code-MonkeySSH--'))),
+      );
+      verifyNever(() => harness.client.execute(any()));
     });
 
     test('all-provider stream emits lightweight previews before final aggregate', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('opencode.db')) {
-          return _buildExecSession(
-            stdout: List<String>.generate(
+      final harness = _DiscoveryHarness()
+        ..stubStdout((command) {
+          if (command.contains('opencode.db')) {
+            return List<String>.generate(
               4,
               (index) =>
                   'session-$index\x1fOpenCode $index\x1f/Users/demo/project\x1f${1770000000 - index}',
-            ).join('\n'),
-          );
-        }
-        return _buildExecSession();
-      });
+            ).join('\n');
+          }
+          return null;
+        });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final results = await discovery
-          .discoverSessionsStream(session, maxPerTool: 2)
+      final results = await harness.service
+          .discoverSessionsStream(harness.session, maxPerTool: 2)
           .toList();
 
       expect(results, hasLength(greaterThan(1)));
@@ -3095,13 +2893,13 @@ branch refs/heads/main
         'session-0',
       ]);
       expect(
-        commands.where((command) => command.contains('LIMIT 12;')),
+        harness.commands.where((command) => command.contains('LIMIT 12;')),
         isNotEmpty,
       );
     });
 
     test('parses large remote snapshots off the UI isolate', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const metaPath =
           '/Users/demo/.cursor/chats/workspace/'
           '0d8d2b7c-6f1e-4d0f-9c1a-2b3c4d5e6f70/meta.json';
@@ -3115,24 +2913,17 @@ branch refs/heads/main
         'padding': List<String>.filled(9000, 'x').join(),
       });
 
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains('find ~/.cursor/chats')) {
-          return _buildExecSession(stdout: metaPath);
+          return metaPath;
         }
         if (command.contains(metaPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(metaPath, largeMetaJson),
-          );
+          return _remoteSnapshotLine(metaPath, largeMetaJson);
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final result = await discovery
-          .discoverSessionsStream(session, toolName: 'Cursor Agent')
-          .last;
+      final result = await harness.discover(toolName: 'Cursor Agent');
 
       expect(result.sessions.map((session) => session.sessionId), [
         '0d8d2b7c-6f1e-4d0f-9c1a-2b3c4d5e6f70',
@@ -3141,7 +2932,7 @@ branch refs/heads/main
     });
 
     test('returns when SSH exec stdout stays open after done marker', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const metaPath =
           '/Users/demo/.cursor/chats/workspace/'
           '1e9f3c8d-7a2b-4e1c-8d2b-3c4d5e6f7a81/meta.json';
@@ -3154,7 +2945,7 @@ branch refs/heads/main
         'cwd': '/Users/depoll/Code/flutty',
       });
 
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubExec((command) {
         if (command.contains('find ~/.cursor/chats')) {
           return _buildOpenMarkerExecSession(stdout: metaPath);
         }
@@ -3166,12 +2957,8 @@ branch refs/heads/main
         return _buildOpenMarkerExecSession();
       });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final result = await discovery
-          .discoverSessionsStream(session, toolName: 'Cursor Agent')
-          .last
+      final result = await harness
+          .discover(toolName: 'Cursor Agent')
           .timeout(const Duration(seconds: 2));
 
       expect(result.sessions.map((session) => session.sessionId), [
@@ -3180,7 +2967,7 @@ branch refs/heads/main
     });
 
     test('reads split markers and fragmented large discovery output', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const metaPath =
           '/Users/demo/.cursor/chats/workspace/'
           '1e9f3c8d-7a2b-4e1c-8d2b-3c4d5e6f7a81/meta.json';
@@ -3194,7 +2981,7 @@ branch refs/heads/main
         'cwd': '/Users/depoll/Code/flutty',
       });
 
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubExec((command) {
         if (command.contains('find ~/.cursor/chats')) {
           return _buildOpenMarkerExecSession(stdout: metaPath, chunkSize: 1);
         }
@@ -3207,15 +2994,11 @@ branch refs/heads/main
         return _buildOpenMarkerExecSession(chunkSize: 1);
       });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
       // About 16,000 one-byte chunks, the most a line read returns for one
       // file: a loaded machine takes several seconds, so this only guards
       // against a hang.
-      final result = await discovery
-          .discoverSessionsStream(session, toolName: 'Cursor Agent')
-          .last
+      final result = await harness
+          .discover(toolName: 'Cursor Agent')
           .timeout(const Duration(seconds: 20));
 
       expect(result.sessions.single.summary, 'Open stream Cursor session');
@@ -3225,22 +3008,17 @@ branch refs/heads/main
     });
 
     test('global discovery never probes Gemini CLI storage', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness()..stubEmpty();
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
+      final result = await harness.discover();
 
-      final result = await discovery.discoverSessionsStream(session).last;
-
-      expect(commands, isNotEmpty);
-      expect(commands, isNot(anyElement(contains('.gemini/tmp'))));
-      expect(commands, isNot(anyElement(contains('session-*.json'))));
-      expect(commands, isNot(anyElement(contains('gemini --list-sessions'))));
+      expect(harness.commands, isNotEmpty);
+      expect(harness.commands, isNot(anyElement(contains('.gemini/tmp'))));
+      expect(harness.commands, isNot(anyElement(contains('session-*.json'))));
+      expect(
+        harness.commands,
+        isNot(anyElement(contains('gemini --list-sessions'))),
+      );
       expect(result.attemptedTools, isNot(contains('Gemini CLI')));
       expect(result.failedTools, isNot(contains('Gemini CLI')));
       expect(
@@ -3248,113 +3026,73 @@ branch refs/heads/main
         isNot(contains('Gemini CLI')),
       );
       // Antigravity storage under ~/.gemini/antigravity-cli must stay probed.
-      expect(commands, anyElement(contains('antigravity-cli')));
+      expect(harness.commands, anyElement(contains('antigravity-cli')));
       expect(result.attemptedTools, contains('Antigravity'));
     });
 
     test('scoped discovery never probes Gemini CLI storage', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-          );
-        }
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness()..stubWorktreeAndAcp();
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/flutty',
+      );
 
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: '/Users/depoll/Code/flutty',
-          )
-          .last;
-
-      expect(commands, isNotEmpty);
-      expect(commands, isNot(anyElement(contains('.gemini/tmp'))));
-      expect(commands, isNot(anyElement(contains('session-*.json'))));
-      expect(commands, isNot(anyElement(contains('/flutty/chats/'))));
+      expect(harness.commands, isNotEmpty);
+      expect(harness.commands, isNot(anyElement(contains('.gemini/tmp'))));
+      expect(harness.commands, isNot(anyElement(contains('session-*.json'))));
+      expect(harness.commands, isNot(anyElement(contains('/flutty/chats/'))));
       expect(result.attemptedTools, isNot(contains('Gemini CLI')));
       expect(result.failedTools, isNot(contains('Gemini CLI')));
       expect(
         result.sessions.map((info) => info.toolName),
         isNot(contains('Gemini CLI')),
       );
-      expect(commands, anyElement(contains('antigravity-cli')));
+      expect(harness.commands, anyElement(contains('antigravity-cli')));
       expect(result.attemptedTools, contains('Antigravity'));
     });
 
     test('requesting the Gemini CLI provider yields no sessions', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness()..stubEmpty();
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Gemini CLI',
-          )
-          .last;
+      final result = await harness.discover(toolName: 'Gemini CLI');
 
       expect(result.sessions, isEmpty);
       expect(result.failedTools, isEmpty);
-      expect(commands, isNot(anyElement(contains('.gemini'))));
+      expect(harness.commands, isNot(anyElement(contains('.gemini'))));
     });
 
     test(
       'Codex discovery uses resumable UUID instead of rollout filename',
       () async {
-        final client = MockSshClient();
+        final harness = _DiscoveryHarness();
         const rolloutPath =
             '/Users/demo/.codex/sessions/2026/04/26/'
             'rollout-2026-04-26T15-44-01-'
             '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d.jsonl';
         const sessionId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d';
-        _stubDiscoveryExec(client, (command) async {
+        harness.stubStdout((command) {
           if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
-            return _buildExecSession(stdout: rolloutPath);
+            return rolloutPath;
           }
           if (command.contains(r'"$CODEX_ROOT/session_index.jsonl"')) {
-            return _buildExecSession(
-              stdout:
-                  '{"id":"$sessionId","thread_name":"Fix tmux titles",'
-                  ' "updated_at":"2026-04-26T22:44:35.656609Z"}\n',
-            );
+            return '{"id":"$sessionId","thread_name":"Fix tmux titles",'
+                ' "updated_at":"2026-04-26T22:44:35.656609Z"}\n';
           }
           if (command.contains(rolloutPath)) {
-            return _buildExecSession(
-              stdout: _remoteSnapshotLine(rolloutPath, '''
+            return _remoteSnapshotLine(rolloutPath, '''
 {"timestamp":"2026-04-26T22:44:20.349Z","type":"session_meta","payload":{"id":"$sessionId","timestamp":"2026-04-26T22:44:01.169Z","cwd":"/Users/depoll/Code/flutty"}}
 {"timestamp":"2026-04-26T22:44:48.390Z","type":"event_msg","payload":{"type":"user_message","message":"fix codex resume","images":[]}}
-'''),
-            );
+''');
           }
-          return _buildExecSession();
+          return null;
         });
 
-        final discovery = AgentSessionDiscoveryService();
-        final session = _buildDiscoverySession(client);
-        final result = await discovery
-            .discoverSessionsStream(session, toolName: 'Codex')
-            .last;
+        final result = await harness.discover(toolName: 'Codex');
 
         expect(result.sessions, hasLength(1));
         expect(result.sessions.single.sessionId, sessionId);
         expect(
-          discovery.buildResumeCommand(result.sessions.single),
+          harness.service.buildResumeCommand(result.sessions.single),
           "cd '/Users/depoll/Code/flutty' && codex resume '$sessionId'",
         );
       },
@@ -3526,7 +3264,7 @@ branch refs/heads/main
     }, skip: Platform.isWindows);
 
     test('Codex ranks sessions without an index entry by file mtime', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const root = '/Users/demo/.codex/sessions/2026/04';
       const resumedId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d';
       const newerId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4e';
@@ -3538,43 +3276,33 @@ branch refs/heads/main
       String rollout(String id, String created) =>
           '{"timestamp":"$created","type":"session_meta",'
           '"payload":{"id":"$id","cwd":"/repo"}}\n';
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
-          return _buildExecSession(
-            stdout: [
-              _listedFileLine(
-                newer,
-                mtime: newerMtime.millisecondsSinceEpoch ~/ 1000,
-              ),
-              _listedFileLine(
-                resumed,
-                mtime: resumedMtime.millisecondsSinceEpoch ~/ 1000,
-              ),
-            ].join('\n'),
-          );
+          return [
+            _listedFileLine(
+              newer,
+              mtime: newerMtime.millisecondsSinceEpoch ~/ 1000,
+            ),
+            _listedFileLine(
+              resumed,
+              mtime: resumedMtime.millisecondsSinceEpoch ~/ 1000,
+            ),
+          ].join('\n');
         }
         if (command.contains(resumed)) {
-          return _buildExecSession(
-            stdout:
-                _remoteSnapshotLine(
-                  resumed,
-                  rollout(resumedId, '2026-04-01T10:00:00Z'),
-                ) +
-                _remoteSnapshotLine(
-                  newer,
-                  rollout(newerId, '2026-04-20T10:00:00Z'),
-                ),
-          );
+          return _remoteSnapshotLine(
+                resumed,
+                rollout(resumedId, '2026-04-01T10:00:00Z'),
+              ) +
+              _remoteSnapshotLine(
+                newer,
+                rollout(newerId, '2026-04-20T10:00:00Z'),
+              );
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Codex',
-          )
-          .last;
+      final result = await harness.discover(toolName: 'Codex');
 
       expect(result.sessions.map((session) => session.sessionId), [
         resumedId,
@@ -3587,26 +3315,20 @@ branch refs/heads/main
       'Claude discovery bounds the transcript search and reads head and tail '
       'in one round trip',
       () async {
-        final client = MockSshClient();
+        final harness = _DiscoveryHarness();
         const sessionId = '0d8d2b7c-6f1e-4d0f-9c1a-2b3c4d5e6f70';
         const transcriptPath =
             '/Users/demo/.claude/projects/-Users-depoll-Code-flutty/'
             '$sessionId.jsonl';
-        final commands = <String>[];
-        _stubDiscoveryExec(client, (command) async {
-          commands.add(command);
+        harness.stubStdout((command) {
           if (command.contains('.claude/history.jsonl')) {
-            return _buildExecSession(
-              stdout: jsonEncode({
-                'sessionId': sessionId,
-                'project': '/Users/depoll/Code/flutty',
-              }),
-            );
+            return jsonEncode({
+              'sessionId': sessionId,
+              'project': '/Users/depoll/Code/flutty',
+            });
           }
           if (command.contains('find ~/.claude/projects')) {
-            return _buildExecSession(
-              stdout: _listedFileLine(transcriptPath, mtime: 1780000000),
-            );
+            return _listedFileLine(transcriptPath, mtime: 1780000000);
           }
           if (command.contains(transcriptPath)) {
             final head = base64Encode(
@@ -3617,19 +3339,12 @@ branch refs/heads/main
             final tail = base64Encode(
               utf8.encode('{"customTitle":"Renamed title"}\n'),
             );
-            return _buildExecSession(
-              stdout: '$transcriptPath\x1f$head\x1f$tail\n',
-            );
+            return '$transcriptPath\x1f$head\x1f$tail\n';
           }
-          return _buildExecSession();
+          return null;
         });
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              toolName: 'Claude Code',
-            )
-            .last;
+        final result = await harness.discover(toolName: 'Claude Code');
 
         final info = result.sessions.single;
         expect(info.sessionId, sessionId);
@@ -3638,12 +3353,12 @@ branch refs/heads/main
           info.lastActive,
           DateTime.fromMillisecondsSinceEpoch(1780000000000),
         );
-        final find = commands.singleWhere(
+        final find = harness.commands.singleWhere(
           (command) => command.contains('find ~/.claude/projects'),
         );
         expect(find, contains('-maxdepth 2'));
         expect(find, contains("-name '$sessionId.jsonl'"));
-        final snapshots = commands
+        final snapshots = harness.commands
             .where((command) => command.contains('SEP='))
             .toList(growable: false);
         expect(snapshots, hasLength(1));
@@ -3665,30 +3380,24 @@ branch refs/heads/main
     );
 
     test('Cursor discovery resolves chat id, title, and cwd', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const metaPath =
           '/Users/demo/.cursor/chats/7fb0188e9fe01ef050275e8289ce9696/'
           'f21ed2df-500d-46a5-b55f-12b64268491f/meta.json';
       const chatId = 'f21ed2df-500d-46a5-b55f-12b64268491f';
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains('find ~/.cursor/chats')) {
-          return _buildExecSession(stdout: metaPath);
+          return metaPath;
         }
         if (command.contains(metaPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(metaPath, '''
+          return _remoteSnapshotLine(metaPath, '''
 {"schemaVersion":1,"createdAtMs":1783404550969,"hasConversation":true,"title":"Copilot Theming Fix","updatedAtMs":1783405351095,"cwd":"/Users/depoll/Code/flutty"}
-'''),
-          );
+''');
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(session, toolName: 'Cursor Agent')
-          .last;
+      final result = await harness.discover(toolName: 'Cursor Agent');
 
       expect(result.sessions, hasLength(1));
       final info = result.sessions.single;
@@ -3701,7 +3410,7 @@ branch refs/heads/main
         DateTime.fromMillisecondsSinceEpoch(1783405351095),
       );
       expect(
-        discovery.buildResumeCommand(info),
+        harness.service.buildResumeCommand(info),
         "cd '/Users/depoll/Code/flutty' && cursor-agent --resume '$chatId'",
       );
     });
@@ -3709,31 +3418,26 @@ branch refs/heads/main
     test(
       'Cursor discovery keeps current metadata-only chats resumable',
       () async {
-        final client = MockSshClient();
+        final harness = _DiscoveryHarness();
         const metaPath =
             '/Users/demo/.cursor/chats/workspace/'
             'bfc1447e-9184-4dcb-ad28-130dd28177d3/meta.json';
-        _stubDiscoveryExec(client, (command) async {
+        harness.stubStdout((command) {
           if (command.contains('find ~/.cursor/chats')) {
-            return _buildExecSession(stdout: metaPath);
+            return metaPath;
           }
           if (command.contains(metaPath)) {
-            return _buildExecSession(
-              stdout: _remoteSnapshotLine(metaPath, '''
+            return _remoteSnapshotLine(metaPath, '''
 {"schemaVersion":1,"createdAtMs":1787302131000,"hasConversation":false,"updatedAtMs":1787302132665,"cwd":"/Users/depoll/Code/MonkeySSH"}
-'''),
-            );
+''');
           }
-          return _buildExecSession();
+          return null;
         });
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              workingDirectory: '/Users/depoll/Code/MonkeySSH',
-              toolName: 'Cursor Agent',
-            )
-            .last;
+        final result = await harness.discover(
+          workingDirectory: '/Users/depoll/Code/MonkeySSH',
+          toolName: 'Cursor Agent',
+        );
 
         expect(result.sessions, hasLength(1));
         expect(
@@ -3982,7 +3686,7 @@ branch refs/heads/main
     });
 
     test('Cursor prompt labels are re-read after invalidateSession', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const chatDirectory =
           '/Users/demo/.cursor/chats/workspace/'
           '99999999-9999-4999-8999-999999999999';
@@ -3990,37 +3694,26 @@ branch refs/heads/main
       const promptPath = '$chatDirectory/prompt_history.json';
       var prompt = 'Explain the build';
       var promptReads = 0;
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains('find ~/.cursor/chats')) {
-          return _buildExecSession(
-            stdout: _listedFileLine(metaPath, mtime: 1787302132),
-          );
+          return _listedFileLine(metaPath, mtime: 1787302132);
         }
         if (command.contains(promptPath)) {
           promptReads += 1;
-          return _buildExecSession(
-            stdout:
-                '$promptPath\x1f${base64Encode(utf8.encode('[\n'))}'
-                '\x1f${base64Encode(utf8.encode('  "$prompt"\n]'))}\n',
-          );
+          return '$promptPath\x1f${base64Encode(utf8.encode('[\n'))}'
+              '\x1f${base64Encode(utf8.encode('  "$prompt"\n]'))}\n';
         }
         if (command.contains(metaPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(
-              metaPath,
-              '{"schemaVersion":1,"createdAtMs":1787302131000,'
-              '"hasConversation":true}',
-            ),
+          return _remoteSnapshotLine(
+            metaPath,
+            '{"schemaVersion":1,"createdAtMs":1787302131000,'
+            '"hasConversation":true}',
           );
         }
-        return _buildExecSession();
+        return null;
       });
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
       Future<String?> pickerSummary() async =>
-          (await discovery
-                  .discoverSessionsStream(session, toolName: 'Cursor Agent')
-                  .last)
+          (await harness.discover(toolName: 'Cursor Agent'))
               .sessions
               .single
               .summary;
@@ -4031,13 +3724,13 @@ branch refs/heads/main
       // A refresh drops the cached label with the rest of the host's state,
       // even though meta.json kept its mtime.
       prompt = 'Port the installer';
-      discovery.invalidateSession(session);
+      harness.service.invalidateSession(harness.session);
       expect(await pickerSummary(), 'Port the installer');
       expect(promptReads, 2);
     });
 
     test('Cursor never names a chat with a label the picker drops', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const workspace = '/Users/demo/.cursor/chats/workspace';
       const folder = '/Users/depoll/Code/MonkeySSH';
       // Chat id prefix → (meta.json title, prompts newest first).
@@ -4052,57 +3745,48 @@ branch refs/heads/main
           '$workspace/${chatId(prefix)}/meta.json';
       String promptPath(String prefix) =>
           '$workspace/${chatId(prefix)}/prompt_history.json';
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains('find ~/.cursor/chats')) {
-          return _buildExecSession(
-            stdout: [
-              for (final (index, prefix) in chats.keys.indexed)
-                _listedFileLine(metaPath(prefix), mtime: 1787302132 - index),
-            ].join('\n'),
-          );
+          return [
+            for (final (index, prefix) in chats.keys.indexed)
+              _listedFileLine(metaPath(prefix), mtime: 1787302132 - index),
+          ].join('\n');
         }
         if (command.contains('prompt_history.json')) {
           final head = base64Encode(utf8.encode('[\n'));
           String tail(List<String> prompts) => base64Encode(
             utf8.encode(const JsonEncoder.withIndent('  ').convert(prompts)),
           );
-          return _buildExecSession(
-            stdout: [
-              for (final MapEntry(key: prefix, value: (_, prompts))
-                  in chats.entries)
-                if (command.contains(promptPath(prefix)))
-                  '${promptPath(prefix)}\x1f$head\x1f${tail(prompts)}\n',
-            ].join(),
-          );
+          return [
+            for (final MapEntry(key: prefix, value: (_, prompts))
+                in chats.entries)
+              if (command.contains(promptPath(prefix)))
+                '${promptPath(prefix)}\x1f$head\x1f${tail(prompts)}\n',
+          ].join();
         }
         if (command.contains('meta.json')) {
-          return _buildExecSession(
-            stdout: [
-              for (final MapEntry(key: prefix, value: (title, _))
-                  in chats.entries)
-                _remoteSnapshotLine(
-                  metaPath(prefix),
-                  jsonEncode({
-                    'schemaVersion': 1,
-                    'createdAtMs': 1787302131000,
-                    'hasConversation': true,
-                    'title': ?title,
-                    'cwd': folder,
-                  }),
-                ),
-            ].join(),
-          );
+          return [
+            for (final MapEntry(key: prefix, value: (title, _))
+                in chats.entries)
+              _remoteSnapshotLine(
+                metaPath(prefix),
+                jsonEncode({
+                  'schemaVersion': 1,
+                  'createdAtMs': 1787302131000,
+                  'hasConversation': true,
+                  'title': ?title,
+                  'cwd': folder,
+                }),
+              ),
+          ].join();
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: folder,
-            toolName: 'Cursor Agent',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: folder,
+        toolName: 'Cursor Agent',
+      );
 
       expect(
         {
@@ -4119,50 +3803,36 @@ branch refs/heads/main
     });
 
     test('Cursor reads the prompt history tail on Windows hosts', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final harness = _DiscoveryHarness(windows: true);
       const chatDirectory =
           'C:/Users/demo/.cursor/chats/workspace/'
           '77777777-7777-4777-8777-777777777777';
       const metaPath = '$chatDirectory/meta.json';
       const promptPath = '$chatDirectory/prompt_history.json';
       final snapshotScripts = <String>[];
-      _stubDecodedDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains('[char]0x1f')) {
           snapshotScripts.add(command);
           if (command.contains(promptPath)) {
-            return _buildExecSession(
-              stdout:
-                  '$promptPath\x1f${base64Encode(utf8.encode('[\n'))}'
-                  '\x1f${base64Encode(utf8.encode('  "Port the installer",\n'
-                  '  "/model gpt-5"\n]'))}\n',
-            );
+            return '$promptPath\x1f${base64Encode(utf8.encode('[\n'))}'
+                '\x1f${base64Encode(utf8.encode('  "Port the installer",\n'
+                '  "/model gpt-5"\n]'))}\n';
           }
           if (command.contains(metaPath)) {
-            return _buildExecSession(
-              stdout: _remoteSnapshotLine(
-                metaPath,
-                '{"schemaVersion":1,"createdAtMs":1787302131000,'
-                '"hasConversation":true,"cwd":"C:/Users/demo/project"}',
-              ),
+            return _remoteSnapshotLine(
+              metaPath,
+              '{"schemaVersion":1,"createdAtMs":1787302131000,'
+              '"hasConversation":true,"cwd":"C:/Users/demo/project"}',
             );
           }
         }
         if (command.contains('.cursor')) {
-          return _buildExecSession(
-            stdout: _listedFileLine(metaPath, mtime: 1787302132),
-          );
+          return _listedFileLine(metaPath, mtime: 1787302132);
         }
-        return _buildExecSession();
-      });
+        return null;
+      }, decodePowerShell: true);
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Cursor Agent',
-          )
-          .last;
+      final result = await harness.discover(toolName: 'Cursor Agent');
 
       expect(result.sessions.single.summary, 'Port the installer');
       final promptScript = snapshotScripts.singleWhere(
@@ -4173,9 +3843,7 @@ branch refs/heads/main
     });
 
     test('Cursor names many untitled chats on Windows within cmd.exe limits', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final harness = _DiscoveryHarness(windows: true);
       const workspace =
           'C:/Users/firstname.lastname/.cursor/chats/'
           '0123456789abcdef0123456789abcdef';
@@ -4183,43 +3851,34 @@ branch refs/heads/main
           '$workspace/${'$index'.padLeft(8, '0')}-1111-4222-8333-444455556666';
       final chats = List.generate(24, chatDirectory);
       final commandLengths = <int>[];
-      _stubDiscoveryExec(client, (rawCommand) async {
+      harness.stubStdout((rawCommand) {
         commandLengths.add(rawCommand.length);
         final command = decodeEncodedPowerShell(rawCommand);
         if (command.contains('[char]0x1f')) {
-          return _buildExecSession(
-            stdout: [
-              for (final (index, chat) in chats.indexed)
-                if (command.contains("'$chat/prompt_history.json'"))
-                  '$chat/prompt_history.json'
-                      '\x1f${base64Encode(utf8.encode('[\n'))}'
-                      '\x1f${base64Encode(utf8.encode('  "Prompt $index"\n]'))}\n'
-                else if (command.contains("'$chat/meta.json'"))
-                  _remoteSnapshotLine(
-                    '$chat/meta.json',
-                    '{"schemaVersion":1,"createdAtMs":1787302131000,'
-                        '"hasConversation":true}',
-                  ),
-            ].join(),
-          );
+          return [
+            for (final (index, chat) in chats.indexed)
+              if (command.contains("'$chat/prompt_history.json'"))
+                '$chat/prompt_history.json'
+                    '\x1f${base64Encode(utf8.encode('[\n'))}'
+                    '\x1f${base64Encode(utf8.encode('  "Prompt $index"\n]'))}\n'
+              else if (command.contains("'$chat/meta.json'"))
+                _remoteSnapshotLine(
+                  '$chat/meta.json',
+                  '{"schemaVersion":1,"createdAtMs":1787302131000,'
+                      '"hasConversation":true}',
+                ),
+          ].join();
         }
         if (command.contains('.cursor')) {
-          return _buildExecSession(
-            stdout: [
-              for (final (index, chat) in chats.indexed)
-                _listedFileLine('$chat/meta.json', mtime: 1787302132 - index),
-            ].join('\n'),
-          );
+          return [
+            for (final (index, chat) in chats.indexed)
+              _listedFileLine('$chat/meta.json', mtime: 1787302132 - index),
+          ].join('\n');
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Cursor Agent',
-          )
-          .last;
+      final result = await harness.discover(toolName: 'Cursor Agent');
 
       expect(result.sessions, isNotEmpty);
       for (final info in result.sessions) {
@@ -4236,66 +3895,56 @@ branch refs/heads/main
       test(
         'Muse discovery reads fresh logs with indexTitle=$indexTitle',
         () async {
-          final client = MockSshClient();
+          final harness = _DiscoveryHarness();
           const id = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c9';
           const path = '/data/muse/sessions/2026/09/16/$id/session.jsonl';
-          final commands = <String>[];
-          _stubDiscoveryExec(client, (command) async {
-            commands.add(command);
+          harness.stubStdout((command) {
             if (command.contains('session-index.db')) {
-              return _buildExecSession(
-                stdout: indexTitle != null
-                    ? jsonEncode([
-                        {
-                          'session_id': id,
-                          'workspace_root': '/work/project',
-                          'title': indexTitle,
-                          'updated_at_us': 1700000000000000,
-                        },
-                      ])
-                    : '',
-              );
+              return indexTitle != null
+                  ? jsonEncode([
+                      {
+                        'session_id': id,
+                        'workspace_root': '/work/project',
+                        'title': indexTitle,
+                        'updated_at_us': 1700000000000000,
+                      },
+                    ])
+                  : '';
             }
             if (command.contains('-mindepth 5 -maxdepth 5')) {
-              return _buildExecSession(stdout: path);
+              return path;
             }
             if (command.contains(path)) {
-              return _buildExecSession(
-                stdout: _remoteSnapshotLine(
-                  path,
-                  [
-                    jsonEncode({
-                      'retained_frame': 'session_permission_transaction',
-                    }),
-                    jsonEncode({
-                      'payload_type': 'runtime.session.metadata',
-                      'stream': {'id': id},
-                      'payload': {
-                        'record': {'workspace_root': '/work/project'},
-                      },
-                    }),
-                    jsonEncode({
-                      'payload_type': 'runtime.user_intent.accepted',
-                      'payload': {
-                        'refill_blocks': [
-                          {'text': 'First prompt'},
-                        ],
-                      },
-                    }),
-                  ].join('\n'),
-                ),
+              return _remoteSnapshotLine(
+                path,
+                [
+                  jsonEncode({
+                    'retained_frame': 'session_permission_transaction',
+                  }),
+                  jsonEncode({
+                    'payload_type': 'runtime.session.metadata',
+                    'stream': {'id': id},
+                    'payload': {
+                      'record': {'workspace_root': '/work/project'},
+                    },
+                  }),
+                  jsonEncode({
+                    'payload_type': 'runtime.user_intent.accepted',
+                    'payload': {
+                      'refill_blocks': [
+                        {'text': 'First prompt'},
+                      ],
+                    },
+                  }),
+                ].join('\n'),
               );
             }
-            return _buildExecSession();
+            return null;
           });
-          final discovery = AgentSessionDiscoveryService();
-          final result = await discovery
-              .discoverSessionsStream(
-                _buildDiscoverySession(client),
-                toolName: 'Muse Code',
-                workingDirectory: '/work/project',
-              )
-              .last;
+          final result = await harness.discover(
+            toolName: 'Muse Code',
+            workingDirectory: '/work/project',
+          );
           expect(result.sessions, hasLength(1));
           expect(result.sessions.single.sessionId, id);
           expect(
@@ -4303,15 +3952,15 @@ branch refs/heads/main
             indexTitle == 'Renamed session' ? indexTitle : 'First prompt',
           );
           expect(
-            discovery.buildResumeCommand(result.sessions.single),
+            harness.service.buildResumeCommand(result.sessions.single),
             "cd '/work/project' && muse resume '$id'",
           );
           expect(
-            commands.any((c) => c.contains('sqlite3 -readonly -json')),
+            harness.commands.any((c) => c.contains('sqlite3 -readonly -json')),
             isTrue,
           );
           expect(
-            commands.any(
+            harness.commands.any(
               (c) => c.contains(r'${XDG_DATA_HOME:-$HOME/.local/share}'),
             ),
             isTrue,
@@ -4328,71 +3977,57 @@ branch refs/heads/main
         test(
           'Muse rejects copied log identities: windows=$windows indexed=$indexed',
           () async {
-            final client = MockSshClient();
-            if (windows) {
-              when(() => client.remoteVersion)
-                  .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-            }
+            final harness = _DiscoveryHarness(windows: windows);
             const originalId = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c9';
             const copiedId = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c0';
             final path = windows
                 ? 'C:/data/muse/sessions/2026/09/16/$copiedId/session.jsonl'
                 : '/data/muse/sessions/2026/09/16/$copiedId/session.jsonl';
-            _stubDiscoveryExec(client, (command) async {
+            harness.stubStdout((command) {
               final script = windows
                   ? decodeEncodedPowerShell(command)
                   : command;
               if (script.contains('session-index.db')) {
-                return _buildExecSession(
-                  stdout: indexed
-                      ? jsonEncode([
-                          {
-                            'session_id': originalId,
-                            'workspace_root': '/original/project',
-                            'title': 'Original session',
-                            'updated_at_us': 1700000000000000,
-                          },
-                        ])
-                      : '',
-                );
+                return indexed
+                    ? jsonEncode([
+                        {
+                          'session_id': originalId,
+                          'workspace_root': '/original/project',
+                          'title': 'Original session',
+                          'updated_at_us': 1700000000000000,
+                        },
+                      ])
+                    : '';
               }
               if (script.contains('Get-ChildItem') ||
                   script.contains('-mindepth 5 -maxdepth 5')) {
-                return _buildExecSession(stdout: path);
+                return path;
               }
               if (script.contains(path)) {
-                return _buildExecSession(
-                  stdout: _remoteSnapshotLine(
-                    path,
-                    [
-                      jsonEncode({
-                        'payload_type': 'runtime.session.metadata',
-                        'stream': {'id': originalId},
-                        'payload': {
-                          'record': {'workspace_root': '/copied/project'},
-                        },
-                      }),
-                      jsonEncode({
-                        'payload_type': 'runtime.user_intent.accepted',
-                        'payload': {
-                          'refill_blocks': [
-                            {'text': 'Copied prompt'},
-                          ],
-                        },
-                      }),
-                    ].join('\n'),
-                  ),
+                return _remoteSnapshotLine(
+                  path,
+                  [
+                    jsonEncode({
+                      'payload_type': 'runtime.session.metadata',
+                      'stream': {'id': originalId},
+                      'payload': {
+                        'record': {'workspace_root': '/copied/project'},
+                      },
+                    }),
+                    jsonEncode({
+                      'payload_type': 'runtime.user_intent.accepted',
+                      'payload': {
+                        'refill_blocks': [
+                          {'text': 'Copied prompt'},
+                        ],
+                      },
+                    }),
+                  ].join('\n'),
                 );
               }
-              return _buildExecSession();
+              return null;
             });
-            final discovery = AgentSessionDiscoveryService();
-            final result = await discovery
-                .discoverSessionsStream(
-                  _buildDiscoverySession(client),
-                  toolName: 'Muse Code',
-                )
-                .last;
+            final result = await harness.discover(toolName: 'Muse Code');
             if (indexed) {
               expect(result.sessions, hasLength(1));
               expect(result.sessions.single.sessionId, originalId);
@@ -4402,7 +4037,7 @@ branch refs/heads/main
               );
               expect(result.sessions.single.summary, 'Original session');
               expect(
-                discovery.buildResumeCommand(result.sessions.single),
+                harness.service.buildResumeCommand(result.sessions.single),
                 "cd '/original/project' && muse resume '$originalId'",
               );
             } else {
@@ -4414,48 +4049,41 @@ branch refs/heads/main
     }
 
     test('Muse Windows discovery reads root logs under XDG_DATA_HOME', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final harness = _DiscoveryHarness(windows: true);
       const id = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c9';
       const path = 'C:/custom data/muse/sessions/2026/09/16/$id/session.jsonl';
       final scripts = <String>[];
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         final script = decodeEncodedPowerShell(command);
         scripts.add(script);
         if (script.contains('Get-ChildItem')) {
-          return _buildExecSession(stdout: path);
+          return path;
         }
         if (script.contains(path)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(
-              path,
-              '${jsonEncode({
-                'payload_type': 'runtime.session.metadata',
-                'stream': {'id': id},
-                'payload': {
-                  'record': {'workspace_root': r'C:\work\project'},
-                },
-              })}\n${jsonEncode({
-                'payload_type': 'runtime.user_intent.accepted',
-                'payload': {
-                  'refill_blocks': [
-                    {'text': 'Resume Windows work'},
-                  ],
-                },
-              })}',
-            ),
+          return _remoteSnapshotLine(
+            path,
+            '${jsonEncode({
+              'payload_type': 'runtime.session.metadata',
+              'stream': {'id': id},
+              'payload': {
+                'record': {'workspace_root': r'C:\work\project'},
+              },
+            })}\n${jsonEncode({
+              'payload_type': 'runtime.user_intent.accepted',
+              'payload': {
+                'refill_blocks': [
+                  {'text': 'Resume Windows work'},
+                ],
+              },
+            })}',
           );
         }
-        return _buildExecSession();
+        return null;
       });
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Muse Code',
-            workingDirectory: r'C:\work\project',
-          )
-          .last;
+      final result = await harness.discover(
+        toolName: 'Muse Code',
+        workingDirectory: r'C:\work\project',
+      );
       expect(result.sessions, hasLength(1), reason: scripts.join('\n'));
       expect(result.sessions.single.sessionId, id);
       expect(result.sessions.single.workingDirectory, r'C:\work\project');
@@ -4480,32 +4108,20 @@ branch refs/heads/main
     });
 
     test('Grok Build discovery resolves resumable summary metadata', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
       const summaryPath =
           '/Users/demo/.grok/sessions/%2FUsers%2Fdepoll%2FCode%2Fflutty/'
           '019f6cb5-f7e4-7bc1-bb25-9985af59619e/summary.json';
       const sessionId = '019f6cb5-f7e4-7bc1-bb25-9985af59619e';
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD a
-
-worktree /Users/depoll/worktrees/feature
-HEAD b
-''',
-          );
-        }
-        if (command.contains('GROK_SESSIONS_ROOT')) {
-          return _buildExecSession(stdout: summaryPath);
-        }
-        if (command.contains(summaryPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(summaryPath, '''
+      final harness = _DiscoveryHarness()
+        ..stubWorktreeAndAcp(
+          extraWorktrees: const ['/Users/depoll/worktrees/feature'],
+          onCommand: (command) {
+            if (command.contains('GROK_SESSIONS_ROOT')) {
+              return _buildExecSession(stdout: summaryPath);
+            }
+            if (command.contains(summaryPath)) {
+              return _buildExecSession(
+                stdout: _remoteSnapshotLine(summaryPath, '''
 {
   "info": {"id": "$sessionId", "cwd": "/Users/depoll/Code/flutty"},
   "session_summary": "Initial Grok task",
@@ -4517,20 +4133,16 @@ HEAD b
   "num_messages": 12
 }
 '''),
-          );
-        }
-        return _buildExecSession();
-      });
+              );
+            }
+            return null;
+          },
+        );
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'Grok Build',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/flutty',
+        toolName: 'Grok Build',
+      );
 
       expect(result.sessions, hasLength(1));
       final info = result.sessions.single;
@@ -4539,56 +4151,47 @@ HEAD b
       expect(info.summary, 'Add Grok Build support');
       expect(info.workingDirectory, '/Users/depoll/Code/flutty');
       expect(info.lastActive, DateTime.parse('2026-08-14T20:04:00Z'));
-      final listCommand = commands.firstWhere(
+      final listCommand = harness.commands.firstWhere(
         (command) => command.contains('GROK_SESSIONS_ROOT'),
       );
       expect(listCommand, contains('%2FUsers%2Fdepoll%2FCode%2Fflutty'));
       expect(listCommand, contains('%2FUsers%2Fdepoll%2Fworktrees%2Ffeature'));
       expect(
-        discovery.buildResumeCommand(info),
+        harness.service.buildResumeCommand(info),
         "cd '/Users/depoll/Code/flutty' && grok --resume '$sessionId'",
       );
       expect(
-        discovery.buildResumeCommand(info, startInYoloMode: true),
+        harness.service.buildResumeCommand(info, startInYoloMode: true),
         "cd '/Users/depoll/Code/flutty' && grok --yolo --resume '$sessionId'",
       );
     });
 
     test('Grok Build falls back to an unscoped listing', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const summaryPath =
           '/Users/demo/.grok/sessions/%2FUsers%2Fdepoll%2FCode%2Fother/'
           '019f6cb5-f7e4-7bc1-bb25-9985af59619e/summary.json';
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
+      harness.stubStdout((command) {
         if (command.contains('GROK_SESSIONS_ROOT')) {
-          return _buildExecSession(
-            stdout: command.contains('%2FUsers%2Fdepoll%2FCode%2Fflutty')
-                ? ''
-                : summaryPath,
-          );
+          return command.contains('%2FUsers%2Fdepoll%2FCode%2Fflutty')
+              ? ''
+              : summaryPath;
         }
         if (command.contains(summaryPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(summaryPath, '''
+          return _remoteSnapshotLine(summaryPath, '''
 {"info": {"id": "019f6cb5-f7e4-7bc1-bb25-9985af59619e"}, "generated_title": "Other project work"}
-'''),
-          );
+''');
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'Grok Build',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/flutty',
+        toolName: 'Grok Build',
+      );
 
       expect(result.sessions.single.summary, 'Other project work');
-      final listings = commands
+      final listings = harness.commands
           .where((command) => command.contains('GROK_SESSIONS_ROOT'))
           .toList(growable: false);
       expect(listings, hasLength(2));
@@ -4599,40 +4202,31 @@ HEAD b
     test(
       'Grok Build Windows discovery lets GROK_HOME override default',
       () async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-
+        final harness = _DiscoveryHarness(windows: true);
         const summaryPath =
             'C:/grok-home/sessions/C%3A%5Cwork%5Crepo/win-session/summary.json';
         final issuedScripts = <String>[];
-        _stubDiscoveryExec(client, (command) async {
+        harness.stubStdout((command) {
           final script = decodeEncodedPowerShell(command);
           issuedScripts.add(script);
           if (script.contains('[char]0x1f') && script.contains(summaryPath)) {
-            return _buildExecSession(
-              stdout: _remoteSnapshotLine(summaryPath, r'''
+            return _remoteSnapshotLine(summaryPath, r'''
 {
   "info": {"id": "win-session", "cwd": "C:\\work\\repo"},
   "generated_title": "Resume from custom Grok home",
   "last_active_at": "2026-08-14T20:04:00Z"
 }
-'''),
-            );
+''');
           }
           if (script.contains('Get-ChildItem') &&
               script.contains(r'$env:GROK_HOME') &&
               script.contains("'summary.json'")) {
-            return _buildExecSession(stdout: '$summaryPath\n');
+            return '$summaryPath\n';
           }
-          return _buildExecSession();
+          return null;
         });
 
-        final discovery = AgentSessionDiscoveryService();
-        final session = _buildDiscoverySession(client);
-        final result = await discovery
-            .discoverSessionsStream(session, toolName: 'Grok Build')
-            .last;
+        final result = await harness.discover(toolName: 'Grok Build');
 
         expect(
           result.sessions,
@@ -4660,37 +4254,28 @@ HEAD b
     );
 
     test('Pi discovery resolves session header id and cwd', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const sessionPath =
           '/Users/demo/.pi/agent/sessions/--Users-depoll-Code-flutty--/'
           '2026-04-12T21-07-44-781Z_01JYX7ABCD.jsonl';
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
+      harness.stubStdout((command) {
         if (command.contains(r'$HEAD_BIN -n 1 "$path"') &&
             command.contains(sessionPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(sessionPath, '''
+          return _remoteSnapshotLine(sessionPath, '''
 {"type":"session","version":3,"id":"01JYX7ABCD","timestamp":"2026-04-12T21:07:44.781Z","cwd":"/Users/depoll/Code/flutty"}
 {"type":"message","message":{"role":"user","content":"Fix the tmux navigator crash"}}
-'''),
-          );
+''');
         }
         if (command.contains('--Users-depoll-Code-flutty--')) {
-          return _buildExecSession(stdout: sessionPath);
+          return sessionPath;
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'Pi',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/flutty',
+        toolName: 'Pi',
+      );
 
       expect(result.sessions, hasLength(1));
       final info = result.sessions.single;
@@ -4699,7 +4284,7 @@ HEAD b
       expect(info.summary, 'Pi session 01JYX7ABCD');
       expect(info.workingDirectory, '/Users/depoll/Code/flutty');
       expect(
-        commands,
+        harness.commands,
         contains(
           allOf(
             contains(r'{ find "$HOME"/.pi/agent/sessions/'),
@@ -4708,10 +4293,10 @@ HEAD b
           ),
         ),
       );
-      expect(commands, contains(contains(r'$HEAD_BIN -n 1 "$path"')));
-      expect(commands, contains(contains('git -C')));
+      expect(harness.commands, contains(contains(r'$HEAD_BIN -n 1 "$path"')));
+      expect(harness.commands, contains(contains('git -C')));
       expect(
-        discovery.buildResumeCommand(info),
+        harness.service.buildResumeCommand(info),
         "cd '/Users/depoll/Code/flutty' && pi --session '01JYX7ABCD'",
       );
     });
@@ -4847,34 +4432,28 @@ HEAD b
     });
 
     test('Pi discovery keeps a scoped header-only session resumable', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const sessionPath =
           '/Users/demo/.pi/agent/sessions/--Users-depoll-Code-flutty--/'
           '2026-04-12T21-07-44-781Z_01JYX7HEADER.jsonl';
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains(r'$HEAD_BIN -n 1 "$path"') &&
             command.contains(sessionPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(sessionPath, '''
+          return _remoteSnapshotLine(sessionPath, '''
 {"type":"session","version":3,"id":"01JYX7HEADER","timestamp":"2026-04-12T21:07:44.781Z","cwd":"/Users/depoll/Code/flutty"}
 {"type":"model_change","modelId":"example"}
-'''),
-          );
+''');
         }
         if (command.contains('--Users-depoll-Code-flutty--')) {
-          return _buildExecSession(stdout: sessionPath);
+          return sessionPath;
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final discovery = AgentSessionDiscoveryService();
-      final result = await discovery
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'Pi',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/flutty',
+        toolName: 'Pi',
+      );
 
       expect(result.sessions, hasLength(1));
       expect(result.sessions.single.sessionId, '01JYX7HEADER');
@@ -4882,30 +4461,27 @@ HEAD b
     });
 
     test('Pi provider preview reads the exact pane cwd bucket', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const projectPath =
           '/Users/demo/.pi/agent/sessions/--Users-depoll-Code-flutty--/'
           '2026-04-12T21-07-44-781Z_01JYX7ABCD.jsonl';
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains(r'$HEAD_BIN -n 1 "$path"') &&
             command.contains(projectPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(projectPath, '''
+          return _remoteSnapshotLine(projectPath, '''
 {"type":"session","version":3,"id":"01JYX7ABCD","timestamp":"2026-04-12T21:07:44.781Z","cwd":"/Users/depoll/Code/flutty"}
 {"type":"message","message":{"role":"user","content":"Scoped Pi session"}}
-'''),
-          );
+''');
         }
         if (command.contains('--Users-depoll-Code-flutty--')) {
-          return _buildExecSession(stdout: projectPath);
+          return projectPath;
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final discovery = AgentSessionDiscoveryService();
-      final snapshots = await discovery
+      final snapshots = await harness.service
           .discoverSessionsStream(
-            _buildDiscoverySession(client),
+            harness.session,
             workingDirectory: '/Users/depoll/Code/flutty',
             maxPerTool: 1,
           )
@@ -4921,59 +4497,46 @@ HEAD b
     });
 
     test('Pi discovery follows explicit Git worktree buckets', () async {
-      final client = MockSshClient();
       const mainPath =
           '/Users/demo/.pi/agent/sessions/--Users-depoll-Code-MonkeySSH--/'
           '2026-04-12T21-07-44-781Z_MAIN.jsonl';
       const worktreePath =
           '/Users/demo/.pi/agent/sessions/--Users-depoll-worktrees-feature--/'
           '2026-04-12T22-07-44-781Z_WORKTREE.jsonl';
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
-root=/Users/depoll/Code/MonkeySSH
-worktree /Users/depoll/Code/MonkeySSH
-HEAD a
-
-worktree /Users/depoll/worktrees/feature
-HEAD b
-''',
-          );
-        }
-        if (command.contains(r'$HEAD_BIN -n 1 "$path"')) {
-          return _buildExecSession(
-            stdout:
-                _remoteSnapshotLine(mainPath, '''
+      final harness = _DiscoveryHarness()
+        ..stubWorktreeAndAcp(
+          worktreeRoot: '/Users/depoll/Code/MonkeySSH',
+          extraWorktrees: const ['/Users/depoll/worktrees/feature'],
+          onCommand: (command) {
+            if (command.contains(r'$HEAD_BIN -n 1 "$path"')) {
+              return _buildExecSession(
+                stdout:
+                    _remoteSnapshotLine(mainPath, '''
 {"type":"session","id":"MAIN","timestamp":"2026-04-12T21:07:44.781Z","cwd":"/Users/depoll/Code/MonkeySSH"}
 ''') +
-                _remoteSnapshotLine(worktreePath, '''
+                    _remoteSnapshotLine(worktreePath, '''
 {"type":"session","id":"WORKTREE","timestamp":"2026-04-12T22:07:44.781Z","cwd":"/Users/depoll/worktrees/feature"}
 '''),
-          );
-        }
-        if (command.contains('--Users-depoll-Code-MonkeySSH--') &&
-            command.contains('--Users-depoll-worktrees-feature--')) {
-          return _buildExecSession(stdout: '$worktreePath\n$mainPath');
-        }
-        return _buildExecSession();
-      });
+              );
+            }
+            if (command.contains('--Users-depoll-Code-MonkeySSH--') &&
+                command.contains('--Users-depoll-worktrees-feature--')) {
+              return _buildExecSession(stdout: '$worktreePath\n$mainPath');
+            }
+            return null;
+          },
+        );
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/depoll/Code/MonkeySSH',
-            toolName: 'Pi',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/depoll/Code/MonkeySSH',
+        toolName: 'Pi',
+      );
 
       expect(
         result.sessions.map((session) => session.sessionId),
         containsAll(<String>['MAIN', 'WORKTREE']),
       );
-      final listCommand = commands.firstWhere(
+      final listCommand = harness.commands.firstWhere(
         (command) => command.contains('-maxdepth 1'),
       );
       expect(listCommand, contains('--Users-depoll-Code-MonkeySSH--'));
@@ -4984,63 +4547,48 @@ HEAD b
     test(
       'OpenCode re-queries SQLite unscoped before spawning the CLI',
       () async {
-        final client = MockSshClient();
-        final commands = <String>[];
-        _stubDiscoveryExec(client, (command) async {
-          commands.add(command);
-          if (command.contains('opencode.db')) {
-            return _buildExecSession(
-              stdout: command.contains('/Users/depoll/Code/flutty')
+        final harness = _DiscoveryHarness()
+          ..stubStdout((command) {
+            if (command.contains('opencode.db')) {
+              return command.contains('/Users/depoll/Code/flutty')
                   ? ''
-                  : 'session-1\x1fElsewhere\x1f\x1f1770000000\n',
-            );
-          }
-          return _buildExecSession();
-        });
+                  : 'session-1\x1fElsewhere\x1f\x1f1770000000\n';
+            }
+            return null;
+          });
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              workingDirectory: '/Users/depoll/Code/flutty',
-              toolName: 'OpenCode',
-            )
-            .last;
+        final result = await harness.discover(
+          workingDirectory: '/Users/depoll/Code/flutty',
+          toolName: 'OpenCode',
+        );
 
         expect(result.sessions.single.sessionId, 'session-1');
         expect(
-          commands.where((command) => command.contains('opencode.db')),
+          harness.commands.where((command) => command.contains('opencode.db')),
           hasLength(2),
         );
         expect(
-          commands.where((command) => command.contains('session list')),
+          harness.commands.where((command) => command.contains('session list')),
           isEmpty,
         );
       },
     );
 
     test('Hermes discovery reads the state database', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('state.db')) {
-          return _buildExecSession(
-            stdout: <String>[
+      final harness = _DiscoveryHarness()
+        ..stubStdout((command) {
+          if (command.contains('state.db')) {
+            return <String>[
               '20250305_091523_a1b2c3',
               'Refactor auth',
               '/Users/depoll/Code/flutty',
               '1783405351',
-            ].join('\x1f'),
-          );
-        }
-        return _buildExecSession();
-      });
+            ].join('\x1f');
+          }
+          return null;
+        });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(session, toolName: 'Hermes')
-          .last;
+      final result = await harness.discover(toolName: 'Hermes');
 
       expect(result.sessions, hasLength(1));
       final info = result.sessions.single;
@@ -5049,14 +4597,14 @@ HEAD b
       expect(info.summary, 'Refactor auth');
       expect(info.workingDirectory, '/Users/depoll/Code/flutty');
       expect(
-        discovery.buildResumeCommand(info),
+        harness.service.buildResumeCommand(info),
         "cd '/Users/depoll/Code/flutty' && "
         "hermes --resume '20250305_091523_a1b2c3'",
       );
       // Gateway chats from messaging platforms must stay out of the picker,
       // and HERMES_HOME must be honoured when set. The SQL is shell-quoted,
       // so assert on tokens that survive escaping.
-      final query = commands.firstWhere((c) => c.contains('state.db'));
+      final query = harness.commands.firstWhere((c) => c.contains('state.db'));
       expect(query, contains('source IN ('));
       expect(query, contains('cli'));
       expect(query, contains('tui'));
@@ -5248,96 +4796,73 @@ HEAD b
     }, skip: Platform.isWindows);
 
     test('toolName limits discovery to the requested provider', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('session list --format json')) {
-          return _buildExecSession(
-            stdout: '[{"id":"session-1","title":"OpenCode only","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]',
-          );
-        }
-        if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
-          return _buildExecSession(stdout: '/tmp/rollout-should-not-run.jsonl');
-        }
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness()
+        ..stubStdout((command) {
+          if (command.contains('session list --format json')) {
+            return '[{"id":"session-1","title":"OpenCode only","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]';
+          }
+          if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
+            return '/tmp/rollout-should-not-run.jsonl';
+          }
+          return null;
+        });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(session, toolName: 'OpenCode')
-          .last;
+      final result = await harness.discover(toolName: 'OpenCode');
 
       expect(result.sessions.map((session) => session.toolName), ['OpenCode']);
       expect(result.sessions.map((session) => session.sessionId), [
         'session-1',
       ]);
       expect(
-        commands.where(
+        harness.commands.where(
           (command) => command.contains('session list --format json'),
         ),
         hasLength(1),
       );
       expect(
-        commands.where(
+        harness.commands.where(
           (command) => command.contains(r'find "$CODEX_ROOT/sessions"'),
         ),
         isEmpty,
       );
     });
 
-    test(
-      'prefetchSessions warms the cache for the next visible load',
-      () async {
-        final client = MockSshClient();
-        final commands = <String>[];
-        _stubDiscoveryExec(client, (command) async {
-          commands.add(command);
+    test('prefetchSessions warms the cache for the next visible load', () async {
+      final harness = _DiscoveryHarness()
+        ..stubStdout((command) {
           if (command.contains('session list --format json')) {
-            return _buildExecSession(
-              stdout: '[{"id":"session-1","title":"Prefetched result","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]',
-            );
+            return '[{"id":"session-1","title":"Prefetched result","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]';
           }
-          return _buildExecSession();
+          return null;
         });
 
-        final discovery = AgentSessionDiscoveryService();
-        final session = _buildDiscoverySession(client);
+      await harness.service.prefetchSessions(harness.session, maxPerTool: 6);
+      final commandCountAfterPrefetch = harness.commands.length;
+      final result = await harness.service
+          .discoverSessionsStream(harness.session)
+          .first;
 
-        await discovery.prefetchSessions(session, maxPerTool: 6);
-        final commandCountAfterPrefetch = commands.length;
-        final result = await discovery.discoverSessionsStream(session).first;
-
-        expect(result.sessions.map((session) => session.sessionId), [
-          'session-1',
-        ]);
-        expect(commands.length, commandCountAfterPrefetch);
-      },
-    );
+      expect(result.sessions.map((session) => session.sessionId), [
+        'session-1',
+      ]);
+      expect(harness.commands.length, commandCountAfterPrefetch);
+    });
 
     test('reuses fresh results for repeated loads in the same scope', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('session list --format json')) {
-          return _buildExecSession(
-            stdout: '[{"id":"session-1","title":"Cache result","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]',
-          );
-        }
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness()
+        ..stubStdout((command) {
+          if (command.contains('session list --format json')) {
+            return '[{"id":"session-1","title":"Cache result","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]';
+          }
+          return null;
+        });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final firstResults = await discovery
-          .discoverSessionsStream(session)
+      final firstResults = await harness.service
+          .discoverSessionsStream(harness.session)
           .toList();
-      final firstCommandCount = commands.length;
-      final secondResults = await discovery
-          .discoverSessionsStream(session)
+      final firstCommandCount = harness.commands.length;
+      final secondResults = await harness.service
+          .discoverSessionsStream(harness.session)
           .toList();
 
       expect(firstResults, isNotEmpty);
@@ -5349,7 +4874,7 @@ HEAD b
         secondResults.single.sessions.map((session) => session.sessionId),
         ['session-1'],
       );
-      expect(commands.length, firstCommandCount);
+      expect(harness.commands.length, firstCommandCount);
     });
 
     test(
@@ -5455,42 +4980,36 @@ HEAD b
     );
 
     test('invalidated discoveries cannot republish stale snapshots', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       final oldProbeStarted = Completer<void>();
       final finishOldProbe = Completer<void>();
       var probes = 0;
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) async {
         if (command.contains('session list --format json')) {
           final probe = ++probes;
           if (probe == 1) {
             oldProbeStarted.complete();
             await finishOldProbe.future;
           }
-          return _buildExecSession(
-            stdout: jsonEncode([
-              {
-                'id': 'session-$probe',
-                'title': 'Discovery result',
-                'directory': '/project',
-                'updated': '2026-04-21T20:00:00.000Z',
-              },
-            ]),
-          );
+          return jsonEncode([
+            {
+              'id': 'session-$probe',
+              'title': 'Discovery result',
+              'directory': '/project',
+              'updated': '2026-04-21T20:00:00.000Z',
+            },
+          ]);
         }
-        return _buildExecSession();
+        return null;
       });
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final oldLoad = discovery
-          .discoverSessionsStream(session, toolName: 'OpenCode')
-          .last;
+      final oldLoad = harness.discover(toolName: 'OpenCode');
       await oldProbeStarted.future;
-      discovery.invalidateSession(session);
+      harness.service.invalidateSession(harness.session);
       finishOldProbe.complete();
       expect((await oldLoad).sessions.single.sessionId, 'session-1');
 
-      final refreshed = await discovery
-          .discoverSessionsStream(session, toolName: 'OpenCode')
+      final refreshed = await harness.service
+          .discoverSessionsStream(harness.session, toolName: 'OpenCode')
           .toList();
 
       expect(probes, 2);
@@ -5504,40 +5023,25 @@ HEAD b
     test(
       'reuses related worktree lookups across max-per-tool refreshes',
       () async {
-        final client = MockSshClient();
-        final commands = <String>[];
-        _stubDiscoveryExec(client, (command) async {
-          commands.add(command);
-          if (command.contains('worktree list --porcelain')) {
-            return _buildExecSession(
-              stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-            );
-          }
-          if (command.contains('session list --format json')) {
-            return _buildExecSession(
-              stdout: '[{"id":"session-1","title":"Scoped cache result","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]',
-            );
-          }
-          return _buildExecSession();
-        });
+        final harness = _DiscoveryHarness()
+          ..stubWorktreeAndAcp(
+            onCommand: (command) =>
+                command.contains('session list --format json')
+                ? _buildExecSession(
+                    stdout: '[{"id":"session-1","title":"Scoped cache result","directory":"/Users/depoll/Code/flutty","updated":"2026-04-21T20:00:00.000Z"}]',
+                  )
+                : null,
+          );
 
-        final discovery = AgentSessionDiscoveryService();
-        final session = _buildDiscoverySession(client);
-
-        final firstResults = await discovery
+        final firstResults = await harness.service
             .discoverSessionsStream(
-              session,
+              harness.session,
               workingDirectory: '/Users/depoll/Code/flutty',
             )
             .toList();
-        final secondResults = await discovery
+        final secondResults = await harness.service
             .discoverSessionsStream(
-              session,
+              harness.session,
               workingDirectory: '/Users/depoll/Code/flutty',
               maxPerTool: 24,
             )
@@ -5551,13 +5055,13 @@ branch refs/heads/main
           ['session-1'],
         );
         expect(
-          commands.where(
+          harness.commands.where(
             (command) => command.contains('worktree list --porcelain'),
           ),
           hasLength(1),
         );
         expect(
-          commands.where(
+          harness.commands.where(
             (command) => command.contains('session list --format json'),
           ),
           hasLength(2),
@@ -5571,35 +5075,27 @@ branch refs/heads/main
     bool isSnapshot(String command) => command.contains('SEP=');
 
     test('sources the login profile once and reuses what it set', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (isEnvironmentCapture(command)) {
-          return _buildExecSession(
-            stdout: _capturedEnvironment({
+      final harness = _DiscoveryHarness()
+        ..stubStdout((command) {
+          if (isEnvironmentCapture(command)) {
+            return _capturedEnvironment({
               'PATH': '/opt/tools/bin:/usr/bin',
               'HERMES_HOME': '/data/hermes',
-            }),
-          );
-        }
-        return _buildExecSession();
-      });
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
+            });
+          }
+          return null;
+        });
 
-      await discovery.discoverSessionsStream(session, toolName: 'Hermes').last;
-      await discovery
-          .discoverSessionsStream(session, toolName: 'Grok Build')
-          .last;
+      await harness.discover(toolName: 'Hermes');
+      await harness.discover(toolName: 'Grok Build');
 
-      final captures = commands.where(isEnvironmentCapture).toList();
+      final captures = harness.commands.where(isEnvironmentCapture).toList();
       expect(captures, hasLength(1));
       expect(captures.single, contains('. ~/.zshrc'));
       const exports =
           "export PATH='/opt/tools/bin:/usr/bin'; "
           "export HERMES_HOME='/data/hermes'; ";
-      final queries = commands
+      final queries = harness.commands
           .where((c) => c.contains('state.db') || c.contains('summary.json'))
           .toList();
       expect(queries, hasLength(2));
@@ -5609,9 +5105,9 @@ branch refs/heads/main
       }
 
       // An agent install changes PATH: invalidation captures it again.
-      discovery.invalidateSession(session);
-      await discovery.discoverSessionsStream(session, toolName: 'Hermes').last;
-      expect(commands.where(isEnvironmentCapture), hasLength(2));
+      harness.service.invalidateSession(harness.session);
+      await harness.discover(toolName: 'Hermes');
+      expect(harness.commands.where(isEnvironmentCapture), hasLength(2));
     });
 
     test(
@@ -5712,95 +5208,53 @@ branch refs/heads/main
     test(
       'reads of fixed paths and the git probe never wait for the profile',
       () async {
-        final client = MockSshClient();
-        final commands = <String>[];
-        _stubDiscoveryExec(client, (command) async {
-          commands.add(command);
-          return _buildExecSession();
-        });
+        final harness = _DiscoveryHarness()..stubEmpty();
 
         for (final toolName in ['Claude Code', 'Cursor Agent']) {
-          await AgentSessionDiscoveryService()
-              .discoverSessionsStream(
-                _buildDiscoverySession(client),
-                workingDirectory: '/repo',
-                toolName: toolName,
-              )
-              .last;
+          await harness.discover(workingDirectory: '/repo', toolName: toolName);
         }
 
-        expect(commands, anyElement(contains('worktree list --porcelain')));
-        expect(commands, anyElement(contains('.claude/history.jsonl')));
-        expect(commands, isNot(anyElement(contains('. ~/.zshrc'))));
-        expect(commands.where(isEnvironmentCapture), isEmpty);
+        expect(
+          harness.commands,
+          anyElement(contains('worktree list --porcelain')),
+        );
+        expect(harness.commands, anyElement(contains('.claude/history.jsonl')));
+        expect(harness.commands, isNot(anyElement(contains('. ~/.zshrc'))));
+        expect(harness.commands.where(isEnvironmentCapture), isEmpty);
       },
     );
 
     test('the control channel captures the login environment once', () async {
-      final client = MockSshClient();
-      final backendService = _MockTerminalConnectionBackendService();
-      final backend = _MockTerminalConnectionBackend();
-      final commands = <String>[];
-      final session = _buildDiscoverySession(client)
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = 'dev';
-      when(() => backendService.resolve(session)).thenReturn(backend);
-      when(() => backend.capabilities).thenReturn(
-        const TerminalBackendCapabilities(
-          clientCommandsUseControlChannel: true,
-        ),
-      );
-      when(
-        () => backend.runClientCommand(any(), priority: any(named: 'priority')),
-      ).thenAnswer((invocation) async {
-        final command = invocation.positionalArguments.first as String;
-        commands.add(command);
-        return TerminalClientCommandResult(
-          output: _markedDiscoveryOutput(
-            isEnvironmentCapture(command)
-                ? _capturedEnvironment({'PATH': '/opt/tools/bin:/usr/bin'})
-                : '',
-          ),
-          exitCode: 0,
-        );
-      });
-      final discovery = AgentSessionDiscoveryService(
-        terminalBackendService: backendService,
+      final harness = _createControlChannelHarness(
+        onCommand: (command) => isEnvironmentCapture(command)
+            ? _capturedEnvironment({'PATH': '/opt/tools/bin:/usr/bin'})
+            : '',
       );
 
       // Every tool at once: the commands that need the profile share one
       // capture instead of sourcing it each.
-      await discovery.discoverSessionsStream(session).last;
+      await harness.discover();
 
-      expect(commands.where(isEnvironmentCapture), hasLength(1));
+      expect(harness.commands.where(isEnvironmentCapture), hasLength(1));
       expect(
-        commands.where((c) => c.contains('. ~/.zshrc')),
+        harness.commands.where((c) => c.contains('. ~/.zshrc')),
         hasLength(1),
         reason: 'only the capture sources the profile',
       );
       expect(
-        commands.firstWhere((c) => c.contains('state.db')),
+        harness.commands.firstWhere((c) => c.contains('state.db')),
         startsWith("{ export PATH='/opt/tools/bin:/usr/bin'; "),
       );
-      verifyNever(() => client.execute(any()));
+      verifyNever(() => harness.client.execute(any()));
     });
 
     test('a Windows remote is never asked for a POSIX environment', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness(windows: true)..stubEmpty();
 
-      await AgentSessionDiscoveryService()
-          .discoverSessionsStream(_buildDiscoverySession(client))
-          .last;
+      await harness.discover();
 
-      expect(commands, isNotEmpty);
-      expect(commands.where(isEnvironmentCapture), isEmpty);
+      expect(harness.commands, isNotEmpty);
+      expect(harness.commands.where(isEnvironmentCapture), isEmpty);
     });
 
     group('Claude', () {
@@ -5818,27 +5272,24 @@ branch refs/heads/main
           '${base64Encode(utf8.encode('{"customTitle":"$title"}\n'))}\n';
 
       test('lists the index rows before any transcript is read', () async {
-        final client = MockSshClient();
+        final harness = _DiscoveryHarness();
         final transcriptRead = Completer<void>();
-        _stubDiscoveryExec(client, (command) async {
+        harness.stubStdout((command) async {
           if (command.contains('.claude/history.jsonl')) {
-            return _buildExecSession(stdout: history);
+            return history;
           }
           if (command.contains('find ~/.claude/projects')) {
-            return _buildExecSession(stdout: _listedFileLine(transcriptPath));
+            return _listedFileLine(transcriptPath);
           }
           if (isSnapshot(command)) {
             await transcriptRead.future;
-            return _buildExecSession(stdout: snapshot('Renamed title'));
+            return snapshot('Renamed title');
           }
-          return _buildExecSession();
+          return null;
         });
         final results = <DiscoveredSessionsResult>[];
-        final done = AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              toolName: 'Claude Code',
-            )
+        final done = harness.service
+            .discoverSessionsStream(harness.session, toolName: 'Claude Code')
             .forEach(results.add);
 
         await pumpEventQueue();
@@ -5852,51 +5303,42 @@ branch refs/heads/main
       });
 
       test('searches only the transcripts of the sessions it lists', () async {
-        final client = MockSshClient();
-        final commands = <String>[];
+        final harness = _DiscoveryHarness();
         String id(int index) =>
             '00000000-0000-4000-8000-${index.toString().padLeft(12, '0')}';
-        _stubDiscoveryExec(client, (command) async {
-          commands.add(command);
+        harness.stubStdout((command) {
           if (command.contains('.claude/history.jsonl')) {
-            return _buildExecSession(
-              stdout: [
-                for (var index = 0; index < 60; index++)
-                  jsonEncode({
-                    'sessionId': id(index),
-                    'project': '/repo',
-                    'display': 'Prompt $index',
-                    'timestamp': 1780000000000 + index,
-                  }),
-              ].join('\n'),
-            );
+            return [
+              for (var index = 0; index < 60; index++)
+                jsonEncode({
+                  'sessionId': id(index),
+                  'project': '/repo',
+                  'display': 'Prompt $index',
+                  'timestamp': 1780000000000 + index,
+                }),
+            ].join('\n');
           }
           if (command.contains('find ~/.claude/projects')) {
-            return _buildExecSession(
-              stdout: [
-                for (var index = 0; index < 60; index++)
-                  if (command.contains(id(index)))
-                    _listedFileLine(
-                      '/Users/demo/.claude/projects/-repo/${id(index)}.jsonl',
-                    ),
-              ].join('\n'),
-            );
+            return [
+              for (var index = 0; index < 60; index++)
+                if (command.contains(id(index)))
+                  _listedFileLine(
+                    '/Users/demo/.claude/projects/-repo/${id(index)}.jsonl',
+                  ),
+            ].join('\n');
           }
-          return _buildExecSession();
+          return null;
         });
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              toolName: 'Claude Code',
-              maxPerTool: 30,
-            )
-            .last;
+        final result = await harness.discover(
+          toolName: 'Claude Code',
+          maxPerTool: 30,
+        );
 
         expect(result.sessions, hasLength(30));
         int transcripts(String command) =>
             RegExp(r'\.claude/projects/-repo/').allMatches(command).length;
-        final snapshots = commands.where(isSnapshot).toList();
+        final snapshots = harness.commands.where(isSnapshot).toList();
         // 30 transcripts at two 16 KiB segments each: two commands of at
         // most 22, not one command for all 60 sessions.
         expect(snapshots.map(transcripts), [22, 8]);
@@ -6230,13 +5672,10 @@ branch refs/heads/main
 
     test('Antigravity reads conversation_summaries.db and scopes by '
         'workspace_uris', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('conversation_summaries.db')) {
-          return _buildExecSession(
-            stdout: [
+      final harness = _DiscoveryHarness()
+        ..stubStdout((command) {
+          if (command.contains('conversation_summaries.db')) {
+            return [
               [
                 'root-1',
                 'Fix Git Worktree PR',
@@ -6251,31 +5690,29 @@ branch refs/heads/main
                 '["file:///Users/demo/Code/MonkeySSH"]',
                 '2026-11-30 02:43:32.024767+00:00',
               ].join('\x1f'),
-            ].join('\n'),
-          );
-        }
-        return _buildExecSession();
-      });
+            ].join('\n');
+          }
+          return null;
+        });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/demo/Code/MonkeySSH',
-            toolName: 'Antigravity',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/demo/Code/MonkeySSH',
+        toolName: 'Antigravity',
+      );
 
       expect(result.sessions.map((s) => s.sessionId), ['root-1', 'root-2']);
       expect(result.sessions.first.summary, 'Fix Git Worktree PR');
       expect(result.sessions.last.summary, 'Untitled in same dir');
-      final dbCommand = commands.singleWhere(
+      final dbCommand = harness.commands.singleWhere(
         (c) => c.contains('conversation_summaries.db'),
       );
       expect(dbCommand, contains('nesting_depth = 0'));
       expect(dbCommand, contains('parent_conversation_id'));
       expect(dbCommand, contains('file:///Users/demo/Code/MonkeySSH'));
       expect(
-        commands.where((c) => c.contains('antigravity-cli/conversations')),
+        harness.commands.where(
+          (c) => c.contains('antigravity-cli/conversations'),
+        ),
         isEmpty,
       );
     });
@@ -6283,49 +5720,34 @@ branch refs/heads/main
     for (final windows in [false, true]) {
       test('Antigravity falls back to conversations/*.db and resolves '
           'annotations on ${windows ? 'Windows' : 'POSIX'}', () async {
-        final client = MockSshClient();
-        if (windows) {
-          when(() => client.remoteVersion)
-              .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        }
+        final harness = _DiscoveryHarness(windows: windows);
         final home = windows ? 'C:/Users/demo' : '/Users/demo';
         final dbPath = '$home/.gemini/antigravity-cli/conversations/db-conv.db';
         final annotationPath =
             '$home/.gemini/antigravity-cli/annotations/db-conv.pbtxt';
-        final commands = <String>[];
-        _stubDecodedDiscoveryExec(client, (command) async {
-          commands.add(command);
+        harness.stubStdout((command) {
           if (command.contains('conversation_summaries.db')) {
-            return _buildExecSession();
+            return null;
           }
           if (command.contains(annotationPath)) {
-            return _buildExecSession(
-              stdout: _remoteSnapshotLine(
-                annotationPath,
-                'title: "SQLite conversation title"\n',
-              ),
+            return _remoteSnapshotLine(
+              annotationPath,
+              'title: "SQLite conversation title"\n',
             );
           }
           if (command.contains('antigravity-cli') &&
               !command.contains('history.jsonl')) {
-            return _buildExecSession(
-              stdout: _listedFileLine(dbPath, mtime: 1796000000),
-            );
+            return _listedFileLine(dbPath, mtime: 1796000000);
           }
-          return _buildExecSession();
-        });
+          return null;
+        }, decodePowerShell: true);
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              toolName: 'Antigravity',
-            )
-            .last;
+        final result = await harness.discover(toolName: 'Antigravity');
 
         expect(result.sessions, hasLength(1));
         expect(result.sessions.single.sessionId, 'db-conv');
         expect(result.sessions.single.summary, 'SQLite conversation title');
-        expect(commands.any((c) => c.contains('*.db')), isTrue);
+        expect(harness.commands.any((c) => c.contains('*.db')), isTrue);
       });
     }
 
@@ -6367,7 +5789,7 @@ branch refs/heads/main
 
     test('Claude discovery includes recent project JSONLs missing from '
         'history.jsonl and skips sidechains', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const bucket = '-Users-demo-Code-MonkeySSH';
       const sdkId = 'b426921a-3fd1-42a3-ae15-b2bb9ed380c8';
       const sidechainId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -6375,43 +5797,34 @@ branch refs/heads/main
       const sidechainPath =
           '/Users/demo/.claude/projects/$bucket/$sidechainId.jsonl';
 
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains('.claude/history.jsonl')) {
-          return _buildExecSession();
+          return null;
         }
         if (command.contains('SEP=')) {
-          return _buildExecSession(
-            stdout:
-                _remoteSnapshotLine(
-                  sdkPath,
-                  '{"type":"user","isSidechain":false,"cwd":"/Users/demo/Code/MonkeySSH",'
-                  '"message":{"role":"user","content":[{"type":"text","text":"Native Claude chat"}]}}\n'
-                  '{"type":"last-prompt","lastPrompt":"Native Claude chat"}\n',
-                ) +
-                _remoteSnapshotLine(
-                  sidechainPath,
-                  '{"type":"user","isSidechain":true,"cwd":"/Users/demo/Code/MonkeySSH",'
-                  '"message":{"role":"user","content":"Sidechain prompt"}}\n',
-                ),
-          );
+          return _remoteSnapshotLine(
+                sdkPath,
+                '{"type":"user","isSidechain":false,"cwd":"/Users/demo/Code/MonkeySSH",'
+                '"message":{"role":"user","content":[{"type":"text","text":"Native Claude chat"}]}}\n'
+                '{"type":"last-prompt","lastPrompt":"Native Claude chat"}\n',
+              ) +
+              _remoteSnapshotLine(
+                sidechainPath,
+                '{"type":"user","isSidechain":true,"cwd":"/Users/demo/Code/MonkeySSH",'
+                '"message":{"role":"user","content":"Sidechain prompt"}}\n',
+              );
         }
         if (command.contains(bucket)) {
-          return _buildExecSession(
-            stdout:
-                '1796010269\t2000\t$sdkPath\n'
-                '1796010300\t1000\t$sidechainPath\n',
-          );
+          return '1796010269\t2000\t$sdkPath\n'
+              '1796010300\t1000\t$sidechainPath\n';
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/demo/Code/MonkeySSH',
-            toolName: 'Claude Code',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/demo/Code/MonkeySSH',
+        toolName: 'Claude Code',
+      );
 
       expect(result.sessions, hasLength(1));
       expect(result.sessions.single.sessionId, sdkId);
@@ -6444,7 +5857,7 @@ branch refs/heads/main
     });
 
     test('Codex discovery skips internal subagent rollouts even when indexed', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const root = '/Users/demo/.codex/sessions/2026/11/29';
       const guardianId = '01a22a7b-b08b-7de3-bca4-604327b4009b';
       const userId = '01a22a30-e4e0-7dd0-9172-871fbdc21eb5';
@@ -6452,48 +5865,36 @@ branch refs/heads/main
           '$root/rollout-2026-11-29T19-24-39-$guardianId.jsonl';
       const userPath = '$root/rollout-2026-11-29T18-02-57-$userId.jsonl';
 
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
-          return _buildExecSession(
-            stdout:
-                '1796009432\t4000\t$guardianPath\n'
-                '1796009000\t4000\t$userPath\n',
-          );
+          return '1796009432\t4000\t$guardianPath\n'
+              '1796009000\t4000\t$userPath\n';
         }
         if (command.contains('session_index.jsonl')) {
-          return _buildExecSession(
-            stdout:
-                '{"id":"$guardianId","thread_name":"Guardian review","updated_at":"2026-11-30T03:24:39Z"}\n'
-                '{"id":"$userId","thread_name":"Real user session","updated_at":"2026-11-30T02:21:09Z"}\n',
-          );
+          return '{"id":"$guardianId","thread_name":"Guardian review","updated_at":"2026-11-30T03:24:39Z"}\n'
+              '{"id":"$userId","thread_name":"Real user session","updated_at":"2026-11-30T02:21:09Z"}\n';
         }
         if (command.contains('SEP=')) {
-          return _buildExecSession(
-            stdout:
-                _remoteSnapshotLine(
-                  guardianPath,
-                  '{"timestamp":"2026-11-30T03:24:39Z","type":"session_meta",'
-                  '"payload":{"id":"$guardianId","cwd":"/repo",'
-                  '"parent_thread_id":"$userId",'
-                  '"source":{"subagent":{"other":"guardian"}}}}\n',
-                ) +
-                _remoteSnapshotLine(
-                  userPath,
-                  '{"timestamp":"2026-11-30T02:21:09Z","type":"session_meta",'
-                  '"payload":{"id":"$userId","cwd":"/repo","source":"vscode"}}\n',
-                ),
-          );
+          return _remoteSnapshotLine(
+                guardianPath,
+                '{"timestamp":"2026-11-30T03:24:39Z","type":"session_meta",'
+                '"payload":{"id":"$guardianId","cwd":"/repo",'
+                '"parent_thread_id":"$userId",'
+                '"source":{"subagent":{"other":"guardian"}}}}\n',
+              ) +
+              _remoteSnapshotLine(
+                userPath,
+                '{"timestamp":"2026-11-30T02:21:09Z","type":"session_meta",'
+                '"payload":{"id":"$userId","cwd":"/repo","source":"vscode"}}\n',
+              );
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/repo',
-            toolName: 'Codex',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/repo',
+        toolName: 'Codex',
+      );
 
       expect(result.sessions.map((s) => s.sessionId), [userId]);
       expect(result.sessions.single.summary, 'Real user session');
@@ -6501,70 +5902,53 @@ branch refs/heads/main
 
     test('preview mode does not hide titled OpenCode, Grok, or Hermes sessions '
         'behind an untitled newest row', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const grokUntitled =
           '/Users/demo/.grok/sessions/%2Frepo/grok-untitled/summary.json';
       const grokTitled =
           '/Users/demo/.grok/sessions/%2Frepo/grok-titled/summary.json';
 
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains('__flutty_agent_discovery_env__')) {
-          return _buildExecSession(
-            stdout: _capturedEnvironment({'PATH': '/usr/bin:/bin'}),
-          );
+          return _capturedEnvironment({'PATH': '/usr/bin:/bin'});
         }
         if (command.contains('opencode.db')) {
-          return _buildExecSession(
-            stdout:
-                'oc-empty\x1f\x1f/repo\x1f1796009999000\n'
-                'oc-real\x1fMigration to v2\x1f/repo\x1f1796009000000\n',
-          );
+          return 'oc-empty\x1f\x1f/repo\x1f1796009999000\n'
+              'oc-real\x1fMigration to v2\x1f/repo\x1f1796009000000\n';
         }
         if (command.contains('state.db')) {
-          return _buildExecSession(
-            stdout:
-                'hermes-empty\x1f\x1f/repo\x1f1796009999\n'
-                'hermes-real\x1fDebug build failure\x1f/repo\x1f1796009000\n',
-          );
+          return 'hermes-empty\x1f\x1f/repo\x1f1796009999\n'
+              'hermes-real\x1fDebug build failure\x1f/repo\x1f1796009000\n';
         }
         if (command.contains('summary.json') && command.contains('find ')) {
-          return _buildExecSession(
-            stdout:
-                '1796009999\t$grokUntitled\n'
-                '1796009000\t$grokTitled\n',
-          );
+          return '1796009999\t$grokUntitled\n'
+              '1796009000\t$grokTitled\n';
         }
         if (command.contains('SEP=') && command.contains('summary.json')) {
-          return _buildExecSession(
-            stdout:
-                _remoteSnapshotLine(
-                  grokUntitled,
-                  jsonEncode({
-                    'info': {'id': 'grok-untitled', 'cwd': '/repo'},
-                    'session_summary': '',
-                    'last_active_at': '2026-11-30T03:00:00Z',
-                  }),
-                ) +
-                _remoteSnapshotLine(
-                  grokTitled,
-                  jsonEncode({
-                    'info': {'id': 'grok-titled', 'cwd': '/repo'},
-                    'generated_title': 'Real Grok session',
-                    'last_active_at': '2026-11-30T02:00:00Z',
-                  }),
-                ),
-          );
+          return _remoteSnapshotLine(
+                grokUntitled,
+                jsonEncode({
+                  'info': {'id': 'grok-untitled', 'cwd': '/repo'},
+                  'session_summary': '',
+                  'last_active_at': '2026-11-30T03:00:00Z',
+                }),
+              ) +
+              _remoteSnapshotLine(
+                grokTitled,
+                jsonEncode({
+                  'info': {'id': 'grok-titled', 'cwd': '/repo'},
+                  'generated_title': 'Real Grok session',
+                  'last_active_at': '2026-11-30T02:00:00Z',
+                }),
+              );
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/repo',
-            maxPerTool: 6,
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/repo',
+        maxPerTool: 6,
+      );
 
       final byTool = {for (final info in result.sessions) info.toolName: info};
       expect(byTool['OpenCode']?.sessionId, 'oc-real');
@@ -6777,7 +6161,7 @@ branch refs/heads/main
 
     test('Codex preview mode searches unnamed rollouts past an empty newest '
         'rollout before applying the display cap', () async {
-      final client = MockSshClient();
+      final harness = _DiscoveryHarness();
       const root = '/Users/demo/.codex/sessions/2026/11/29';
       const emptyId = '01a22a99-0000-7000-8000-000000000001';
       const promptedId = '01a22a99-0000-7000-8000-000000000002';
@@ -6788,43 +6172,31 @@ branch refs/heads/main
           '{"timestamp":"2026-11-29T18:00:00Z","type":"session_meta",'
           '"payload":{"id":"$id","cwd":"/repo","source":"vscode"}}';
 
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         if (command.contains(r'find "$CODEX_ROOT/sessions"')) {
-          return _buildExecSession(
-            stdout:
-                '1796010000\t1000\t$emptyPath\n'
-                '1796009000\t1000\t$promptedPath\n',
-          );
+          return '1796010000\t1000\t$emptyPath\n'
+              '1796009000\t1000\t$promptedPath\n';
         }
         if (command.contains('SEP=') && command.contains('AWK_BIN')) {
-          return _buildExecSession(
-            stdout:
-                _remoteSnapshotLine(emptyPath, '${header(emptyId)}\n') +
-                _remoteSnapshotLine(
-                  promptedPath,
-                  '${header(promptedId)}\n'
-                  '{"type":"event_msg","payload":{"type":"user_message",'
-                  '"message":"Fix preview discovery"}}\n',
-                ),
-          );
+          return _remoteSnapshotLine(emptyPath, '${header(emptyId)}\n') +
+              _remoteSnapshotLine(
+                promptedPath,
+                '${header(promptedId)}\n'
+                '{"type":"event_msg","payload":{"type":"user_message",'
+                '"message":"Fix preview discovery"}}\n',
+              );
         }
         if (command.contains('SEP=')) {
-          return _buildExecSession(
-            stdout:
-                _remoteSnapshotLine(emptyPath, header(emptyId)) +
-                _remoteSnapshotLine(promptedPath, header(promptedId)),
-          );
+          return _remoteSnapshotLine(emptyPath, header(emptyId)) +
+              _remoteSnapshotLine(promptedPath, header(promptedId));
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/repo',
-            maxPerTool: 6,
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/repo',
+        maxPerTool: 6,
+      );
 
       final codex = result.sessions
           .where((info) => info.toolName == 'Codex')
@@ -6919,49 +6291,38 @@ branch refs/heads/main
     }, skip: Platform.isWindows);
 
     test('Codex Windows discovery honors CODEX_HOME for both rollouts and session_index.jsonl', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final harness = _DiscoveryHarness(windows: true);
       const customId = '33333333-3333-4333-8333-333333333333';
       const customRollout =
           'D:/codex-custom/sessions/2026/12/05/'
           'rollout-2026-12-05T10-00-00-$customId.jsonl';
       final decodedScripts = <String>[];
-      _stubDiscoveryExec(client, (command) async {
+      harness.stubStdout((command) {
         final script = decodeEncodedPowerShell(command);
         decodedScripts.add(script);
         if (script.contains('rollout-*.jsonl')) {
-          return _buildExecSession(stdout: '1796464800\t$customRollout\n');
+          return '1796464800\t$customRollout\n';
         }
         if (script.contains('session_index.jsonl')) {
-          return _buildExecSession(
-            stdout:
-                '${jsonEncode({'id': customId, 'thread_name': 'Windows CODEX_HOME thread', 'updated_at': '2026-12-05T10:00:00Z'})}\n',
-          );
+          return '${jsonEncode({'id': customId, 'thread_name': 'Windows CODEX_HOME thread', 'updated_at': '2026-12-05T10:00:00Z'})}\n';
         }
         if (script.contains(customRollout)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(
-              customRollout,
-              '${jsonEncode({
-                'timestamp': '2026-12-05T10:00:00Z',
-                'type': 'session_meta',
-                'payload': {'id': customId, 'cwd': r'C:\repo'},
-              })}\n',
-            ),
+          return _remoteSnapshotLine(
+            customRollout,
+            '${jsonEncode({
+              'timestamp': '2026-12-05T10:00:00Z',
+              'type': 'session_meta',
+              'payload': {'id': customId, 'cwd': r'C:\repo'},
+            })}\n',
           );
         }
-        return _buildExecSession();
+        return null;
       });
 
-      final session = _buildDiscoverySession(client);
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            session,
-            workingDirectory: r'C:\repo',
-            toolName: 'Codex',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: r'C:\repo',
+        toolName: 'Codex',
+      );
 
       expect(result.sessions.map((s) => s.sessionId), [customId]);
       expect(result.sessions.single.summary, 'Windows CODEX_HOME thread');
@@ -6984,38 +6345,31 @@ branch refs/heads/main
 
     test('Antigravity does not fall back to filesystem .db files when '
         'conversation_summaries.db succeeds with zero root rows', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('conversation_summaries.db')) {
-          return _buildExecSession(
-            stdout: '__flutty_antigravity_summaries_ok__\n',
-          );
-        }
-        if (command.contains('antigravity-cli/conversations')) {
-          return _buildExecSession(
-            stdout: _listedFileLine(
+      final harness = _DiscoveryHarness()
+        ..stubStdout((command) {
+          if (command.contains('conversation_summaries.db')) {
+            return '__flutty_antigravity_summaries_ok__\n';
+          }
+          if (command.contains('antigravity-cli/conversations')) {
+            return _listedFileLine(
               '/Users/demo/.gemini/antigravity-cli/conversations/subagent.db',
               mtime: 1796000000,
-            ),
-          );
-        }
-        return _buildExecSession();
-      });
+            );
+          }
+          return null;
+        });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/demo/Code/MonkeySSH',
-            toolName: 'Antigravity',
-          )
-          .last;
+      final result = await harness.discover(
+        workingDirectory: '/Users/demo/Code/MonkeySSH',
+        toolName: 'Antigravity',
+      );
 
       expect(result.sessions, isEmpty);
       expect(result.failedTools, isEmpty);
       expect(
-        commands.where((c) => c.contains('antigravity-cli/conversations')),
+        harness.commands.where(
+          (c) => c.contains('antigravity-cli/conversations'),
+        ),
         isEmpty,
       );
     });
@@ -7051,79 +6405,51 @@ branch refs/heads/main
     });
 
     test('discoverSessionsStream with tools probes only the requested adapters and caches order-invariantly', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness()..stubEmpty();
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final first = await discovery
-          .discoverSessionsStream(
-            session,
-            tools: const [AgentLaunchTool.codex, AgentLaunchTool.claudeCode],
-          )
-          .last;
+      final first = await harness.discover(
+        tools: const [AgentLaunchTool.codex, AgentLaunchTool.claudeCode],
+      );
 
       expect(first.attemptedTools, const {'Claude Code', 'Codex'});
-      expect(commands.any((c) => c.contains('.claude')), isTrue);
-      expect(commands.any((c) => c.contains('.codex')), isTrue);
-      expect(commands.any((c) => c.contains('.copilot')), isFalse);
-      expect(commands.any((c) => c.contains('.hermes')), isFalse);
-      expect(commands.any((c) => c.contains('.pi')), isFalse);
-      expect(commands.any((c) => c.contains('.cursor')), isFalse);
+      expect(harness.commands.any((c) => c.contains('.claude')), isTrue);
+      expect(harness.commands.any((c) => c.contains('.codex')), isTrue);
+      expect(harness.commands.any((c) => c.contains('.copilot')), isFalse);
+      expect(harness.commands.any((c) => c.contains('.hermes')), isFalse);
+      expect(harness.commands.any((c) => c.contains('.pi')), isFalse);
+      expect(harness.commands.any((c) => c.contains('.cursor')), isFalse);
 
-      final countAfterFirst = commands.length;
-      final second = await discovery
-          .discoverSessionsStream(
-            session,
-            tools: const [AgentLaunchTool.claudeCode, AgentLaunchTool.codex],
-          )
-          .last;
+      final countAfterFirst = harness.commands.length;
+      final second = await harness.discover(
+        tools: const [AgentLaunchTool.claudeCode, AgentLaunchTool.codex],
+      );
       expect(second.attemptedTools, const {'Claude Code', 'Codex'});
-      expect(commands.length, countAfterFirst);
+      expect(harness.commands.length, countAfterFirst);
 
       // A different tool subset does not reuse the previous subset's cache.
-      final third = await discovery
-          .discoverSessionsStream(
-            session,
-            tools: const [AgentLaunchTool.hermes],
-          )
-          .last;
+      final third = await harness.discover(
+        tools: const [AgentLaunchTool.hermes],
+      );
       expect(third.attemptedTools, const {'Hermes'});
-      expect(commands.length, greaterThan(countAfterFirst));
-      expect(commands.any((c) => c.contains('.hermes')), isTrue);
+      expect(harness.commands.length, greaterThan(countAfterFirst));
+      expect(harness.commands.any((c) => c.contains('.hermes')), isTrue);
     });
 
     test('discoverSessionsStream with empty or non-discoverable tools skips remote execs', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        return _buildExecSession();
-      });
+      final harness = _DiscoveryHarness()..stubEmpty();
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final emptyResult = await discovery
-          .discoverSessionsStream(session, tools: const <AgentLaunchTool>[])
-          .last;
+      final emptyResult = await harness.discover(
+        tools: const <AgentLaunchTool>[],
+      );
       expect(emptyResult.sessions, isEmpty);
       expect(emptyResult.attemptedTools, isEmpty);
 
-      final openClawOnly = await discovery
-          .discoverSessionsStream(
-            session,
-            tools: const [AgentLaunchTool.openclaw],
-          )
-          .last;
+      final openClawOnly = await harness.discover(
+        tools: const [AgentLaunchTool.openclaw],
+      );
       expect(openClawOnly.sessions, isEmpty);
       expect(openClawOnly.attemptedTools, isEmpty);
-      expect(commands, isEmpty);
+      expect(harness.commands, isEmpty);
     });
   });
 }
@@ -7144,3 +6470,184 @@ void _stubDecodedDiscoveryExec(
   client,
   (command) => response(decodeEncodedPowerShell(command)),
 );
+
+String _gitWorktreePorcelain(
+  String root, {
+  List<String> extraWorktrees = const [],
+}) {
+  final buffer = StringBuffer()
+    ..writeln('root=$root')
+    ..writeln('worktree $root')
+    ..writeln('HEAD afdab6c')
+    ..writeln('branch refs/heads/main');
+  for (final worktree in extraWorktrees) {
+    buffer
+      ..writeln()
+      ..writeln('worktree $worktree')
+      ..writeln('HEAD 1234567')
+      ..writeln('branch refs/heads/feature');
+  }
+  return buffer.toString();
+}
+
+List<String> _stubWorktreeAndAcpDiscovery(
+  SSHClient client, {
+  String worktreeRoot = '/Users/depoll/Code/flutty',
+  List<String> extraWorktrees = const [],
+  String acpCommandMatch = '--acp',
+  List<Map<String, Object?>>? acpSessions,
+  bool supportsList = true,
+  bool malformedSecondPage = false,
+  bool repeatedCursor = false,
+  List<String?>? requestedCwds,
+  List<String>? commands,
+  FutureOr<SSHSession?> Function(String command)? onCommand,
+}) {
+  final recorded = commands ?? <String>[];
+  _stubDiscoveryExec(client, (command) async {
+    recorded.add(command);
+    if (command.contains('worktree list --porcelain')) {
+      return _buildExecSession(
+        stdout: _gitWorktreePorcelain(
+          worktreeRoot,
+          extraWorktrees: extraWorktrees,
+        ),
+      );
+    }
+    if (acpSessions != null && command.contains(acpCommandMatch)) {
+      return _buildAcpSessionListExecSession(
+        sessions: acpSessions,
+        supportsList: supportsList,
+        malformedSecondPage: malformedSecondPage,
+        repeatedCursor: repeatedCursor,
+        requestedCwds: requestedCwds,
+      );
+    }
+    if (onCommand != null) {
+      final response = await onCommand(command);
+      if (response != null) return response;
+    }
+    return _buildExecSession();
+  });
+  return recorded;
+}
+
+class _DiscoveryHarness {
+  _DiscoveryHarness({
+    bool windows = false,
+    DateTime Function()? now,
+    Duration? execOutputTimeout,
+    TerminalConnectionBackendService? terminalBackendService,
+  }) : client = MockSshClient(),
+       service = execOutputTimeout != null
+           ? AgentSessionDiscoveryService(
+               now: now,
+               terminalBackendService: terminalBackendService,
+               execOutputTimeout: execOutputTimeout,
+             )
+           : AgentSessionDiscoveryService(
+               now: now,
+               terminalBackendService: terminalBackendService,
+             ) {
+    if (windows) {
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+    }
+    session = _buildDiscoverySession(client);
+  }
+
+  final MockSshClient client;
+  final AgentSessionDiscoveryService service;
+  late final SshSession session;
+  final commands = <String>[];
+
+  void stubExec(
+    FutureOr<SSHSession?> Function(String command) handler, {
+    bool decodePowerShell = false,
+  }) {
+    final stub = decodePowerShell
+        ? _stubDecodedDiscoveryExec
+        : _stubDiscoveryExec;
+    stub(client, (command) async {
+      commands.add(command);
+      return await handler(command) ?? _buildExecSession();
+    });
+  }
+
+  void stubStdout(
+    FutureOr<String?> Function(String command) handler, {
+    bool decodePowerShell = false,
+  }) => stubExec((command) async {
+    final stdout = await handler(command);
+    return stdout == null ? null : _buildExecSession(stdout: stdout);
+  }, decodePowerShell: decodePowerShell);
+
+  void stubEmpty() => stubExec((_) => null);
+
+  void stubWorktreeAndAcp({
+    String worktreeRoot = '/Users/depoll/Code/flutty',
+    List<String> extraWorktrees = const [],
+    String acpCommandMatch = '--acp',
+    List<Map<String, Object?>>? acpSessions,
+    bool supportsList = true,
+    bool malformedSecondPage = false,
+    bool repeatedCursor = false,
+    List<String?>? requestedCwds,
+    FutureOr<SSHSession?> Function(String command)? onCommand,
+  }) {
+    _stubWorktreeAndAcpDiscovery(
+      client,
+      worktreeRoot: worktreeRoot,
+      extraWorktrees: extraWorktrees,
+      acpCommandMatch: acpCommandMatch,
+      acpSessions: acpSessions,
+      supportsList: supportsList,
+      malformedSecondPage: malformedSecondPage,
+      repeatedCursor: repeatedCursor,
+      requestedCwds: requestedCwds,
+      commands: commands,
+      onCommand: onCommand,
+    );
+  }
+
+  Future<DiscoveredSessionsResult> discover({
+    String? workingDirectory,
+    int maxPerTool = 12,
+    String? toolName,
+    Iterable<AgentLaunchTool>? tools,
+  }) => service
+      .discoverSessionsStream(
+        session,
+        workingDirectory: workingDirectory,
+        maxPerTool: maxPerTool,
+        toolName: toolName,
+        tools: tools,
+      )
+      .last;
+}
+
+_DiscoveryHarness _createControlChannelHarness({
+  required FutureOr<String> Function(String command) onCommand,
+  String muxSessionName = 'dev',
+}) {
+  final backendService = _MockTerminalConnectionBackendService();
+  final backend = _MockTerminalConnectionBackend();
+  final harness = _DiscoveryHarness(terminalBackendService: backendService);
+  harness.session
+    ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+    ..remoteMuxSessionName = muxSessionName;
+  when(() => backendService.resolve(harness.session)).thenReturn(backend);
+  when(() => backend.capabilities).thenReturn(
+    const TerminalBackendCapabilities(clientCommandsUseControlChannel: true),
+  );
+  when(() => backend.runClientCommand(any(), priority: any(named: 'priority')))
+      .thenAnswer((invocation) async {
+        final command = invocation.positionalArguments.first as String;
+        harness.commands.add(command);
+        return TerminalClientCommandResult(
+          output: _markedDiscoveryOutput(await onCommand(command)),
+          exitCode: 0,
+        );
+      });
+  return harness;
+}

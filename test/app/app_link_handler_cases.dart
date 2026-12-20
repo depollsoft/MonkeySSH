@@ -11,20 +11,10 @@ import 'package:monkeyssh/domain/models/app_link.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
-import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/presentation/widgets/app_link_preset_sheet.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/recording_diagnostics_logger.dart';
-
-class _MockRecentSessions extends Mock implements AcpRecentSessionsService {}
-
-class _MockPresetService extends Mock implements AgentLaunchPresetService {}
-
-class _MockCliPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 class _RecordingEffects implements AppLinkEffects {
   final terminals = <String>[];
@@ -104,9 +94,9 @@ AcpRecentSessionRef _chat({
 void registerAppAppLinkHandlerTests() {
   group('app_link_handler', () {
     late MockHostRepository hosts;
-    late _MockRecentSessions recentSessions;
-    late _MockPresetService presets;
-    late _MockCliPreferences cliPreferences;
+    late MockAcpRecentSessionsService recentSessions;
+    late MockAgentLaunchPresetService presets;
+    late MockHostCliLaunchPreferencesService cliPreferences;
     late MockMonetizationService monetization;
     late _RecordingEffects effects;
     late RecordingDiagnosticsLogger diagnostics;
@@ -121,9 +111,9 @@ void registerAppAppLinkHandlerTests() {
       monetization = MockMonetizationService();
       when(() => monetization.canUseFeature(any()))
           .thenAnswer((_) async => true);
-      recentSessions = _MockRecentSessions();
-      presets = _MockPresetService();
-      cliPreferences = _MockCliPreferences();
+      recentSessions = MockAcpRecentSessionsService();
+      presets = MockAgentLaunchPresetService();
+      cliPreferences = MockHostCliLaunchPreferencesService();
       effects = _RecordingEffects();
       diagnostics = RecordingDiagnosticsLogger();
       handler = AppLinkHandler(

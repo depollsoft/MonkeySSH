@@ -4599,7 +4599,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           'sessionId': key.acpSessionId,
           'requestId': 'peer-withdraw-1',
         });
-        await _pump();
+        await _waitUntil(() => current().promptStatus == AcpPromptStatus.idle);
         expect(
           current().activeModel,
           const AcpActiveModel(id: 'haiku', label: 'Haiku'),
@@ -11853,25 +11853,13 @@ void registerDomainServicesAcpSessionManagerTests() {
               ]);
               expect(server.heldPromptCount, 0);
               replayConnector.bridgeStatusInFlightTurnCount = 0;
-              for (
-                var attempt = 0;
-                attempt < 20 && !server.methods.contains('session/load');
-                attempt++
-              ) {
-                await _pump();
-              }
+              await _waitUntil(() => server.methods.contains('session/load'));
               expect(server.methods, contains('session/load'));
               final duringLoad = replayManager.prompt(key, const [
                 AcpTextContent('queued during reload'),
               ]);
               loadGate.complete();
-              for (
-                var attempt = 0;
-                attempt < 20 && server.heldPromptCount == 0;
-                attempt++
-              ) {
-                await _pump();
-              }
+              await _waitUntil(() => server.heldPromptCount > 0);
               expect(server.heldPromptCount, 1);
               server.completeNextPrompt();
               await prompt;
@@ -12795,7 +12783,23 @@ void registerDomainServicesAcpSessionManagerTests() {
   });
 }
 
-Future<void> _pump() => Future<void>.delayed(const Duration(milliseconds: 20));
+Future<void> _pump() async {
+  for (var i = 0; i < 4; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
+Future<void> _waitUntil(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 2),
+  Duration poll = const Duration(milliseconds: 2),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  await _pump();
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(poll);
+  }
+}
 
 final class _FakeHistoryLoad implements AcpHistoryLoad {
   _FakeHistoryLoad(this._handOver);

@@ -44,8 +44,6 @@ class _RecordingUploader implements AcpAttachmentUploader {
   }
 }
 
-class _MockRemoteFileService extends Mock implements RemoteFileService {}
-
 /// Registers tests from acp_attachment_service_test.dart.
 void registerDomainServicesAcpAttachmentServiceTests() {
   group('acp_attachment_service', () {
@@ -1090,11 +1088,11 @@ void registerDomainServicesAcpAttachmentServiceTests() {
 
     group('SftpAcpAttachmentUploader', () {
       late MockSftpClient sftp;
-      late _MockRemoteFileService remoteFileService;
+      late MockRemoteFileService remoteFileService;
 
       setUp(() {
         sftp = MockSftpClient();
-        remoteFileService = _MockRemoteFileService();
+        remoteFileService = MockRemoteFileService();
         when(() => remoteFileService.resolveInitialDirectory(sftp))
             .thenAnswer((_) async => '/home/demo');
         when(

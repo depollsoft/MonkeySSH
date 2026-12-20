@@ -9,7 +9,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
-import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -18,10 +17,6 @@ import 'package:monkeyssh/presentation/screens/terminal/terminal_screen_policy.d
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
-
-class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
-
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 SshSession _buildShellCompletionSession(
   ssh.SSHClient client, {
@@ -258,7 +253,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           hostId: 103,
         );
         final exec = MockSessionWithChannel();
-        final input = _MockByteSink();
+        final input = MockByteSink();
         final output = StreamController<Uint8List>();
         final done = Completer<void>();
         when(() => exec.stdout).thenAnswer((_) => output.stream);
@@ -350,7 +345,7 @@ void registerDomainServicesShellCompletionServiceTests() {
               when(() => exec.stdout).thenAnswer((_) => const Stream.empty());
               when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
               when(() => exec.done).thenAnswer((_) => Future<void>.value());
-              final input = _MockByteSink();
+              final input = MockByteSink();
               when(input.close).thenAnswer((_) async {});
               when(() => exec.stdin).thenReturn(input);
               when(() => exec.exitCode).thenReturn(isProbe ? 78 : 0);
@@ -375,7 +370,7 @@ void registerDomainServicesShellCompletionServiceTests() {
             hostId: 106,
           );
           final probe = MockSessionWithChannel();
-          final input = _MockByteSink();
+          final input = MockByteSink();
           when(() => probe.stdout)
               .thenAnswer((_) => StreamController<Uint8List>().stream);
           when(() => probe.stderr).thenAnswer((_) => const Stream.empty());
@@ -1471,7 +1466,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           _buildShellCompletionSession(client, connectionId: 771, hostId: 77)
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) async => true);
       final capturedCommands = <String>[];
@@ -1551,7 +1546,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           _buildShellCompletionSession(client, connectionId: 772, hostId: 78)
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) async => false);
       when(
@@ -1624,7 +1619,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           _buildShellCompletionSession(client, connectionId: 773, hostId: 79)
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) => Completer<bool>().future);
       when(

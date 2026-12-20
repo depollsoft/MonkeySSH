@@ -121,8 +121,6 @@ String _historyOutput(int sequence, Map<String, Object?> data) => _frame({
   'data': data,
 });
 
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
-
 final class _FakeInstaller extends MonkeyMuxInstallerService {
   _FakeInstaller(this.installation, {this.onEnsureInstalled})
     : super(
@@ -1410,7 +1408,7 @@ void main() {
       final session = _sshSession(client)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'work';
-      final mux = _MockMonkeyMuxService();
+      final mux = MockMonkeyMuxService();
       when(
         () => mux.startAcpBridge(
           session,
@@ -1927,7 +1925,7 @@ void main() {
     final session = _sshSession(client)
       ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
       ..remoteMuxSessionName = 'work';
-    final mux = _MockMonkeyMuxService();
+    final mux = MockMonkeyMuxService();
     when(
       () => mux.startAcpBridge(
         session,
@@ -4896,7 +4894,7 @@ touch "$HOME/installed"
       ),
       onEnsureInstalled: (_) => installGate.future,
     );
-    final mux = _MockMonkeyMuxService();
+    final mux = MockMonkeyMuxService();
     final session = _sshSession(MockSshClient())
       ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
       ..remoteMuxSessionName = 'work';
@@ -6395,7 +6393,7 @@ touch "$HOME/installed"
 
     test('maps timed out workspace runClientCommand to stopTimeout', () async {
       final client = MockSshClient();
-      final mux = _MockMonkeyMuxService();
+      final mux = MockMonkeyMuxService();
       final session = _sshSession(client)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'work';
@@ -6637,7 +6635,7 @@ touch "$HOME/installed"
     test('falls back on older Windows helper PowerShell exit 1 usage error and polls Windows runtime files', () async {
       final commands = <String>[];
       final client = MockSshClient();
-      final mux = _MockMonkeyMuxService();
+      final mux = MockMonkeyMuxService();
       final session = _sshSession(client, windows: true)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'work';
@@ -6724,7 +6722,7 @@ touch "$HOME/installed"
         final attachedSession = _sshSession(client)
           ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
           ..remoteMuxSessionName = 'work';
-        final mux = _MockMonkeyMuxService();
+        final mux = MockMonkeyMuxService();
         final installer = _FakeInstaller(
           const MonkeyMuxInstallation(
             executablePath: '/home/demo/.monkeyssh/monkeymux',
@@ -6784,7 +6782,7 @@ touch "$HOME/installed"
       final session = _sshSession(client)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'work';
-      final mux = _MockMonkeyMuxService();
+      final mux = MockMonkeyMuxService();
       final installer = _FakeInstaller(
         const MonkeyMuxInstallation(
           executablePath: '/home/demo/.monkeyssh/monkeymux',
@@ -6828,7 +6826,7 @@ touch "$HOME/installed"
       final session = _sshSession(client)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'work';
-      final mux = _MockMonkeyMuxService();
+      final mux = MockMonkeyMuxService();
       final installer = _FakeInstaller(
         const MonkeyMuxInstallation(
           executablePath: '/home/demo/.monkeyssh/monkeymux',
@@ -7088,7 +7086,7 @@ touch "$HOME/installed"
         final session = _sshSession(client, connectionId: 1714, windows: true)
           ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
           ..remoteMuxSessionName = 'main';
-        final monkeyMux = _MockMonkeyMuxService();
+        final monkeyMux = MockMonkeyMuxService();
         String? capturedCommand;
         String? capturedCwd;
         when(

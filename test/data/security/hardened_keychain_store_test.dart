@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/security/hardened_keychain_store.dart';
 
-class _MockSecureStorage extends Mock implements FlutterSecureStorage {}
+import '../../helpers/mocks.dart';
 
 void main() {
   group('HardenedKeychainStore on macOS', () {
@@ -17,7 +17,7 @@ void main() {
         debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-        final storage = _MockSecureStorage();
+        final storage = MockFlutterSecureStorage();
         when(
           () => storage.read(
             key: 'test_key',
@@ -52,7 +52,7 @@ void main() {
         debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-        final storage = _MockSecureStorage();
+        final storage = MockFlutterSecureStorage();
         when(
           () => storage.read(
             key: 'test_key',
@@ -112,7 +112,7 @@ void main() {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-      final storage = _MockSecureStorage();
+      final storage = MockFlutterSecureStorage();
       when(
         () => storage.read(
           key: 'master_key',
@@ -151,7 +151,7 @@ void main() {
         debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-        final storage = _MockSecureStorage();
+        final storage = MockFlutterSecureStorage();
         when(
           () => storage.read(
             key: 'master_key',

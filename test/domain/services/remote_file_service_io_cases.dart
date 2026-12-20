@@ -9,8 +9,6 @@ import 'package:monkeyssh/domain/services/remote_file_service.dart';
 
 import '../../helpers/mocks.dart';
 
-class _MockSftpFile extends Mock implements SftpFile {}
-
 class _MockLocalFile extends Mock implements File {}
 
 class _MockRandomAccessFile extends Mock implements RandomAccessFile {}
@@ -150,13 +148,13 @@ void registerRemoteFileServiceIoTests() {
   group('remote_file_service_io', () {
     late Directory directory;
     late MockSftpClient sftp;
-    late _MockSftpFile remoteFile;
+    late MockSftpFile remoteFile;
     const service = RemoteFileService();
 
     setUp(() async {
       directory = await Directory.systemTemp.createTemp('remote-file-test-');
       sftp = MockSftpClient();
-      remoteFile = _MockSftpFile();
+      remoteFile = MockSftpFile();
       when(() => sftp.open('/remote/file')).thenAnswer((_) async => remoteFile);
       when(() => remoteFile.close()).thenAnswer((_) async {});
     });

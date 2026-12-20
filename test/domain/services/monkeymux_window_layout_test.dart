@@ -24,11 +24,6 @@ import 'package:monkeyssh/presentation/widgets/mux_window_layout_controls.dart';
 
 import '../../helpers/mocks.dart';
 
-class _MockMonkeyMuxInstaller extends Mock
-    implements MonkeyMuxInstallerService {}
-
-class _MockStreamSink extends Mock implements StreamSink<Uint8List> {}
-
 const _fakeInstallation = MonkeyMuxInstallation(
   executablePath: '/home/user/.monkeyssh/bin/monkeymux/0.1.295/monkeymux',
   version: '0.1.295',
@@ -808,11 +803,11 @@ void main() {
   group('MonkeyMuxService wire protocol & demo support', () {
     test('advertises window-layout-v1 capability, serializes pin/move RPCs, and maps errors', () async {
       final client = MockSshClient();
-      final installer = _MockMonkeyMuxInstaller();
+      final installer = MockMonkeyMuxInstallerService();
       final session = _buildSession(client, connectionId: 91001);
       final stdout = StreamController<Uint8List>();
       final control = MockSSHSession();
-      final stdin = _MockStreamSink();
+      final stdin = MockByteSink();
       final requests = <Map<String, Object?>>[];
 
       when(() => control.stdout).thenAnswer((_) => stdout.stream);
@@ -1000,7 +995,7 @@ void main() {
       final connected = await sshService.connectToHost(hostId);
       final demoSession = sshService.getSession(connected.connectionId!)!;
 
-      final installer = _MockMonkeyMuxInstaller();
+      final installer = MockMonkeyMuxInstallerService();
       final service = MonkeyMuxService(installer: installer);
 
       final support = service.windowLayoutSupportListenable(
@@ -1044,13 +1039,13 @@ void main() {
 
     test('one-shot listWindows replaces cached windows after watcher disposal and daemon restart', () async {
       final client = MockSshClient();
-      final installer = _MockMonkeyMuxInstaller();
+      final installer = MockMonkeyMuxInstallerService();
       final session = _buildSession(client, connectionId: 91002);
       var execCount = 0;
 
       final watcherStdout = StreamController<Uint8List>();
       final watcherControl = MockSSHSession();
-      final watcherStdin = _MockStreamSink();
+      final watcherStdin = MockByteSink();
       when(() => watcherControl.stdout).thenAnswer((_) => watcherStdout.stream);
       when(() => watcherControl.stderr).thenAnswer((_) => const Stream.empty());
       when(() => watcherControl.done)
@@ -1062,7 +1057,7 @@ void main() {
 
       final oneShotStdout = StreamController<Uint8List>();
       final oneShotControl = MockSSHSession();
-      final oneShotStdin = _MockStreamSink();
+      final oneShotStdin = MockByteSink();
       when(() => oneShotControl.stdout).thenAnswer((_) => oneShotStdout.stream);
       when(() => oneShotControl.stderr).thenAnswer((_) => const Stream.empty());
       when(() => oneShotControl.done)
@@ -1157,11 +1152,11 @@ void main() {
 
     test('reconciles solicited list_windows before same-chunk active_window_changed', () async {
       final client = MockSshClient();
-      final installer = _MockMonkeyMuxInstaller();
+      final installer = MockMonkeyMuxInstallerService();
       final session = _buildSession(client, connectionId: 91003);
       final stdout = StreamController<Uint8List>();
       final control = MockSSHSession();
-      final stdin = _MockStreamSink();
+      final stdin = MockByteSink();
 
       when(() => control.stdout).thenAnswer((_) => stdout.stream);
       when(() => control.stderr).thenAnswer((_) => const Stream.empty());
@@ -1266,11 +1261,11 @@ void main() {
 
     test('snapshot recovery publishes corrected window lists including empty lists when overtaking delayed broadcasts', () async {
       final client = MockSshClient();
-      final installer = _MockMonkeyMuxInstaller();
+      final installer = MockMonkeyMuxInstallerService();
       final session = _buildSession(client, connectionId: 91004);
       final stdout = StreamController<Uint8List>();
       final control = MockSSHSession();
-      final stdin = _MockStreamSink();
+      final stdin = MockByteSink();
       final pendingListRequests = <String>[];
 
       when(() => control.stdout).thenAnswer((_) => stdout.stream);
@@ -1403,13 +1398,13 @@ void main() {
 
     test('delayed unversioned one-shot response from older epoch does not overwrite upgraded watcher state', () async {
       final client = MockSshClient();
-      final installer = _MockMonkeyMuxInstaller();
+      final installer = MockMonkeyMuxInstallerService();
       final session = _buildSession(client, connectionId: 91005);
       var execCount = 0;
 
       final oneShotStdout = StreamController<Uint8List>();
       final oneShotControl = MockSSHSession();
-      final oneShotStdin = _MockStreamSink();
+      final oneShotStdin = MockByteSink();
       String? oneShotRequestId;
       when(() => oneShotControl.stdout).thenAnswer((_) => oneShotStdout.stream);
       when(() => oneShotControl.stderr).thenAnswer((_) => const Stream.empty());
@@ -1427,7 +1422,7 @@ void main() {
 
       final watcherStdout = StreamController<Uint8List>();
       final watcherControl = MockSSHSession();
-      final watcherStdin = _MockStreamSink();
+      final watcherStdin = MockByteSink();
       when(() => watcherControl.stdout).thenAnswer((_) => watcherStdout.stream);
       when(() => watcherControl.stderr).thenAnswer((_) => const Stream.empty());
       when(() => watcherControl.done)
@@ -1537,7 +1532,7 @@ void main() {
 
     test('one-shot waiting on ensureInstalled delegates to newly started unversioned watcher', () async {
       final client = MockSshClient();
-      final installer = _MockMonkeyMuxInstaller();
+      final installer = MockMonkeyMuxInstallerService();
       final session = _buildSession(client, connectionId: 91006);
 
       final oneShotInstallCompleter = Completer<MonkeyMuxInstallation>();
@@ -1557,7 +1552,7 @@ void main() {
 
       final watcherStdout = StreamController<Uint8List>();
       final watcherControl = MockSSHSession();
-      final watcherStdin = _MockStreamSink();
+      final watcherStdin = MockByteSink();
       String? delegatedRequestId;
       when(() => watcherControl.stdout).thenAnswer((_) => watcherStdout.stream);
       when(() => watcherControl.stderr).thenAnswer((_) => const Stream.empty());

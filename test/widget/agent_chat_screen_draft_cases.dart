@@ -29,6 +29,7 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
@@ -45,11 +46,6 @@ class _NoBridges extends ConnectionBridgeMetadataNotifier {
   @override
   HostBridgeMetadata build() => HostBridgeMetadata.empty;
 }
-
-class _MockSshService extends Mock implements SshService {}
-
-class _MockHostCliLaunchPreferencesService extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 class _PromptRecordingManager extends FakeAcpSessionManager {
   _PromptRecordingManager({super.sessions});
@@ -73,9 +69,9 @@ ProviderContainer _container(
   _ShareAuth? auth,
   DateTime Function()? now,
 }) {
-  final ssh = _MockSshService();
+  final ssh = MockSshService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
-  final launchPreferences = _MockHostCliLaunchPreferencesService();
+  final launchPreferences = MockHostCliLaunchPreferencesService();
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());
   final container = ProviderContainer(

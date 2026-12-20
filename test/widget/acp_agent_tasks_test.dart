@@ -25,13 +25,9 @@ import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
 import 'package:monkeyssh/presentation/widgets/acp_task_section.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
-
-class _MockSshService extends Mock implements SshService {}
-
-class _MockHostCliLaunchPreferencesService extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 Widget _wrapWidget(Widget child, {ThemeData? theme}) => MaterialApp(
   theme: theme ?? FluttyTheme.dark,
@@ -46,8 +42,8 @@ Widget _wrapChat(
   AcpChatActionsController? chatActions,
 }) {
   final sessionKey = key ?? fakeAcpKey();
-  final ssh = _MockSshService();
-  final launchPreferences = _MockHostCliLaunchPreferencesService();
+  final ssh = MockSshService();
+  final launchPreferences = MockHostCliLaunchPreferencesService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());

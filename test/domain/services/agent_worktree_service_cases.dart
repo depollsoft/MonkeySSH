@@ -78,8 +78,6 @@ class _LocalShell implements AgentWorktreeShell {
   }
 }
 
-class _MockExecSession extends Mock implements SSHSession {}
-
 class _FixedShell implements AgentWorktreeShell {
   _FixedShell(this.stdout);
 
@@ -160,7 +158,7 @@ Matcher _throwsKind(AgentWorktreeErrorKind kind) => throwsA(
 );
 
 SSHSession _exec(String stdout, StreamController<Uint8List> input) {
-  final exec = _MockExecSession();
+  final exec = MockSSHSession();
   when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
   when(() => exec.stdin).thenReturn(input.sink);
   when(() => exec.stdout)

@@ -2,7 +2,6 @@
 
 import 'dart:async';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -23,11 +22,8 @@ import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 
+import '../../helpers/mocks.dart';
 import '../../support/fake_acp_session_manager.dart';
-
-class _MockSshClient extends Mock implements SSHClient {}
-
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 class _StubMonkeyMuxService extends Fake implements MonkeyMuxService {
   _StubMonkeyMuxService(this.windows);
@@ -53,7 +49,7 @@ SshSession _session({
     SshSession(
         connectionId: connectionId,
         hostId: hostId,
-        client: _MockSshClient(),
+        client: MockSshClient(),
         config: const SshConnectionConfig(
           hostname: 'example.test',
           port: 22,
@@ -2491,7 +2487,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             hostId: 17,
             workspace: 'keyboard',
           );
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(
             () =>
                 monkeyMux.watchWindowStatusChanges(keyboardSession, 'keyboard'),
@@ -2563,7 +2559,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             hostId: 17,
             workspace: 'keyboard',
           );
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(
             () => monkeyMux.watchWindowStatusChanges(
               monkeysshSession,
@@ -2637,7 +2633,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             hostId: 1,
             workspace: 'side',
           );
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(() => monkeyMux.watchWindowStatusChanges(primary, 'main'))
               .thenAnswer((_) => openWindowList(const []));
           when(() => monkeyMux.watchWindowStatusChanges(secondary, 'side'))
@@ -2697,7 +2693,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             workspace: 'main',
           );
           final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(() => monkeyMux.watchWindowStatusChanges(session, 'main'))
               .thenAnswer((_) => changes.stream);
           final detached = fakeAcpSession(
@@ -2815,7 +2811,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             hostId: 1,
             unnamedWorkspace: true,
           );
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(() => monkeyMux.watchWindowStatusChanges(named, 'main'))
               .thenAnswer((_) => openWindowList([_nativeWindow('bridge-own')]));
           final retainedUnverified = fakeAcpSession(

@@ -2,21 +2,20 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/services/acp_ssh_exec_transport.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 
-class _MockSession extends Mock implements SSHSession {}
+import '../../helpers/mocks.dart';
 
 void registerAcpSshExecTransportTests() {
   group('acp_ssh_exec_transport', () {
     setUpAll(() => registerFallbackValue(Uint8List(0)));
 
     test('forwards stdout and writes while draining stderr errors', () async {
-      final session = _MockSession();
+      final session = MockSSHSession();
       final stdout = StreamController<Uint8List>();
       final stderr = StreamController<Uint8List>();
       when(() => session.stdout).thenAnswer((_) => stdout.stream);
@@ -47,7 +46,7 @@ void registerAcpSshExecTransportTests() {
     test(
       'close marks shutdown before invoking cancellation callbacks',
       () async {
-        final session = _MockSession();
+        final session = MockSSHSession();
         late AcpSshExecTransport transport;
         late Future<void> reentrantClose;
         late Future<void> rejectedWrite;
@@ -75,7 +74,7 @@ void registerAcpSshExecTransportTests() {
     for (final failCancellation in [false, true]) {
       test('close shares cleanup and closes the channel with '
           'cancellation failure=$failCancellation', () async {
-        final session = _MockSession();
+        final session = MockSSHSession();
         final cancellationStarted = Completer<void>();
         final finishCancellation = Completer<void>();
         final stderr = StreamController<Uint8List>(
@@ -132,7 +131,7 @@ void registerAcpSshExecTransportTests() {
         required bool supportsArchive,
         required AcpSessionArchiveFilter? archived,
       }) async {
-        final session = _MockSession();
+        final session = MockSSHSession();
         final stdout = StreamController<Uint8List>();
         final stderr = StreamController<Uint8List>();
         final listParams = <Map<String, Object?>>[];

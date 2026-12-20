@@ -159,13 +159,6 @@ const _proState = MonetizationState(
   debugUnlocked: false,
 );
 
-class _MockRecentSessions extends Mock implements AcpRecentSessionsService {}
-
-class _MockPresetService extends Mock implements AgentLaunchPresetService {}
-
-class _MockCliPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
-
 Host _host(int id) => Host(
   id: id,
   label: 'build box',
@@ -269,9 +262,9 @@ void registerWidgetAppLinkNavigationTests() {
     });
 
     late MockHostRepository hosts;
-    late _MockRecentSessions recentSessions;
-    late _MockPresetService presets;
-    late _MockCliPreferences cliPreferences;
+    late MockAcpRecentSessionsService recentSessions;
+    late MockAgentLaunchPresetService presets;
+    late MockHostCliLaunchPreferencesService cliPreferences;
     late AppLinkService links;
     late GoRouter router;
     late MockMonetizationService monetization;
@@ -283,9 +276,9 @@ void registerWidgetAppLinkNavigationTests() {
 
     setUp(() {
       hosts = MockHostRepository();
-      recentSessions = _MockRecentSessions();
-      presets = _MockPresetService();
-      cliPreferences = _MockCliPreferences();
+      recentSessions = MockAcpRecentSessionsService();
+      presets = MockAgentLaunchPresetService();
+      cliPreferences = MockHostCliLaunchPreferencesService();
       links = AppLinkService(
         channel: const MethodChannel('test/app_links'),
         diagnostics: RecordingDiagnosticsLogger(),

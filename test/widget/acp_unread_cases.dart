@@ -28,13 +28,9 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
-
-class _MockSshService extends Mock implements SshService {}
-
-class _MockLaunchPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 Widget _app(Widget child) => MaterialApp(
   theme: FluttyTheme.dark,
@@ -49,8 +45,8 @@ Widget _chat(
   AcpLastSeenRegistry registry, {
   bool appShortcuts = false,
 }) {
-  final ssh = _MockSshService();
-  final launchPreferences = _MockLaunchPreferences();
+  final ssh = MockSshService();
+  final launchPreferences = MockHostCliLaunchPreferencesService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());

@@ -2,7 +2,6 @@
 
 import 'dart:async';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,7 +15,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
 
-class _MockSshClient extends Mock implements SSHClient {}
+import '../helpers/mocks.dart';
 
 class _FakeService extends AgentWorktreeService {
   _FakeService(this.state);
@@ -166,7 +165,7 @@ void registerWidgetAgentWorktreeRemovalTests() {
         database = AppDatabase.forTesting(NativeDatabase.memory());
         registry = AgentWorktreeRegistry(SettingsService(database));
         await registry.add(_record);
-        final client = _MockSshClient();
+        final client = MockSshClient();
         when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
         session = SshSession(
           connectionId: 9,

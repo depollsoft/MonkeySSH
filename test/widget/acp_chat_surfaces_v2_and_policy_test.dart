@@ -36,14 +36,10 @@ import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_form_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
-
-class _MockSshService extends Mock implements SshService {}
-
-class _MockLaunchPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 class _StubHostRepository extends Fake implements HostRepository {
   @override
@@ -103,9 +99,9 @@ Widget _wrapChat(
   bool embedded = false,
   ValueChanged<AcpSessionKey>? onSessionChanged,
 }) {
-  final ssh = _MockSshService();
+  final ssh = MockSshService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
-  final launchPreferences = _MockLaunchPreferences();
+  final launchPreferences = MockHostCliLaunchPreferencesService();
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());
   final key = fakeAcpKey();

@@ -17,8 +17,6 @@ const _validPinHash = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=';
 const _shortPinHash = 'AAECAwQFBgcICQoLDA0ODw==';
 const _validPinSalt = 'AAECAwQFBgcICQoLDA0ODw==';
 
-class MockLocalAuthentication extends Mock implements LocalAuthentication {}
-
 /// Registers tests from auth_service_test.dart.
 void registerUnitAuthServiceTests() {
   group('auth_service', () {

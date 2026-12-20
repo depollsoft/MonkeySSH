@@ -206,6 +206,17 @@ String _placeholderGrid(int imageId, {required int cols, required int rows}) =>
 /// inside [WidgetTester.runAsync] (exactly what the painter does — it triggers
 /// the deferred decode), wait for it, then pump so the decoded image composites
 /// before pixel assertions run.
+Future<void> _waitForGraphicsCondition(
+  bool Function() predicate, {
+  Duration timeout = const Duration(milliseconds: 2000),
+  Duration poll = const Duration(milliseconds: 2),
+}) async {
+  final elapsed = Stopwatch()..start();
+  while (!predicate() && elapsed.elapsed < timeout) {
+    await Future<void>.delayed(poll);
+  }
+}
+
 Future<void> _pumpUntilImagesDecoded(
   WidgetTester tester,
   Terminal terminal,
@@ -215,12 +226,9 @@ Future<void> _pumpUntilImagesDecoded(
     for (final id in imageIds) {
       terminal.graphics.imageForPlacement(id);
     }
-    var waited = 0;
-    while (imageIds.any((id) => terminal.graphics.imageById(id) == null) &&
-        waited < 2000) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      waited += 20;
-    }
+    await _waitForGraphicsCondition(
+      () => imageIds.every((id) => terminal.graphics.imageById(id) != null),
+    );
   });
   for (final id in imageIds) {
     expect(
@@ -366,12 +374,7 @@ void registerMonkeyTerminalGraphicsTests() {
       await tester.runAsync(() async {
         final png = await _buildSolidPngBase64(const Color(0xFFFF0000), 24);
         terminal.write('\x1b_Ga=T,f=100,c=8,r=4;$png\x1b\\');
-
-        var waited = 0;
-        while (!terminal.graphics.hasPlacements && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(() => terminal.graphics.hasPlacements);
       });
       await tester.pump();
 
@@ -416,12 +419,9 @@ void registerMonkeyTerminalGraphicsTests() {
           terminal.write(
             '\x1b_Ga=T,i=51,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
           );
-          var waited = 0;
-          while ((terminal.graphics.imageById(51)?.frameCount ?? 0) != 2 &&
-              waited < 2000) {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-            waited += 20;
-          }
+          await _waitForGraphicsCondition(
+            () => (terminal.graphics.imageById(51)?.frameCount ?? 0) == 2,
+          );
         });
         await tester.pump();
 
@@ -487,12 +487,9 @@ void registerMonkeyTerminalGraphicsTests() {
         secondTerminal.write(
           '\x1b_Ga=T,i=57,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((secondTerminal.graphics.imageById(57)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => (secondTerminal.graphics.imageById(57)?.frameCount ?? 0) == 2,
+        );
       });
 
       await tester.pumpWidget(build(secondTerminal));
@@ -522,12 +519,9 @@ void registerMonkeyTerminalGraphicsTests() {
           // parent is decoded here too, outside the fake-async paint.
           await terminal.graphics.resolveImage(58);
           await terminal.graphics.resolveImage(59);
-          var waited = 0;
-          while ((terminal.graphics.imageById(58)?.frameCount ?? 0) != 2 &&
-              waited < 2000) {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-            waited += 20;
-          }
+          await _waitForGraphicsCondition(
+            () => (terminal.graphics.imageById(58)?.frameCount ?? 0) == 2,
+          );
         });
 
         await tester.pumpWidget(
@@ -568,12 +562,9 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=52,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((terminal.graphics.imageById(52)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => (terminal.graphics.imageById(52)?.frameCount ?? 0) == 2,
+        );
       });
 
       await tester.pumpWidget(
@@ -606,12 +597,9 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=60,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((terminal.graphics.imageById(60)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => (terminal.graphics.imageById(60)?.frameCount ?? 0) == 2,
+        );
       });
       await tester.pumpWidget(
         MaterialApp(
@@ -651,12 +639,9 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=55,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((terminal.graphics.imageById(55)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => (terminal.graphics.imageById(55)?.frameCount ?? 0) == 2,
+        );
       });
       await tester.pumpWidget(
         MaterialApp(
@@ -746,12 +731,9 @@ void registerMonkeyTerminalGraphicsTests() {
             '$blue\x1b\\',
           )
           ..write('\x1b_Ga=a,i=56,s=3,v=1,q=2\x1b\\');
-        var waited = 0;
-        while ((terminal.graphics.imageById(56)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => (terminal.graphics.imageById(56)?.frameCount ?? 0) == 2,
+        );
       });
       await tester.pump();
       await tester.pump();
@@ -797,12 +779,9 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=54,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((terminal.graphics.imageById(54)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => (terminal.graphics.imageById(54)?.frameCount ?? 0) == 2,
+        );
       });
       await tester.pump();
       await tester.pump();
@@ -849,12 +828,9 @@ void registerMonkeyTerminalGraphicsTests() {
           terminal.write(
             '\x1b_Ga=T,i=59,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
           );
-          var waited = 0;
-          while ((terminal.graphics.imageById(59)?.frameCount ?? 0) != 2 &&
-              waited < 2000) {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-            waited += 20;
-          }
+          await _waitForGraphicsCondition(
+            () => (terminal.graphics.imageById(59)?.frameCount ?? 0) == 2,
+          );
         });
         await tester.pump();
         terminal.write(List.filled(80, 'line\r\n').join());
@@ -883,12 +859,9 @@ void registerMonkeyTerminalGraphicsTests() {
         await tester.runAsync(() async {
           final png = await _buildSolidPngBase64(const Color(0xFFFF0000), 24);
           terminal.write('\x1b_Ga=T,i=42,f=100,c=8,r=4;$png\x1b\\');
-
-          var waited = 0;
-          while (!terminal.graphics.hasPlacements && waited < 2000) {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-            waited += 20;
-          }
+          await _waitForGraphicsCondition(
+            () => terminal.graphics.hasPlacements,
+          );
         });
         terminal.write('\x1b_Ga=d,d=i,i=42\x1b\\\x1b[H\x1b[2J');
         expect(terminal.graphics.hasPlacements, isFalse);
@@ -1571,11 +1544,7 @@ void registerMonkeyTerminalGraphicsTests() {
       Future<void> writeImage(Color color) async {
         final png = await _buildSolidPngBase64(color, 24);
         terminal.write('\x1b_Ga=T,f=100,c=8,r=4;$png\x1b\\');
-        var waited = 0;
-        while (!terminal.graphics.hasPlacements && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(() => terminal.graphics.hasPlacements);
       }
 
       await tester.runAsync(() => writeImage(const Color(0xFFFF0000)));
@@ -1668,11 +1637,7 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write('\x1b[4:3;58:2::255:60:60mcurly\x1b[0m text gyp\r\n');
         final png = await _buildSolidPngBase64(const Color(0xFFFF0000), 24);
         terminal.write('\x1b_Ga=T,f=100,c=24,r=6;$png\x1b\\');
-        var waited = 0;
-        while (!terminal.graphics.hasPlacements && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(() => terminal.graphics.hasPlacements);
       });
       await tester.pump();
 
@@ -1712,11 +1677,9 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=1,f=100,c=6,r=3,x=0,y=0,w=8,h=16;$png\x1b\\',
         );
-        var waited = 0;
-        while (terminal.graphics.imageById(1) == null && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => terminal.graphics.imageById(1) != null,
+        );
       });
       await tester.pump();
 
@@ -1752,11 +1715,9 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=2,f=100,c=6,r=3,x=1280,y=0,w=1280,h=20;$png\x1b\\',
         );
-        var waited = 0;
-        while (terminal.graphics.imageById(2) == null && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => terminal.graphics.imageById(2) != null,
+        );
       });
       await tester.pump();
 
@@ -1823,11 +1784,9 @@ void registerMonkeyTerminalGraphicsTests() {
         // z=-1 draws behind text; keep the cursor home (C=1) so the text lands on
         // the same cells the image covers.
         terminal.write('\x1b_Ga=T,i=1,f=100,c=6,r=1,z=-1,C=1;$red\x1b\\');
-        var waited = 0;
-        while (terminal.graphics.imageById(1) == null && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGraphicsCondition(
+          () => terminal.graphics.imageById(1) != null,
+        );
         // Bright white glyphs over the image's cells.
         terminal.write('\x1b[97mWWWW');
       });

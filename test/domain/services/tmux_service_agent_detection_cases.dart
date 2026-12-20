@@ -11,15 +11,12 @@ import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart'
     show remoteProfilePathPrefix;
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
 import '../../helpers/mocks.dart';
-
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 /// Registers tests from tmux_service_agent_detection_test.dart.
 void registerDomainServicesTmuxServiceAgentDetectionTests() {
@@ -1092,7 +1089,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
               )
               ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
               ..remoteMuxSessionName = 'main';
-        final monkeyMux = _MockMonkeyMuxService();
+        final monkeyMux = MockMonkeyMuxService();
         final service = TmuxService(monkeyMux: monkeyMux);
         addTearDown(() => service.clearCache(881));
 
@@ -1142,7 +1139,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
                 )
                 ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
                 ..remoteMuxSessionName = 'work';
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           final service = TmuxService(monkeyMux: monkeyMux);
           addTearDown(() => service.clearCache(882));
 
@@ -1197,7 +1194,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
               )
               ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
               ..remoteMuxSessionName = 'main';
-        final monkeyMux = _MockMonkeyMuxService();
+        final monkeyMux = MockMonkeyMuxService();
         final service = TmuxService(monkeyMux: monkeyMux);
         addTearDown(() => service.clearCache(883));
 
@@ -1273,7 +1270,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
               )
               ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
               ..remoteMuxSessionName = 'work';
-        final monkeyMux = _MockMonkeyMuxService();
+        final monkeyMux = MockMonkeyMuxService();
         final service = TmuxService(monkeyMux: monkeyMux);
         addTearDown(() => service.clearCache(884));
 
@@ -1346,7 +1343,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
               )
               ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
               ..remoteMuxSessionName = 'work';
-        final monkeyMux = _MockMonkeyMuxService();
+        final monkeyMux = MockMonkeyMuxService();
         final service = TmuxService(monkeyMux: monkeyMux);
         addTearDown(() => service.clearCache(885));
 
@@ -1423,7 +1420,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
               )
               ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
               ..remoteMuxSessionName = 'work';
-        final monkeyMux = _MockMonkeyMuxService();
+        final monkeyMux = MockMonkeyMuxService();
         final service = TmuxService(monkeyMux: monkeyMux);
         addTearDown(() => service.clearCache(886));
 
@@ -1475,7 +1472,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
               )
               ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
               ..remoteMuxSessionName = 'work';
-        final monkeyMux = _MockMonkeyMuxService();
+        final monkeyMux = MockMonkeyMuxService();
         final service = TmuxService(monkeyMux: monkeyMux);
         addTearDown(() => service.clearCache(887));
 

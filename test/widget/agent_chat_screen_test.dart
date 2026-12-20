@@ -376,7 +376,7 @@ Future<void> _pumpWithSftpRoute(
     FluttyTheme.debugUseSystemFonts = false;
   });
   await tester.pumpWidget(MaterialApp.router(routerConfig: router));
-  await tester.pumpAndSettle();
+  await _settleFast(tester);
 }
 
 class _StubHostRepository extends Fake implements HostRepository {
@@ -517,6 +517,18 @@ const _handoffAgents = [
   ),
 ];
 
+/// Flushes microtasks, post-frame callbacks, and a rebuild without running
+/// unrelated Material ink-ripple or decoration settle frames.
+Future<void> _pumpReady(WidgetTester tester) async {
+  await tester.pump(Duration.zero);
+  await tester.pump(Duration.zero);
+}
+
+/// Settles route, sheet, dialog, menu, composer, or scroll animations with a
+/// larger step than Flutter's default 100 ms.
+Future<int> _settleFast(WidgetTester tester) =>
+    tester.pumpAndSettle(const Duration(milliseconds: 200));
+
 Future<void> _openComposer(WidgetTester tester) async {
   await tester.tap(
     find.descendant(
@@ -524,7 +536,7 @@ Future<void> _openComposer(WidgetTester tester) async {
       matching: find.byType(TextField),
     ),
   );
-  await tester.pumpAndSettle();
+  await _settleFast(tester);
 }
 
 class _UsageReader extends Fake implements AgentManagementService {
@@ -635,7 +647,7 @@ void main() {
     (tester) async {
       final chat = await pumpResetChat(tester, modelPicker: true);
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('Review'), findsOneWidget);
       final switched = chat.failed.copyWith(
         configOptions: const [
@@ -653,11 +665,11 @@ void main() {
       );
       expect(switched.activeModel, chat.failed.activeModel);
       chat.emit(switched);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('Review'), findsNothing);
       expect(chat.reader.current!(), isFalse);
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('Review'), findsNothing);
       expect(chat.reader.reads, 1);
     },
@@ -668,9 +680,9 @@ void main() {
   ) async {
     final chat = await pumpResetChat(tester, modelPicker: true);
     chat.emit(chat.failed);
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await tester.tap(find.text('Review'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     chat.emit(
       chat.failed.copyWith(
         modelState: const AcpModelState(
@@ -679,9 +691,9 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await tester.tap(find.text('Use 1 reset'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(chat.reader.writes, 0);
     expect(find.text('Review'), findsNothing);
   });
@@ -701,15 +713,15 @@ void main() {
             ),
           ),
         );
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(chat.reader.current!(), isFalse);
         navigator.pop();
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
       }
 
       final pending = chat.reader.pendingRead = Completer<AgentUsage?>();
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       await leaveAndReturn();
       expect(chat.reader.current!(), isFalse);
       pending.complete(
@@ -720,12 +732,12 @@ void main() {
           windows: [AgentUsageWindow(label: 'Weekly', usedPercent: 100)],
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('Review'), findsNothing);
       chat.emit(chat.session);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('Review'), findsOneWidget);
       await leaveAndReturn();
       expect(find.text('Review'), findsNothing);
@@ -738,20 +750,20 @@ void main() {
     (tester) async {
       final chat = await pumpResetChat(tester);
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('Review'), findsOneWidget);
       await tester.pump(const Duration(minutes: 4));
       await tester.tap(findTooltip('Search chat'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Review'), findsNothing);
       await tester.tap(
         find.byKey(const ValueKey('acp-transcript-search-close')),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Review'), findsOneWidget);
       expect(chat.reader.reads, 1);
       await tester.pump(const Duration(minutes: 1, seconds: 1));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('Review'), findsNothing);
       expect(chat.reader.reads, 1);
     },
@@ -762,7 +774,7 @@ void main() {
     (tester) async {
       final chat = await pumpResetChat(tester, modelPicker: true);
       chat.emit(chat.failed.copyWith(clearActiveModel: true));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(chat.reader.reads, 1);
       expect(find.text('Review'), findsOneWidget);
     },
@@ -788,7 +800,7 @@ void main() {
     ]) {
       tester.binding.handleAppLifecycleStateChanged(state);
     }
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     expect(chat.reader.reads, 0);
     expect(find.text('Review'), findsNothing);
   });
@@ -805,27 +817,27 @@ void main() {
       );
       chat.reader.cached = nearLimit;
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(chat.reader.reads, 1);
       expect(find.text('Review'), findsNothing);
       await tester.pump(const Duration(seconds: 15));
       expect(chat.reader.reads, 1);
       chat.reader.cached = null;
       await tester.pump(const Duration(seconds: 15));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(chat.reader.reads, 2);
       expect(find.text('Review'), findsOneWidget);
       chat.emit(chat.session);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       chat.reader.cached = nearLimit;
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       chat.emit(chat.session);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       await tester.pump(const Duration(seconds: 45));
       expect(chat.reader.reads, 3);
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       await tester.pump(const Duration(seconds: 45));
       await tester.pump(const Duration(seconds: 45));
       expect(chat.reader.reads, 5);
@@ -838,16 +850,16 @@ void main() {
       final chat = await pumpResetChat(tester);
       final pending = chat.reader.pendingWrite = Completer<AgentResetOutcome>();
       chat.emit(chat.failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       await tester.tap(find.text('Review'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Use 1 reset'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(chat.reader.writes, 1);
       await tester.tap(findTooltip('Dismiss reset offer'));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       pending.complete(AgentResetOutcome.unknown);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(chat.reader.reads, 2);
       expect(find.text('Review'), findsNothing);
       expect(find.textContaining('confirm the reset'), findsOneWidget);
@@ -866,31 +878,31 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(reader.reads, 0);
       emit(failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(reader.reads, 1);
       expect(find.text('Review'), findsOneWidget);
       await tester.tap(find.text('Review'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Cancel'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(findTooltip('Dismiss reset offer'));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       emit(failed.copyWith(title: 'Changed'));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('Review'), findsNothing);
       expect(reader.reads, 1);
       expect(reader.writes, 0);
       emit(session);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       emit(failed);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       await tester.tap(find.text('Review'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Use 1 reset'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(reader.writes, 1);
       expect(find.text('Review'), findsNothing);
       // One read per failed turn and one after redemption.
@@ -1146,7 +1158,7 @@ void main() {
     final manager = _SubagentStopManager(sessions: [session]);
     addTearDown(manager.dispose);
     await tester.pumpWidget(_wrap(manager, connectOnMount: false));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     await tester.tap(find.widgetWithText(TextButton, 'Stop'));
     expect(manager.stoppedSubagents, ['scout']);
@@ -1156,7 +1168,7 @@ void main() {
     await tester.tap(
       find.descendant(of: panel, matching: find.textContaining('1 subagent')),
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(
       find.descendant(of: panel, matching: find.text('Reconnect review')),
       findsOneWidget,
@@ -1178,7 +1190,7 @@ void main() {
     await tester.tap(
       find.text('Copilot CLI · general-purpose · Working').first,
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Read notes'), findsOneWidget);
     expect(find.text('Copilot CLI · '), findsOneWidget);
     expect(
@@ -1288,10 +1300,10 @@ void main() {
     // its opening-time fallback), then clear the model live and verify the app
     // bar drops GPT-5.4 instead of sticking to the opening-time fallback.
     Navigator.of(tester.element(find.text('Codex · GPT-5.4 · '))).pop();
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     await tester.tap(find.text('Security review').first);
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Codex · GPT-5.4 · '), findsOneWidget);
 
     timeline.apply(
@@ -1424,11 +1436,11 @@ void main() {
       // Close the sheet and open the finished handoff from its inline row in
       // the chat transcript.
       Navigator.of(tester.element(find.byType(AcpAgentWorkSheet))).pop();
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(find.text('Review calc.py'), findsOneWidget);
       await tester.tap(find.text('Review calc.py'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Codex · GPT-5.4 · '), findsOneWidget);
       expect(
         find.descendant(of: find.byType(AppBar), matching: find.text('Idle')),
@@ -1439,7 +1451,7 @@ void main() {
       // Returning to chat and starting a follow-up turn brings the handoff
       // subagent back into the live subagent list until it finishes again.
       await tester.pageBack();
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       manager.emit(AcpSessionManagerState(sessions: [runningSession]));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
@@ -1510,12 +1522,12 @@ void main() {
     final manager = FakeAcpSessionManager(sessions: [session]);
     addTearDown(manager.dispose);
     await tester.pumpWidget(_wrap(manager, connectOnMount: false));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     // Open RFD subagent window and verify prompt renders visibly as first
     // message above the agent reply (not hidden in a collapsed status row).
     await tester.tap(find.text('RFD Scout'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     final rfdPrompt = find.descendant(
       of: find.byType(AcpUserPromptView),
       matching: find.text(
@@ -1533,12 +1545,12 @@ void main() {
     );
 
     await tester.pageBack();
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     // Open Copilot subagent window and verify prompt extracted from rawInput
     // renders visibly above the subagent reply.
     await tester.tap(find.text('Copilot Scout'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     final copilotPrompt = find.descendant(
       of: find.byType(AcpUserPromptView),
       matching: find.text(
@@ -1602,7 +1614,7 @@ void main() {
       );
       addTearDown(manager.dispose);
       await tester.pumpWidget(_wrap(manager, connectOnMount: false));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(find.text('$owner · Allow Bash?'), findsOneWidget);
     }
   });
@@ -1625,7 +1637,7 @@ void main() {
         },
       ),
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     Future<void> show(AcpSessionState next) async {
       manager.emit(AcpSessionManagerState(sessions: [next]));
@@ -2014,7 +2026,7 @@ void main() {
         );
         expect(sheetButton, findsOneWidget);
         await tester.tap(sheetButton);
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
 
         expect(ptyCommands, hasLength(1));
         expect(manager.stoppedUnusedBridges, [setupKey.value]);
@@ -2049,9 +2061,9 @@ void main() {
       final manager = FakeAcpSessionManager(sessions: [session]);
       addTearDown(manager.dispose);
       await tester.pumpWidget(_wrap(manager, connectOnMount: false));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       await tester.tap(find.text('Scout'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       final thread = find.byType(AcpMessageThread);
       bool follows() => tester.widget<AcpMessageThread>(thread).followTail;
@@ -2060,7 +2072,7 @@ void main() {
           .first;
       final position = tester.state<ScrollableState>(scrollable).position
         ..pointerScroll(-300);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(follows(), isFalse);
 
       final gesture = await tester.startGesture(tester.getCenter(scrollable));
@@ -2068,13 +2080,13 @@ void main() {
       await tester.pump();
       expect(follows(), isFalse);
       await gesture.up();
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(follows(), isTrue);
 
       position.pointerScroll(-300);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.fling(scrollable, const Offset(0, -180), 2500);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(follows(), isTrue);
 
       append('\n\nFinal report');
@@ -2083,7 +2095,7 @@ void main() {
           sessions: [session.copyWith(timeline: timeline.snapshot())],
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(position.extentAfter, lessThanOrEqualTo(2));
     },
   );
@@ -2120,27 +2132,27 @@ void main() {
       );
       expect(find.text('Verifier'), findsNothing);
       await tester.tap(find.text('Scout'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Verifier'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tapSelectableSubstring(tester, 'Open source');
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(opened?.queryParameters['cwd'], '/work/child');
       await tester.tap(find.text('SFTP browser'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Verifier'), findsWidgets);
       await tester.pageBack();
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Verifier'), findsOneWidget);
       expect(find.text('Open source', findRichText: true), findsNothing);
       await tester.pageBack();
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.byType(AcpComposer), findsOneWidget);
       expect(find.byType(AcpOngoingActivityBar), findsNothing);
       expect(find.text('Scout'), findsOneWidget);
 
       await tester.tap(findTooltip('Search chat'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.enterText(
         find.descendant(
           of: find.byType(AcpTranscriptSearchBar),
@@ -2149,9 +2161,9 @@ void main() {
         'Open source',
       );
       await tester.pump(const Duration(milliseconds: 400));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Scout'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Verifier'), findsWidgets);
       expect(
         find.byKey(const ValueKey('acp-search-match-highlight')),
@@ -2186,13 +2198,13 @@ void main() {
     final manager = FakeAcpSessionManager(sessions: [session]);
     addTearDown(manager.dispose);
     await tester.pumpWidget(_wrap(manager, connectOnMount: false));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     final panel = find.byType(AcpOngoingActivityBar);
     for (final title in ['Reconnect review', 'Watch CI']) {
       await tester.tap(find.text('1 subagent · 1 running · 1 queued'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.descendant(of: panel, matching: find.text(title)));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.textContaining('has been trimmed'), findsOneWidget);
       if (title == 'Reconnect review') {
         expect(find.text('Copilot CLI · '), findsOneWidget);
@@ -2214,7 +2226,7 @@ void main() {
         );
         await tester.tap(find.text('Close'));
       }
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
     }
   });
 
@@ -2244,7 +2256,7 @@ void main() {
           ? 'lib/main.dart'
           : markdown.replaceAll('`', '');
       await tapSelectableSubstring(tester, label);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('SFTP browser'), findsOneWidget);
       expect(opened?.path, '/sftp/${session.key.hostId}');
       expect(opened?.queryParameters, {
@@ -2278,11 +2290,11 @@ void main() {
     Uri? opened;
     await _pumpWithSftpRoute(tester, session, (uri) => opened = uri);
     await tester.tap(find.text('my notes.txt'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(opened?.queryParameters['path'], '/tmp/my notes.txt');
 
     await tester.tap(find.text('SFTP browser'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Could not open in SFTP'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -2314,23 +2326,23 @@ void main() {
             mediaViewInsets: const EdgeInsets.only(bottom: 300),
           ),
         );
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         final composer = find.byType(AcpComposer);
         // Until the platform responds, keep normal keyboard avoidance.
         expect(tester.getBottomLeft(composer).dy, 500);
         keyboard.debugSetVisible(visible: true);
         await tester.enterText(find.byType(TextField), 'Keep this draft');
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(tester.getBottomLeft(composer).dy, 500);
 
         // System Back can hide the IME without clearing focus or its old inset.
         // The inset is only dropped once it has stopped moving.
         keyboard.debugSetVisible(visible: false);
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         expect(tester.getBottomLeft(composer).dy, 500);
         await tester.pump(staleKeyboardInsetDelay);
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         expect(tester.getBottomLeft(composer).dy, 766);
         expect(
           tester
@@ -2342,7 +2354,7 @@ void main() {
         expect(find.text('Keep this draft'), findsOneWidget);
 
         keyboard.debugSetVisible(visible: true);
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         expect(tester.getBottomLeft(composer).dy, 500);
       },
     );
@@ -2357,7 +2369,7 @@ void main() {
     final other = fakeAcpSession(key: fakeAcpKey(acpSessionId: 'other'));
     final manager = FakeAcpSessionManager(sessions: [current, other]);
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     final thread = tester.widget<AcpMessageThread>(
       find.byType(AcpMessageThread),
     );
@@ -2369,7 +2381,7 @@ void main() {
         ],
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     expect(
       identical(
         tester.widget<AcpMessageThread>(find.byType(AcpMessageThread)),
@@ -2385,7 +2397,7 @@ void main() {
         ],
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     expect(find.text('Current updated'), findsOneWidget);
   });
 
@@ -2396,7 +2408,7 @@ void main() {
       timeline: fakeAcpTimeline('Hello from the agent'),
     );
     await tester.pumpWidget(_wrap(FakeAcpSessionManager(sessions: [session])));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.byType(AcpMessageThread), findsOneWidget);
     expect(
@@ -2409,7 +2421,7 @@ void main() {
     expect(findTooltip('Session settings'), findsNothing);
     expect(findTooltip('Chat actions'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Session settings'), findsOneWidget);
   });
 
@@ -2418,7 +2430,7 @@ void main() {
   ) async {
     final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(findTooltip('Switch agent session'), findsOneWidget);
     expect(find.textContaining('Type / for commands'), findsOneWidget);
@@ -2437,9 +2449,9 @@ void main() {
 
     await _openComposer(tester);
     await tester.tap(findTooltip('Change permission'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('YOLO').last);
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(manager.autoApprovePermissionSets, [true]);
   });
 
@@ -2591,11 +2603,11 @@ void main() {
         sftpClient: sftp,
       ),
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     await _openComposer(tester);
     await tester.tap(findTooltip('Change model'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Model'), findsOneWidget);
     expect(find.text('Scoped models'), findsOneWidget);
     expect(find.text('anthropic/Claude Sonnet'), findsNWidgets(2));
@@ -2603,7 +2615,7 @@ void main() {
     expect(find.text('google/Gemini Pro'), findsNothing);
 
     await tester.tap(find.text('Show all models'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('All models'), findsOneWidget);
     expect(find.text('anthropic/Claude Sonnet'), findsNWidgets(2));
     expect(find.text('openai/GPT-5'), findsOneWidget);
@@ -2639,13 +2651,13 @@ void main() {
       ],
     );
     await tester.pumpWidget(_wrap(manager, routeKey: key));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await _openComposer(tester);
 
     // The pill names the group as well as the model.
     expect(find.text('Claude · Claude model 2'), findsOneWidget);
     await tester.tap(findTooltip('Change model'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     // The group of the model in use is open; the other is one row.
     expect(find.text('Claude model 2'), findsOneWidget);
     expect(find.text('Claude model 7'), findsOneWidget);
@@ -2653,10 +2665,10 @@ void main() {
     expect(find.text('Codex model 1'), findsNothing);
 
     await tester.tap(find.text('Codex'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Claude model 7'), findsNothing);
     await tester.tap(find.text('Codex model 3'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(manager.configOptionSets, [('model', 'codex/m3')]);
   });
 
@@ -2728,25 +2740,25 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await _openComposer(tester);
 
     final visibility = ProviderScope.containerOf(
       tester.element(find.byType(AgentChatScreen)),
     ).read(hiddenAgentToolsProvider(key.hostId).notifier);
     await visibility.setHidden(AgentLaunchTool.codex, hidden: true);
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await tester.tap(findTooltip('Change model'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Hand off to'), findsNothing);
     expect(find.text('Codex'), findsNothing);
     await tester.tapAt(const Offset(5, 5));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     await visibility.setHidden(AgentLaunchTool.codex, hidden: false);
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await tester.tap(findTooltip('Change model'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     // The agents that can take over, below this agent's own models. The
     // chat's own agent and one that cannot start are not among them.
     expect(find.text('Opus'), findsOneWidget);
@@ -2759,7 +2771,7 @@ void main() {
     );
 
     await tester.tap(find.text('Codex'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Codex could not start right now.'), findsOneWidget);
     expect(manager.stopped, isEmpty);
     expect(opened, isEmpty);
@@ -2767,12 +2779,12 @@ void main() {
     tester
         .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger).first)
         .removeCurrentSnackBar();
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     await tester.tap(findTooltip('Change model'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Codex'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     // Switching starts the target agent's real native session directly with
     // carried conversation context, then stops the outgoing session.
     expect(manager.starts.last.providerId, AcpBuiltinProviderIds.codex);
@@ -2807,7 +2819,7 @@ void main() {
         ],
       );
       await tester.pumpWidget(_wrap(manager, routeKey: key, embedded: true));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       expect(
         find.byKey(const ValueKey('acp-chat-handoff-context-banner')),
@@ -2822,7 +2834,7 @@ void main() {
       await tester.tap(
         find.byKey(const ValueKey('acp-chat-handoff-context-dismiss')),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       expect(manager.clearedPendingHandoffKeys, [key]);
       expect(
@@ -2904,7 +2916,7 @@ void main() {
           overrides: [acpHandoffServiceProvider.overrideWithValue(service)],
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       // Switch policy from YOLO down to Ask after initial discovery ran in YOLO.
       manager.emit(
@@ -2916,13 +2928,13 @@ void main() {
           ],
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       await _openComposer(tester);
       await tester.tap(findTooltip('Change model'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Copilot CLI'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(
         manager.starts.single.providerId,
@@ -2976,10 +2988,10 @@ void main() {
           ]),
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await _openComposer(tester);
       await tester.tap(findTooltip('Change model'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Opus'), findsOneWidget);
       expect(find.text('Hand off to'), findsNothing);
     },
@@ -3020,7 +3032,7 @@ void main() {
           theme: theme,
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       final caption = tester.widget<Text>(find.text('model'));
       final pill = theme.colorScheme.surfaceContainerHighest;
       expect(
@@ -3112,7 +3124,7 @@ void main() {
           preferredFontSize: 20,
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(tester.getSize(find.byType(AgentChatScreen)).width, 320);
       expect(tester.takeException(), isNull);
       await _openComposer(tester);
@@ -3234,7 +3246,7 @@ void main() {
         final pill = findTooltip('Change ${entry.key}');
         final pillLabel = find.text(entry.value);
         await tester.scrollUntilVisible(pill, 80, scrollable: scrollable);
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(pillLabel, findsOneWidget);
         expect(pillLabel.hitTestable(), findsOneWidget);
         expect(pill.hitTestable(), findsOneWidget);
@@ -3257,16 +3269,16 @@ void main() {
         -80,
         scrollable: scrollable,
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(
         tester.getTopLeft(find.text('Sonnet')).dy,
         greaterThan(tester.getTopLeft(find.byType(AcpComposer)).dy),
       );
 
       await tester.tap(findTooltip('Change model'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Opus').last);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(manager.configOptionSets, contains(('model', 'opus')));
 
       await tester.scrollUntilVisible(
@@ -3274,12 +3286,12 @@ void main() {
         80,
         scrollable: scrollable,
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Off'), findsOneWidget);
       await tester.tap(findTooltip('Change fast mode'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('On').last);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(manager.configOptionSets, contains(('fast-mode', 'on')));
 
       await tester.scrollUntilVisible(
@@ -3287,11 +3299,11 @@ void main() {
         80,
         scrollable: scrollable,
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(findTooltip('Change effort'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('High').last);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(manager.configOptionSets, contains(('effort', 'high')));
 
       await tester.scrollUntilVisible(
@@ -3299,11 +3311,11 @@ void main() {
         80,
         scrollable: scrollable,
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(findTooltip('Change mode'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.widgetWithText(MenuItemButton, 'Ask'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(manager.modeSets, contains('ask'));
 
       await tester.scrollUntilVisible(
@@ -3311,11 +3323,11 @@ void main() {
         80,
         scrollable: scrollable,
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(findTooltip('Change permission'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('YOLO').last);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(manager.configOptionSets, contains(('yolo', true)));
       expect(tester.takeException(), isNull);
     },
@@ -3361,18 +3373,18 @@ void main() {
             ],
           ),
         );
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         final field = find.byType(TextField);
         final draft = '${List.filled(12, 'A line of the draft').join('\n')}\n';
         await tester.enterText(field, draft);
         inset.value = 400;
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
 
         final surface = find.byKey(const ValueKey('acp-composer-surface'));
         final before = tester.getRect(surface);
         final editable = tester.element(find.byType(EditableText));
         await tester.enterText(field, '$draft/');
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
 
         void expectComposerVisible({double keyboardShift = 0}) {
           final rect = tester.getRect(surface);
@@ -3393,11 +3405,11 @@ void main() {
         expect(pickerRect.height, lessThan(240));
 
         inset.value = 510;
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expectComposerVisible(keyboardShift: 110);
         expect(tester.getSize(picker).height, lessThan(pickerRect.height));
         inset.value = 400;
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expectComposerVisible();
 
         await tester.scrollUntilVisible(
@@ -3408,11 +3420,11 @@ void main() {
             matching: find.byType(Scrollable),
           ),
         );
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         await tester.ensureVisible(find.text('/command-23'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         await tester.tap(find.text('/command-23'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(picker, findsNothing);
         expect(
           tester.widget<TextField>(field).controller!.text,
@@ -3446,13 +3458,13 @@ void main() {
       ],
     );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await _openComposer(tester);
     await tester.tap(findTooltip('Change model'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Copilot Fusion'), findsOneWidget);
     await tester.tap(find.text('Copilot Fusion'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(manager.configOptionSets, [('model', 'auto')]);
   });
 
@@ -3481,7 +3493,7 @@ void main() {
       ],
     );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     // The pill asks for a tier until one is chosen: Copilot does not report
     // the tier in use.
@@ -3500,9 +3512,9 @@ void main() {
 
     await _openComposer(tester);
     await tester.tap(findTooltip('Change fusion tier'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('High').last);
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(
       find.descendant(of: pill, matching: find.text('High')),
       findsOneWidget,
@@ -3511,9 +3523,9 @@ void main() {
     // Copilot refuses a tier that a managed setting locks.
     manager.promptError = StateError('locked');
     await tester.tap(findTooltip('Change fusion tier'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Max').last);
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Could not change fusion tier.'), findsOneWidget);
     expect(
       find.descendant(of: pill, matching: find.text('High')),
@@ -3524,11 +3536,11 @@ void main() {
       ..promptError = null
       ..promptStopReason = AcpStopReason.refusal;
     ScaffoldMessenger.of(tester.element(pill)).clearSnackBars();
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(findTooltip('Change fusion tier'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Standard').last);
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Could not change fusion tier.'), findsOneWidget);
     expect(
       find.descendant(of: pill, matching: find.text('High')),
@@ -3554,11 +3566,11 @@ void main() {
         ],
       ),
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     ScaffoldMessenger.of(tester.element(pill)).clearSnackBars();
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(findTooltip('Change fusion tier'), warnIfMissed: false);
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Max'), findsNothing);
   });
 
@@ -3585,18 +3597,18 @@ void main() {
       ],
     );
     await tester.pumpWidget(_wrap(manager, embedded: true));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.text('Ask'), findsOneWidget);
     expect(find.text('Permission'), findsNothing);
     await _openComposer(tester);
     await tester.tap(findTooltip('Change permission'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Permission'), findsOneWidget);
     expect(find.text('YOLO'), findsOneWidget);
     expect(find.text('Plan only'), findsOneWidget);
     await tester.tap(find.text('Plan only'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(manager.configOptionSets, contains(('approval-mode', 'plan')));
   });
 
@@ -3653,7 +3665,7 @@ void main() {
               theme: theme,
             ),
           );
-          await tester.pumpAndSettle();
+          await _pumpReady(tester);
 
           final modelPill = find.byKey(
             const ValueKey('acp-quick-selector-pill-Model'),
@@ -3725,7 +3737,7 @@ void main() {
     await tester.pumpWidget(
       _wrap(manager, mediaPadding: const EdgeInsets.only(bottom: 34)),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.text('Default'), findsOneWidget);
     expect(findTooltip('Change mode'), findsOneWidget);
@@ -3787,7 +3799,7 @@ void main() {
           sftpClient: sftp,
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       final preview = find.byType(AcpInlineImage);
       expect(
         find.descendant(of: preview, matching: find.byType(Image)),
@@ -3795,7 +3807,7 @@ void main() {
       );
       verify(file.close).called(1);
       await tester.tap(preview);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('capture #1.png'), findsOneWidget);
       expect(
         find.descendant(
@@ -3829,7 +3841,7 @@ void main() {
       ),
     );
     await tester.pumpWidget(_wrap(FakeAcpSessionManager(sessions: [session])));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(find.byType(Image), findsOneWidget);
     final preview =
@@ -3839,7 +3851,7 @@ void main() {
       find.byType(AcpInlineImage),
     );
     inlineImage.onTap!(inlineImage.image);
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     // The same viewer as SFTP image previews.
     expect(find.byType(ImageViewerScreen), findsOneWidget);
@@ -3903,7 +3915,7 @@ void main() {
         sftpClient: sftp,
       ),
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(
       find.descendant(
         of: find.byType(AcpInlineImage),
@@ -3951,7 +3963,7 @@ void main() {
         ],
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     expect(find.text('Active conversation'), findsWidgets);
     expect(
       find.text('Recent ${AcpBuiltinProviderIds.copilotCli}'),
@@ -3972,7 +3984,7 @@ void main() {
         size: const Size(1100, 800),
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     expect(tester.getSize(find.byType(AgentChatScreen)).width, 1100);
     expect(tester.takeException(), isNull);
 
@@ -4027,7 +4039,7 @@ void main() {
               preferredFontSize: 8,
             ),
           );
-          await tester.pumpAndSettle();
+          await _pumpReady(tester);
 
           final context = tester.element(find.byType(AcpMessageThread));
           final letterSpacing =
@@ -4074,7 +4086,7 @@ void main() {
       await tester.pumpWidget(
         _wrap(FakeAcpSessionManager(sessions: [session]), embedded: true),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       final column = transcriptColumn(tester);
       expect(column.left, 12);
@@ -4415,7 +4427,7 @@ void main() {
         final chip = actions.activityChip.value;
         expect(chip, isNotNull);
         chip!.onTap();
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
 
         expect(tester.takeException(), isNull);
         final list = find.byType(AcpOngoingActivityList);
@@ -4433,7 +4445,7 @@ void main() {
         manager.emit(
           AcpSessionManagerState(sessions: [fakeAcpSession(key: key)]),
         );
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         expect(tester.takeException(), isNull);
         expect(find.text('No ongoing activity'), findsOneWidget);
       },
@@ -4481,7 +4493,7 @@ void main() {
           preferredFontSize: 8,
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       final label = tester.widget<Text>(find.text(longModel));
       final full = (TextPainter(
@@ -4505,7 +4517,7 @@ void main() {
           preferredFontSize: 8,
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       double fullWidth(String text) {
         final label = tester.widget<Text>(find.text(text));
@@ -4539,7 +4551,7 @@ void main() {
           embedded: true,
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       expect(tester.getSize(find.text(longModel)).width, 110);
       expect(tester.takeException(), isNull);
@@ -4561,7 +4573,7 @@ void main() {
             embedded: true,
           ),
         );
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         final context = tester.element(find.text(longModel));
         expect(Theme.of(context).brightness, Brightness.light);
         final label = tester.widget<Text>(find.text(longModel));
@@ -4601,7 +4613,7 @@ void main() {
           embedded: true,
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       final row = find.descendant(
         of: find.byKey(const ValueKey('acp-composer-controls')),
@@ -4613,11 +4625,11 @@ void main() {
 
       await _openComposer(tester);
       await tester.drag(row, const Offset(-60, 0));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect((fade().fadesStart, fade().fadesEnd), (true, true));
 
       await tester.drag(row, const Offset(-2000, 0));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect((fade().fadesStart, fade().fadesEnd), (true, false));
       expect(tester.takeException(), isNull);
     });
@@ -4633,7 +4645,7 @@ void main() {
           preferredFontSize: 8,
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       final fade = tester.state<ScrollEdgeFadeState>(
         find.byType(ScrollEdgeFade),
@@ -4649,7 +4661,7 @@ void main() {
       sessions: [fakeAcpSession(status: AcpConnectionStatus.failed)],
     );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.text('agent connection failed'), findsOneWidget);
     expect(find.widgetWithText(TextButton, 'Reconnect'), findsOneWidget);
@@ -4697,7 +4709,7 @@ void main() {
     await tester.pumpWidget(
       _wrap(manager, routeKey: oldKey, hasActiveSshSession: true),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.textContaining('Recovered session'), findsOneWidget);
     expect(find.byType(AcpComposer), findsOneWidget);
@@ -4742,11 +4754,11 @@ void main() {
       ]
       ..resumeInPlaceGate = Completer<void>();
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Resume another session'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Earlier work'));
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
@@ -4830,7 +4842,7 @@ void main() {
       await tester.pumpWidget(TickerMode(enabled: false, child: chat));
       await tester.pump();
       await tester.pumpWidget(TickerMode(enabled: true, child: chat));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       final target = find.text('Write to file-5');
       final panel = find
           .ancestor(
@@ -4897,31 +4909,31 @@ void main() {
                 : null,
           ),
         );
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         if (embedded) {
           actions.openSearch();
         } else {
           await tester.tap(findTooltip('Search chat'));
         }
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         final search = find.byType(AcpTranscriptSearchBar);
         expect(search, findsOneWidget);
         await tester.tap(find.text('More'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(find.text('Always allow'), findsOneWidget);
         await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(find.text('Always allow'), findsNothing);
         expect(search, findsOneWidget);
         await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(search, findsNothing);
         expect(find.text('More'), findsOneWidget);
         expect(manager.permissionResponses, isEmpty);
         expect(terminalBacks, 0);
         if (embedded) {
           await tester.binding.handlePopRoute();
-          await tester.pumpAndSettle();
+          await _settleFast(tester);
           expect(terminalBacks, 1);
         }
       },
@@ -4953,13 +4965,13 @@ void main() {
       ],
     );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.byType(AcpPermissionSurface), findsOneWidget);
     expect(find.text('Allow once'), findsOneWidget);
 
     await tester.tap(find.text('Allow once'));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(manager.permissionResponses, [('req-1', 'allow-1')]);
   });
@@ -4983,7 +4995,7 @@ void main() {
       ],
     )..pendingWriteContents['write-1'] = 'updated contents';
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.text('Write to main.dart'), findsOneWidget);
     expect(find.text('updated contents'), findsNothing);
@@ -5018,13 +5030,13 @@ void main() {
       ],
     );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.byType(AcpElicitationSurface), findsOneWidget);
     expect(find.text('Which strategy?'), findsOneWidget);
     expect(find.text('Copilot CLI'), findsWidgets);
     await tester.tap(find.text('Skip'));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     expect(manager.declinedElicitations, ['s:elicit-1']);
   });
 
@@ -5056,9 +5068,9 @@ void main() {
     );
     final manager = FakeAcpSessionManager(sessions: [session]);
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     await tester.tap(find.text('Answer'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     // With nothing left pending, the panel has no height but stays mounted,
     // so the surface can still say what happened.
@@ -5067,7 +5079,7 @@ void main() {
         sessions: [session.copyWith(pendingElicitations: const [])],
       ),
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.text('Copilot CLI withdrew this request.'), findsOneWidget);
   });
 
@@ -5113,18 +5125,18 @@ void main() {
         ],
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Working tree changes'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(service.statusDirectories, ['/home/dev/project']);
     await tester.tap(find.text('a.dart'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(findTooltip('Ask the agent about this hunk'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     final field = tester.widget<TextField>(
       find.descendant(
@@ -5147,17 +5159,17 @@ void main() {
       ],
     );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Delete session'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(find.text('Delete session?'), findsOneWidget);
     expect(find.textContaining('cannot be undone'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(manager.deleted, isEmpty);
     expect(find.byType(AcpComposer), findsOneWidget);
@@ -5190,7 +5202,7 @@ void main() {
       );
       await tester.pump();
       await tester.tap(findTooltip('Send'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
     }
 
     testWidgets('/resume picks a stored session and loads it into this chat', (
@@ -5204,7 +5216,7 @@ void main() {
       await tester.pumpWidget(
         _wrap(manager, embedded: true, onSessionChanged: changed.add),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       await sendDraft(tester, '/resume');
 
@@ -5248,7 +5260,7 @@ void main() {
       );
 
       manager.resumeInPlaceGate!.complete();
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(find.textContaining('loading '), findsNothing);
       expect(changed.single.bridgeId, key.bridgeId);
@@ -5261,14 +5273,14 @@ void main() {
         sessions: [fakeAcpSession(key: key, capabilities: loadCapabilities)],
       )..storedSessions = stored;
       await tester.pumpWidget(_wrap(manager));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       await tester.tap(find.byIcon(Icons.more_vert));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Resume another session'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('The open conversation'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.resumesInPlace, isEmpty);
       expect(find.text('Fix the flaky parser test'), findsOneWidget);
@@ -5296,11 +5308,11 @@ void main() {
       await tester.pumpWidget(
         _wrap(manager, embedded: true, onSessionChanged: changed.add),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       await sendDraft(tester, '/resume');
       await tester.tap(find.text('Fix the flaky parser test'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(find.textContaining('Stop the current turn'), findsOneWidget);
       expect(changed, isEmpty);
@@ -5315,7 +5327,7 @@ void main() {
         sessions: [fakeAcpSession(key: key)],
       )..storedSessions = stored;
       await tester.pumpWidget(_wrap(manager));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       await sendDraft(tester, '/resume');
 
@@ -5323,7 +5335,7 @@ void main() {
       expect(manager.storedSessionLists, isEmpty);
       expect(find.text('Fix the flaky parser test'), findsNothing);
       await tester.tap(find.byIcon(Icons.more_vert));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Resume another session'), findsNothing);
     });
   });
@@ -5343,12 +5355,12 @@ void main() {
             ),
           );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Fork session'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(manager.forkCount, 1);
     expect(find.text('Fork could not start.'), findsOneWidget);
@@ -5383,17 +5395,17 @@ void main() {
             ),
           ]);
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Fork session'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     // The shared concurrency choice is presented.
     expect(find.text('Stop and continue free'), findsOneWidget);
     await tester.tap(find.text('Stop and continue free'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     // The blocking session was stopped and the fork was retried.
     expect(manager.stopped, contains(blockingKey.value));
@@ -5422,12 +5434,12 @@ void main() {
             ),
           );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Fork session'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(find.text('Stop and continue free'), findsNothing);
     expect(find.text('Unlock parallel native chats'), findsOneWidget);
@@ -5452,7 +5464,7 @@ void main() {
           preferredFontFamily: 'Roboto Mono',
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(tester.getSize(find.byType(AgentChatScreen)).width, 1100);
       expect(tester.takeException(), isNull);
 
@@ -5491,7 +5503,7 @@ void main() {
         onFontSizeCommitted: committed.add,
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     final target = find.byType(TerminalPinchZoomGestureHandler);
     final center = tester.getCenter(target);
@@ -5644,7 +5656,7 @@ void main() {
         ],
       ),
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(find.byType(AcpUsageView), findsOneWidget);
     expect(cursor, findsNothing);
   });
@@ -5685,7 +5697,7 @@ void main() {
       ).copyWith(usage: const AcpUsageUpdate(used: 667000, size: 872000));
       final manager = FakeAcpSessionManager(sessions: [session]);
       await tester.pumpWidget(_wrap(manager, embedded: true));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       expect(
         find.descendant(
@@ -5728,7 +5740,7 @@ void main() {
           ],
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(
         find.descendant(
@@ -5864,7 +5876,7 @@ void main() {
           ],
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       final changeFinder = find.text('Claude Opus 4.6 → Claude Sonnet 4.6');
       expect(changeFinder, findsOneWidget);
@@ -5959,7 +5971,7 @@ void main() {
       context: threadContext,
     ).dispatch(threadContext);
     await tester.tap(find.byKey(const ValueKey('acp-sticky-user-prompt')));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(position.pixels, lessThan(40));
     expect(find.text('take me back to this prompt'), findsOneWidget);
@@ -6108,7 +6120,7 @@ void main() {
         addTearDown(inset.dispose);
         final position = await pumpChat(tester, inset, embedded: embedded);
         await tester.drag(find.byType(AcpMessageThread), const Offset(0, 40));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(findTooltip('Jump to latest'), findsOneWidget);
         final fromEnd = position.maxScrollExtent - position.pixels;
         expect(fromEnd, greaterThan(10));
@@ -6351,7 +6363,7 @@ void main() {
       );
       await tester.pump();
       await tester.tap(toggleFinder.first);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       // Scroll inside the expanded paste until a mid-paste line is visible.
       final targetLine = find.textContaining('marker_line_60');
@@ -6365,7 +6377,7 @@ void main() {
             )
             .first,
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(targetLine, findsOneWidget);
       expect(retained?.expandedActivities, isNotEmpty);
       final expectedOffset = retained!.offset;
@@ -6444,7 +6456,7 @@ void main() {
     await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(findTooltip('Scroll to top'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     expect(position().pixels, closeTo(position().minScrollExtent, 1));
     expect(retained?.targetAtTop, isTrue);
 
@@ -6481,12 +6493,12 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     await tester.tap(findTooltip('Add to prompt'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
     await tester.tap(find.text('Remote file (SFTP)'));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(find.text('report.txt'), findsOneWidget);
     expect(
@@ -6533,7 +6545,7 @@ void main() {
         onFontSizeCommitted: committed.add,
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     final center = tester.getCenter(
       find.byType(TerminalPinchZoomGestureHandler),
@@ -6571,16 +6583,16 @@ void main() {
         ],
       );
       await tester.pumpWidget(_wrap(manager));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       expect(find.text('agent sign-in required'), findsOneWidget);
       await tester.tap(find.widgetWithText(TextButton, 'Sign in'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('sign in to Copilot CLI'), findsOneWidget);
       expect(find.text('Finish signing in from the agent.'), findsOneWidget);
 
       await tester.tap(find.text('Agent login'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.authenticatedMethodIds, ['agent-login']);
       expect(find.text('sign in to Copilot CLI'), findsNothing);
@@ -6608,9 +6620,9 @@ void main() {
                 message: 'The agent rejected the request (-32603): Denied',
               );
         await tester.pumpWidget(_wrap(manager));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         await tester.tap(find.widgetWithText(TextButton, 'Sign in'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         await tester.tap(find.text('Agent login'));
         await tester.pump();
 
@@ -6618,7 +6630,7 @@ void main() {
         expect(find.text('Cancel sign-in'), findsOneWidget);
 
         gate.complete();
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(
           find.text('The agent rejected the request (-32603): Denied'),
           findsOneWidget,
@@ -6647,11 +6659,11 @@ void main() {
       await tester.pumpWidget(
         _wrap(manager, connectOnMount: false, hasActiveSshSession: true),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       expect(find.text('agent sign-in required'), findsOneWidget);
       await tester.tap(find.widgetWithText(TextButton, 'Sign in'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.reconnectChoosers, hasLength(1));
       expect(manager.reconnectChoosers.single, isNotNull);
@@ -6672,15 +6684,15 @@ void main() {
         ],
       );
       await tester.pumpWidget(_wrap(manager));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       await tester.tap(find.byIcon(Icons.more_vert));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Sign out of Copilot CLI'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Sign out of Copilot CLI?'), findsOneWidget);
       await tester.tap(find.widgetWithText(FilledButton, 'Sign out'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.loggedOut, [key.value]);
       expect(
@@ -6697,10 +6709,10 @@ void main() {
     ) async {
       final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
       await tester.pumpWidget(_wrap(manager));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       await tester.tap(find.byIcon(Icons.more_vert));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Sign out of Copilot CLI'), findsNothing);
       expect(find.text('Stop session'), findsOneWidget);
     });
@@ -6718,7 +6730,7 @@ void main() {
         ).copyWith(usage: const AcpUsageUpdate(used: 0, size: 1048576));
         final manager = FakeAcpSessionManager(sessions: [initial]);
         await tester.pumpWidget(_wrap(manager, routeKey: key));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         expect(find.text('ready when you are'), findsOneWidget);
         expect(find.text('Antigravity · …/project'), findsAtLeastNWidgets(1));
@@ -6728,7 +6740,7 @@ void main() {
         // Typing a draft into the composer keeps the zero state visible until
         // a turn actually enters the timeline.
         await tester.enterText(find.byType(TextField), 'Draft prompt');
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(find.text('ready when you are'), findsOneWidget);
         expect(find.byType(AcpUsageView), findsNothing);
 
@@ -6756,7 +6768,7 @@ void main() {
             ],
           ),
         );
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
 
         expect(find.text('ready when you are'), findsNothing);
         expect(find.byType(AcpMessageThread), findsOneWidget);
@@ -6770,7 +6782,7 @@ void main() {
       (tester) async {
         final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
         await tester.pumpWidget(_wrap(manager));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         expect(find.text('ready when you are'), findsOneWidget);
         expect(find.byType(AcpMessageThread), findsNothing);
@@ -6791,7 +6803,7 @@ void main() {
         ).copyWith(usage: const AcpUsageUpdate(used: 0, size: 1048576));
         final manager = FakeAcpSessionManager(sessions: [session]);
         await tester.pumpWidget(_wrap(manager, routeKey: key));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         expect(find.text('ready when you are'), findsNothing);
         expect(find.byType(AcpMessageThread), findsOneWidget);
@@ -6826,7 +6838,7 @@ void main() {
             );
         final manager = FakeAcpSessionManager(sessions: [session]);
         await tester.pumpWidget(_wrap(manager, routeKey: key));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         expect(find.text('ready when you are'), findsNothing);
         expect(find.byType(AcpMessageThread), findsOneWidget);
@@ -6981,7 +6993,7 @@ void main() {
         ],
       );
       await tester.pumpWidget(_wrap(manager));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       final surface = find.byKey(const ValueKey('acp-composer-surface'));
       final composerField = find.descendant(
@@ -7000,21 +7012,21 @@ void main() {
 
       // Opening a quick selector must not drop focus or dismiss the keyboard.
       await tester.tap(findTooltip('Change model'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(find.text('Opus'), findsOneWidget);
       expect(composerFocused(), isTrue);
       expect(tester.testTextInput.isVisible, isTrue);
 
       // Dismissing the keyboard while inside a selector keeps it expanded.
       keyboard.debugSetVisible(visible: false);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(composerFocused(), isTrue);
       expect(tester.getSize(surface).height, openHeight);
       expect(find.text('Opus'), findsOneWidget);
 
       // Choosing a model applies it while keeping composer focus intact.
       await tester.tap(find.widgetWithText(MenuItemButton, 'Opus'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(manager.configOptionSets, contains(('model', 'opus')));
       expect(composerFocused(), isTrue);
 
@@ -7023,7 +7035,7 @@ void main() {
       keyboard.debugSetVisible(visible: true);
       await tester.pump();
       keyboard.debugSetVisible(visible: false);
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       expect(composerFocused(), isFalse);
       expect(tester.getSize(surface).height, 55);
     },
@@ -7064,7 +7076,7 @@ void main() {
           ],
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       final field = find.descendant(
         of: find.byType(AcpComposer),
@@ -7080,7 +7092,7 @@ void main() {
       await gesture.moveTo(tester.getCenter(find.text('Steer now')));
       await tester.pump();
       await gesture.up();
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.sentPromptKeys, [session.key]);
       expect(
@@ -7155,12 +7167,12 @@ void main() {
           ],
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       await tester.tap(findTooltip('Add to prompt'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Choose file'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       final gesture = await tester.startGesture(
         tester.getCenter(findTooltip('Queue message')),
@@ -7189,7 +7201,7 @@ void main() {
       // StreamIterator.cancel() at EOF returns Future._nullFuture in the root
       // zone, so flush one real microtask turn before settling the widget tree.
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.sentPromptKeys, [session.key]);
       expect(manager.steered, isEmpty);
@@ -7279,12 +7291,12 @@ void main() {
           overrides: _handoffOverrides(manager, _handoffAgents),
         ),
       );
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       await tester.tap(findTooltip('Add to prompt'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Choose file'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       final field = find.descendant(
         of: find.byType(AcpComposer),
         matching: find.byType(TextField),
@@ -7313,7 +7325,7 @@ void main() {
       await tester.pump();
 
       await tester.tap(findTooltip('Change model'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Codex'));
       await tester.pump();
       await handoffStarted.future;
@@ -7332,7 +7344,7 @@ void main() {
       expect(composer.error, isNull);
 
       handoffGate.complete();
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.sentPrompts, isEmpty);
       expect(opened, [taken]);
@@ -7359,7 +7371,7 @@ void main() {
       ],
     );
     await tester.pumpWidget(_wrap(manager));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     expect(find.text('2 queued'), findsOneWidget);
     expect(find.text('first queued'), findsOneWidget);
@@ -7367,14 +7379,14 @@ void main() {
 
     // Expand the queued stack to inspect and manage individual messages.
     await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(find.text('first queued'), findsOneWidget);
     expect(find.text('second queued'), findsOneWidget);
 
     // Edit the first queued message in-place.
     await tester.tap(findTooltip('Edit queued message').first);
-    await tester.pumpAndSettle();
+    await _settleFast(tester);
 
     expect(find.text('Editing queued message'), findsOneWidget);
     expect(find.text('editing'), findsOneWidget);
@@ -7390,7 +7402,7 @@ void main() {
     await tester.enterText(composerField, 'first queued updated');
     await tester.pump();
     await tester.tap(findTooltip('Save edit'));
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
 
     // Replaced in-place without sending a second copy.
     expect(manager.sentPrompts, isEmpty);
@@ -7403,7 +7415,7 @@ void main() {
 
     // Cancel the second queued message.
     await tester.tap(findTooltip('Cancel queued message').last);
-    await tester.pumpAndSettle();
+    await _pumpReady(tester);
     expect(manager.cancelledQueuedIds, [secondId]);
     expect(find.text('second queued'), findsNothing);
     expect(find.text('first queued updated'), findsOneWidget);
@@ -7514,7 +7526,7 @@ void main() {
             find.byType(CustomScrollView),
             const Offset(0, 120),
           );
-          await tester.pumpAndSettle();
+          await _settleFast(tester);
 
           expect(tester.getRect(newest).bottom, greaterThan(activityRect.top));
           final jump = findTooltip('Jump to latest');
@@ -7540,7 +7552,7 @@ void main() {
           expect(jumpRect.right, closeTo(surface.right, .5));
           expect(jumpRect.bottom, lessThan(activityRect.top));
           await tester.tap(findTooltip('Jump to latest'));
-          await tester.pumpAndSettle();
+          await _settleFast(tester);
           expect(findTooltip('Jump to latest'), findsNothing);
           expect(
             tester.getRect(newest).bottom,
@@ -7576,7 +7588,7 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       // Check actual paint. A clipped transcript can have the same scroll
       // extent and row positions as one visible through the safe area.
@@ -7595,7 +7607,7 @@ void main() {
 
       final viewport = find.byType(CustomScrollView);
       await tester.drag(viewport, const Offset(0, 180));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       final before = await bottomStrip();
       final scroll = tester
           .state<ScrollableState>(
@@ -7605,7 +7617,7 @@ void main() {
           )
           .position;
       scroll.jumpTo(scroll.pixels - 16);
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
       expect(
         listEquals(await bottomStrip(), before),
         isFalse,
@@ -7652,9 +7664,9 @@ void main() {
 
         // Collapse again and scroll up off the tail.
         await tester.tap(find.textContaining('1 subagent'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         await tester.drag(find.byType(CustomScrollView), const Offset(0, 140));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         final fromEnd = position.maxScrollExtent - position.pixels;
         expect(fromEnd, greaterThan(50));
 
@@ -7736,7 +7748,7 @@ void main() {
           Offset(composerSurface.left / 2, composerSurface.center.dy),
           const Offset(0, 120),
         );
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(position.pixels, lessThan(beforeDrag - 20));
 
         // Scroll so a collapsed tool card sits directly behind the composer
@@ -7759,7 +7771,7 @@ void main() {
         await tester.tapAt(
           Offset(composerSurface.center.dx, alignedToolRect.center.dy),
         );
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(find.text('Hidden tool output 24'), findsNothing);
 
         // Both scroll controls share the gutter beside the reading column.
@@ -7778,7 +7790,7 @@ void main() {
         expect(tester.getCenter(hiddenTool).dx, lessThan(jump.left));
         expect(tester.getCenter(hiddenTool).dy, closeTo(jump.center.dy, 1));
         await tester.tap(hiddenTool);
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(
           find.text('Hidden tool output 24', findRichText: true),
           findsWidgets,
@@ -7850,7 +7862,7 @@ void main() {
             Offset(dx, chip.center.dy),
             const Offset(0, 60),
           );
-          await tester.pumpAndSettle();
+          await _settleFast(tester);
           expect(
             position.pixels,
             lessThan(before - 20),
@@ -7932,7 +7944,7 @@ void main() {
           Offset(card.center.dx, (card.bottom + panel.bottom) / 2),
           const Offset(0, 60),
         );
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(position.pixels, lessThan(before - 20));
       },
     );
@@ -8004,12 +8016,12 @@ void main() {
 
         // Scroll away from the tail, then place the last card behind the dock.
         await tester.drag(find.byType(CustomScrollView), const Offset(0, 80));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         final position = Scrollable.of(tester.element(card(24))).position;
         position.jumpTo(
           position.pixels + tester.getRect(card(24)).top - dockTop() - 16,
         );
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         expect(tester.getRect(card(24)).top, greaterThan(dockTop()));
         expect(
           tester.getRect(card(24)).bottom,
@@ -8039,7 +8051,7 @@ void main() {
         tester.semantics.showOnScreen(
           find.semantics.byLabel(RegExp('^Tool action 24,')),
         );
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(
           tester.getRect(card(24)).bottom,
           lessThanOrEqualTo(dockTop() + 0.5),
@@ -8328,7 +8340,7 @@ void main() {
         await tester.enterText(find.byType(TextField), 'Keep focus');
         await tester.pump();
         keyboardInset.value = 300;
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
 
         final field = tester.widget<TextField>(find.byType(TextField));
         expect(field.focusNode?.hasFocus, isTrue);
@@ -8351,12 +8363,12 @@ void main() {
       final session = fakeAcpSession(status: AcpConnectionStatus.reconnecting);
       final manager = FakeAcpSessionManager(sessions: [session]);
       await tester.pumpWidget(_wrap(manager));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       await tester.tap(findTooltip('Chat actions'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Reconnect'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.retryReconnectCalls, [
         (key: session.key.value, resetAttempts: false),
@@ -8375,12 +8387,12 @@ void main() {
       final manager = FakeAcpSessionManager(sessions: [session])
         ..retryReconnectResult = false;
       await tester.pumpWidget(_wrap(manager, routeKey: session.key));
-      await tester.pumpAndSettle();
+      await _pumpReady(tester);
 
       await tester.tap(findTooltip('Chat actions'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
       await tester.tap(find.text('Reconnect'));
-      await tester.pumpAndSettle();
+      await _settleFast(tester);
 
       expect(manager.detached, isEmpty);
       expect(manager.retryReconnectCalls.last.resetAttempts, isTrue);
@@ -8826,9 +8838,9 @@ void main() {
         addTearDown(withoutArchive.dispose);
 
         await tester.pumpWidget(_wrap(withoutArchive));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
         await tester.tap(find.byIcon(Icons.more_vert));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(find.text('Archive session'), findsNothing);
       },
     );
@@ -8848,25 +8860,25 @@ void main() {
         await tester.pumpWidget(
           _wrap(manager, onExitEmbedded: () => leftEmbedded = true),
         );
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         // Cancelling keeps the session.
         await tester.tap(find.byIcon(Icons.more_vert));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         await tester.tap(find.text('Archive session'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(find.text('Archive session?'), findsOneWidget);
         await tester.tap(find.text('Cancel'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(manager.archived, isEmpty);
 
         // Confirming archives the session.
         await tester.tap(find.byIcon(Icons.more_vert));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         await tester.tap(find.text('Archive session'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         await tester.tap(find.widgetWithText(FilledButton, 'Archive session'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(manager.archived, [key.value]);
         expect(leftEmbedded, isFalse);
       },
@@ -8902,12 +8914,12 @@ void main() {
         addTearDown(manager.dispose);
 
         await tester.pumpWidget(_wrap(manager));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         await tester.tap(find.byIcon(Icons.more_vert));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         await tester.tap(find.text('Resume another session'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
 
         // Starts on Active filter (exclude).
         expect(manager.storedSessionArchiveFilters, [
@@ -8918,7 +8930,7 @@ void main() {
 
         // Switch to Archived filter and pick the archived session.
         await tester.tap(find.text('Archived'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
         expect(manager.storedSessionArchiveFilters, [
           AcpSessionArchiveFilter.exclude,
           AcpSessionArchiveFilter.only,
@@ -8926,7 +8938,7 @@ void main() {
         expect(find.text('Archived thread'), findsOneWidget);
 
         await tester.tap(find.text('Archived thread'));
-        await tester.pumpAndSettle();
+        await _settleFast(tester);
 
         expect(manager.resumesInPlace.single.acpSessionId, 'archived-1');
         expect(manager.resumeInPlaceUnarchiveFlags, [true]);
@@ -8953,21 +8965,21 @@ void main() {
         addTearDown(manager.dispose);
 
         await tester.pumpWidget(_wrap(manager));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         expect(find.text('First notice'), findsOneWidget);
         expect(find.text('+2 more'), findsOneWidget);
         expect(find.text('Second notice'), findsNothing);
 
         await tester.tap(findTooltip('Dismiss notice'));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         expect(find.text('First notice'), findsNothing);
         expect(find.text('Second notice'), findsOneWidget);
         expect(find.text('+1 more'), findsOneWidget);
 
         await tester.tap(findTooltip('Dismiss notice'));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         expect(find.text('Third notice'), findsOneWidget);
         expect(
@@ -8976,7 +8988,7 @@ void main() {
         );
 
         await tester.tap(findTooltip('Dismiss notice'));
-        await tester.pumpAndSettle();
+        await _pumpReady(tester);
 
         expect(find.text('Third notice'), findsNothing);
         expect(findTooltip('Dismiss notice'), findsNothing);

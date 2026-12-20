@@ -46,8 +46,11 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
 );
 
 /// Yields briefly so async ACP message streams and listeners flush.
-Future<void> pumpAcpEventLoop() =>
-    Future<void>.delayed(const Duration(milliseconds: 20));
+Future<void> pumpAcpEventLoop() async {
+  for (var i = 0; i < 4; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
 
 /// Configurable in-memory [AcpTransport] for ACP client/manager tests.
 class FakeAcpTransport implements AcpTransport {

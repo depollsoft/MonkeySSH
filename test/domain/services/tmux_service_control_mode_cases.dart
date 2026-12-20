@@ -15,6 +15,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
+import '../../helpers/mocks.dart';
 
 String _tmuxSendKeysHex(String value) => value.codeUnits
     .map((codeUnit) => codeUnit.toRadixString(16).padLeft(2, '0'))
@@ -1149,7 +1150,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         final client = _MockSshClient();
         final session = _buildSession(client, connectionId: 34);
         const service = TmuxService(
-          agentSessionMetadataRefreshDebounce: Duration(milliseconds: 30),
+          agentSessionMetadataRefreshDebounce: Duration(milliseconds: 15),
         );
         final commands = <String>[];
         final windowLines = Queue<String>.of([
@@ -1176,7 +1177,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           reason: 'metadata refresh should wait for the debounce window',
         );
 
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+        await _waitUntil(() => commands.any(_isCopilotMetadataCommand));
 
         final metadataCommands = commands
             .where(_isCopilotMetadataCommand)
@@ -1207,14 +1208,16 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         });
 
         final first = await service.listWindows(session, 'main');
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await _waitUntil(
+          () => commands.where(_isCopilotMetadataCommand).length == 1,
+        );
         expect(commands.where(_isCopilotMetadataCommand), hasLength(1));
 
         // Past the freshness TTL, a reload with the same agent panes still
         // reuses the cached list instance and leaves the probe to the timer.
         now = now.add(const Duration(seconds: 6));
         final second = await service.listWindows(session, 'main');
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await Future<void>.delayed(const Duration(milliseconds: 15));
         expect(identical(first, second), isTrue);
         expect(commands.where(_isCopilotMetadataCommand), hasLength(1));
       });
@@ -1254,7 +1257,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         });
 
         await service.listWindows(session, 'main');
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await _waitUntil(() => commands.any(_isCopilotMetadataCommand));
 
         final probe = commands.where(_isCopilotMetadataCommand).single;
         expect(probe, contains("pane_pids='42'"));
@@ -1269,7 +1272,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         const service = TmuxService(
           agentSessionMetadataRefreshDebounce: Duration(milliseconds: 5),
           agentSessionMetadataPeriodicRefreshInterval: Duration(
-            milliseconds: 40,
+            milliseconds: 15,
           ),
         );
         final commands = <String>[];
@@ -1287,11 +1290,15 @@ void registerDomainServicesTmuxServiceControlModeTests() {
 
         service.watchWindowChanges(session, 'main');
         await service.listWindows(session, 'main');
-        await Future<void>.delayed(const Duration(milliseconds: 25));
+        await _waitUntil(
+          () => commands.where(_isCopilotMetadataCommand).length == 1,
+        );
 
         expect(commands.where(_isCopilotMetadataCommand), hasLength(1));
 
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+        await _waitUntil(
+          () => commands.where(_isCopilotMetadataCommand).length >= 2,
+        );
 
         expect(
           commands.where(_isCopilotMetadataCommand).length,
@@ -1306,7 +1313,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         final service = TmuxService(
           now: () => now,
           execChannelBackoff: (_) => const Duration(milliseconds: 1),
-          agentSessionMetadataRefreshDebounce: const Duration(milliseconds: 10),
+          agentSessionMetadataRefreshDebounce: const Duration(milliseconds: 5),
         );
         addTearDown(() => service.clearCache(session.connectionId));
         var metadataAttempts = 0;
@@ -1331,7 +1338,11 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         });
 
         await service.listWindows(session, 'main');
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+        await _waitUntil(
+          () =>
+              metadataAttempts == 1 &&
+              TmuxService.hasExecChannelBackoffEntry(session.connectionId),
+        );
 
         expect(metadataAttempts, 1);
         expect(
@@ -1342,7 +1353,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         await service.listWindows(session, 'main');
         // Keep the cooldown clock fixed while real timers exercise deferred
         // refreshes, so no retry can race the assertions below.
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await Future<void>.delayed(const Duration(milliseconds: 15));
 
         expect(
           metadataAttempts,
@@ -1351,7 +1362,11 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         );
 
         now = now.add(const Duration(milliseconds: 1));
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+        await _waitUntil(
+          () =>
+              metadataAttempts == 2 &&
+              !TmuxService.hasExecChannelBackoffEntry(session.connectionId),
+        );
 
         expect(metadataAttempts, 2);
         expect(
@@ -2122,7 +2137,11 @@ void registerDomainServicesTmuxServiceControlModeTests() {
               .watchWindowChanges(session, 'main')
               .listen(sharedEvents.add);
           newOutput.add(_utf8Bytes('%window-add @2\n'));
-          await Future<void>.delayed(const Duration(milliseconds: 200));
+          await _waitUntil(
+            () =>
+                events.any((event) => event is TmuxWindowReloadEvent) &&
+                sharedEvents.any((event) => event is TmuxWindowReloadEvent),
+          );
           expect(events, contains(isA<TmuxWindowReloadEvent>()));
           expect(sharedEvents, contains(isA<TmuxWindowReloadEvent>()));
           await shared.cancel();
@@ -2352,7 +2371,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           final service = TmuxService(
             windowSwitchActivityGracePeriod:
                 scenario == 'first activity after grace period'
-                ? const Duration(milliseconds: 100)
+                ? const Duration(milliseconds: 25)
                 : const Duration(hours: 1),
           );
           final selectOpened = Completer<void>();
@@ -2428,7 +2447,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             otherActivity = 300;
           }
           if (scenario.contains('slow command')) {
-            await Future<void>.delayed(const Duration(milliseconds: 150));
+            await Future<void>.delayed(const Duration(milliseconds: 15));
           }
           activity = 200;
           if (scenario == 'snapshot during slow command') {
@@ -2453,7 +2472,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             );
           }
           if (scenario == 'first activity after grace period') {
-            await Future<void>.delayed(const Duration(milliseconds: 150));
+            await Future<void>.delayed(const Duration(milliseconds: 40));
           }
           if (scenario == 'stable window ID') targetIndex = 7;
           final shouldPreserve =
@@ -3638,10 +3657,6 @@ class _MockSshClient extends Mock implements SSHClient {
   bool get isClosed => false;
 }
 
-class _MockExecSession extends Mock implements SSHSession {}
-
-class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
-
 const _execDoneMarker = '__flutty_tmux_exec_done__';
 
 String _doneMarker([int status = 0]) => '$_execDoneMarker:$status\n';
@@ -3701,7 +3716,7 @@ SSHSession _buildOpenExecSession({
   String stderr = '',
   Future<void>? done,
 }) {
-  final session = _MockExecSession();
+  final session = MockSSHSession();
   final doneFuture = done ?? Completer<void>().future;
   when(() => session.stdout).thenAnswer((_) => _openUtf8Stream(stdout));
   when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(stderr));
@@ -3711,7 +3726,7 @@ SSHSession _buildOpenExecSession({
 }
 
 SSHSession _buildClosedExecSession({String stdout = '', String stderr = ''}) {
-  final session = _MockExecSession();
+  final session = MockSSHSession();
   when(() => session.stdout).thenAnswer((_) => _closedUtf8Stream(stdout));
   when(() => session.stderr).thenAnswer((_) => _closedUtf8Stream(stderr));
   when(() => session.done).thenAnswer((_) => Future<void>.value());
@@ -3734,9 +3749,9 @@ SSHSession _buildInteractiveExecSession({
 }) {
   // Deliver the attach block as soon as the observer listens, like tmux does.
   stdoutController.add(_utf8Bytes(_tmuxControlAttachBlock));
-  final session = _MockExecSession();
+  final session = MockSSHSession();
   final doneFuture = done ?? Completer<void>().future;
-  final stdinSink = _MockByteSink();
+  final stdinSink = MockByteSink();
   when(stdinSink.close).thenAnswer((_) => stdinClose ?? Future<void>.value());
   when(() => session.stdout).thenAnswer((_) => stdoutController.stream);
   when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(stderr));
@@ -3763,4 +3778,16 @@ Queue<SSHSession> _queueExec(SSHClient client, List<SSHSession> responses) {
   final queue = Queue<SSHSession>.of(responses);
   _stubExec(client, (_) => queue.removeFirst());
   return queue;
+}
+
+Future<void> _waitUntil(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 2),
+  Duration poll = const Duration(milliseconds: 2),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  await Future<void>.delayed(Duration.zero);
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(poll);
+  }
 }

@@ -33,6 +33,7 @@ import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/host_agent_features_section.dart';
 
 import '../helpers/host_edit_fixture.dart';
+import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 
 Host _testHost({
@@ -96,11 +97,6 @@ Snippet _testSnippet({
   sortOrder: 0,
 );
 
-class _MockMonetizationService extends Mock implements MonetizationService {}
-
-class _MockAgentLaunchPresetService extends Mock
-    implements AgentLaunchPresetService {}
-
 const _proMonetizationState = MonetizationState(
   billingAvailability: MonetizationBillingAvailability.available,
   entitlements: MonetizationEntitlements.pro(),
@@ -110,7 +106,7 @@ const _proMonetizationState = MonetizationState(
 );
 
 MonetizationService _buildProMonetizationService() {
-  final service = _MockMonetizationService();
+  final service = MockMonetizationService();
   when(() => service.currentState).thenReturn(_proMonetizationState);
   when(() => service.states)
       .thenAnswer((_) => Stream.value(_proMonetizationState));
@@ -249,7 +245,7 @@ Future<({FakeHostRepository hostRepository})> _pumpHostCreateScreen(
     saveDelay: saveDelay,
     unreadablePassword: unreadablePassword,
   );
-  final presetService = _MockAgentLaunchPresetService();
+  final presetService = MockAgentLaunchPresetService();
   when(() => presetService.getPresetForHost(any()))
       .thenAnswer((_) async => null);
   when(() => presetService.setPresetForHost(any(), any()))
@@ -1489,7 +1485,7 @@ void main() {
         await fixture.setSurfaceSize(tester);
         final hostRepository = fixture.hostRepository;
 
-        final presetService = _MockAgentLaunchPresetService();
+        final presetService = MockAgentLaunchPresetService();
         const preset = AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
           tmuxSessionName: 'agent-session',
@@ -1633,7 +1629,7 @@ void main() {
         final hostRepository = fixture.hostRepository;
         final database = fixture.database;
 
-        final presetService = _MockAgentLaunchPresetService();
+        final presetService = MockAgentLaunchPresetService();
         const preset = AgentLaunchPreset(tool: AgentLaunchTool.codex);
         when(() => presetService.getPresetForHost(1))
             .thenAnswer((_) async => preset);
@@ -1705,7 +1701,7 @@ void main() {
         );
         await fixture.setSurfaceSize(tester);
 
-        final presetService = _MockAgentLaunchPresetService();
+        final presetService = MockAgentLaunchPresetService();
         const preset = AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
           workingDirectory: '~/src/app',
@@ -1774,7 +1770,7 @@ void main() {
       );
       await fixture.setSurfaceSize(tester);
 
-      final presetService = _MockAgentLaunchPresetService();
+      final presetService = MockAgentLaunchPresetService();
       when(() => presetService.getPresetForHost(1)).thenAnswer(
         (_) async => const AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
@@ -1826,7 +1822,7 @@ void main() {
       );
       await fixture.setSurfaceSize(tester);
 
-      final presetService = _MockAgentLaunchPresetService();
+      final presetService = MockAgentLaunchPresetService();
       when(() => presetService.getPresetForHost(1)).thenAnswer(
         (_) async => const AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
@@ -1873,7 +1869,7 @@ void main() {
       );
       await fixture.setSurfaceSize(tester);
 
-      final presetService = _MockAgentLaunchPresetService();
+      final presetService = MockAgentLaunchPresetService();
       when(() => presetService.getPresetForHost(1)).thenAnswer(
         (_) async => const AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
@@ -1936,7 +1932,7 @@ void main() {
       );
       await fixture.setSurfaceSize(tester);
 
-      final presetService = _MockAgentLaunchPresetService();
+      final presetService = MockAgentLaunchPresetService();
       const preset = AgentLaunchPreset(
         tool: AgentLaunchTool.codex,
         tmuxSessionName: 'agent-session',
@@ -2001,7 +1997,7 @@ void main() {
         await fixture.setSurfaceSize(tester);
         final hostRepository = fixture.hostRepository;
 
-        final presetService = _MockAgentLaunchPresetService();
+        final presetService = MockAgentLaunchPresetService();
         const preset = AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
           tmuxSessionName: 'agent-session',

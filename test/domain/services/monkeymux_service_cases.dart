@@ -33,7 +33,7 @@ void registerDomainServicesMonkeymuxServiceTests() {
             '$operation bounds ${opens ? 'busy output' : 'channel opening'}',
             (tester) async {
               final client = MockSshClient();
-              final installer = _MockMonkeyMuxInstaller();
+              final installer = MockMonkeyMuxInstallerService();
               final session = _buildSession(client, connectionId: 88001);
               final service = MonkeyMuxService(installer: installer);
               final opening = Completer<SSHSession>();
@@ -1330,7 +1330,7 @@ exit 17
           'a one-shot EOF only identifies a missing workspace on explicit confirmation ($missing)',
           () async {
             final client = MockSshClient();
-            final installer = _MockMonkeyMuxInstaller();
+            final installer = MockMonkeyMuxInstallerService();
             final session = _buildSession(client, connectionId: 891);
             final control = _buildOutputSession('', exitCode: 1);
             when(
@@ -1370,7 +1370,7 @@ exit 17
 
       test('caches bracketed input support from a one-shot hello', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 898);
         final stdoutController = StreamController<Uint8List>();
         final controlSession = _buildSilentControlSession(stdoutController);
@@ -1439,7 +1439,7 @@ exit 17
           'late window list cannot refill cache after clear=$clearConnection',
           () async {
             final client = MockSshClient();
-            final installer = _MockMonkeyMuxInstaller();
+            final installer = MockMonkeyMuxInstallerService();
             final session = _buildSession(client, connectionId: 896);
             final pending = Completer<SSHSession>();
             final oldOutput = StreamController<Uint8List>();
@@ -1515,7 +1515,7 @@ exit 17
 
       test('replacement probe reads the new hello and attach together', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 8991);
         final oldOutput = StreamController<Uint8List>();
         final oldControl = _buildRespondingControlSession(
@@ -1579,7 +1579,7 @@ exit 17
 
       test('attach probe moves a watcher off a replaced helper', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 8992);
         final outputs = <StreamController<Uint8List>>[];
         SSHSession connect({required String serverId, required bool attached}) {
@@ -1641,7 +1641,7 @@ exit 17
         'attach probe trusts a confirmed detach while it is recent',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 8993);
           final outputs = <StreamController<Uint8List>>[];
           for (final priority in [
@@ -1697,7 +1697,7 @@ exit 17
         'attach probe rechecks a detach confirmed before a takeover',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 8994);
           final outputs = <StreamController<Uint8List>>[];
           SSHSession connect({
@@ -1765,7 +1765,7 @@ exit 17
         'attach probe does not report a detach it could not verify',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 8995);
           final output = StreamController<Uint8List>();
           final watcher = _buildAttachStateControlSession(
@@ -1814,7 +1814,7 @@ exit 17
 
       test('recycles a watcher without closing existing consumers', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 897);
         final oldOutput = StreamController<Uint8List>();
         final newOutput = StreamController<Uint8List>();
@@ -1864,7 +1864,7 @@ exit 17
         'window actions prefer stable IDs and fall back to indices',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client);
           final output = StreamController<Uint8List>();
           final control = _buildRespondingControlSession(
@@ -1915,7 +1915,7 @@ exit 17
 
       test('confirmedWindowSnapshot advances version when window_list arrives before window_closed', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client);
         final output = StreamController<Uint8List>();
         final control = _buildSilentControlSession(output);
@@ -2012,7 +2012,7 @@ exit 17
         test('replays the active window without naming it '
             '(server knows the command: $serverKnowsCommand)', () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client);
           final output = StreamController<Uint8List>();
           final control = _buildSilentControlSession(output);
@@ -2067,7 +2067,7 @@ exit 17
 
       test('new agent windows carry a command to restore them with', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client);
         final output = StreamController<Uint8List>();
         final control = _buildRespondingControlSession(
@@ -2114,7 +2114,7 @@ exit 17
         'preserves an exact bracketed paste in one control request',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 899);
           final stdoutController = StreamController<Uint8List>();
           final controlSession = _buildSilentControlSession(stdoutController);
@@ -2206,7 +2206,7 @@ exit 17
         bool terminalViewHidden = false,
       }) async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: connectionId)
           ..terminalViewHidden = terminalViewHidden;
         final server = _FakeVisibilityServer(capabilities: capabilities);
@@ -2362,14 +2362,21 @@ exit 17
           server
             ..failVisibility = false
             ..dropConnection();
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await _waitUntil(
+            () =>
+                server.connections.length == 2 &&
+                server.requests.last == (1, false),
+          );
           await pumpEventQueue();
           expect(server.connections, hasLength(2));
           expect(server.requests.last, (1, false));
           final sent = server.requests.length;
 
           server.dropConnection();
-          await Future<void>.delayed(const Duration(milliseconds: 700));
+          await _waitUntil(
+            () =>
+                server.connections.length == 3 && server.requests.length > sent,
+          );
           await pumpEventQueue();
           expect(server.connections, hasLength(3));
           expect(server.requests.skip(sent), [(2, false)]);
@@ -2383,7 +2390,7 @@ exit 17
             capabilities: ['client-visibility'],
             connectionId: 945,
             retryDelay: const Duration(milliseconds: 10),
-            responseTimeout: const Duration(milliseconds: 200),
+            responseTimeout: const Duration(milliseconds: 60),
           );
           expect(server.requests, [(0, false)]);
 
@@ -2403,11 +2410,11 @@ exit 17
           // Both time out on a channel that stays busy, so it is not recycled;
           // the unanswered foreground update is sent again.
           server.sendEvent();
-          await Future<void>.delayed(const Duration(milliseconds: 100));
+          await Future<void>.delayed(const Duration(milliseconds: 30));
           server
             ..sendEvent()
             ..holdVisibility = false;
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+          await _waitUntil(() => server.requests.length >= 4);
           await pumpEventQueue();
           expect(server.connections, hasLength(1));
           expect(server.requests, [
@@ -2439,16 +2446,15 @@ exit 17
         // loaded machine and failed the retry too.
         server.failNextVisibility = 1;
         service.setClientHidden(session, 'work', hidden: true);
-        final deadline = DateTime.now().add(const Duration(seconds: 5));
-        while (server.requests.length < 3 &&
-            DateTime.now().isBefore(deadline)) {
-          await Future<void>.delayed(const Duration(milliseconds: 5));
-        }
+        await _waitUntil(
+          () => server.requests.length >= 3,
+          timeout: const Duration(seconds: 5),
+        );
         expect(server.requests, [(0, false), (0, true), (0, true)]);
         expect(server.hidden, isTrue);
 
         // Acknowledged, it is not sent again.
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
         expect(server.requests, hasLength(3));
       });
 
@@ -2496,7 +2502,7 @@ exit 17
         'includes cellWidth and cellHeight in resize and focusClient requests',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 901);
           final stdoutController = StreamController<Uint8List>();
           final controlSession = _buildSilentControlSession(stdoutController);
@@ -2569,7 +2575,7 @@ exit 17
 
       test('listWindows fails instead of hanging when no response arrives', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 900);
         // A control channel that opens successfully but never emits a response
         // line reproduces the stuck window switcher: without a timeout the
@@ -2618,7 +2624,7 @@ exit 17
         'refreshWindows starts a new query after an older request fails',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 901);
           final stdoutController = StreamController<Uint8List>();
           final controlSession = _buildSilentControlSession(stdoutController);
@@ -2665,7 +2671,7 @@ exit 17
       );
       test('listWindows fails instead of hanging when the watcher is disposed', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 902);
         final stdoutController = StreamController<Uint8List>();
         final controlSession = _buildSilentControlSession(stdoutController);
@@ -2719,7 +2725,7 @@ exit 17
 
       test('listWindows recovers after the control channel never opens', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 903);
         final neverOpens = Completer<SSHSession>();
 
@@ -2774,7 +2780,7 @@ exit 17
         'low-priority run_command timeout keeps a live control channel',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 905);
           final stdoutController = StreamController<Uint8List>();
           final controlSession = _buildSilentControlSession(stdoutController);
@@ -2842,7 +2848,7 @@ exit 17
 
       test('low-priority timeout on a silent channel recycles it', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 906);
         final stdoutController = StreamController<Uint8List>();
         final controlSession = _buildSilentControlSession(stdoutController);
@@ -2879,7 +2885,7 @@ exit 17
         'response timeout',
         (tester) async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 907);
           final opening = Completer<SSHSession>();
           final stdoutController = StreamController<Uint8List>();
@@ -2935,7 +2941,7 @@ exit 17
         'delayed helper preparation does not cut into the SSH open deadline',
         (tester) async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 909);
           final installGate = Completer<MonkeyMuxInstallation>();
           final opening = Completer<SSHSession>();
@@ -2990,7 +2996,7 @@ exit 17
         tester,
       ) async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 910);
         final output = StreamController<Uint8List>();
         final control = _buildSilentControlSession(output);
@@ -3087,7 +3093,7 @@ exit 17
         'ACP streams on timeout',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 908)
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'work';
@@ -3194,7 +3200,7 @@ exit 17
 
       test('runClientCommand forwards stdin, timeoutMs, and keepPartialOutput and reports timedOut', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 912)
           ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
           ..remoteMuxSessionName = 'work';
@@ -3287,7 +3293,7 @@ exit 17
 
       test('runStreamingClientCommand delivers command_chunk frames before completion', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 914)
           ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
           ..remoteMuxSessionName = 'work';
@@ -3390,7 +3396,7 @@ exit 17
 
       test('supportsWindowsRawRunCommand reflects hello capability', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 913);
         final stdoutController = StreamController<Uint8List>();
         final controlSession = _buildSilentControlSession(stdoutController);
@@ -3449,7 +3455,7 @@ exit 17
         () async {
           final client = MockSshClient();
           final session = _buildSession(client, connectionId: 88923);
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           when(() => client.isClosed).thenReturn(false);
           when(() => installer.ensureInstalled(session))
               .thenAnswer((_) async => _fakeInstallation);
@@ -3520,7 +3526,7 @@ exit 17
       testWidgets('inbox shares a live channel without metadata probes and '
           'survives a delayed removal list', (tester) async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 88922);
         when(() => client.isClosed).thenReturn(false);
         when(() => installer.ensureInstalled(session))
@@ -3654,7 +3660,7 @@ exit 17
 
       test('periodic agent metadata probe pauses while backgrounded', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 907);
         final stdoutController = StreamController<Uint8List>();
         final controlSession = _buildSilentControlSession(stdoutController);
@@ -3689,7 +3695,7 @@ exit 17
         final service = MonkeyMuxService(
           installer: installer,
           agentSessionMetadataPeriodicRefreshInterval: const Duration(
-            milliseconds: 20,
+            milliseconds: 15,
           ),
           isAppBackgrounded: () => backgrounded,
         )..watchWindowChanges(session, 'work');
@@ -3697,11 +3703,11 @@ exit 17
         await pumpEventQueue();
         expect(probeCount(), 1);
 
-        await Future<void>.delayed(const Duration(milliseconds: 150));
+        await Future<void>.delayed(const Duration(milliseconds: 45));
         expect(probeCount(), 1);
 
         backgrounded = false;
-        await Future<void>.delayed(const Duration(milliseconds: 150));
+        await _waitUntil(() => probeCount() > 1);
         expect(probeCount(), greaterThan(1));
 
         await service.clearCache(907);
@@ -3715,7 +3721,7 @@ exit 17
       ]) {
         test('agent metadata: $name', () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 908);
           final stdoutController = StreamController<Uint8List>();
           final controlSession = _buildSilentControlSession(stdoutController);
@@ -3784,7 +3790,7 @@ exit 17
 
       test('gives every queued control command a distinct id', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 904);
         final stdoutController = StreamController<Uint8List>();
         final controlSession = _buildSilentControlSession(stdoutController);
@@ -3834,7 +3840,7 @@ exit 17
       test('only matching push replies acknowledge a targeted test and '
           'older helpers keep unregister pending', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client);
         final outputs = <StreamController<Uint8List>>[];
         late String Function(Object? type) helperError;
@@ -3934,7 +3940,7 @@ exit 17
 
       test('reads the running server version from the control hello', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 909);
         final commands = <String>[];
         when(() => installer.ensureInstalled(session))
@@ -3962,7 +3968,7 @@ exit 17
         'counts native ACP windows from the initial control snapshot',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(client, connectionId: 917);
           when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
             (_) async => _buildOutputSession(
@@ -3993,7 +3999,7 @@ exit 17
       for (final nativeAcp in [false, true]) {
         test('finds a matching helper path, native ACP=$nativeAcp', () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(
             client,
             connectionId: nativeAcp ? 919 : 918,
@@ -4053,7 +4059,7 @@ exit 17
       );
       addTearDown(() => home.delete(recursive: true));
       final client = MockSshClient();
-      final installer = _MockMonkeyMuxInstaller();
+      final installer = MockMonkeyMuxInstallerService();
       final session = _buildSession(client, connectionId: 920);
       // Both helpers successfully open the same server socket. The matching
       // binary's packaging label deliberately differs from its actual version.
@@ -4100,7 +4106,7 @@ exit 17
         'keeps server status without a matching helper, selection error=$selectionFails',
         () async {
           final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           final session = _buildSession(
             client,
             connectionId: selectionFails ? 922 : 921,
@@ -4143,7 +4149,7 @@ exit 17
           'a failed preference check safely uses $expected on $version',
           () async {
             final client = MockSshClient();
-            final installer = _MockMonkeyMuxInstaller();
+            final installer = MockMonkeyMuxInstallerService();
             final session = _buildSession(client, connectionId: 942);
             when(
               () => installer.ensureInstalled(
@@ -4183,7 +4189,7 @@ exit 17
         );
         addTearDown(() => home.delete(recursive: true));
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 925);
 
         when(
@@ -4259,7 +4265,7 @@ exit 17
         );
         addTearDown(() => home.delete(recursive: true));
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 926);
 
         when(
@@ -4305,7 +4311,7 @@ exit 17
         final client = MockSshClient();
         when(() => client.remoteVersion)
             .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 927);
 
         when(
@@ -4358,7 +4364,9 @@ exit 17
       test('probes only new helpers and ignores profile output', () async {
         final client = MockSshClient();
         final session = _buildSession(client, connectionId: 930);
-        final service = MonkeyMuxService(installer: _MockMonkeyMuxInstaller());
+        final service = MonkeyMuxService(
+          installer: MockMonkeyMuxInstallerService(),
+        );
         final commands = <String>[];
         when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
           invocation,
@@ -4404,7 +4412,7 @@ exit 17
           final client = MockSshClient();
           final session = _buildSession(client, connectionId: 931);
           final service = MonkeyMuxService(
-            installer: _MockMonkeyMuxInstaller(),
+            installer: MockMonkeyMuxInstallerService(),
           );
           const row = '"preview":[{"name":"work","active":true,"tool":""}]';
           when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -4455,7 +4463,7 @@ exit 17
       // manifest label — decides whether an update would actually apply.
       test('reads the version the installed binary reports', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 910);
         final commands = <String>[];
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -4476,7 +4484,7 @@ exit 17
 
       test('quotes the helper path for Windows remotes', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 911);
         final commands = <String>[];
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -4501,7 +4509,7 @@ exit 17
 
       test('returns null when the probe produces no output', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 912);
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async => _buildOutputSession(''));
@@ -4514,7 +4522,7 @@ exit 17
 
       test('skips login shell banner text before the version line', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 914);
         when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
           (_) async => _buildOutputSession(
@@ -4530,7 +4538,7 @@ exit 17
 
       test('returns null when no line looks like a version', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 915);
         when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
           (_) async => _buildOutputSession('monkeymux: command not found\n'),
@@ -4544,7 +4552,7 @@ exit 17
 
       test('accepts a pre-release version suffix', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 916);
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async => _buildOutputSession('0.1.90-dev.3\n'));
@@ -4557,7 +4565,7 @@ exit 17
 
       test('returns null when the probe fails', () async {
         final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         final session = _buildSession(client, connectionId: 913);
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenThrow(SSHStateError('channel closed'));
@@ -4579,7 +4587,7 @@ exit 17
         final client = MockSshClient();
         when(() => client.isClosed).thenReturn(false);
         final session = _buildSession(client, connectionId: 88901);
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         when(
           () => installer.ensureInstalled(
             session,
@@ -4639,7 +4647,7 @@ exit 17
           var closed = false;
           when(() => client.isClosed).thenAnswer((_) => closed);
           final session = _buildSession(client, connectionId: 88902);
-          final installer = _MockMonkeyMuxInstaller();
+          final installer = MockMonkeyMuxInstallerService();
           when(
             () => installer.ensureInstalled(
               session,
@@ -4672,7 +4680,7 @@ exit 17
           closed = true;
           await stdoutController.close();
           done.complete();
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await Future<void>.delayed(const Duration(milliseconds: 300));
 
           expect(executeCalls, 1);
         },
@@ -4683,7 +4691,7 @@ exit 17
         final client = MockSshClient();
         when(() => client.isClosed).thenReturn(false);
         final session = _buildSession(client, connectionId: 88903);
-        final installer = _MockMonkeyMuxInstaller();
+        final installer = MockMonkeyMuxInstallerService();
         when(
           () => installer.ensureInstalled(
             session,
@@ -4858,12 +4866,17 @@ exit 17
   });
 }
 
-class _MockExecSession extends Mock implements SSHSession {}
-
-class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
-
-class _MockMonkeyMuxInstaller extends Mock
-    implements MonkeyMuxInstallerService {}
+Future<void> _waitUntil(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 2),
+  Duration poll = const Duration(milliseconds: 2),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  await Future<void>.delayed(Duration.zero);
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(poll);
+  }
+}
 
 const _fakeInstallation = MonkeyMuxInstallation(
   executablePath: '/home/tester/.monkeyssh/bin/monkeymux',
@@ -4893,8 +4906,8 @@ SshSession _buildSession(SSHClient client, {int connectionId = 1}) =>
 
 /// Builds an exec session that emits [output] on stdout and then closes.
 SSHSession _buildOutputSession(String output, {int? exitCode}) {
-  final session = _MockExecSession();
-  final stdinSink = _MockByteSink();
+  final session = MockSSHSession();
+  final stdinSink = MockByteSink();
   when(stdinSink.close).thenAnswer((_) async {});
   when(() => session.stdout).thenAnswer(
     (_) => Stream<Uint8List>.value(Uint8List.fromList(utf8.encode(output))),
@@ -4910,8 +4923,8 @@ SSHSession _buildOutputSession(String output, {int? exitCode}) {
 SSHSession _buildSilentControlSession(
   StreamController<Uint8List> stdoutController,
 ) {
-  final session = _MockExecSession();
-  final stdinSink = _MockByteSink();
+  final session = MockSSHSession();
+  final stdinSink = MockByteSink();
   when(stdinSink.close).thenAnswer((_) async {});
   when(() => session.stdout).thenAnswer((_) => stdoutController.stream);
   when(() => session.stderr).thenAnswer((_) => const Stream<Uint8List>.empty());

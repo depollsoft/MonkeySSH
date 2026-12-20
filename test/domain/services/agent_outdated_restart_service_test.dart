@@ -26,7 +26,6 @@ import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
-import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -36,17 +35,8 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 
-class _MockExecSession extends Mock implements SSHSession {}
-
-class _MockDiscovery extends Mock implements AgentSessionDiscoveryService {}
-
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
-
-class _MockMonkeyMuxInstaller extends Mock
-    implements MonkeyMuxInstallerService {}
-
 SSHSession _execOutput(String output, {int exitCode = 0}) {
-  final exec = _MockExecSession();
+  final exec = MockSSHSession();
   when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
   when(() => exec.stdout).thenAnswer(
     (_) => Stream<Uint8List>.value(Uint8List.fromList(utf8.encode(output))),
@@ -57,6 +47,100 @@ SSHSession _execOutput(String output, {int exitCode = 0}) {
   when(exec.close).thenReturn(null);
   return exec;
 }
+
+SshSession _buildRemoteSession(
+  MockSshClient client, {
+  required int connectionId,
+  int hostId = 7,
+  String hostname = 'dev.example.com',
+  String username = 'alice',
+  RemoteMuxBackend? remoteMuxBackend,
+  String? remoteMuxSessionName,
+}) {
+  final session = SshSession(
+    connectionId: connectionId,
+    hostId: hostId,
+    client: client,
+    config: SshConnectionConfig(
+      hostname: hostname,
+      port: 22,
+      username: username,
+    ),
+  );
+  if (remoteMuxBackend != null) {
+    session.remoteMuxBackend = remoteMuxBackend;
+  }
+  if (remoteMuxSessionName != null) {
+    session.remoteMuxSessionName = remoteMuxSessionName;
+  }
+  return session;
+}
+
+AcpSessionManager _createRestartManager(
+  _RestartTestConnector connector, {
+  _MemoryRecentSessions? recentSessions,
+  AcpCustomProviderLookup? customProviders,
+  Duration detachedTurnPollInterval = const Duration(seconds: 3),
+  Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
+  List<Completer<void>> tearDownCompleters = const [],
+}) {
+  final manager = AcpSessionManager(
+    connector: connector,
+    recentSessions: recentSessions ?? _MemoryRecentSessions(),
+    customProviders: customProviders,
+    isProUnlocked: () => true,
+    detachedTurnPollInterval: detachedTurnPollInterval,
+    sessionLoadReplayIdleGap: sessionLoadReplayIdleGap,
+  );
+  addTearDown(() async {
+    for (final completer in tearDownCompleters) {
+      if (!completer.isCompleted) completer.complete();
+    }
+    await manager.dispose();
+  });
+  return manager;
+}
+
+Future<AcpSessionKey> _startCopilotSession(
+  AcpSessionManager manager, {
+  String providerId = AcpBuiltinProviderIds.copilotCli,
+  String cwd = '/work',
+}) async {
+  final started = await manager.startNewSession(
+    hostId: 1,
+    providerId: providerId,
+    cwd: cwd,
+  );
+  expect(started, isA<AcpSessionLaunchStarted>());
+  return (started as AcpSessionLaunchStarted).key;
+}
+
+Future<AcpSessionKey> _resumeCopilotSession(
+  AcpSessionManager manager,
+  String acpSessionId, {
+  String cwd = '/work',
+}) async {
+  final opened = await manager.resumeProviderSession(
+    hostId: 1,
+    providerId: AcpBuiltinProviderIds.copilotCli,
+    acpSessionId: acpSessionId,
+    cwd: cwd,
+  );
+  expect(opened, isA<AcpSessionLaunchStarted>());
+  return (opened as AcpSessionLaunchStarted).key;
+}
+
+MonkeyMuxAcpTransportState _heldElsewhereState(String bridgeId) =>
+    MonkeyMuxAcpTransportState(
+      status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+      bridgeId: bridgeId,
+      lastDeliveredSequence: 1,
+      writer: MonkeyMuxAcpRemoteWriter(
+        label: 'iPad',
+        lastActiveAt: DateTime.utc(2026, 12, 8),
+        leaseLost: true,
+      ),
+    );
 
 class _MemoryRecentSessions extends Fake implements AcpRecentSessionsService {
   final List<AcpRecentSessionRef> items = <AcpRecentSessionRef>[];
@@ -561,19 +645,15 @@ void main() {
       });
 
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         // Free user: full checkForUpdates is gated, local single-agent probe is not.
         canManageAgents: () async => false,
       );
-      final session = SshSession(
+      final session = _buildRemoteSession(
+        client,
         connectionId: 42,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'host.example.com',
-          port: 22,
-          username: 'dev',
-        ),
+        hostname: 'host.example.com',
+        username: 'dev',
       );
       final claude = agentCliRuntimeDefinitionForTool(
         AgentLaunchTool.claudeCode,
@@ -652,18 +732,14 @@ void main() {
           });
 
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         canManageAgents: () async => false,
       );
-      final session = SshSession(
+      final session = _buildRemoteSession(
+        client,
         connectionId: 43,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'host.example.com',
-          port: 22,
-          username: 'dev',
-        ),
+        hostname: 'host.example.com',
+        username: 'dev',
       );
       final claude = agentCliRuntimeDefinitionForTool(
         AgentLaunchTool.claudeCode,
@@ -722,18 +798,14 @@ void main() {
           });
 
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         canManageAgents: () async => false,
       );
-      final session = SshSession(
+      final session = _buildRemoteSession(
+        client,
         connectionId: 44,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'host.example.com',
-          port: 22,
-          username: 'dev',
-        ),
+        hostname: 'host.example.com',
+        username: 'dev',
       );
       final claude = agentCliRuntimeDefinitionForTool(
         AgentLaunchTool.claudeCode,
@@ -759,21 +831,9 @@ void main() {
             '/new/bin/copilot',
             ...argv.skip(1),
           ];
-        final recents = _MemoryRecentSessions();
-        final manager = AcpSessionManager(
-          connector: connector,
-          recentSessions: recents,
-          isProUnlocked: () => true,
-        );
-        addTearDown(manager.dispose);
+        final manager = _createRestartManager(connector);
 
-        final started = await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/work',
-        );
-        expect(started, isA<AcpSessionLaunchStarted>());
-        final oldKey = (started as AcpSessionLaunchStarted).key;
+        final oldKey = await _startCopilotSession(manager);
         expect(
           manager.state
               .byKeyValue(oldKey.value)
@@ -818,19 +878,9 @@ void main() {
       final connector = _RestartTestConnector()
         ..sessionIdsToCreate.addAll(['sess-empty', 'sess-fresh']);
       final recents = _MemoryRecentSessions();
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: recents,
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector, recentSessions: recents);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       expect(oldKey.acpSessionId, 'sess-empty');
 
       // Simulate a real CLI whose session/load fails for an unpersisted session.
@@ -872,19 +922,9 @@ void main() {
     test('starts a fresh session on legacy restart when session has had no messages', () async {
       final connector = _RestartTestConnector(inPlaceSupported: false)
         ..sessionIdsToCreate.addAll(['sess-empty', 'sess-fresh']);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
 
       connector.nextLoadSessionError = (
         code: -32002,
@@ -904,22 +944,11 @@ void main() {
       final connector = _RestartTestConnector()
         ..loadSession = false
         ..resumeSession = true;
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
       // Resume a stored session on a resume-only provider: the client has no
       // local transcript, so it must still try session/resume first.
-      final opened = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        acpSessionId: 'stored-1',
-        cwd: '/work',
-      );
-      final firstKey = (opened as AcpSessionLaunchStarted).key;
+      final firstKey = await _resumeCopilotSession(manager, 'stored-1');
 
       // 1) When the stored session exists on disk, restart preserves it.
       final preserved = await manager.restartSession(firstKey);
@@ -953,19 +982,9 @@ void main() {
     test('does not silently fall back to a fresh session when session/load fails on a session with completed turns', () async {
       final connector = _RestartTestConnector()
         ..sessionIdsToCreate.addAll(['sess-with-history', 'sess-unused']);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       await manager.prompt(oldKey, const []);
 
       connector.nextLoadSessionError = (
@@ -986,19 +1005,9 @@ void main() {
         ..authMethods = const [
           {'id': 'login', 'name': 'Sign in', 'type': 'terminal'},
         ];
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       connector.bridges[oldKey.bridgeId]!.failPromptsWithAuthRequired = true;
 
       await expectLater(
@@ -1032,20 +1041,9 @@ void main() {
         ..authMethods = const [
           {'id': 'login', 'name': 'Sign in', 'type': 'terminal'},
         ];
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final opened = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        acpSessionId: 'stored-1',
-        cwd: '/work',
-      );
-      final oldKey = (opened as AcpSessionLaunchStarted).key;
+      final oldKey = await _resumeCopilotSession(manager, 'stored-1');
 
       connector.nextResumeSessionError = (
         code: -32000,
@@ -1067,19 +1065,9 @@ void main() {
         ..authMethods = const [
           {'id': 'login', 'name': 'Sign in', 'type': 'terminal'},
         ];
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       final oldBridge = connector.bridges[oldKey.bridgeId]!;
 
       // Turn 1 completes with no assistant output or usage.
@@ -1134,24 +1122,13 @@ void main() {
             // The first bridge was closed after restart replaced it.
           }
         };
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
+      final manager = _createRestartManager(
+        connector,
         sessionLoadReplayIdleGap: const Duration(milliseconds: 20),
+        tearDownCompleters: [loadGate],
       );
-      addTearDown(() async {
-        if (!loadGate.isCompleted) loadGate.complete();
-        await manager.dispose();
-      });
 
-      final opened = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        acpSessionId: 'stored-slow-load',
-        cwd: '/work',
-      );
-      final key = (opened as AcpSessionLaunchStarted).key;
+      final key = await _resumeCopilotSession(manager, 'stored-slow-load');
       expect(key.acpSessionId, 'stored-slow-load');
 
       final restarted = await manager.restartSession(key);
@@ -1167,20 +1144,9 @@ void main() {
       final connector = _RestartTestConnector()
         ..loadSession = false
         ..resumeSession = true;
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final opened = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        acpSessionId: 'stored-missing',
-        cwd: '/work',
-      );
-      final firstKey = (opened as AcpSessionLaunchStarted).key;
+      final firstKey = await _resumeCopilotSession(manager, 'stored-missing');
 
       // Initial restart falls back from missing stored-missing to sess-fresh.
       connector.sessionIdsToCreate.add('sess-fresh');
@@ -1219,19 +1185,9 @@ void main() {
       for (final inPlace in [true, false]) {
         final connector = _RestartTestConnector(inPlaceSupported: inPlace)
           ..sessionIdsToCreate.addAll(['sess-empty', 'sess-fail', 'sess-ok']);
-        final manager = AcpSessionManager(
-          connector: connector,
-          recentSessions: _MemoryRecentSessions(),
-          isProUnlocked: () => true,
-        );
-        addTearDown(manager.dispose);
+        final manager = _createRestartManager(connector);
 
-        final started = await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/work',
-        );
-        final oldKey = (started as AcpSessionLaunchStarted).key;
+        final oldKey = await _startCopilotSession(manager);
 
         connector.nextNewSessionError = (
           code: -32603,
@@ -1263,19 +1219,9 @@ void main() {
           ..loadSession = false
           ..resumeSession = true
           ..sessionIdsToCreate.addAll(['sess-consec']);
-        final manager = AcpSessionManager(
-          connector: connector,
-          recentSessions: _MemoryRecentSessions(),
-          isProUnlocked: () => true,
-        );
-        addTearDown(manager.dispose);
+        final manager = _createRestartManager(connector);
 
-        final started = await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/work',
-        );
-        final key1 = (started as AcpSessionLaunchStarted).key;
+        final key1 = await _startCopilotSession(manager);
         await manager.prompt(key1, const []);
 
         // First restart preserves sess-consec via session/resume (no transcript
@@ -1305,19 +1251,9 @@ void main() {
         ..loadSession = false
         ..resumeSession = true
         ..sessionIdsToCreate.addAll(['sess-initial', 'sess-unused']);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final key = (started as AcpSessionLaunchStarted).key;
+      final key = await _startCopilotSession(manager);
       expect(key.acpSessionId, 'sess-initial');
 
       // Detach and reconnect without loadSession: the session could have
@@ -1360,20 +1296,9 @@ void main() {
           );
           await request.respond(<String, Object?>{'sessionId': sessionId});
         };
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final opened = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        acpSessionId: 'stored-user-only',
-        cwd: '/work',
-      );
-      final key = (opened as AcpSessionLaunchStarted).key;
+      final key = await _resumeCopilotSession(manager, 'stored-user-only');
       expect(manager.state.byKeyValue(key.value)?.timeline.entries, isNotEmpty);
 
       connector.nextLoadSessionError = (
@@ -1393,19 +1318,9 @@ void main() {
         ..loadSession = false
         ..resumeSession = true
         ..sessionIdsToCreate.addAll(['sess-retry']);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final key1 = (started as AcpSessionLaunchStarted).key;
+      final key1 = await _startCopilotSession(manager);
       await manager.prompt(key1, const []);
 
       // First restart fails transiently during session/resume.
@@ -1445,19 +1360,9 @@ void main() {
         ..resumeSession = true
         ..forkSession = true
         ..sessionIdsToCreate.addAll(['sess-parent']);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final parentKey = (started as AcpSessionLaunchStarted).key;
+      final parentKey = await _startCopilotSession(manager);
       connector.bridges[parentKey.bridgeId]!.nextForkSessionId = 'sess-fork';
       await manager.prompt(parentKey, const []);
 
@@ -1486,33 +1391,14 @@ void main() {
         ..loadSession = false
         ..resumeSession = true
         ..sessionIdsToCreate.addAll(['sess-reclaim']);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final key = (started as AcpSessionLaunchStarted).key;
+      final key = await _startCopilotSession(manager);
       await manager.prompt(key, const []);
 
       // Another device takes input ownership.
       connector.bridges[key.bridgeId]!.transportStates.add(
-        MonkeyMuxAcpTransportState(
-          status: MonkeyMuxAcpTransportStatus.heldElsewhere,
-          bridgeId: key.bridgeId,
-          lastDeliveredSequence: 1,
-          writer: MonkeyMuxAcpRemoteWriter(
-            label: 'iPad',
-            lastActiveAt: DateTime.utc(2026, 12, 8),
-            leaseLost: true,
-          ),
-        ),
+        _heldElsewhereState(key.bridgeId),
       );
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
@@ -1542,20 +1428,12 @@ void main() {
     test('tracks completed remote host turns as confirmed history', () async {
       final connector = _RestartTestConnector()
         ..sessionIdsToCreate.addAll(['sess-host-turn']);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
+      final manager = _createRestartManager(
+        connector,
         detachedTurnPollInterval: const Duration(milliseconds: 10),
       );
-      addTearDown(manager.dispose);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final key = (started as AcpSessionLaunchStarted).key;
+      final key = await _startCopilotSession(manager);
       final bridge = connector.bridges[key.bridgeId]!;
 
       // A host-generated prompt arrives and its remote turn completes with
@@ -1590,18 +1468,8 @@ void main() {
     test('an in-place restart another device made first joins the agent '
         'that restart began', () async {
       final connector = _RestartTestConnector();
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final manager = _createRestartManager(connector);
+      final oldKey = await _startCopilotSession(manager);
       // A chat with a turn in it is resumed; an empty one starts afresh.
       await manager.prompt(oldKey, const []);
       // An agent that cannot load a session: one this device started for the
@@ -1630,19 +1498,9 @@ void main() {
           '/opt/homebrew/bin/copilot',
           ...argv.skip(1),
         ];
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
 
       final restarted = await manager.restartSession(oldKey);
       expect(restarted, isA<AcpSessionLaunchStarted>());
@@ -1664,19 +1522,9 @@ void main() {
                 provider: copilot,
                 probeFailed: false,
               );
-        final manager = AcpSessionManager(
-          connector: connector,
-          recentSessions: _MemoryRecentSessions(),
-          isProUnlocked: () => true,
-        );
-        addTearDown(manager.dispose);
+        final manager = _createRestartManager(connector);
 
-        final started = await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/work',
-        );
-        final oldKey = (started as AcpSessionLaunchStarted).key;
+        final oldKey = await _startCopilotSession(manager);
 
         final result = await manager.restartSession(oldKey);
         expect(result, isA<AcpSessionLaunchFailed>());
@@ -1710,24 +1558,13 @@ void main() {
         },
       );
       final connector = _RestartTestConnector()..holdPrompt = promptGate;
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
+      final manager = _createRestartManager(
+        connector,
         customProviders: lookup,
-        isProUnlocked: () => true,
+        tearDownCompleters: [lookupGate, promptGate],
       );
-      addTearDown(() async {
-        if (!lookupGate.isCompleted) lookupGate.complete();
-        if (!promptGate.isCompleted) promptGate.complete();
-        await manager.dispose();
-      });
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: custom.id,
-        cwd: '/work',
-      );
-      final key = (started as AcpSessionLaunchStarted).key;
+      final key = await _startCopilotSession(manager, providerId: custom.id);
 
       final restartFuture = manager.restartSession(key);
       await lookupStarted.future;
@@ -1753,22 +1590,12 @@ void main() {
     test('refuses restart while a turn is streaming', () async {
       final gate = Completer<void>();
       final connector = _RestartTestConnector()..holdPrompt = gate;
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
+      final manager = _createRestartManager(
+        connector,
+        tearDownCompleters: [gate],
       );
-      addTearDown(() async {
-        if (!gate.isCompleted) gate.complete();
-        await manager.dispose();
-      });
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final key = (started as AcpSessionLaunchStarted).key;
+      final key = await _startCopilotSession(manager);
 
       unawaited(manager.prompt(key, const []));
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -1785,19 +1612,9 @@ void main() {
 
     test('refuses restart when agent cannot resume stored sessions', () async {
       final connector = _RestartTestConnector()..loadSession = false;
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final key = (started as AcpSessionLaunchStarted).key;
+      final key = await _startCopilotSession(manager);
 
       final result = await manager.restartSession(key);
       expect(result, isA<AcpSessionLaunchFailed>());
@@ -1811,19 +1628,9 @@ void main() {
       'legacy fallback holds workspace keep-alive guard across stop and start',
       () async {
         final connector = _RestartTestConnector(inPlaceSupported: false);
-        final manager = AcpSessionManager(
-          connector: connector,
-          recentSessions: _MemoryRecentSessions(),
-          isProUnlocked: () => true,
-        );
-        addTearDown(manager.dispose);
+        final manager = _createRestartManager(connector);
 
-        final started = await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/work',
-        );
-        final oldKey = (started as AcpSessionLaunchStarted).key;
+        final oldKey = await _startCopilotSession(manager);
         connector.events.clear();
 
         final result = await manager.restartSession(oldKey);
@@ -1863,22 +1670,12 @@ void main() {
           await probeGate.future;
           return argv;
         };
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
+      final manager = _createRestartManager(
+        connector,
+        tearDownCompleters: [probeGate],
       );
-      addTearDown(() async {
-        if (!probeGate.isCompleted) probeGate.complete();
-        await manager.dispose();
-      });
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final key = (started as AcpSessionLaunchStarted).key;
+      final key = await _startCopilotSession(manager);
       final bridge = connector.bridges[key.bridgeId]!;
 
       final restartFuture = manager.restartSession(key);
@@ -1886,18 +1683,7 @@ void main() {
       expect(manager.isReplacingBridge(key), isTrue);
 
       // Another device takes over the bridge while preflight is awaited.
-      bridge.transportStates.add(
-        MonkeyMuxAcpTransportState(
-          status: MonkeyMuxAcpTransportStatus.heldElsewhere,
-          bridgeId: bridge.id,
-          lastDeliveredSequence: 1,
-          writer: MonkeyMuxAcpRemoteWriter(
-            label: 'iPad',
-            lastActiveAt: DateTime.utc(2026, 12, 8),
-            leaseLost: true,
-          ),
-        ),
-      );
+      bridge.transportStates.add(_heldElsewhereState(bridge.id));
       await Future<void>.delayed(const Duration(milliseconds: 20));
       probeGate.complete();
 
@@ -1920,39 +1706,18 @@ void main() {
           guardStarted.complete();
           await guardGate.future;
         };
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
+      final manager = _createRestartManager(
+        connector,
+        tearDownCompleters: [guardGate],
       );
-      addTearDown(() async {
-        if (!guardGate.isCompleted) guardGate.complete();
-        await manager.dispose();
-      });
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final key = (started as AcpSessionLaunchStarted).key;
+      final key = await _startCopilotSession(manager);
       final bridge = connector.bridges[key.bridgeId]!;
 
       final restartFuture = manager.restartSession(key);
       await guardStarted.future;
 
-      bridge.transportStates.add(
-        MonkeyMuxAcpTransportState(
-          status: MonkeyMuxAcpTransportStatus.heldElsewhere,
-          bridgeId: bridge.id,
-          lastDeliveredSequence: 1,
-          writer: MonkeyMuxAcpRemoteWriter(
-            label: 'iPad',
-            lastActiveAt: DateTime.utc(2026, 12, 8),
-            leaseLost: true,
-          ),
-        ),
-      );
+      bridge.transportStates.add(_heldElsewhereState(bridge.id));
       await Future<void>.delayed(const Duration(milliseconds: 20));
       guardGate.complete();
 
@@ -1968,19 +1733,9 @@ void main() {
 
     test('legacy fallback passes waitForExit to stopBridge without polling listBridges', () async {
       final connector = _RestartTestConnector(inPlaceSupported: false);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       connector.events.clear();
 
       final restarted = await manager.restartSession(oldKey);
@@ -1998,19 +1753,9 @@ void main() {
 
     test('legacy fallback maps stopTimeout, keeps session tracked, and skips startBridge', () async {
       final connector = _RestartTestConnector(inPlaceSupported: false);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       connector.events.clear();
       connector.onStopBridge = (hostId, bridgeId, waitForExit) async {
         expect(waitForExit, isTrue);
@@ -2039,19 +1784,9 @@ void main() {
 
     test('restartAfterSignIn legacy fallback passes waitForExit to stopBridge without polling listBridges', () async {
       final connector = _RestartTestConnector(inPlaceSupported: false);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       connector.events.clear();
 
       final restarted = await manager.restartAfterSignIn(oldKey);
@@ -2068,19 +1803,9 @@ void main() {
 
     test('restartAfterSignIn legacy fallback maps stopTimeout, keeps session tracked, and skips startBridge', () async {
       final connector = _RestartTestConnector(inPlaceSupported: false);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       connector.events.clear();
       connector.onStopBridge = (hostId, bridgeId, waitForExit) async {
         expect(waitForExit, isTrue);
@@ -2107,19 +1832,9 @@ void main() {
 
     test('in-place restart restores original attachment when replaceBridge fails while old bridge remains live', () async {
       final connector = _RestartTestConnector();
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       final oldBridge = connector.bridges[oldKey.bridgeId]!;
       expect(oldBridge.connectCount, 1);
 
@@ -2161,19 +1876,9 @@ void main() {
 
     test('in-place restart retires local controller when replaceBridge fails after stopping old bridge', () async {
       final connector = _RestartTestConnector();
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       final oldBridge = connector.bridges[oldKey.bridgeId]!;
 
       connector.onReplaceBridge = (hostId, replaceBridgeId) async {
@@ -2196,19 +1901,9 @@ void main() {
 
     test('in-place restart keeps session tracked as detached when replaceBridge and liveness probe both fail', () async {
       final connector = _RestartTestConnector();
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       final oldBridge = connector.bridges[oldKey.bridgeId]!;
 
       connector
@@ -2258,19 +1953,9 @@ void main() {
         ..authMethods = const [
           {'id': 'login', 'name': 'Sign in', 'type': 'terminal'},
         ];
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       final oldBridge = connector.bridges[oldKey.bridgeId]!
         ..failPromptsWithAuthRequired = true;
 
@@ -2322,19 +2007,9 @@ void main() {
 
     test('restartAfterSignIn in-place failure retires controller when old bridge is gone and keeps detached when probe fails', () async {
       final connector = _RestartTestConnector();
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
+      final manager = _createRestartManager(connector);
 
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final oldKey = await _startCopilotSession(manager);
       final oldBridge = connector.bridges[oldKey.bridgeId]!;
 
       // 1) Transient probe failure keeps controller tracked as detached.
@@ -2380,26 +2055,19 @@ void main() {
 
   group('MonkeyMuxAcpBridgeConnector.acquireLegacyRestartWorkspaceGuard', () {
     test('creates a temporary window, closes it on success or non-sole failure, and preserves it when sole window on failure', () async {
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       final bridgeService = MonkeyMuxAcpBridgeService(
-        installer: _MockMonkeyMuxInstaller(),
+        installer: MockMonkeyMuxInstallerService(),
         monkeyMuxService: monkeyMux,
       );
       final client = MockSshClient();
       when(() => client.isClosed).thenReturn(false);
-      final session =
-          SshSession(
-              connectionId: 42,
-              hostId: 7,
-              client: client,
-              config: const SshConnectionConfig(
-                hostname: 'dev.example.com',
-                port: 22,
-                username: 'alice',
-              ),
-            )
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+      final session = _buildRemoteSession(
+        client,
+        connectionId: 42,
+        remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+        remoteMuxSessionName: 'work',
+      );
 
       const tempWindow = TmuxWindow(
         id: 'w-temp',
@@ -2550,16 +2218,7 @@ void main() {
         }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 91,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 91);
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
@@ -2622,16 +2281,7 @@ void main() {
         }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 92,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 92);
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
@@ -2683,16 +2333,7 @@ void main() {
         executedCommands.add(invocation.positionalArguments.first as String);
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 93,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 93);
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
@@ -2752,16 +2393,7 @@ void main() {
         }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 94,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 94);
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
@@ -2898,16 +2530,7 @@ void main() {
         }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 96,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 96);
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
@@ -2988,16 +2611,7 @@ void main() {
         }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 97,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 97);
       const tmux = TmuxService();
       addTearDown(() async {
         if (!probeGate.isCompleted) probeGate.complete();
@@ -3133,16 +2747,7 @@ void main() {
         }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 98,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 98);
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
@@ -3218,16 +2823,7 @@ void main() {
         }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 99,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 99);
       const tmux = TmuxService();
       addTearDown(() async {
         if (!probeGate.isCompleted) probeGate.complete();
@@ -3651,16 +3247,7 @@ void main() {
         });
 
         final connectionId = title == null ? 97 : 98;
-        final session = SshSession(
-          connectionId: connectionId,
-          hostId: 7,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'dev.example.com',
-            port: 22,
-            username: 'alice',
-          ),
-        );
+        final session = _buildRemoteSession(client, connectionId: connectionId);
         const tmux = TmuxService(
           agentSessionMetadataRefreshDebounce: Duration(milliseconds: 5),
           agentSessionMetadataPeriodicRefreshInterval: Duration(
@@ -3726,16 +3313,7 @@ void main() {
         executedCommands.add(invocation.positionalArguments.first as String);
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 95,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 95);
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 
@@ -3802,16 +3380,7 @@ void main() {
         }
         return _execOutput('__flutty_tmux_exec_done__:0\n');
       });
-      final session = SshSession(
-        connectionId: 96,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'alice',
-        ),
-      );
+      final session = _buildRemoteSession(client, connectionId: 96);
       const tmux = TmuxService();
       addTearDown(() => tmux.clearCache(session.connectionId));
 

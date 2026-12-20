@@ -436,15 +436,8 @@ class _RecordingSessionTelemetry extends TelemetryService {
   }
 }
 
-class _MockSshService extends Mock implements SshService {}
-
-class _MockRemoteForward extends Mock implements SSHRemoteForward {}
-
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
-
-_MockPortForwardRepository _emptyPortForwardRepository() {
-  final repository = _MockPortForwardRepository();
+MockPortForwardRepository _emptyPortForwardRepository() {
+  final repository = MockPortForwardRepository();
   when(() => repository.getByHostId(any())).thenAnswer((_) async => []);
   return repository;
 }
@@ -1692,7 +1685,7 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
 
     test('does not automatically forward an active reverse listener', () async {
       final client = MockSshClient();
-      final remoteForward = _MockRemoteForward();
+      final remoteForward = MockSshRemoteForward();
       when(() => remoteForward.host).thenReturn('127.0.0.1');
       when(() => remoteForward.port).thenReturn(41002);
       when(() => remoteForward.connections)
@@ -5353,7 +5346,7 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
     test(
       'reports host-key connection failures separately from authentication',
       () async {
-        final sshService = _MockSshService();
+        final sshService = MockSshService();
         final telemetry = _MockTelemetryService();
         when(() => sshService.sessions).thenReturn({});
         when(() => sshService.allSessions).thenReturn(const []);
@@ -5414,7 +5407,7 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
     test(
       'a failed link connection does not leave its forwarding hold',
       () async {
-        final sshService = _MockSshService();
+        final sshService = MockSshService();
         final telemetry = _MockTelemetryService();
         when(() => sshService.sessions).thenReturn({});
         when(() => sshService.allSessions).thenReturn(const []);
@@ -5469,7 +5462,7 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
     test(
       'a failed link connection keeps the hold for another attempt in flight',
       () async {
-        final sshService = _MockSshService();
+        final sshService = MockSshService();
         final telemetry = _MockTelemetryService();
         when(() => sshService.sessions).thenReturn({});
         when(() => sshService.allSessions).thenReturn(const []);
@@ -7062,7 +7055,7 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       final hostRepository = MockHostRepository();
       when(() => hostRepository.getById(42))
           .thenAnswer((_) async => _automaticForwardHost(enabled: true));
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       when(() => portForwardRepository.getByHostId(42)).thenAnswer(
         (_) async => [
           PortForward(
@@ -7515,7 +7508,7 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
                 session.activeTunnels.single.localPort,
               );
             } else {
-              final remoteForward = _MockRemoteForward();
+              final remoteForward = MockSshRemoteForward();
               final connections = StreamController<SSHForwardChannel>();
               final targetServer = await ServerSocket.bind(
                 InternetAddress.loopbackIPv4,
@@ -7604,7 +7597,7 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       final client = MockSshClient();
       final forward = _SingleCloseForwardChannel();
       final session = _testSession(client);
-      final remoteForward = _MockRemoteForward();
+      final remoteForward = MockSshRemoteForward();
       final connections = StreamController<SSHForwardChannel>();
       final targetServer = await ServerSocket.bind(
         InternetAddress.loopbackIPv4,

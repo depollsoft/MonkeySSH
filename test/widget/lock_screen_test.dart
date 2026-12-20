@@ -6,7 +6,6 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:local_auth/local_auth.dart';
 import 'package:mocktail/mocktail.dart';
 
 import 'package:monkeyssh/domain/services/auth_service.dart';
@@ -16,8 +15,6 @@ import '../helpers/mocks.dart';
 
 const _shortPinHash = 'AAECAwQFBgcICQoLDA0ODw==';
 const _validPinSalt = 'AAECAwQFBgcICQoLDA0ODw==';
-
-class _MockLocalAuthentication extends Mock implements LocalAuthentication {}
 
 class _LockedAuthStateNotifier extends AuthStateNotifier {
   @override
@@ -224,7 +221,7 @@ void main() {
       'shows retry UI when auth is enabled but PIN material is partial and biometrics are unavailable',
       (tester) async {
         final storage = MockFlutterSecureStorage();
-        final localAuth = _MockLocalAuthentication();
+        final localAuth = MockLocalAuthentication();
         final authService = AuthService(storage: storage, localAuth: localAuth);
         final reportedErrors = <FlutterErrorDetails>[];
         final originalOnError = FlutterError.onError;
@@ -279,7 +276,7 @@ void main() {
       'shows retry UI when auth is enabled but PIN hash is decodable with an invalid length',
       (tester) async {
         final storage = MockFlutterSecureStorage();
-        final localAuth = _MockLocalAuthentication();
+        final localAuth = MockLocalAuthentication();
         final authService = AuthService(storage: storage, localAuth: localAuth);
         final reportedErrors = <FlutterErrorDetails>[];
         final originalOnError = FlutterError.onError;

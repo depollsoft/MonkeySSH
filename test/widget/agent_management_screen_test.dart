@@ -21,11 +21,8 @@ import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 
-class _MockAgentManagementService extends Mock
-    implements AgentManagementService {}
-
 void main() {
-  late _MockAgentManagementService service;
+  late MockAgentManagementService service;
   late MockSshSession session;
   late AppDatabase db;
   late List<AgentRuntimeInfo> runtimes;
@@ -44,7 +41,7 @@ void main() {
     when(() => billing.currentState).thenAnswer((_) => access);
     when(() => billing.canUseFeature(MonetizationFeature.agentManagement))
         .thenAnswer((_) async => access.isProUnlocked);
-    service = _MockAgentManagementService();
+    service = MockAgentManagementService();
 
     db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);
