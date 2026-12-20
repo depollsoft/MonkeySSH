@@ -94,13 +94,9 @@ class TerminalSettingsBody extends ConsumerWidget {
               ),
             ).forSetting(SettingsControl.paths),
             SwitchListTile(
-              contentPadding: const EdgeInsetsDirectional.only(
-                start: 28,
-                end: 16,
-              ),
               secondary: Icon(
                 Icons.format_underline,
-                size: 20,
+                size: 22,
                 color: settingsSecondaryColor(context),
               ),
               title: const Text('Path link underlines'),
@@ -176,13 +172,9 @@ class TerminalSettingsBody extends ConsumerWidget {
               },
             ).forSetting(SettingsControl.copyClipboard),
             SwitchListTile(
-              contentPadding: const EdgeInsetsDirectional.only(
-                start: 28,
-                end: 16,
-              ),
               secondary: Icon(
                 Icons.content_paste_search_outlined,
-                size: 20,
+                size: 22,
                 color: settingsSecondaryColor(context),
               ),
               title: const Text('Remote can read clipboard'),

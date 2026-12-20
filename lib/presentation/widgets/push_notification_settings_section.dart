@@ -614,6 +614,7 @@ class _DeliveryStatus extends StatelessWidget {
               children: [
                 Icon(
                   icon,
+                  size: 22,
                   color: failure == null
                       ? theme.colorScheme.onSurfaceVariant
                       : theme.colorScheme.error,

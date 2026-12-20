@@ -35,7 +35,7 @@ class AcpMcpServersSettingsTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListTile(
     key: const ValueKey('settings-acp-mcp-servers'),
-    leading: const Icon(Icons.extension_outlined),
+    leading: const Icon(Icons.extension_outlined, size: 22),
     title: const Text('MCP servers'),
     subtitle: const Text(
       'Tools agents can use, on by default or chosen per session',
