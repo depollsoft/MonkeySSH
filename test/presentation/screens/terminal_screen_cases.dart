@@ -17252,6 +17252,37 @@ void registerTerminalScreenTests({required int partIndex}) {
           events.add(TmuxWindowListEvent(windows));
         }
 
+        testWidgets('opens a restored chat before the bridge has loaded it', (
+          tester,
+        ) async {
+          setUpWindow();
+          windows = [
+            shell,
+            TmuxWindow(
+              index: 1,
+              id: '@1',
+              name: 'Codex',
+              isActive: false,
+              nativeAcpProviderId: key.providerId,
+              nativeAcpBridgeId: bridgeId,
+              nativeAcpPreviousBridgeIds: const [
+                '0123456789abcdef0123456789abcdef',
+              ],
+              nativeAcpSessionId: key.acpSessionId,
+            ),
+          ];
+          manager.remoteBridgesGate.complete();
+          await open(tester);
+          await _settle(tester);
+          expect(manager.reconnects, isEmpty);
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await _settle(tester);
+          await tester.tap(find.byKey(const ValueKey('monkeymux-window-1')));
+          await _settle(tester);
+          expect(manager.reconnects.single.acpSessionId, key.acpSessionId);
+          expect(session.activeNativeAcpSessionKey, key);
+        });
+
         testWidgets('a host link cannot restart a missing bridge', (
           tester,
         ) async {
@@ -25053,6 +25084,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 token: 'a' * 24,
                 windows: 1,
                 agents: 0,
+                nativeChats: 0,
                 preview: const [(name: 'shell', active: true, tool: null)],
               );
             }
@@ -27646,6 +27678,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                     token: 'b' * 24,
                     windows: 25,
                     agents: 0,
+                    nativeChats: 8,
                     preview: [
                       for (var i = 1; i <= 25; i++)
                         (
@@ -27686,6 +27719,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 token: token,
                 windows: 6,
                 agents: 1,
+                nativeChats: 2,
                 preview: const [
                   (name: 'build', active: false, tool: null),
                   (name: 'client', active: false, tool: null),
@@ -27765,6 +27799,10 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(find.text('Last active'), findsOneWidget);
             expect(find.text('logs'), findsNothing);
             expect(find.textContaining('1 CLI agent'), findsOneWidget);
+            expect(
+              find.textContaining('reopen 2 native chats'),
+              findsOneWidget,
+            );
             await tester.tap(find.text('Show all 6 windows'));
             await tester.pump();
             expect(find.text('logs'), findsOneWidget);

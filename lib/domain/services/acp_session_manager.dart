@@ -1458,7 +1458,11 @@ class AcpSessionManager {
 
       // Re-attach an existing (detached) controller in place when
       // possible. Its history load runs outside the queue.
-      if (existing != null && !heldElsewhere) {
+      // A recovered window has a new process. Its old sequence numbers,
+      // initialization and pending permission requests belong to the old one.
+      final restored =
+          existing != null && existing.attachment.bridgeKey != key.bridge;
+      if (existing != null && !heldElsewhere && !restored) {
         final selectedBefore = _selectedKeyValue;
         background?.hold(existing, priorReason: existing.state.detachReason);
         final held = foregroundCancelled == null ? null : _holdDispatch([key]);
@@ -1572,7 +1576,8 @@ class AcpSessionManager {
           cancelled: foregroundCancelled,
           selectOnSuccess: selectOnSuccess,
           takeOver: takeOver,
-          replacing: heldElsewhere ? existing : null,
+          replacing: heldElsewhere || restored ? existing : null,
+          loadStoredSession: restored,
           onSessionPublished: onSessionPublished,
           background: background,
         ),
@@ -2938,6 +2943,48 @@ class AcpSessionManager {
 
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) => _stopSessions([key]);
+
+  /// Moves a detached conversation to the new bridge reported for its
+  /// restored window. Keep the transcript, draft and detach reason while
+  /// waiting for the next open. A fork on the same old bridge stays separate.
+  void adoptRestoredBridge(
+    AcpSessionKey key, {
+    required List<String> previousBridgeIds,
+  }) {
+    if (_disposed ||
+        key.acpSessionId.isEmpty ||
+        _controllers.containsKey(key.value)) {
+      return;
+    }
+    for (final id in previousBridgeIds.reversed) {
+      final old = AcpSessionKey(
+        host: key.host,
+        provider: key.provider,
+        bridgeId: id,
+        acpSessionId: key.acpSessionId,
+      );
+      final controller = _controllers[old.value];
+      if (controller == null ||
+          controller.state.status != AcpConnectionStatus.detached ||
+          controller._holdsAttachment ||
+          controller._replacementSessionId != null ||
+          _closedWindowBridges.contains(old.bridge.value) ||
+          _hasBridgeWork({old.bridge.value, key.bridge.value})) {
+        continue;
+      }
+      _controllers.remove(old.value);
+      controller
+        .._key = key
+        .._state = controller.state.copyWith(key: key)
+        .._commitPublishedState();
+      _controllers[key.value] = controller;
+      if (_selectedKeyValue == old.value) _selectedKeyValue = key.value;
+      _recordSuccessor(old.value, key.value);
+      _rekey(old, key);
+      _emit();
+      return;
+    }
+  }
 
   /// Returns the key [key]'s session is currently tracked under.
   ///

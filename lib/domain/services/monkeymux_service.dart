@@ -396,13 +396,15 @@ typedef MonkeyMuxRecoveryOffer = ({
   String token,
   int windows,
   int agents,
+  int nativeChats,
   List<MonkeyMuxRecoveryWindow> preview,
 });
 
 MonkeyMuxRecoveryOffer? _parseRecoveryOffer(String line) {
   if (!line.startsWith('{')) return null;
   try {
-    if (jsonDecode(line)
+    final decoded = jsonDecode(line);
+    if (decoded
         case {
           'token': final String token,
           'windows': final int count,
@@ -414,6 +416,12 @@ MonkeyMuxRecoveryOffer? _parseRecoveryOffer(String line) {
             agents >= 0 &&
             agents <= count &&
             rows.length == count) {
+      final nativeChats = decoded['nativeChats'] ?? 0;
+      if (nativeChats is! int ||
+          nativeChats < 0 ||
+          nativeChats + agents > count) {
+        return null;
+      }
       final preview = <MonkeyMuxRecoveryWindow>[];
       for (final row in rows) {
         if (row case {
@@ -430,7 +438,13 @@ MonkeyMuxRecoveryOffer? _parseRecoveryOffer(String line) {
           return null;
         }
       }
-      return (token: token, windows: count, agents: agents, preview: preview);
+      return (
+        token: token,
+        windows: count,
+        agents: agents,
+        nativeChats: nativeChats,
+        preview: preview,
+      );
     }
   } on FormatException {
     // A login banner can precede the helper's JSON.

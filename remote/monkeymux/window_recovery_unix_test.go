@@ -3,8 +3,11 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -130,4 +133,105 @@ func TestWindowRecoveryRechecksDetachedAgentAfterFinalOutput(t *testing.T) {
 		r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(s.session))
 		return r != nil && len(r.Windows) == 1 && r.Windows[0].AgentTool == ""
 	}, func() { t.Fatal("quiet window still offered an exited agent") })
+}
+
+func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
+	isolateTestRuntime(t)
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("SHELL", "/bin/sh")
+	const provider = "builtin:codex-acp"
+	const oldID = "0123456789abcdef0123456789abcdef"
+	const conversation = "opaque-session-id"
+	cwd := t.TempDir()
+	old := newMuxServer("work")
+	old.activeID = "@4"
+	old.windows = []*muxWindow{
+		{id: "@4", name: "Codex", cwd: cwd, pinned: true, nativeAcpBridgeID: oldID,
+			nativeAcpProviderID: provider, nativeAcpSessionID: conversation,
+			orchestratorMcpDisabled: true, launchCommand: "private", history: []byte("private")},
+		{id: "@6", name: "shell", cwd: cwd, command: "zsh"},
+	}
+	if err := writeSessionPIDFile(old.session, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	saved := windowRecovery{Version: 1, Session: old.session, ServerID: "prior", Windows: old.recoveryWindowsLocked()}
+	if err := saved.save(recoveryDirectory()); err != nil {
+		t.Fatal(err)
+	}
+	removeSessionPIDFile(old.session)
+	offer := availableRecovery(old.session)
+	if offer == nil || offer.Windows != 2 || offer.NativeChats != 1 || offer.Agents != 0 || offer.Preview[0].Tool != "codex" {
+		t.Fatalf("lost native chat in preview: %+v", offer)
+	}
+	preview, _ := json.Marshal(offer)
+	if strings.Contains(string(preview), conversation) || strings.Contains(string(preview), oldID) {
+		t.Fatal("leaked session or bridge ID into preview")
+	}
+	restore, err := resolveRecovery(old.session, "restore-"+offer.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Attach passes the restore to a separate server through JSON.
+	data, err := json.Marshal(restore)
+	if err != nil || strings.Contains(string(data), "private") {
+		t.Fatalf("unsafe restore: %s", data)
+	}
+	var startup serverRestore
+	if err := json.Unmarshal(data, &startup); err != nil {
+		t.Fatal(err)
+	}
+	originalLaunch, originalArgs := orchestratorAcpLaunchOverride, nativeAcpWindowArguments
+	t.Cleanup(func() { orchestratorAcpLaunchOverride, nativeAcpWindowArguments = originalLaunch, originalArgs })
+	orchestratorAcpLaunchOverride = func(tool string, yolo bool, args []string, env map[string]string) (string, string, string, bool, error) {
+		if tool != "codex" || yolo || len(args) != 0 || len(env) != 0 {
+			t.Fatal("expected default built-in launch")
+		}
+		return provider, "Codex", "exec sleep 60", true, nil
+	}
+	nativeAcpWindowArguments = func(string) ([]string, error) { return []string{"/bin/sleep", "60"}, nil }
+	server := newMuxServer("work")
+	defer server.close()
+	if err := server.restoreOrCreateInitialWindow(&startup, createWindowOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	server.mu.Lock()
+	windows := server.snapshotsLocked()
+	server.mu.Unlock()
+	if len(windows) != 2 || windows[0].ID != "@4" || !windows[0].Pinned || !windows[0].Active ||
+		windows[1].ID != "@6" || windows[1].NativeAcpBridgeID != "" {
+		t.Fatalf("lost layout: %+v", windows)
+	}
+	chat := windows[0]
+	if !validAcpBridgeID(chat.NativeAcpBridgeID) || chat.NativeAcpBridgeID == oldID ||
+		!slices.Equal(chat.NativeAcpPreviousBridgeIDs, []string{oldID}) ||
+		chat.NativeAcpProviderID != provider || chat.NativeAcpSessionID != conversation {
+		t.Fatalf("lost chat identity: %+v", chat)
+	}
+	info, err := acpBridgeStatus(chat.NativeAcpBridgeID)
+	if err != nil || !acpBridgeRunsSession(info, provider, conversation) || info.Cwd != cwd {
+		t.Fatalf("missing claimed session: %+v, %v", info, err)
+	}
+	// A second restore of the same conversation must not own or kill the
+	// first bridge. A missing adapter must not become a named shell either.
+	for _, missing := range []bool{false, true} {
+		if missing {
+			orchestratorAcpLaunchOverride = func(string, bool, []string, map[string]string) (string, string, string, bool, error) {
+				return "", "", "", true, os.ErrNotExist
+			}
+		}
+		other := newMuxServer("another")
+		if err := other.restoreOrCreateInitialWindow(&startup, createWindowOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		other.mu.Lock()
+		copies := other.snapshotsLocked()
+		other.mu.Unlock()
+		other.close()
+		if len(copies) != 1 || copies[0].ID != "@6" {
+			t.Fatalf("created shell copy of skipped chat: %+v", copies)
+		}
+		if _, err := acpBridgeStatus(chat.NativeAcpBridgeID); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

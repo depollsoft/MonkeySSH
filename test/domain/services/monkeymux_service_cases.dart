@@ -4390,12 +4390,32 @@ exit 17
         expect(offer?.token, token);
         expect(offer?.windows, 1);
         expect(offer?.agents, 1);
+        expect(offer?.nativeChats, 0);
         expect(offer?.preview.single, (
           name: 'work',
           active: true,
           tool: AgentLaunchTool.claudeCode,
         ));
         expect(commands.single, "'/tmp/monkey mux' recovery-info 'my work'");
+      });
+
+      test('reports native chats separately from CLI agents', () async {
+        final client = MockSshClient();
+        final session = _buildSession(client, connectionId: 931);
+        final service = MonkeyMuxService(installer: _MockMonkeyMuxInstaller());
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (_) async => _buildOutputSession(
+            '{"token":"$token","windows":1,"agents":0,"nativeChats":1,'
+            '"preview":[{"name":"chat","active":true,"tool":"codex"}]}\n',
+          ),
+        );
+        final offer = await service.recoveryOffer(
+          session,
+          installation,
+          'work',
+        );
+        expect(offer?.nativeChats, 1);
+        expect(offer?.agents, 0);
       });
 
       test(

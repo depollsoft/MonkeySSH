@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.330"
+	monkeyMuxVersion                  = "0.1.331"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -927,6 +927,7 @@ type restoreWindowState struct {
 	NativeAcpBridgeID          string                    `json:"nativeAcpBridgeId,omitempty"`
 	NativeAcpPreviousBridgeIDs []string                  `json:"nativeAcpPreviousBridgeIds,omitempty"`
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
 	OrchestratorMcpDisabled    bool                      `json:"orchestratorMcpDisabled,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	HistoryBase64              string                    `json:"historyBase64,omitempty"`
@@ -4065,6 +4066,7 @@ func restoreFromWindowSnapshots(windows []windowSnapshot) *serverRestore {
 			NativeAcpBridgeID:          window.NativeAcpBridgeID,
 			NativeAcpPreviousBridgeIDs: window.NativeAcpPreviousBridgeIDs,
 			NativeAcpProviderID:        window.NativeAcpProviderID,
+			NativeAcpSessionID:         window.NativeAcpSessionID,
 			LastActivityEpochSeconds:   window.LastActivityEpochSeconds,
 			PrivateModes:               privateModesFromWindowSnapshot(window),
 			TerminalProgress:           copyTerminalProgressSnapshot(window.TerminalProgress),
@@ -5489,8 +5491,21 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	var pendingRedraw []string
 	restored := 0
 	for i, state := range restore.Windows {
+		var recovered *acpBridge
+		if restore.Recovery && state.NativeAcpProviderID != "" {
+			bridge, err := s.recoverNativeChat(state)
+			if err != nil {
+				continue
+			}
+			recovered = bridge
+			state.NativeAcpBridgeID = bridge.id
+		}
 		options := createWindowOptionsForRestore(state, restore.StartInYoloMode)
 		options.windowID = reservedIDs[i]
+		if recovered != nil && len(options.args) == 0 {
+			recovered.stop()
+			continue
+		}
 		window, err := s.createWindow(options)
 		if err != nil && options.programResume != nil {
 			// The reported command could not start; restore the usual way
@@ -5501,7 +5516,21 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 			window, err = s.createWindow(options)
 		}
 		if err != nil {
+			if recovered != nil {
+				recovered.stop()
+			}
 			continue
+		}
+		if recovered != nil {
+			recovered.setOrchestratorContext(s.session, s.socketPath, window.id)
+			if current := recovered.setOnSessionChange(func(id string) {
+				s.updateNativeAcpSessionID(window.id, recovered.id, id)
+			}); current != "" {
+				state.NativeAcpSessionID = current
+			}
+		}
+		if options.nativeAcpBridgeID != "" {
+			s.seedNativeAcpSessionID(window.id, options.nativeAcpBridgeID, state.NativeAcpSessionID)
 		}
 		if lifecycle := agentRegistry[options.agentTool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
 			lifecycle.postRestoreWatch(s, window, options)

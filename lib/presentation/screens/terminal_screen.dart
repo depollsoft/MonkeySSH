@@ -10017,6 +10017,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _unconfirmedNotificationReuseConnectionId = null;
             }
           }
+          for (final window in windows) {
+            final id = window.nativeAcpSessionId;
+            if (!window.isNativeAcp ||
+                id == null ||
+                window.nativeAcpPreviousBridgeIds.isEmpty) {
+              continue;
+            }
+            ref
+                .read(acpSessionManagerProvider)
+                .adoptRestoredBridge(
+                  AcpSessionKey.of(
+                    hostId: session.hostId,
+                    providerId: window.nativeAcpProviderId!,
+                    bridgeId: window.nativeAcpBridgeId!,
+                    acpSessionId: id,
+                  ),
+                  previousBridgeIds: window.nativeAcpPreviousBridgeIds,
+                );
+          }
           _syncTerminalProgressFromActiveMonkeyMuxWindow(session, windows);
           _openPendingNativeAcpTarget(session, windows);
           _openDefaultNativeWindow(session, windows);
@@ -11933,6 +11952,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             matchesRequestedSession(remoteSessionId)
         ? remoteSessionId
         : null;
+    // Before the first session/load a restored bridge has no active
+    // session yet. The window already names the conversation to load.
+    final windowSessionId = _terminalMuxWindows
+        .where(
+          (window) =>
+              window.nativeAcpBridgeId == bridgeId &&
+              window.nativeAcpProviderId == providerId &&
+              window.nativeAcpPreviousBridgeIds.isNotEmpty,
+        )
+        .firstOrNull
+        ?.nativeAcpSessionId;
     final acpSessionId =
         requestedSessionId ??
         (requestedSessionRef != null
@@ -11940,6 +11970,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   recent?.acpSessionId ??
                   matchedRemoteSessionId)
             : (matchedRemoteSessionId ??
+                  windowSessionId ??
                   tracked?.key.acpSessionId ??
                   recent?.acpSessionId));
     if (!canActivate()) return;

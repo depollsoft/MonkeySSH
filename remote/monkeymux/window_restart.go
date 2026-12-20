@@ -97,6 +97,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		NativeAcpBridgeID:          window.nativeAcpBridgeID,
 		NativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
 		NativeAcpProviderID:        window.nativeAcpProviderID,
+		NativeAcpSessionID:         window.nativeAcpSessionID,
 		OrchestratorMcpDisabled:    window.orchestratorMcpDisabled,
 		LastActivityEpochSeconds:   window.lastActivity.Unix(),
 		CursorVisible:              window.cursorVisible,

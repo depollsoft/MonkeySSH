@@ -61,9 +61,13 @@ Reattaching to a live server leaves it running.
 
 Restore reopens the windows in order with their names, IDs, pins, last reported
 directories and active selection. It restarts recognized CLI agents with their
-normal permissions and tries to resume known exact conversation IDs. Native
-chat bridges and other programs come back as shells. Running processes and
-scrollback do not survive a reboot.
+normal permissions and tries to resume known exact conversation IDs. Starting
+with helper 0.1.331, it also restarts built-in native chat providers in their
+saved directories. MonkeySSH loads each saved conversation on its new bridge
+when it attaches. Custom providers, chats without a confirmed session ID and
+providers that cannot start are skipped. Try opening those chats from Recents.
+Old checkpoints lack native chat identities. Other programs come back as
+shells. Running processes and scrollback do not survive a reboot.
 
 Each server checks the layout once a second and saves changes atomically in a
 private file under `~/.monkeyssh/state/workspaces/`. After a sudden power loss

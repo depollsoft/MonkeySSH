@@ -8718,6 +8718,75 @@ void registerDomainServicesAcpSessionManagerTests() {
           return (target, custom, first);
         }
 
+        for (final reason in AcpDetachReason.values) {
+          test('restored native bridge keeps one chat after $reason', () async {
+            final old = await start(manager);
+            connector.lastDeliveredSequences[old.bridgeId] = 1234;
+            manager.setAppLocked(locked: reason == AcpDetachReason.authLock);
+            await manager.detachSession(old, reason: reason);
+            manager.setAppLocked(locked: false);
+            connector.availableBridges
+              ..clear()
+              ..add('restored');
+            final next = AcpSessionKey(
+              host: old.host,
+              provider: old.provider,
+              bridgeId: 'restored',
+              acpSessionId: old.acpSessionId,
+            );
+
+            manager.adoptRestoredBridge(
+              next,
+              previousBridgeIds: [old.bridgeId],
+            );
+            expect(manager.state.sessions.single.key, next);
+            expect(manager.state.sessions.single.detachReason, reason);
+            expect(manager.resolveCurrentKey(old), next);
+            final result = await reconnect(manager, next, background: true);
+            if (reason != AcpDetachReason.connectionLost) {
+              expect(result, isCancelled());
+              expect(connector.servers['restored'], isNull);
+              expect(
+                await reconnect(manager, next),
+                isA<AcpSessionLaunchStarted>(),
+              );
+            } else {
+              expect(result, isA<AcpSessionLaunchStarted>());
+            }
+            expect(manager.state.sessions.single.isLive, isTrue);
+            expect(connector.connectionAcknowledgements['restored'], [0]);
+            expect(connector.servers['restored']!.loadRequests, [
+              (old.acpSessionId, '/repo'),
+            ]);
+            expect(connector.startedBridges, [old.bridgeId]);
+            expect(connector.stoppedBridges, isEmpty);
+          });
+        }
+
+        test(
+          'a different conversation or live chat never changes bridge',
+          () async {
+            final old = await start(manager);
+            void adopt(String sessionId) => manager.adoptRestoredBridge(
+              AcpSessionKey(
+                host: old.host,
+                provider: old.provider,
+                bridgeId: 'new',
+                acpSessionId: sessionId,
+              ),
+              previousBridgeIds: [old.bridgeId],
+            );
+            adopt(old.acpSessionId);
+            expect(manager.state.sessions.single.key, old);
+            await manager.detachSession(
+              old,
+              reason: AcpDetachReason.connectionLost,
+            );
+            adopt('other');
+            expect(manager.state.sessions.single.key, old);
+          },
+        );
+
         Completer<void> heldGate() {
           final gate = Completer<void>();
           addTearDown(() {

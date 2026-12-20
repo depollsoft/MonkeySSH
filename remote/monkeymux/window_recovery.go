@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,21 @@ type recoveryWindow struct {
 	AgentTool               string `json:"agentTool,omitempty"`
 	AgentSessionID          string `json:"agentSessionId,omitempty"`
 	AgentSessionPath        string `json:"agentSessionPath,omitempty"`
+	NativeAcpBridgeID       string `json:"nativeAcpBridgeId,omitempty"`
+	NativeAcpProviderID     string `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpSessionID      string `json:"nativeAcpSessionId,omitempty"`
+}
+
+// A native chat is recoverable only by an exact session on a built-in
+// provider. Never infer a launch from the window name or a custom command.
+func (w recoveryWindow) nativeTool() string {
+	tool := nativeAgentToolForProvider(w.NativeAcpProviderID)
+	spec, ok := orchestratorBuiltinAcpSpecs[tool]
+	if !ok || spec.providerID != w.NativeAcpProviderID || !validAcpBridgeID(w.NativeAcpBridgeID) ||
+		!validAcpSessionID(w.NativeAcpSessionID) || strings.TrimSpace(w.NativeAcpSessionID) != w.NativeAcpSessionID {
+		return ""
+	}
+	return tool
 }
 
 func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
@@ -55,9 +71,15 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 			ID: w.id, Name: w.name, Cwd: w.cwd, Active: s.activeID == w.id, Pinned: w.pinned,
 			OrchestratorMcpDisabled: w.orchestratorMcpDisabled,
 		}
-		// A title, a user-chosen name or a dead native bridge is never
-		// authority to launch a program. Only resume an exact conversation.
-		if tool := w.liveAgentToolForRestartLocked(); w.agentToolConfirmedLocked() && agentToolRelaunchable(tool) {
+		if w.nativeAcpBridgeID != "" {
+			window.NativeAcpBridgeID = w.nativeAcpBridgeID
+			window.NativeAcpProviderID = w.nativeAcpProviderID
+			window.NativeAcpSessionID = w.nativeAcpSessionID
+			if window.nativeTool() == "" {
+				// An unavailable chat is not a terminal. Leave it to recents.
+				continue
+			}
+		} else if tool := w.liveAgentToolForRestartLocked(); w.agentToolConfirmedLocked() && agentToolRelaunchable(tool) {
 			window.AgentTool = tool
 			if w.agentSessionIdentityExact && agentSessionIDValid(tool, w.agentSessionID) {
 				window.AgentSessionID = w.agentSessionID
@@ -82,7 +104,16 @@ func (r windowRecovery) restore() *serverRestore {
 			AgentToolConfirmed: agentToolFromCommandName(saved.Name) != "" ||
 				agentToolFromTerminalTitle(saved.Name) != "",
 		}
-		if tool := saved.AgentTool; agentToolRelaunchable(tool) {
+		if saved.NativeAcpBridgeID != "" || saved.NativeAcpProviderID != "" || saved.NativeAcpSessionID != "" {
+			if saved.nativeTool() == "" {
+				continue
+			}
+			// Only the new bridge will own this window. The old id lets a
+			// reconnecting device recognize its detached conversation.
+			state.NativeAcpPreviousBridgeIDs = []string{saved.NativeAcpBridgeID}
+			state.NativeAcpProviderID = saved.NativeAcpProviderID
+			state.NativeAcpSessionID = saved.NativeAcpSessionID
+		} else if tool := saved.AgentTool; agentToolRelaunchable(tool) {
 			state.AgentTool = tool
 			if agentToolResumable(tool) && agentSessionIDValid(tool, saved.AgentSessionID) {
 				state.AgentSessionID = saved.AgentSessionID
@@ -95,6 +126,38 @@ func (r windowRecovery) restore() *serverRestore {
 		restore.Windows = append(restore.Windows, state)
 	}
 	return restore
+}
+
+// recoverNativeChat starts the adapter only after Restore was accepted.
+// The app initializes it and requests session/load on first attach. Claim
+// that session now, so another device cannot start a second writer.
+func (s *muxServer) recoverNativeChat(state restoreWindowState) (*acpBridge, error) {
+	tool := nativeAgentToolForProvider(state.NativeAcpProviderID)
+	_, providerID, label, command, _, err := resolveOrchestratorBuiltinAcpLaunch(tool, false, nil, nil)
+	if err != nil || providerID != state.NativeAcpProviderID || !validAcpSessionID(state.NativeAcpSessionID) {
+		return nil, errors.New("native chat provider unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), acpBridgeStartTimeout)
+	defer cancel()
+	existing, release, err := claimAcpSessionStart(ctx, providerID, state.NativeAcpSessionID, "")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if existing != nil {
+		// A window in another workspace owns this process and its lifetime.
+		return nil, errors.New("native chat already running")
+	}
+	bridge, err := startAcpBridgeInProcess(ctx, providerID, label, command, state.Cwd, func(b *acpBridge) {
+		acpBridgeForChat(state.NativeAcpSessionID)(b)
+		b.setOrchestratorContext(s.session, s.socketPath, "")
+		b.setDisableChildOrchestratorMcp(state.OrchestratorMcpDisabled)
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.trackInProcessAcpBridge(bridge)
+	return bridge, nil
 }
 
 func recoveryDirectory() string {
@@ -172,7 +235,8 @@ func (s *muxServer) startRecoveryWriter() {
 		defer ticker.Stop()
 		var saved []recoveryWindow
 		for {
-			if len(state.Windows) > 0 && !slices.Equal(saved, state.Windows) && state.save(dir) == nil {
+			// When only unresumable chats remain, retire the old layout too.
+			if (saved == nil || !slices.Equal(saved, state.Windows)) && state.save(dir) == nil {
 				saved = state.Windows
 			}
 			select {
@@ -261,10 +325,11 @@ type recoveryPreview struct {
 }
 
 type recoveryOffer struct {
-	Preview []recoveryPreview `json:"preview"`
-	Token   string            `json:"token"`
-	Windows int               `json:"windows"`
-	Agents  int               `json:"agents"`
+	Preview     []recoveryPreview `json:"preview"`
+	Token       string            `json:"token"`
+	Windows     int               `json:"windows"`
+	Agents      int               `json:"agents"`
+	NativeChats int               `json:"nativeChats,omitempty"`
 }
 
 func availableRecovery(session string) *recoveryOffer {
@@ -281,7 +346,10 @@ func availableRecovery(session string) *recoveryOffer {
 	offer := &recoveryOffer{Token: token, Windows: len(r.Windows)}
 	for _, w := range r.Windows {
 		item := recoveryPreview{Name: firstNonEmptyString(cleanTerminalTitle(w.Name), "shell"), Active: w.Active}
-		if agentToolRelaunchable(w.AgentTool) {
+		if tool := w.nativeTool(); tool != "" {
+			offer.NativeChats++
+			item.Tool = tool
+		} else if agentToolRelaunchable(w.AgentTool) {
 			offer.Agents++
 			item.Tool = w.AgentTool
 		}
@@ -321,6 +389,9 @@ func promptForRecovery(in io.Reader, out io.Writer, session string, offer recove
 		fmt.Fprint(out, "Restore windows in their last directories")
 		if offer.Agents > 0 {
 			fmt.Fprint(out, " and restart supported CLI agents")
+		}
+		if offer.NativeChats > 0 {
+			fmt.Fprint(out, " and reopen native chats in MonkeySSH")
 		}
 		fmt.Fprint(out, "? [y/N] ")
 		line, err := reader.ReadString('\n')

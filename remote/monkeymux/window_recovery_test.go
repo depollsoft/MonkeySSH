@@ -32,21 +32,19 @@ func TestWindowRecoveryOnlyRelaunchesConfirmedAgents(t *testing.T) {
 		t.Fatalf("unexpected persisted state: %s, %v", data, err)
 	}
 	restore := r.restore()
-	if !restore.Recovery || restore.StartInYoloMode || len(restore.Windows) != 5 {
+	if !restore.Recovery || restore.StartInYoloMode || len(restore.Windows) != 4 {
 		t.Fatalf("unexpected recovery: %+v", restore)
 	}
-	shell, agent, native, inferred := restore.Windows[0], restore.Windows[1], restore.Windows[2], restore.Windows[3]
+	shell, agent, inferred := restore.Windows[0], restore.Windows[1], restore.Windows[2]
 	if shell.ID != "@4" || !shell.Pinned || shell.Cwd != "first" || shell.Active ||
 		agent.ID != "@6" || !agent.Active || agent.Cwd != "second" || !agent.OrchestratorMcpDisabled {
 		t.Fatalf("lost layout: %+v", restore.Windows)
 	}
-	for _, state := range []restoreWindowState{shell, native} {
-		options := createWindowOptionsForRestore(state, false)
-		if options.command != "" || options.agentTool != "" || options.programResume != nil || len(options.args) != 0 {
-			t.Fatalf("expected a plain shell for %s", state.ID)
-		}
+	options := createWindowOptionsForRestore(shell, false)
+	if options.command != "" || options.agentTool != "" || options.programResume != nil || len(options.args) != 0 {
+		t.Fatalf("expected a plain shell for %s", shell.ID)
 	}
-	plain := createWindowOptionsForRestore(restore.Windows[4], false)
+	plain := createWindowOptionsForRestore(restore.Windows[3], false)
 	if plain.agentToolConfirmed || plain.command != "" {
 		t.Fatal("recovered shell would ignore subsequent agent titles")
 	}
@@ -55,6 +53,32 @@ func TestWindowRecoveryOnlyRelaunchesConfirmedAgents(t *testing.T) {
 	}
 	if inferred.AgentTool != "copilot" || inferred.AgentSessionID != "" {
 		t.Fatalf("reused an inferred conversation: %+v", inferred)
+	}
+}
+
+func TestWindowRecoveryRejectsIncompleteOrCustomChats(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	const provider = "builtin:codex-acp"
+	s := newMuxServer("work")
+	s.windows = []*muxWindow{
+		{id: "@1", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: provider},
+		{id: "@2", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: "custom:codex-acp", nativeAcpSessionID: "session"},
+	}
+	if saved := s.recoveryWindowsLocked(); len(saved) != 0 {
+		t.Fatalf("unexpected fallback windows: %+v", saved)
+	}
+	for _, saved := range []recoveryWindow{
+		{NativeAcpProviderID: provider, NativeAcpBridgeID: id},
+		{NativeAcpProviderID: provider, NativeAcpBridgeID: id, NativeAcpSessionID: "  "},
+		{NativeAcpProviderID: provider, NativeAcpBridgeID: id, NativeAcpSessionID: "bad\x00id"},
+		{NativeAcpProviderID: "codex-acp", NativeAcpBridgeID: id, NativeAcpSessionID: "session"},
+		{NativeAcpProviderID: provider, NativeAcpBridgeID: "bad", NativeAcpSessionID: "session"},
+	} {
+		saved.AgentTool = "codex"
+		r := windowRecovery{Windows: []recoveryWindow{saved}}
+		if len(r.restore().Windows) != 0 {
+			t.Fatalf("accepted invalid chat: %+v", saved)
+		}
 	}
 }
 
