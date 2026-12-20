@@ -6230,6 +6230,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     for (final forward in autoStartForwards) {
       if (!mounted || !identical(session, _activeSession())) return;
       final result = await activatePortForwardOnConnectedSession(
+        readCurrent: portForwardRepo.getById,
         sessions: ref.read(activeSessionsProvider.notifier),
         portForward: forward,
         preferredConnectionId: session.connectionId,

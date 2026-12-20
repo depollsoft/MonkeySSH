@@ -381,6 +381,17 @@ void registerTerminalPortForwardsSheetTests() {
           ..resetDevicePixelRatio();
       });
       final repository = _MockPortForwardRepository();
+      when(() => repository.getById(1)).thenAnswer((_) async => _portForward());
+      when(() => repository.getById(11)).thenAnswer(
+        (_) async => _portForward().copyWith(
+          id: 11,
+          name: 'Database',
+          forwardType: 'remote',
+          localPort: 5432,
+          remoteHost: '0.0.0.0',
+          remotePort: 15432,
+        ),
+      );
       final insertCompleter = Completer<int>();
       final session = _LiveTestSession(
         connectionId: 7,
@@ -898,6 +909,7 @@ void registerTerminalPortForwardsSheetTests() {
         autoStart: false,
         createdAt: DateTime(2026),
       );
+      when(() => repository.getById(5)).thenAnswer((_) async => socksForward);
       when(() => repository.watchByHostId(10))
           .thenAnswer((_) => Stream.value([socksForward]));
       final router = GoRouter(

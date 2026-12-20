@@ -143,6 +143,20 @@ void main() {
           client: MockSshClient(),
         );
         when(hostRepository.getAll).thenAnswer((_) async => [_host()]);
+        when(() => portForwardRepository.getById(11)).thenAnswer(
+          (_) async => PortForward(
+            id: 11,
+            name: 'Web preview',
+            hostId: 10,
+            forwardType: 'local',
+            localHost: '127.0.0.1',
+            localPort: 8080,
+            remoteHost: 'localhost',
+            remotePort: 3000,
+            autoStart: true,
+            createdAt: DateTime(2026),
+          ),
+        );
         when(() => portForwardRepository.insert(any()))
             .thenAnswer((_) async => 11);
         final router = GoRouter(
@@ -345,6 +359,13 @@ void main() {
       );
       registerFallbackValue(existing);
       final portForwardRepository = _MockPortForwardRepository();
+      when(() => portForwardRepository.getById(4)).thenAnswer(
+        (_) async => existing.copyWith(
+          forwardType: 'dynamic',
+          remoteHost: '',
+          remotePort: 0,
+        ),
+      );
       when(() => portForwardRepository.update(any()))
           .thenAnswer((_) async => true);
       await tester.pumpWidget(

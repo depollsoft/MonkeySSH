@@ -103,9 +103,13 @@ const _tunnel = [
 
 // A route changes if any hop changes, including a hop several levels up
 // from a host whose own columns are identical on both devices.
-Set<String> _changedRoutes(SyncLibrary local, SyncLibrary merged) {
+Set<String> _changedRoutes(
+  SyncLibrary local,
+  SyncLibrary merged,
+  Iterable<String> repaired,
+) {
   final children = <String, List<String>>{};
-  final affected = <String>{};
+  final affected = repaired.toSet();
   for (final entry in merged.entries) {
     if (_Kind.of(entry.key) != _Kind.host) continue;
     final next = entry.value.value;
@@ -296,7 +300,9 @@ class NearbySyncRepository {
       final counter = (previous['counter'] as int) + 1;
       final baseline = (previous['rows'] as Map).cast<String, _Row>();
       final rows = await _rows();
-      await _checkLocalLinks(rows, decisions);
+      final repairedJumps = <String>{};
+      await _checkLocalLinks(rows, decisions, repairedJumps);
+      if (repairedJumps.isNotEmpty) changed = true;
       final ids = <String, int>{
         for (final entry in baseline.entries)
           if (entry.value['id'] case final int id) entry.key: id,
@@ -385,7 +391,13 @@ class NearbySyncRepository {
           removed.add(ids[entry.key]!);
         }
       }
-      final affected = _changedRoutes(local, merged);
+      // Missing-link repairs run before capture. Include those original
+      // edges when guarding active routes and resetting dependent grants.
+      final affected = _changedRoutes(
+        local,
+        merged,
+        repairedJumps.map((key) => mapping[key]!),
+      );
       // A terminal may still own a socket to the old endpoint. Defer the
       // entire transaction instead of silently disconnecting it or letting
       // the forwarding UI start new rules over that socket.
@@ -581,6 +593,7 @@ class NearbySyncRepository {
   Future<void> _checkLocalLinks(
     Map<String, _Row> rows,
     Map<String, String> decisions,
+    Set<String> repairedJumps,
   ) async {
     for (final entry in rows.entries.toList()) {
       final kind = _Kind.of(entry.key);
@@ -614,6 +627,7 @@ class NearbySyncRepository {
           );
         }
         final id = row['id'] as int;
+        if (ref.key == 'jumpHostId') repairedJumps.add(entry.key);
         row[ref.key] = null;
         switch (kind) {
           case _Kind.forward:

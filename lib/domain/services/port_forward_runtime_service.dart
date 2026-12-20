@@ -99,30 +99,64 @@ Future<PortForwardActivationResult> activatePortForwardOnConnectedSession({
   PortForward? previous,
   int? preferredConnectionId,
   SshSession? requiredSession,
-}) {
-  final deletedCreatedAt = _deletedPortForwardCreatedAt[portForward.id];
-  if (deletedCreatedAt != null && deletedCreatedAt != portForward.createdAt) {
-    _deletedPortForwardCreatedAt.remove(portForward.id);
-  }
-  final key = (portForward.id, portForward.createdAt);
-  final changingAtRequest = _changingRoutes.containsKey(key);
-  return _portForwardRuntimeOperations.run(portForward.id, () {
-    if (changingAtRequest ||
-        _changingRoutes.containsKey(key) ||
-        _deletedPortForwardCreatedAt[portForward.id] == portForward.createdAt) {
-      return Future<PortForwardActivationResult>.value(
-        const PortForwardActivationResult(
-          status: PortForwardActivationStatus.superseded,
-        ),
-      );
+  PortForwardLookup? readCurrent,
+}) => _runSavedActivation(
+  portForward,
+  readCurrent,
+  const PortForwardActivationResult(
+    status: PortForwardActivationStatus.superseded,
+  ),
+  () => _activatePortForwardOnConnectedSession(
+    sessions: sessions,
+    portForward: portForward,
+    previous: previous,
+    preferredConnectionId: preferredConnectionId,
+    requiredSession: requiredSession,
+  ),
+);
+
+/// Reads the current saved rule inside the activation gate.
+typedef PortForwardLookup = Future<PortForward?> Function(int id);
+
+/// Start a saved rule on exactly the session selected by the user. Browser
+/// and terminal actions share the same gate as automatic activation, edits
+/// and sync cleanup. They must not fall back to a sibling terminal.
+Future<bool> startSavedPortForward({
+  required SshSession session,
+  required PortForward portForward,
+  required PortForwardLookup readCurrent,
+  bool restart = false,
+}) => _runSavedActivation(portForward, readCurrent, false, () async {
+  if (session.isClosing || session.hostId != portForward.hostId) return false;
+  return restart
+      ? session.replacePortForward(portForward)
+      : session.startPortForward(portForward);
+});
+
+Future<T> _runSavedActivation<T>(
+  PortForward rule,
+  PortForwardLookup? readCurrent,
+  T superseded,
+  Future<T> Function() activate,
+) {
+  final key = (rule.id, rule.createdAt);
+  bool blocked() =>
+      _changingRoutes.containsKey(key) ||
+      _deletedPortForwardCreatedAt[rule.id] == rule.createdAt;
+  if (blocked()) return Future.value(superseded);
+  return _portForwardRuntimeOperations.run(rule.id, () async {
+    if (blocked()) return superseded;
+    if (readCurrent != null) {
+      final current = await readCurrent(rule.id);
+      if (blocked() ||
+          current == null ||
+          current.id != rule.id ||
+          portForwardRuntimeConfigurationChanged(rule, current) ||
+          (rule.autoStart && !current.autoStart)) {
+        return superseded;
+      }
     }
-    return _activatePortForwardOnConnectedSession(
-      sessions: sessions,
-      portForward: portForward,
-      previous: previous,
-      preferredConnectionId: preferredConnectionId,
-      requiredSession: requiredSession,
-    );
+    return activate();
   });
 }
 

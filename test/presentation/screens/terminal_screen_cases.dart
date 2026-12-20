@@ -26380,6 +26380,9 @@ void registerTerminalScreenTests({required int partIndex}) {
             ),
           ],
         );
+        when(() => portForwards.getById(41)).thenAnswer(
+          (_) async => (await portForwards.getByHostId(host.id)).single,
+        );
         session = SshSession(
           connectionId: 7,
           hostId: host.id,

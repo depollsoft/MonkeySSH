@@ -615,6 +615,42 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       },
     );
 
+    test('an exact-session start rechecks the saved route after waiting for cleanup', () async {
+      final session = _RecordingSshSession(
+        connectionId: 7,
+        hostId: 10,
+        client: _MockSshClient(),
+      );
+      addTearDown(session.changes.close);
+      final rule = _portForward(id: 99);
+      final sessions = _TestActiveSessionsNotifier([session]);
+      final read = Completer<PortForward?>();
+      final starting = startSavedPortForward(
+        session: session,
+        portForward: rule,
+        readCurrent: (_) => read.future,
+      );
+      final stopping = stopPortForwardOnConnectedSessions(
+        sessions: sessions,
+        portForward: rule,
+        deleted: false,
+      );
+      read.complete(rule);
+      expect(await starting, isFalse);
+      await stopping;
+      for (final replacement in [null, rule.copyWith(remotePort: 8899)]) {
+        expect(
+          await startSavedPortForward(
+            session: session,
+            portForward: rule,
+            readCurrent: (_) async => replacement,
+          ),
+          isFalse,
+        );
+      }
+      expect(session.localStarts, isEmpty);
+    });
+
     test('applies edits to a manually started non-auto rule', () {
       final session = _RecordingSshSession(
         connectionId: 7,

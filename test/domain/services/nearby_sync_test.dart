@@ -1280,6 +1280,52 @@ void main() {
     );
   });
 
+  test(
+    'repairing a deleted jump respects dependent sessions through commit',
+    () async {
+      final jump = await a.add('jump');
+      final middle = await a.add('middle');
+      final server = await a.add('server');
+      await a.hosts.updateFields(
+        middle,
+        HostsCompanion(jumpHostId: Value(jump)),
+      );
+      await a.hosts.updateFields(
+        server,
+        HostsCompanion(jumpHostId: Value(middle)),
+      );
+      await a.snapshot();
+      await a.hosts.delete(jump);
+      late final SyncConflict conflict;
+      try {
+        await a.snapshot();
+        fail('missing link must be reviewed');
+      } on SyncConflict catch (error) {
+        conflict = error;
+      }
+      var checks = 0;
+      final repository = NearbySyncRepository(
+        a.db,
+        a.hosts,
+        a.keys,
+        a.encryption,
+        isRouteInUse: (id) => id == server && ++checks == 2,
+      );
+      Future<void> repair() async {
+        await repository.reconcile(
+          enrollment: a.link,
+          active: () => true,
+          decisions: {conflict.id: conflict.choices.keys.single},
+        );
+      }
+
+      await expectLater(repair(), throwsA(isA<SyncRouteInUse>()));
+      expect((await a.hosts.getById(middle))!.jumpHostId, jump);
+      await repair();
+      expect((await a.hosts.getById(middle))!.jumpHostId, isNull);
+    },
+  );
+
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);
     final archive = await transfer.createMigrationData();

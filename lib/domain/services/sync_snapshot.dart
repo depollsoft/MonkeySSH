@@ -251,6 +251,44 @@ _Candidate _choose(
     id,
     for (final c in candidates) [c.clock, c.data],
   ]);
+  final differences = candidates
+      .expand((c) => c.data?.keys ?? const <String>[])
+      .toSet()
+      .where(
+        (field) => candidates.any(
+          (c) => c.data?[field] != candidates.first.data?[field],
+        ),
+      )
+      .toList();
+  String fieldName(String field) =>
+      field.replaceAllMapped(RegExp('[A-Z]'), (m) => ' ${m[0]!.toLowerCase()}');
+  // Keep credentials, private key data and opaque references out of UI
+  // strings. New columns have to opt in before they can be previewed.
+  const preview = {
+    'notes',
+    'description',
+    'command',
+    'autoConnectCommand',
+    'hostname',
+    'username',
+    'port',
+    'tags',
+    'isFavorite',
+    'color',
+    'sortOrder',
+    'icon',
+    'tmuxSessionName',
+    'tmuxWorkingDirectory',
+    'remoteMuxBackend',
+    'forwardType',
+    'localHost',
+    'localPort',
+    'remoteHost',
+    'remotePort',
+    'terminalFontFamily',
+    'terminalThemeLightId',
+    'terminalThemeDarkId',
+  };
   final choices = <String, String>{};
   for (final (index, candidate) in candidates.indexed) {
     final token = '$digest-$index';
@@ -260,22 +298,14 @@ _Candidate _choose(
         : 'Paired device';
     final row = candidate.record.value;
     final label = row == null ? 'Deleted' : row['label'] ?? row['name'];
-    choices[token] = '$origin · $label';
+    choices[token] = [
+      '$origin · $label',
+      if (row != null)
+        for (final field in differences.where(preview.contains))
+          '${fieldName(field)} — ${row[field] == null ? 'Cleared' : jsonEncode(row[field])}',
+    ].join('\n');
   }
-  final differing = candidates
-      .expand((c) => c.data?.keys ?? const <String>[])
-      .toSet()
-      .where(
-        (field) => candidates.any(
-          (c) => c.data?[field] != candidates.first.data?[field],
-        ),
-      )
-      .map(
-        (field) => field.replaceAllMapped(
-          RegExp('[A-Z]'),
-          (m) => ' ${m[0]!.toLowerCase()}',
-        ),
-      );
+  final differing = differences.map(fieldName);
   throw SyncConflict(
     id,
     choices,

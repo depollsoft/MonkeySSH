@@ -7,7 +7,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
+import '../../data/repositories/port_forward_repository.dart';
 import '../../domain/models/port_forward_type.dart';
+import '../../domain/services/port_forward_runtime_service.dart';
 import '../../domain/services/socks_browser_proxy_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../providers/entity_list_providers.dart';
@@ -696,7 +698,11 @@ class _TerminalPortForwardsSheetState
 
     try {
       if (enabled) {
-        final started = await widget.session.startPortForward(portForward);
+        final started = await startSavedPortForward(
+          session: widget.session,
+          portForward: portForward,
+          readCurrent: ref.read(portForwardRepositoryProvider).getById,
+        );
         if (!started && mounted) {
           _showMessage(
             'Could not start "${portForward.name}". Check the configured ports.',

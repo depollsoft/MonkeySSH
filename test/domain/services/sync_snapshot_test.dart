@@ -143,6 +143,40 @@ void main() {
     );
   });
 
+  test(
+    'conflict choices show the disputed text but exclude credential values',
+    () {
+      for (final field in [
+        'notes',
+        'command',
+        'password',
+        'privateKey',
+        'passphrase',
+      ]) {
+        SyncLibrary copy(String device) => {
+          'host:test': SyncRecord(
+            {device: 1},
+            {'label': 'same', field: 'value-$device'},
+          ),
+        };
+        try {
+          merge([copy('alpha'), copy('beta')]);
+          fail('Expected a conflict');
+        } on SyncConflict catch (issue) {
+          final labels = issue.choices.values.join();
+          for (final side in ['alpha', 'beta']) {
+            expect(
+              labels,
+              ['notes', 'command'].contains(field)
+                  ? contains('value-$side')
+                  : isNot(contains('value-$side')),
+            );
+          }
+        }
+      }
+    },
+  );
+
   test('rejects a field claiming a change beyond its record history', () {
     expect(
       () => SyncRecord.fromJson({
