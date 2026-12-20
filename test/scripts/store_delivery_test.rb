@@ -401,6 +401,7 @@ module Spaceship
   module ConnectAPI
     module Platform
       IOS = 'IOS'
+      MAC_OS = 'MAC_OS'
     end
 
     class AppStoreVersion
@@ -417,6 +418,12 @@ module Spaceship
       end
     end
 
+    class BundleId
+      def self.find(*) = raise('BundleId API must be stubbed')
+    end
+
+    def self.post_app_store_version(**) = raise('post_app_store_version must be stubbed')
+
     class App
       attr_reader :id
 
@@ -428,6 +435,8 @@ module Spaceship
       def self.find(*) = raise('App Store API must be stubbed')
 
       def get_edit_app_store_version(client: nil, platform: nil, includes: nil) = nil
+
+      def get_app_store_versions(filter: nil, includes: nil) = []
 
       def fetch_edit_app_info(client: nil, includes: nil) = @original_app_info
     end
@@ -444,4 +453,250 @@ $LOADED_FEATURES << 'fastlane_core/build_watcher.rb'
 
 module UI
   def self.user_error!(message) = raise(message)
+  def self.important(*) = nil
+end
+
+class MacosFastfileHarness
+  attr_reader :lanes, :calls
+
+  def initialize
+    @lanes = {}
+    @calls = []
+    file = File.expand_path('../../macos/fastlane/Fastfile', __dir__)
+    instance_eval(File.read(file), file)
+    @lanes[:get_api_key] = proc { {} }
+    @lanes[:check_match_persistence] = proc {}
+    @lanes[:resolved_pkg_path] = proc { |options| options.fetch(:pkg_path) }
+  end
+
+  def default_platform(*) = nil
+  def desc(*) = nil
+  def before_all(*) = nil
+  def platform(*) = yield
+  def lane(name, &block) = @lanes[name] = block
+  alias private_lane lane
+
+  def method_missing(name, *args)
+    return instance_exec(*args, &@lanes.fetch(name)) if @lanes.key?(name)
+    return @calls << [name, args.first] if %i[pilot match deliver update_code_signing_settings build_mac_app].include?(name)
+
+    super
+  end
+
+  def respond_to_missing?(name, *) = @lanes.key?(name) || super
+end
+
+class MacosFastfileDeliveryTest < Minitest::Test
+  def setup
+    @env = ENV.to_h
+    @harness = MacosFastfileHarness.new
+  end
+
+  def teardown
+    ENV.replace(@env)
+  end
+
+  def test_build_pkg_signs_for_mac_app_store_with_display_name_override
+    @harness.build_pkg(scheme: 'Private')
+    match_call = @harness.calls.find { |name, _| name == :match }.last
+    assert_equal 'macos', match_call[:platform]
+    assert_equal 'appstore', match_call[:type]
+    assert_equal ['mac_installer_distribution'], match_call[:additional_cert_types]
+    assert_equal ['xyz.depollsoft.monkeyssh.private'], match_call[:app_identifier]
+    assert match_call[:readonly]
+
+    build_call = @harness.calls.find { |name, _| name == :build_mac_app }.last
+    assert_equal 'app-store', build_call[:export_method]
+    assert_includes build_call[:xcargs], 'PRODUCT_BUNDLE_IDENTIFIER=xyz.depollsoft.monkeyssh.private'
+    assert_includes build_call[:xcargs], 'APP_DISPLAY_NAME=MonkeySSH'
+    refute_includes build_call[:xcargs], 'PRODUCT_NAME='
+  end
+
+  def test_beta_writes_followup_metadata_and_uploads_to_osx_testflight
+    Dir.mktmpdir do |dir|
+      followup = File.join(dir, 'followup.json')
+      ENV['FLUTTY_BUILD_NAME'] = '1.2.3'
+      ENV['BUILD_NUMBER'] = '456'
+      ENV['FLUTTY_PR_NUMBER'] = '1256'
+      ENV['FLUTTY_PR_TITLE'] = 'Add macOS support'
+      ENV['FLUTTY_TESTFLIGHT_METADATA_PATH'] = followup
+
+      @harness.beta(scheme: 'Private', pkg_path: '/tmp/MonkeySSH.pkg')
+
+      pilot_call = @harness.calls.find { |name, _| name == :pilot }.last
+      assert_equal 'osx', pilot_call[:app_platform]
+      assert_equal '/tmp/MonkeySSH.pkg', pilot_call[:pkg]
+      assert pilot_call[:skip_waiting_for_build_processing]
+
+      metadata = TestflightDelivery.read(
+        followup,
+        app_identifier: 'xyz.depollsoft.monkeyssh.private',
+        version: '1.2.3',
+        build_number: '456',
+      )
+      assert_includes metadata[:changelog], 'PR #1256: Add macOS support'
+      assert_equal metadata[:changelog], metadata[:localized_build_info][:'en-US'][:whats_new]
+    end
+  end
+
+  def test_finish_testflight_waits_for_mac_os_build_and_distributes_osx
+    Dir.mktmpdir do |dir|
+      followup = File.join(dir, 'followup.json')
+      ENV['FLUTTY_BUILD_NAME'] = '1.2.3'
+      ENV['BUILD_NUMBER'] = '456'
+      File.write(followup, JSON.generate(TestflightDelivery.metadata(
+        app_identifier: 'xyz.depollsoft.monkeyssh.private',
+        version: '1.2.3',
+        build_number: '456',
+        changelog: 'Changes',
+        localized_build_info: {'en-US' => {whats_new: 'Changes'}},
+      )))
+      watched = nil
+      processed = Struct.new(:app_version, :version).new('1.2.3', '456')
+      original_find = Spaceship::ConnectAPI::App.method(:find)
+      original_wait = FastlaneCore::BuildWatcher.method(:wait_for_build_processing_to_be_complete)
+      Spaceship::ConnectAPI::App.define_singleton_method(:find) { |*| Struct.new(:id).new('app-id') }
+      FastlaneCore::BuildWatcher.define_singleton_method(:wait_for_build_processing_to_be_complete) do |**kwargs|
+        watched = kwargs
+        processed
+      end
+      begin
+        @harness.finish_testflight(scheme: 'Private', metadata_path: followup)
+      ensure
+        Spaceship::ConnectAPI::App.define_singleton_method(:find, original_find)
+        FastlaneCore::BuildWatcher.define_singleton_method(:wait_for_build_processing_to_be_complete, original_wait)
+      end
+
+      assert_equal 'MAC_OS', watched[:platform]
+      pilot_call = @harness.calls.find { |name, _| name == :pilot }.last
+      assert_equal 'osx', pilot_call[:app_platform]
+      assert pilot_call[:distribute_only]
+    end
+  end
+
+  def test_release_syncs_metadata_and_submits_when_macos_screenshots_exist
+    ENV['FLUTTY_BUILD_NAME'] = '1.2.3'
+    ENV['APP_REVIEW_CONTACT_FIRST_NAME'] = 'Jane'
+    ENV['APP_REVIEW_CONTACT_LAST_NAME'] = 'Doe'
+    ENV['APP_REVIEW_CONTACT_PHONE'] = '+15551234567'
+    ENV['APP_REVIEW_CONTACT_EMAIL'] = 'review@example.com'
+
+    created_review_detail = nil
+    updated_localization = nil
+    updated_copyright = nil
+
+    screenshot_set = Struct.new(:app_screenshots).new([Object.new])
+    localization = Object.new
+    localization.define_singleton_method(:locale) { 'en-US' }
+    localization.define_singleton_method(:update) { |attributes:| updated_localization = attributes }
+    localization.define_singleton_method(:get_app_screenshot_sets) { [screenshot_set] }
+
+    version = Object.new
+    version.define_singleton_method(:get_app_store_version_localizations) { [localization] }
+    version.define_singleton_method(:update) { |attributes:| updated_copyright = attributes }
+    version.define_singleton_method(:fetch_app_store_review_detail) { nil }
+    version.define_singleton_method(:create_app_store_review_detail) do |attributes:|
+      created_review_detail = attributes
+    end
+
+    app = Object.new
+    app.define_singleton_method(:get_edit_app_store_version) do |platform:|
+      raise 'wrong platform' unless platform == 'MAC_OS'
+
+      version
+    end
+    app.define_singleton_method(:get_live_app_store_version) do |platform:, includes:|
+      raise 'wrong platform' unless platform == 'MAC_OS' && includes.nil?
+
+      Object.new
+    end
+
+    original_app_find = Spaceship::ConnectAPI::App.method(:find)
+    Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
+    begin
+      @harness.release(scheme: 'Production', pkg_path: '/tmp/MonkeySSH.pkg', skip_metadata: 'false')
+    ensure
+      Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
+    end
+
+    refute_empty updated_copyright['copyright']
+    refute_empty updated_localization['description']
+    refute_empty updated_localization['whats_new']
+    assert_equal 'Jane', created_review_detail['contact_first_name']
+    assert_equal 'review@example.com', created_review_detail['contact_email']
+    assert_equal false, created_review_detail['demo_account_required']
+    refute_empty created_review_detail['notes']
+
+    deliver_call = @harness.calls.find { |name, _| name == :deliver }.last
+    assert_equal 'osx', deliver_call[:platform]
+    assert_equal '/tmp/MonkeySSH.pkg', deliver_call[:pkg]
+    assert_equal 'xyz.depollsoft.monkeyssh', deliver_call[:app_identifier]
+    assert deliver_call[:submit_for_review]
+    assert deliver_call[:force]
+    refute deliver_call.key?(:app_review_information)
+  end
+
+  def test_release_skips_review_submission_when_macos_screenshots_are_missing
+    ENV['FLUTTY_BUILD_NAME'] = '1.2.3'
+
+    localization = Object.new
+    localization.define_singleton_method(:locale) { 'en-US' }
+    localization.define_singleton_method(:update) { |attributes:| attributes }
+    localization.define_singleton_method(:get_app_screenshot_sets) { [] }
+
+    version = Object.new
+    version.define_singleton_method(:get_app_store_version_localizations) { [localization] }
+    version.define_singleton_method(:update) { |attributes:| attributes }
+
+    app = Object.new
+    app.define_singleton_method(:get_edit_app_store_version) { |platform:| version }
+    app.define_singleton_method(:get_live_app_store_version) { |platform:, includes:| nil }
+
+    original_app_find = Spaceship::ConnectAPI::App.method(:find)
+    Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
+    begin
+      @harness.release(scheme: 'Production', pkg_path: '/tmp/MonkeySSH.pkg', skip_metadata: 'false')
+    ensure
+      Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
+    end
+
+    deliver_call = @harness.calls.find { |name, _| name == :deliver }.last
+    refute deliver_call[:submit_for_review]
+  end
+
+  def test_regenerate_profiles_enables_missing_macos_platform_and_regenerates_certs
+    created = []
+    app = Struct.new(:id, :versions) do
+      def get_app_store_versions(filter:, includes:)
+        raise 'wrong platform' unless filter == {platform: 'MAC_OS'} && includes.nil?
+
+        versions
+      end
+    end.new('asc-app-id', [])
+
+    original_bundle_find = Spaceship::ConnectAPI::BundleId.method(:find)
+    original_app_find = Spaceship::ConnectAPI::App.method(:find)
+    original_post_version = Spaceship::ConnectAPI.method(:post_app_store_version)
+    Spaceship::ConnectAPI::BundleId.define_singleton_method(:find) { |_| Object.new }
+    Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
+    Spaceship::ConnectAPI.define_singleton_method(:post_app_store_version) { |**kwargs| created << kwargs }
+    begin
+      @harness.regenerate_profiles(scheme: 'Private')
+    ensure
+      Spaceship::ConnectAPI::BundleId.define_singleton_method(:find, original_bundle_find)
+      Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
+      Spaceship::ConnectAPI.define_singleton_method(:post_app_store_version, original_post_version)
+    end
+
+    assert_equal 1, created.length
+    assert_equal 'asc-app-id', created.first[:app_id]
+    assert_equal 'MAC_OS', created.first[:attributes][:platform]
+    assert_match(/\A\d+\.\d+\.\d+\z/, created.first[:attributes][:versionString])
+
+    match_call = @harness.calls.find { |name, _| name == :match }.last
+    assert_equal 'macos', match_call[:platform]
+    assert_equal ['mac_installer_distribution'], match_call[:additional_cert_types]
+    refute match_call[:readonly]
+    assert match_call[:force]
+  end
 end

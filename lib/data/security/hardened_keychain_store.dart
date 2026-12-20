@@ -16,16 +16,58 @@ class HardenedKeychainStore {
   final FlutterSecureStorage _storage;
 
   static const _errSecDuplicateItem = -25299;
+  static const _errSecMissingEntitlement = -34018;
   static const _hardenedIosOptions = IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
   static const _legacyIosOptions = IOSOptions.defaultOptions;
+  static const _macosDataProtectionOptions = MacOsOptions.defaultOptions;
+  static const _macosFileKeychainOptions = MacOsOptions(
+    usesDataProtectionKeychain: false,
+  );
   static const _defaultStorage = FlutterSecureStorage(
     iOptions: _hardenedIosOptions,
   );
 
-  /// Reads [key], migrating an iOS item stored with legacy accessibility.
+  /// Reads [key], migrating an iOS item stored with legacy accessibility and
+  /// falling back to the login keychain on macOS builds without data-protection
+  /// keychain entitlements.
   Future<String?> read(String key) async {
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      String? current;
+      try {
+        current = await _storage.read(
+          key: key,
+          mOptions: _macosDataProtectionOptions,
+        );
+      } on PlatformException catch (error) {
+        if (!_isMissingEntitlementError(error)) {
+          rethrow;
+        }
+        return _storage.read(key: key, mOptions: _macosFileKeychainOptions);
+      }
+      if (current != null) {
+        return current;
+      }
+      final fallback = await _storage.read(
+        key: key,
+        mOptions: _macosFileKeychainOptions,
+      );
+      if (fallback != null) {
+        try {
+          await _storage.write(
+            key: key,
+            value: fallback,
+            mOptions: _macosDataProtectionOptions,
+          );
+        } on PlatformException catch (error) {
+          if (!_isMissingEntitlementError(error)) {
+            rethrow;
+          }
+        }
+      }
+      return fallback;
+    }
     if (defaultTargetPlatform != TargetPlatform.iOS) {
       return _storage.read(key: key);
     }
@@ -43,8 +85,29 @@ class HardenedKeychainStore {
     return current ?? _readLegacy(key);
   }
 
-  /// Writes [value] for [key] with hardened iOS accessibility.
-  Future<void> write(String key, String value) {
+  /// Writes [value] for [key] with hardened iOS accessibility, or falls back to
+  /// the macOS login keychain when data-protection entitlements are absent.
+  Future<void> write(String key, String value) async {
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      try {
+        await _storage.write(
+          key: key,
+          value: value,
+          mOptions: _macosDataProtectionOptions,
+        );
+        return;
+      } on PlatformException catch (error) {
+        if (!_isMissingEntitlementError(error)) {
+          rethrow;
+        }
+        await _storage.write(
+          key: key,
+          value: value,
+          mOptions: _macosFileKeychainOptions,
+        );
+        return;
+      }
+    }
     if (defaultTargetPlatform != TargetPlatform.iOS) {
       return _storage.write(key: key, value: value);
     }
@@ -77,4 +140,11 @@ class HardenedKeychainStore {
       error.details == _errSecDuplicateItem.toString() ||
       (error.message?.contains(_errSecDuplicateItem.toString()) ?? false) ||
       (error.message?.contains('already exists') ?? false);
+
+  static bool _isMissingEntitlementError(PlatformException error) =>
+      error.details == _errSecMissingEntitlement ||
+      error.details == _errSecMissingEntitlement.toString() ||
+      (error.message?.contains(_errSecMissingEntitlement.toString()) ??
+          false) ||
+      (error.message?.contains('entitlement') ?? false);
 }
