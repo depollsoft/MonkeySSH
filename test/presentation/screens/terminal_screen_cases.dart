@@ -15266,10 +15266,12 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
-      for (final source in ['push', 'local']) {
+      for (final source in ['push', 'local', 'reconnect']) {
         testWidgets(
-          'a $source notification sent before its chat was restarted opens '
-          'the restarted chat',
+          source == 'reconnect'
+              ? 'a reconnect to a missing fork does not open a different restored chat'
+              : 'a $source notification sent before its chat was restarted opens '
+                    'the restarted chat',
           (tester) async {
             final tmuxService = _MockTmuxService();
             final monkeyMuxService = _MockMonkeyMuxService();
@@ -15313,6 +15315,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 isActive: false,
                 nativeAcpBridgeId: bridgeId,
                 nativeAcpPreviousBridgeIds: [retiredBridgeId],
+                nativeAcpSessionId: 'after-restart',
                 nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
                 currentPath: '/work/MonkeySSH',
               ),
@@ -15347,20 +15350,25 @@ void registerTerminalScreenTests({required int partIndex}) {
 
             await pumpScreen(
               tester,
-              openedFromNotification: true,
+              openedFromNotification: source != 'reconnect',
               initialTmuxSessionName: 'work',
               initialTmuxWindowIndex: 0,
               initialTmuxWindowId: '@1',
               initialNativeAcpBridgeId: source == 'push'
                   ? retiredBridgeId
                   : null,
-              initialNativeAcpSessionKey: source == 'local' ? retiredKey : null,
+              initialNativeAcpSessionKey: source != 'push' ? retiredKey : null,
               tmuxService: tmuxService,
               monkeyMuxService: monkeyMuxService,
               acpSessionManager: acpManager,
             );
             await _settle(tester);
 
+            if (source == 'reconnect') {
+              expect(find.byType(AgentChatScreen), findsNothing);
+              expect(session.activeNativeAcpSessionKey, isNull);
+              return;
+            }
             expect(
               find.text('The native agent window is no longer available.'),
               findsNothing,
@@ -17251,6 +17259,43 @@ void registerTerminalScreenTests({required int partIndex}) {
           windows = [window];
           events.add(TmuxWindowListEvent(windows));
         }
+
+        testWidgets(
+          'an intentional detach survives automatic restored window selection',
+          (tester) async {
+            setUpWindow();
+            windows = [
+              TmuxWindow(
+                index: 1,
+                id: '@1',
+                name: 'Codex',
+                isActive: true,
+                nativeAcpProviderId: key.providerId,
+                nativeAcpBridgeId: bridgeId,
+                nativeAcpPreviousBridgeIds: const [
+                  '0123456789abcdef0123456789abcdef',
+                ],
+                nativeAcpSessionId: key.acpSessionId,
+              ),
+            ];
+            manager.emit(
+              AcpSessionManagerState(
+                sessions: [
+                  fakeAcpSession(key: key).copyWith(
+                    status: AcpConnectionStatus.detached,
+                    attached: false,
+                    detachReason: AcpDetachReason.user,
+                  ),
+                ],
+              ),
+            );
+            manager.remoteBridgesGate.complete();
+            await open(tester);
+            await _settle(tester);
+            expect(manager.reconnects, isEmpty);
+            expect(session.activeNativeAcpSessionKey, isNull);
+          },
+        );
 
         testWidgets('opens a restored chat before the bridge has loaded it', (
           tester,

@@ -5490,10 +5490,14 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	var firstID string
 	var pendingRedraw []string
 	restored := 0
+	// All native starts share one budget. Leave room for the login PATH
+	// probe, the terminal windows and the first control handshake.
+	recoveryCtx, cancel := context.WithTimeout(context.Background(), socketTimeout/3)
+	defer cancel()
 	for i, state := range restore.Windows {
 		var recovered *acpBridge
 		if restore.Recovery && state.NativeAcpProviderID != "" {
-			bridge, err := s.recoverNativeChat(state)
+			bridge, err := s.recoverNativeChat(recoveryCtx, state)
 			if err != nil {
 				continue
 			}

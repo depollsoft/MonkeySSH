@@ -10017,25 +10017,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _unconfirmedNotificationReuseConnectionId = null;
             }
           }
-          for (final window in windows) {
-            final id = window.nativeAcpSessionId;
-            if (!window.isNativeAcp ||
-                id == null ||
-                window.nativeAcpPreviousBridgeIds.isEmpty) {
-              continue;
-            }
-            ref
-                .read(acpSessionManagerProvider)
-                .adoptRestoredBridge(
-                  AcpSessionKey.of(
-                    hostId: session.hostId,
-                    providerId: window.nativeAcpProviderId!,
-                    bridgeId: window.nativeAcpBridgeId!,
-                    acpSessionId: id,
-                  ),
-                  previousBridgeIds: window.nativeAcpPreviousBridgeIds,
-                );
-          }
           _syncTerminalProgressFromActiveMonkeyMuxWindow(session, windows);
           _openPendingNativeAcpTarget(session, windows);
           _openDefaultNativeWindow(session, windows);
@@ -10109,6 +10090,33 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _reportPushFocus();
   }
 
+  // Initial target activation and the bar can each see the restored
+  // workspace first. Reconcile it before either starts an attach.
+  void _adoptRestoredNativeWindows(
+    SshSession session,
+    List<TmuxWindow> windows,
+  ) {
+    for (final window in windows) {
+      final id = window.nativeAcpSessionId;
+      if (!window.isNativeAcp ||
+          id == null ||
+          window.nativeAcpPreviousBridgeIds.isEmpty) {
+        continue;
+      }
+      ref
+          .read(acpSessionManagerProvider)
+          .adoptRestoredBridge(
+            AcpSessionKey.of(
+              hostId: session.hostId,
+              providerId: window.nativeAcpProviderId!,
+              bridgeId: window.nativeAcpBridgeId!,
+              acpSessionId: id,
+            ),
+            previousBridgeIds: window.nativeAcpPreviousBridgeIds,
+          );
+    }
+  }
+
   // A plain connection has no local choice yet. Resolve it once, before
   // revealing the terminal or starting background preloads. Later snapshots
   // must not steal focus or retry a failed open. Closing the last real
@@ -10140,6 +10148,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     choice.pending = false;
     final sessionId = active.nativeAcpSessionId;
+    if (sessionId != null && active.nativeAcpPreviousBridgeIds.isNotEmpty) {
+      final tracked = ref
+          .read(acpSessionManagerProvider)
+          .state
+          .byKeyValue(
+            AcpSessionKey.of(
+              hostId: session.hostId,
+              providerId: active.nativeAcpProviderId!,
+              bridgeId: active.nativeAcpBridgeId!,
+              acpSessionId: sessionId,
+            ).value,
+          );
+      if (tracked?.status == AcpConnectionStatus.detached &&
+          tracked?.detachReason != AcpDetachReason.connectionLost) {
+        return;
+      }
+    }
     unawaited(
       _openNativeWindowFromSnapshot(
         session,
@@ -10183,6 +10208,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   ) {
     // Wait for ownership and the final identity check before auto-opening
     // any window from a newly attached workspace.
+    _adoptRestoredNativeWindows(session, windows);
     if (_continuationTarget != null) return;
     final target = _pendingInitialNativeAcpSessionKey;
     bool sameProvider(TmuxWindow candidate) =>
@@ -10213,9 +10239,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         window.nativeAcpBridgeId != target?.bridgeId) {
       return;
     }
-    // A restart can start a new session, so a window matched by a bridge it
-    // replaced opens whichever session its current bridge has.
-    final requestedSessionId = window.nativeAcpBridgeId == target?.bridgeId
+    // A notification follows a restarted window. A reconnect must never
+    // substitute its primary conversation for the fork this device showed.
+    if (target != null &&
+        target.bridgeId != window.nativeAcpBridgeId &&
+        target.acpSessionId.isNotEmpty &&
+        !widget.openedFromNotification &&
+        target.acpSessionId != window.nativeAcpSessionId) {
+      _defaultMuxWindow = null;
+      return;
+    }
+    final requestedSessionId =
+        window.nativeAcpBridgeId == target?.bridgeId ||
+            (target != null && !widget.openedFromNotification)
         ? target?.acpSessionId
         : null;
     final requestedSessionRef =

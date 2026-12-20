@@ -141,6 +141,7 @@ final class AcpRecentSessionRef {
 
   /// Returns a copy with selected fields replaced.
   AcpRecentSessionRef copyWith({
+    String? bridgeId,
     String? title,
     String? cwd,
     List<String>? mcpServerIds,
@@ -150,7 +151,7 @@ final class AcpRecentSessionRef {
   }) => AcpRecentSessionRef(
     hostId: hostId,
     providerId: providerId,
-    bridgeId: bridgeId,
+    bridgeId: bridgeId ?? this.bridgeId,
     acpSessionId: acpSessionId,
     title: title ?? this.title,
     cwd: cwd ?? this.cwd,

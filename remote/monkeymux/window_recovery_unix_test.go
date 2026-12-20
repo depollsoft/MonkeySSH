@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -140,6 +141,7 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	t.Setenv("SHELL", "/bin/sh")
 	const provider = "builtin:codex-acp"
+	const earlierID = "1123456789abcdef0123456789abcdef"
 	const oldID = "0123456789abcdef0123456789abcdef"
 	const conversation = "opaque-session-id"
 	cwd := t.TempDir()
@@ -147,7 +149,7 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 	old.activeID = "@4"
 	old.windows = []*muxWindow{
 		{id: "@4", name: "Codex", cwd: cwd, pinned: true, nativeAcpBridgeID: oldID,
-			nativeAcpProviderID: provider, nativeAcpSessionID: conversation,
+			nativeAcpProviderID: provider, nativeAcpSessionID: conversation, nativeAcpPreviousBridgeIDs: []string{earlierID},
 			orchestratorMcpDisabled: true, launchCommand: "private", history: []byte("private")},
 		{id: "@6", name: "shell", cwd: cwd, command: "zsh"},
 	}
@@ -203,7 +205,7 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 	}
 	chat := windows[0]
 	if !validAcpBridgeID(chat.NativeAcpBridgeID) || chat.NativeAcpBridgeID == oldID ||
-		!slices.Equal(chat.NativeAcpPreviousBridgeIDs, []string{oldID}) ||
+		!slices.Equal(chat.NativeAcpPreviousBridgeIDs, []string{earlierID, oldID}) ||
 		chat.NativeAcpProviderID != provider || chat.NativeAcpSessionID != conversation {
 		t.Fatalf("lost chat identity: %+v", chat)
 	}
@@ -233,5 +235,54 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 		if _, err := acpBridgeStatus(chat.NativeAcpBridgeID); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
+	isolateTestRuntime(t)
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("PATH", "/usr/bin:/bin")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "codex-acp"), []byte("#!/bin/sh\nexec sleep 30\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".profile"), []byte("export PATH=\"$HOME:$PATH\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+	const provider = "builtin:codex-acp"
+	server := newMuxServer("work")
+	defer server.close()
+	state := restoreWindowState{NativeAcpProviderID: provider, NativeAcpSessionID: "available", Cwd: dir}
+	// The provider is on the profile's PATH only.
+	bridge, err := server.recoverNativeChat(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge.stop()
+	<-bridge.servedDone
+	var restore = &serverRestore{Recovery: true}
+	for _, id := range []string{"a", "b", "c"} {
+		release, err := lockAcpSessionStart(context.Background(), provider, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		state.NativeAcpSessionID = id
+		restore.Windows = append(restore.Windows, state)
+	}
+	restore.Windows = append(restore.Windows, restoreWindowState{Name: "terminal", ID: "@7", Cwd: dir})
+	start := time.Now()
+	if err := server.restoreOrCreateInitialWindow(restore, createWindowOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= socketTimeout {
+		t.Fatalf("busy recovery took %v", elapsed)
+	}
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if len(server.windows) != 1 || server.windows[0].id != "@7" {
+		t.Fatal("missing healthy shell")
 	}
 }

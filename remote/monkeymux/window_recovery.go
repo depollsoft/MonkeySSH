@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -26,24 +28,30 @@ type windowRecovery struct {
 }
 
 type recoveryWindow struct {
-	ID                      string `json:"id"`
-	Name                    string `json:"name"`
-	Cwd                     string `json:"cwd"`
-	Pinned                  bool   `json:"pinned,omitempty"`
-	Active                  bool   `json:"active,omitempty"`
-	OrchestratorMcpDisabled bool   `json:"orchestratorMcpDisabled,omitempty"`
-	AgentTool               string `json:"agentTool,omitempty"`
-	AgentSessionID          string `json:"agentSessionId,omitempty"`
-	AgentSessionPath        string `json:"agentSessionPath,omitempty"`
-	NativeAcpBridgeID       string `json:"nativeAcpBridgeId,omitempty"`
-	NativeAcpProviderID     string `json:"nativeAcpProviderId,omitempty"`
-	NativeAcpSessionID      string `json:"nativeAcpSessionId,omitempty"`
+	ID                         string   `json:"id"`
+	Name                       string   `json:"name"`
+	Cwd                        string   `json:"cwd"`
+	Pinned                     bool     `json:"pinned,omitempty"`
+	Active                     bool     `json:"active,omitempty"`
+	OrchestratorMcpDisabled    bool     `json:"orchestratorMcpDisabled,omitempty"`
+	AgentTool                  string   `json:"agentTool,omitempty"`
+	AgentSessionID             string   `json:"agentSessionId,omitempty"`
+	AgentSessionPath           string   `json:"agentSessionPath,omitempty"`
+	NativeAcpBridgeID          string   `json:"nativeAcpBridgeId,omitempty"`
+	NativeAcpPreviousBridgeIDs []string `json:"nativeAcpPreviousBridgeIds,omitempty"`
+	NativeAcpProviderID        string   `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpSessionID         string   `json:"nativeAcpSessionId,omitempty"`
 }
 
 // A native chat is recoverable only by an exact session on a built-in
 // provider. Never infer a launch from the window name or a custom command.
 func (w recoveryWindow) nativeTool() string {
 	tool := nativeAgentToolForProvider(w.NativeAcpProviderID)
+	// These providers scope ids to a launch profile. The window has no
+	// verified profile, so the current default could load a different chat.
+	if tool == "hermes" || tool == "openclaw" {
+		return ""
+	}
 	spec, ok := orchestratorBuiltinAcpSpecs[tool]
 	if !ok || spec.providerID != w.NativeAcpProviderID || !validAcpBridgeID(w.NativeAcpBridgeID) ||
 		!validAcpSessionID(w.NativeAcpSessionID) || strings.TrimSpace(w.NativeAcpSessionID) != w.NativeAcpSessionID {
@@ -73,6 +81,7 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 		}
 		if w.nativeAcpBridgeID != "" {
 			window.NativeAcpBridgeID = w.nativeAcpBridgeID
+			window.NativeAcpPreviousBridgeIDs = w.nativeAcpPreviousBridgeIDs
 			window.NativeAcpProviderID = w.nativeAcpProviderID
 			window.NativeAcpSessionID = w.nativeAcpSessionID
 			if window.nativeTool() == "" {
@@ -110,7 +119,7 @@ func (r windowRecovery) restore() *serverRestore {
 			}
 			// Only the new bridge will own this window. The old id lets a
 			// reconnecting device recognize its detached conversation.
-			state.NativeAcpPreviousBridgeIDs = []string{saved.NativeAcpBridgeID}
+			state.NativeAcpPreviousBridgeIDs = previousNativeAcpBridgeIDs(saved.NativeAcpPreviousBridgeIDs, saved.NativeAcpBridgeID, "")
 			state.NativeAcpProviderID = saved.NativeAcpProviderID
 			state.NativeAcpSessionID = saved.NativeAcpSessionID
 		} else if tool := saved.AgentTool; agentToolRelaunchable(tool) {
@@ -131,22 +140,57 @@ func (r windowRecovery) restore() *serverRestore {
 // recoverNativeChat starts the adapter only after Restore was accepted.
 // The app initializes it and requests session/load on first attach. Claim
 // that session now, so another device cannot start a second writer.
-func (s *muxServer) recoverNativeChat(state restoreWindowState) (*acpBridge, error) {
+func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowState) (*acpBridge, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	tool := nativeAgentToolForProvider(state.NativeAcpProviderID)
-	_, providerID, label, command, _, err := resolveOrchestratorBuiltinAcpLaunch(tool, false, nil, nil)
+	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(tool, false, nil, nil, func(name string) (string, error) {
+		path, err := orchestratorLookPath(name)
+		if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
+			return path, err
+		}
+		// The server already imports login and common install directories.
+		// A non-login shell can add more when it sources the launch profiles.
+		output, status, _, probeErr := s.runShellCommandContextWithOptions(ctx,
+			orchestratorPosixLaunchPrefix+"command -v "+shellQuote(name), runCommandOptions{stdoutOnly: true})
+		path = strings.TrimSuffix(output, "\n")
+		if probeErr != nil || status != 0 || !filepath.IsAbs(path) {
+			return "", err
+		}
+		return exec.LookPath(path)
+	})
 	if err != nil || providerID != state.NativeAcpProviderID || !validAcpSessionID(state.NativeAcpSessionID) {
 		return nil, errors.New("native chat provider unavailable")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), acpBridgeStartTimeout)
-	defer cancel()
-	existing, release, err := claimAcpSessionStart(ctx, providerID, state.NativeAcpSessionID, "")
+	// Use the same cross-process lock as a normal start, but never join or
+	// stop another workspace's bridge. A busy or stopping owner keeps it.
+	release, err := lockAcpSessionStart(ctx, providerID, state.NativeAcpSessionID)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	if existing != nil {
-		// A window in another workspace owns this process and its lifetime.
-		return nil, errors.New("native chat already running")
+	ids, err := listAcpBridgeIDs()
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		info, err := acpBridgeStatusContext(ctx, id)
+		if err != nil {
+			if isStaleUnixSocketError(err) || errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		if acpBridgeMatchesSession(info, providerID, state.NativeAcpSessionID) {
+			return nil, errAcpSessionStartBusy
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	bridge, err := startAcpBridgeInProcess(ctx, providerID, label, command, state.Cwd, func(b *acpBridge) {
 		acpBridgeForChat(state.NativeAcpSessionID)(b)
@@ -236,12 +280,12 @@ func (s *muxServer) startRecoveryWriter() {
 		var saved []recoveryWindow
 		for {
 			// When only unresumable chats remain, retire the old layout too.
-			if (saved == nil || !slices.Equal(saved, state.Windows)) && state.save(dir) == nil {
+			if (saved == nil || !reflect.DeepEqual(saved, state.Windows)) && state.save(dir) == nil {
 				saved = state.Windows
 			}
 			select {
 			case state.Windows = <-writer.final:
-				if len(state.Windows) == 0 || !slices.Equal(saved, state.Windows) {
+				if len(state.Windows) == 0 || !reflect.DeepEqual(saved, state.Windows) {
 					_ = state.save(dir)
 				}
 				return

@@ -71,6 +71,8 @@ func TestWindowRecoveryRejectsIncompleteOrCustomChats(t *testing.T) {
 		{NativeAcpProviderID: provider, NativeAcpBridgeID: id},
 		{NativeAcpProviderID: provider, NativeAcpBridgeID: id, NativeAcpSessionID: "  "},
 		{NativeAcpProviderID: provider, NativeAcpBridgeID: id, NativeAcpSessionID: "bad\x00id"},
+		{NativeAcpProviderID: "builtin:hermes-acp", NativeAcpBridgeID: id, NativeAcpSessionID: "session"},
+		{NativeAcpProviderID: "builtin:openclaw-acp", NativeAcpBridgeID: id, NativeAcpSessionID: "session"},
 		{NativeAcpProviderID: "codex-acp", NativeAcpBridgeID: id, NativeAcpSessionID: "session"},
 		{NativeAcpProviderID: provider, NativeAcpBridgeID: "bad", NativeAcpSessionID: "session"},
 	} {

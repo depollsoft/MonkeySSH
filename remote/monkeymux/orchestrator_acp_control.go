@@ -1471,6 +1471,13 @@ func resolveOrchestratorBuiltinAcpLaunch(
 	extraArgs []string,
 	env map[string]string,
 ) (tool, providerID, label, command string, warnings []string, err error) {
+	return resolveBuiltinAcpLaunch(rawAgent, yolo, extraArgs, env, orchestratorLookPath)
+}
+
+func resolveBuiltinAcpLaunch(
+	rawAgent string, yolo bool, extraArgs []string, env map[string]string,
+	lookPath func(string) (string, error),
+) (tool, providerID, label, command string, warnings []string, err error) {
 	tool, ok := resolveOrchestratorAgentTool(rawAgent)
 	if !ok {
 		return "", "", "", "", nil, fmt.Errorf("unknown coding agent %q; call list_available_agents to see supported agents", rawAgent)
@@ -1484,12 +1491,12 @@ func resolveOrchestratorBuiltinAcpLaunch(
 	if !ok {
 		return "", "", "", "", nil, fmt.Errorf("agent %q has no built-in native ACP provider", tool)
 	}
-	exePath, lookErr := orchestratorLookPath(spec.executable)
+	exePath, lookErr := lookPath(spec.executable)
 	if lookErr != nil {
 		return "", "", "", "", nil, fmt.Errorf("native ACP provider for %q requires %q on PATH, which was not found", tool, spec.executable)
 	}
 	if spec.requiredExe != "" {
-		if _, reqErr := orchestratorLookPath(spec.requiredExe); reqErr != nil {
+		if _, reqErr := lookPath(spec.requiredExe); reqErr != nil {
 			return "", "", "", "", nil, fmt.Errorf("native ACP provider for %q also requires %q on PATH", tool, spec.requiredExe)
 		}
 	}

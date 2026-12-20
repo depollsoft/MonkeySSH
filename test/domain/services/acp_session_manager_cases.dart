@@ -8718,6 +8718,98 @@ void registerDomainServicesAcpSessionManagerTests() {
           return (target, custom, first);
         }
 
+        Completer<void> heldGate() {
+          final gate = Completer<void>();
+          addTearDown(() {
+            if (!gate.isCompleted) gate.complete();
+          });
+          return gate;
+        }
+
+        test('a restored bridge moves Recents and workspace settings after an app restart', () async {
+          final old = await start(manager);
+          await recentSessions.setLastSelected(old);
+          final ref = (await recentSessions.list()).single;
+          await recentSessions.record(
+            ref.copyWith(
+              additionalDirectories: ['/other'],
+              mcpServerIds: const [],
+            ),
+          );
+          final next = ref.copyWith(bridgeId: 'new').key;
+          connector.availableBridges
+            ..clear()
+            ..add(next.bridgeId);
+          final fresh = buildManagerWith(connector)
+            ..adoptRestoredBridge(next, previousBridgeIds: [old.bridgeId]);
+          expect(await reconnect(fresh, next), isA<AcpSessionLaunchStarted>());
+          final moved = (await recentSessions.list()).single;
+          expect(moved.key, next);
+          expect(moved.additionalDirectories, ['/other']);
+          expect(moved.mcpServerIds, isEmpty);
+          expect(await recentSessions.getLastSelected(), next);
+        });
+
+        for (final lock in [true, false]) {
+          test(
+            'a restored bridge exposes approvals during load, lock $lock',
+            () async {
+              final gate = heldGate();
+              final custom = _FakeConnector(
+                serverFactory: (_, _) => _FakeAcpServer(
+                  loadResponseGate: gate.future,
+                  permissionIdOnLoad: 'perm-load',
+                ),
+              );
+              final target = buildManagerWith(custom);
+              final old = await start(target);
+              await target.detachSession(
+                old,
+                reason: AcpDetachReason.connectionLost,
+              );
+              custom.availableBridges
+                ..clear()
+                ..add('restored');
+              final next = AcpSessionKey(
+                host: old.host,
+                provider: old.provider,
+                bridgeId: 'restored',
+                acpSessionId: old.acpSessionId,
+              );
+              target.adoptRestoredBridge(
+                next,
+                previousBridgeIds: [old.bridgeId],
+              );
+              final loading = reconnect(target, next);
+              await _pump();
+              final pending =
+                  target.state.sessions.single.pendingPermissions.single;
+              final server = custom.servers[next.bridgeId]!;
+              if (lock) {
+                target.setAppLocked(locked: true);
+                gate.complete();
+                expect(await loading, isA<AcpSessionLaunchFailed>());
+                expect(server.closed, isTrue);
+                expect(target.state.sessions.single.isLive, isFalse);
+                expect(
+                  target.state.sessions.single.detachReason,
+                  AcpDetachReason.authLock,
+                );
+              } else {
+                final answer = target.respondToPermission(
+                  next,
+                  pending.requestKey,
+                  'allow',
+                );
+                gate.complete();
+                await answer;
+                expect(await loading, isA<AcpSessionLaunchStarted>());
+                expect(server.permissionResponses, contains('perm-load'));
+              }
+            },
+          );
+        }
+
         for (final reason in AcpDetachReason.values) {
           test('restored native bridge keeps one chat after $reason', () async {
             final old = await start(manager);
@@ -8786,14 +8878,6 @@ void registerDomainServicesAcpSessionManagerTests() {
             expect(manager.state.sessions.single.key, old);
           },
         );
-
-        Completer<void> heldGate() {
-          final gate = Completer<void>();
-          addTearDown(() {
-            if (!gate.isCompleted) gate.complete();
-          });
-          return gate;
-        }
 
         test('a request for another window does not wait for a background '
             'history load', () async {

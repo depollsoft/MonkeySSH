@@ -1570,10 +1570,14 @@ class AcpSessionManager {
           existingSessionId: acpSessionId,
           confirmInstall: null,
           chooseAuthentication: chooseAuthentication,
-          permissionPolicy: permissionPolicy,
+          permissionPolicy: restored
+              ? existing._permissionPolicy
+              : permissionPolicy,
           workspace: reconnectWorkspace,
           liveBridge: liveBridge,
-          cancelled: foregroundCancelled,
+          cancelled: restored
+              ? () => _appLocked || (foregroundCancelled?.call() ?? false)
+              : foregroundCancelled,
           selectOnSuccess: selectOnSuccess,
           takeOver: takeOver,
           replacing: heldElsewhere || restored ? existing : null,
@@ -2944,6 +2948,26 @@ class AcpSessionManager {
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) => _stopSessions([key]);
 
+  // Window snapshots repeat while a chat loads. Migrate its saved reference
+  // once, including after an app restart with no controllers in memory.
+  final _recentBridgeMoves = <String, Future<void>>{};
+
+  Future<void> _moveRecentBridge(
+    AcpSessionKey key,
+    List<String> previous,
+  ) async {
+    try {
+      await _recentSessions.moveToBridge(key, previous);
+    } on Object catch (error) {
+      unawaited(_recentBridgeMoves.remove(key.value));
+      _diagnostics.warning(
+        'acp.manager',
+        'recent_move_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+    }
+  }
+
   /// Moves a detached conversation to the new bridge reported for its
   /// restored window. Keep the transcript, draft and detach reason while
   /// waiting for the next open. A fork on the same old bridge stays separate.
@@ -2951,11 +2975,17 @@ class AcpSessionManager {
     AcpSessionKey key, {
     required List<String> previousBridgeIds,
   }) {
-    if (_disposed ||
-        key.acpSessionId.isEmpty ||
-        _controllers.containsKey(key.value)) {
+    if (_disposed || key.acpSessionId.isEmpty || previousBridgeIds.isEmpty) {
       return;
     }
+    _recentBridgeMoves.putIfAbsent(
+      key.value,
+      () => _moveRecentBridge(key, previousBridgeIds),
+    );
+    while (_recentBridgeMoves.length > _maxSuccessorKeys) {
+      _recentBridgeMoves.remove(_recentBridgeMoves.keys.first);
+    }
+    if (_controllers.containsKey(key.value)) return;
     for (final id in previousBridgeIds.reversed) {
       final old = AcpSessionKey(
         host: key.host,
@@ -4628,6 +4658,11 @@ class AcpSessionManager {
         ? selectedKeyBeforeProvisional
         : selectionBaseline.value;
     final replacedKeyValue = replacing?.state.key.value;
+    // A recovered process can ask for approval before session/load answers.
+    // Publish the new controller for those requests, but retain the previous
+    // transcript until the load commits.
+    final restoring =
+        replacing != null && replacing.attachment.bridgeKey != bridgeKey;
     String? provisionalKeyValue;
     AcpSessionKey? publishedKey;
 
@@ -4646,6 +4681,17 @@ class AcpSessionManager {
     void discardProvisionalController() {
       final value = provisionalKeyValue;
       if (value == null || !identical(_controllers[value], controller)) return;
+      if (restoring) {
+        if (_appLocked) {
+          replacing._state = replacing.state.copyWith(
+            detachReason: AcpDetachReason.authLock,
+          );
+          replacing._commitPublishedState();
+        }
+        _controllers[value] = replacing;
+        _emit();
+        return;
+      }
       _controllers.remove(value);
       if (_selectedKeyValue == value) {
         final prior = selectedKeyBeforeProvisional;
@@ -4663,7 +4709,7 @@ class AcpSessionManager {
     // the new attach found.
     Future<AcpSessionLaunchResult?> keepHeldController() async {
       if (cancelled?.call() == true) return null;
-      if (replacing != null) {
+      if (replacing != null && !restoring) {
         final writer = controller.state.remoteWriter;
         if (writer == null) return null;
         await controller.disposeLocal(permanent: false);
@@ -4687,6 +4733,7 @@ class AcpSessionManager {
           !identical(_controllers[value], controller)) {
         return null;
       }
+      if (restoring) await replacing.disposeLocal(permanent: false);
       controller._commitPublishedState();
       if (keepsSelection(value)) {
         _select(value);
@@ -4718,7 +4765,7 @@ class AcpSessionManager {
     if ((existingSessionId != null ||
             onSessionPublished != null ||
             publishProvisional) &&
-        replacing == null) {
+        (replacing == null || restoring)) {
       // Publish the connecting state before setup finishes so the real
       // conversation shell can replace the terminal immediately. A
       // reconnect's identity is already stable, and its history rebuilds
@@ -4909,7 +4956,7 @@ class AcpSessionManager {
         if (controller._backgroundIngest) {
           controller.setBackgroundIngest(background: false);
         }
-        if (background != null && _appLocked) {
+        if ((background != null || restoring) && _appLocked) {
           // The app locked while this attached: it stays detached like the
           // others.
           await controller.detach(AcpDetachReason.authLock);
@@ -5471,6 +5518,7 @@ class AcpSessionManager {
     AcpSessionKey key,
   ) async {
     try {
+      if (_recentBridgeMoves[key.value] case final move?) await move;
       final recents = await _recentSessions.list();
       return recents.firstWhereOrNull((recent) => recent.key == key)?.workspace;
     } on Object catch (error) {
