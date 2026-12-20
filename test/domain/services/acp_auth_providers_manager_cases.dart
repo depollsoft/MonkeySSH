@@ -883,13 +883,19 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
                   stale: true,
                 ),
                 pendingRequestCount: 0,
-                inFlightTurnCount: 0,
+                // The old writer may have disconnected, or begun loading
+                // while this client waited for admission.
+                inFlightTurnCount: lockAt == null ? 1 : 0,
                 lastActivity: DateTime(2026),
                 startedAt: DateTime(2026),
                 nextSequence: 2,
               ),
             );
             final methods = connector.transports[key.bridgeId]!.methods;
+            if (lockAt == 'load in progress') {
+              expect(methods, isNot(contains('session/load')));
+              expect(methods, isNot(contains('session/resume')));
+            }
             if (lockAt == 'already loaded' || lockAt == 'load in progress') {
               expect(result, isA<AcpSessionLaunchStarted>());
               expect(methods, isNot(contains('providers/set')));

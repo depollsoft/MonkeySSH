@@ -9326,16 +9326,7 @@ class _SessionController {
     // A fork may be busy while the parent is no longer loaded. In that
     // case require an exact load or resume, never a new conversation.
     final userInitiatedResume = background?.userInitiated == true;
-    final requireLoad =
-        userInitiatedResume &&
-        reattachingLiveBridge &&
-        !liveBridge.reportsSession(existingSessionId);
-    final reattachingActiveTurn =
-        reattachingLiveBridge &&
-        !requireLoad &&
-        (userInitiatedResume
-            ? liveBridge.hasTurnInFlightFor(existingSessionId)
-            : liveBridge.inFlightTurnCount > 0);
+    var reattachingActiveTurn = false;
     final holdHistoryReplay = existingSessionId != null;
     _needsInitialHistory = holdHistoryReplay;
     _historyRestoreUnavailable = false;
@@ -9428,6 +9419,34 @@ class _SessionController {
             });
       late final String resolvedSessionId;
       try {
+        // A shared recovery attach waits for the first client to start
+        // loading or disconnect. The pre-attach list cannot tell which won.
+        final recovering = reattachingLiveBridge && liveBridge.recoveryPending;
+        var setupBridge = liveBridge;
+        if (recovering) {
+          _checkSetupAuthorization(cancelled);
+          final current = await attachment.readStatus();
+          _checkSetupAuthorization(cancelled);
+          if (current.id != bridgeId ||
+              current.providerId != providerId ||
+              current.state != MonkeyMuxAcpProviderState.running) {
+            throw const AcpConnectionClosedException();
+          }
+          setupBridge = current;
+        }
+        final exact = userInitiatedResume || recovering;
+        final requireLoad =
+            exact &&
+            existingSessionId != null &&
+            setupBridge != null &&
+            !setupBridge.reportsSession(existingSessionId);
+        reattachingActiveTurn =
+            existingSessionId != null &&
+            setupBridge != null &&
+            !requireLoad &&
+            (exact
+                ? setupBridge.hasTurnInFlightFor(existingSessionId)
+                : setupBridge.inFlightTurnCount > 0);
         if (requireLoad &&
             !init.agentCapabilities.loadSession &&
             !init.agentCapabilities.session.resume) {
@@ -9439,7 +9458,7 @@ class _SessionController {
                 existingSessionId,
                 init,
                 chooseAuthentication,
-                liveBridge: liveBridge,
+                liveBridge: setupBridge,
                 cancelled: cancelled,
               );
         if (holdHistoryReplay) {
