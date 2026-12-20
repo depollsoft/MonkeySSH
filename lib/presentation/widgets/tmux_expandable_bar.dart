@@ -350,12 +350,27 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   late LocalNotificationService _localNotifications;
 
   final _keyboardListKey = GlobalKey<KeyboardListNavigationState>();
-  final _reorderCoordinator = MuxPartitionReorderCoordinator();
-  ValueListenable<bool>? _layoutSupportListenable;
-  bool _supportsWindowLayout = false;
-  bool _arranging = false;
-  String? _layoutError;
-  Timer? _layoutErrorTimer;
+  late final _layoutController = MuxWindowLayoutController(
+    session: () => widget.session,
+    tmuxSessionName: () => widget.tmuxSessionName,
+    layoutService: () => _layoutService,
+    currentWindows: () => _displayedWindows,
+    keyboardListKey: _keyboardListKey,
+    matchesRowFocusNode: isMuxWindowRowFocusNode,
+    isMounted: () => mounted,
+    setState: setState,
+    onBeforeEnterArrange: () {
+      if (_isSidebar) {
+        _resetSidebarPointerDrag();
+        if (_dragOffset != 0) {
+          widget.onSidebarDragOffsetChanged(0);
+        }
+        _dragOffset = 0;
+      }
+    },
+    onArrangingChanged: (arranging) =>
+        widget.onArrangingChanged?.call(arranging),
+  );
   double _lastBottomOverlayMaxContentHeight = 0;
   bool _showingNewWindowPicker = false;
 
@@ -384,7 +399,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       ? resolveMuxWindowLayoutService(_mux)
       : null;
 
-  bool get _canEditLayout => _supportsWindowLayout && _layoutService != null;
+  bool get _canEditLayout => _layoutController.canEditLayout;
+
+  bool get _canArrangeWindows => _layoutController.canArrangeWindows;
+
+  bool get _arranging => _layoutController.arranging;
+
+  String? get _layoutError => _layoutController.layoutError;
 
   bool get _isSidebar => widget.placement == TmuxBarPlacement.sidebar;
 
@@ -417,7 +438,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     super.initState();
     _localNotifications = widget.ref.read(localNotificationServiceProvider);
     _expanded = widget.initiallyExpanded;
-    _bindLayoutSupportListenable();
+    _layoutController.bindSupportListenable();
     _bounceController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 600),
@@ -492,11 +513,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       if (_isSidebar) {
         final targetExpanded = widget.initiallyExpanded;
         if (_expanded != targetExpanded) {
-          final wasArranging = _arranging;
-          if (!targetExpanded) {
-            _arranging = false;
-            _reorderCoordinator.reset();
-          }
+          final wasArranging =
+              !targetExpanded && _layoutController.clearArrangeState();
           _expanded = targetExpanded;
           if (targetExpanded) {
             _windowLoader.load();
@@ -551,7 +569,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     _closingWindowKeys.clear();
     _resetWindowReloadRecovery();
     if (sessionChanged || backendChanged) {
-      _bindLayoutSupportListenable();
+      _layoutController.bindSupportListenable();
     }
     if (!shouldPreserveTmuxBarSnapshotOnUpdate(
       sessionChanged: sessionChanged,
@@ -559,14 +577,12 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       recoveryChanged: recoveryChanged,
     )) {
       _clearSeenAlertNotifications();
-      _reorderCoordinator.reset();
-      final wasArranging = _arranging;
+      final wasArranging = _layoutController.clearArrangeState();
       final nextExpanded = _isSidebar && widget.initiallyExpanded;
       setState(() {
         _windows = null;
         _isLoading = true;
         _expanded = nextExpanded;
-        _arranging = false;
         _dragOffset = 0;
       });
       if (wasExpanded != nextExpanded || wasArranging) {
@@ -598,87 +614,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     _windowLoader.load();
   }
 
-  bool get _canArrangeWindows =>
-      _canEditLayout && (_displayedWindows?.length ?? 0) >= 2;
-
-  void _bindLayoutSupportListenable() {
-    _layoutSupportListenable?.removeListener(_handleLayoutSupportChanged);
-    final next = _layoutService?.windowLayoutSupportListenable(
-      widget.session,
-      widget.tmuxSessionName,
-    );
-    _layoutSupportListenable = next;
-    _supportsWindowLayout = next?.value ?? false;
-    next?.addListener(_handleLayoutSupportChanged);
-    if (!_supportsWindowLayout && _arranging) {
-      _arranging = false;
-      _reorderCoordinator.reset();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          widget.onArrangingChanged?.call(false);
-        }
-      });
-    }
-  }
-
-  void _handleLayoutSupportChanged() {
-    if (!mounted) return;
-    final nextSupported = _layoutSupportListenable?.value ?? false;
-    if (nextSupported == _supportsWindowLayout) return;
-    final exitingArrange = !nextSupported && _arranging;
-    setState(() {
-      _supportsWindowLayout = nextSupported;
-      if (!nextSupported) {
-        _arranging = false;
-        _reorderCoordinator.reset();
-      }
-    });
-    if (exitingArrange) {
-      widget.onArrangingChanged?.call(false);
-    }
-  }
-
-  void _exitArrangeMode() {
-    if (!_arranging) return;
-    setState(() {
-      _arranging = false;
-      _reorderCoordinator.reset();
-    });
-    widget.onArrangingChanged?.call(false);
-  }
-
   /// Exits inline Arrange mode while keeping the bar expanded, returning
   /// whether Arrange mode was active.
-  bool exitArrangeIfArranging() {
-    if (!_arranging) return false;
-    _exitArrangeMode();
-    return true;
-  }
-
-  void _toggleArrangeMode() {
-    final entering = !_arranging;
-    if (entering && !_canArrangeWindows) return;
-    if (entering && _isSidebar) {
-      _resetSidebarPointerDrag();
-      if (_dragOffset != 0) {
-        widget.onSidebarDragOffsetChanged(0);
-      }
-    }
-    setState(() {
-      _arranging = entering;
-      if (entering && _isSidebar) {
-        _dragOffset = 0;
-      }
-      if (!entering) {
-        _reorderCoordinator.reset();
-      }
-    });
-    widget.onArrangingChanged?.call(entering);
-  }
+  bool exitArrangeIfArranging() => _layoutController.exitArrangeMode();
 
   Future<void> _handleBottomBarArrangeTap() async {
     if (_arranging) {
-      _exitArrangeMode();
+      _layoutController.exitArrangeMode();
       return;
     }
     if (!_canArrangeWindows) return;
@@ -710,132 +652,12 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       await widget.onAction(action);
       return;
     }
-    _toggleArrangeMode();
-  }
-
-  void _showLayoutError(String message) {
-    _layoutErrorTimer?.cancel();
-    if (!mounted) return;
-    setState(() => _layoutError = message);
-    _layoutErrorTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted) return;
-      setState(() => _layoutError = null);
-    });
-  }
-
-  void _restoreRowFocusAfterLayout(String stableKey) {
-    if (!(_keyboardListKey.currentState?.hasFocusedRow ?? false)) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _keyboardListKey.currentState?.focusRowWhere(
-        (node) => isMuxWindowRowFocusNode(node, stableKey),
-      );
-    });
-  }
-
-  Future<void> _togglePinWindow(TmuxWindow window) async {
-    final layoutService = _layoutService;
-    final windowId = window.id?.trim();
-    if (layoutService == null ||
-        !_supportsWindowLayout ||
-        windowId == null ||
-        windowId.isEmpty) {
-      return;
-    }
-    unawaited(HapticFeedback.selectionClick());
-    _restoreRowFocusAfterLayout(window.stableKey);
-    try {
-      await layoutService.pinWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: windowId,
-        pinned: !window.isPinned,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
-    }
-  }
-
-  Future<void> _moveWindowAdjacent(
-    TmuxWindow window, {
-    required int delta,
-  }) async {
-    final layoutService = _layoutService;
-    final windows = _displayedWindows;
-    final windowId = window.id?.trim();
-    if (layoutService == null ||
-        !_supportsWindowLayout ||
-        windows == null ||
-        windowId == null ||
-        windowId.isEmpty) {
-      return;
-    }
-    final target = resolveAdjacentMoveTarget(windows, windowId, delta: delta);
-    if (target == null) return;
-    unawaited(HapticFeedback.selectionClick());
-    _restoreRowFocusAfterLayout(window.stableKey);
-    try {
-      await layoutService.moveWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: windowId,
-        expectedPinned: target.expectedPinned,
-        beforeWindowId: target.beforeWindowId,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
-    }
-  }
-
-  Future<void> _handlePartitionReorder(
-    List<TmuxWindow> partition, {
-    required bool isPinned,
-    required int oldIndex,
-    required int newIndex,
-  }) async {
-    final layoutService = _layoutService;
-    if (layoutService == null || !_supportsWindowLayout) {
-      _reorderCoordinator.reset();
-      return;
-    }
-    final drop = _reorderCoordinator.resolveDrop(
-      partition,
-      isPinned: isPinned,
-      oldIndex: oldIndex,
-      newIndex: newIndex,
-    );
-    if (drop.anchorVanished) {
-      _showLayoutError('Destination window closed.');
-      return;
-    }
-    if (drop.partitionChanged) {
-      _showLayoutError('Window order changed on another device.');
-      return;
-    }
-    if (!drop.shouldApply || drop.windowId == null) return;
-    try {
-      await layoutService.moveWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: drop.windowId!,
-        expectedPinned: isPinned,
-        beforeWindowId: drop.beforeWindowId,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
-    }
+    _layoutController.toggleArrangeMode();
   }
 
   @override
   void dispose() {
-    _layoutSupportListenable?.removeListener(_handleLayoutSupportChanged);
-    _layoutErrorTimer?.cancel();
+    _layoutController.dispose();
     pushLocalAlertListeners.remove(widget.session.connectionId);
     _hostPrefsSubscription?.close();
     _clearPendingSelectedWindow(notify: false);
@@ -1175,18 +997,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _pendingSelectionTimer = null;
     }
 
-    final exitingArrange = _arranging && windows.length < 2;
-    if (exitingArrange) {
-      _reorderCoordinator.reset();
-    }
+    final exitingArrange = _layoutController.clearArrangeIfTooFewWindows(
+      windows.length,
+    );
 
     setState(() {
       _windows = windows;
       _isLoading = false;
       _pendingSelectedWindowKey = nextPendingSelectedWindowKey;
-      if (exitingArrange) {
-        _arranging = false;
-      }
     });
     if (exitingArrange) {
       widget.onArrangingChanged?.call(false);
@@ -1284,20 +1102,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (!_isSidebar || _expanded == expanded) {
       return;
     }
-    final wasArranging = _arranging;
     _resetSidebarPointerDrag();
-    if (!expanded) {
-      _reorderCoordinator.reset();
-    }
+    final wasArranging = !expanded && _layoutController.clearArrangeState();
     setState(() {
       _expanded = expanded;
-      if (!expanded) {
-        _arranging = false;
-      }
       _dragOffset = 0;
     });
     widget.onSidebarDragOffsetChanged(0);
-    if (!expanded && wasArranging) {
+    if (wasArranging) {
       widget.onArrangingChanged?.call(false);
     }
     if (expanded) {
@@ -1309,11 +1121,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (!_expanded || widget.pinnedOpen) {
       return false;
     }
-    final wasArranging = _arranging;
-    _reorderCoordinator.reset();
+    final wasArranging = _layoutController.clearArrangeState();
     setState(() {
       _expanded = false;
-      _arranging = false;
       _dragOffset = 0;
     });
     widget.onExpandedChanged(false, userInitiated: userInitiated);
@@ -1699,16 +1509,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (shouldExpand && _dragOffset == 0) {
       widget.onOverlayOpening?.call();
     }
-    final wasArranging = _arranging;
-    if (shouldCollapse) {
-      _reorderCoordinator.reset();
-    }
+    final wasArranging =
+        shouldCollapse && _layoutController.clearArrangeState();
     setState(() {
       if (shouldExpand) {
         _expanded = true;
       } else if (shouldCollapse) {
         _expanded = false;
-        _arranging = false;
       }
       _dragOffset = 0;
     });
@@ -1743,16 +1550,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final shouldCollapse =
         _expanded &&
         (velocity < -200 || _dragOffset < -tmuxSidebarDragThreshold);
-    final wasArranging = _arranging;
-    if (shouldCollapse) {
-      _reorderCoordinator.reset();
-    }
+    final wasArranging =
+        shouldCollapse && _layoutController.clearArrangeState();
     setState(() {
       if (shouldExpand) {
         _expanded = true;
       } else if (shouldCollapse) {
         _expanded = false;
-        _arranging = false;
       }
       _dragOffset = 0;
     });
@@ -2052,8 +1856,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   );
 
   void _handleListEscape() {
-    if (_arranging) {
-      _exitArrangeMode();
+    if (_layoutController.exitArrangeMode()) {
       return;
     }
     if (widget.pinnedOpen) {
@@ -2225,18 +2028,12 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (!wasExpanded && !_isSidebar) {
       widget.onOverlayOpening?.call();
     }
-    final wasArranging = _arranging;
-    if (wasExpanded) {
-      _reorderCoordinator.reset();
-    }
+    final wasArranging = wasExpanded && _layoutController.clearArrangeState();
     setState(() {
       _expanded = !wasExpanded;
-      if (wasExpanded) {
-        _arranging = false;
-      }
     });
     widget.onExpandedChanged(!wasExpanded, userInitiated: true);
-    if (wasExpanded && wasArranging) {
+    if (wasArranging) {
       widget.onArrangingChanged?.call(false);
     }
     // Refresh window list when expanding to get current active state.
@@ -2449,7 +2246,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         ? buildMuxArrangeHeaderButton(
             theme,
             arranging: _arranging,
-            onPressed: _toggleArrangeMode,
+            onPressed: _layoutController.toggleArrangeMode,
             buttonKey: const ValueKey('mux-bar-arrange-button'),
             compact: true,
           )
@@ -3031,7 +2828,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                   canMoveEarlier: canMoveEarlier,
                   canMoveLater: canMoveLater,
                 ),
-            onReorderStart: _reorderCoordinator.onReorderStart,
+            onReorderStart: _layoutController.reorderCoordinator.onReorderStart,
             onReorder:
                 (
                   partition, {
@@ -3039,7 +2836,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                   required oldIndex,
                   required newIndex,
                 }) => unawaited(
-                  _handlePartitionReorder(
+                  _layoutController.handlePartitionReorder(
                     partition,
                     isPinned: isPinned,
                     oldIndex: oldIndex,
@@ -3377,17 +3174,23 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       partitionLength: partitionLength,
       canMoveEarlier: canEdit && canMoveEarlier,
       canMoveLater: canEdit && canMoveLater,
-      onTogglePin: canEdit ? () => unawaited(_togglePinWindow(window)) : null,
+      onTogglePin: canEdit
+          ? () => unawaited(_layoutController.togglePinWindow(window))
+          : null,
       onMoveEarlier: canEdit && canMoveEarlier
-          ? () => unawaited(_moveWindowAdjacent(window, delta: -1))
+          ? () => unawaited(
+              _layoutController.moveWindowAdjacent(window, delta: -1),
+            )
           : null,
       onMoveLater: canEdit && canMoveLater
-          ? () => unawaited(_moveWindowAdjacent(window, delta: 1))
+          ? () => unawaited(
+              _layoutController.moveWindowAdjacent(window, delta: 1),
+            )
           : null,
       onEnterArrange: _canArrangeWindows
           ? () => unawaited(
               _isSidebar
-                  ? Future<void>.sync(_toggleArrangeMode)
+                  ? Future<void>.sync(_layoutController.toggleArrangeMode)
                   : _handleBottomBarArrangeTap(),
             )
           : null,

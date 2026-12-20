@@ -28,7 +28,6 @@ import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/monkeymux_service.dart';
-import '../../domain/services/monkeymux_window_layout.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_error_policy.dart';
@@ -44,6 +43,7 @@ import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
 import 'keyboard_list_navigation.dart';
 import 'mux_window_label.dart';
+import 'mux_window_layout_controller.dart';
 import 'mux_window_layout_controls.dart';
 import 'panel_header.dart';
 import 'premium_badge.dart';
@@ -1146,13 +1146,17 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   int _windowEventGeneration = 0;
 
   final _keyboardListKey = GlobalKey<KeyboardListNavigationState>();
-  final _reorderCoordinator = MuxPartitionReorderCoordinator();
-  ValueListenable<bool>? _layoutSupportListenable;
-  bool _supportsWindowLayout = false;
-  bool _arranging = false;
+  late final _layoutController = MuxWindowLayoutController(
+    session: () => widget.session,
+    tmuxSessionName: () => widget.tmuxSessionName,
+    layoutService: () => _layoutService,
+    currentWindows: () => _windows,
+    keyboardListKey: _keyboardListKey,
+    matchesRowFocusNode: isMuxWindowRowFocusNode,
+    isMounted: () => mounted,
+    setState: setState,
+  );
   bool _showShortcuts = false;
-  String? _layoutError;
-  Timer? _layoutErrorTimer;
 
   late final _windowLoader = TmuxWindowLoader(
     fetch: () => _mux.listWindows(
@@ -1172,9 +1176,13 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       ? resolveMuxWindowLayoutService(_mux)
       : null;
 
-  bool get _canEditLayout => _supportsWindowLayout && _layoutService != null;
+  bool get _canEditLayout => _layoutController.canEditLayout;
 
-  bool get _canArrangeWindows => _canEditLayout && (_windows?.length ?? 0) >= 2;
+  bool get _canArrangeWindows => _layoutController.canArrangeWindows;
+
+  bool get _arranging => _layoutController.arranging;
+
+  String? get _layoutError => _layoutController.layoutError;
 
   String get _muxLabel => switch (widget.remoteMuxBackend) {
     RemoteMuxBackend.monkeyMux => 'MonkeyMux',
@@ -1215,11 +1223,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       _isLoadingWindows = false;
       _showingUnconfirmedSeed = true;
     }
-    _bindLayoutSupportListenable();
-    _arranging =
-        widget.initialArranging &&
-        _canEditLayout &&
-        (_windows == null || _windows!.length >= 2);
+    _layoutController.bindSupportListenable(
+      initialArranging: widget.initialArranging,
+    );
     unawaited(_loadPreferredLaunchTool());
     unawaited(_loadRecentNativeWindowTitles());
     _subscribeToWindowChanges();
@@ -1233,177 +1239,12 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
         oldWidget.tmuxSessionName != widget.tmuxSessionName ||
         oldWidget.remoteMuxBackend != widget.remoteMuxBackend ||
         oldWidget.remoteMultiplexerService != widget.remoteMultiplexerService) {
-      _bindLayoutSupportListenable();
+      _layoutController.bindSupportListenable();
     }
     if (oldWidget.session.hostId != widget.session.hostId) {
       _windowLoader.invalidate();
       unawaited(_loadPreferredLaunchTool());
       unawaited(_loadRecentNativeWindowTitles());
-    }
-  }
-
-  void _bindLayoutSupportListenable() {
-    _layoutSupportListenable?.removeListener(_handleLayoutSupportChanged);
-    final next = _layoutService?.windowLayoutSupportListenable(
-      widget.session,
-      widget.tmuxSessionName,
-    );
-    _layoutSupportListenable = next;
-    _supportsWindowLayout = next?.value ?? false;
-    next?.addListener(_handleLayoutSupportChanged);
-    if (!_supportsWindowLayout && _arranging) {
-      _arranging = false;
-      _reorderCoordinator.reset();
-    }
-  }
-
-  void _handleLayoutSupportChanged() {
-    if (!mounted) return;
-    final nextSupported = _layoutSupportListenable?.value ?? false;
-    if (nextSupported == _supportsWindowLayout) return;
-    setState(() {
-      _supportsWindowLayout = nextSupported;
-      if (!nextSupported) {
-        _arranging = false;
-        _reorderCoordinator.reset();
-      }
-    });
-  }
-
-  void _exitArrangeMode() {
-    if (!_arranging) return;
-    setState(() {
-      _arranging = false;
-      _reorderCoordinator.reset();
-    });
-  }
-
-  void _toggleArrangeMode() {
-    if (!_arranging && !_canArrangeWindows) return;
-    setState(() {
-      _arranging = !_arranging;
-      if (!_arranging) {
-        _reorderCoordinator.reset();
-      }
-    });
-  }
-
-  void _showLayoutError(String message) {
-    _layoutErrorTimer?.cancel();
-    if (!mounted) return;
-    setState(() => _layoutError = message);
-    _layoutErrorTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted) return;
-      setState(() => _layoutError = null);
-    });
-  }
-
-  void _restoreRowFocusAfterLayout(String stableKey) {
-    if (!(_keyboardListKey.currentState?.hasFocusedRow ?? false)) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _keyboardListKey.currentState?.focusRowWhere(
-        (node) => isMuxWindowRowFocusNode(node, stableKey),
-      );
-    });
-  }
-
-  Future<void> _togglePinWindow(TmuxWindow window) async {
-    final layoutService = _layoutService;
-    final windowId = window.id?.trim();
-    if (layoutService == null ||
-        !_supportsWindowLayout ||
-        windowId == null ||
-        windowId.isEmpty) {
-      return;
-    }
-    unawaited(HapticFeedback.selectionClick());
-    _restoreRowFocusAfterLayout(window.stableKey);
-    try {
-      await layoutService.pinWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: windowId,
-        pinned: !window.isPinned,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
-    }
-  }
-
-  Future<void> _moveWindowAdjacent(
-    TmuxWindow window, {
-    required int delta,
-  }) async {
-    final layoutService = _layoutService;
-    final windows = _windows;
-    final windowId = window.id?.trim();
-    if (layoutService == null ||
-        !_supportsWindowLayout ||
-        windows == null ||
-        windowId == null ||
-        windowId.isEmpty) {
-      return;
-    }
-    final target = resolveAdjacentMoveTarget(windows, windowId, delta: delta);
-    if (target == null) return;
-    unawaited(HapticFeedback.selectionClick());
-    _restoreRowFocusAfterLayout(window.stableKey);
-    try {
-      await layoutService.moveWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: windowId,
-        expectedPinned: target.expectedPinned,
-        beforeWindowId: target.beforeWindowId,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
-    }
-  }
-
-  Future<void> _handlePartitionReorder(
-    List<TmuxWindow> partition, {
-    required bool isPinned,
-    required int oldIndex,
-    required int newIndex,
-  }) async {
-    final layoutService = _layoutService;
-    if (layoutService == null || !_supportsWindowLayout) {
-      _reorderCoordinator.reset();
-      return;
-    }
-    final drop = _reorderCoordinator.resolveDrop(
-      partition,
-      isPinned: isPinned,
-      oldIndex: oldIndex,
-      newIndex: newIndex,
-    );
-    if (drop.anchorVanished) {
-      _showLayoutError('Destination window closed.');
-      return;
-    }
-    if (drop.partitionChanged) {
-      _showLayoutError('Window order changed on another device.');
-      return;
-    }
-    if (!drop.shouldApply || drop.windowId == null) return;
-    try {
-      await layoutService.moveWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: drop.windowId!,
-        expectedPinned: isPinned,
-        beforeWindowId: drop.beforeWindowId,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
     }
   }
 
@@ -1421,8 +1262,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
 
   @override
   void dispose() {
-    _layoutSupportListenable?.removeListener(_handleLayoutSupportChanged);
-    _layoutErrorTimer?.cancel();
+    _layoutController.dispose();
     _windowLoader.dispose();
     unawaited(_windowChangeSubscription?.cancel());
     super.dispose();
@@ -1477,10 +1317,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       } else {
         if (_windowLoader.lastResultAuthoritative) _markSeedConfirmed();
         _windows = windows;
-        if (_arranging && (windows == null || windows.length < 2)) {
-          _arranging = false;
-          _reorderCoordinator.reset();
-        }
+        _layoutController.clearArrangeIfTooFewWindows(windows?.length ?? 0);
         _error = windows == null && shouldRecover
             ? '$_muxLabel did not return any windows yet. Retrying...'
             : null;
@@ -1522,10 +1359,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       }
       setState(() {
         _windows = windows;
-        if (_arranging && windows.length < 2) {
-          _arranging = false;
-          _reorderCoordinator.reset();
-        }
+        _layoutController.clearArrangeIfTooFewWindows(windows.length);
         _error = null;
         _isLoadingWindows = false;
         _markSeedConfirmed();
@@ -1691,12 +1525,12 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       canPop: !_arranging,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && _arranging) {
-          _exitArrangeMode();
+          _layoutController.exitArrangeMode();
         }
       },
       child: KeyboardListNavigation(
         key: _keyboardListKey,
-        onEscape: _arranging ? _exitArrangeMode : null,
+        onEscape: _arranging ? _layoutController.exitArrangeMode : null,
         child: SafeArea(
           child: ConstrainedBox(
             constraints: BoxConstraints(maxHeight: maxSheetHeight),
@@ -1727,7 +1561,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                       buildMuxArrangeHeaderButton(
                         theme,
                         arranging: _arranging,
-                        onPressed: _toggleArrangeMode,
+                        onPressed: _layoutController.toggleArrangeMode,
                         buttonKey: const ValueKey(
                           'mux-navigator-arrange-button',
                         ),
@@ -1803,7 +1637,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                             windows: windows,
                             arranging: _arranging,
                             rowBuilder: _buildWindowTile,
-                            onReorderStart: _reorderCoordinator.onReorderStart,
+                            onReorderStart: _layoutController
+                                .reorderCoordinator
+                                .onReorderStart,
                             onReorder:
                                 (
                                   partition, {
@@ -1811,7 +1647,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                                   required oldIndex,
                                   required newIndex,
                                 }) => unawaited(
-                                  _handlePartitionReorder(
+                                  _layoutController.handlePartitionReorder(
                                     partition,
                                     isPinned: isPinned,
                                     oldIndex: oldIndex,
@@ -2044,14 +1880,22 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       partitionLength: partitionLength,
       canMoveEarlier: canEdit && canMoveEarlier,
       canMoveLater: canEdit && canMoveLater,
-      onTogglePin: canEdit ? () => unawaited(_togglePinWindow(window)) : null,
+      onTogglePin: canEdit
+          ? () => unawaited(_layoutController.togglePinWindow(window))
+          : null,
       onMoveEarlier: canEdit && canMoveEarlier
-          ? () => unawaited(_moveWindowAdjacent(window, delta: -1))
+          ? () => unawaited(
+              _layoutController.moveWindowAdjacent(window, delta: -1),
+            )
           : null,
       onMoveLater: canEdit && canMoveLater
-          ? () => unawaited(_moveWindowAdjacent(window, delta: 1))
+          ? () => unawaited(
+              _layoutController.moveWindowAdjacent(window, delta: 1),
+            )
           : null,
-      onEnterArrange: _canArrangeWindows ? _toggleArrangeMode : null,
+      onEnterArrange: _canArrangeWindows
+          ? _layoutController.toggleArrangeMode
+          : null,
       promoteEligibility: promoteEligibility,
       onPromoteToNativeChat: promoteEligibility.canPromote
           ? () => Navigator.pop(context, TmuxPromoteWindowToAcpAction(window))

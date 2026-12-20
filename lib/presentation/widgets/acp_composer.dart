@@ -2113,73 +2113,43 @@ class _EditingQueuedPromptBanner extends StatelessWidget {
       scheme.primary,
       background: resolveAcpFloatingSurfaceColor(scheme),
     );
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      child: AcpFloatingSurface(
-        surfaceKey: const ValueKey('acp-editing-queued-banner'),
-        child: Padding(
-          padding: const EdgeInsetsDirectional.only(
-            start: AcpCardMetrics.inset,
+    return AcpNoticeBanner(
+      surfaceKey: const ValueKey('acp-editing-queued-banner'),
+      padding: const EdgeInsetsDirectional.only(start: AcpCardMetrics.inset),
+      child: Row(
+        children: [
+          ExcludeSemantics(
+            child: AcpCardLeading(
+              child: Icon(
+                Icons.edit_outlined,
+                size: AcpCardMetrics.leadingExtent,
+                color: accent,
+              ),
+            ),
           ),
-          child: Row(
-            children: [
-              ExcludeSemantics(
-                child: AcpCardLeading(
-                  child: Icon(
-                    Icons.edit_outlined,
-                    size: AcpCardMetrics.leadingExtent,
-                    color: accent,
-                  ),
+          const SizedBox(width: AcpCardMetrics.leadingGap),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                vertical: FluttyTheme.spacingSm,
+              ),
+              child: Text(
+                'Editing queued message',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurface,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(width: AcpCardMetrics.leadingGap),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: FluttyTheme.spacingSm,
-                  ),
-                  child: Text(
-                    'Editing queued message',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurface,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-              IconButton(
-                key: const ValueKey('acp-editing-queued-cancel'),
-                tooltip: 'Cancel edit',
-                padding: const EdgeInsetsDirectional.only(
-                  start:
-                      44 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
-                  end: AcpCardMetrics.inset,
-                ),
-                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: const Size(44, 44),
-                  padding: const EdgeInsetsDirectional.only(
-                    start:
-                        44 -
-                        AcpCardMetrics.disclosureSize -
-                        AcpCardMetrics.inset,
-                    end: AcpCardMetrics.inset,
-                  ),
-                ),
-                icon: Icon(
-                  Icons.close,
-                  size: AcpCardMetrics.disclosureSize,
-                  color: scheme.onSurfaceVariant,
-                ),
-                onPressed: onCancel,
-              ),
-            ],
+            ),
           ),
-        ),
+          AcpNoticeDismissButton(
+            buttonKey: const ValueKey('acp-editing-queued-cancel'),
+            tooltip: 'Cancel edit',
+            onPressed: onCancel,
+          ),
+        ],
       ),
     );
   }

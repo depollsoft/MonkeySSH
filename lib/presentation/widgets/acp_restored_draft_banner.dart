@@ -2,8 +2,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../controllers/acp_composer_controller.dart';
-import 'acp_floating_surface.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
+import 'acp_turn_recovery_banner.dart'
+    show AcpNoticeBanner, AcpNoticeDismissButton;
 
 /// Marks a composer draft that came back from storage, so the user knows it
 /// is still unsent and which attachments did not come back.
@@ -83,100 +84,68 @@ class AcpRestoredDraftBanner extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final detail = _detailParts(notice);
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      child: AcpFloatingSurface(
-        child: Padding(
-          padding: const EdgeInsetsDirectional.only(
-            start: AcpCardMetrics.inset,
-            top: FluttyTheme.spacingXs,
-            bottom: FluttyTheme.spacingXs,
-          ),
-          child: Row(
-            children: [
-              ExcludeSemantics(
-                child: AcpCardLeading(
-                  child: Icon(
-                    Icons.edit_note_rounded,
-                    size: AcpCardMetrics.leadingExtent,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
+    return AcpNoticeBanner(
+      child: Row(
+        children: [
+          ExcludeSemantics(
+            child: AcpCardLeading(
+              child: Icon(
+                Icons.edit_note_rounded,
+                size: AcpCardMetrics.leadingExtent,
+                color: scheme.onSurfaceVariant,
               ),
-              const SizedBox(width: AcpCardMetrics.leadingGap),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: FluttyTheme.spacingXs,
+            ),
+          ),
+          const SizedBox(width: AcpCardMetrics.leadingGap),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                vertical: FluttyTheme.spacingXs,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    headlineFor(notice),
+                    style: FluttyTheme.monoStyle.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
                   ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        headlineFor(notice),
-                        style: FluttyTheme.monoStyle.copyWith(
-                          fontWeight: FontWeight.w600,
-                          color: scheme.onSurface,
-                        ),
+                  if (detail.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text.rich(
+                      TextSpan(
+                        children: [
+                          for (final part in detail)
+                            TextSpan(
+                              text: part.text,
+                              // Names as the attachment strip shows them.
+                              style: part.isName
+                                  ? TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      color: scheme.onSurface,
+                                    )
+                                  : null,
+                            ),
+                        ],
                       ),
-                      if (detail.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text.rich(
-                          TextSpan(
-                            children: [
-                              for (final part in detail)
-                                TextSpan(
-                                  text: part.text,
-                                  // Names as the attachment strip shows them.
-                                  style: part.isName
-                                      ? TextStyle(
-                                          fontWeight: FontWeight.w600,
-                                          color: scheme.onSurface,
-                                        )
-                                      : null,
-                                ),
-                            ],
-                          ),
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
               ),
-              IconButton(
-                tooltip: 'Hide notice',
-                padding: const EdgeInsetsDirectional.only(
-                  start:
-                      48 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
-                  end: AcpCardMetrics.inset,
-                ),
-                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: const Size(48, 48),
-                  padding: const EdgeInsetsDirectional.only(
-                    start:
-                        48 -
-                        AcpCardMetrics.disclosureSize -
-                        AcpCardMetrics.inset,
-                    end: AcpCardMetrics.inset,
-                  ),
-                ),
-                icon: Icon(
-                  Icons.close,
-                  size: AcpCardMetrics.disclosureSize,
-                  color: scheme.onSurfaceVariant,
-                ),
-                onPressed: onDismiss,
-              ),
-            ],
+            ),
           ),
-        ),
+          AcpNoticeDismissButton(
+            tooltip: 'Hide notice',
+            targetSize: 48,
+            onPressed: onDismiss,
+          ),
+        ],
       ),
     );
   }

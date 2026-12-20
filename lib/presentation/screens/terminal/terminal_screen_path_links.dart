@@ -15,7 +15,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       if (detectedPath != null) {
         target = '$_terminalSftpPathPrefix$detectedPath';
       } else {
-        final pendingTarget = _pendingTerminalTargetTap;
+        final pendingTarget = _terminalPointerTapTracker.pendingTarget;
         if (pendingTarget != null &&
             pendingTarget.startsWith(_terminalSftpPathPrefix) &&
             _pathVerifier.isInteractiveTerminalFilePath(
@@ -37,12 +37,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   /// different targets (the listener also looks at neighbouring cells), so the
   /// check does not compare them.
   void _handleTerminalGestureLinkTap(String link) {
-    if (_terminalTargetTapOpenedByPointer) {
-      _terminalTargetTapOpenedByPointer = false;
-      return;
-    }
-    _clearPendingTerminalTargetTap();
-    _handleTerminalLinkTap(link);
+    _terminalPointerTapTracker.handleGestureLinkTap(link);
   }
 
   String? _resolveTerminalExternalLinkAtOffset(
@@ -402,24 +397,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     _syncInlineUnderlinesNotifier();
   }
 
-  void _clearPendingTerminalTargetTap() {
-    _pendingTerminalTargetTap = null;
-    _pendingTerminalTargetTapPointer = null;
-    _pendingTerminalTargetTapDownPosition = null;
-    _pendingTerminalTargetTapDownTimestamp = null;
-  }
-
-  void _clearPendingTerminalDoubleTap() {
-    _pendingTerminalDoubleTapPointer = null;
-    _pendingTerminalDoubleTapDownPosition = null;
-    _pendingTerminalDoubleTapDownTimestamp = null;
-  }
-
-  void _clearLastTerminalTap() {
-    _lastTerminalTapPosition = null;
-    _lastTerminalTapTimestamp = null;
-  }
-
   void _pauseTerminalOutputFollowForTouch(PointerDownEvent event) {
     if (!_isMobilePlatform || event.kind != PointerDeviceKind.touch) {
       return;
@@ -466,64 +443,33 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
 
   void _handleTerminalPointerDown(PointerDownEvent event) {
     _pauseTerminalOutputFollowForTouch(event);
-    _handleTerminalTargetPointerDown(event);
-    _handleTerminalDoubleTapPointerDown(
-      event,
-      allowDoubleTap: _pendingTerminalTargetTap == null,
-    );
-    _handleTerminalMouseTapPointerDown(
-      event,
-      allowTap:
-          _pendingTerminalTargetTap == null &&
-          _terminalDoubleTapConsumedPointer != event.pointer,
-    );
+    _terminalPointerTapTracker.handlePointerDown(event);
   }
 
   // Pointer routing keeps the hit-test path from pointer down, so move, up and
   // cancel can still reach this listener after the terminal was disposed.
   void _handleTerminalPointerMove(PointerMoveEvent event) {
     if (!mounted) return;
-    _handleTerminalTargetPointerMove(event);
-    _handleTerminalDoubleTapPointerMove(event);
-    _handleTerminalMouseTapPointerMove(event);
+    _terminalPointerTapTracker.handlePointerMove(event);
   }
 
   void _handleTerminalPointerUp(PointerUpEvent event) {
     if (!mounted) return;
-    if (!_handleTerminalTargetPointerUp(event)) {
-      _handleTerminalDoubleTapPointerUp(event);
-      _handleTerminalMouseTapPointerUp(event);
-    } else {
-      _clearPendingTerminalMouseTap(event.pointer);
-      _clearLastTerminalTap();
-    }
+    _terminalPointerTapTracker.handlePointerUp(event);
     _resumeTerminalOutputFollowForTouch(event.pointer);
   }
 
   void _handleTerminalPointerCancel(PointerCancelEvent event) {
     if (!mounted) return;
-    if (_pendingTerminalTargetTapPointer == event.pointer) {
-      _clearPendingTerminalTargetTap();
-    }
-    _handleTerminalDoubleTapPointerCancel(event);
-    _clearPendingTerminalMouseTap(event.pointer);
+    _terminalPointerTapTracker.handlePointerCancel(event);
     _resumeTerminalOutputFollowForTouch(event.pointer);
   }
 
-  void _handleTerminalTargetPointerDown(PointerDownEvent event) {
-    _clearPendingTerminalTargetTap();
-    _terminalTargetTapOpenedByPointer = false;
-    final terminalViewState = _terminalViewKey.currentState;
-    if (terminalViewState == null) {
-      _clearHoveredTerminalPathUnderline();
-      return;
-    }
-    final localPosition = terminalViewState.renderTerminal.globalToLocal(
-      event.position,
-    );
-    final offset = terminalViewState.renderTerminal.getCellOffset(
-      localPosition,
-    );
+  String? _resolveTerminalPointerTarget(
+    PointerDownEvent event,
+    CellOffset offset,
+    Offset localPosition,
+  ) {
     final link = event.kind == PointerDeviceKind.touch
         ? _resolveTerminalExternalLinkAtOffset(offset, forgiving: true)
         : null;
@@ -532,219 +478,10 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         : null;
     final target =
         link ?? (path == null ? null : '$_terminalSftpPathPrefix$path');
-    if (target == null) {
-      return;
-    }
     if (link != null) {
       _terminalTextInputController.suppressNextTouchKeyboardRequest();
     }
-    _pendingTerminalTargetTap = target;
-    _pendingTerminalTargetTapPointer = event.pointer;
-    _pendingTerminalTargetTapDownPosition = event.position;
-    _pendingTerminalTargetTapDownTimestamp = event.timeStamp;
-  }
-
-  void _handleTerminalTargetPointerMove(PointerMoveEvent event) {
-    if (_pendingTerminalTargetTapPointer != event.pointer) {
-      return;
-    }
-    final downPosition = _pendingTerminalTargetTapDownPosition;
-    if (downPosition != null &&
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalTargetTap();
-    }
-  }
-
-  bool _handleTerminalTargetPointerUp(PointerUpEvent event) {
-    if (event.kind != PointerDeviceKind.touch) {
-      return false;
-    }
-
-    final pendingTarget = _pendingTerminalTargetTap;
-    final downPosition = _pendingTerminalTargetTapDownPosition;
-    final downTimestamp = _pendingTerminalTargetTapDownTimestamp;
-    if (pendingTarget == null ||
-        _pendingTerminalTargetTapPointer != event.pointer ||
-        downPosition == null ||
-        downTimestamp == null ||
-        event.timeStamp - downTimestamp > kLongPressTimeout ||
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalTargetTap();
-      return pendingTarget != null;
-    }
-
-    _clearPendingTerminalTargetTap();
-    // The recognizer's tap up, if it comes, arrives in this same pointer-up
-    // dispatch; the next pointer down clears the flag in case no frame does.
-    _terminalTargetTapOpenedByPointer = true;
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _terminalTargetTapOpenedByPointer = false,
-    );
-    _handleTerminalLinkTap(pendingTarget);
-    return true;
-  }
-
-  void _handleTerminalMouseTapPointerDown(
-    PointerDownEvent event, {
-    required bool allowTap,
-  }) {
-    _clearPendingTerminalMouseTap();
-    final terminalViewState = _terminalViewKey.currentState;
-    // A terminal that takes the tap itself (desktop) would see it twice.
-    if (!allowTap ||
-        event.buttons != kPrimaryButton ||
-        terminalViewState == null ||
-        !terminalViewState.leavesTapToParent(event.kind) ||
-        !((event.kind == PointerDeviceKind.touch &&
-                terminalViewState.shouldSendTerminalTapPointerInput) ||
-            terminalViewState.canMoveTerminalPromptCursor)) {
-      return;
-    }
-
-    _pendingTerminalMouseTapPointer = event.pointer;
-    _pendingTerminalMouseTapDownPosition = event.position;
-    _pendingTerminalMouseTapDownTimestamp = event.timeStamp;
-    _pendingTerminalMouseTapHadSelection =
-        _isNativeSelectionMode || _hasActiveSystemSelection;
-  }
-
-  void _handleTerminalMouseTapPointerMove(PointerMoveEvent event) {
-    if (_pendingTerminalMouseTapPointer != event.pointer) {
-      return;
-    }
-    final downPosition = _pendingTerminalMouseTapDownPosition;
-    if (downPosition != null &&
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalMouseTap(event.pointer);
-    }
-  }
-
-  void _handleTerminalMouseTapPointerUp(PointerUpEvent event) {
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _clearPendingTerminalMouseTap(event.pointer);
-      return;
-    }
-
-    final downPosition = _pendingTerminalMouseTapDownPosition;
-    final downTimestamp = _pendingTerminalMouseTapDownTimestamp;
-    if (_pendingTerminalMouseTapPointer != event.pointer ||
-        downPosition == null ||
-        downTimestamp == null ||
-        event.timeStamp - downTimestamp > kLongPressTimeout ||
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalMouseTap(event.pointer);
-      return;
-    }
-
-    final hadSelection = _pendingTerminalMouseTapHadSelection;
-    _clearPendingTerminalMouseTap(event.pointer);
-    final terminalViewState = _terminalViewKey.currentState;
-    if (terminalViewState == null) {
-      return;
-    }
-    // The system selection owns mouse clicks, so only a touch tap is a click
-    // for mouse tracking.
-    if (event.kind == PointerDeviceKind.touch &&
-        terminalViewState.sendTerminalPrimaryTap(event.position)) {
-      // A clicked TUI such as Claude Code moves its own cursor, so the IME's
-      // copy of the text before the cursor no longer applies; later edits and
-      // suggestions would otherwise replace the wrong characters.
-      _terminalTextInputController.resetImeForExternalCursorMove();
-    } else if (!hadSelection) {
-      // Without mouse tracking, a tap on a shell prompt's input moves the
-      // shell's cursor there when the prompt asked for it (OSC 133). The view
-      // resets the IME for it, as for a click.
-      terminalViewState.moveTerminalPromptCursor(event.position);
-    }
-  }
-
-  void _clearPendingTerminalMouseTap([int? pointer]) {
-    if (pointer != null && _pendingTerminalMouseTapPointer != pointer) {
-      return;
-    }
-    _pendingTerminalMouseTapPointer = null;
-    _pendingTerminalMouseTapDownPosition = null;
-    _pendingTerminalMouseTapDownTimestamp = null;
-    _pendingTerminalMouseTapHadSelection = false;
-  }
-
-  void _handleTerminalDoubleTapPointerDown(
-    PointerDownEvent event, {
-    required bool allowDoubleTap,
-  }) {
-    if (event.kind != PointerDeviceKind.touch || !allowDoubleTap) {
-      _clearPendingTerminalDoubleTap();
-      return;
-    }
-
-    final lastTapPosition = _lastTerminalTapPosition;
-    final lastTapTimestamp = _lastTerminalTapTimestamp;
-    final isDoubleTap =
-        lastTapPosition != null &&
-        lastTapTimestamp != null &&
-        event.timeStamp - lastTapTimestamp <= kDoubleTapTimeout &&
-        (event.position - lastTapPosition).distance <= kDoubleTapSlop;
-
-    if (isDoubleTap) {
-      // Let SelectionArea handle text selection without also forwarding the
-      // second tap as terminal mouse input.
-      _terminalDoubleTapConsumedPointer = event.pointer;
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-      return;
-    }
-
-    _pendingTerminalDoubleTapPointer = event.pointer;
-    _pendingTerminalDoubleTapDownPosition = event.position;
-    _pendingTerminalDoubleTapDownTimestamp = event.timeStamp;
-  }
-
-  void _handleTerminalDoubleTapPointerMove(PointerMoveEvent event) {
-    if (_pendingTerminalDoubleTapPointer != event.pointer) {
-      return;
-    }
-    final downPosition = _pendingTerminalDoubleTapDownPosition;
-    if (downPosition != null &&
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-    }
-  }
-
-  void _handleTerminalDoubleTapPointerUp(PointerUpEvent event) {
-    if (event.kind != PointerDeviceKind.touch) {
-      return;
-    }
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _terminalDoubleTapConsumedPointer = null;
-      _clearPendingTerminalDoubleTap();
-      return;
-    }
-
-    final downPosition = _pendingTerminalDoubleTapDownPosition;
-    final downTimestamp = _pendingTerminalDoubleTapDownTimestamp;
-    if (_pendingTerminalDoubleTapPointer != event.pointer ||
-        downPosition == null ||
-        downTimestamp == null ||
-        event.timeStamp - downTimestamp > kLongPressTimeout ||
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-      return;
-    }
-
-    _lastTerminalTapPosition = event.position;
-    _lastTerminalTapTimestamp = event.timeStamp;
-    _clearPendingTerminalDoubleTap();
-  }
-
-  void _handleTerminalDoubleTapPointerCancel(PointerCancelEvent event) {
-    if (_pendingTerminalDoubleTapPointer == event.pointer) {
-      _clearPendingTerminalDoubleTap();
-    }
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _terminalDoubleTapConsumedPointer = null;
-    }
+    return target;
   }
 
   String? _resolveTerminalPointerPath(

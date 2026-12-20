@@ -151,6 +151,7 @@ import '../widgets/keyboard_toolbar.dart';
 import '../widgets/monkey_terminal_view.dart';
 import '../widgets/monkeymux_offer_sheet.dart';
 import '../widgets/monkeymux_recovery_dialog.dart';
+import '../widgets/mux_window_layout_controller.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
@@ -165,6 +166,7 @@ import '../widgets/terminal_overflow_submenu_button.dart';
 import '../widgets/terminal_overlay_focus.dart';
 import '../widgets/terminal_paste_upload_strip.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
+import '../widgets/terminal_pointer_tap_tracker.dart';
 import '../widgets/terminal_port_forwards_sheet.dart';
 import '../widgets/terminal_prompt_tail.dart' show scanPromptTail;
 import '../widgets/terminal_scrollback_export.dart';
@@ -1196,25 +1198,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     },
     showMessage: _showTerminalLinkMessage,
   );
-  String? _pendingTerminalTargetTap;
-  int? _pendingTerminalTargetTapPointer;
-  Offset? _pendingTerminalTargetTapDownPosition;
-  Duration? _pendingTerminalTargetTapDownTimestamp;
-  bool _terminalTargetTapOpenedByPointer = false;
+  late final _terminalPointerTapTracker = TerminalPointerTapTracker(
+    terminalViewKey: _terminalViewKey,
+    textInputController: _terminalTextInputController,
+    hasActiveSelection: () =>
+        _isNativeSelectionMode || _hasActiveSystemSelection,
+    resolveTarget: _resolveTerminalPointerTarget,
+    onOpenTarget: _handleTerminalLinkTap,
+    onMissingTerminalView: _clearHoveredTerminalPathUnderline,
+  );
   final Set<_TerminalExclusiveAction> _exclusiveTerminalActions =
       <_TerminalExclusiveAction>{};
-  int? _pendingTerminalDoubleTapPointer;
-  Offset? _pendingTerminalDoubleTapDownPosition;
-  Duration? _pendingTerminalDoubleTapDownTimestamp;
-  int? _terminalDoubleTapConsumedPointer;
-  Offset? _lastTerminalTapPosition;
-  Duration? _lastTerminalTapTimestamp;
-  int? _pendingTerminalMouseTapPointer;
-  Offset? _pendingTerminalMouseTapDownPosition;
-  Duration? _pendingTerminalMouseTapDownTimestamp;
-  // A selection the tap found, which the tap dismisses rather than moving the
-  // shell's cursor in its prompt.
-  bool _pendingTerminalMouseTapHadSelection = false;
   final Set<int> _terminalOutputPauseTouchPointers = <int>{};
   TerminalTextUnderline? _hoveredTerminalPathUnderline;
   List<({String path, TerminalTextUnderline underline, Rect touchRect})>

@@ -60,75 +60,148 @@ class AcpTurnRecoveryBanner extends StatelessWidget {
       ),
     };
     final editLabel = plural ? 'Edit prompts' : 'Edit prompt';
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      child: AcpFloatingSurface(
-        surfaceKey: const ValueKey('acp-turn-recovery-banner'),
-        child: Padding(
-          padding: const EdgeInsetsDirectional.only(
-            start: AcpCardMetrics.inset,
-            top: FluttyTheme.spacingXs,
-            bottom: FluttyTheme.spacingXs,
+    return AcpNoticeBanner(
+      surfaceKey: const ValueKey('acp-turn-recovery-banner'),
+      child: AcpNoticeLayout(
+        icon: Icon(icon, size: AcpCardMetrics.leadingExtent, color: iconColor),
+        message: Text(
+          message,
+          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface),
+        ),
+        actionLabels: [editLabel],
+        actions: [
+          AcpNoticeActionButton(
+            buttonKey: const ValueKey('acp-turn-recovery-edit'),
+            label: editLabel,
+            onPressed: onEdit,
           ),
-          child: AcpNoticeLayout(
-            icon: Icon(
-              icon,
-              size: AcpCardMetrics.leadingExtent,
-              color: iconColor,
-            ),
-            message: Text(
-              message,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurface,
-              ),
-            ),
-            actionLabels: [editLabel],
-            actions: [
-              TextButton(
-                key: const ValueKey('acp-turn-recovery-edit'),
-                // The accent on this raised surface falls short of AA in the
-                // dark theme; weight carries the emphasis instead.
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(44, 44),
-                  foregroundColor: scheme.onSurface,
-                  textStyle: theme.textTheme.labelLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                onPressed: onEdit,
-                child: Text(editLabel),
-              ),
-              IconButton(
-                tooltip: 'Dismiss',
-                padding: const EdgeInsetsDirectional.only(
-                  start:
-                      44 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
-                  end: AcpCardMetrics.inset,
-                ),
-                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: const Size(44, 44),
-                  padding: const EdgeInsetsDirectional.only(
-                    start:
-                        44 -
-                        AcpCardMetrics.disclosureSize -
-                        AcpCardMetrics.inset,
-                    end: AcpCardMetrics.inset,
-                  ),
-                ),
-                icon: Icon(
-                  Icons.close,
-                  size: AcpCardMetrics.disclosureSize,
-                  color: scheme.onSurfaceVariant,
-                ),
-                onPressed: onDismiss,
-              ),
-            ],
-          ),
+          AcpNoticeDismissButton(onPressed: onDismiss),
+        ],
+      ),
+    );
+  }
+}
+
+/// Shared floating live-region shell for composer notices.
+class AcpNoticeBanner extends StatelessWidget {
+  /// Creates a composer notice shell.
+  const AcpNoticeBanner({
+    required this.child,
+    this.surfaceKey,
+    this.padding = const EdgeInsetsDirectional.only(
+      start: AcpCardMetrics.inset,
+      top: FluttyTheme.spacingXs,
+      bottom: FluttyTheme.spacingXs,
+    ),
+    super.key,
+  });
+
+  /// Optional key forwarded to [AcpFloatingSurface.surfaceKey].
+  final Key? surfaceKey;
+
+  /// Padding applied inside the floating surface.
+  final EdgeInsetsGeometry padding;
+
+  /// The notice content inside the surface.
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    liveRegion: true,
+    child: AcpFloatingSurface(
+      surfaceKey: surfaceKey,
+      child: Padding(padding: padding, child: child),
+    ),
+  );
+}
+
+/// Primary text action button for composer notices.
+class AcpNoticeActionButton extends StatelessWidget {
+  /// Creates a notice action button.
+  const AcpNoticeActionButton({
+    required this.label,
+    required this.onPressed,
+    this.buttonKey,
+    super.key,
+  });
+
+  /// Optional key forwarded to the underlying [TextButton].
+  final Key? buttonKey;
+
+  /// The button label.
+  final String label;
+
+  /// Called when the button is tapped, or `null` when disabled.
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return TextButton(
+      key: buttonKey,
+      // The accent on this raised surface falls short of AA in the dark theme;
+      // weight carries the emphasis instead.
+      style: TextButton.styleFrom(
+        minimumSize: const Size(44, 44),
+        foregroundColor: theme.colorScheme.onSurface,
+        textStyle: theme.textTheme.labelLarge?.copyWith(
+          fontWeight: FontWeight.w700,
         ),
       ),
+      onPressed: onPressed,
+      child: Text(label),
+    );
+  }
+}
+
+/// Close/dismiss icon button aligned to a composer notice's trailing inset.
+class AcpNoticeDismissButton extends StatelessWidget {
+  /// Creates a notice dismiss button.
+  const AcpNoticeDismissButton({
+    required this.onPressed,
+    this.tooltip = 'Dismiss',
+    this.targetSize = 44,
+    this.buttonKey,
+    super.key,
+  });
+
+  /// Optional key forwarded to the underlying [IconButton].
+  final Key? buttonKey;
+
+  /// Tooltip shown on long-press or hover.
+  final String tooltip;
+
+  /// Square hit-target extent in logical pixels (44 pt by default, or 48 pt
+  /// where full Material touch targets are required).
+  final double targetSize;
+
+  /// Called when the button is tapped, or `null` when disabled.
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final padding = EdgeInsetsDirectional.only(
+      start: targetSize - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
+      end: AcpCardMetrics.inset,
+    );
+    return IconButton(
+      key: buttonKey,
+      tooltip: tooltip,
+      padding: padding,
+      constraints: BoxConstraints(minWidth: targetSize, minHeight: targetSize),
+      style: IconButton.styleFrom(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: Size(targetSize, targetSize),
+        padding: padding,
+      ),
+      icon: Icon(
+        Icons.close,
+        size: AcpCardMetrics.disclosureSize,
+        color: scheme.onSurfaceVariant,
+      ),
+      onPressed: onPressed,
     );
   }
 }

@@ -2,9 +2,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/agent_outdated_restart.dart';
-import 'acp_floating_surface.dart';
 import 'acp_tool_chrome.dart' show AcpCardMetrics;
-import 'acp_turn_recovery_banner.dart' show AcpNoticeLayout;
+import 'acp_turn_recovery_banner.dart'
+    show
+        AcpNoticeActionButton,
+        AcpNoticeBanner,
+        AcpNoticeDismissButton,
+        AcpNoticeLayout;
 
 /// Gentle, dismissible inline notice offering to restart an idle, resumable
 /// agent window so it runs the newer version installed on the host.
@@ -77,64 +81,23 @@ class AgentOutdatedRestartBanner extends StatelessWidget {
             color: scheme.onSurfaceVariant,
           );
 
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      child: AcpFloatingSurface(
-        surfaceKey: const ValueKey('agent-outdated-restart-banner'),
-        child: Padding(
-          padding: const EdgeInsetsDirectional.only(
-            start: AcpCardMetrics.inset,
-            top: FluttyTheme.spacingXs,
-            bottom: FluttyTheme.spacingXs,
+    return AcpNoticeBanner(
+      surfaceKey: const ValueKey('agent-outdated-restart-banner'),
+      child: AcpNoticeLayout(
+        icon: icon,
+        message: message,
+        actionLabels: const ['Restart'],
+        actions: [
+          AcpNoticeActionButton(
+            buttonKey: const ValueKey('agent-outdated-restart-action'),
+            label: 'Restart',
+            onPressed: restarting ? null : onRestart,
           ),
-          child: AcpNoticeLayout(
-            icon: icon,
-            message: message,
-            actionLabels: const ['Restart'],
-            actions: [
-              TextButton(
-                key: const ValueKey('agent-outdated-restart-action'),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(44, 44),
-                  foregroundColor: scheme.onSurface,
-                  textStyle: theme.textTheme.labelLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                onPressed: restarting ? null : onRestart,
-                child: const Text('Restart'),
-              ),
-              IconButton(
-                key: const ValueKey('agent-outdated-restart-dismiss'),
-                tooltip: 'Dismiss',
-                padding: const EdgeInsetsDirectional.only(
-                  start:
-                      44 - AcpCardMetrics.disclosureSize - AcpCardMetrics.inset,
-                  end: AcpCardMetrics.inset,
-                ),
-                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: const Size(44, 44),
-                  padding: const EdgeInsetsDirectional.only(
-                    start:
-                        44 -
-                        AcpCardMetrics.disclosureSize -
-                        AcpCardMetrics.inset,
-                    end: AcpCardMetrics.inset,
-                  ),
-                ),
-                icon: Icon(
-                  Icons.close,
-                  size: AcpCardMetrics.disclosureSize,
-                  color: scheme.onSurfaceVariant,
-                ),
-                onPressed: restarting ? null : onDismiss,
-              ),
-            ],
+          AcpNoticeDismissButton(
+            buttonKey: const ValueKey('agent-outdated-restart-dismiss'),
+            onPressed: restarting ? null : onDismiss,
           ),
-        ),
+        ],
       ),
     );
   }

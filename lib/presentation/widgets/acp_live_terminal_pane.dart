@@ -88,6 +88,58 @@ final class AcpTerminalExitBadge {
   final bool failed;
 }
 
+/// Compact pill rendering an [AcpTerminalExitBadge] in terminal headers.
+class AcpTerminalExitPill extends StatelessWidget {
+  /// Creates an exit status pill.
+  const AcpTerminalExitPill({
+    required this.exit,
+    required this.color,
+    required this.scheme,
+    super.key,
+  });
+
+  /// Exit metadata to display.
+  final AcpTerminalExitBadge exit;
+
+  /// Foreground color for the icon and label.
+  final Color color;
+
+  /// Active color scheme used for error tinting.
+  final ColorScheme scheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final surfaces = AcpToolSurfaces.of(context);
+    final mono = AcpChatTypography.monoStyleOf(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: exit.failed
+            ? scheme.error.withValues(alpha: 0.14)
+            : surfaces.pillBackground,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(exit.icon, size: 12, color: color),
+            const SizedBox(width: 3),
+            Text(
+              exit.label,
+              style: mono.copyWith(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// Reusable, ANSI-aware, tail-following terminal viewport shared by client-run
 /// ACP terminals and agent-run shell tool calls.
 ///
@@ -444,7 +496,11 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                   ),
                   if (exit != null) ...[
                     const SizedBox(width: FluttyTheme.spacingSm),
-                    _ExitPill(exit: exit, color: exitColor, scheme: scheme),
+                    AcpTerminalExitPill(
+                      exit: exit,
+                      color: exitColor,
+                      scheme: scheme,
+                    ),
                   ],
                   if (canCopy)
                     _CopyIconButton(copied: _copied, onTap: _copyText),
@@ -609,50 +665,6 @@ class _TerminalTextBlock extends StatelessWidget {
       return SelectableText(plainText, style: style);
     }
     return SelectableText.rich(TextSpan(style: style, children: spans));
-  }
-}
-
-class _ExitPill extends StatelessWidget {
-  const _ExitPill({
-    required this.exit,
-    required this.color,
-    required this.scheme,
-  });
-
-  final AcpTerminalExitBadge exit;
-  final Color color;
-  final ColorScheme scheme;
-
-  @override
-  Widget build(BuildContext context) {
-    final surfaces = AcpToolSurfaces.of(context);
-    final mono = AcpChatTypography.monoStyleOf(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: exit.failed
-            ? scheme.error.withValues(alpha: 0.14)
-            : surfaces.pillBackground,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(exit.icon, size: 12, color: color),
-            const SizedBox(width: 3),
-            Text(
-              exit.label,
-              style: mono.copyWith(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                color: color,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 }
 

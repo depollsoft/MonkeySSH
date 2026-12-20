@@ -1170,6 +1170,126 @@ class AcpUserPromptView extends StatelessWidget {
   }
 }
 
+class _LargeUserTextChrome extends StatelessWidget {
+  const _LargeUserTextChrome({
+    required this.toggleKey,
+    required this.expanded,
+    required this.semanticsLabel,
+    required this.semanticsHint,
+    required this.onToggle,
+    required this.child,
+    this.focusNode,
+  });
+
+  final Key toggleKey;
+  final FocusNode? focusNode;
+  final bool expanded;
+  final String semanticsLabel;
+  final String semanticsHint;
+  final VoidCallback onToggle;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final borderRadius = BorderRadius.circular(FluttyTheme.radiusSm);
+    return Semantics(
+      container: true,
+      button: true,
+      expanded: expanded,
+      label: semanticsLabel,
+      hint: semanticsHint,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerLow,
+          borderRadius: borderRadius,
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: ClipRRect(
+          borderRadius: borderRadius,
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: toggleKey,
+              focusNode: focusNode,
+              onTap: onToggle,
+              child: child,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LargeUserTextHeaderRow extends StatelessWidget {
+  const _LargeUserTextHeaderRow({
+    required this.metaLabel,
+    required this.metaColor,
+    required this.copyKey,
+    required this.onCopy,
+    required this.trailing,
+  });
+
+  final String metaLabel;
+  final Color metaColor;
+  final Key copyKey;
+  final VoidCallback onCopy;
+  final Widget trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final borderRadius = BorderRadius.circular(FluttyTheme.radiusSm);
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+      child: Row(
+        children: [
+          const SizedBox(width: 10),
+          Icon(Icons.notes_rounded, size: 16, color: scheme.onSurfaceVariant),
+          const SizedBox(width: FluttyTheme.spacingSm),
+          Expanded(
+            child: Text(
+              metaLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AcpChatTypography.monoStyleOf(context).copyWith(
+                fontSize: 12,
+                color: metaColor,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          Tooltip(
+            message: 'Copy text',
+            child: InkWell(
+              key: copyKey,
+              onTap: onCopy,
+              borderRadius: borderRadius,
+              child: Padding(
+                padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+                child: Icon(
+                  Icons.copy_rounded,
+                  size: 16,
+                  color: scheme.onSurfaceVariant,
+                  semanticLabel: 'Copy text',
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsetsDirectional.only(
+              start: FluttyTheme.spacingXs,
+              end: 10,
+            ),
+            child: trailing,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CollapsedUserTextBlock extends StatelessWidget {
   const _CollapsedUserTextBlock({
     required this.toggleKey,
@@ -1192,115 +1312,45 @@ class _CollapsedUserTextBlock extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final preview = meta.preview;
-    final borderRadius = BorderRadius.circular(FluttyTheme.radiusSm);
-    return Semantics(
-      container: true,
-      button: true,
+    return _LargeUserTextChrome(
+      toggleKey: toggleKey,
+      focusNode: focusNode,
       expanded: false,
-      label: 'Collapsed text, ${meta.metaLabel}',
-      hint: 'Show full text',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerLow,
-          borderRadius: borderRadius,
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        child: ClipRRect(
-          borderRadius: borderRadius,
-          child: Material(
-            type: MaterialType.transparency,
-            child: InkWell(
-              key: toggleKey,
-              focusNode: focusNode,
-              onTap: onExpand,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(
-                      minHeight: kMinInteractiveDimension,
-                    ),
-                    child: Row(
-                      children: [
-                        const SizedBox(width: 10),
-                        Icon(
-                          Icons.notes_rounded,
-                          size: 16,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: FluttyTheme.spacingSm),
-                        Expanded(
-                          child: Text(
-                            meta.metaLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: AcpChatTypography.monoStyleOf(context)
-                                .copyWith(
-                                  fontSize: 12,
-                                  color: scheme.onSurface,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                          ),
-                        ),
-                        Tooltip(
-                          message: 'Copy text',
-                          child: InkWell(
-                            key: copyKey,
-                            onTap: onCopy,
-                            borderRadius: borderRadius,
-                            child: Padding(
-                              padding: const EdgeInsets.all(
-                                FluttyTheme.spacingMd,
-                              ),
-                              child: Icon(
-                                Icons.copy_rounded,
-                                size: 16,
-                                color: scheme.onSurfaceVariant,
-                                semanticLabel: 'Copy text',
-                              ),
-                            ),
-                          ),
-                        ),
-                        Padding(
-                          padding: const EdgeInsetsDirectional.only(
-                            start: FluttyTheme.spacingXs,
-                            end: 10,
-                          ),
-                          child: Icon(
-                            Icons.expand_more_rounded,
-                            size: 18,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (preview.isNotEmpty) ...[
-                    Divider(
-                      height: 1,
-                      thickness: 1,
-                      color: scheme.outlineVariant,
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
-                      child: Text(
-                        preview,
-                        maxLines: 4,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                          fontSize: 13.5,
-                          height: 1.45,
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+      semanticsLabel: 'Collapsed text, ${meta.metaLabel}',
+      semanticsHint: 'Show full text',
+      onToggle: onExpand,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _LargeUserTextHeaderRow(
+            metaLabel: meta.metaLabel,
+            metaColor: scheme.onSurface,
+            copyKey: copyKey,
+            onCopy: onCopy,
+            trailing: Icon(
+              Icons.expand_more_rounded,
+              size: 18,
+              color: scheme.onSurfaceVariant,
             ),
           ),
-        ),
+          if (preview.isNotEmpty) ...[
+            Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+              child: Text(
+                preview,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontSize: 13.5,
+                  height: 1.45,
+                ),
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -1326,127 +1376,59 @@ class _ExpandedUserTextHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final mono = AcpChatTypography.monoStyleOf(context);
-    final borderRadius = BorderRadius.circular(FluttyTheme.radiusSm);
-    final labelStyle = mono.copyWith(
+    final labelStyle = AcpChatTypography.monoStyleOf(context).copyWith(
       fontSize: 11.5,
       color: scheme.onSurfaceVariant,
       fontWeight: FontWeight.w500,
     );
-    return Semantics(
-      container: true,
-      button: true,
+    return _LargeUserTextChrome(
+      toggleKey: toggleKey,
+      focusNode: focusNode,
       expanded: true,
-      label: 'Expanded text, ${meta.metaLabel}',
-      hint: 'Show less',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerLow,
-          borderRadius: borderRadius,
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        child: ClipRRect(
-          borderRadius: borderRadius,
-          child: Material(
-            type: MaterialType.transparency,
-            child: InkWell(
-              key: toggleKey,
-              focusNode: focusNode,
-              onTap: onCollapse,
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final labelPainter = TextPainter(
-                    text: TextSpan(text: 'Show less', style: labelStyle),
-                    textDirection: Directionality.of(context),
-                    textScaler: MediaQuery.textScalerOf(context),
-                    maxLines: 1,
-                  )..layout();
-                  final labelWidth = labelPainter.width;
-                  labelPainter.dispose();
-                  // Fixed chrome without label: leading inset, icon, gap,
-                  // 48px copy target, chevron, and trailing insets.
-                  const fixedWidth =
-                      10 + 16 + 8 + kMinInteractiveDimension + 4 + 18 + 10;
-                  const minMetaWidth = 56.0;
-                  final showCollapseLabel =
-                      !constraints.maxWidth.isFinite ||
-                      constraints.maxWidth >=
-                          fixedWidth + labelWidth + 6 + minMetaWidth;
-                  return ConstrainedBox(
-                    constraints: const BoxConstraints(
-                      minHeight: kMinInteractiveDimension,
-                    ),
-                    child: Row(
-                      children: [
-                        const SizedBox(width: 10),
-                        Icon(
-                          Icons.notes_rounded,
-                          size: 16,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: FluttyTheme.spacingSm),
-                        Expanded(
-                          child: Text(
-                            meta.metaLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: mono.copyWith(
-                              fontSize: 12,
-                              color: scheme.onSurfaceVariant,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                        Tooltip(
-                          message: 'Copy text',
-                          child: InkWell(
-                            key: copyKey,
-                            onTap: onCopy,
-                            borderRadius: borderRadius,
-                            child: Padding(
-                              padding: const EdgeInsets.all(
-                                FluttyTheme.spacingMd,
-                              ),
-                              child: Icon(
-                                Icons.copy_rounded,
-                                size: 16,
-                                color: scheme.onSurfaceVariant,
-                                semanticLabel: 'Copy text',
-                              ),
-                            ),
-                          ),
-                        ),
-                        Padding(
-                          padding: const EdgeInsetsDirectional.only(
-                            start: FluttyTheme.spacingXs,
-                            end: 10,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (showCollapseLabel) ...[
-                                Text('Show less', style: labelStyle),
-                                const SizedBox(width: 2),
-                              ],
-                              Icon(
-                                Icons.expand_less_rounded,
-                                size: 18,
-                                color: scheme.onSurfaceVariant,
-                                semanticLabel: showCollapseLabel
-                                    ? null
-                                    : 'Show less',
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
+      semanticsLabel: 'Expanded text, ${meta.metaLabel}',
+      semanticsHint: 'Show less',
+      onToggle: onCollapse,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final labelPainter = TextPainter(
+            text: TextSpan(text: 'Show less', style: labelStyle),
+            textDirection: Directionality.of(context),
+            textScaler: MediaQuery.textScalerOf(context),
+            maxLines: 1,
+          )..layout();
+          final labelWidth = labelPainter.width;
+          labelPainter.dispose();
+          // Fixed chrome without label: leading inset, icon, gap,
+          // 48px copy target, chevron, and trailing insets.
+          const fixedWidth =
+              10 + 16 + 8 + kMinInteractiveDimension + 4 + 18 + 10;
+          const minMetaWidth = 56.0;
+          final showCollapseLabel =
+              !constraints.maxWidth.isFinite ||
+              constraints.maxWidth >=
+                  fixedWidth + labelWidth + 6 + minMetaWidth;
+          return _LargeUserTextHeaderRow(
+            metaLabel: meta.metaLabel,
+            metaColor: scheme.onSurfaceVariant,
+            copyKey: copyKey,
+            onCopy: onCopy,
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (showCollapseLabel) ...[
+                  Text('Show less', style: labelStyle),
+                  const SizedBox(width: 2),
+                ],
+                Icon(
+                  Icons.expand_less_rounded,
+                  size: 18,
+                  color: scheme.onSurfaceVariant,
+                  semanticLabel: showCollapseLabel ? null : 'Show less',
+                ),
+              ],
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
