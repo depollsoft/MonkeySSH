@@ -2,30 +2,41 @@
 
 ## Pair devices
 
-Nearby sync is an opt-in MonkeySSH Pro feature on iOS and Android. It needs
+Nearby sync is an opt-in MonkeySSH Pro feature on macOS, iOS and Android. It needs
 no SSH host, MonkeySSH account, or cloud service. Each paired device keeps a
 copy of your library. A phone can carry an edit from a tablet to a third device
 even if those two devices are never open together.
 
 1. On each device with important data, use **Settings → Import & Export →
    Export app data** to save an encrypted backup. Keep its passphrase separately.
-2. Connect both devices to the same Wi-Fi and leave MonkeySSH open and unlocked.
-   In **Settings → Import & Export → Nearby sync**, choose **Start group** on
-   one device. Allow local network access if prompted.
-3. On the second device choose **Scan code**. Scan the first device's QR code
-   directly from MonkeySSH and confirm you trust the group. To add another
+2. Connect both devices to the same local network over Wi-Fi or Ethernet.
+   Keep MonkeySSH active and unlocked. In **Settings → Import & Export**,
+   choose **Nearby sync → Start group** on the first device. To add another
    device later, use **Pair another device** on any member.
+3. On the other device, open **Nearby sync** and choose **Scan code**.
+   Scan the QR directly from your own device, then confirm **Join group**.
+   Allow camera and local network access when prompted. On Mac, stop screen
+   sharing and recording before choosing **Show code** or **Use camera**.
 4. Tap **Sync now** to check the connection. A reply means another paired device
    committed an exchange. It only confirms that peer. Check each device if
    you have several.
 
-**Treat the QR code like a private key.** It contains the reusable group secret.
+### Pair without a camera
+
+On the paired device, select **Show text code** below the QR. On the new device
+choose **Enter code** and type the seven groups of eight characters. Spaces
+and capitalization are optional. A checksum catches typing errors before
+**Join group**. Both devices need the text-code option for this method.
+The QR works with existing groups.
+
+**Treat both forms of the code like a private key.** Each contains the reusable group secret.
 Anyone who copies it can join the group and read or change your library when
 reachable. Never scan a code sent to you by someone else. Don't save a screenshot
 or include one in a bug report. Android requests screenshot protection on both the
 QR display and the scanning device. On iOS the app hides both during detected screen recording or
-mirroring, but a still screenshot can capture it. The code also disappears
-when the app moves to the background.
+mirroring, but a still screenshot can capture it. On Mac, screenshots and
+recordings can include pairing information. Losing focus hides the code and
+camera preview. Confirm again to show them after returning to the app.
 
 ## What moves
 
@@ -57,8 +68,11 @@ During foreground use the app also retries every minute. **Sync now** requests
 an exchange with discovered peers. Both checks restart discovery if the
 local IP address changes. If no one replies, keep both apps open,
 check local network permissions, and avoid guest Wi-Fi that isolates devices.
-The first version uses private IPv4 networks with Bonjour or Android network
+Nearby sync uses private IPv4 networks with Bonjour or Android network
 service discovery. Locking the app or putting it in the background stops sync.
+On Mac, keep the MonkeySSH window focused while syncing. If permission was
+denied, check **System Settings → Privacy & Security → Local Network** and
+**Camera**. You can use a text code without granting camera permission.
 
 Different fields on the same item can merge. Rename a host on your phone and
 update its password on a tablet, and both edits survive. If both devices change
@@ -124,7 +138,7 @@ Deletion markers propagate through other members. Merge runs against a fresh
 local read inside a Drift transaction. Unresolved conflicts, missing dependencies and
 unreadable secrets abort the transaction.
 
-Before release, test with physical iOS and Android devices using disposable
+Before release, test with macOS, iOS and Android devices using disposable
 credentials. Check pairing in each direction, denied permissions, background
 and lock during transfer, rejoining after restarting both apps, concurrent
 edit versus delete, and a third device catching up through the second. Restore

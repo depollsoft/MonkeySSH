@@ -30,6 +30,7 @@ import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/nearby_group.dart';
 import 'package:monkeyssh/domain/services/nearby_network.dart';
 import 'package:monkeyssh/domain/services/nearby_sync_controller.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
@@ -2143,6 +2144,134 @@ void main() {
       expect(tile.onTap, isNull);
     });
 
+    testWidgets(
+      'Mac joins by text without a camera, confirms trust and hides the key on focus loss',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final secrets = SecretEncryptionService.forTesting();
+        final repo = NearbySyncRepository(
+          db,
+          HostRepository(db, secrets),
+          KeyRepository(db, secrets),
+          secrets,
+        );
+        final network = _NearbyNetwork();
+        when(network.start).thenAnswer((_) async {});
+        final sync = NearbySyncController(
+          repo,
+          networkFactory:
+              ({
+                required group,
+                required snapshot,
+                required accept,
+                required onReceipt,
+                required onError,
+              }) {
+                when(network.sync).thenAnswer((_) async => onReceipt());
+                return network;
+              },
+        )..setAllowed(allowed: true);
+        addTearDown(sync.dispose);
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          pro: true,
+          nearby: sync,
+          viewport: const Size(990, 710),
+          initialCategory: SettingsCategory.transfer,
+        );
+        Future<void> tap(String label) async {
+          final target = find.text(label);
+          await tester.ensureVisible(target);
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+        }
+
+        await tap('Nearby sync');
+        await tap('Enter code');
+        expect(find.text('Keep your pairing code private'), findsOneWidget);
+        await tap('Enter code');
+        expect(find.byType(MobileScanner), findsNothing);
+        expect(find.text('Enter pairing code'), findsOneWidget);
+        final input = find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField &&
+              widget.decoration?.labelText == 'Private code',
+        );
+        expect(tester.widget<TextField>(input).obscureText, isTrue);
+        await tester.enterText(input, 'incorrect');
+        await tap('Continue');
+        expect(find.text('Check the code and try again.'), findsOneWidget);
+        final code = NearbyGroup.generate();
+        final manual = NearbyGroup(code).manualCode;
+        await tester.enterText(input, manual.toLowerCase());
+        await tap('Continue');
+        expect(sync.enabled, isFalse);
+        expect(find.text('Trust this group?'), findsOneWidget);
+        await tap('Join group');
+        expect(await sync.pairingCode(), code);
+        await tap('Sync now');
+        expect(find.textContaining('Last device reply'), findsOneWidget);
+        await tap('Pair another device');
+        expect(find.bySemanticsLabel('Private pairing code'), findsNothing);
+        await tap('Show code');
+        expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
+        await tap('Show text code');
+        final shown = manual.replaceAll(' ', '\n');
+        expect(find.text(shown), findsOneWidget);
+        expect(find.bySemanticsLabel(shown), findsNothing);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        await tester.pump();
+        expect(find.text(shown), findsNothing);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(shown), findsNothing);
+        await tap('Cancel');
+        await tap('Leave sync group');
+        await tap('Leave group');
+        expect(sync.enabled, isFalse);
+        expect(
+          await SettingsService(db).getString(SettingKeys.nearbySyncKey),
+          isNull,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+      variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    );
+
+    testWidgets('Mac offers camera pairing only after a privacy reminder', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        pro: true,
+        viewport: const Size(480, 400),
+      );
+      await _openCategory(tester, SettingsCategory.transfer);
+      await tester.tap(find.text('Nearby sync'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Scan code'));
+      await tester.tap(find.text('Scan code'));
+      await tester.pumpAndSettle();
+      expect(find.text('Use camera'), findsOneWidget);
+      expect(find.byType(MobileScanner), findsNothing);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(
+        await SettingsService(db).getString(SettingKeys.nearbySyncKey),
+        isNull,
+      );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
     testWidgets('create a group, request a reply, then leave it', (
       tester,
     ) async {
@@ -2194,6 +2323,10 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
       expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
+      await tester.tap(find.text('Show text code'));
+      await tester.pumpAndSettle();
+      final manual = NearbyGroup(await sync.pairingCode()).manualCode;
+      expect(find.text(manual.replaceAll(' ', '\n')), findsOneWidget);
       await tester.tap(find.text('Done'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Sync now'));

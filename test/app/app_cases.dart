@@ -65,7 +65,11 @@ void registerAppTests() {
   group('app', () {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
     tearDown(() => FluttyTheme.debugUseSystemFonts = false);
-    for (final platform in [TargetPlatform.android, TargetPlatform.linux]) {
+    for (final platform in [
+      TargetPlatform.android,
+      TargetPlatform.linux,
+      TargetPlatform.macOS,
+    ]) {
       testWidgets('bridge startup and auth ordering on ${platform.name}', (
         tester,
       ) async {

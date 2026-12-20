@@ -70,7 +70,7 @@ class NearbyNetwork {
   bool _opening = false;
 
   static Future<InternetAddress> _lanAddress() async {
-    // Both Android and iOS expose private cellular addresses too. Never
+    // Mobile devices can expose private cellular addresses too. Never
     // listen on all interfaces or fall back to cellular when Wi-Fi is off.
     final interfaces = await NetworkInterface.list(
       type: InternetAddressType.IPv4,
@@ -84,7 +84,7 @@ class NearbyNetwork {
         if (_private(address)) return address;
       }
     }
-    throw const SocketException('Wi-Fi unavailable');
+    throw const SocketException('Local network unavailable');
   }
 
   BonsoirBroadcast? _broadcast;

@@ -9,7 +9,7 @@ import 'package:cryptography/cryptography.dart';
 
 import 'sync_snapshot.dart';
 
-/// Group secret transferred optically between trusted devices. A fresh
+/// Group secret transferred privately between trusted devices. A fresh
 /// advertisement hides the group identity from passive discovery browsers.
 class NearbyGroup {
   /// Parses the exact QR payload, rejecting passwords and other QR formats.
@@ -31,6 +31,62 @@ class NearbyGroup {
       throw const FormatException('Invalid pairing code');
     }
     return key;
+  }
+
+  // Seven groups of eight RFC 4648 Base32 characters. The three checksum
+  // bytes detect typing mistakes. The code carries the entire 32-byte key.
+  static const _alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+  /// Number of characters to transcribe, excluding separators.
+  static const manualLength = 56;
+
+  /// Human-readable equivalent of the private QR payload.
+  String get manualCode {
+    final bytes = [..._key, ...crypto.sha256.convert(_key).bytes.take(3)];
+    final result = StringBuffer();
+    var bits = 0;
+    var buffer = 0;
+    for (final byte in bytes) {
+      buffer = (buffer << 8) | byte;
+      bits += 8;
+      while (bits >= 5) {
+        bits -= 5;
+        result.write(_alphabet[(buffer >> bits) & 31]);
+      }
+      buffer &= (1 << bits) - 1;
+    }
+    final text = result.toString();
+    return [for (var i = 0; i < manualLength; i += 8) text.substring(i, i + 8)]
+        .join(' ');
+  }
+
+  /// Decodes a typed code to the same canonical payload used by the scanner.
+  /// Invalid input is never included in a diagnostic or error.
+  static String? decodeManualCode(String input) {
+    if (input.length > 128) return null;
+    final text = input.replaceAll(RegExp(r'[\s-]'), '');
+    if (text.length != manualLength ||
+        !RegExp(r'^[A-Za-z2-7]+$').hasMatch(text)) {
+      return null;
+    }
+    final bytes = <int>[];
+    var buffer = 0;
+    var bits = 0;
+    for (final unit in text.toUpperCase().split('')) {
+      buffer = (buffer << 5) | _alphabet.indexOf(unit);
+      bits += 5;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes.add(buffer >> bits);
+        buffer &= (1 << bits) - 1;
+      }
+    }
+    final key = bytes.sublist(0, 32);
+    final check = crypto.sha256.convert(key).bytes;
+    for (var i = 0; i < 3; i++) {
+      if (check[i] != bytes[32 + i]) return null;
+    }
+    return '$_prefix${base64Url.encode(key)}';
   }
 
   String _advert(String nonce) {

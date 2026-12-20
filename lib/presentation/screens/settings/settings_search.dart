@@ -367,10 +367,20 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       const SettingsSearchEntry(
         target: SettingsControl.nearbySync,
         title: 'Nearby sync',
-        subtitle: 'Pair devices and sync over Wi-Fi',
+        subtitle: 'Pair devices and sync over a local network',
         category: SettingsCategory.transfer,
         icon: Icons.devices_rounded,
-        keywords: ['sync now', 'qr', 'pair', 'nearby', 'pro'],
+        keywords: [
+          'sync now',
+          'qr',
+          'pair',
+          'nearby',
+          'text code',
+          'mac',
+          'wi-fi',
+          'ethernet',
+          'pro',
+        ],
       ),
     const SettingsSearchEntry(
       target: SettingsControl.exportData,

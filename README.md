@@ -88,11 +88,12 @@ Core SSH, terminal, SFTP, the agent window mode choice, and one connected native
 
 ## Backup and sync
 
-On iPhone, iPad and Android, open **Settings → Import & Export → Nearby sync**.
-Start a group on one device, then scan its private QR code from your other
-devices. Keep MonkeySSH open on the same Wi-Fi to sync edits automatically or
-tap **Sync now**. Use **Export app data** to keep a separate encrypted recovery
-copy in Files. See [pairing, conflicts and recovery](docs/nearby-sync.md).
+On Mac, iPhone, iPad and Android, open **Settings → Import & Export → Nearby sync**.
+Start a group on one device. On each additional device, choose **Scan code**
+or **Enter code**. For camera-free pairing, choose **Show text code** on
+the device displaying the QR. Keep MonkeySSH active on the same local network
+to sync edits automatically or tap **Sync now**. Use **Export app data** to
+save a separate encrypted recovery copy. See [pairing, conflicts and recovery](docs/nearby-sync.md).
 
 ## Privacy and telemetry
 

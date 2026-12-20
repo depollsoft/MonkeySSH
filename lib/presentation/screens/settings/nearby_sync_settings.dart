@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -43,7 +44,8 @@ class NearbySyncSettings extends ConsumerWidget {
           (_, _, final String error, _) => error,
           (_, _, _, final DateTime time) =>
             'Last device reply at ${TimeOfDay.fromDateTime(time).format(context)}',
-          _ => 'Open MonkeySSH on both devices on the same Wi-Fi.',
+          _ =>
+            'Keep MonkeySSH active on both devices on the same local network.',
         };
         return SettingsGroupCard(
           children: [
@@ -52,7 +54,7 @@ class NearbySyncSettings extends ConsumerWidget {
                 leading: const Icon(Icons.devices_rounded),
                 title: const Text('Nearby sync'),
                 subtitle: const Text(
-                  'Pair your devices to sync over Wi-Fi while both apps are open.',
+                  'Sync over a local network while both apps are active.',
                 ),
                 trailing: hasAccess
                     ? const Icon(Icons.chevron_right_rounded)
@@ -208,18 +210,33 @@ class NearbySyncSettings extends ConsumerWidget {
               builder: (context) => AlertDialog(
                 scrollable: true,
                 title: const Text('Nearby sync'),
-                content: const Text(
-                  'Paired devices automatically share hosts, passwords, private keys, snippets, and forwarding rules while open on the same Wi-Fi. Edits and deletions travel both ways.\n\n'
-                  'Use only your own devices. Save an encrypted backup before pairing.',
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      'Paired devices share hosts, passwords, private keys, snippets, and forwarding rules while active on the same local network. Edits and deletions travel both ways.\n\n'
+                      'Use only your own devices. Save an encrypted backup before pairing.',
+                    ),
+                    const SizedBox(height: 12),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.qr_code_scanner_rounded),
+                      title: const Text('Scan code'),
+                      onTap: () => Navigator.pop(context, _Action.scan),
+                    ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.keyboard_outlined),
+                      title: const Text('Enter code'),
+                      subtitle: const Text('Join without a camera'),
+                      onTap: () => Navigator.pop(context, _Action.enter),
+                    ),
+                  ],
                 ),
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.pop(context),
                     child: const Text('Cancel'),
-                  ),
-                  TextButton(
-                    onPressed: () => Navigator.pop(context, _Action.join),
-                    child: const Text('Scan code'),
                   ),
                   FilledButton(
                     onPressed: () => Navigator.pop(context, _Action.create),
@@ -229,22 +246,28 @@ class NearbySyncSettings extends ConsumerWidget {
               ),
             );
       if (action == null || !context.mounted) return;
-      String? scanned;
-      if (action == _Action.join) {
+      String? joiningCode;
+      if (action != _Action.create) {
         final route = DialogRoute<String>(
           context: context,
-          builder: (_) => _PrivatePairingDialog(sync: sync),
+          builder: (_) => _PrivatePairingDialog(
+            sync: sync,
+            manual: action == _Action.enter,
+          ),
         );
-        scanned = await Navigator.of(context, rootNavigator: true).push(route);
+        joiningCode = await Navigator.of(
+          context,
+          rootNavigator: true,
+        ).push(route);
         await route.completed;
-        if (scanned == null || !context.mounted) return;
+        if (joiningCode == null || !context.mounted) return;
         final confirmed = await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
             scrollable: true,
             title: const Text('Trust this group?'),
             content: const Text(
-              'Only join if you scanned the code directly from MonkeySSH on your own device. Everyone with this code can read and change your saved credentials and private keys.',
+              'Only join if you got the code directly from MonkeySSH on your own device. Everyone with this code can read and change your saved credentials and private keys.',
             ),
             actions: [
               TextButton(
@@ -275,10 +298,10 @@ class NearbySyncSettings extends ConsumerWidget {
       }
       final code = existing
           ? await sync.pairingCode()
-          : scanned ?? NearbyGroup.generate();
+          : joiningCode ?? NearbyGroup.generate();
       if (!context.mounted) return;
       if (!existing) await sync.enroll(code);
-      if (scanned != null || !context.mounted) return;
+      if (joiningCode != null || !context.mounted) return;
       if (!await sync.waitForPairing() || !context.mounted) return;
       final route = DialogRoute<void>(
         context: context,
@@ -294,10 +317,15 @@ class NearbySyncSettings extends ConsumerWidget {
   }
 }
 
-enum _Action { create, join }
+enum _Action { create, scan, enter }
 
 class _PrivatePairingDialog extends StatefulWidget {
-  const _PrivatePairingDialog({required this.sync, this.code});
+  const _PrivatePairingDialog({
+    required this.sync,
+    this.code,
+    this.manual = false,
+  });
+  final bool manual;
   final NearbySyncController sync;
   final String? code;
   @override
@@ -312,6 +340,9 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
   bool _private = false;
   bool _captureChanged = false;
   bool _foreground = true;
+  bool _showText = false;
+  bool _acknowledged = false;
+  final _mac = defaultTargetPlatform == TargetPlatform.macOS;
 
   @override
   void initState() {
@@ -323,11 +354,18 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
             state == AppLifecycleState.detached) {
           _dismiss();
         } else {
-          setState(() => _foreground = state == AppLifecycleState.resumed);
+          setState(() {
+            _foreground = state == AppLifecycleState.resumed;
+            if (!_foreground) _acknowledged = false;
+          });
         }
       },
     );
     widget.sync.addListener(_checkAccess);
+    // AppKit has no reliable window capture exclusion. Require an explicit
+    // acknowledgement on Mac before showing a secret or mounting the camera.
+    // The two mobile runners continue to require their native protection.
+    if (_mac) return;
     _privacy.setMethodCallHandler((call) async {
       if (mounted && call.method == 'canDisplay') {
         _captureChanged = true;
@@ -361,14 +399,19 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
 
   void _dismiss() {
     if (!mounted) return;
-    setState(() => _private = false);
+    setState(() {
+      _private = false;
+      _acknowledged = false;
+    });
     if (ModalRoute.of(context)?.isCurrent == true) Navigator.pop(context);
   }
 
   @override
   void dispose() {
-    _privacy.setMethodCallHandler(null);
-    _privacy.invokeMethod<bool>('protect', false).ignore();
+    if (!_mac) {
+      _privacy.setMethodCallHandler(null);
+      _privacy.invokeMethod<bool>('protect', false).ignore();
+    }
     widget.sync.removeListener(_checkAccess);
     _listener.dispose();
     super.dispose();
@@ -378,13 +421,49 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
   // platform preview until the same protection as the QR is in effect.
   bool get _visible =>
       _foreground &&
-      _private &&
+      (_mac ? _acknowledged : _private) &&
       widget.sync.canPair &&
       widget.sync.enabled == (widget.code != null);
 
   @override
   Widget build(BuildContext context) {
     final code = widget.code;
+    if (_mac && !_visible) {
+      return AlertDialog(
+        scrollable: true,
+        title: const Text('Keep your pairing code private'),
+        content: const Text(
+          'Stop screen sharing and recording before continuing. macOS can capture the code or camera preview. Anyone with the code can access your saved SSH keys.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed:
+                _foreground &&
+                    widget.sync.canPair &&
+                    widget.sync.enabled == (code != null)
+                ? () => setState(() => _acknowledged = true)
+                : null,
+            child: Text(
+              code != null
+                  ? 'Show code'
+                  : widget.manual
+                  ? 'Enter code'
+                  : 'Use camera',
+            ),
+          ),
+        ],
+      );
+    }
+    if (widget.manual) {
+      return _ManualPairingInput(
+        visible: _visible,
+        canAccept: () => mounted && _visible,
+      );
+    }
     if (code == null) {
       return _Scanner(visible: _visible, canAccept: () => mounted && _visible);
     }
@@ -394,22 +473,33 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Text(
-            'On your other device, open Import & Export → Nearby sync → Scan code.',
+          Text(
+            _showText
+                ? 'On your other device, choose Nearby sync → Enter code. Type these seven groups in order.'
+                : 'On your other device, open Import & Export → Nearby sync → Scan code.',
           ),
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 16),
             child: !_foreground || !widget.sync.canPair || !widget.sync.enabled
                 ? const SizedBox.square(dimension: 208)
-                : !_private
+                : !_visible
                 ? const Text(
                     'Pause screen recording or mirroring to show the pairing code.',
                   )
+                : _showText
+                ? _ManualPairingCode(code: code)
                 : PublicKeyQrCode(
                     data: code,
                     semanticLabel: 'Private pairing code',
                     size: 208,
                   ),
+          ),
+          TextButton.icon(
+            onPressed: _visible
+                ? () => setState(() => _showText = !_showText)
+                : null,
+            icon: Icon(_showText ? Icons.qr_code : Icons.keyboard_outlined),
+            label: Text(_showText ? 'Show QR code' : 'Show text code'),
           ),
           const Text(
             'Keep this code private. Anyone with a copy can join this group and access your SSH keys.',
@@ -424,6 +514,105 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
       ],
     );
   }
+}
+
+/// Keep the key out of selection menus, semantics and the clipboard.
+class _ManualPairingCode extends StatelessWidget {
+  const _ManualPairingCode({required this.code});
+  final String code;
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+    child: SelectionContainer.disabled(
+      child: Text(
+        NearbyGroup(code).manualCode.replaceAll(' ', '\n'),
+        textDirection: TextDirection.ltr,
+        style: Theme.of(context).textTheme.titleMedium
+            ?.copyWith(fontFamily: 'monospace', letterSpacing: 2, height: 1.5),
+      ),
+    ),
+  );
+}
+
+class _ManualPairingInput extends StatefulWidget {
+  const _ManualPairingInput({required this.visible, required this.canAccept});
+  final bool visible;
+  final bool Function() canAccept;
+  @override
+  State<_ManualPairingInput> createState() => _ManualPairingInputState();
+}
+
+class _ManualPairingInputState extends State<_ManualPairingInput> {
+  final _controller = TextEditingController();
+  bool _invalid = false;
+
+  void _submit() {
+    if (!widget.canAccept() || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    final code = NearbyGroup.decodeManualCode(_controller.text);
+    if (code == null) {
+      setState(() => _invalid = true);
+      return;
+    }
+    _controller.clear();
+    Navigator.pop(context, code);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: const Text('Enter pairing code'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'On a paired device, choose Pair another device → Show text code. Enter the seven groups here. Spaces and capitalization don’t matter.',
+        ),
+        const SizedBox(height: 16),
+        if (widget.visible)
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            enableIMEPersonalizedLearning: false,
+            autofillHints: null,
+            textInputAction: TextInputAction.done,
+            keyboardType: TextInputType.visiblePassword,
+            textDirection: TextDirection.ltr,
+            onSubmitted: (_) => _submit(),
+            onChanged: (_) => setState(() => _invalid = false),
+            decoration: InputDecoration(
+              labelText: 'Private code',
+              counterText:
+                  '${_controller.text.replaceAll(RegExp(r"[\s-]"), "").length} of ${NearbyGroup.manualLength}',
+              errorText: _invalid ? 'Check the code and try again.' : null,
+            ),
+          )
+        else
+          const Text('Pause screen recording or mirroring to enter the code.'),
+      ],
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(
+        onPressed: widget.visible ? _submit : null,
+        child: const Text('Continue'),
+      ),
+    ],
+  );
 }
 
 class _Scanner extends StatefulWidget {
@@ -457,7 +646,7 @@ class _ScannerState extends State<_Scanner> {
               : MobileScanner(
                   errorBuilder: (_, _) => const Center(
                     child: Text(
-                      'Camera unavailable. Check camera access in Settings.',
+                      'Camera unavailable. Check camera access or go back and choose Enter code.',
                     ),
                   ),
                   onDetect: (capture) {

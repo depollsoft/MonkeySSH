@@ -21,7 +21,9 @@ copies of hosts, passwords, SSH keys and passphrases, snippets, folders, forward
 rules and their change history directly. Each group member can read and change
 those records. MonkeySSH operates no relay or storage for this feature.
 
-The pairing QR code contains the group secret. Protect it like a private key.
+The pairing QR code and its text equivalent contain the same group secret.
+Protect them like a private key. Stop screen sharing and recording before
+pairing on a Mac. The app hides pairing information when the window loses focus.
 Leaving the group deletes the pairing information on that device. Other devices
 keep their copies. If the code is exposed, form a new group on your trusted devices.
 An encrypted backup saved through Files is stored by the destination you choose.

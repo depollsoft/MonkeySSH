@@ -34,8 +34,14 @@
 	<string>$(PRODUCT_NAME) reads the current Wi-Fi network name to decide whether to bypass a host's jump host on trusted networks.</string>
 	<key>NSLocationUsageDescription</key>
 	<string>$(PRODUCT_NAME) reads the current Wi-Fi network name for trusted network rules and provides location to browser pages you explicitly allow.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>$(PRODUCT_NAME) finds paired devices on your local network to sync encrypted hosts, SSH keys, snippets, and forwarding rules.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_monkeyssh._tcp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>$(PRODUCT_NAME) uses the camera for browser pages you explicitly allow.</string>
+	<string>$(PRODUCT_NAME) uses the camera to scan a nearby sync pairing code or for browser pages you explicitly allow.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>$(PRODUCT_NAME) uses the microphone for browser pages you explicitly allow.</string>
 	<key>NSAppTransportSecurity</key>
