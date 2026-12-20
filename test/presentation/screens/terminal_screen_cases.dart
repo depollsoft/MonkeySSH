@@ -15266,7 +15266,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
-      for (final source in ['push', 'local', 'reconnect']) {
+      for (final source in ['push', 'local', 'reconnect', 'cold push']) {
         testWidgets(
           source == 'reconnect'
               ? 'a reconnect to a missing fork does not open a different restored chat'
@@ -15292,9 +15292,12 @@ void registerTerminalScreenTests({required int partIndex}) {
               title: 'Restarted chat',
               cwd: '/work/MonkeySSH',
             );
-            final acpManager = FakeAcpSessionManager(sessions: [restarted])
-              ..reconnectSessionState = restarted
-              ..reconnectSessionResult = AcpSessionLaunchStarted(key);
+            final acpManager =
+                FakeAcpSessionManager(
+                    sessions: [if (source != 'cold push') restarted],
+                  )
+                  ..reconnectSessionState = restarted
+                  ..reconnectSessionResult = AcpSessionLaunchStarted(key);
             addTearDown(acpManager.dispose);
 
             host = _buildHost(
@@ -15354,10 +15357,12 @@ void registerTerminalScreenTests({required int partIndex}) {
               initialTmuxSessionName: 'work',
               initialTmuxWindowIndex: 0,
               initialTmuxWindowId: '@1',
-              initialNativeAcpBridgeId: source == 'push'
+              initialNativeAcpBridgeId: source.endsWith('push')
                   ? retiredBridgeId
                   : null,
-              initialNativeAcpSessionKey: source != 'push' ? retiredKey : null,
+              initialNativeAcpSessionKey: source.endsWith('push')
+                  ? null
+                  : retiredKey,
               tmuxService: tmuxService,
               monkeyMuxService: monkeyMuxService,
               acpSessionManager: acpManager,

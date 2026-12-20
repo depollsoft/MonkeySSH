@@ -8738,7 +8738,25 @@ void registerDomainServicesAcpSessionManagerTests() {
             final gate = heldGate();
             connector.listGate = gate.future;
             fresh.adoptRestoredBridge(next, previousBridgeIds: [old.bridgeId]);
-            final loading = reconnect(fresh, next);
+            for (var i = 1; i < 40; i++) {
+              fresh.adoptRestoredBridge(
+                AcpSessionKey(
+                  host: next.host,
+                  provider: next.provider,
+                  bridgeId: 'bridge-$i-new',
+                  acpSessionId: 'chat-$i',
+                ),
+                previousBridgeIds: ['bridge-$i-old'],
+              );
+            }
+            final loading = fresh.reconnectSession(
+              hostId: next.hostId,
+              providerId: next.providerId,
+              bridgeId: next.bridgeId,
+              acpSessionId: next.acpSessionId,
+              cwd: '/repo',
+              restoredWindow: true,
+            );
             await _pump();
             fresh.setAppLocked(locked: true);
             gate.complete();

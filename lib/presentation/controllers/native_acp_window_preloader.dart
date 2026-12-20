@@ -569,6 +569,9 @@ class NativeAcpWindowPreloader {
         cwd: cwd,
         autoApprovePermissions: _autoApprovePermissions(),
         selectOnSuccess: false,
+        restoredWindow:
+            currentWindow?.nativeAcpSessionId == acpSessionId &&
+            currentWindow!.nativeAcpPreviousBridgeIds.isNotEmpty,
         knownRemoteBridge: bridge,
         // Asked again just before attaching: the app can lock or go to the
         // background, or the window close, while the manager looks the

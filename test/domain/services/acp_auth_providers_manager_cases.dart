@@ -823,8 +823,8 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
           bridgeId: 'new',
           acpSessionId: 'existing',
         );
-        manager.adoptRestoredBridge(key, previousBridgeIds: ['old']);
         final result = await manager.reconnectSession(
+          restoredWindow: true,
           hostId: key.hostId,
           providerId: key.providerId,
           bridgeId: key.bridgeId,

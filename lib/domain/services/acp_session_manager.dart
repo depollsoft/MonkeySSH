@@ -930,7 +930,9 @@ class AcpSessionManager {
   ///
   /// Used on app restart, host reconnect, and when opening a recent session.
   /// If the session is already live and attached, it is simply selected unless
-  /// [selectOnSuccess] is false for a background preload.
+  /// [selectOnSuccess] is false for a background preload. [restoredWindow]
+  /// identifies a replacement in the workspace snapshot even on a cold app
+  /// launch when neither a controller nor a Recent entry exists.
   ///
   /// [chooseAuthentication] behaves as in [startNewSession]; background
   /// preloads omit it and keep failing with an authentication-required error.
@@ -972,6 +974,7 @@ class AcpSessionManager {
     bool autoApprovePermissions = false,
     AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
+    bool restoredWindow = false,
     Future<bool> Function()? verifyResume,
     ValueChanged<AcpResumeDecision>? onResumeReady,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
@@ -991,6 +994,7 @@ class AcpSessionManager {
           );
     if (background != null) _backgroundAttaches.add(background);
     final result = _reconnectSession(
+      restoredWindow: restoredWindow,
       hostId: hostId,
       providerId: providerId,
       bridgeId: bridgeId,
@@ -1093,6 +1097,7 @@ class AcpSessionManager {
   /// Body of [reconnectSession]. A [background] preload is one that does not
   /// select its session.
   Future<AcpSessionLaunchResult> _reconnectSession({
+    required bool restoredWindow,
     required int hostId,
     required String providerId,
     required String bridgeId,
@@ -1122,7 +1127,10 @@ class AcpSessionManager {
     );
     // A cold app can discover a restored process before it has a controller
     // for the lock handler to detach. Guard both lookup and history loading.
-    final recoveredWindow = _recentBridgeMoves.containsKey(key.value);
+    final snapshot = _controllers[key.value];
+    final recoveredWindow =
+        restoredWindow ||
+        (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
     bool cancelled() =>
         (recoveredWindow && _appLocked) ||
         ((background?.userInitiated == true ||
@@ -1139,7 +1147,6 @@ class AcpSessionManager {
     // touched the bridge since, that answer is stale.
     final callerEpoch = _bridgeEpoch(key.bridge);
     final bridgeWasBusy = _hasBridgeWork({key.bridge.value});
-    final snapshot = _controllers[key.value];
     if (snapshot != null && snapshot.state.isLive) {
       // Already attached, or still opening: nothing to resolve.
       return _runOnBridges([key.bridge], () async {
@@ -1155,6 +1162,7 @@ class AcpSessionManager {
         }
         return _Continue(
           _reconnectSession(
+            restoredWindow: recoveredWindow,
             hostId: hostId,
             providerId: providerId,
             bridgeId: bridgeId,
@@ -1311,6 +1319,7 @@ class AcpSessionManager {
         return _Done(AcpSessionLaunchStarted(key));
       }
       Future<AcpSessionLaunchResult> again() => _reconnectSession(
+        restoredWindow: recoveredWindow,
         hostId: hostId,
         providerId: providerId,
         bridgeId: bridgeId,
@@ -2959,8 +2968,8 @@ class AcpSessionManager {
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) => _stopSessions([key]);
 
-  // Window snapshots repeat while a chat loads. Migrate its saved reference
-  // once, including after an app restart with no controllers in memory.
+  // Workspace lookup waits for this exact migration while it is in flight.
+  // The window snapshot, independent of this map, identifies restored chats.
   final _recentBridgeMoves = <String, Future<void>>{};
 
   Future<void> _moveRecentBridge(
@@ -2970,7 +2979,6 @@ class AcpSessionManager {
     try {
       await _recentSessions.moveToBridge(key, previous);
     } on Object catch (error) {
-      // A storage failure must not remove the lock guard for this process.
       _diagnostics.warning(
         'acp.manager',
         'recent_move_failed',
@@ -2991,11 +2999,10 @@ class AcpSessionManager {
     }
     _recentBridgeMoves.putIfAbsent(
       key.value,
-      () => _moveRecentBridge(key, previousBridgeIds),
+      () => _moveRecentBridge(key, previousBridgeIds).whenComplete(() {
+        unawaited(_recentBridgeMoves.remove(key.value));
+      }),
     );
-    while (_recentBridgeMoves.length > _maxSuccessorKeys) {
-      _recentBridgeMoves.remove(_recentBridgeMoves.keys.first);
-    }
     if (_controllers.containsKey(key.value)) return;
     for (final id in previousBridgeIds.reversed) {
       final old = AcpSessionKey(
@@ -4548,6 +4555,7 @@ class AcpSessionManager {
       fields: {'hostId': hostId, 'bridgeId': bridgeId},
     );
     return _reconnectSession(
+      restoredWindow: false,
       hostId: hostId,
       providerId: launch.providerId,
       bridgeId: bridgeId,

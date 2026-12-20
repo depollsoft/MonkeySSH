@@ -1114,6 +1114,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   AcpResumeDecision? _finishContinueDispatch;
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
   bool _pendingNativeTargetFromNotification = false;
+  Set<AcpSessionKey> _restoredNativeWindows = {};
   ShareReconnect? _pendingShareReconnect;
   late bool _pendingInitialShell = widget.initiallyShowShell;
   String? _pendingInitialNativeAcpBridgeId;
@@ -9391,6 +9392,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String sessionName,
     List<TmuxWindow> windows,
   ) async {
+    // A cold push can arrive before the navigator subscribes.
+    if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+      _adoptRestoredNativeWindows(session, windows);
+    }
     // The continuation awaits its own exact selection after detection.
     if (_continuationTarget != null) return;
     if (_pendingInitialNativeAcpSessionKey != null &&
@@ -10019,6 +10024,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _unconfirmedNotificationReuseConnectionId = null;
             }
           }
+          _adoptRestoredNativeWindows(session, windows);
           _syncTerminalProgressFromActiveMonkeyMuxWindow(session, windows);
           _openPendingNativeAcpTarget(session, windows);
           _openDefaultNativeWindow(session, windows);
@@ -10098,6 +10104,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     SshSession session,
     List<TmuxWindow> windows,
   ) {
+    final current = <AcpSessionKey>{};
     for (final window in windows) {
       final id = window.nativeAcpSessionId;
       if (!window.isNativeAcp ||
@@ -10105,18 +10112,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           window.nativeAcpPreviousBridgeIds.isEmpty) {
         continue;
       }
+      final key = AcpSessionKey.of(
+        hostId: session.hostId,
+        providerId: window.nativeAcpProviderId!,
+        bridgeId: window.nativeAcpBridgeId!,
+        acpSessionId: id,
+      );
+      current.add(key);
+      if (_restoredNativeWindows.contains(key)) continue;
       ref
           .read(acpSessionManagerProvider)
           .adoptRestoredBridge(
-            AcpSessionKey.of(
-              hostId: session.hostId,
-              providerId: window.nativeAcpProviderId!,
-              bridgeId: window.nativeAcpBridgeId!,
-              acpSessionId: id,
-            ),
+            key,
             previousBridgeIds: window.nativeAcpPreviousBridgeIds,
           );
     }
+    _restoredNativeWindows = current;
   }
 
   // A plain connection has no local choice yet. Resolve it once, before
@@ -10210,7 +10221,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   ) {
     // Wait for ownership and the final identity check before auto-opening
     // any window from a newly attached workspace.
-    _adoptRestoredNativeWindows(session, windows);
     if (_continuationTarget != null) return;
     final target = _pendingInitialNativeAcpSessionKey;
     bool sameProvider(TmuxWindow candidate) =>
@@ -10272,9 +10282,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         share: share,
         requestedSessionId: requestedSessionId?.isNotEmpty == true
             ? requestedSessionId
-            : requestedSessionRef == null &&
-                  window.nativeAcpPreviousBridgeIds.isNotEmpty
-            ? window.nativeAcpSessionId
             : null,
         requestedSessionRef: requestedSessionRef,
       ),
@@ -10299,7 +10306,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         bridgeId: window.nativeAcpBridgeId!,
         providerId: window.nativeAcpProviderId!,
         workingDirectory: window.currentPath,
-        requestedSessionId: requestedSessionId,
+        requestedSessionId:
+            requestedSessionId ??
+            (requestedSessionRef == null &&
+                    window.nativeAcpPreviousBridgeIds.isNotEmpty
+                ? window.nativeAcpSessionId
+                : null),
         requestedSessionRef: requestedSessionRef,
         showLiveChatImmediately: showLiveChatImmediately,
         defaultWindow: defaultWindow,
@@ -12070,6 +12082,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : (workingDirectory?.trim().isNotEmpty ?? false)
         ? workingDirectory!.trim()
         : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+    final provisionalKey = AcpSessionKey.of(
+      hostId: sshSession.hostId,
+      providerId: providerId,
+      bridgeId: bridgeId,
+      acpSessionId: acpSessionId,
+    );
+
     Future<AcpSessionLaunchResult> reconnect({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
       bool afterSignIn = false,
@@ -12091,14 +12110,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       stillWanted: share == null ? null : requestIsCurrent,
       autoApprovePermissions: _startClisInYoloMode,
       knownRemoteBridge: afterSignIn ? null : bridge,
+      restoredWindow: _restoredNativeWindows.contains(provisionalKey),
       replace: replace,
-    );
-
-    final provisionalKey = AcpSessionKey.of(
-      hostId: sshSession.hostId,
-      providerId: providerId,
-      bridgeId: bridgeId,
-      acpSessionId: acpSessionId,
     );
 
     Future<AcpSessionLaunchResult> reconnectWithTransportRetry({
