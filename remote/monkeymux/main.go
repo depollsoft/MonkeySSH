@@ -5500,10 +5500,11 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	// probe, the terminal windows and the first control handshake.
 	recoveryCtx, cancel := context.WithTimeout(context.Background(), socketTimeout/3)
 	defer cancel()
+	agySupport := make(map[string]bool)
 	for i, state := range restore.Windows {
 		var recovered *acpBridge
 		if restore.Recovery && state.NativeAcpProviderID != "" {
-			bridge, err := s.recoverNativeChat(recoveryCtx, state)
+			bridge, err := s.recoverNativeChat(recoveryCtx, state, agySupport)
 			if err != nil {
 				continue
 			}

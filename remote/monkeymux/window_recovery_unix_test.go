@@ -267,7 +267,7 @@ func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
 	defer server.close()
 	state := restoreWindowState{NativeAcpProviderID: provider, NativeAcpSessionID: "available", Cwd: dir}
 	// The provider is on the profile's PATH only.
-	bridge, err := server.recoverNativeChat(t.Context(), state)
+	bridge, err := server.recoverNativeChat(t.Context(), state, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,4 +300,55 @@ func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
 	if len(server.windows) != 2 || server.windows[0].nativeAcpSessionID != "free" || server.windows[1].id != "@7" {
 		t.Fatal("busy chats prevented a later chat or shell from opening")
 	}
+}
+
+func TestWindowRecoveryChecksAntigravityBeforeLaunching(t *testing.T) {
+	isolateTestRuntime(t)
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":/bin:/usr/bin")
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("SHELL", "/bin/sh")
+	const script = `#!/bin/sh
+if [ "$1" = --help ]; then
+  echo checked >> "$HOME/checks"
+  echo "$HELP_LINE"
+  exit "$HELP_EXIT"
+fi
+echo started > "$HOME/launched"
+exec sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := restoreWindowState{NativeAcpProviderID: "builtin:antigravity-acp", NativeAcpSessionID: "chat", Cwd: dir}
+	server := newMuxServer("work")
+	defer server.close()
+	t.Setenv("HOME", dir)
+	t.Setenv("HELP_LINE", "  chat  Start an acp conversation")
+	t.Setenv("HELP_EXIT", "0")
+	cache := make(map[string]bool)
+	for range 2 {
+		if bridge, err := server.recoverNativeChat(t.Context(), state, cache); err == nil {
+			bridge.stop()
+			t.Fatal("started an unsupported CLI")
+		}
+	}
+	if checks, err := os.ReadFile(filepath.Join(dir, "checks")); err != nil || string(checks) != "checked\n" {
+		t.Fatal("expected one help check")
+	}
+	t.Setenv("HELP_LINE", "  acp    Start an ACP session")
+	t.Setenv("HELP_EXIT", "1")
+	if supportsAgyAcp(t.Context(), filepath.Join(dir, "agy")) {
+		t.Fatal("accepted failed help command")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "launched")); !os.IsNotExist(err) {
+		t.Fatal("sent an unintended prompt")
+	}
+	t.Setenv("HELP_EXIT", "0")
+	bridge, err := server.recoverNativeChat(t.Context(), state, make(map[string]bool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge.stop()
+	<-bridge.servedDone
 }

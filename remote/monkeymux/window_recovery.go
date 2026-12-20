@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -143,31 +144,51 @@ func (r windowRecovery) restore() *serverRestore {
 	return restore
 }
 
+// Older agy versions accept an unknown subcommand as prompt text. Match
+// the app's top-level help check before passing "acp" to the executable.
+var agyAcpHelp = regexp.MustCompile(`(?m)^\s*acp[ \t]+`)
+
+func supportsAgyAcp(ctx context.Context, executable string) bool {
+	ctx, cancel := context.WithTimeout(ctx, socketTimeout/4)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "--help")
+	setCommandProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killCommandProcessGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = agentVersionProbeWaitDelay
+	output := newBoundedCommandOutput(64<<10, cancel, true)
+	cmd.Stdout, cmd.Stderr = output, output
+	return cmd.Run() == nil && ctx.Err() == nil && !output.exceeded() && agyAcpHelp.MatchString(output.String())
+}
+
 // recoverNativeChat starts the adapter only after Restore was accepted.
 // The app initializes it and requests session/load on first attach. Claim
 // that session now, so another device cannot start a second writer.
-func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowState) (*acpBridge, error) {
+func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowState, agySupport map[string]bool) (*acpBridge, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	tool := nativeAgentToolForProvider(state.NativeAcpProviderID)
+	var executable string
 	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(ctx, tool, false, nil, nil, func(name string) (string, error) {
-		path, err := orchestratorLookPath(name)
-		if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
-			return path, err
+		path, err := s.recoveryExecutable(ctx, name)
+		if name == orchestratorBuiltinAcpSpecs[tool].executable {
+			executable = path
 		}
-		// The server already imports login and common install directories.
-		// A non-login shell can add more when it sources the launch profiles.
-		output, status, _, probeErr := s.runShellCommandContextWithOptions(ctx,
-			orchestratorPosixLaunchPrefix+"command -v "+shellQuote(name), runCommandOptions{stdoutOnly: true})
-		path = strings.TrimSuffix(output, "\n")
-		if probeErr != nil || status != 0 || !filepath.IsAbs(path) {
-			return "", err
-		}
-		return exec.LookPath(path)
+		return path, err
 	})
 	if err != nil || providerID != state.NativeAcpProviderID || !validAcpSessionID(state.NativeAcpSessionID) {
 		return nil, errors.New("native chat provider unavailable")
+	}
+	if tool == "antigravity" {
+		if _, checked := agySupport[executable]; !checked {
+			agySupport[executable] = supportsAgyAcp(ctx, executable)
+		}
+		if !agySupport[executable] {
+			return nil, errors.New("Antigravity ACP support unconfirmed")
+		}
 	}
 	// Use the same cross-process lock as a normal start, but never join or
 	// stop another workspace's bridge. A busy or stopping owner keeps it.
@@ -208,6 +229,22 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	}
 	s.trackInProcessAcpBridge(bridge)
 	return bridge, nil
+}
+
+func (s *muxServer) recoveryExecutable(ctx context.Context, name string) (string, error) {
+	path, err := orchestratorLookPath(name)
+	if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
+		return path, err
+	}
+	// The server already imports login and common install directories.
+	// A non-login shell can add more when it sources the launch profiles.
+	output, status, _, probeErr := s.runShellCommandContextWithOptions(ctx,
+		orchestratorPosixLaunchPrefix+"command -v "+shellQuote(name), runCommandOptions{stdoutOnly: true})
+	path = strings.TrimSuffix(output, "\n")
+	if probeErr != nil || status != 0 || !filepath.IsAbs(path) {
+		return "", err
+	}
+	return exec.LookPath(path)
 }
 
 func recoveryDirectory() string {
