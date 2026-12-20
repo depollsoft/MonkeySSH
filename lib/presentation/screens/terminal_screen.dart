@@ -6379,7 +6379,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         host.username != session.config.username) {
       return null;
     }
-    if (host.hostname != cached.hostname ||
+    // A paired device may have replaced the host or changed an upstream
+    // jump while this screen was disconnected. Re-read the local preset too.
+    final preset = await ref
+        .read(agentLaunchPresetServiceProvider)
+        .getPresetStateForHost(host.id);
+    if (!mounted || !identical(session, _activeSession())) return null;
+    _autoConnectAgentPreset = preset.preset;
+    _hasUnsupportedAutoConnectAgentPreset = preset.isUnsupported;
+    if ((!cached.autoConnectRequiresConfirmation &&
+            host.autoConnectRequiresConfirmation) ||
+        host.hostname != cached.hostname ||
         host.port != cached.port ||
         host.username != cached.username ||
         host.jumpHostId != cached.jumpHostId ||

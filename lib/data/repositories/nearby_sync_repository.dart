@@ -865,11 +865,20 @@ class NearbySyncRepository {
             old['autoConnectSnippetId'] != row['autoConnectSnippetId'];
         // A referenced snippet can have changed earlier in this same
         // transaction. A label edit must not undo its fresh review flag.
+        // A local launch preset can still execute even when the peer
+        // clears its cached command. Never transfer a prior endpoint grant.
+        final hasLocalPreset =
+            old != null &&
+            commandChanged &&
+            (await SettingsService(db).getJson(SettingKeys.agentLaunchPresets))
+                    ?.containsKey(id.toString()) ==
+                true;
         final requiresReview = commandChanged
-            ? importedAutoConnectRequiresReview(
-                command: command,
-                snippetId: row['autoConnectSnippetId'] as int?,
-              )
+            ? hasLocalPreset ||
+                  importedAutoConnectRequiresReview(
+                    command: command,
+                    snippetId: row['autoConnectSnippetId'] as int?,
+                  )
             : (await (db.select(
                     db.hosts,
                   )..where((h) => h.id.equals(id))).getSingle())

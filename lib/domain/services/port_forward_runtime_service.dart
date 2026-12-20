@@ -6,6 +6,9 @@ import 'ssh_service.dart';
 
 final _portForwardRuntimeOperations = KeyedTaskGate<int>();
 final _deletedPortForwardCreatedAt = <int, DateTime>{};
+// Route changes and deletes can overlap for the same ID and creation time.
+// Only the last pending edit can release its own temporary activation block.
+final _changingRoutes = <(int, DateTime), Object>{};
 
 /// Outcome of applying a saved port forward to a connected SSH session.
 enum PortForwardActivationStatus {
@@ -101,8 +104,12 @@ Future<PortForwardActivationResult> activatePortForwardOnConnectedSession({
   if (deletedCreatedAt != null && deletedCreatedAt != portForward.createdAt) {
     _deletedPortForwardCreatedAt.remove(portForward.id);
   }
+  final key = (portForward.id, portForward.createdAt);
+  final changingAtRequest = _changingRoutes.containsKey(key);
   return _portForwardRuntimeOperations.run(portForward.id, () {
-    if (_deletedPortForwardCreatedAt[portForward.id] == portForward.createdAt) {
+    if (changingAtRequest ||
+        _changingRoutes.containsKey(key) ||
+        _deletedPortForwardCreatedAt[portForward.id] == portForward.createdAt) {
       return Future<PortForwardActivationResult>.value(
         const PortForwardActivationResult(
           status: PortForwardActivationStatus.superseded,
@@ -211,7 +218,13 @@ Future<int> stopPortForwardOnConnectedSessions({
   required PortForward portForward,
   bool deleted = true,
 }) async {
-  _deletedPortForwardCreatedAt[portForward.id] = portForward.createdAt;
+  final key = (portForward.id, portForward.createdAt);
+  final token = Object();
+  if (deleted) {
+    _deletedPortForwardCreatedAt[portForward.id] = portForward.createdAt;
+  } else {
+    _changingRoutes[key] = token;
+  }
   var completed = false;
   try {
     final stoppedCount = await _portForwardRuntimeOperations.run(
@@ -224,7 +237,10 @@ Future<int> stopPortForwardOnConnectedSessions({
     completed = true;
     return stoppedCount;
   } finally {
-    if (!completed || !deleted) {
+    if (!deleted && identical(_changingRoutes[key], token)) {
+      _changingRoutes.remove(key);
+    }
+    if (deleted && !completed) {
       restorePortForwardAfterFailedDeletion(portForward);
     }
   }

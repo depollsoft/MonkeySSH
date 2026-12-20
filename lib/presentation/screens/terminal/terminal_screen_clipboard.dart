@@ -2055,6 +2055,21 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         command: snippet.command,
       );
 
+  // Capture every configured hop, including parent identities. A changed
+  // upstream address need not change the destination's own jumpHostId.
+  Future<String?> _approvalRoute(HostRepository hosts, Host destination) async {
+    final seen = <int>{};
+    final route = <List<Object>>[];
+    Host? hop = destination;
+    while (hop != null && seen.add(hop.id)) {
+      route.add([hop.id, hop.hostname, hop.port, hop.username]);
+      final next = hop.jumpHostId;
+      if (next == null) return jsonEncode(route);
+      hop = await hosts.getById(next);
+    }
+    return null;
+  }
+
   Future<bool> _reviewImportedAutoConnectCommand(
     TerminalCommandReview review,
     Host host, {
@@ -2067,7 +2082,12 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
           TerminalCommandReviewReason.importedAutoConnect,
         ) &&
         !review.reasons.contains(TerminalCommandReviewReason.openedFromLink);
-    final canRemember = imported && savedCommand;
+    final hosts = ref.read(hostRepositoryProvider);
+    final route = imported && savedCommand
+        ? await _approvalRoute(hosts, host)
+        : null;
+    if (!mounted) return false;
+    final canRemember = route != null;
     final decision = await showDialog<_AutoConnectReviewDecision>(
       context: context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
@@ -2126,15 +2146,11 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       // A peer may have changed the command while the dialog was open.
       // Check and persist in one transaction so the approval only applies
       // to the configuration the user actually reviewed.
-      final hosts = ref.read(hostRepositoryProvider);
       final snippets = ref.read(snippetRepositoryProvider);
       final trusted = await ref.read(databaseProvider).transaction(() async {
         final current = await hosts.getById(host.id);
         if (current == null ||
-            current.hostname != host.hostname ||
-            current.port != host.port ||
-            current.username != host.username ||
-            current.jumpHostId != host.jumpHostId ||
+            await _approvalRoute(hosts, current) != route ||
             current.tmuxSessionName != host.tmuxSessionName ||
             current.remoteMuxBackend != host.remoteMuxBackend ||
             current.autoConnectCommand != host.autoConnectCommand ||

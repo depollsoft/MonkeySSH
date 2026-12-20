@@ -1207,6 +1207,37 @@ void main() {
     },
   );
 
+  test('a local launch preset still requires review when a peer clears the command and changes the endpoint', () async {
+    final id = await a.hosts.insert(
+      HostsCompanion.insert(
+        label: 'server',
+        hostname: 'before.test',
+        username: 'user',
+        autoConnectCommand: const Value('copilot'),
+      ),
+    );
+    await _exchange(a, b);
+    final host = (await b.hosts.getAll()).single;
+    await SettingsService(b.db).setJson(SettingKeys.agentLaunchPresets, {
+      host.id.toString(): {'tool': 'copilotCli'},
+    });
+    await b.hosts.updateFields(
+      host.id,
+      const HostsCompanion(autoConnectRequiresConfirmation: Value(false)),
+    );
+    await a.hosts.updateFields(
+      id,
+      const HostsCompanion(
+        hostname: Value('after.test'),
+        autoConnectCommand: Value(null),
+      ),
+    );
+    await _exchange(a, b);
+    final changed = (await b.hosts.getAll()).single;
+    expect(changed.autoConnectCommand, isNull);
+    expect(changed.autoConnectRequiresConfirmation, isTrue);
+  });
+
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);
     final archive = await transfer.createMigrationData();

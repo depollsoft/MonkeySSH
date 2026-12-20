@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:ui';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
@@ -26760,6 +26761,38 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(activeSessions.automaticForwardHolds, [host.id]);
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'Always run cannot approve a jump chain changed during review',
+        (tester) async {
+          var upstream = _buildHost(id: 3);
+          final middle = _buildHost(id: 2).copyWith(jumpHostId: const Value(3));
+          host = _buildHost(
+            id: host.id,
+            autoConnectCommand: 'review me',
+            autoConnectRequiresConfirmation: true,
+          ).copyWith(jumpHostId: const Value(2));
+          when(() => hostRepository.getById(2)).thenAnswer((_) async => middle);
+          when(() => hostRepository.getById(3))
+              .thenAnswer((_) async => upstream);
+          session = SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          await pumpScreen(tester);
+          await tester.pump(const Duration(milliseconds: 300));
+          upstream = upstream.copyWith(hostname: 'changed.test');
+          await tester.tap(find.text('Always run'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          verifyNever(() => hostRepository.updateFields(any(), any()));
+          expect(shellWrites, isEmpty);
+          await tester.pumpWidget(const SizedBox.shrink());
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );

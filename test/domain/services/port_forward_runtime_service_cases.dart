@@ -591,6 +591,30 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       },
     );
 
+    test(
+      'route cleanup cannot clear a queued deletion for the same rule',
+      () async {
+        final old = _portForward(id: 91);
+        final sessions = _TestActiveSessionsNotifier(const []);
+        final cleanup = stopPortForwardOnConnectedSessions(
+          sessions: sessions,
+          portForward: old,
+          deleted: false,
+        );
+        final deletion = stopPortForwardOnConnectedSessions(
+          sessions: sessions,
+          portForward: old,
+        );
+        await Future.wait([cleanup, deletion]);
+        final result = await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: old,
+        );
+        expect(result.status, PortForwardActivationStatus.superseded);
+        restorePortForwardAfterFailedDeletion(old);
+      },
+    );
+
     test('applies edits to a manually started non-auto rule', () {
       final session = _RecordingSshSession(
         connectionId: 7,
