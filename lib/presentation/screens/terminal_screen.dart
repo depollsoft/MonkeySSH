@@ -6721,7 +6721,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       openedFromLink: widget.openedFromLink || widget.continueTarget != null,
     );
     if (review.requiresReview &&
-        !await _reviewImportedAutoConnectCommand(review, host)) {
+        !await _reviewImportedAutoConnectCommand(
+          review,
+          host,
+          savedCommand:
+              resolvedSnippetId != null ||
+              (agentPreset == null &&
+                  host.autoConnectSnippetId == null &&
+                  command == host.autoConnectCommand),
+        )) {
       return;
     }
 

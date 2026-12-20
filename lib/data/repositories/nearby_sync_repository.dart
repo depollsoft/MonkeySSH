@@ -859,6 +859,8 @@ class NearbySyncRepository {
         final endpointChanged = old == null || routeChanged;
         final commandChanged =
             endpointChanged ||
+            old['tmuxSessionName'] != row['tmuxSessionName'] ||
+            old['remoteMuxBackend'] != row['remoteMuxBackend'] ||
             old['autoConnectCommand'] != command ||
             old['autoConnectSnippetId'] != row['autoConnectSnippetId'];
         // A referenced snippet can have changed earlier in this same

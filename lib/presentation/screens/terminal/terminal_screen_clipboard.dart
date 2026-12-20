@@ -2057,15 +2057,17 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
   Future<bool> _reviewImportedAutoConnectCommand(
     TerminalCommandReview review,
-    Host host,
-  ) async {
-    // Trusting an imported host is persistent; a link review is one-off, so
-    // it never offers to trust the host even when the host was imported.
+    Host host, {
+    bool savedCommand = false,
+  }) async {
+    // Only the exact saved command or snippet can be trusted permanently.
+    // A generated attach or launch can mask a different saved command.
     final imported =
         review.reasons.contains(
           TerminalCommandReviewReason.importedAutoConnect,
         ) &&
         !review.reasons.contains(TerminalCommandReviewReason.openedFromLink);
+    final canRemember = imported && savedCommand;
     final decision = await showDialog<_AutoConnectReviewDecision>(
       context: context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
@@ -2091,7 +2093,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
                 Navigator.pop(context, _AutoConnectReviewDecision.skip),
             child: const Text('Skip'),
           ),
-          if (imported)
+          if (canRemember)
             TextButton(
               onPressed: () =>
                   Navigator.pop(context, _AutoConnectReviewDecision.runOnce),
@@ -2103,7 +2105,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
                   Navigator.pop(context, _AutoConnectReviewDecision.runOnce),
               child: const Text('Run once'),
             ),
-          if (imported)
+          if (canRemember)
             FilledButton(
               onPressed: () => Navigator.pop(
                 context,
@@ -2120,6 +2122,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       return false;
     }
     if (decision == _AutoConnectReviewDecision.trustAndRun) {
+      if (!canRemember) return false;
       // A peer may have changed the command while the dialog was open.
       // Check and persist in one transaction so the approval only applies
       // to the configuration the user actually reviewed.
@@ -2132,6 +2135,8 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
             current.port != host.port ||
             current.username != host.username ||
             current.jumpHostId != host.jumpHostId ||
+            current.tmuxSessionName != host.tmuxSessionName ||
+            current.remoteMuxBackend != host.remoteMuxBackend ||
             current.autoConnectCommand != host.autoConnectCommand ||
             current.autoConnectSnippetId != host.autoConnectSnippetId) {
           return false;
@@ -2142,6 +2147,8 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
               snippetLiteralText(snippet.command) != review.command) {
             return false;
           }
+        } else if (current.autoConnectCommand != review.command) {
+          return false;
         }
         return hosts.updateFields(
           host.id,

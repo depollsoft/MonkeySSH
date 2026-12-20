@@ -1178,6 +1178,35 @@ void main() {
     expect(attempts, 2);
   });
 
+  test(
+    'clearing tmux by sync requires a new review of the exposed command',
+    () async {
+      final id = await a.hosts.insert(
+        HostsCompanion.insert(
+          label: 'tmux',
+          hostname: 'host.test',
+          username: 'user',
+          tmuxSessionName: const Value('work'),
+          autoConnectCommand: const Value('hidden command'),
+        ),
+      );
+      await _exchange(a, b);
+      final local = (await b.hosts.getAll()).single;
+      await b.hosts.updateFields(
+        local.id,
+        const HostsCompanion(autoConnectRequiresConfirmation: Value(false)),
+      );
+      await a.hosts.updateFields(
+        id,
+        const HostsCompanion(tmuxSessionName: Value(null)),
+      );
+      await _exchange(a, b);
+      final exposed = (await b.hosts.getAll()).single;
+      expect(exposed.tmuxSessionName, isNull);
+      expect(exposed.autoConnectRequiresConfirmation, isTrue);
+    },
+  );
+
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);
     final archive = await transfer.createMigrationData();

@@ -26281,6 +26281,43 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
       }
 
+      testWidgets(
+        'a generated tmux attach cannot grant trust to a hidden inline command',
+        (tester) async {
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.tmux,
+            autoConnectCommand: 'hidden command',
+            autoConnectRequiresConfirmation: true,
+          );
+          session = SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          await pumpScreen(tester);
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(
+            find.text('Review imported auto-connect command'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('new-session'), findsOneWidget);
+          expect(find.text('Always run'), findsNothing);
+          await tester.tap(find.text('Run once'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          final sent = shellWrites.map(utf8.decode).join();
+          expect(sent, contains('new-session'));
+          expect(sent, isNot(contains('hidden command')));
+          verifyNever(() => hostRepository.updateFields(any(), any()));
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(resolveTmuxDetectionRetrySchedule().last);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
       for (final withExtraFlags in [true, false]) {
         testWidgets('a link reviews a tmux attach with raw extra flags, '
             'flags: $withExtraFlags', (tester) async {
