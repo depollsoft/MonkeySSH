@@ -37,6 +37,7 @@ class _Agent {
   final bool authStatus;
   final bool providers;
   final bool logout;
+  void Function(String method)? beforeReply;
 
   Map<String, Object?> status = {
     'state': 'authenticated',
@@ -80,6 +81,7 @@ class _Agent {
       agentCapabilities: capabilities,
       autoReplyPrompt: true,
       onRequest: (transport, id, method, params) {
+        beforeReply?.call(method);
         switch (method) {
           case 'initialize':
             transport.reply(id, <String, Object?>{
@@ -813,47 +815,72 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         expect(manager.state.byKeyValue(key.value)!.warning, isNull);
       });
 
-      test(
-        'a restored adapter receives settings after interrupted initialization',
-        () async {
-          await store.save(1, _agentId, _gateway);
-          final connector = _Agent(authStatus: false).connector();
-          final manager = build(connector);
-          final key = AcpSessionKey.of(
-            hostId: 1,
-            providerId: _agentId,
-            bridgeId: 'new',
-            acpSessionId: 'existing',
-          );
-          final result = await manager.reconnectSession(
-            restoredWindow: true,
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-            knownRemoteBridge: MonkeyMuxAcpBridgeMetadata(
-              id: key.bridgeId,
-              provider: 'Copilot CLI',
+      for (final lockAt in [null, 'initialize', 'providers/set']) {
+        test(
+          'a restored adapter applies settings before load unless locked at $lockAt',
+          () async {
+            await store.save(1, _agentId, _gateway);
+            await store.save(
+              1,
+              _agentId,
+              const AcpModelProviderOverride.disabled('second'),
+            );
+            final agent = _Agent(authStatus: false);
+            final connector = agent.connector();
+            final manager = build(connector);
+            agent.beforeReply = (method) {
+              if (method == lockAt) manager.setAppLocked(locked: true);
+            };
+            final key = AcpSessionKey.of(
+              hostId: 1,
               providerId: _agentId,
-              commandHash: 'hash',
-              state: MonkeyMuxAcpProviderState.running,
-              openSessionIds: {key.acpSessionId},
-              clientCount: 0,
-              pendingRequestCount: 0,
-              inFlightTurnCount: 0,
-              lastActivity: DateTime(2026),
-              startedAt: DateTime(2026),
-              nextSequence: 2,
-            ),
-          );
-          expect(result, isA<AcpSessionLaunchStarted>());
-          expect(
-            connector.transports[key.bridgeId]!.methods,
-            containsAllInOrder(['initialize', 'providers/set', 'session/load']),
-          );
-        },
-      );
+              bridgeId: 'new',
+              acpSessionId: 'existing',
+            );
+            final result = await manager.reconnectSession(
+              restoredWindow: true,
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+              knownRemoteBridge: MonkeyMuxAcpBridgeMetadata(
+                id: key.bridgeId,
+                provider: 'Copilot CLI',
+                providerId: _agentId,
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.running,
+                openSessionIds: {key.acpSessionId},
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 2,
+              ),
+            );
+            final methods = connector.transports[key.bridgeId]!.methods;
+            if (lockAt == null) {
+              expect(result, isA<AcpSessionLaunchStarted>());
+              expect(
+                methods,
+                containsAllInOrder([
+                  'initialize',
+                  'providers/set',
+                  'providers/disable',
+                  'session/load',
+                ]),
+              );
+            } else {
+              expect(result, isA<AcpSessionLaunchFailed>());
+              expect(methods, [
+                'initialize',
+                if (lockAt == 'providers/set') 'providers/set',
+              ]);
+            }
+          },
+        );
+      }
 
       test('saved settings are not sent without the capability', () async {
         await store.save(1, _agentId, _gateway);

@@ -2904,8 +2904,9 @@ class AcpSessionManager {
 
   Future<int> Function(AcpClient client)? _savedModelProviderApplier(
     int hostId,
-    String agentId,
-  ) {
+    String agentId, {
+    bool Function()? cancelled,
+  }) {
     final store = _modelProviders;
     if (store == null) return null;
     return (client) => applySavedAcpModelProviders(
@@ -2914,6 +2915,7 @@ class AcpSessionManager {
       hostId: hostId,
       agentId: agentId,
       diagnostics: _diagnostics,
+      cancelled: cancelled,
     );
   }
 
@@ -4680,7 +4682,11 @@ class AcpSessionManager {
           // A fresh helper-owned bridge needs settings too, but must not
           // be stopped as an orphan if this device's attach fails.
           afterFreshInitialize: startedBridge || freshHelperAdapter
-              ? _savedModelProviderApplier(hostId, launch.providerId)
+              ? _savedModelProviderApplier(
+                  hostId,
+                  launch.providerId,
+                  cancelled: cancelled,
+                )
               : null,
         );
     _attachments[bridgeKey.value] = attachment;

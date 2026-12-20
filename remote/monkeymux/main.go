@@ -10826,6 +10826,7 @@ func (s *muxServer) nativeAcpWindowID(bridgeID string) string {
 }
 
 type runCommandOptions struct {
+	cwd               string // Explicit directory for a provider probe during recovery.
 	stdin             string
 	timeout           time.Duration
 	keepPartialOutput bool
@@ -11167,12 +11168,14 @@ func (s *muxServer) runShellCommandContextWithOptions(
 	command string,
 	opts runCommandOptions,
 ) (string, int, bool, error) {
-	s.mu.Lock()
-	cwd := ""
-	if window := s.windowByIDLocked(s.activeID); window != nil {
-		cwd = window.cwd
+	cwd := opts.cwd
+	if cwd == "" {
+		s.mu.Lock()
+		if window := s.windowByIDLocked(s.activeID); window != nil {
+			cwd = window.cwd
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

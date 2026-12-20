@@ -308,10 +308,22 @@ func TestWindowRecoveryChecksAntigravityBeforeLaunching(t *testing.T) {
 	t.Setenv("PATH", dir+":/bin:/usr/bin")
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	t.Setenv("SHELL", "/bin/sh")
-	const script = `#!/bin/sh
+	// The adapter is discoverable on the daemon PATH but its interpreter
+	// is installed in a directory only the provider startup profile adds.
+	runtimeDir := filepath.Join(dir, "runtime")
+	if err := os.Mkdir(runtimeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/bin/sh", filepath.Join(runtimeDir, "test-agy-sh")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".profile"), []byte("export PATH=\"$HOME/runtime:$PATH\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const script = `#!/usr/bin/env test-agy-sh
 if [ "$1" = --help ]; then
   echo checked >> "$HOME/checks"
-  echo "$HELP_LINE"
+  echo "$HELP_LINE" >&2
   exit "$HELP_EXIT"
 fi
 echo started > "$HOME/launched"
@@ -338,7 +350,7 @@ exec sleep 30
 	}
 	t.Setenv("HELP_LINE", "  acp    Start an ACP session")
 	t.Setenv("HELP_EXIT", "1")
-	if supportsAgyAcp(t.Context(), filepath.Join(dir, "agy")) {
+	if server.supportsAgyAcp(t.Context(), filepath.Join(dir, "agy"), dir) {
 		t.Fatal("accepted failed help command")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "launched")); !os.IsNotExist(err) {
