@@ -14,6 +14,7 @@ import 'acp_ssh_exec_transport.dart';
 import 'agent_session_discovery/agent_discovery_constants.dart';
 import 'command_output_marker_reader.dart';
 import 'diagnostics_log_service.dart';
+import 'remote_shell_awk_helpers.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
