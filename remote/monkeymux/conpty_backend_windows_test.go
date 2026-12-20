@@ -358,16 +358,9 @@ func runConPtyBracketedPasteTestHelper() {
 	)
 }
 
-var conPtyTestCacheMu sync.Mutex
-
 func loadTestConPtyBackend(t *testing.T) *conPtyBackend {
 	t.Helper()
-	conPtyTestCacheMu.Lock()
-	previous := conPtyCacheRoot
-	conPtyCacheRoot = t.TempDir()
-	backend, err := loadBundledConPtyBackend()
-	conPtyCacheRoot = previous
-	conPtyTestCacheMu.Unlock()
+	backend, err := loadBundledConPtyBackend(t.TempDir())
 	if err != nil {
 		t.Fatalf("load bundled ConPTY: %v", err)
 	}
