@@ -350,6 +350,48 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
         return (listing, agent, commands.single);
       }
 
+      test(
+        'queued session listing does not start an agent after share revocation',
+        () async {
+          final client = MockSshClient();
+          final session = SshSession(
+            connectionId: 41,
+            hostId: 1,
+            client: client,
+            config: const SshConnectionConfig(
+              hostname: 'host',
+              port: 22,
+              username: 'u',
+            ),
+          );
+          final gate = Completer<void>();
+          final slots = [
+            for (var i = 0; i < 2; i++)
+              session.runQueuedExec(() => gate.future),
+          ];
+          await pumpEventQueue();
+          var current = true;
+          final pending = AcpCustomProviderHostService(
+            diagnostics: const NoopDiagnosticsLogger(),
+          ).listSessions(session, _approvedAgent(), stillWanted: () => current);
+          await pumpEventQueue();
+          current = false;
+          gate.complete();
+          await Future.wait(slots);
+          expect(
+            (await pending).status,
+            AcpCustomAgentSessionListStatus.failed,
+          );
+          verifyNever(
+            () => client.execute(
+              any(),
+              pty: any(named: 'pty'),
+              cancelled: any(named: 'cancelled'),
+            ),
+          );
+        },
+      );
+
       test('pages through session/list, newest first, then destroys the '
           'channel', () async {
         final (listing, agent, command) = await run(supportsList: true);

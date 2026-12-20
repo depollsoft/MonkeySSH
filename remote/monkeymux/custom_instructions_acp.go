@@ -3,10 +3,17 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 )
+
+// acpSlashCommand matches a prompt that opens with an agent's own slash command.
+var acpSlashCommand = regexp.MustCompile(`^\s*/([^\s/]+)(?:\s|$)`)
+
+// acpFreshCommands are slash commands that start the conversation afresh.
+var acpFreshCommands = []string{"clear", "new", "reset"}
 
 const (
 	acpCustomInstructionsMaxSessions      = 128
@@ -231,9 +238,6 @@ func withAcpBridgeCustomInstructionsEnv(
 	cwd string,
 	env []string,
 ) ([]string, bool) {
-	if providerID == anyAgentProviderID {
-		return env, false
-	}
 	tool := nativeAgentToolForProvider(providerID)
 	if tool != "copilot" && tool != "opencode" {
 		return env, false
@@ -491,7 +495,7 @@ func acpPromptSlashCommandName(blocks []json.RawMessage) string {
 			continue
 		}
 		if block.Type == "text" {
-			if match := anySlashCommand.FindStringSubmatch(block.Text); match != nil {
+			if match := acpSlashCommand.FindStringSubmatch(block.Text); match != nil {
 				return strings.ToLower(match[1])
 			}
 			return ""
@@ -540,7 +544,7 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 	}
 	slashCmd := acpPromptSlashCommandName(blocks)
 	if state.mode == acpCustomInstructionsPromptDelivered {
-		if requestID != "" && slices.Contains(anyFreshCommands, slashCmd) {
+		if requestID != "" && slices.Contains(acpFreshCommands, slashCmd) {
 			b.mu.Lock()
 			if cur, exists := b.customInstructions.sessions[sessionID]; exists && cur.mode == acpCustomInstructionsPromptDelivered {
 				if b.customInstructions.resetPromptSession == nil {

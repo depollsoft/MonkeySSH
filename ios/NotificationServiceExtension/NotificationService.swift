@@ -61,6 +61,12 @@ final class NotificationService: UNNotificationServiceExtension {
     else {
       return nil
     }
+    if presentation.quiet {
+      updated.sound = nil
+      updated.badge = nil
+      updated.interruptionLevel = .passive
+      return updated
+    }
     updated.title = presentation.title
     updated.body = presentation.body
     updated.threadIdentifier = presentation.threadIdentifier

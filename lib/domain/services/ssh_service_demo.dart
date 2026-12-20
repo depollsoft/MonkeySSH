@@ -33,6 +33,7 @@ class _AppReviewDemoSshClient implements SSHClient {
   @override
   Future<SSHSession> execute(
     String command, {
+    bool Function()? cancelled,
     SSHPtyConfig? pty,
     SSHX11Config? x11,
     Map<String, String>? environment,

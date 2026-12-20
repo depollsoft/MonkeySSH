@@ -200,6 +200,20 @@ marks the bridge of a handed-off task with `handoffChild`, which never counts
 as running a chat's session. A start that names no session
 starts a new agent, as before.
 
+Native chat uses the host's Claude Code when it supports the adapter's
+startup protocol (2.1.327 or later). An explicit `CLAUDE_CODE_EXECUTABLE`
+takes priority. If MonkeyMux cannot find a compatible CLI, it leaves the
+adapter to choose its bundled version. Copilot starts with `--acp` and uses
+its usual update policy. For SSH sign-in, Codex defaults to `NO_BROWSER=1`
+unless the user set it, so device-code and API-key login stay available.
+
+To use Claude in Chrome in native chat, turn on **Enabled by default** in
+`/chrome` in Claude Code on the host, then start or restart the native agent.
+The SDK runs in print mode, so MonkeyMux passes `--chrome` through
+`_meta.claudeCode.options.extraArgs` when the host has opted in. An explicit
+`no-chrome` option wins.
+Claude Code and the extension still enforce their usual permissions.
+
 `attach` speaks newline-delimited JSON over its stdin/stdout. Its first frame is
 `{"version":1,"type":"hello","bridgeId":"...","lastAck":N}`. Provider output is
 relayed as `output` frames with a monotonically increasing `sequence`; clients
@@ -611,8 +625,8 @@ wrapped terminal agent launches:
 
 - **Native ACP bridges.** Every bridge started inside a MonkeyMux workspace
   injects `monkeymux` into `mcpServers` on `session/new`, `session/load`,
-  `session/resume`, and `session/fork` (including `builtin:any-agent` and all
-  backed ACP adapters). Delegated child handoff bridges stay excluded.
+  `session/resume`, and `session/fork`. Delegated child handoff bridges stay
+  excluded.
 - **Terminal agent launches.** Every window sets `MONKEYMUX_WORKSPACE`,
   `MONKEYMUX_SOCKET`, and `MONKEYMUX_WINDOW_TOKEN` in its environment. Wrapped
   launches (`monkeymux agent-launch`) inject `monkeymux` for Claude Code
@@ -641,7 +655,8 @@ Tools exposed by `monkeymux mcp`:
 - `list_workspaces`, `create_workspace`, `kill_workspace` to manage workspaces
   (including optional `cols`/`rows` detached viewport sizing).
 - `list_available_agents` to check installed coding agents, their terminal and
-  native ACP capabilities, auto-MCP injection, and YOLO support, plus
+  native ACP capabilities, auto-MCP injection, and YOLO support (`supportsYolo` for terminals and
+  `supportsNativeAcpYolo` for native launches), plus
   `list_recent_sessions` to discover recent resumable sessions on the host.
 - `list_windows` for unified per-window progress across terminal windows (OSC
   7501 program status, OSC 9;4 progress, background notifications, idle time)
@@ -701,90 +716,12 @@ or other repository files:
   Pi (`--append-system-prompt`).
 - **Native ACP windows.** ACP bridges deliver instructions in three tiers:
   native ACP `systemPrompt` (mode `append`) for providers that advertise
-  `systemPrompt` capability (including `claude-agent-acp`, `codex-acp`, and
-  `builtin:any-agent`, which fans out to each backend using that backend's
-  capability) and `_meta.antigravity.systemPrompt.append` for Antigravity;
+  `systemPrompt` capability (including `claude-agent-acp` and `codex-acp`) and
+  `_meta.antigravity.systemPrompt.append` for Antigravity;
   subprocess environment injection for `copilot --acp` and `opencode acp`; and
   a one-shot prepended prompt block on the first non-slash `session/prompt` for
   any other provider, stripped from echoed or replayed `user_message_chunk`
   updates so the chat transcript stays clean.
-
-### Any-agent chat
-
-A bridge started with provider id `builtin:any-agent` runs `monkeymux acp-any`
-as its provider, whatever command the client sent. That process is an ACP
-agent to the bridge and an ACP client to the real agents, so one chat can be
-answered by any of them, turn by turn. It starts the agents named in the
-client's `monkeyssh/handoff/configure` message, which the bridge passes on as
-`_monkeymux/any_agent/configure`; `session/new` waits up to 45 seconds for it.
-
-- **Models.** Clients see one select option, `any_agent_model` (category
-  `model`), with a group per agent and values `AGENT_ID/MODEL_ID`. An agent's
-  own model option, or its older `models` list, becomes its group. The other
-  options shown are those of the selected agent, and are replaced with a
-  `config_option_update` when the selection moves to another agent; older
-  session modes are shown as a select option `any_agent_mode`. Setting
-  `any_agent_model` answers at once and starts the agent, or changes its
-  model, behind the answer.
-- **Starting agents.** A new chat starts the agent picked last (stored with
-  each agent's model list in `~/.monkeyssh/state/any-agent/models.json`, or
-  under `$XDG_STATE_HOME/monkeyssh/any-agent`). Agents whose models are not
-  stored, or were stored more than a week ago, are started once to list
-  them, two at a time, and stopped two minutes later if unused. An agent
-  the user switched away from stops after 30 minutes without a turn; the
-  selected one stays. An agent that fails to start is listed as "Not
-  available" with the reason, and a prompt for it returns that reason. All
-  agents run in the provider's process group and stop with the bridge.
-- **Turns.** A prompt goes to the agent selected when it arrives and waits
-  for another agent's running turn. A prompt that opens with a slash command
-  is sent as it is.
-- **Context.** An agent that has not seen all of the conversation gets a note
-  ahead of the user's blocks with what it missed: the messages, the commands
-  other agents ran (`execute` tool calls, with status and up to 4 KB of
-  output), the files they changed (`edit`, `delete` and `move` calls) and
-  their latest plan. Each item is numbered and is either whole or left out.
-  The budget is 64 KB, less when the agent's last `usage_update` leaves less
-  room: its context size minus what is used, the prompt and a quarter kept
-  for the work, counting a byte per token. The user's last message, the last
-  answer and the user's first message are taken first, then the newest of the
-  rest. When items are left out the note lists their numbers and names a
-  file, `SESSION.transcript.md` next to the stored session, that holds every
-  item under a `## #N` heading for the agent to read. An agent that refuses
-  a prompt without writing anything is sent the note again with the next
-  one.
-- **Status lines.** The router adds lines to the conversation as an
-  `agent_message_chunk` with its own `messageId`, whose text is
-  `[MonkeySSH: this message is from MonkeySSH, not the user.]`, a blank line
-  and one of `Now answering: AGENT · MODEL` (the first answer),
-  `Handed off: AGENT · MODEL → AGENT · MODEL`,
-  `Model changed: AGENT · MODEL → AGENT · MODEL` or `New context`. MonkeySSH
-  shows them as status lines.
-- **Fresh start.** `/clear`, `/new` and `/reset` make that point the start of
-  the conversation for every agent: nothing before it is told to an agent
-  again. An agent that has the command runs it itself; for one that has
-  not, the router advertises `/clear` and starts the agent in a new session.
-  The other agents that took part are stopped and start in new sessions.
-- **Requests.** An agent's requests (`session/request_permission`,
-  `elicitation/create`, file and terminal calls) reach the client under ids
-  `monkeymux-any-route-N` with the chat's session id, and the answers go back
-  to the agent that asked. An agent's echo of a prompt is dropped.
-- **History.** No agent holds the whole conversation, so the router stores
-  every conversation update it sent, one file per session, next to
-  `models.json`. `session/load` replays that file, for a running chat and for
-  one resumed on a new bridge. The session's metadata also records each
-  agent's own session id and how much of the conversation it was told. An
-  agent that is started again, after a resume or after it was stopped for
-  being idle, goes on in that session with `session/resume`, or with
-  `session/load` (whose replay is dropped), and is told only what came
-  since. One that can do neither, or fails to, starts a new session and is
-  told the conversation in its first note.
-- **Taking over a chat.** `session/load` with an id of the form
-  `AGENT_ID~SESSION_ID` that is not stored opens a chat on a conversation
-  that agent had on its own: the agent loads `SESSION_ID`, what it replays
-  becomes the chat's stored conversation, and the chat keeps the id it was
-  asked for by. The agent needs `loadSession`; if it has not, or the load
-  fails, the request fails and nothing is stored. MonkeySSH uses this to hand
-  a normal native chat to another agent.
 
 ### Push notifications
 

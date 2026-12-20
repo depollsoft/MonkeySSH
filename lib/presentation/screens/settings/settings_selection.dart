@@ -78,6 +78,9 @@ enum SettingsControl {
   /// Desktop notifications.
   desktopNotifications,
 
+  /// Per-host presets, mute and individual alerts.
+  hostAlerts,
+
   /// Notify me when the app is closed.
   push,
 

@@ -87,6 +87,7 @@ class _Sessions extends TestActiveSessionsNotifier {
   @override
   Future<SshConnectionResult> connect(
     int hostId, {
+    SshConnectionCancellationToken? cancellationToken,
     bool forceNew = false,
     bool useHostThemeOverrides = true,
   }) async {

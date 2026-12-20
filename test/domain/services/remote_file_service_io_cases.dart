@@ -404,6 +404,31 @@ void registerRemoteFileServiceIoTests() {
             .thenAnswer((_) async {});
       });
 
+      test(
+        'revoked helper writes no bytes after SFTP open returns late',
+        () async {
+          final gate = Completer<SftpFile>();
+          when(() => sftp.open('/remote/file', mode: any(named: 'mode')))
+              .thenAnswer((_) => gate.future);
+          var approved = true;
+          final upload = service.uploadBytes(
+            sftp: sftp,
+            remotePath: '/remote/file',
+            bytes: Uint8List(4),
+            beforeWrite: () {
+              if (!approved) throw StateError('revoked');
+            },
+          );
+          approved = false;
+          gate.complete(remoteFile);
+          await expectLater(upload, throwsStateError);
+          verifyNever(
+            () => remoteFile.writeBytes(any(), offset: any(named: 'offset')),
+          );
+          verify(remoteFile.close).called(1);
+        },
+      );
+
       test('splits one oversized chunk and reports cumulative bytes', () async {
         const chunk = RemoteFileService.uploadChunkBytes;
         final bytes = Uint8List(chunk * 2 + 10);

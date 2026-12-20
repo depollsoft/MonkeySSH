@@ -63,8 +63,7 @@ class HostAgentFeaturesSection extends StatelessWidget {
                   ],
                 ),
                 subtitle: const Text(
-                  'Let native chats delegate to other agents on this host '
-                  'and start “Any agent” chats.',
+                  'Let native chats delegate tasks to other agents on this host.',
                 ),
                 value: features.agentHandoff,
                 onChanged: (enabled) =>

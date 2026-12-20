@@ -4307,12 +4307,25 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     });
   }
 
+  void _prepareSessionForTerminalOpen(SshSession session) {
+    session
+      ..hasExplicitTerminalSelection = true
+      // The shared terminal replays during selectWindow/createWindow, before
+      // its route can finish opening. Start accepting that frame now.
+      ..setTerminalParsingPaused(paused: false);
+    if (session.activeNativeAcpSessionKey != null) {
+      ref
+          .read(activeSessionsProvider.notifier)
+          .updateSessionNativeAcpFocus(session.connectionId, key: null);
+    }
+  }
+
   void _switchAndOpenWindow(TmuxWindow window) {
     // Switch tmux to the target window before opening the terminal.
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
-    if (session != null && _badge.sessionName != null) {
+    if (session != null) {
       if (window.isNativeAcp) {
         // The window can be listed before this device has attached its chat.
         _openTerminalRoute(
@@ -4330,26 +4343,21 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         );
         return;
       }
-      if (session.activeNativeAcpSessionKey != null) {
-        // The shared terminal replays during selectWindow, before its route
-        // can finish opening. Start accepting that frame now.
-        session.setTerminalParsingPaused(paused: false);
-        ref
-            .read(activeSessionsProvider.notifier)
-            .updateSessionNativeAcpFocus(session.connectionId, key: null);
+      _prepareSessionForTerminalOpen(session);
+      if (_badge.sessionName != null) {
+        final mux = _serviceForBackend(_badge.muxBackend);
+        _runTmuxPreviewAction(
+          mux.selectWindow(
+            session,
+            _badge.sessionName!,
+            window.index,
+            windowId: window.id,
+            extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
+                ? widget.tmuxExtraFlags
+                : null,
+          ),
+        );
       }
-      final mux = _serviceForBackend(_badge.muxBackend);
-      _runTmuxPreviewAction(
-        mux.selectWindow(
-          session,
-          _badge.sessionName!,
-          window.index,
-          windowId: window.id,
-          extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
-              ? widget.tmuxExtraFlags
-              : null,
-        ),
-      );
     }
     widget.onTap();
   }
@@ -4425,18 +4433,32 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       windows: session.remoteIsWindows,
       executable: executable,
     );
-    await _serviceForBackend(_badge.muxBackend).createWindow(
-      session,
-      _badge.sessionName!,
-      command: command,
-      name: info.toolName,
-      workingDirectory: info.workingDirectory,
-      extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
-          ? widget.tmuxExtraFlags
-          : null,
-    );
-    if (mounted) {
+    final wasParsingPaused = session.terminalParsingPaused;
+    if (wasParsingPaused) {
+      session.setTerminalParsingPaused(paused: false);
+    }
+    var handedOffToTerminal = false;
+    try {
+      await _serviceForBackend(_badge.muxBackend).createWindow(
+        session,
+        _badge.sessionName!,
+        command: command,
+        name: info.toolName,
+        workingDirectory: info.workingDirectory,
+        extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
+            ? widget.tmuxExtraFlags
+            : null,
+      );
+      if (!mounted) return;
+      handedOffToTerminal = true;
+      _prepareSessionForTerminalOpen(session);
       widget.onTap();
+    } finally {
+      if (!handedOffToTerminal &&
+          wasParsingPaused &&
+          session.activeNativeAcpSessionKey != null) {
+        session.setTerminalParsingPaused(paused: true);
+      }
     }
   }
 
@@ -4729,18 +4751,17 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       onTogglePin: canEdit ? () => unawaited(_togglePin(window)) : null,
       onTap: key == null
           ? () => _switchAndOpenWindow(window!)
-          : () => unawaited(
-              context.push<void>(
-                buildAgentChatLocation(
-                  hostId: key.hostId,
-                  providerId: key.providerId,
-                  bridgeId: key.bridgeId,
-                  acpSessionId: key.acpSessionId,
-                  connectionId: window != null ? widget.connectionId : null,
-                  tmuxSessionName: window != null ? _badge.sessionName : null,
-                  tmuxWindowIndex: window?.index,
-                  tmuxWindowId: window?.id,
-                ),
+          : () => _openTerminalRoute(
+              context,
+              buildAgentChatLocation(
+                hostId: key.hostId,
+                providerId: key.providerId,
+                bridgeId: key.bridgeId,
+                acpSessionId: key.acpSessionId,
+                connectionId: window != null ? widget.connectionId : null,
+                tmuxSessionName: window != null ? _badge.sessionName : null,
+                tmuxWindowIndex: window?.index,
+                tmuxWindowId: window?.id,
               ),
             ),
       // Closing a bound session goes through the remote window's normal

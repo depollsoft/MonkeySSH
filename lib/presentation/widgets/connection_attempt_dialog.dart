@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -6,6 +8,7 @@ import '../../data/database/database.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/ssh_service.dart';
+import 'acp_launch_routes.dart';
 import 'connection_attempt_logic.dart';
 
 /// Runs a host connection while showing a live progress dialog.
@@ -14,6 +17,8 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   WidgetRef ref,
   Host host, {
   bool forceNew = true,
+  SshConnectionCancellationToken? cancellationToken,
+  ShareRouteRegistration? registerShareRoute,
 }) async {
   final navigator = Navigator.of(context, rootNavigator: true);
   final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
@@ -23,20 +28,66 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   final useHostThemeOverrides = monetizationState.allowsFeature(
     MonetizationFeature.hostSpecificThemes,
   );
-  final dialogFuture = showDialog<void>(
+  final register = registerShareRoute ?? AcpLaunchScope.maybeOf(context);
+  final token =
+      cancellationToken ??
+      SshConnectionCancellationToken(
+        deferAutomaticForwarding: register != null,
+      );
+  Object? owner;
+  bool ownsProgress() =>
+      identical(owner, sessionsNotifier.connectionProgressOwner(host.id));
+
+  // The host-level status moves to a newer connection. Keep this dialog's
+  // own last status so a later failure cannot turn its Cancel into Close.
+  ConnectionAttemptStatus? lastStatus;
+  ConnectionAttemptStatus? progress() {
+    if (ownsProgress()) {
+      lastStatus = sessionsNotifier.getConnectionAttempt(host.id);
+    }
+    return lastStatus;
+  }
+
+  final dialog = DialogRoute<void>(
     context: context,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
     barrierDismissible: false,
-    builder: (_) => _ConnectionAttemptDialog(host: host),
+    builder: (_) =>
+        _ConnectionAttemptDialog(host: host, token: token, progress: progress),
+  );
+
+  if (register?.call(dialog, onRevoke: token.cancel) == false) {
+    return const SshConnectionResult.userCancelled();
+  }
+  final dialogFuture = navigator.push(dialog);
+  var pendingConnection = true;
+  unawaited(
+    token.cancelled.then((_) {
+      if (navigator.mounted && dialog.isActive) {
+        navigator.removeRoute(dialog);
+      }
+    }),
+  );
+  unawaited(
+    dialogFuture.then((_) {
+      if (pendingConnection) token.cancel();
+    }),
   );
 
   late final SshConnectionResult result;
   try {
-    result = await sessionsNotifier.connect(
+    final pending = sessionsNotifier.connect(
       host.id,
+      cancellationToken: token,
       forceNew: forceNew,
       useHostThemeOverrides: useHostThemeOverrides,
     );
+    owner = sessionsNotifier.connectionProgressOwner(host.id);
+    result = await pending;
   } catch (error, stackTrace) {
+    if (token.isCancelled || !dialog.isActive) {
+      return const SshConnectionResult.userCancelled();
+    }
     // Everything caught here comes from connect, so raw transport failures
     // are expected even when their stack has no SSH frame.
     final expectedFailure = isExpectedConnectionAttemptFailure(
@@ -54,41 +105,62 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
       );
     }
     if (error is SshConnectionCancelledException ||
-        (expectedFailure &&
-            (sessionsNotifier.getConnectionAttempt(host.id)?.cancelRequested ??
-                false))) {
+        (expectedFailure && (progress()?.cancelRequested ?? false))) {
       result = const SshConnectionResult.userCancelled();
     } else {
       const message =
           'Connection failed. Check the host settings and try again.';
-      sessionsNotifier.reportConnectionAttemptError(host.id, message);
+      if (ownsProgress()) {
+        sessionsNotifier.reportConnectionAttemptError(host.id, message);
+      }
       result = const SshConnectionResult(success: false, error: message);
+    }
+  } finally {
+    pendingConnection = false;
+    if (token.isCancelled && context.mounted && ownsProgress()) {
+      sessionsNotifier.clearConnectionAttempt(host.id);
     }
   }
 
   final closesDialog =
-      result.cancelled || (result.success && result.connectionId != null);
-  if (closesDialog && navigator.mounted) {
-    navigator.pop();
+      !ownsProgress() ||
+      result.cancelled ||
+      (result.success && result.connectionId != null);
+  // The route can be revoked on lock or expiry while SSH is connecting.
+  // Never dismiss a later picker or clear its new connection attempt.
+  if (token.isCancelled || !dialog.isActive) {
+    return const SshConnectionResult.userCancelled();
+  }
+  if (closesDialog && navigator.mounted && dialog.isActive) {
+    if (dialog.isCurrent) {
+      navigator.pop();
+    } else {
+      navigator.removeRoute(dialog);
+    }
   }
 
   await dialogFuture;
-  sessionsNotifier.clearConnectionAttempt(host.id);
+  if (ownsProgress()) sessionsNotifier.clearConnectionAttempt(host.id);
   return result;
 }
 
 class _ConnectionAttemptDialog extends ConsumerWidget {
-  const _ConnectionAttemptDialog({required this.host});
+  const _ConnectionAttemptDialog({
+    required this.host,
+    required this.progress,
+    required this.token,
+  });
 
   final Host host;
+  final ConnectionAttemptStatus? Function() progress;
+  final SshConnectionCancellationToken token;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(activeSessionsProvider);
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
-    final attempt = sessionsNotifier.getConnectionAttempt(host.id);
+    final attempt = progress();
     final connectionState = attempt?.state ?? SshConnectionState.connecting;
     final logLines = attempt?.logLines ?? const ['Preparing connection…'];
     final statusMessage = attempt?.latestMessage ?? 'Preparing connection…';
@@ -96,6 +168,13 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
     final wasCancelled = attempt?.cancelled ?? false;
     final isCancelling = attempt?.isCancelling ?? false;
     final canCancel = !canClose && !isCancelling;
+    void cancel() {
+      token.cancel();
+      if (ModalRoute.isCurrentOf(context) == true) {
+        Navigator.of(context).pop();
+      }
+    }
+
     final title = switch (true) {
       _ when wasCancelled => 'Connection cancelled',
       _ when isCancelling => 'Cancelling connection',
@@ -109,7 +188,7 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
         if (didPop || !canCancel) {
           return;
         }
-        sessionsNotifier.cancelConnectionAttempt(host.id);
+        cancel();
       },
       child: AlertDialog(
         title: Text(title),
@@ -192,9 +271,7 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
             )
           else
             TextButton(
-              onPressed: canCancel
-                  ? () => sessionsNotifier.cancelConnectionAttempt(host.id)
-                  : null,
+              onPressed: canCancel ? cancel : null,
               child: Text(isCancelling ? 'Cancelling…' : 'Cancel'),
             ),
         ],

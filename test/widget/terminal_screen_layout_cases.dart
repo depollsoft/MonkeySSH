@@ -64,6 +64,30 @@ void registerTerminalScreenLayoutTests() {
         );
       });
 
+      test(
+        'scaffold background matches the active terminal or chat canvas',
+        () {
+          const terminalBg = Color(0xFF002B36);
+          const scaffoldBg = Color(0xFFF8F9FC);
+          expect(
+            resolveTerminalScaffoldBackgroundColor(
+              showsNativeAgent: false,
+              terminalBackground: terminalBg,
+              scaffoldBackground: scaffoldBg,
+            ),
+            terminalBg,
+          );
+          expect(
+            resolveTerminalScaffoldBackgroundColor(
+              showsNativeAgent: true,
+              terminalBackground: terminalBg,
+              scaffoldBackground: scaffoldBg,
+            ),
+            scaffoldBg,
+          );
+        },
+      );
+
       for (final (inset, platformVisible, inputVisible, nativeOwner, expected)
           in <(double, bool?, bool, bool, bool)>[
             (300, null, false, true, true),

@@ -1169,6 +1169,39 @@ void main() {
     );
   });
 
+  test('Claude adapter probes after profile selection on both platforms', () {
+    for (final argv in [
+      acpClaudeAgentProvider.launchCommand.argv,
+      acpClaudeAgentProvider.adapterFallbackCommand!.argv,
+    ]) {
+      for (final windows in [false, true]) {
+        final command = decodeEncodedPowerShell(
+          buildMonkeyMuxAcpProviderCommand(
+            argv,
+            isWindows: windows,
+            providerId: acpClaudeAgentProvider.id,
+            environment: const {'CLAUDE_CONFIG_DIR': 'selected-profile'},
+          ),
+        );
+        final probe = command.indexOf('acp claude-probe');
+        expect(command, contains('MONKEYMUX_CLAUDE_PROBE'));
+        expect(command, contains('selected-profile'));
+        expect(probe, greaterThan(command.indexOf('selected-profile')));
+        expect(
+          probe,
+          lessThan(
+            command.indexOf(
+              windows
+                  ? r'& $__flAcpExe'
+                  : 'exec ${shellEscapePosix(argv.first)}',
+            ),
+          ),
+        );
+        expect(command, isNot(contains('--chrome')));
+      }
+    }
+  });
+
   group('Codex adapter launch environment', () {
     const posixDefault =
         r'''[ -n "${NO_BROWSER+x}" ] || NO_BROWSER='1'; export NO_BROWSER; ''';
@@ -1586,6 +1619,130 @@ void main() {
       await control.remoteClose();
     },
   );
+
+  for (final workspace in [true, false]) {
+    test(
+      'revoked share cannot dispatch an agent after SSH setup (workspace=$workspace)',
+      () async {
+        final installer = _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/bin/monkeymux',
+            platform: 'darwin-arm64',
+            version: 'test',
+          ),
+        );
+        final client = MockSshClient();
+        final session = _sshSession(client, connectionId: 1799);
+        final mux = MonkeyMuxService(installer: installer);
+        final service = MonkeyMuxAcpBridgeService(
+          installer: installer,
+          monkeyMuxService: mux,
+        );
+        final ready = Completer<void>();
+        final release = Completer<void>();
+        final control = _TestChannel();
+        var revoked = false;
+        final slots = <Future<void>>[];
+        if (workspace) {
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async {
+                ready.complete();
+                await release.future;
+                return control.session;
+              });
+        } else {
+          for (var i = 0; i < 2; i++) {
+            slots.add(session.runQueuedExec(() => release.future));
+          }
+          await pumpEventQueue();
+          ready.complete();
+        }
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+          mux.clearCache(session.connectionId);
+        });
+        final starting = service.start(
+          session: session,
+          providerId: 'builtin:opencode',
+          providerLabel: 'OpenCode',
+          launchArgv: const ['/bin/opencode', 'acp'],
+          cwd: '/repo',
+          cancelled: () => revoked,
+        );
+        await ready.future.timeout(const Duration(seconds: 4));
+        await pumpEventQueue();
+        expect(installer.ensureCount, greaterThan(0));
+        revoked = true;
+        release.complete();
+        await expectLater(
+          starting,
+          throwsA(
+            anyOf(
+              isA<MonkeyMuxInstallException>(),
+              isA<MonkeyMuxAcpBridgeException>(),
+            ),
+          ),
+        );
+        await Future.wait(slots);
+        expect(
+          control.writes.map(utf8.decode).join(),
+          isNot(contains('start_acp_bridge')),
+        );
+        if (!workspace) {
+          verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+        }
+        await control.remoteClose();
+      },
+    );
+  }
+
+  test('rejects a revocable waiting stop before opening SSH', () async {
+    final installer = _FakeInstaller(
+      const MonkeyMuxInstallation(
+        executablePath: '/bin/monkeymux',
+        platform: 'darwin-arm64',
+        version: 'test',
+      ),
+    );
+    await expectLater(
+      MonkeyMuxAcpBridgeService(installer: installer).stop(
+        _sshSession(MockSshClient()),
+        _bridgeId,
+        waitForExit: true,
+        cancelled: () => false,
+      ),
+      throwsArgumentError,
+    );
+    expect(installer.ensureCount, 0);
+  });
+
+  test('a revoked share cannot send a stop after helper setup', () async {
+    final gate = Completer<void>();
+    final entered = Completer<void>();
+    final installer = _FakeInstaller(
+      const MonkeyMuxInstallation(
+        executablePath: '/bin/monkeymux',
+        platform: 'darwin-arm64',
+        version: 'test',
+      ),
+      onEnsureInstalled: (_) {
+        entered.complete();
+        return gate.future;
+      },
+    );
+    final client = MockSshClient();
+    var revoked = false;
+    final stopping = MonkeyMuxAcpBridgeService(installer: installer)
+        .stop(_sshSession(client), _bridgeId, cancelled: () => revoked);
+    await entered.future;
+    revoked = true;
+    gate.complete();
+    await expectLater(stopping, throwsA(isA<MonkeyMuxAcpBridgeException>()));
+    verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+  });
 
   test('a start names the session it is for, and says when a bridge was '
       'already running it', () async {

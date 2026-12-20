@@ -121,6 +121,7 @@ final class _AuthTestConnector implements AcpBridgeConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async => const MonkeyMuxAcpBridgeStartResult(bridgeId: _bridgeId);
 
   @override
@@ -147,6 +148,7 @@ final class _AuthTestConnector implements AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {}
 
   @override
@@ -469,6 +471,28 @@ void main() {
           .close(drain: const Duration(milliseconds: 40))
           .timeout(const Duration(seconds: 2));
       expect(channel.destroyed, isTrue);
+    });
+
+    test('revoked share opens no browser after loopback setup', () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = probe.port;
+      await probe.close();
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (_, _) async => _FakeForwardChannel(),
+        urlLauncher: (_, {required mode}) =>
+            fail('Revocation preceded browser launch'),
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+      var revoked = false;
+      final pending = session.openUrl(
+        Uri.parse(
+          'https://auth.example.com/?redirect_uri=http://127.0.0.1:$port/cb',
+        ),
+        cancelled: () => revoked,
+      );
+      revoked = true;
+      expect((await pending).launched, isFalse);
     });
 
     test('dismisses late-opened in-app browser and suppresses external fallback after close', () async {

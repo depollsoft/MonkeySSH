@@ -43,9 +43,11 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
       expect(byLabel['Working tree changes']?.chord, 'Ctrl+Shift+D');
     });
 
-    test('desktop platforms list nothing', () {
-      expect(keyboardShortcutListEntries(TargetPlatform.macOS), isEmpty);
-      expect(keyboardShortcutPrecedenceNote(TargetPlatform.macOS), isEmpty);
+    test('macOS lists command shortcuts while linux lists nothing', () {
+      expect(keyboardShortcutListEntries(TargetPlatform.macOS), isNotEmpty);
+      expect(keyboardShortcutPrecedenceNote(TargetPlatform.macOS), isNotEmpty);
+      expect(keyboardShortcutListEntries(TargetPlatform.linux), isEmpty);
+      expect(keyboardShortcutPrecedenceNote(TargetPlatform.linux), isEmpty);
     });
 
     testWidgets('settings row opens the shortcuts sheet', (tester) async {
@@ -82,7 +84,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
       );
 
       expect(find.text('Keyboard shortcuts'), findsNothing);
-    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 
     testWidgets('peek panel fits a phone-width screen', (tester) async {
       tester.view.physicalSize = const Size(375, 667);

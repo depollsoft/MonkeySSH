@@ -871,6 +871,19 @@ bool resolveShowTerminalViewportMenuActions({
   required bool nativeAgentActive,
 }) => !nativeAgentActive;
 
+/// Resolves the connection screen's [Scaffold.backgroundColor].
+///
+/// When the system keyboard lifts the body, the [Scaffold]'s own [Material]
+/// keeps painting all the way to the bottom of the screen behind the keyboard.
+/// Matching it to the active canvas keeps a translucent keyboard showing the
+/// terminal's background (including OSC 11 overrides and unlinked app themes)
+/// or the native chat's canvas rather than the chrome surface color.
+Color resolveTerminalScaffoldBackgroundColor({
+  required bool showsNativeAgent,
+  required Color terminalBackground,
+  required Color scaffoldBackground,
+}) => showsNativeAgent ? scaffoldBackground : terminalBackground;
+
 /// Resolves the wide-layout sidebar width while the user drags it.
 double resolveTmuxSidebarWidth({
   required bool isExpanded,

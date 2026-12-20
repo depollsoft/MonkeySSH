@@ -1,7 +1,5 @@
 import 'package:flutter/foundation.dart';
 
-import 'acp_handoff.dart';
-import 'acp_protocol.dart';
 import 'acp_provider.dart';
 import 'acp_session_state.dart';
 import 'agent_catalog.dart';
@@ -162,9 +160,8 @@ final class TerminalDemoteEligibility {
   /// Exact CLI session ID to resume, when known.
   final String? sessionId;
 
-  /// Original ACP session ID owned by the native bridge (for example
-  /// `cursor~<uuid>` for adopted `any-agent` chats) to pass to MonkeyMux so
-  /// the server validates and resolves the backend session.
+  /// Original ACP session ID owned by the native bridge to pass to MonkeyMux
+  /// so the server validates and resolves the backend session.
   final String? acpSessionId;
 }
 
@@ -291,42 +288,12 @@ TerminalDemoteEligibility evaluateTerminalDemoteEligibility({
     );
   }
 
-  AgentLaunchTool? tool;
-  String? sessionId;
   final rawSessionId = _firstNonEmpty(
     session?.key.acpSessionId,
     window.nativeAcpSessionId,
   );
-
-  if (providerId == kAcpAnyAgentProviderId) {
-    final adopted = _parseAdoptedSessionId(rawSessionId);
-    if (session != null) {
-      final modelOption = session.configOptions
-          .whereType<AcpSelectConfigOption>()
-          .where((option) => option.id == kAcpAnyAgentModelOptionId)
-          .firstOrNull;
-      final currentValue = modelOption?.currentValue.trim();
-      if (currentValue != null && currentValue.contains('/')) {
-        final agentId = currentValue.split('/').first.trim();
-        tool = agentLaunchToolForWireOrHandoffId(agentId);
-      }
-    }
-    if (adopted != null) {
-      tool ??= agentLaunchToolForWireOrHandoffId(adopted.agentId);
-      sessionId = adopted.sessionId;
-    } else {
-      sessionId = rawSessionId;
-    }
-    if (tool == null) {
-      return const TerminalDemoteEligibility.disabled(
-        disabledReason:
-            'Send a turn or select an agent before dropping to a terminal.',
-      );
-    }
-  } else {
-    tool = agentLaunchToolForBuiltinAcpProviderId(providerId);
-    sessionId = rawSessionId;
-  }
+  final tool = agentLaunchToolForBuiltinAcpProviderId(providerId);
+  final sessionId = rawSessionId;
 
   if (tool == null) {
     return const TerminalDemoteEligibility.disabled(
@@ -383,15 +350,4 @@ String? _firstNonEmpty(String? first, String? second) {
   final b = second?.trim();
   if (b != null && b.isNotEmpty) return b;
   return null;
-}
-
-({String agentId, String sessionId})? _parseAdoptedSessionId(String? raw) {
-  final trimmed = raw?.trim();
-  if (trimmed == null || trimmed.isEmpty) return null;
-  final separator = trimmed.indexOf('~');
-  if (separator <= 0 || separator >= trimmed.length - 1) return null;
-  final agentId = trimmed.substring(0, separator).trim();
-  final sessionId = trimmed.substring(separator + 1).trim();
-  if (agentId.isEmpty || sessionId.isEmpty) return null;
-  return (agentId: agentId, sessionId: sessionId);
 }

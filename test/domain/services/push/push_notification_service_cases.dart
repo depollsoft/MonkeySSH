@@ -179,6 +179,7 @@ class _FakeLink implements PushHostLink {
   List<bool>? presenceReports;
   bool unsupported = false;
   String testResult = 'sent';
+  void Function()? onTest;
   Completer<void>? testGate;
   Completer<void>? retryGate;
   bool legacyTest = false;
@@ -195,6 +196,8 @@ class _FakeLink implements PushHostLink {
   /// Whether the helper applies registration events (0.1.233+) and echoes
   /// them on push_registered.
   bool filtersEvents = true;
+  bool supportsMute = false;
+  bool loseRegisterReply = false;
 
   /// Whether push_unregister fails, as when the connection drops mid-way.
   bool failUnregister = false;
@@ -222,6 +225,7 @@ class _FakeLink implements PushHostLink {
         ? null
         : wrongTarget ?? registeredTarget;
     if (command['type'] == 'push_test_targeted') {
+      onTest?.call();
       if (legacyTest) {
         return const MonkeyMuxPushControlResult(ok: false, unsupported: true);
       }
@@ -233,6 +237,7 @@ class _FakeLink implements PushHostLink {
     }
     if (command['type'] == 'push_register') {
       await registerGate?.future;
+      if (loseRegisterReply) throw StateError('registration reply lost');
       final result = registerResult;
       if (result != null) {
         registerResult = null;
@@ -249,7 +254,10 @@ class _FakeLink implements PushHostLink {
         ok: true,
         result: 'registered',
         testTarget: legacyTest ? null : wrongRegistration ?? registeredTarget,
-        events: filtersEvents ? (push['events']! as List<String>) : null,
+        events: filtersEvents
+            ? ((supportsMute ? push['resumeEvents'] : null) ?? push['events'])!
+                  as List<String>
+            : null,
       );
     }
     return MonkeyMuxPushControlResult(
@@ -265,9 +273,11 @@ class _FakeLink implements PushHostLink {
 class _MemoryContextStore implements PushNotificationContextStore {
   String? stored;
   int writes = 0;
+  Completer<void>? writeGate;
 
   @override
   Future<void> write(String encoded) async {
+    await writeGate?.future;
     stored = encoded;
     writes++;
   }
@@ -447,7 +457,14 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       final link = _FakeLink(connectionId: 10, hostId: 1);
       h.links.add(link);
       await h.start();
+      await h.editHost(
+        1,
+        const HostNotificationPrefs()
+            .withPreset(HostNotificationPreset.attention)
+            .withMuteUntil(h.now.add(const Duration(hours: 1))),
+      );
       await h.controller.syncNow();
+      await h.editHost(1, h.hostPrefs[1]!.withMuteUntil(null));
       h.controller.reportVisibility(foreground: true, viewedHostId: 1);
       await pumpEventQueue();
 
@@ -1867,6 +1884,166 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           link.commands.lastWhere((command) => command['type'] == type)['push']!
               as Map<String, Object?>;
 
+      test(
+        'an unrelated blocked SSH sync cannot delay the device mute',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          final gate = Completer<void>();
+          final link = _FakeLink(connectionId: 10, hostId: 1)
+            ..registerGate = gate;
+          h.links.add(link);
+          final blocked = h.controller.syncNow();
+          try {
+            await pumpEventQueue();
+            expect(link.types, contains('push_register'));
+            final until = h.now.add(const Duration(hours: 1));
+            await h.editHost(
+              2,
+              const HostNotificationPrefs().withMuteUntil(until),
+            );
+            final cached = PushNotificationContext.decode(h.context.stored)!;
+            final host = cached.hostIds.keys.singleWhere(
+              (ref) => cached.hostIds[ref] == 2,
+            );
+            expect(cached.mutedUntilMs[host], until.millisecondsSinceEpoch);
+          } finally {
+            gate.complete();
+            await blocked;
+          }
+          await h.controller.disable();
+          expect(h.context.stored, isNull);
+        },
+      );
+
+      test('opt-out removes a mute context write still in flight', () async {
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        final gate = Completer<void>();
+        h.context.writeGate = gate;
+        await h.editHost(
+          1,
+          const HostNotificationPrefs().withMuteUntil(
+            h.now.add(const Duration(hours: 1)),
+          ),
+        );
+        final disabled = h.controller.disable();
+        await pumpEventQueue();
+        gate.complete();
+        await disabled;
+        await pumpEventQueue();
+        expect(h.context.stored, isNull);
+        expect(h.state.enabled, isFalse);
+      });
+
+      test(
+        'early unmute replaces a registration whose reply was lost',
+        () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1);
+          h.links.add(link);
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          link.loseRegisterReply = true;
+          await h.editHost(
+            1,
+            const HostNotificationPrefs().withMuteUntil(
+              h.now.add(const Duration(hours: 1)),
+            ),
+          );
+          await h.controller.syncNow();
+          expect(lastOf(link, 'push_register')['events'], isEmpty);
+          link.loseRegisterReply = false;
+          await h.editHost(1, const HostNotificationPrefs());
+          await h.controller.syncNow();
+          expect(
+            lastOf(link, 'push_register')['events'],
+            const HostNotificationPrefs().pushEvents,
+          );
+        },
+      );
+
+      test('mute, edits, expiry and early unmute refresh registration and cached context', () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        h.terminalNotifications = false;
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        final until = h.now.add(const Duration(hours: 1));
+        final muted = const HostNotificationPrefs().withMuteUntil(until);
+        await h.editHost(1, muted);
+        await h.controller.syncNow();
+        Map<String, Object?> registration() => lastOf(link, 'push_register');
+        final hostRef = registration()['hostRef']! as String;
+        expect(registration()['events'], isEmpty);
+        // The legacy fake only echoes events, not resumeEvents.
+        expect(h.state.legacyMuteHostIds, {1});
+        expect(h.state.linkedHostIds, {1});
+        expect(
+          registration()['muteForMs'],
+          const Duration(hours: 1).inMilliseconds,
+        );
+        expect(registration()['resumeEvents'], [
+          'attention',
+          'finished',
+          'bell',
+        ]);
+        expect(h.state.disabledHostIds, isEmpty);
+
+        h.now = h.now.add(const Duration(minutes: 45));
+        final changed = muted.withPreset(HostNotificationPreset.attention);
+        await h.editHost(1, changed);
+        await h.controller.syncNow();
+        expect(
+          registration()['muteForMs'],
+          const Duration(minutes: 15).inMilliseconds,
+        );
+        expect(registration()['resumeEvents'], ['attention']);
+        expect(registration()['events'], isEmpty);
+        final cached = PushNotificationContext.decode(h.context.stored)!;
+        expect(cached.mutedUntilMs, {hostRef: until.millisecondsSinceEpoch});
+        final request = PushEvent(
+          hostRef: hostRef,
+          kind: PushEventKind.permission,
+          timestamp: h.now,
+        );
+        expect(cached.allows(request, now: h.now), isFalse);
+        expect(cached.allows(request, now: until), isTrue);
+        expect(cached.allowed[hostRef], {'attention'});
+
+        // No link at expiry: the legacy helper still needs an ordinary
+        // registration even though the device mute has ended.
+        h.links.clear();
+        h.now = until;
+        await h.controller.syncNow();
+        expect(h.state.linkedHostIds, isEmpty);
+        expect(h.state.legacyMuteHostIds, {1});
+        h.links.add(link);
+        await h.controller.syncNow();
+        expect(h.state.linkedHostIds, {1});
+        expect(registration()['events'], ['attention']);
+        expect(registration().containsKey('muteForMs'), isFalse);
+        expect(h.state.legacyMuteHostIds, isEmpty);
+
+        await h.editHost(
+          1,
+          changed.withMuteUntil(until.add(const Duration(hours: 1))),
+        );
+        await h.controller.syncNow();
+        expect(registration()['events'], isEmpty);
+        await h.editHost(1, changed.withMuteUntil(null));
+        await h.controller.syncNow();
+        expect(registration()['events'], ['attention']);
+        expect(
+          PushNotificationContext.decode(h.context.stored)!.mutedUntilMs,
+          isEmpty,
+        );
+        expect(h.gateway.registrations, hasLength(1));
+      });
+
       test('a registration carries the host\'s notification kinds', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);
         h.links.add(link);
@@ -1922,6 +2099,24 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           expect(link.types, contains('push_register'));
         },
       );
+
+      test('a mute takes back a legacy unfiltered registration even with every kind on', () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1)
+          ..filtersEvents = false;
+        h.links.add(link);
+        h.hostPrefs[1] = const HostNotificationPrefs().withMuteUntil(
+          h.now.add(const Duration(minutes: 15)),
+        );
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        expect(lastOf(link, 'push_register')['events'], isEmpty);
+        expect(
+          link.types,
+          containsAllInOrder(['push_register', 'push_unregister']),
+        );
+        expect(h.state.registeredHostIds, isEmpty);
+      });
 
       test('a helper that cannot filter is not left sending what was turned '
           'off', () async {
@@ -2019,6 +2214,48 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(h.state.registeredHostIds, isEmpty);
       });
 
+      test(
+        'a failed startup host lookup recovers an opt-out without another edit',
+        () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1);
+          h.links.add(link);
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          expect(h.state.registeredHostIds, {1});
+
+          h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+          h.hostSettingsFail = true;
+          link.commands.clear();
+          await h.restart();
+          await h.controller.syncNow();
+          final cached = PushNotificationContext.decode(h.context.stored)!;
+          final hostRef = cached.hostIds.keys.singleWhere(
+            (ref) => cached.hostIds[ref] == 1,
+          );
+          expect(cached.allowed[hostRef], isEmpty);
+          expect(
+            await h.controller.sendTest(),
+            PushTestOutcome.registrationUnavailable,
+          );
+          expect(link.commands, isEmpty);
+
+          h.hostSettingsFail = false;
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.state.disabledHostIds, {1});
+          expect(link.types, contains('push_unregister'));
+          expect(h.state.registeredHostIds, isEmpty);
+          expect(await h.controller.sendTest(), PushTestOutcome.noEnabledHost);
+          expect(link.types, isNot(contains('push_test_targeted')));
+          expect(link.types, isNot(contains('push_register')));
+          await h.editHost(1, const HostNotificationPrefs());
+          await h.controller.syncNow();
+          expect(h.state.disabledHostIds, isEmpty);
+          expect(link.types, contains('push_register'));
+        },
+      );
+
       test('program notifications are left out of every registration while '
           'the app-wide switch is off', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);
@@ -2041,6 +2278,47 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(h.hostPrefs[2]!.pushWhenClosed, isFalse);
         await h.restart();
         expect(h.state.disabledHostIds, {2});
+      });
+
+      test('background presence covers local windows and bridges across mute expiry', () async {
+        const bridge = '0123456789abcdef0123456789abcdef';
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        h.alertListeners.add(link.connectionId);
+        h.bridgesByHost[1] = [bridge];
+        final until = h.now.add(const Duration(seconds: 1));
+        final prefs = const HostNotificationPrefs().withMuteUntil(until);
+        h.hostPrefs[1] = prefs;
+        await h.start();
+        await h.controller.enable();
+        h.controller.reportVisibility(foreground: false);
+        await h.controller.syncNow();
+
+        expect(lastOf(link, 'push_register')['muteForMs'], 1000);
+        final presence = lastOf(link, 'push_presence');
+        expect(presence['local'], isTrue);
+        expect(presence['alerts'], isTrue);
+        expect(presence['notices'], isTrue);
+        expect(presence['bridges'], [bridge]);
+        expect(presence['hostRef'], lastOf(link, 'push_register')['hostRef']);
+        expect(
+          HostNotificationKind.values.where(
+            (kind) => prefs.allows(kind, now: h.now),
+          ),
+          isEmpty,
+        );
+
+        // Local delivery resumes before any new registration or heartbeat.
+        h.now = until;
+        expect(
+          HostNotificationKind.values.every(
+            (kind) => prefs.allows(kind, now: h.now),
+          ),
+          isTrue,
+        );
+        await h.controller.syncNow();
+        expect(lastOf(link, 'push_presence'), presence);
+        expect(lastOf(link, 'push_register')['events'], prefs.pushEvents);
       });
 
       test('the background claims follow the host\'s kinds and the app-wide '
@@ -2071,6 +2349,65 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       group('test registration snapshot on ${platform.name}', () {
         setUp(() => debugDefaultTargetPlatformOverride = platform);
         tearDown(() => debugDefaultTargetPlatformOverride = null);
+        test('a targeted test keeps the saved host muted and verifies its identity', () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1)
+            ..supportsMute = true;
+          h.links.add(link);
+          final until = h.now.add(const Duration(minutes: 15));
+          h.hostPrefs[1] = const HostNotificationPrefs().withMuteUntil(until);
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          final registration =
+              link.commands.lastWhere(
+                    (command) => command['type'] == 'push_register',
+                  )['push']!
+                  as Map;
+          expect(registration['events'], isEmpty);
+          expect(registration['resumeEvents'], contains('attention'));
+          expect(h.state.legacyMuteHostIds, isEmpty);
+          final result = await h.controller.sendTestWithResult();
+          expect(result.outcome, PushTestOutcome.sent);
+          expect(result.hostId, 1);
+          final command = link.commands.last;
+          expect(command['type'], 'push_test_targeted');
+          final selector = command['push']! as Map;
+          expect(selector['hostRef'], registration['hostRef']);
+          expect(selector['deviceId'], registration['deviceId']);
+          expect(selector, isNot(contains('ticket')));
+          final ticket = registration['ticket']! as String;
+          expect(
+            selector['ticketHash'],
+            crypto.sha256
+                .convert(utf8.encode(ticket))
+                .toString()
+                .substring(0, 32),
+          );
+          final context = PushNotificationContext.decode(h.context.stored)!;
+          PushEvent event(PushEventKind kind) => PushEvent(
+            hostRef: registration['hostRef']! as String,
+            kind: kind,
+            timestamp: h.now,
+          );
+          expect(context.allows(event(PushEventKind.test), now: h.now), isTrue);
+          expect(
+            context.allows(event(PushEventKind.permission), now: h.now),
+            isFalse,
+          );
+          expect(
+            context.allows(event(PushEventKind.permission), now: until),
+            isTrue,
+          );
+
+          link.wrongTarget = 'wrong';
+          final unverified = await h.controller.sendTestWithResult();
+          expect(unverified.outcome, PushTestOutcome.targetUnverified);
+          expect(unverified.hostId, isNull);
+          expect(link.types.where((t) => t == 'push_register'), hasLength(1));
+          expect(h.hostPrefs[1]!.mutedUntilMs, until.millisecondsSinceEpoch);
+          h.expectLogsClean();
+        });
+
         test(
           'cached opt-in cannot authorize a test after a read failure',
           () async {
@@ -2096,7 +2433,18 @@ void registerDomainServicesPushPushNotificationServiceTests() {
               PushTestOutcome.noEnabledHost,
             );
             expect(link.types, isNot(contains('push_register')));
+            // A missed opt-out is now reconciled by the sync. A bare read
+            // cannot undo it until the host watcher confirms the new edit.
+            await pumpEventQueue();
+            expect(h.state.disabledHostIds, {1});
+            expect(link.types, contains('push_unregister'));
             h.hostPrefs[1] = const HostNotificationPrefs();
+            expect(
+              await h.controller.sendTest(),
+              PushTestOutcome.registrationUnavailable,
+            );
+            expect(link.types, isNot(contains('push_test_targeted')));
+            await h.editHost(1, const HostNotificationPrefs());
             expect(await h.controller.sendTest(), PushTestOutcome.sent);
             expect(h.gateway.ticketGeneration, 1);
             h.expectLogsClean();
@@ -2765,6 +3113,168 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       );
       expect(h.gateway.registrations, hasLength(renewals));
     });
+
+    for (final withDisabledPeer in [false, true]) {
+      test(
+        'missing saved choice is unknown (disabled peer: $withDisabledPeer)',
+        () async {
+          h.hostPrefs[2] = const HostNotificationPrefs(pushWhenClosed: false);
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          h.hostIds = () => [2];
+          final missing = _FakeLink(connectionId: 10, hostId: 1);
+          h.links.add(missing);
+          if (withDisabledPeer) {
+            h.links.add(_FakeLink(connectionId: 11, hostId: 2));
+          }
+          expect(
+            await h.controller.sendTest(),
+            PushTestOutcome.registrationUnavailable,
+          );
+          for (final link in h.links) {
+            expect(link.types, isNot(contains('push_register')));
+            expect(link.types, isNot(contains('push_test_targeted')));
+          }
+        },
+      );
+    }
+
+    test('an unknown peer does not block a verified test host', () async {
+      h.hostIds = () => [2];
+      final missing = _FakeLink(connectionId: 10, hostId: 1);
+      final enabled = _FakeLink(connectionId: 11, hostId: 2);
+      h.links.addAll([missing, enabled]);
+      await h.start();
+      await h.controller.enable();
+      expect(await h.controller.sendTest(), PushTestOutcome.sent);
+      expect(missing.commands, isEmpty);
+      expect(enabled.types, contains('push_test_targeted'));
+    });
+
+    test('a pending controller opt-out blocks an unconfirmed edit', () async {
+      h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+      await h.start();
+      await h.controller.enable();
+      final link = _FakeLink(connectionId: 10, hostId: 1);
+      h.links.add(link);
+      expect(await h.controller.sendTest(), PushTestOutcome.noEnabledHost);
+
+      // No host watcher event yet. Recovering another host's missed opt-out
+      // must not clear the pending disable for this one.
+      h.hostPrefs[1] = const HostNotificationPrefs();
+      h.hostSettingsFail = true;
+      expect(
+        await h.controller.sendTest(),
+        PushTestOutcome.registrationUnavailable,
+      );
+      h.hostSettingsFail = false;
+      expect(
+        await h.controller.sendTest(),
+        PushTestOutcome.registrationUnavailable,
+      );
+      h.hostPrefs[2] = const HostNotificationPrefs(pushWhenClosed: false);
+      await h.controller.syncNow();
+      await pumpEventQueue();
+      expect(h.state.disabledHostIds, {1, 2});
+      expect(
+        await h.controller.sendTest(),
+        PushTestOutcome.registrationUnavailable,
+      );
+      expect(link.types, isNot(contains('push_register')));
+      expect(link.types, isNot(contains('push_test_targeted')));
+
+      await h.editHost(1, const HostNotificationPrefs());
+      expect(await h.controller.sendTest(), PushTestOutcome.sent);
+    });
+
+    for (final change in [
+      'missing row',
+      'read failure',
+      'disconnected',
+      'opt-out',
+    ]) {
+      test('a test retry cannot switch aliases after $change', () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        final peer = _FakeLink(connectionId: 11, hostId: 2);
+        h.links.add(link);
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        link.commands.clear();
+        link.testResults.add('not_registered');
+        link.onTest = () {
+          h.links.add(peer);
+          if (change == 'missing row') h.hostIds = () => [2];
+          if (change == 'read failure') h.hostSettingsFail = true;
+          if (change == 'disconnected') h.links.remove(link);
+          if (change == 'opt-out') {
+            h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+          }
+        };
+        expect(
+          await h.controller.sendTest(),
+          change == 'disconnected' || change == 'opt-out'
+              ? PushTestOutcome.registrationChanged
+              : PushTestOutcome.registrationUnavailable,
+        );
+        expect(
+          link.types.where((type) => type == 'push_test_targeted'),
+          hasLength(1),
+        );
+        expect(link.types, isNot(contains('push_register')));
+        expect(peer.types, isNot(contains('push_test_targeted')));
+      });
+    }
+
+    test('test delivery rechecks saved opt-outs before retrying', () async {
+      final link = _FakeLink(connectionId: 10, hostId: 1);
+      h.links.add(link);
+      await h.start();
+      await h.controller.enable();
+      await h.controller.syncNow();
+      link.commands.clear();
+      link.testResults.add('not_registered');
+      link.onTest = () {
+        h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+      };
+
+      expect(
+        await h.controller.sendTest(),
+        PushTestOutcome.registrationChanged,
+      );
+      await pumpEventQueue();
+      expect(
+        link.types.where((type) => type == 'push_test_targeted'),
+        hasLength(1),
+      );
+      expect(link.types, isNot(contains('push_register')));
+      expect(link.types, contains('push_unregister'));
+    });
+
+    test(
+      'unreadable preferences cannot authorize a new registration or test',
+      () async {
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        h.hostSettingsFail = true;
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        expect(
+          await h.controller.sendTest(),
+          PushTestOutcome.registrationUnavailable,
+        );
+        expect(link.types, isNot(contains('push_register')));
+        expect(link.types, isNot(contains('push_test_targeted')));
+        h.hostSettingsFail = false;
+        expect(await h.controller.sendTest(), PushTestOutcome.sent);
+        expect(
+          link.types,
+          containsAllInOrder(['push_register', 'push_test_targeted']),
+        );
+      },
+    );
 
     group('review round 1', () {
       test('an offline opt-out still turns auto-init off and retries the '

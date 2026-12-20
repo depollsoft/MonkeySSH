@@ -469,12 +469,31 @@ void registerPresentationShortcutsAppShortcutsTests() {
       });
     });
 
-    test('desktop platforms reserve nothing', () {
-      for (final platform in [
-        TargetPlatform.macOS,
-        TargetPlatform.windows,
-        TargetPlatform.linux,
-      ]) {
+    test('macOS uses command chords like iOS', () {
+      expect(
+        appShortcutSchemeFor(TargetPlatform.macOS),
+        AppShortcutModifierScheme.command,
+      );
+      expect(
+        _match(
+          LogicalKeyboardKey.keyT,
+          platform: TargetPlatform.macOS,
+          meta: true,
+        )?.action,
+        AppShortcutAction.newWindow,
+      );
+      expect(
+        _match(
+          LogicalKeyboardKey.keyW,
+          platform: TargetPlatform.macOS,
+          meta: true,
+        )?.action,
+        AppShortcutAction.closeWindow,
+      );
+    });
+
+    test('windows and linux reserve nothing', () {
+      for (final platform in [TargetPlatform.windows, TargetPlatform.linux]) {
         expect(appShortcutsFor(platform), isEmpty);
         expect(appShortcutBindings(platform), isEmpty);
         expect(

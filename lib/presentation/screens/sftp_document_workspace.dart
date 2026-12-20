@@ -95,6 +95,11 @@ extension _SftpDocuments on _SftpScreenState {
           files: _filesForFilter(''),
           current: directory == path ? fileName : null,
           host: _hostLabel,
+          shareBar: _sharedUpload(
+            pane,
+            owner: route,
+            blocked: loading || failed,
+          ),
           loading: loading,
           failed: failed,
           onBack: leaveFor,
@@ -213,6 +218,7 @@ class _SiblingList extends StatefulWidget {
     required this.files,
     required this.current,
     required this.host,
+    required this.shareBar,
     required this.loading,
     required this.failed,
     required this.onBack,
@@ -233,6 +239,7 @@ class _SiblingList extends StatefulWidget {
   final ValueChanged<SftpName> onOpen;
   final ValueChanged<SftpName> onOptions;
   final String? host;
+  final Widget? shareBar;
 
   @override
   State<_SiblingList> createState() => _SiblingListState();
@@ -382,6 +389,9 @@ class _SiblingListState extends State<_SiblingList> {
                         },
                       ),
               ),
+              if (widget.shareBar case final bar?)
+                // Keep the pane divider visible beside the upload controls.
+                Padding(padding: const EdgeInsets.only(right: 1), child: bar),
             ],
           ),
         ),

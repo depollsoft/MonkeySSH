@@ -210,7 +210,8 @@ final String _profilePrefix = [
   '__fl_profile_path=\$( set +e; ${_profileSourcing()} ); ',
   r'[ -n "$__fl_profile_path" ] && export PATH="$__fl_profile_path"; ',
   'unset __fl_rc __fl_p __fl_profile_path; ',
-  _defaultPathExport,
+  remoteZshLoginPathPrefix,
+  remoteFallbackPathPrefix,
 ].join();
 
 /// The login PATH setup above, for other host scripts that must find tools
@@ -228,7 +229,8 @@ final String _userPathPrefix = [
   '__fl_profile_path=\$( set +e; ${_profileSourcing()} ); ',
   r'[ -n "$__fl_profile_path" ] && export PATH="$__fl_profile_path"; ',
   'unset __fl_rc __fl_p __fl_profile_path; ',
-  r'export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; ',
+  remoteZshLoginPathPrefix,
+  remoteSystemPathPrefix,
 ].join();
 const _pathMarker = '__monkeyssh_agent_path__=';
 const _envPathMarker = '__monkeyssh_agent_env_path__=';
@@ -563,8 +565,7 @@ AgentRuntimeDefinition? agentCliRuntimeDefinitionForTool(
 ) => _cliRuntimeByTool[tool];
 
 /// Returns the runtime definition whose installed version matches the process
-/// launched for built-in ACP [providerId], or `null` for `any-agent` and
-/// custom providers.
+/// launched for built-in ACP [providerId], or `null` for custom providers.
 AgentRuntimeDefinition? agentAcpRuntimeDefinitionForProviderId(
   String providerId,
 ) {

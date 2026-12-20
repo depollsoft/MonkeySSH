@@ -1,10 +1,12 @@
 What's new
 
-- Set instructions for a project or your remote account. MonkeyMux shares them with supported agents in chat and terminal windows.
-- Preview HTML over SFTP, including unsaved edits.
-- Find recent sessions and live project windows in one picker.
+- Resume your last terminal or native chat from the host list.
+- See questions and approvals across connected hosts in Connections.
+- Choose a different chat on each device.
+- Use !git status to share the result with the agent or !!git status to keep it in chat.
+- Edit text files up to 10 MB over SFTP and save downloads directly to Files.
 
 What's fixed
 
-- Native Codex chats use the host's Codex installation when available.
-- Chats have more time to start on slower hosts. Browse files stays available if a folder lookup fails.
+- Tapping a terminal window opens it instead of returning to chat.
+- Chats stay visible while reconnecting.

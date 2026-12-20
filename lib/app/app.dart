@@ -8,6 +8,8 @@ import '../data/repositories/host_repository.dart';
 import '../domain/models/terminal_theme.dart';
 import '../domain/models/terminal_themes.dart';
 import '../domain/services/acp_composer_draft_store.dart';
+import '../domain/services/acp_handoff_agent_discovery.dart';
+import '../domain/services/acp_handoff_service.dart';
 import '../domain/services/acp_lifecycle_service.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/background_ssh_service.dart';
@@ -26,6 +28,7 @@ import '../presentation/widgets/system_bottom_inset.dart';
 import 'app_link_navigation.dart';
 import 'app_metadata.dart';
 import 'auth_lifecycle_controller.dart';
+import 'incoming_share_bridge.dart';
 import 'notification_navigation.dart';
 import 'push_notification_bridge.dart';
 import 'router.dart';
@@ -91,7 +94,9 @@ class FluttyApp extends ConsumerWidget {
               child: PlatformKeyboardInsetMediaQuery(
                 child: SwipeSnackBarMessenger(
                   child: AppShortcutsHost(
-                    child: child ?? const SizedBox.shrink(),
+                    child: IncomingShareBridge(
+                      child: child ?? const SizedBox.shrink(),
+                    ),
                   ),
                 ),
               ),
@@ -157,6 +162,7 @@ class _BackgroundLifecycleBridgeState
   ProviderSubscription<AuthState>? _authStateSubscription;
   ProviderSubscription<void>? _hostOrchestratorSyncSubscription;
   ProviderSubscription<void>? _nearbySyncSubscription;
+  ProviderSubscription<AcpHandoffService>? _acpHandoffServiceSubscription;
   List<Host> _latestHomeScreenShortcutHosts = const <Host>[];
   Set<int> _latestPinnedHomeScreenShortcutHostIds = const <int>{};
   bool _hasLoadedHomeScreenShortcutHosts = false;
@@ -258,6 +264,13 @@ class _BackgroundLifecycleBridgeState
       hostOrchestratorSyncProvider,
       (_, _) {},
     );
+    // Registers the host handoff service with the session manager so direct
+    // agent switching and MCP task delegation work even when a native chat
+    // opens before TerminalScreen mounts.
+    _acpHandoffServiceSubscription = ref.listenManual<AcpHandoffService>(
+      acpHandoffServiceProvider,
+      (_, _) {},
+    );
   }
 
   @override
@@ -271,6 +284,7 @@ class _BackgroundLifecycleBridgeState
     _authStateSubscription?.close();
     _hostOrchestratorSyncSubscription?.close();
     _nearbySyncSubscription?.close();
+    _acpHandoffServiceSubscription?.close();
     super.dispose();
   }
 

@@ -227,6 +227,7 @@ abstract interface class AcpBridgeConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   });
 
   /// Lists running bridges on [hostId], installing or updating MonkeyMux after
@@ -255,6 +256,7 @@ abstract interface class AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   });
 
   /// Attaches to an existing bridge, returning a live ACP client bound to a
@@ -438,6 +440,7 @@ final class MonkeyMuxAcpBridgeConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     final session = await _sessionResolver(hostId);
     // Restoring an expired bridge can supply the default command without
@@ -464,6 +467,7 @@ final class MonkeyMuxAcpBridgeConnector
       cwd: cwd,
       orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),
       confirmInstall: confirmInstall,
+      cancelled: cancelled,
       resumeSessionId: resumeSessionId,
     );
   }
@@ -697,9 +701,15 @@ final class MonkeyMuxAcpBridgeConnector
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     final session = await _sessionResolver(hostId);
-    await _bridgeService.stop(session, bridgeId, waitForExit: waitForExit);
+    await _bridgeService.stop(
+      session,
+      bridgeId,
+      waitForExit: waitForExit,
+      cancelled: cancelled,
+    );
   }
 
   @override

@@ -677,13 +677,6 @@ class Terminal
     _notifyInputListeners();
   }
 
-  /// Similar to [textInput], except that when the program tells the terminal
-  /// that it supports [bracketedPasteMode], the text is wrapped in escape
-  /// sequences to indicate that it is a paste operation. Prefer this method
-  /// over [textInput] when pasting text.
-  ///
-  /// See also:
-  /// - [textInput]
   /// Terminal control sequences and unsafe controls stripped from pastes, in
   /// the order they are applied.
   static final _pasteControlPatterns = [
@@ -694,15 +687,27 @@ class Terminal
     RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f]'), // C0 but tab, LF and CR
   ];
 
-  void paste(String text) {
+  /// The exact paste payload before optional bracketed-paste framing.
+  /// Reviewing a paste must not send input or notify listeners.
+  String normalizePasteText(String text) {
     for (final pattern in _pasteControlPatterns) {
       text = text.replaceAll(pattern, '');
     }
 
     text = text.replaceAll('\r\n', '\n');
     text = text.replaceAll('\r', '\n');
-    text = text.replaceAll('\n', _lineFeedMode ? '\r\n' : '\r');
+    return text.replaceAll('\n', _lineFeedMode ? '\r\n' : '\r');
+  }
 
+  /// Similar to [textInput], except that when the program tells the terminal
+  /// that it supports [bracketedPasteMode], the text is wrapped in escape
+  /// sequences to indicate that it is a paste operation. Prefer this method
+  /// over [textInput] when pasting text.
+  ///
+  /// See also:
+  /// - [textInput]
+  void paste(String text) {
+    text = normalizePasteText(text);
     if (_bracketedPasteMode) {
       onOutput?.call(_emitter.bracketedPaste(text));
       _notifyInputListeners();

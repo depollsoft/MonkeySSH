@@ -286,6 +286,18 @@ Future<void> _fillRequiredHostFields(WidgetTester tester) async {
   await tester.enterText(find.byKey(const Key('host-username-field')), 'root');
 }
 
+Future<void> _openAlertControls(WidgetTester tester, Finder customize) async {
+  // Finish the focused field's reveal before moving the form to the switch.
+  tester.binding.focusManager.primaryFocus?.unfocus();
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+  await Scrollable.ensureVisible(tester.element(customize), alignment: 0.5);
+  await tester.pump();
+  await tester.tap(find.text('Customize').hitTestable());
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
+}
+
 Future<void> _selectStartupMode(WidgetTester tester, String label) async {
   final formScroll = find.byType(Scrollable).first;
   final startupModeField = find.byKey(const Key('host-startup-mode-field'));
@@ -837,6 +849,82 @@ void main() {
       expect(name(), 'new-host');
     });
 
+    testWidgets('draft mute uses the current name and waits for Save', (
+      tester,
+    ) async {
+      await _pumpHostCreateScreen(tester);
+      await _fillRequiredHostFields(tester);
+      await tester.enterText(
+        find.byKey(const Key('host-label-field')),
+        'Renamed box',
+      );
+      tester.binding.focusManager.primaryFocus?.unfocus();
+      Future<void> advance() async {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump();
+      }
+
+      await advance();
+      final mute = find.text('Mute this host');
+      await tester.ensureVisible(mute);
+      await advance();
+      await tester.tap(mute.hitTestable());
+      await advance();
+      expect(find.text('Mute Renamed box?'), findsOneWidget);
+      await tester.tap(find.text('1 hour'));
+      await advance();
+      expect(find.textContaining('Save to mute until'), findsOneWidget);
+      expect(find.textContaining('Muted until'), findsNothing);
+      await tester.ensureVisible(find.text('Unmute'));
+      await advance();
+      await tester.tap(find.text('Unmute'));
+      await advance();
+      expect(find.textContaining('Save to mute'), findsNothing);
+      expect(find.textContaining('Save to unmute'), findsNothing);
+      expect(mute, findsOneWidget);
+    });
+
+    testWidgets(
+      'saved mute stays in effect until the narrow Edit Host form is saved',
+      (tester) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(320, 820);
+        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final fixture = HostEditFixture(
+          host:
+              _testHost(
+                id: 1,
+                label: 'Dev box',
+                autoConnectRequiresConfirmation: false,
+                tmuxSessionName: 'demo',
+                remoteMuxBackend: 'monkeyMux',
+              ).copyWith(
+                notificationsMutedUntilMs: Value(
+                  DateTime.now()
+                      .add(const Duration(hours: 1))
+                      .millisecondsSinceEpoch,
+                ),
+              ),
+        );
+        await fixture.pump(tester);
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.textContaining('Muted until'), findsOneWidget);
+        final unmute = find.text('Unmute');
+        await Scrollable.ensureVisible(tester.element(unmute), alignment: .5);
+        await tester.pump();
+        await tester.tap(unmute.hitTestable());
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Save to unmute this host.'), findsOneWidget);
+        expect(fixture.hostRepository.updatedHost, isNull);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('notifications offer only what the startup choice can raise', (
       tester,
     ) async {
@@ -849,6 +937,9 @@ void main() {
       );
 
       // A plain shell: shell notifications, and what MonkeyMux would add.
+      final customize = find.byKey(const ValueKey('host-notify-customize'));
+      expect(row('shellNotifications'), findsNothing);
+      await _openAlertControls(tester, customize);
       expect(row('shellNotifications'), findsOneWidget);
       expect(row('windowAlerts'), findsNothing);
       expect(row('agentAttention'), findsNothing);
@@ -898,10 +989,7 @@ void main() {
             .text,
         'new-host',
       );
-      expect(
-        find.byKey(const ValueKey('host-notify-agentAttention')),
-        findsOneWidget,
-      );
+      expect(find.text('Only when you need me'), findsOneWidget);
     });
 
     testWidgets('a turned-off notification kind is saved on the host', (
@@ -909,6 +997,8 @@ void main() {
     ) async {
       final harness = await _pumpHostCreateScreen(tester);
       await _fillRequiredHostFields(tester);
+      final customize = find.byKey(const ValueKey('host-notify-customize'));
+      await _openAlertControls(tester, customize);
       final shell = find.byKey(
         const ValueKey('host-notify-shellNotifications'),
       );

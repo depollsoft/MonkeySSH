@@ -56,6 +56,261 @@ func (h *pushTestHarness) sortedKinds() string {
 	return strings.Join(kinds, ",")
 }
 
+func TestPushMuteResumesUpdatedPreferencesWithoutReconnecting(t *testing.T) {
+	h := newPushTestHarness(t)
+	device := newPushTestDevice(t, 1)
+	request := pushTestRegisterRequest(device)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = &pushEventCategories
+	// The device clock is seven hours ahead of the host.
+	request.Push.MutedUntilMs = h.clock.Now().Add(8 * time.Hour).UnixMilli()
+	request.Push.MuteForMs = time.Hour.Milliseconds()
+	if result := h.control(t, request); result.Type != "push_registered" {
+		t.Fatalf("mute failed: %+v", result)
+	}
+	h.raiseEveryCategory()
+	if got := h.kinds(); got != "" {
+		t.Fatalf("muted device received %q", got)
+	}
+	// Switching presets replaces the saved categories, not the deadline.
+	request.Push.ResumeEvents = pushTestEvents(pushEventAttention)
+	h.control(t, request)
+	path, _ := pushStatePath()
+	state, err := readPushStateFile(path)
+	if err != nil || len(state.Devices) != 1 ||
+		state.Devices[0].MutedUntilMs != h.clock.Now().Add(time.Hour).UnixMilli() {
+		t.Fatalf("mute missing from registration file: %v", err)
+	}
+	h.clock.Advance(time.Hour - time.Millisecond)
+	h.raiseEveryCategory()
+	if got := h.kinds(); got != "" {
+		t.Fatalf("mute ended early: %q", got)
+	}
+	h.clock.Advance(time.Millisecond)
+	h.raiseEveryCategory()
+	if got := h.sortedKinds(); got != "input,permission" {
+		t.Fatalf("pushes at expiry = %q, want approvals and questions", got)
+	}
+}
+
+func TestPushMuteOnlyRequiresNewSchemaWhileActive(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	other := newPushTestDevice(t, 2)
+	path, _ := pushStatePath()
+	check := func(version int, until int64) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		var state pushStateFile
+		if err != nil || json.Unmarshal(data, &state) != nil ||
+			state.Version != version || len(state.Devices) == 0 || state.Devices[0].MutedUntilMs != until {
+			t.Fatalf("expected version %d and deadline %d, got version %d", version, until, state.Version)
+		}
+	}
+	h.register(t, phone)
+	check(3, 0)
+	request := pushTestRegisterRequest(phone)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = pushTestEvents(pushEventAttention)
+	request.Push.MuteForMs = (48 * time.Hour).Milliseconds()
+	h.control(t, request)
+	h.register(t, other)
+	check(4, h.clock.Now().Add(24*time.Hour).UnixMilli())
+	h.clock.Advance(24 * time.Hour)
+	h.register(t, other)
+	check(3, 0)
+}
+
+func TestPushMutedHostAllowsOnlyItsExplicitTargetedTest(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	register := pushTestRegisterRequest(phone)
+	register.Push.Events = pushTestEvents()
+	register.Push.ResumeEvents = &pushEventCategories
+	register.Push.MuteForMs = time.Minute.Milliseconds()
+	registered := h.control(t, register)
+	hash := pushTicketHash(phone.record.Ticket)
+	target := pushTestTarget(h.server.session, phone.id, phone.record.HostRef, hash)
+	if registered.Push == nil || registered.Push.TestTarget != target ||
+		registered.Push.Events == nil || !slices.Equal(*registered.Push.Events, pushEventCategories) {
+		t.Fatal("muted registration did not acknowledge target and resume choices")
+	}
+
+	h.raiseEveryCategory()
+	if len(h.endpoint.received()) != 0 {
+		t.Fatal("muted host sent a normal event")
+	}
+	result := h.control(t, controlMessage{Type: "push_test_targeted", Push: &pushControlRequest{
+		DeviceID: phone.id, HostRef: phone.record.HostRef, TicketHash: hash,
+	}})
+	if result.Type != "push_test_result" || result.Push == nil ||
+		result.Push.Result != pushResultSent || result.Push.TestTarget != target {
+		t.Fatal("muted host did not acknowledge the targeted test")
+	}
+	h.raiseEveryCategory()
+	sent := h.endpoint.received()
+	if len(sent) != 1 || h.kinds() != pushKindTest {
+		t.Fatalf("only the manual test should arrive during the mute, got %q", h.kinds())
+	}
+	var event struct{ HostRef string }
+	if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, sent[0].Payload), &event); err != nil || event.HostRef != phone.record.HostRef {
+		t.Fatal("test went through the wrong saved host")
+	}
+	h.clock.Advance(time.Minute)
+	h.server.raisePushAlert("@2", pushAlertBell)
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "test,alert" {
+		t.Fatalf("a new bell should resume at expiry, got %q", got)
+	}
+}
+
+func TestPushMuteKeepsLocalCoverageAcrossExpiry(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	// Both devices are muted. Only the first is handling alerts locally.
+	for _, device := range []pushTestDevice{phone, newPushTestDevice(t, 2)} {
+		request := pushTestRegisterRequest(device)
+		request.Push.Events = pushTestEvents()
+		request.Push.ResumeEvents = &pushEventCategories
+		request.Push.MuteForMs = time.Second.Milliseconds()
+		if result := h.control(t, request); result.Type != "push_registered" {
+			t.Fatalf("mute failed: %+v", result)
+		}
+	}
+	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
+	notices := true
+	report := func() {
+		h.presenceReport(t, phone, "phone-client", pushControlRequest{
+			Local: true, Alerts: true, Notices: &notices, Bridges: []string{pushTestBridgeID},
+		})
+	}
+	report()
+	h.raiseEveryCategory()
+	if got := h.kinds(); got != "" || len(h.notifier.deferred) != 0 {
+		t.Fatalf("muted events pushed %q or deferred %d", got, len(h.notifier.deferred))
+	}
+
+	// No fresh presence or registration at expiry. The phone still covers
+	// both alert categories, finished turns, approvals and questions.
+	h.clock.Advance(time.Second)
+	h.raiseEveryCategory()
+	if got := h.sortedKinds(); got != "alert,alert,finished,input,permission" {
+		t.Fatalf("pushes at expiry = %q, want one per event", got)
+	}
+	if got := h.ticketsSent(); got != "2,2,2,2,2" {
+		t.Fatalf("pushes at expiry went to %q, want only the idle device", got)
+	}
+
+	// With continuous local coverage, deferred events must age out without
+	// a second notification even when the phone eventually disconnects.
+	for elapsed := time.Duration(0); elapsed <= pushDeferWindow; elapsed += 20 * time.Second {
+		h.clock.Advance(20 * time.Second)
+		report()
+		h.server.flushPushDeferred()
+	}
+	h.clock.Advance(pushLocalTTL + time.Second)
+	h.server.flushPushDeferred()
+	h.notifier.inflight.Wait()
+	if got := h.ticketsSent(); got != "2,2,2,2,2" {
+		t.Fatalf("locally covered events pushed later: %q", got)
+	}
+}
+
+func TestPushMutePendingApprovalSurvivesExpiry(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	request := pushTestRegisterRequest(phone)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = pushTestEvents(pushEventAttention)
+	// The initial preview only supplies the absolute deadline.
+	request.Push.MutedUntilMs = h.clock.Now().Add(time.Minute).UnixMilli()
+	h.control(t, request)
+	recheck := func() {
+		h.server.raisePushAttention("@2", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+		h.notifier.inflight.Wait()
+	}
+	recheck()
+	if got := h.kinds(); got != "" {
+		t.Fatalf("muted approval escaped: %q", got)
+	}
+	h.clock.Advance(time.Minute)
+	recheck()
+	recheck()
+	if got := h.kinds(); got != "permission" {
+		t.Fatalf("still pending approval = %q, want exactly one push", got)
+	}
+}
+
+func TestPushMuteDoesNotCoverUnmutedAlias(t *testing.T) {
+	for _, workspace := range []string{"work", "build"} {
+		t.Run(workspace, func(t *testing.T) {
+			checkMutedAlias(t, workspace)
+		})
+	}
+}
+
+func checkMutedAlias(t *testing.T, workspace string) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	alias := phone
+	alias.record.HostRef = "other"
+	reportingServer := h.server
+	if workspace != h.server.session {
+		reportingServer, _ = newPushTestSessionServer(t, h, workspace)
+	}
+	request := pushTestRegisterRequest(phone)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = &pushEventCategories
+	request.Push.MuteForMs = time.Second.Milliseconds()
+	if reply := reportingServer.pushControlResponse(request); reply.Type != "push_registered" {
+		t.Fatal(reply.Type)
+	}
+	h.register(t, alias)
+	registerTestAttachClient(t, h.server, &recordingConn{}, "client", 80, 24)
+	h.presenceReport(t, phone, "client", pushControlRequest{
+		Local: true, HostRef: phone.record.HostRef, Alerts: true, Bridges: []string{pushTestBridgeID},
+	})
+	h.raiseEveryCategory()
+	if got := h.sortedKinds(); got != "alert,alert,finished,input,permission" {
+		t.Fatalf("muted local listener suppressed the other alias: %q", got)
+	}
+	for _, sent := range h.endpoint.received() {
+		var event struct{ HostRef string }
+		if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, sent.Payload), &event); err != nil || event.HostRef != alias.record.HostRef {
+			t.Fatalf("push did not use the unmuted alias: %v", err)
+		}
+	}
+	h.clock.Advance(time.Second)
+	h.server.raisePushAlert("@7", pushAlertBell)
+	h.server.raisePushEvent("@8", pushKindFinished, pushTestBridgeID)
+	h.notifier.inflight.Wait()
+	if len(h.endpoint.received()) != 5 {
+		t.Fatal("local coverage did not resume at expiry")
+	}
+}
+
+func TestPushMuteIsScopedAndCanBeRemovedEarly(t *testing.T) {
+	h := newPushTestHarness(t)
+	device := newPushTestDevice(t, 1)
+	h.register(t, newPushTestDevice(t, 2))
+	request := pushTestRegisterRequest(device)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = pushTestEvents(pushEventFinished)
+	request.Push.MuteForMs = time.Hour.Milliseconds()
+	h.control(t, request)
+	h.server.raisePushEvent("@2", pushKindFinished, pushTestBridgeID)
+	h.notifier.inflight.Wait()
+	if got := h.ticketsSent(); got != "2" {
+		t.Fatalf("mute affected another device: %q", got)
+	}
+	h.registerEvents(t, device, request.Push.ResumeEvents)
+	h.server.raisePushEvent("@3", pushKindFinished, pushTestBridgeID)
+	h.notifier.inflight.Wait()
+	if got := h.ticketsSent(); got != "1,2,2" {
+		t.Fatalf("pushes after early unmute = %q", got)
+	}
+}
+
 func TestPushEventsFilterEachCategory(t *testing.T) {
 	cases := []struct {
 		events []string
@@ -331,8 +586,33 @@ func TestPushVersion2FileKeepsItsRegistrations(t *testing.T) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.Version != 3 || len(state.Devices) != 2 || state.Devices[0].Events != nil {
+	if state.Version != pushStateEventsVersion || len(state.Devices) != 2 || state.Devices[0].Events != nil {
 		t.Fatalf("after a write, file = %s", data)
+	}
+}
+
+func TestPushVersion3KeepsDisabledKinds(t *testing.T) {
+	h := newPushTestHarness(t)
+	device := newPushTestDevice(t, 1)
+	salt := make([]byte, 32)
+	record := device.record
+	record.SessionKey = pushSessionKey(salt, "work")
+	record.UpdatedAt = h.clock.Now().Unix()
+	record.Events = pushTestEvents(pushEventAttention)
+	path, err := pushStatePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePushStateFile(path, pushStateFile{
+		Version: 3,
+		Salt:    base64.RawURLEncoding.EncodeToString(salt),
+		Devices: []pushDeviceRecord{record},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.raiseEveryCategory()
+	if got := h.sortedKinds(); got != "input,permission" {
+		t.Fatalf("version 3 push kinds = %q, want approvals and questions", got)
 	}
 }
 
@@ -399,5 +679,304 @@ func TestPushAlertPayloadNamesItsCategory(t *testing.T) {
 		if got[window] != alert {
 			t.Fatalf("alert categories = %v, want %v", got, want)
 		}
+	}
+}
+
+// Exercise the actual posting queue, not just recipient selection.
+func TestPushMuteRechecksBeforeEveryAttempt(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
+			h := newPushTestHarness(t, 503)
+			phone := newPushTestDevice(t, 1)
+			h.register(t, phone)
+			n := h.notifier
+			blocked := make(chan struct{})
+			resume := make(chan struct{})
+			if retry {
+				n.sleep = func(time.Duration) {
+					select {
+					case <-blocked:
+						return
+					default:
+						close(blocked)
+						<-resume
+					}
+				}
+			} else {
+				n.posts = make(chan struct{}, 1)
+				n.posts <- struct{}{}
+				close(blocked)
+			}
+
+			chat := pushNativeChat{BridgeID: pushTestBridgeID}
+			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, nil)
+			select {
+			case <-blocked:
+			case <-time.After(5 * time.Second):
+				close(resume)
+				t.Fatal("retry did not start")
+			}
+			request := pushTestRegisterRequest(phone)
+			request.Push.Events = pushTestEvents()
+			request.Push.ResumeEvents = &pushEventCategories
+			request.Push.MuteForMs = time.Minute.Milliseconds()
+			reply := h.control(t, request)
+			close(resume)
+			if !retry {
+				<-n.posts
+			}
+			n.inflight.Wait()
+			if reply.Type != "push_registered" {
+				t.Fatal(reply.Type)
+			}
+			want := ""
+			if retry {
+				want = "permission"
+			} // Only the initial 503.
+			if got := h.kinds(); got != want {
+				t.Fatalf("attempts while muted: got %q want %q", got, want)
+			}
+			h.endpoint.mu.Lock()
+			h.endpoint.statuses = nil
+			h.endpoint.mu.Unlock()
+			result := h.control(t, controlMessage{
+				Type: "push_test",
+				Push: &pushControlRequest{DeviceID: phone.id},
+			})
+			if result.Type != "push_test_result" || result.Push == nil || result.Push.Result != pushResultSent {
+				t.Fatalf("explicit test while muted = %+v", result)
+			}
+			h.clock.Advance(time.Minute)
+			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, nil)
+			n.inflight.Wait()
+			if got := h.kinds(); !strings.HasSuffix(got, "test,permission") {
+				t.Fatalf("approval never retried after expiry: %q", got)
+			}
+		})
+	}
+}
+
+func TestPushQueuedCompletionUsesOnlyAnAlreadyEligibleAlias(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	other := phone
+	other.record.HostRef = "same-workspace"
+	h.register(t, other)
+	h.clock.Advance(time.Second)
+	h.register(t, phone)
+	n := h.notifier
+	n.posts = make(chan struct{}, 1)
+	n.posts <- struct{}{}
+	h.server.raisePushEvent("@2", pushKindFinished, pushTestBridgeID)
+	request := pushTestRegisterRequest(phone)
+	request.Push.MuteForMs = time.Minute.Milliseconds()
+	h.control(t, request)
+	late := phone
+	late.record.HostRef = "registered-too-late"
+	h.clock.Advance(time.Second)
+	h.register(t, late)
+	<-n.posts
+	n.inflight.Wait()
+	sent := h.endpoint.received()
+	if len(sent) != 1 {
+		t.Fatalf("sent %d completions, want 1", len(sent))
+	}
+	var event struct{ HostRef string }
+	if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, sent[0].Payload), &event); err != nil || event.HostRef != other.record.HostRef {
+		t.Fatalf("wrong alias after mute: %q", event.HostRef)
+	}
+}
+
+func TestPushAttentionFailuresStillCoalesce(t *testing.T) {
+	h := newPushTestHarness(t, 503, 503, 503)
+	h.register(t, newPushTestDevice(t, 1))
+	raise := func() {
+		h.server.raisePushAttention("@2", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+		h.notifier.inflight.Wait()
+	}
+	raise()
+	h.clock.Advance(time.Second)
+	raise()
+	if got := len(h.endpoint.received()); got != 3 {
+		t.Fatalf("early retry after relay failure: %d attempts", got)
+	}
+	h.clock.Advance(pushCoalesceWindow)
+	raise()
+	if got := len(h.endpoint.received()); got != 4 {
+		t.Fatalf("after coalescing expired: %d attempts", got)
+	}
+}
+
+func TestPushQueuedCombinedAlertPreservesOtherAliasCategory(t *testing.T) {
+	h := newPushTestHarness(t)
+	bells := newPushTestDevice(t, 1)
+	notices := bells
+	notices.record.HostRef = "notice-only"
+	h.registerEvents(t, notices, pushTestEvents(pushEventNotice))
+	h.clock.Advance(time.Second)
+	h.registerEvents(t, bells, pushTestEvents(pushEventBell))
+
+	h.notifier.posts = make(chan struct{}, 1)
+	h.notifier.posts <- struct{}{}
+	h.server.raisePushAlert("@2", pushAlertBell|pushAlertNotice)
+	request := pushTestRegisterRequest(bells)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = pushTestEvents(pushEventBell)
+	request.Push.MuteForMs = time.Minute.Milliseconds()
+	reply := h.control(t, request)
+	<-h.notifier.posts
+	h.notifier.inflight.Wait()
+	sent := h.endpoint.received()
+	if reply.Type != "push_registered" || len(sent) != 1 {
+		t.Fatalf("mute result %q, got %d alerts, want one", reply.Type, len(sent))
+	}
+	var event struct {
+		HostRef string
+		Alert   []string
+	}
+	if err := json.Unmarshal(openPushPayloadForTest(t, notices.private, sent[0].Payload), &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.HostRef != notices.record.HostRef || !slices.Equal(event.Alert, []string{pushEventNotice}) {
+		t.Fatalf("expected only the surviving alias's notice, got %+v", event)
+	}
+}
+
+func TestPushDeferredKeepsAliasEligibility(t *testing.T) {
+	for _, mode := range []string{"muted completion", "eligible completion", "coalesced alerts"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newPushTestHarness(t)
+			first := newPushTestDevice(t, 1)
+			second := first
+			second.record.HostRef = "other"
+			mute := func(device pushTestDevice, duration time.Duration) {
+				request := pushTestRegisterRequest(device)
+				request.Push.Events = pushTestEvents()
+				request.Push.ResumeEvents = &pushEventCategories
+				request.Push.MuteForMs = duration.Milliseconds()
+				if h.control(t, request).Type != "push_registered" {
+					t.Fatal("mute registration failed")
+				}
+			}
+			if mode == "eligible completion" {
+				h.register(t, second)
+			} else {
+				mute(second, time.Second)
+			}
+			h.register(t, first)
+			registerTestAttachClient(t, h.server, &recordingConn{}, "phone", 80, 24)
+			h.presenceReport(t, first, "phone", pushControlRequest{
+				Local: true, HostRef: first.record.HostRef, Alerts: true, Bridges: []string{pushTestBridgeID},
+			})
+			if mode == "coalesced alerts" {
+				h.server.raisePushAlert("@2", pushAlertBell)
+			} else {
+				h.server.raisePushEvent("@2", pushKindFinished, pushTestBridgeID)
+			}
+			h.clock.Advance(time.Second)
+			if mode == "coalesced alerts" {
+				h.server.raisePushAlert("@2", pushAlertNotice)
+			}
+			h.notifier.inflight.Wait()
+			if len(h.notifier.deferred) != 1 || len(h.endpoint.received()) != 0 {
+				t.Fatal("expected one locally covered event")
+			}
+			mute(first, time.Minute)
+			h.clock.Advance(pushLocalTTL + time.Second)
+			h.server.flushPushDeferred()
+			h.notifier.inflight.Wait()
+			sent := h.endpoint.received()
+			if mode == "muted completion" {
+				if len(sent) != 0 {
+					t.Fatal("completion escaped through a previously muted alias")
+				}
+				return
+			}
+			if len(sent) != 1 {
+				t.Fatalf("got %d sends, want 1", len(sent))
+			}
+			var event struct {
+				HostRef string
+				Alert   []string
+			}
+			if err := json.Unmarshal(openPushPayloadForTest(t, second.private, sent[0].Payload), &event); err != nil {
+				t.Fatal(err)
+			}
+			if event.HostRef != second.record.HostRef {
+				t.Fatalf("wrong alias: %+v", event)
+			}
+			if mode == "coalesced alerts" && !slices.Equal(event.Alert, []string{pushEventNotice}) {
+				t.Fatalf("only the later notice was eligible: %+v", event)
+			}
+		})
+	}
+}
+
+func TestPushHoldKeepsMuteAtArrival(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
+			h := newPushTestHarness(t)
+			phone := newPushTestDevice(t, 1)
+			request := pushTestRegisterRequest(phone)
+			request.Push.Events = pushTestEvents()
+			request.Push.ResumeEvents = &pushEventCategories
+			request.Push.MuteForMs = time.Second.Milliseconds()
+			h.control(t, request)
+			if queued {
+				h.server.notePushAlert("@2", pushAlertBell|pushAlertNotice)
+				h.server.notePushProgramStatus("@3", pushKindFinished)
+				h.clock.Advance(time.Second)
+				h.deliverQueued()
+			} else {
+				h.holdAlert("@2", pushAlertBell|pushAlertNotice)
+			}
+			h.clock.Advance(pushAlertHold + time.Millisecond)
+			h.releaseHeld()
+			if got := h.kinds(); got != "" {
+				t.Fatalf("mute expiry replayed %q", got)
+			}
+			h.holdAlert("@2", pushAlertBell)
+			h.clock.Advance(pushAlertHold)
+			h.releaseHeld()
+			if got := h.kinds(); got != pushKindAlert {
+				t.Fatalf("fresh bell after expiry: %q", got)
+			}
+		})
+	}
+}
+
+func TestPushHeldCategoriesStayWithEligibleAlias(t *testing.T) {
+	h := newPushTestHarness(t)
+	first := newPushTestDevice(t, 1)
+	second := first
+	second.record.HostRef = "other"
+	h.register(t, first)
+	mute := func(device pushTestDevice, duration time.Duration) {
+		request := pushTestRegisterRequest(device)
+		request.Push.Events = pushTestEvents()
+		request.Push.ResumeEvents = &pushEventCategories
+		request.Push.MuteForMs = duration.Milliseconds()
+		h.control(t, request)
+	}
+	mute(second, time.Second)
+	h.holdAlert("@2", pushAlertBell)
+	h.clock.Advance(time.Second)
+	mute(first, time.Minute)
+	h.holdAlert("@2", pushAlertNotice)
+	h.clock.Advance(pushAlertHold)
+	h.releaseHeld()
+	sent := h.endpoint.received()
+	if len(sent) != 1 {
+		t.Fatalf("got %d sends, want the notice", len(sent))
+	}
+	var event struct {
+		HostRef string
+		Alert   []string
+	}
+	if err := json.Unmarshal(openPushPayloadForTest(t, second.private, sent[0].Payload), &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.HostRef != second.record.HostRef || !slices.Equal(event.Alert, []string{pushEventNotice}) {
+		t.Fatalf("wrong alias or replayed muted category: %+v", event)
 	}
 }

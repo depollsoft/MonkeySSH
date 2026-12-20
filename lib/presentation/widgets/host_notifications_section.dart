@@ -23,9 +23,21 @@ class HostNotificationsSection extends ConsumerWidget {
     required this.sessionName,
     required this.prefs,
     required this.onChanged,
+    this.hostLabel = '',
+    this.muteChanged = false,
+    this.hostId,
     this.onUseMonkeyMux,
     super.key,
   });
+
+  /// Whether saving would change the mute on this host.
+  final bool muteChanged;
+
+  /// Display label from the draft. A new host may still be unnamed.
+  final String hostLabel;
+
+  /// Saved host identity, absent for a new host.
+  final int? hostId;
 
   /// What the host opens after connecting.
   final HostSessionKind sessionKind;
@@ -46,60 +58,58 @@ class HostNotificationsSection extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final push = ref.watch(pushNotificationControllerProvider);
     final offersPush = push.available && sessionKind.canPushWhenClosed;
-    final reachesWhenClosed =
-        offersPush &&
-        push.enabled &&
-        push.failure == null &&
-        prefs.pushWhenClosed;
-    final animate = !MediaQuery.disableAnimationsOf(context);
-
+    final closed = offersPush
+        ? _WhenClosedRow(
+            prefs: prefs,
+            push: push,
+            onChanged: (enabled) =>
+                onChanged(prefs.withPushWhenClosed(enabled: enabled)),
+          )
+        : null;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const FormSectionTitle('notifications'),
-        _ScopeLine(
-          sessionKind: sessionKind,
-          sessionName: sessionName,
-          reachesWhenClosed: reachesWhenClosed,
-        ),
-        const SizedBox(height: 4),
+        _ScopeLine(sessionKind: sessionKind, sessionName: sessionName),
+        const SizedBox(height: FluttyTheme.spacingSm),
         AnimatedSize(
-          duration: animate ? const Duration(milliseconds: 150) : Duration.zero,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 150),
           curve: Curves.easeOutCubic,
           alignment: Alignment.topCenter,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: WorkspaceFieldGroup(
             children: [
-              for (final kind in sessionKind.notificationKinds)
-                _KindRow(
-                  kind: kind,
-                  sessionKind: sessionKind,
-                  value: prefs.allows(kind),
-                  onChanged: (enabled) =>
-                      onChanged(prefs.withKind(kind, enabled: enabled)),
-                ),
-              if (offersPush) ...[
-                const Divider(height: 17),
-                if (push.failure case final failure? when push.enabled)
-                  PushSetupFailureText(
-                    failure,
+              if (offersPush && push.enabled && push.failure != null)
+                Padding(
+                  padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+                  child: PushSetupFailureText(
+                    push.failure!,
                     enabled: true,
                     inHostForm: true,
                   ),
-                _WhenClosedRow(
-                  prefs: prefs,
-                  push: push,
-                  onChanged: (enabled) =>
-                      onChanged(prefs.withPushWhenClosed(enabled: enabled)),
                 ),
-              ],
-              if (sessionKind != HostSessionKind.monkeyMux) ...[
-                const SizedBox(height: 12),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: FluttyTheme.spacingMd,
+                ),
+                child: HostAlertControls(
+                  hostLabel: hostLabel,
+                  hostId: hostId,
+                  sessionKind: sessionKind,
+                  prefs: prefs,
+                  applyOnSave: true,
+                  muteChanged: muteChanged,
+                  onChanged: (edit) => onChanged(edit(prefs)),
+                  pushSwitch: push.enabled ? closed : null,
+                ),
+              ),
+              if (!push.enabled && closed != null) closed,
+              if (sessionKind != HostSessionKind.monkeyMux)
                 _MonkeyMuxNote(
                   sessionKind: sessionKind,
                   onUseMonkeyMux: onUseMonkeyMux,
                 ),
-              ],
             ],
           ),
         ),
@@ -108,57 +118,438 @@ class HostNotificationsSection extends ConsumerWidget {
   }
 }
 
-/// Where this host's notifications come from, and when they reach the user.
+/// Identifies the source without promising delivery.
 class _ScopeLine extends StatelessWidget {
-  const _ScopeLine({
-    required this.sessionKind,
-    required this.sessionName,
-    required this.reachesWhenClosed,
-  });
+  const _ScopeLine({required this.sessionKind, required this.sessionName});
 
   final HostSessionKind sessionKind;
   final String? sessionName;
-  final bool reachesWhenClosed;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final style = theme.textTheme.bodySmall?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
-    );
-    final name = sessionName;
     final backend = switch (sessionKind) {
       HostSessionKind.monkeyMux => 'MonkeyMux workspace',
       HostSessionKind.tmux => 'tmux session',
       HostSessionKind.shell => null,
     };
-    final when = reachesWhenClosed
-        ? 'while MonkeySSH is running or closed.'
-        : 'while MonkeySSH is running.';
     return Text.rich(
       TextSpan(
-        style: style,
+        style: theme.textTheme.bodyMedium,
         children: [
           if (backend == null)
-            const TextSpan(text: "From this host's shell, ")
-          else if (name == null)
-            TextSpan(text: "From this host's $backend, ")
+            const TextSpan(text: "From this host's shell")
+          else if (sessionName == null)
+            TextSpan(text: "From this host's $backend")
           else ...[
             TextSpan(text: 'From $backend '),
             TextSpan(
-              text: name,
+              text: sessionName,
               style: FluttyTheme.monoStyle.copyWith(
-                fontSize: (style?.fontSize ?? 12) - 0.5,
+                fontSize: 13,
                 color: theme.colorScheme.onSurface,
               ),
             ),
-            const TextSpan(text: ', '),
           ],
-          TextSpan(text: when),
         ],
       ),
     );
   }
+}
+
+/// The preset name reflects the underlying switches even during a mute.
+extension HostAlertLabels on HostNotificationPrefs {
+  /// Label for this combination of notification kinds.
+  String get presetLabel => preset?.label ?? 'Custom';
+}
+
+extension _PresetLabels on HostNotificationPreset {
+  String get label => switch (this) {
+    HostNotificationPreset.attention => 'Only when you need me',
+    HostNotificationPreset.completions => 'All completions',
+    HostNotificationPreset.all => 'All activity',
+    HostNotificationPreset.off => 'Off',
+  };
+
+  String get description => switch (this) {
+    HostNotificationPreset.attention => 'Approvals and questions only',
+    HostNotificationPreset.completions =>
+      'Approvals, questions and finished agent turns',
+    HostNotificationPreset.all => 'Agent, window and shell notifications',
+    HostNotificationPreset.off => 'No alerts, including approvals',
+  };
+}
+
+/// Refreshes the visible deadline at expiry and when the app resumes.
+/// Delivery checks the clock independently, even without any UI mounted.
+final activeHostMuteProvider = Provider.autoDispose
+    .family<({DateTime until, bool today})?, int?>((ref, deadline) {
+      if (deadline == null) return null;
+      final until = DateTime.fromMillisecondsSinceEpoch(deadline);
+      final now = ref.watch(pushClockProvider)().toLocal();
+      final remaining = until.difference(now);
+      if (remaining <= Duration.zero) return null;
+      // A mute that crosses midnight switches to a time-only label at midnight.
+      final midnight = DateTime(now.year, now.month, now.day + 1);
+      final timer = Timer(
+        until.isAfter(midnight) ? midnight.difference(now) : remaining,
+        ref.invalidateSelf,
+      );
+      final lifecycle = AppLifecycleListener(onResume: ref.invalidateSelf);
+      ref
+        ..onDispose(timer.cancel)
+        ..onDispose(lifecycle.dispose);
+      return (until: until, today: DateUtils.isSameDay(until, now));
+    });
+
+/// Show the date only when the deadline falls on another local day.
+String hostMuteLabel(
+  BuildContext context,
+  ({DateTime until, bool today}) mute, {
+  bool pending = false,
+}) {
+  final local = mute.until;
+  final strings = MaterialLocalizations.of(context);
+  final time = strings.formatTimeOfDay(
+    TimeOfDay.fromDateTime(local),
+    alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+  );
+  final action = pending ? 'Save to mute until' : 'Muted until';
+  if (mute.today) return '$action $time';
+  return '$action ${strings.formatShortMonthDay(local)}, $time';
+}
+
+const _approvalReminder =
+    'Includes approvals. Pending requests can alert you when mute ends.';
+
+/// Shared by the host form and Settings for the selected startup mode.
+class HostAlertControls extends ConsumerWidget {
+  /// Creates preset choices, a temporary mute and individual switches.
+  const HostAlertControls({
+    required this.prefs,
+    required this.onChanged,
+    required this.sessionKind,
+    required this.hostLabel,
+    this.hostId,
+    this.applyOnSave = false,
+    this.muteChanged = false,
+    this.onPreset,
+    this.onUndo,
+    this.pushSwitch,
+    super.key,
+  });
+
+  /// The host's stored choices or the form draft.
+  final HostNotificationPrefs prefs;
+
+  /// Applies a change to the draft or saves it from Settings.
+  final ValueChanged<HostAlertEdit> onChanged;
+
+  /// Settings can offer undo after replacing a custom configuration.
+  final ValueChanged<HostNotificationPreset>? onPreset;
+
+  /// Restores the previous switches for the most recent preset.
+  final VoidCallback? onUndo;
+
+  /// Startup mode being edited or currently saved.
+  final HostSessionKind sessionKind;
+
+  /// The display label of the affected host.
+  final String hostLabel;
+
+  /// A new host has no registration yet.
+  final int? hostId;
+
+  /// Whether a form save is needed to apply changes.
+  final bool applyOnSave;
+
+  /// Whether the form has an unsaved mute or unmute.
+  final bool muteChanged;
+
+  /// The per-host push switch for this editor.
+  final Widget? pushSwitch;
+
+  String get _host => hostLabel.isEmpty ? 'this host' : hostLabel;
+
+  String _reminder({required bool registered}) =>
+      sessionKind != HostSessionKind.monkeyMux && !registered
+      ? 'Alerts resume automatically on this device.'
+      : prefs.agentAttention
+      ? _approvalReminder
+      : 'Approvals and questions will stay off when mute ends.';
+
+  String _summary(bool desktop) {
+    final active = [
+      if (sessionKind == HostSessionKind.monkeyMux) ...[
+        if (prefs.agentAttention) 'Requests',
+        if (prefs.agentFinished) 'Completions',
+      ],
+      if (sessionKind != HostSessionKind.shell && prefs.windowAlerts)
+        'Window alerts',
+      if (prefs.shellNotifications && desktop) 'Shell notifications',
+    ];
+    final summary = active.isEmpty ? 'No alerts' : active.join(' · ');
+    return prefs.shellNotifications && !desktop
+        ? '$summary · Desktop notifications off'
+        : summary;
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final until = ref.watch(activeHostMuteProvider(prefs.mutedUntilMs));
+    final desktop = ref.watch(terminalNotificationsNotifierProvider);
+    final scheme = Theme.of(context).colorScheme;
+    // Startup mode can change while the old workspace is still registered.
+    final id = hostId;
+    final push = id == null || !prefs.pushWhenClosed
+        ? null
+        : ref.watch(pushNotificationControllerProvider);
+    final registered =
+        push != null &&
+        push.enabled &&
+        push.registeredHostIds.contains(id) &&
+        !push.disabledHostIds.contains(id);
+    final reminder = _reminder(registered: registered);
+    final guidance = registered ? _guidance(push, muted: until != null) : null;
+    final text = Theme.of(context).textTheme;
+    final controls = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (until != null && applyOnSave)
+          Padding(
+            padding: const EdgeInsets.only(top: FluttyTheme.spacingMd),
+            child: Text(
+              hostMuteLabel(context, until, pending: muteChanged),
+              style: text.titleMedium,
+            ),
+          ),
+        if (muteChanged && prefs.mutedUntilMs == null)
+          const _SyncNote(message: 'Save to unmute this host.'),
+        if (until == null)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.notifications_paused_outlined),
+            title: Text(
+              'Mute this host',
+              semanticsLabel: 'Mute $_host on this device',
+            ),
+            subtitle: const Text('On this device'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => unawaited(_pickMute(context, ref, reminder)),
+          )
+        else ...[
+          Padding(
+            padding: const EdgeInsets.symmetric(
+              vertical: FluttyTheme.spacingSm,
+            ),
+            child: Text(
+              reminder,
+              style: Theme.of(context).textTheme.bodyMedium
+                  ?.copyWith(color: scheme.onSurface),
+            ),
+          ),
+          if (guidance != null) _SyncNote(message: guidance),
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: TextButton.icon(
+              onPressed: () => onChanged(
+                (current) => current.mutedUntilMs == prefs.mutedUntilMs
+                    ? current.withMuteUntil(null)
+                    : current,
+              ),
+              icon: const Icon(Icons.notifications_active_outlined),
+              label: Text('Unmute', semanticsLabel: 'Unmute $_host'),
+            ),
+          ),
+        ],
+        if (until == null && guidance != null) _SyncNote(message: guidance),
+        if (sessionKind == HostSessionKind.monkeyMux) ...[
+          const Divider(height: 1),
+          RadioGroup<HostNotificationPreset>(
+            groupValue: prefs.preset,
+            onChanged: (value) {
+              if (value == null || value == prefs.preset) return;
+              if (onPreset case final select?) {
+                select(value);
+              } else {
+                onChanged((current) => current.withPreset(value));
+              }
+            },
+            child: Column(
+              children: [
+                for (final option in HostNotificationPreset.values) ...[
+                  // The radio has a wider touch area than the adjacent
+                  // icons. Keep the labels on the same leading edge.
+                  ListTileTheme.merge(
+                    horizontalTitleGap: 0,
+                    child: RadioListTile<HostNotificationPreset>(
+                      value: option,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(option.label),
+                      subtitle: Text(option.description),
+                    ),
+                  ),
+                  if (option == prefs.preset && onUndo != null)
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: TextButton.icon(
+                        onPressed: onUndo,
+                        icon: const Icon(Icons.undo),
+                        label: Text(
+                          'Undo',
+                          semanticsLabel: 'Undo preset change for $_host',
+                        ),
+                      ),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ],
+        const Divider(height: 1),
+        ExpansionTile(
+          key: const ValueKey('host-notify-customize'),
+          tilePadding: EdgeInsets.zero,
+          shape: const Border(),
+          collapsedShape: const Border(),
+          textColor: scheme.onSurface,
+          iconColor: scheme.onSurfaceVariant,
+          leading: const Icon(Icons.tune),
+          title: Text(
+            'Customize',
+            semanticsLabel: 'Customize alerts for $_host',
+          ),
+          subtitle: Text(_summary(desktop)),
+          children: [
+            for (final notification in sessionKind.notificationKinds)
+              _KindRow(
+                kind: notification,
+                sessionKind: sessionKind,
+                value: prefs.configured(notification),
+                onChanged: (enabled) => onChanged(
+                  (current) => current.withKind(notification, enabled: enabled),
+                ),
+              ),
+            ?pushSwitch,
+          ],
+        ),
+      ],
+    );
+    return ListTileTheme.merge(
+      titleTextStyle: text.bodyLarge?.copyWith(fontSize: 15),
+      subtitleTextStyle: text.bodyMedium?.copyWith(fontSize: 13),
+      child: controls,
+    );
+  }
+
+  String? _guidance(PushNotificationState push, {required bool muted}) {
+    final id = hostId;
+    final legacy = push.legacyMuteHostIds.contains(id);
+    if (!muted && !legacy) return null;
+    final connected = push.linkedHostIds.contains(id);
+    if (!muted) {
+      return connected ? null : 'Reconnect to resume push notifications.';
+    }
+    if (!connected) {
+      return muteChanged
+          ? 'Offline. Reconnect after saving to sync push alerts.'
+          : 'Offline. Push alerts may continue until you reconnect.';
+    }
+    return legacy
+        ? 'Keep this host connected or reconnect after mute to resume push.'
+        : null;
+  }
+
+  Future<void> _pickMute(
+    BuildContext context,
+    WidgetRef ref,
+    String reminder,
+  ) async {
+    final duration = await showDialog<Duration>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 12, 24, 12),
+            child: Semantics(
+              header: true,
+              namesRoute: true,
+              child: Text(
+                'Mute $_host?',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+            child: Text(reminder),
+          ),
+          for (final (label, value) in const [
+            ('15 minutes', Duration(minutes: 15)),
+            ('1 hour', Duration(hours: 1)),
+            ('8 hours', Duration(hours: 8)),
+            ('24 hours', Duration(days: 1)),
+          ])
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, value),
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    label,
+                    style: Theme.of(context).textTheme.bodyLarge,
+                  ),
+                ),
+              ),
+            ),
+          if (applyOnSave)
+            const Padding(
+              padding: EdgeInsets.fromLTRB(24, 8, 24, 0),
+              child: Text('The timer starts now. Save the host to apply.'),
+            ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Text(
+                  MaterialLocalizations.of(context).cancelButtonLabel,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (context.mounted && duration != null) {
+      final until = ref.read(pushClockProvider)().add(duration);
+      onChanged((current) => current.withMuteUntil(until));
+    }
+  }
+}
+
+class _SyncNote extends StatelessWidget {
+  const _SyncNote({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: FluttyTheme.spacingSm),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Icon(Icons.sync_outlined, size: 20),
+        const SizedBox(width: FluttyTheme.spacingSm),
+        Expanded(
+          child: Text(message, style: Theme.of(context).textTheme.bodyMedium),
+        ),
+      ],
+    ),
+  );
 }
 
 /// One kind of notification and its switch.
@@ -214,7 +605,7 @@ class _KindRow extends ConsumerWidget {
     return SwitchListTile(
       key: ValueKey('host-notify-${kind.name}'),
       contentPadding: EdgeInsets.zero,
-      secondary: Icon(icon),
+      secondary: MediaQuery.sizeOf(context).width >= 480 ? Icon(icon) : null,
       title: Text(title),
       subtitle: subtitle,
       value: value,
@@ -246,9 +637,8 @@ class _ShellNotificationsSubtitle extends StatelessWidget {
             style: style,
             children: [
               const TextSpan(text: 'Posted by remote programs '),
-              // One unit, so the codes never leave a fragment on a line of
-              // their own.
-              TextSpan(text: '(OSC\u00A09,\u00A0777,\u00A099)', style: code),
+              // Match the Desktop notifications row, including on narrow panes.
+              TextSpan(text: '(OSC\u00A09/777/99)', style: code),
             ],
           ),
         ),
@@ -265,8 +655,7 @@ class _ShellNotificationsSubtitle extends StatelessWidget {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    'Off for every host: Desktop notifications is off in '
-                    'Settings',
+                    'Turn on Desktop notifications in Settings to allow shell alerts.',
                     style: style,
                   ),
                 ),
@@ -299,26 +688,23 @@ class _WhenClosedRow extends ConsumerWidget {
       final nothingToSend = prefs.pushEvents.isEmpty;
       return SwitchListTile(
         key: const ValueKey('host-notify-push'),
-        contentPadding: EdgeInsets.zero,
         activeTrackColor: push.failure == null
             ? null
             : Theme.of(context).colorScheme.onSurfaceVariant,
         activeThumbColor: push.failure == null
             ? null
             : Theme.of(context).colorScheme.surfaceContainerHighest,
-        secondary: icon,
+        contentPadding: EdgeInsets.zero,
+        secondary: MediaQuery.sizeOf(context).width >= 480 ? icon : null,
         title: title,
         subtitle: Text(
-          push.failure == PushSetupFailure.permissionDenied
-              ? 'Saved choice · Notifications blocked'
-              : push.failure != null
-              ? 'Saved choice · Delivery unconfirmed'
-              : nothingToSend && prefs.pushWhenClosed
-              ? 'Nothing to send: every kind above is off'
-              : 'Encrypted push through the MonkeySSH relay',
+          pushChoiceWarning(context, push) ??
+              (nothingToSend && prefs.pushWhenClosed
+                  ? 'All alert types are off'
+                  : 'Encrypted push through the MonkeySSH relay'),
         ),
         value: prefs.pushWhenClosed,
-        onChanged: onChanged,
+        onChanged: push.busy ? null : onChanged,
       );
     }
     final controller = ref.read(pushNotificationControllerProvider.notifier);
@@ -327,43 +713,75 @@ class _WhenClosedRow extends ConsumerWidget {
     final failure = push.failure;
     if (failure == PushSetupFailure.permissionDenied &&
         defaultTargetPlatform == TargetPlatform.iOS) {
-      return const Column(
-        key: ValueKey('host-notify-push-setup'),
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          title,
-          SizedBox(height: FluttyTheme.spacingSm),
-          PushSetupFailureText(
-            PushSetupFailure.permissionDenied,
-            inHostForm: true,
-          ),
-        ],
+      return Padding(
+        key: const ValueKey('host-notify-push-setup'),
+        padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            DefaultTextStyle(
+              style: Theme.of(context).textTheme.bodyLarge!,
+              child: title,
+            ),
+            const SizedBox(height: FluttyTheme.spacingSm),
+            const PushSetupFailureText(
+              PushSetupFailure.permissionDenied,
+              inHostForm: true,
+            ),
+          ],
+        ),
       );
     }
     if (failure != null &&
         !push.busy &&
         defaultTargetPlatform != TargetPlatform.iOS) {
-      return PushSetupFailureNotice(
+      return Padding(
         key: const ValueKey('host-notify-push-setup'),
-        title: title,
-        failure: failure,
-        onRetry: canEnable ? enable : null,
+        padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+        child: LayoutBuilder(
+          builder: (context, constraints) => PushSetupFailureNotice(
+            title: title,
+            failure: failure,
+            compact:
+                constraints.maxWidth <
+                MediaQuery.textScalerOf(context).scale(348),
+            onRetry: canEnable ? enable : null,
+          ),
+        ),
       );
     }
-    return ListTile(
+    final action = TextButton(
+      onPressed: canEnable ? enable : null,
+      child: const Text('Turn on'),
+    );
+    return LayoutBuilder(
       key: const ValueKey('host-notify-push-setup'),
-      contentPadding: EdgeInsets.zero,
-      leading: icon,
-      title: title,
-      subtitle: push.busy
-          ? const Text('Turning on…')
-          : failure != null
-          ? PushSetupFailureText(failure)
-          : const Text('Push is off on this device'),
-      trailing: TextButton(
-        onPressed: canEnable ? enable : null,
-        child: const Text('Turn on'),
-      ),
+      builder: (context, constraints) {
+        // Leave enough room for the explanation beside the action.
+        final stack =
+            constraints.maxWidth < 480 ||
+            MediaQuery.textScalerOf(context).scale(16) > 20;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            ListTile(
+              leading: icon,
+              title: title,
+              subtitle: push.busy
+                  ? const Text('Turning on…')
+                  : failure != null
+                  ? PushSetupFailureText(failure, inHostForm: true)
+                  : const Text('Push is off on this device'),
+              trailing: stack ? null : action,
+            ),
+            if (stack)
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: 8, bottom: 4),
+                child: action,
+              ),
+          ],
+        );
+      },
     );
   }
 }
@@ -384,69 +802,61 @@ class _MonkeyMuxNote extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final body = sessionKind == HostSessionKind.tmux
-        ? 'MonkeyMux adds alerts when an agent needs you or finishes, and '
-              'reaches you when MonkeySSH is closed.'
-        : 'MonkeyMux adds window and agent alerts, and reaches you when '
-              'MonkeySSH is closed.';
+        ? 'MonkeyMux supports agent alerts and optional push when the app is closed.'
+        : 'MonkeyMux supports window and agent alerts, plus optional push when the app is closed.';
     final onUse = onUseMonkeyMux;
-    return DecoratedBox(
+    return Padding(
       key: const ValueKey('host-notify-monkeymux-note'),
-      decoration: BoxDecoration(
-        border: Border.all(color: colorScheme.outlineVariant),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Padding(
-        padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 8, 4),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Icon(
-                Icons.view_carousel_outlined,
-                size: 20,
-                color: colorScheme.onSurfaceVariant,
-              ),
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 8, 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Icon(
+              Icons.view_carousel_outlined,
+              size: 20,
+              color: colorScheme.onSurfaceVariant,
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 8),
+                  child: Text(
+                    body,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (onUse != null)
+                  Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: TextButton(
+                      key: const ValueKey('host-notify-use-monkeymux'),
+                      onPressed: onUse,
+                      child: const Text('Use MonkeyMux'),
+                    ),
+                  )
+                else
                   Padding(
-                    padding: const EdgeInsetsDirectional.only(end: 8),
+                    padding: const EdgeInsets.only(top: 4, bottom: 8),
                     child: Text(
-                      body,
+                      'Choose MonkeyMux as the terminal window backend '
+                      'above.',
                       style: theme.textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurface,
+                        color: colorScheme.onSurfaceVariant,
                       ),
                     ),
                   ),
-                  if (onUse != null)
-                    Align(
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: TextButton(
-                        key: const ValueKey('host-notify-use-monkeymux'),
-                        onPressed: onUse,
-                        child: const Text('Use MonkeyMux'),
-                      ),
-                    )
-                  else
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4, bottom: 8),
-                      child: Text(
-                        'Choose MonkeyMux as the terminal window backend '
-                        'above.',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

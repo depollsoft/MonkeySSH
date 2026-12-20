@@ -101,6 +101,7 @@ class _FakePromoteConnector
     required List<String> launchArgv,
     required String cwd,
     String? resumeSessionId,
+    bool Function()? cancelled,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async => MonkeyMuxAcpBridgeStartResult(bridgeId: _allocBridgeId());
 
@@ -214,6 +215,7 @@ class _FakePromoteConnector
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     await _transports[bridgeId]?.close();
   }
@@ -324,29 +326,6 @@ void main() {
           ),
           hasLength(2),
         );
-      },
-    );
-
-    test(
-      'adopts via AGENT_ID~SESSION_ID when promoting into any-agent',
-      () async {
-        final connector = _FakePromoteConnector()
-          ..nextPromotedAgentTool = 'cursor-agent'
-          ..nextPromotedSessionId = '44444444-4444-4444-8444-444444444444';
-        final manager = createManager(connector: connector, isPro: true);
-
-        final result = await manager.promoteTerminalWindowToSession(
-          hostId: 1,
-          windowId: '@3',
-          providerId: kAcpAnyAgentProviderId,
-          cwd: '/repo',
-        );
-
-        expect(result, isA<AcpSessionLaunchStarted>());
-        final started = result as AcpSessionLaunchStarted;
-        expect(connector.transportFor(started.key.bridgeId)?.loadedSessionIds, [
-          'cursor~44444444-4444-4444-8444-444444444444',
-        ]);
       },
     );
   });

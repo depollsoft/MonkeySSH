@@ -311,8 +311,9 @@ type acpBridge struct {
 	cwd         string
 	sessionID   string
 
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	claudeLaunch claudeAcpLaunch
 
 	mu sync.Mutex
 	// providerInput holds the frames queued for stdin, which one writer
@@ -450,11 +451,8 @@ type acpBridge struct {
 	hostChildReplays map[string]string
 	// handoffLauncher starts the agents this bridge's agent hands tasks
 	// to; handoffParent is the bridge whose agent started this one.
-	// handoffCachedModels optionally looks up cached models for an agent id
-	// (wired to the any-agent disk cache on real servers).
-	handoffLauncher     handoffLauncher
-	handoffCachedModels func(agentID string) []handoffModelOption
-	handoffParent       string
+	handoffLauncher handoffLauncher
+	handoffParent   string
 	// resumeSessionID is the session this bridge was started to load, until
 	// a session is set up on it; see acp_session_claim.go.
 	resumeSessionID string
@@ -532,6 +530,8 @@ func acpCommand(args []string) {
 		acpGCCommand()
 	case "serve":
 		acpServeCommand(args[1:])
+	case "claude-probe":
+		claudeAcpProbe()
 	case "open-url":
 		acpOpenURLCommand(args[1:])
 	default:
@@ -1437,13 +1437,6 @@ func newAcpBridge(
 		return nil, err
 	}
 	cmd := newAcpProviderCommand(command)
-	if providerID == anyAgentProviderID {
-		// An any-agent chat's provider is MonkeyMux itself, which starts the
-		// real agents; the client's command only names the kind of chat.
-		if cmd, err = anyAgentProviderCommand(); err != nil {
-			return nil, err
-		}
-	}
 	cmd.Dir = expandedCwd
 	cmdEnv := withForwardedAgentSocket(withoutEnvironmentKeys(os.Environ(), retiredSessionEnvVar))
 	cmdEnv, customInstructionsViaEnv := withAcpBridgeCustomInstructionsEnv(providerID, expandedCwd, cmdEnv)
@@ -1486,7 +1479,9 @@ func newAcpBridge(
 	// Provider stderr can contain prompts, paths, or tool data and must never
 	// enter diagnostics or the ACP protocol stream.
 	cmd.Stderr = stderrSink
+	claudeLaunch := prepareClaudeAcpLaunch(cmd, providerID)
 	if err := cmd.Start(); err != nil {
+		claudeLaunch.close()
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stdoutWriter.Close()
@@ -1508,6 +1503,7 @@ func newAcpBridge(
 		commandHash:            hex.EncodeToString(hash[:]),
 		cwd:                    expandedCwd,
 		cmd:                    cmd,
+		claudeLaunch:           claudeLaunch,
 		stdin:                  stdin,
 		state:                  "running",
 		startedAt:              now,
@@ -1649,6 +1645,7 @@ func readBoundedProtocolLine(reader *bufio.Reader, limit int) ([]byte, error) {
 func (b *acpBridge) waitForProvider() {
 	b.awaitProviderReapReady()
 	err := b.cmd.Wait()
+	b.claudeLaunch.close()
 	b.providerDoneOnce.Do(func() { close(b.providerDone) })
 	b.waitForProviderOutput()
 	exitCode := 0
@@ -4112,6 +4109,9 @@ func (b *acpBridge) forwardInputFromClient(
 			requestID,
 		)
 		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID)
+		if b.claudeLaunch.chromeEnabled() {
+			providerData = withClaudeChrome(providerData)
+		}
 	} else if envelope.method == acpPromptMethod {
 		providerData = b.injectCustomInstructionsForPrompt(data, envelope, requestID)
 	}

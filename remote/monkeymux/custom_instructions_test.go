@@ -602,10 +602,6 @@ func TestAcpBridgeCustomInstructionsEnvTier2AvoidsDoubleInject(t *testing.T) {
 		t.Fatalf("unexpected staged opencode ACP file %q: %v (%q)", ocParsed.Instructions[0], err, string(stagedBytes))
 	}
 
-	if _, ok := withAcpBridgeCustomInstructionsEnv(anyAgentProviderID, project, env); ok {
-		t.Fatal("any-agent must not use bridge env injection")
-	}
-
 	bridge := &acpBridge{
 		cwd:                project,
 		customInstructions: &acpCustomInstructionsBridgeState{deliveredViaEnv: true},
@@ -613,93 +609,6 @@ func TestAcpBridgeCustomInstructionsEnvTier2AvoidsDoubleInject(t *testing.T) {
 	req := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":` + jsonQuote(project) + `}}`)
 	if got := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", "1"); string(got) != string(req) {
 		t.Fatalf("bridge with deliveredViaEnv must not rewrite session/new: %s", got)
-	}
-}
-
-func TestAnyAgentCustomInstructionsDelivery(t *testing.T) {
-	claude := &anyTestAgent{
-		id:    "claude",
-		caps:  `"sessionCapabilities":{"systemPrompt":{}}`,
-		setup: `,"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"opus","options":[{"value":"opus","name":"Opus"}]}]`,
-	}
-	agy := &anyTestAgent{
-		id:    "antigravity",
-		caps:  `"_meta":{"antigravity":{"systemPrompt":{"append":true}}}`,
-		setup: `,"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"pro","options":[{"value":"pro","name":"Pro"}]}]`,
-	}
-	pi := &anyTestAgent{
-		id:    "pi",
-		caps:  `"sessionCapabilities":{"list":{}}`,
-		setup: `,"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"}]}]`,
-	}
-	rig := newAnyTestRig(t, t.TempDir(), claude, agy, pi)
-
-	// Router advertises sessionCapabilities.systemPrompt.
-	initResp, _ := rig.request("initialize", `{"protocolVersion":1,"clientCapabilities":{}}`)
-	if !acpInitializeSupportsSystemPrompt(initResp.Result) {
-		t.Fatalf("any-agent initialize must advertise systemPrompt capability: %s", initResp.Result)
-	}
-
-	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[],"systemPrompt":{"mode":"append","content":[{"type":"text","text":"Follow MonkeyMux rules."}]}}`)
-	var createdResult struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(created.Result, &createdResult); err != nil || createdResult.SessionID == "" {
-		t.Fatalf("unexpected session/new result: %s", created.Result)
-	}
-	sessionID := createdResult.SessionID
-
-	// 1. Claude supports systemPrompt directly: receives systemPrompt on session/new and plain user prompt.
-	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"Hi Claude"}]}`)
-	claude.mu.Lock()
-	claudeNew := slices.Clone(claude.newSessionRaw)
-	claude.mu.Unlock()
-	if len(claudeNew) == 0 || !strings.Contains(claudeNew[0], "Follow MonkeyMux rules.") {
-		t.Fatalf("claude backend did not receive systemPrompt in session/new: %q", claudeNew)
-	}
-	if got := claude.prompt(0); strings.Contains(got, customInstructionsPromptHeader) || got != "Hi Claude" {
-		t.Fatalf("claude prompt should not carry fallback header: %q", got)
-	}
-
-	// 2. Switch to Antigravity: receives _meta.antigravity.systemPrompt.append and no top-level systemPrompt.
-	_, _ = rig.request("session/set_config_option", `{"sessionId":`+jsonQuote(sessionID)+`,"configId":"any_agent_model","value":"antigravity/pro"}`)
-	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"Hi Agy"}]}`)
-	agy.mu.Lock()
-	agyNew := slices.Clone(agy.newSessionRaw)
-	agy.mu.Unlock()
-	if len(agyNew) == 0 ||
-		!strings.Contains(agyNew[0], `"antigravity"`) ||
-		!strings.Contains(agyNew[0], "Follow MonkeyMux rules.") ||
-		strings.Contains(agyNew[0], `"mode":"append"`) {
-		t.Fatalf("antigravity backend should receive _meta.antigravity.systemPrompt only: %q", agyNew)
-	}
-
-	// 3. Switch to Pi (no systemPrompt cap): session/new has no systemPrompt, first prompt prepends instructions, second does not.
-	_, _ = rig.request("session/set_config_option", `{"sessionId":`+jsonQuote(sessionID)+`,"configId":"any_agent_model","value":"pi/sonnet"}`)
-	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"Hi Pi"}]}`)
-	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"Second Pi"}]}`)
-	pi.mu.Lock()
-	piNew := slices.Clone(pi.newSessionRaw)
-	pi.mu.Unlock()
-	if len(piNew) == 0 || strings.Contains(piNew[0], `"systemPrompt"`) {
-		t.Fatalf("pi backend should not receive unsupported systemPrompt in session/new: %q", piNew)
-	}
-	if got := pi.prompt(0); !strings.Contains(got, customInstructionsPromptHeader) || !strings.Contains(got, "Follow MonkeyMux rules.") || !strings.Contains(got, "Hi Pi") {
-		t.Fatalf("pi first prompt missing fallback custom instructions: %q", got)
-	}
-	if got := pi.prompt(1); strings.Contains(got, customInstructionsPromptHeader) || got != "Second Pi" {
-		t.Fatalf("pi second prompt should not re-inject instructions: %q", got)
-	}
-
-	// Stored conversation history must not contain the injected instructions block.
-	storedFrames, err := rig.router.store.updates(sessionID)
-	if err != nil {
-		t.Fatalf("read stored updates: %v", err)
-	}
-	for _, frame := range storedFrames {
-		if strings.Contains(string(frame), customInstructionsPromptHeader) {
-			t.Fatalf("stored any-agent transcript leaked custom instructions block: %s", frame)
-		}
 	}
 }
 
@@ -1241,57 +1150,5 @@ func TestParseTopLevelTOMLMultilineEscapedTripleQuotes(t *testing.T) {
 	want := "Use Python \"\"\"docstrings\"\"\" for helpers.\nEnd with quote \""
 	if got != want {
 		t.Fatalf("parsed multiline TOML = %q, want %q", got, want)
-	}
-}
-
-func TestAnyAgentCustomInstructionsRearmAfterSelfClearAndFilterUserMessage(t *testing.T) {
-	echoed := formatCustomInstructionsPromptBlock("Keep instructions after clear.") + "\n\nEchoed"
-	pi := &anyTestAgent{
-		id:       "pi",
-		caps:     `"sessionCapabilities":{"list":{}}`,
-		setup:    `,"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"}]}]`,
-		commands: []string{"clear"},
-		work: []string{
-			`{"sessionUpdate":"user_message","content":{"type":"text","text":` + jsonQuote(echoed) + `}}`,
-		},
-	}
-	rig := newAnyTestRig(t, t.TempDir(), pi)
-	_, _ = rig.request("initialize", `{"protocolVersion":1,"clientCapabilities":{}}`)
-	created, _ := rig.request("session/new", `{"cwd":"/repo","mcpServers":[],"systemPrompt":{"mode":"append","content":[{"type":"text","text":"Keep instructions after clear."}]}}`)
-	var createdResult struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(created.Result, &createdResult); err != nil || createdResult.SessionID == "" {
-		t.Fatalf("unexpected session/new result: %s", created.Result)
-	}
-	sessionID := createdResult.SessionID
-
-	// First prompt receives instructions.
-	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"First turn"}]}`)
-	if got := pi.prompt(0); !strings.Contains(got, "Keep instructions after clear.") {
-		t.Fatalf("first prompt missing instructions: %q", got)
-	}
-
-	// Backend handles /clear itself (startAfresh keeps backend alive).
-	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"/clear"}]}`)
-	if pi.started() != 1 {
-		t.Fatalf("expected self-handled /clear to keep backend alive (starts=%d)", pi.started())
-	}
-
-	// Next prompt after /clear must re-inject instructions.
-	_, _ = rig.request("session/prompt", `{"sessionId":`+jsonQuote(sessionID)+`,"prompt":[{"type":"text","text":"After clear"}]}`)
-	if got := pi.prompt(2); !strings.Contains(got, "Keep instructions after clear.") || !strings.Contains(got, "After clear") {
-		t.Fatalf("prompt after self-handled /clear missing re-armed instructions: %q", got)
-	}
-
-	// Stored conversation history must not contain the echoed user_message instructions block.
-	storedFrames, err := rig.router.store.updates(sessionID)
-	if err != nil {
-		t.Fatalf("read stored updates: %v", err)
-	}
-	for _, frame := range storedFrames {
-		if strings.Contains(string(frame), customInstructionsPromptHeader) {
-			t.Fatalf("stored any-agent transcript leaked user_message instructions block: %s", frame)
-		}
 	}
 }

@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -383,6 +384,19 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   /// The stop reason [prompt] ends with.
   AcpStopReason promptStopReason = AcpStopReason.endTurn;
+
+  /// Revocation checks for newly started sessions.
+  final List<bool Function()?> startStillWanted = [];
+
+  /// Pending handoff contexts passed to [startNewSession], in call order.
+  final List<AcpPendingHandoffContext?> startPendingHandoffContexts =
+      <AcpPendingHandoffContext?>[];
+
+  /// Replace lists passed to [startNewSession], in call order.
+  final List<List<AcpSessionKey>> startReplaceLists = <List<AcpSessionKey>>[];
+
+  /// Session keys whose pending handoff context was dismissed.
+  final List<AcpSessionKey> clearedPendingHandoffKeys = <AcpSessionKey>[];
 
   /// Sign-in choosers passed to [startNewSession], in call order.
   final List<AcpAuthenticationChooser?> startChoosers =
@@ -768,7 +782,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    AcpPendingHandoffContext? pendingHandoffContext,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
     final resolvedPolicy =
         permissionPolicy ??
@@ -780,6 +796,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
     startPermissionPolicies.add(resolvedPolicy);
     startAutoApprovePermissions.add(resolvedPolicy == AcpPermissionPolicy.yolo);
     startWorkspaces.add(workspace);
+    startPendingHandoffContexts.add(pendingHandoffContext);
+    startReplaceLists.add(List<AcpSessionKey>.of(replace));
+    startStillWanted.add(stillWanted);
     startChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
     final setup = startSetupState;
@@ -792,6 +811,19 @@ class FakeAcpSessionManager extends AcpSessionManager {
     return startNewSessionResults.isNotEmpty
         ? startNewSessionResults.removeAt(0)
         : startNewSessionResult;
+  }
+
+  @override
+  void clearPendingHandoffContext(AcpSessionKey key) {
+    clearedPendingHandoffKeys.add(key);
+    final updated = [
+      for (final session in _current.sessions)
+        if (session.key == key)
+          session.copyWith(clearPendingHandoffContext: true)
+        else
+          session,
+    ];
+    emit(AcpSessionManagerState(sessions: updated));
   }
 
   Future<void> _askChooser(AcpAuthenticationChooser? chooser) async {
@@ -1075,7 +1107,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> stoppedUnusedBridges = <String>[];
 
   @override
-  Future<void> stopUnusedBridge(AcpSessionKey key) async {
+  Future<void> stopUnusedBridge(
+    AcpSessionKey key, {
+    bool Function()? stillWanted,
+  }) async {
+    if (stillWanted?.call() == false) return;
     stoppedUnusedBridges.add(key.value);
   }
 

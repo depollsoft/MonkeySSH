@@ -20,14 +20,16 @@ import (
 
 const (
 	// Version 2 (0.1.230) scopes registrations to a session, and version 3
-	// (0.1.233) records which events each one wants. Helpers that only know
+	// (0.1.233) records which events each one wants. Version 4 (0.1.329)
+	// adds a per-registration mute deadline. Helpers that only know
 	// an older version would drop the newer fields when they rewrite the
 	// shared file (unscoping every registration, or sending events the user
 	// turned off), so they must not touch it: they treat a newer file as
 	// unreadable and never write it. A version 2 file reads as is; its
 	// records predate the events list and want everything. A version 1 file
 	// reads as empty; its records named no session and received nothing.
-	pushStateSchemaVersion = 3
+	pushStateEventsVersion = 3
+	pushStateSchemaVersion = 4
 	pushStateFileMode      = 0o600
 	pushStateDirMode       = 0o700
 	pushMaxDevices         = 8
@@ -83,9 +85,11 @@ type pushDeviceRecord struct {
 	// Events lists the event categories this saved host wants pushed
 	// (pushEventCategories). Nil, from an app that sent no list, means all
 	// of them; an empty list means none.
-	Events       *[]string `json:"events,omitempty"`
-	RegisteredAt int64     `json:"registeredAt"`
-	UpdatedAt    int64     `json:"updatedAt"`
+	Events *[]string `json:"events,omitempty"`
+	// Unix milliseconds. The saved Events apply again at this instant.
+	MutedUntilMs int64 `json:"mutedUntilMs,omitempty"`
+	RegisteredAt int64 `json:"registeredAt"`
+	UpdatedAt    int64 `json:"updatedAt"`
 }
 
 // pushRejectedTicket remembers a ticket the function refused for good.
@@ -307,10 +311,11 @@ type pushStore struct {
 	// into place, so a changed identity means a new version even when the
 	// size and modification time match: moving a registration to another
 	// session keeps the size, and coarse timestamps can repeat.
-	file       os.FileInfo
-	lastCheck  time.Time
-	state      pushStateFile
-	hasRecords atomic.Bool
+	file      os.FileInfo
+	lastCheck time.Time
+	state     pushStateFile
+	// Immutable delivery rules for the PTY queue. No tickets or keys.
+	windowRules atomic.Pointer[[]pushDeviceRecord]
 }
 
 // lockPushState takes the cross-process lock for the registration file.
@@ -362,9 +367,9 @@ func readPushStateFile(path string) (pushStateFile, error) {
 	if parsed.Version > pushStateSchemaVersion {
 		return empty, errPushStateVersion
 	}
-	if parsed.Version == 2 {
-		// Already session-scoped; its records want every event until the
-		// app registers them again. The next write stamps version 3.
+	if parsed.Version == 2 || parsed.Version == pushStateEventsVersion {
+		// Already session-scoped, with no active mute. Version 2 records
+		// want every event until the app registers them again.
 		parsed.Version = pushStateSchemaVersion
 		return parsed, nil
 	}
@@ -397,7 +402,18 @@ func statPushStateFile(path string) (os.FileInfo, error) {
 
 func (st *pushStore) setStateLocked(state pushStateFile) {
 	st.state = state
-	st.hasRecords.Store(len(state.Devices) > 0)
+	if len(state.Devices) == 0 {
+		st.windowRules.Store(nil)
+		return
+	}
+	rules := make([]pushDeviceRecord, 0, len(state.Devices))
+	for _, d := range state.Devices {
+		rules = append(rules, pushDeviceRecord{
+			DeviceID: d.DeviceID, HostRef: d.HostRef, SessionKey: d.SessionKey,
+			Events: d.Events, MutedUntilMs: d.MutedUntilMs,
+		})
+	}
+	st.windowRules.Store(&rules)
 }
 
 func (st *pushStore) refreshLocked() {
@@ -456,18 +472,70 @@ func (st *pushStore) snapshot() ([]pushDeviceRecord, []byte) {
 // snapshotFor returns the registrations made through session, the only ones
 // that session's server sends to, and the collapse-key salt.
 func (st *pushStore) snapshotFor(session string) ([]pushDeviceRecord, []byte) {
-	devices, salt := st.snapshot()
+	devices, _, salt := st.deliverySnapshot(session)
+	return devices, salt
+}
+
+// A listener may report local coverage on a second workspace. Look up its
+// saved-host mute across the entire device, but never send outside session.
+func (st *pushStore) deliverySnapshot(session string) (devices, all []pushDeviceRecord, salt []byte) {
+	all, salt = st.snapshot()
 	if len(salt) == 0 {
-		return nil, salt
+		return nil, nil, salt
 	}
 	key := pushSessionKey(salt, session)
-	kept := devices[:0]
-	for _, record := range devices {
+	for _, record := range all {
 		if record.SessionKey == key {
-			kept = append(kept, record)
+			devices = append(devices, record)
 		}
 	}
-	return kept, salt
+	return devices, all, salt
+}
+
+// A job can wait for a post slot or a retry while another server replaces
+// its registration. Recheck the exact target without the polling cache.
+// The sidecar lock is released before we perform any network I/O.
+func (st *pushStore) attemptTarget(job pushJob) (pushJob, bool) {
+	if job.kind == pushKindTest || job.kind == pushKindClear {
+		return job, true
+	}
+	path, err := pushStatePath()
+	if err != nil {
+		return pushJob{}, false
+	}
+	unlock, err := lockPushState(path)
+	if err != nil {
+		return pushJob{}, false
+	}
+	defer unlock()
+	state, err := readPushStateFile(path)
+	if err != nil {
+		return pushJob{}, false
+	}
+	salt, err := decodePushBase64(state.Salt)
+	if err != nil || len(salt) == 0 {
+		return pushJob{}, false
+	}
+	now := st.now()
+	prunePushState(&state, now)
+	session := pushSessionKey(salt, job.session)
+	var fallback pushJob
+	var newest int64
+	for _, record := range state.Devices {
+		if record.DeviceID != job.deviceID || record.SessionKey != session ||
+			record.MutedUntilMs > now.UnixMilli() {
+			continue
+		}
+		if record.HostRef == job.hostRef && record.wantsEvent(job.kind, job.alerts) {
+			return job, true
+		}
+		for _, alt := range job.alternates {
+			if alt.hostRef == record.HostRef && record.UpdatedAt > newest && record.wantsEvent(alt.kind, alt.alerts) {
+				newest, fallback = record.UpdatedAt, alt
+			}
+		}
+	}
+	return fallback, fallback.hostRef != ""
 }
 
 // ensurePushSalt returns the file's collapse and session key salt, creating
@@ -487,7 +555,7 @@ func ensurePushSalt(state *pushStateFile) ([]byte, error) {
 // mayHaveDevices is a lock-free hint for hot paths; it lags the file by at
 // most one refresh.
 func (st *pushStore) mayHaveDevices() bool {
-	return st.hasRecords.Load()
+	return st.windowRules.Load() != nil
 }
 
 // mutate reads the file under the cross-process lock, applies change, and
@@ -521,7 +589,16 @@ func (st *pushStore) mutate(change func(state *pushStateFile, now time.Time) boo
 		st.setStateLocked(state)
 		return nil
 	}
-	state.Version = pushStateSchemaVersion
+	// A version 4 file stops older running servers from sending anything.
+	// Keep the shared file compatible whenever no deadline needs protecting.
+	state.Version = pushStateEventsVersion
+	for i := range state.Devices {
+		if state.Devices[i].MutedUntilMs > now.UnixMilli() {
+			state.Version = pushStateSchemaVersion
+		} else {
+			state.Devices[i].MutedUntilMs = 0
+		}
+	}
 	if _, err := ensurePushSalt(&state); err != nil {
 		return err
 	}

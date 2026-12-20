@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
-import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -652,37 +651,6 @@ void registerAcpTimelineMapperTests() {
         entries.whereType<p.AcpUsageEntry>().single.usage.modelLabel,
         'GPT-6 Luna',
       );
-    });
-
-    test('formats Any-agent active agent and model onto AcpUsage', () {
-      final entries = mapAcpSessionTimeline(
-        _state(
-          timeline: AcpTimeline(),
-          providerId: kAgentAnyProviderId,
-          providerLabel: 'Any agent',
-          usage: const AcpUsageUpdate(used: 412000, size: 1000000),
-          configOptions: const [
-            AcpSelectConfigOption(
-              id: kAcpAnyAgentModelOptionId,
-              name: 'Model',
-              category: 'model',
-              currentValue: 'codex/gpt-5.4',
-              groups: [
-                AcpConfigValueGroup(
-                  id: 'codex',
-                  name: 'Codex',
-                  options: [
-                    AcpConfigValue(value: 'codex/gpt-5.4', name: 'GPT-5.4'),
-                  ],
-                ),
-              ],
-            ),
-          ],
-        ),
-      );
-
-      final usage = entries.whereType<p.AcpUsageEntry>().single.usage;
-      expect(usage.modelLabel, 'Codex · GPT-5.4');
     });
 
     test('does not emit AcpUsageEntry for a model without usage metrics', () {

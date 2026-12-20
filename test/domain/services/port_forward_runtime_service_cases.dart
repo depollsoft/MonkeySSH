@@ -230,6 +230,50 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
         expect(session.isPortForwardActive(1), isTrue);
       });
 
+      test('a queued share activation cannot fall back to a sibling', () async {
+        final gate = Completer<void>();
+        final reviewed = _RecordingSshSession(
+          connectionId: 7,
+          hostId: 10,
+          client: _MockSshClient(),
+          replaceGate: gate,
+        );
+        final sibling = _RecordingSshSession(
+          connectionId: 8,
+          hostId: 10,
+          client: _MockSshClient(),
+        );
+        addTearDown(reviewed.changes.close);
+        addTearDown(sibling.changes.close);
+        final sessions = _TestActiveSessionsNotifier([reviewed, sibling]);
+        final original = _portForward();
+        final edited = _portForward(remotePort: 81);
+        await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: original,
+          preferredConnectionId: 7,
+        );
+        final editing = activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: edited,
+          previous: original,
+        );
+        await pumpEventQueue();
+        final share = activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: edited,
+          requiredSession: reviewed,
+        );
+        sessions.sessions.remove(reviewed);
+        gate.complete();
+        await editing;
+        expect(
+          (await share).status,
+          PortForwardActivationStatus.noConnectedSession,
+        );
+        expect(sibling.localStarts, isEmpty);
+      });
+
       test('reuses a rule already active on a sibling connection', () async {
         final older = _RecordingSshSession(
           connectionId: 7,

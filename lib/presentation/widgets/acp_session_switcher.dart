@@ -90,6 +90,26 @@ AttentionReason? acpSwitcherEntryWaitingReason(
   );
 }
 
+/// Filter only resume suggestions. Tracked chats stay reachable even if the
+/// host hides their agent from new sessions.
+List<AcpRecentSessionRef> visibleAcpRecents(
+  WidgetRef ref,
+  List<AcpRecentSessionRef> recents,
+) {
+  final hidden = {
+    for (final id in recents.map((recent) => recent.hostId).toSet())
+      id: ref.watch(hiddenAgentToolsProvider(id)).asData?.value,
+  };
+  return [
+    for (final recent in recents)
+      if (hidden[recent.hostId]?.contains(
+            agentLaunchToolForBuiltinAcpProviderId(recent.providerId),
+          ) ==
+          false)
+        recent,
+  ];
+}
+
 /// Merges tracked sessions with recent refs (deduped by key) into ordered
 /// switcher entries: sessions waiting on the user first, then most recently
 /// active first.
@@ -294,22 +314,9 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
       future: _recents,
       builder: (context, snapshot) => Consumer(
         builder: (context, ref, _) {
-          // Keep tracked sessions reachable. Only filter suggestions to resume.
-          final recents = snapshot.data ?? const <AcpRecentSessionRef>[];
-          final hidden = {
-            for (final hostId in recents.map((recent) => recent.hostId).toSet())
-              hostId: ref.watch(hiddenAgentToolsProvider(hostId)).asData?.value,
-          };
           final entries = buildAcpSwitcherEntries(
             sessions: sessions,
-            recents: [
-              for (final recent in recents)
-                if (hidden[recent.hostId]?.contains(
-                      agentLaunchToolForBuiltinAcpProviderId(recent.providerId),
-                    ) ==
-                    false)
-                  recent,
-            ],
+            recents: visibleAcpRecents(ref, snapshot.data ?? const []),
             bridges: bridges,
           );
           final distinctHosts = {

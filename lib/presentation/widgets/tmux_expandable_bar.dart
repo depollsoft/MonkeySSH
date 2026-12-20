@@ -120,7 +120,9 @@ Widget buildTmuxExpandableBarTestHost({
   activeNativeAcpSessionKey: activeNativeAcpSessionKey,
   nativeChatActions: nativeChatActions,
   onAction: onAction ?? (_) async {},
-  onExpandedChanged: onExpandedChanged ?? (_) {},
+  onExpandedChanged: (expanded, {required userInitiated}) {
+    onExpandedChanged?.call(expanded);
+  },
   onArrangingChanged: onArrangingChanged,
   onSidebarDragOffsetChanged: onSidebarDragOffsetChanged ?? (_) {},
   onWindowStateChanged: onWindowStateChanged,
@@ -248,7 +250,12 @@ class _TmuxExpandableBar extends StatefulWidget {
   final VoidCallback? onOverlayOpening;
 
   /// Called when the expanded/collapsed state changes.
-  final ValueChanged<bool> onExpandedChanged;
+  ///
+  /// [userInitiated] is true only for direct user expand/collapse gestures or
+  /// keyboard toggles, not automatic layout transitions, session resets, or
+  /// error recovery.
+  final void Function(bool expanded, {required bool userInitiated})
+  onExpandedChanged;
 
   /// Called when inline Arrange mode enters or exits.
   final ValueChanged<bool>? onArrangingChanged;
@@ -479,15 +486,38 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.placement != widget.placement) {
       // A horizontal drag distance must not become a bottom panel height,
-      // or vice versa. Keep only the settled expansion state across layouts.
+      // or vice versa.
       _resetSidebarPointerDrag();
       _dragOffset = 0;
-      if (!_isSidebar) {
-        // Let the bar and composer finish moving before updating the shell.
+      if (_isSidebar) {
+        final targetExpanded = widget.initiallyExpanded;
+        if (_expanded != targetExpanded) {
+          final wasArranging = _arranging;
+          if (!targetExpanded) {
+            _arranging = false;
+            _reorderCoordinator.reset();
+          }
+          _expanded = targetExpanded;
+          if (targetExpanded) {
+            _windowLoader.load();
+          }
+          if (!targetExpanded && wasArranging) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              widget.onArrangingChanged?.call(false);
+            });
+          }
+        }
+      } else {
+        // Keep the settled expansion state when narrowing an open sidebar so
+        // the bottom overlay still covers and hides composer selection chrome.
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || _isSidebar) return;
           widget.onSidebarDragOffsetChanged(0);
-          if (_expanded) widget.onOverlayOpening?.call();
+          if (_expanded) {
+            widget.onOverlayOpening?.call();
+          }
+          widget.onExpandedChanged(_expanded, userInitiated: false);
         });
       }
     }
@@ -531,18 +561,19 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _clearSeenAlertNotifications();
       _reorderCoordinator.reset();
       final wasArranging = _arranging;
+      final nextExpanded = _isSidebar && widget.initiallyExpanded;
       setState(() {
         _windows = null;
         _isLoading = true;
-        _expanded = false;
+        _expanded = nextExpanded;
         _arranging = false;
         _dragOffset = 0;
       });
-      if (wasExpanded || wasArranging) {
+      if (wasExpanded != nextExpanded || wasArranging) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
-          if (wasExpanded) {
-            widget.onExpandedChanged(false);
+          if (wasExpanded != nextExpanded) {
+            widget.onExpandedChanged(nextExpanded, userInitiated: false);
           }
           if (wasArranging) {
             widget.onArrangingChanged?.call(false);
@@ -1110,6 +1141,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         <({TmuxWindow window, int notificationId, String? windowId})>[];
     final hasNewAlert = _alertTracker.applyWindows(
       notificationWindows,
+      muted: _hostPrefs.isMuted(),
       hostId: widget.session.hostId,
       tmuxSessionName: widget.tmuxSessionName,
       onAlert: (window, _, notificationId, windowId) => newAlerts.add((
@@ -1246,10 +1278,37 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       return;
     }
     setState(() => _expanded = false);
-    widget.onExpandedChanged(false);
+    widget.onExpandedChanged(false, userInitiated: false);
   }
 
-  bool collapseIfExpanded() {
+  /// Syncs the sidebar's expanded state with the persisted large-screen
+  /// preference (for example when async settings load completes after mount).
+  void setExpandedForSidebarSync(bool expanded) {
+    if (!_isSidebar || _expanded == expanded) {
+      return;
+    }
+    final wasArranging = _arranging;
+    _resetSidebarPointerDrag();
+    if (!expanded) {
+      _reorderCoordinator.reset();
+    }
+    setState(() {
+      _expanded = expanded;
+      if (!expanded) {
+        _arranging = false;
+      }
+      _dragOffset = 0;
+    });
+    widget.onSidebarDragOffsetChanged(0);
+    if (!expanded && wasArranging) {
+      widget.onArrangingChanged?.call(false);
+    }
+    if (expanded) {
+      _windowLoader.load();
+    }
+  }
+
+  bool collapseIfExpanded({bool userInitiated = false}) {
     if (!_expanded || widget.pinnedOpen) {
       return false;
     }
@@ -1260,7 +1319,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _arranging = false;
       _dragOffset = 0;
     });
-    widget.onExpandedChanged(false);
+    widget.onExpandedChanged(false, userInitiated: userInitiated);
     if (wasArranging) {
       widget.onArrangingChanged?.call(false);
     }
@@ -1314,7 +1373,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         _expanded = false;
         _isLoading = false;
       });
-      if (wasExpanded) widget.onExpandedChanged(false);
+      if (wasExpanded) widget.onExpandedChanged(false, userInitiated: false);
       _requestWindowReloadRecovery();
     } else {
       setState(() {
@@ -1534,6 +1593,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     }
     final session = widget.session;
     final tmuxSessionName = widget.tmuxSessionName;
+    if (windowNotificationSlots.mutedNotice(
+      session.hostId,
+      tmuxSessionName,
+      windowKey,
+      notification,
+    )) {
+      return false;
+    }
     final windowId = window.id;
     final stableWindowId = windowId != null && isValidTmuxWindowId(windowId)
         ? windowId
@@ -1649,9 +1716,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _dragOffset = 0;
     });
     if (shouldExpand) {
-      widget.onExpandedChanged(true);
+      widget.onExpandedChanged(true, userInitiated: true);
     } else if (shouldCollapse) {
-      widget.onExpandedChanged(false);
+      widget.onExpandedChanged(false, userInitiated: true);
       if (wasArranging) {
         widget.onArrangingChanged?.call(false);
       }
@@ -1694,10 +1761,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     });
     widget.onSidebarDragOffsetChanged(0);
     if (shouldExpand) {
-      widget.onExpandedChanged(true);
+      widget.onExpandedChanged(true, userInitiated: true);
       _windowLoader.load();
     } else if (shouldCollapse) {
-      widget.onExpandedChanged(false);
+      widget.onExpandedChanged(false, userInitiated: true);
       if (wasArranging) {
         widget.onArrangingChanged?.call(false);
       }
@@ -1956,7 +2023,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _focusActiveRow();
       return;
     }
-    if (collapseIfExpanded()) {
+    if (collapseIfExpanded(userInitiated: true)) {
       return;
     }
     _toggleExpanded();
@@ -1995,7 +2062,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (widget.pinnedOpen) {
       widget.onPinnedEscape?.call();
     } else {
-      collapseIfExpanded();
+      collapseIfExpanded(userInitiated: true);
     }
   }
 
@@ -2171,7 +2238,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         _arranging = false;
       }
     });
-    widget.onExpandedChanged(!wasExpanded);
+    widget.onExpandedChanged(!wasExpanded, userInitiated: true);
     if (wasExpanded && wasArranging) {
       widget.onArrangingChanged?.call(false);
     }
@@ -3369,7 +3436,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                 }
               });
               if (shouldCollapse) {
-                widget.onExpandedChanged(false);
+                widget.onExpandedChanged(false, userInitiated: false);
               }
               _startPendingSelectionTimer(targetKey);
               unawaited(

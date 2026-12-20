@@ -537,6 +537,37 @@ class AppStorePatchVersionTest < Minitest::Test
     assert_includes(error.message, 'Timed out waiting for App Store review')
   end
 
+  def test_resolve_shared_picks_version_valid_across_ios_and_macos
+    resolved = AppStorePatchVersion.resolve_shared(
+      base_version: '1.2.0',
+      app_store_versions_by_platform: {
+        'IOS' => [version('1.2.0', 'READY_FOR_DISTRIBUTION')],
+        'MAC_OS' => [version('1.2.1', 'READY_FOR_DISTRIBUTION')],
+      }
+    )
+    assert_equal('1.2.2', resolved)
+
+    editable_conflict = AppStorePatchVersion.resolve_shared(
+      base_version: '1.2.0',
+      app_store_versions_by_platform: {
+        'IOS' => [version('1.2.0', 'PREPARE_FOR_SUBMISSION')],
+        'MAC_OS' => [version('1.2.0', 'READY_FOR_DISTRIBUTION')],
+      }
+    )
+    assert_equal('1.2.1', editable_conflict)
+
+    assert_raises(AppStorePatchVersion::ResolutionError) do
+      AppStorePatchVersion.resolve_shared(
+        base_version: '1.2.0',
+        app_store_versions_by_platform: {
+          'IOS' => [version('1.2.0', 'READY_FOR_DISTRIBUTION')],
+          'MAC_OS' => [version('1.2.1', 'READY_FOR_DISTRIBUTION')],
+        },
+        requested_version: '1.2.1'
+      )
+    end
+  end
+
   private
 
   def resolve(base_version, versions, requested_version: nil)

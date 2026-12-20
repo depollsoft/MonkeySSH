@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -1428,50 +1426,10 @@ func handoffOptionSwitchProblem(label string, kind string, value string, err err
 	return fmt.Sprintf("%s stopped before switching %s.", label, kind)
 }
 
-// loadAnyAgentCachedModels reads fresh models for agentID from the any-agent
-// model cache on disk (read-only, without creating directories).
-func loadAnyAgentCachedModels(agentID string) []handoffModelOption {
-	dir, err := defaultAnyStoreDir()
-	if err != nil {
-		return nil
-	}
-	return loadAnyAgentCachedModelsFromDir(dir, agentID, time.Now())
-}
-
-func loadAnyAgentCachedModelsFromDir(dir string, agentID string, now time.Time) []handoffModelOption {
-	data, err := os.ReadFile(filepath.Join(dir, "models.json"))
-	if err != nil {
-		return nil
-	}
-	var cache anyModelCache
-	if json.Unmarshal(data, &cache) != nil {
-		return nil
-	}
-	entry, ok := cache.Agents[agentID]
-	if !ok || entry.Problem != "" || len(entry.Models) == 0 || entry.At.IsZero() {
-		return nil
-	}
-	if now.Sub(entry.At) > anyAgentModelsLife {
-		return nil
-	}
-	out := make([]handoffModelOption, 0, len(entry.Models))
-	for _, m := range entry.Models {
-		if strings.TrimSpace(m.ID) == "" {
-			continue
-		}
-		out = append(out, handoffModelOption{
-			id:   m.ID,
-			name: strings.TrimSpace(m.Name),
-		})
-	}
-	return out
-}
-
 func formatHandoffAgentDetails(
 	agent handoffAgent,
 	live handoffSessionOptions,
 	hasLive bool,
-	cachedModels []handoffModelOption,
 	probeErr string,
 ) []string {
 	if agent.Problem != "" {
@@ -1482,9 +1440,7 @@ func formatHandoffAgentDetails(
 		lines = append(lines, "  probe error: "+probeErr)
 	}
 	if !hasLive {
-		if len(cachedModels) > 0 {
-			lines = append(lines, "  models (cached): "+formatHandoffModelList(cachedModels, handoffMaxListedModels))
-		} else if probeErr == "" {
+		if probeErr == "" {
 			lines = append(lines, fmt.Sprintf("  options: not yet discovered (call list_agents with agent=%q and probe=true to inspect)", agent.ID))
 		}
 		return lines

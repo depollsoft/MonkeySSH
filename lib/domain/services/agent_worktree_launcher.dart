@@ -191,7 +191,7 @@ class AgentWorktreeLauncher {
         await _registry.add(record);
       } on Object catch (error) {
         _logPersistenceFailure(hostId, error);
-        await rollBack(shell, record);
+        await rollBack(_ownRollbackShell(shell), record);
         throw const AgentWorktreeException(AgentWorktreeErrorKind.unavailable);
       }
       DiagnosticsLogService.instance.info(
@@ -214,6 +214,13 @@ class AgentWorktreeLauncher {
     }
   }
 
+  // Only undo work dispatched by this launch. A sweep of earlier pending
+  // records uses its original, still-revocable shell.
+  AgentWorktreeShell _ownRollbackShell(AgentWorktreeShell shell) =>
+      shell is SshAgentWorktreeShell && shell.stillWanted != null
+      ? SshAgentWorktreeShell(shell.session)
+      : shell;
+
   /// Creates the worktree for a launch of [preset], returning a handle the
   /// caller settles once it knows whether the launch started the agent.
   Future<AgentWorktreeLaunch> begin(
@@ -231,7 +238,7 @@ class AgentWorktreeLauncher {
       tool: tool,
     ),
     this,
-    shell,
+    _ownRollbackShell(shell),
   );
 
   /// Removes [record]'s worktree after its launch failed.

@@ -222,7 +222,7 @@ func TestPushVersion1FileIsReplacedAndOlderHelpersAreLockedOut(t *testing.T) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.Version != pushStateSchemaVersion || len(state.Devices) != 1 || state.Devices[0].SessionKey == "" {
+	if state.Version != pushStateEventsVersion || len(state.Devices) != 1 || state.Devices[0].SessionKey == "" {
 		t.Fatalf("after attaching, file = %s", data)
 	}
 	h.raise("@3", pushKindAlert)

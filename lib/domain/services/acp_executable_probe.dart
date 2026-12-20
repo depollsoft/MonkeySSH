@@ -151,13 +151,20 @@ Future<({String stdout, String output, int? exitCode})> runAcpSupportCommand(
   SshSession session,
   String command,
   Duration timeout, {
+  bool Function()? cancelled,
   SshExecPriority priority = SshExecPriority.normal,
   MonkeyMuxService? monkeyMux,
 }) async {
   final workspace = MonkeyMuxService.workspaceName(session);
   if (monkeyMux != null && workspace != null) {
     final result = await monkeyMux
-        .runClientCommand(session, workspace, command, priority: priority)
+        .runClientCommand(
+          session,
+          workspace,
+          command,
+          priority: priority,
+          cancelled: cancelled,
+        )
         .timeout(timeout);
     return (
       stdout: result.output,
@@ -169,7 +176,10 @@ Future<({String stdout, String output, int? exitCode})> runAcpSupportCommand(
     // Opening is bounded too: a stalled connection must not hold the launch,
     // and a channel that opens after the deadline is destroyed.
     final deadline = DateTime.now().add(timeout);
-    final shell = await openSshExec(session.execute(command), timeout);
+    final shell = await openSshExec(
+      session.executeWhileAuthorized(command, cancelled),
+      timeout,
+    );
     var finished = false;
     try {
       final stdout = StringBuffer();

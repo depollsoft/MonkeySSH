@@ -45,6 +45,12 @@ func TestExtractAgentVersionFromPath(t *testing.T) {
 			expect: "2.1.50",
 		},
 		{
+			name:   "claude native macOS app bundle",
+			tool:   "claude",
+			path:   "/Users/dev/.local/share/claude/versions/bundles/2.1.351@abcdef.1234/claude.app/Contents/MacOS/claude",
+			expect: "2.1.351",
+		},
+		{
 			name:   "pi installer release dir",
 			tool:   "pi",
 			path:   "/home/dev/.pi/agent/install/releases/0.52.1/bin/pi",

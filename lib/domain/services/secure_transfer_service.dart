@@ -292,6 +292,7 @@ class SecureTransferService {
         .getPreferencesForHost(host.id);
 
     final hostData = Map<String, dynamic>.from(host.toJson())
+      ..remove('notificationsMutedUntilMs')
       ..['keyId'] = referencedKey == null ? null : host.keyId
       ..['groupId'] = null
       ..['jumpHostId'] = null
@@ -376,7 +377,8 @@ class SecureTransferService {
     var removedJumpHostReferenceCount = 0;
     final exportedHosts = hosts
         .map((host) {
-          final hostData = Map<String, dynamic>.from(host.toJson());
+          final hostData = Map<String, dynamic>.from(host.toJson())
+            ..remove('notificationsMutedUntilMs');
           final jumpHostId = host.jumpHostId;
           if (jumpHostId != null && !exportedHostIds.contains(jumpHostId)) {
             hostData['jumpHostId'] = null;

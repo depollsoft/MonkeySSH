@@ -1,7 +1,6 @@
 {
   "schemaVersion": 1,
   "description": "Shared cross-boundary agent identity and protocol contract consumed by Dart (lib/domain/models/agent_catalog.dart), Go (remote/monkeymux/agent_registry.go), and cross-platform push notification tests.",
-  "anyAgentProviderId": "builtin:any-agent",
   "steeringMinVersions": {
     "@agentclientprotocol/codex-acp": "2.4.0",
     "@agentclientprotocol/claude-agent-acp": "0.64.0"
@@ -23,6 +22,7 @@
       "usageId": "claude",
       "handoffId": "claude",
       "acpProviderId": "builtin:claude-agent-acp",
+      "acpArguments": [],
       "label": "Claude Code",
       "pushLabel": "Claude Code",
       "commandNames": [
@@ -40,6 +40,8 @@
       "usageId": "copilot",
       "handoffId": "copilot",
       "acpProviderId": "builtin:copilot-cli",
+      "acpArguments": ["--acp"],
+      "acpYoloFlag": "--yolo",
       "label": "Copilot CLI",
       "pushLabel": "Copilot",
       "commandNames": [
@@ -58,6 +60,7 @@
       "usageId": "codex",
       "handoffId": "codex",
       "acpProviderId": "builtin:codex-acp",
+      "acpArguments": [],
       "label": "Codex",
       "pushLabel": "Codex",
       "commandNames": [
@@ -74,6 +77,7 @@
       "usageId": "opencode",
       "handoffId": "opencode",
       "acpProviderId": "builtin:opencode",
+      "acpArguments": ["acp"],
       "label": "OpenCode",
       "pushLabel": "OpenCode",
       "commandNames": [
@@ -92,6 +96,8 @@
       "usageId": "antigravity",
       "handoffId": "antigravity",
       "acpProviderId": "builtin:antigravity-acp",
+      "acpArguments": ["acp"],
+      "acpYoloFlag": "--dangerously-skip-permissions",
       "label": "Antigravity",
       "pushLabel": "Antigravity",
       "commandNames": [
@@ -110,6 +116,8 @@
       "usageId": "cursor",
       "handoffId": "cursor",
       "acpProviderId": "builtin:cursor-agent-acp",
+      "acpArguments": ["acp"],
+      "acpYoloFlag": "--force",
       "label": "Cursor Agent",
       "pushLabel": "Cursor Agent",
       "commandNames": [
@@ -127,6 +135,7 @@
       "usageId": "pi",
       "handoffId": "pi",
       "acpProviderId": "builtin:pi-acp",
+      "acpArguments": [],
       "label": "Pi",
       "pushLabel": "Pi",
       "commandNames": [
@@ -143,6 +152,8 @@
       "usageId": "hermes",
       "handoffId": "hermes",
       "acpProviderId": "builtin:hermes-acp",
+      "acpArguments": ["acp"],
+      "acpYoloFlag": "--yolo",
       "label": "Hermes",
       "pushLabel": "Hermes",
       "commandNames": [
@@ -160,6 +171,7 @@
       "usageId": "openclaw",
       "handoffId": "openclaw",
       "acpProviderId": "builtin:openclaw-acp",
+      "acpArguments": ["acp"],
       "label": "OpenClaw",
       "pushLabel": "OpenClaw",
       "commandNames": [
@@ -176,6 +188,8 @@
       "usageId": "grok",
       "handoffId": "grok",
       "acpProviderId": "builtin:grok-build",
+      "acpArguments": ["agent", "stdio"],
+      "acpYoloFlag": "--yolo",
       "label": "Grok Build",
       "pushLabel": "Grok",
       "commandNames": [
@@ -192,6 +206,7 @@
       "usageId": "muse",
       "handoffId": "muse",
       "acpProviderId": "builtin:muse-code",
+      "acpArguments": [],
       "label": "Muse Code",
       "pushLabel": "Muse Code",
       "commandNames": [

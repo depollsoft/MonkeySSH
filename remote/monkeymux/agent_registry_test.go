@@ -63,12 +63,13 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 	}
 	var contract struct {
 		SchemaVersion       int               `json:"schemaVersion"`
-		AnyAgentProviderID  string            `json:"anyAgentProviderId"`
 		SteeringMinVersions map[string]string `json:"steeringMinVersions"`
 		PiUsageProviders    map[string]string `json:"piUsageProviders"`
 		Agents              []struct {
 			WireID        string   `json:"wireId"`
 			AcpProviderID string   `json:"acpProviderId"`
+			AcpArguments  []string `json:"acpArguments"`
+			AcpYoloFlag   string   `json:"acpYoloFlag"`
 			CommandNames  []string `json:"commandNames"`
 			TitleAliases  []string `json:"titleAliases"`
 		} `json:"agents"`
@@ -78,9 +79,6 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 	}
 	if contract.SchemaVersion != 1 {
 		t.Fatalf("schemaVersion = %d, want 1", contract.SchemaVersion)
-	}
-	if contract.AnyAgentProviderID != anyAgentProviderID {
-		t.Fatalf("anyAgentProviderID = %q, contract has %q", anyAgentProviderID, contract.AnyAgentProviderID)
 	}
 	if !maps.Equal(acpSteeringMinVersions, contract.SteeringMinVersions) {
 		t.Fatalf("acpSteeringMinVersions = %v, contract has %v", acpSteeringMinVersions, contract.SteeringMinVersions)
@@ -106,6 +104,13 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 		}
 		if got := nativeAgentToolForProvider(agent.AcpProviderID); got != agent.WireID {
 			t.Errorf("nativeAgentToolForProvider(%q) = %q, want %q", agent.AcpProviderID, got, agent.WireID)
+		}
+		spec := orchestratorBuiltinAcpSpecs[agent.WireID]
+		if spec.providerID != agent.AcpProviderID || !slices.Equal(spec.args, agent.AcpArguments) {
+			t.Errorf("%s native provider = %q %v, want %q %v", agent.WireID, spec.providerID, spec.args, agent.AcpProviderID, agent.AcpArguments)
+		}
+		if spec.yoloFlag != agent.AcpYoloFlag {
+			t.Errorf("%s native YOLO flag = %q, want %q", agent.WireID, spec.yoloFlag, agent.AcpYoloFlag)
 		}
 		for _, command := range agent.CommandNames {
 			if !slices.Contains(descriptor.identity.commandNames, command) {
@@ -289,9 +294,6 @@ func TestNativeAcpWindowResolvesCanonicalAgentTool(t *testing.T) {
 		{"builtin:muse-code", "Muse Code", "muse"},
 		{"builtin:hermes-acp", "Hermes", "hermes"},
 		{"builtin:openclaw-acp", "OpenClaw", "openclaw"},
-		{anyAgentProviderID, "Any Agent", ""},
-		{anyAgentProviderID, "Claude", ""},
-		{anyAgentProviderID, "Pi", ""},
 		{"custom:my-agent", "My Agent", ""},
 		{"custom:my-agent", "Codex", ""},
 	}

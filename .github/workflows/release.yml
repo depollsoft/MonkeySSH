@@ -18,6 +18,11 @@ on:
         required: true
         type: boolean
         default: true
+      macos:
+        description: 'Release macOS'
+        required: true
+        type: boolean
+        default: true
       android:
         description: 'Release Android'
         required: true
@@ -55,6 +60,7 @@ jobs:
       build-display: ${{ steps.version.outputs.build-display }}
       channel: ${{ steps.release.outputs.channel }}
       release-ios: ${{ steps.release.outputs.release-ios }}
+      release-macos: ${{ steps.release.outputs.release-macos }}
       release-android: ${{ steps.release.outputs.release-android }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -62,7 +68,7 @@ jobs:
           persist-credentials: false
 
       - uses: ruby/setup-ruby@v1.345.0
-        if: github.event_name == 'release' || (inputs.channel == 'production' && inputs.ios)
+        if: github.event_name == 'release' || (inputs.channel == 'production' && (inputs.ios || inputs.macos))
         with:
           ruby-version: '3.3'
           bundler-cache: true
@@ -75,8 +81,9 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_IOS: ${{ inputs.ios }}
+          INPUT_MACOS: ${{ inputs.macos }}
           INPUT_ANDROID: ${{ inputs.android }}
-          PREPARE_APP_STORE: ${{ github.event_name == 'release' || (inputs.channel == 'production' && inputs.ios) }}
+          PREPARE_APP_STORE: ${{ github.event_name == 'release' || (inputs.channel == 'production' && (inputs.ios || inputs.macos)) }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
           APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT }}
@@ -87,17 +94,19 @@ jobs:
           if [ "$EVENT_NAME" = "release" ]; then
             CHANNEL=production
             RELEASE_IOS=true
+            RELEASE_MACOS=true
             RELEASE_ANDROID=true
             REQUESTED_VERSION="${RELEASE_TAG#v}"
           else
             CHANNEL="$INPUT_CHANNEL"
             RELEASE_IOS="$INPUT_IOS"
+            RELEASE_MACOS="$INPUT_MACOS"
             RELEASE_ANDROID="$INPUT_ANDROID"
             REQUESTED_VERSION="${INPUT_VERSION#v}"
           fi
 
-          if [ "$RELEASE_IOS" != "true" ] && [ "$RELEASE_ANDROID" != "true" ]; then
-            echo "::error title=No release platform selected::Select iOS, Android, or both."
+          if [ "$RELEASE_IOS" != "true" ] && [ "$RELEASE_MACOS" != "true" ] && [ "$RELEASE_ANDROID" != "true" ]; then
+            echo "::error title=No release platform selected::Select iOS, macOS, Android, or a combination."
             exit 1
           fi
 
@@ -109,13 +118,22 @@ jobs:
           BASE_VERSION="$(printf '%s' "$VERSION_LINE" | sed 's/^version:[[:space:]]*//' | cut -d'+' -f1 | xargs)"
 
           if [ "$PREPARE_APP_STORE" = "true" ]; then
+            APP_STORE_PLATFORMS=()
+            if [ "$RELEASE_IOS" = "true" ]; then
+              APP_STORE_PLATFORMS+=("IOS")
+            fi
+            if [ "$RELEASE_MACOS" = "true" ]; then
+              APP_STORE_PLATFORMS+=("MAC_OS")
+            fi
+            APP_STORE_PLATFORM_ARG="$(IFS=,; echo "${APP_STORE_PLATFORMS[*]}")"
             VERSION_OUTPUT="$RUNNER_TEMP/release-version"
             bundle exec ruby scripts/resolve_next_app_store_patch_version.rb \
               "$BASE_VERSION" \
               xyz.depollsoft.monkeyssh \
               "$VERSION_OUTPUT" \
               "$REQUESTED_VERSION" \
-              resolve
+              resolve \
+              "$APP_STORE_PLATFORM_ARG"
             BUILD_NAME="$(cat "$VERSION_OUTPUT")"
           else
             BUILD_NAME="${REQUESTED_VERSION:-$BASE_VERSION}"
@@ -130,6 +148,7 @@ jobs:
             echo "build-name=${BUILD_NAME}"
             echo "channel=${CHANNEL}"
             echo "release-ios=${RELEASE_IOS}"
+            echo "release-macos=${RELEASE_MACOS}"
             echo "release-android=${RELEASE_ANDROID}"
           } >> "$GITHUB_OUTPUT"
 
@@ -145,6 +164,7 @@ jobs:
           BUILD_NUMBER: ${{ steps.version.outputs.build-number }}
           CHANNEL: ${{ steps.release.outputs.channel }}
           RELEASE_IOS: ${{ steps.release.outputs.release-ios }}
+          RELEASE_MACOS: ${{ steps.release.outputs.release-macos }}
           RELEASE_ANDROID: ${{ steps.release.outputs.release-android }}
         run: |
           {
@@ -153,6 +173,7 @@ jobs:
             echo "- **Build Number:** ${BUILD_NUMBER}"
             echo "- **Channel:** ${CHANNEL}"
             echo "- **iOS:** ${RELEASE_IOS}"
+            echo "- **macOS:** ${RELEASE_MACOS}"
             echo "- **Android:** ${RELEASE_ANDROID}"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -179,11 +200,13 @@ jobs:
       build-number: ${{ needs.compute-version.outputs.build-number }}
       build-codename: ${{ needs.compute-version.outputs.build-codename }}
       build-ios: ${{ needs.compute-version.outputs.release-ios == 'true' }}
+      build-macos: ${{ needs.compute-version.outputs.release-macos == 'true' }}
       build-android: ${{ needs.compute-version.outputs.release-android == 'true' }}
       android-runner: ubicloud-standard-8
       enable-diagnostics: ${{ needs.compute-version.outputs.channel == 'internal' }}
       flavor: production
       deploy-ios-to: ${{ needs.compute-version.outputs.release-ios == 'true' && (needs.compute-version.outputs.channel == 'production' && 'appstore' || 'testflight') || 'none' }}
+      deploy-macos-to: ${{ needs.compute-version.outputs.release-macos == 'true' && (needs.compute-version.outputs.channel == 'production' && 'appstore' || 'testflight') || 'none' }}
       deploy-android-to: ${{ needs.compute-version.outputs.release-android == 'true' && (needs.compute-version.outputs.channel == 'production' && 'production' || 'internal') || 'none' }}
       sync-metadata: ${{ needs.compute-version.outputs.channel == 'production' }}
     secrets:
@@ -228,9 +251,15 @@ jobs:
           name: ios-production-${{ needs.compute-version.outputs.build-name }}-${{ needs.compute-version.outputs.build-number }}.ipa
           path: artifacts/ios
 
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: macos-production-${{ needs.compute-version.outputs.build-name }}-${{ needs.compute-version.outputs.build-number }}.pkg
+          path: artifacts/macos
+
       - name: Generate release checksums
         working-directory: artifacts
-        run: shasum -a 256 android/*.aab ios/*.ipa > SHA256SUMS.txt
+        run: shasum -a 256 android/*.aab ios/*.ipa macos/*.pkg > SHA256SUMS.txt
 
       - name: Upload to release
         uses: softprops/action-gh-release@v3.0.4
@@ -238,4 +267,5 @@ jobs:
           files: |
             artifacts/android/*.aab
             artifacts/ios/*.ipa
+            artifacts/macos/*.pkg
             artifacts/SHA256SUMS.txt

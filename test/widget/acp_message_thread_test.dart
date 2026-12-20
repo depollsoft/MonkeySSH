@@ -366,8 +366,7 @@ void main() {
       expect(row.width, 400);
 
       // The pinned summary still spans the viewport, with its text in the
-      // column, and the navigation sits at the column's edge as it sits at
-      // the screen's edge on a phone.
+      // column. The navigation sits just outside the column.
       expect(
         tester.getSize(find.byKey(const ValueKey('acp-sticky-user-prompt'))),
         const Size(1000, 44),
@@ -380,10 +379,23 @@ void main() {
       expect(
         tester
             .getRect(find.byKey(const ValueKey('acp-user-prompt-navigation')))
-            .right,
-        row.right + 4,
+            .left,
+        row.right + kAcpMessageThreadPadding.right,
       );
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a small gutter keeps navigation inside the viewport', (
+      tester,
+    ) async {
+      await pumpScrolled(tester, 520);
+
+      final row = tester.getRect(find.byKey(const ValueKey('a1')));
+      final navigation = tester.getRect(
+        find.byKey(const ValueKey('acp-user-prompt-navigation')),
+      );
+      expect(navigation.left, greaterThan(row.right));
+      expect(navigation.right, 520 - FluttyTheme.spacingSm);
     });
 
     testWidgets('scrolling a capped thread rebuilds none of its rows', (

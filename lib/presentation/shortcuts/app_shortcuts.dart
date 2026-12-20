@@ -3,9 +3,9 @@
 ///
 /// ## Precedence rule
 ///
-/// Only iOS and Android reserve chords. On iOS that is iPad and also iPhone
-/// with a hardware keyboard, which gets the same chords. Desktop builds
-/// reserve none.
+/// Only iOS, macOS, and Android reserve chords. On iOS (iPad and iPhone with a
+/// hardware keyboard) and macOS the modifier is ⌘; on Android it is Ctrl+Shift.
+/// Windows and Linux builds reserve none.
 ///
 /// 1. A chord is an app shortcut when its key and modifiers exactly match an
 ///    entry in [appShortcutsFor]. On iPadOS the modifiers are ⌘ plus the
@@ -362,11 +362,11 @@ enum AppShortcutModifierScheme {
 /// reserves no app shortcuts.
 AppShortcutModifierScheme? appShortcutSchemeFor(TargetPlatform platform) =>
     switch (platform) {
-      TargetPlatform.iOS => AppShortcutModifierScheme.command,
+      TargetPlatform.iOS ||
+      TargetPlatform.macOS => AppShortcutModifierScheme.command,
       TargetPlatform.android => AppShortcutModifierScheme.controlShift,
       TargetPlatform.fuchsia ||
       TargetPlatform.linux ||
-      TargetPlatform.macOS ||
       TargetPlatform.windows => null,
     };
 

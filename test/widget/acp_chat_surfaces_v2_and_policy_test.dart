@@ -23,7 +23,6 @@ import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -86,6 +85,7 @@ class _HandoffPolicyManager extends FakeAcpSessionManager {
     AcpSessionWorkspaceOptions? workspace,
     bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
     resumePermissionPolicies.add(
       permissionPolicy ??
@@ -353,9 +353,9 @@ void main() {
           ),
         ];
         final takenKey = fakeAcpKey(
-          providerId: kAcpAnyAgentProviderId,
+          providerId: AcpBuiltinProviderIds.codex,
           bridgeId: 'bridge-2',
-          acpSessionId: 'copilot~session-1',
+          acpSessionId: 'codex-session-1',
         );
 
         // 1. Empty conversation -> calls startNewSession with autoAcceptEdits.
@@ -375,10 +375,6 @@ void main() {
             embedded: true,
             onSessionChanged: (_) {},
             extraOverrides: [
-              hostAgentFeaturesProvider.overrideWith(
-                (_, _) =>
-                    Stream.value(const HostAgentFeatures(agentHandoff: true)),
-              ),
               acpHandoffServiceProvider.overrideWithValue(
                 AcpHandoffService(
                   manager: emptyManager,
@@ -401,7 +397,8 @@ void main() {
           AcpPermissionPolicy.autoAcceptEdits,
         ]);
 
-        // 2. Non-empty conversation -> calls resumeProviderSession with autoAcceptEdits.
+        // 2. Non-empty conversation -> calls startNewSession directly with
+        // autoAcceptEdits and carried handoff context.
         final activeManager = _HandoffPolicyManager(
           sessions: [
             fakeAcpSession(
@@ -410,7 +407,7 @@ void main() {
               configOptions: modelOptions,
             ).copyWith(permissionPolicy: AcpPermissionPolicy.autoAcceptEdits),
           ],
-        )..nextResumeResult = AcpSessionLaunchStarted(takenKey);
+        )..startNewSessionResult = AcpSessionLaunchStarted(takenKey);
         addTearDown(activeManager.dispose);
 
         await tester.pumpWidget(
@@ -419,15 +416,11 @@ void main() {
             embedded: true,
             onSessionChanged: (_) {},
             extraOverrides: [
-              hostAgentFeaturesProvider.overrideWith(
-                (_, _) =>
-                    Stream.value(const HostAgentFeatures(agentHandoff: true)),
-              ),
               acpHandoffServiceProvider.overrideWithValue(
                 AcpHandoffService(
                   manager: activeManager,
                   agents: const _FixedHandoffAgents(handoffAgents),
-                  isEnabledForHost: (_) => true,
+                  isEnabledForHost: (_) => false,
                 ),
               ),
             ],
@@ -441,9 +434,13 @@ void main() {
         await tester.tap(find.text('Codex'));
         await tester.pumpAndSettle();
 
-        expect(activeManager.resumePermissionPolicies, [
+        expect(activeManager.startPermissionPolicies, [
           AcpPermissionPolicy.autoAcceptEdits,
         ]);
+        expect(
+          activeManager.startPendingHandoffContexts.single?.note,
+          contains('Existing message'),
+        );
       },
     );
   });

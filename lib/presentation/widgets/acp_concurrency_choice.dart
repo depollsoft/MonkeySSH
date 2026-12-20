@@ -19,6 +19,7 @@ import '../../domain/models/monetization.dart';
 import '../../domain/services/acp_concurrency_policy.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/monetization_service.dart';
+import 'acp_launch_routes.dart';
 import 'acp_session_presentation.dart';
 
 /// The choice a user made in response to a concurrency block.
@@ -39,18 +40,17 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
   required AcpConcurrencyRequiresChoice decision,
   required AcpSessionManagerState managerState,
   bool allowStopAndContinue = true,
+  ShareRouteRegistration? registerShareRoute,
   Future<void>? cancellation,
 }) {
   final blocking = decision.blockingSessionKeys
       .map(managerState.byKeyValue)
       .whereType<AcpSessionState>()
       .toList(growable: false);
-  final navigator = Navigator.of(context);
-  final sheet = showModalBottomSheet<AcpConcurrencyChoice>(
-    context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    showDragHandle: true,
+  return showAcpLaunchSheet<AcpConcurrencyChoice>(
+    context,
+    register: registerShareRoute,
+    cancellation: cancellation,
     builder: (context) => _ConcurrencyChoiceSheet(
       feature: decision.requiredFeature,
       blocking: blocking,
@@ -58,17 +58,6 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
       allowStopAndContinue: allowStopAndContinue,
     ),
   );
-  if (cancellation == null) return sheet;
-
-  var sheetOpen = true;
-  unawaited(
-    cancellation.then((_) {
-      if (sheetOpen && navigator.mounted && navigator.canPop()) {
-        navigator.pop();
-      }
-    }),
-  );
-  return sheet.whenComplete(() => sheetOpen = false);
 }
 
 /// Resolves a free-tier concurrency block the shared way: offer the choice
@@ -84,6 +73,7 @@ Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
   required Future<AcpSessionLaunchResult?> Function(List<AcpSessionKey> replace)
   relaunch,
   bool allowStopAndContinue = true,
+  ShareRouteRegistration? registerShareRoute,
   Future<void>? cancellation,
 }) async {
   final manager = ref.read(acpSessionManagerProvider);
@@ -91,6 +81,7 @@ Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
     context,
     decision: decision,
     managerState: manager.state,
+    registerShareRoute: registerShareRoute,
     allowStopAndContinue: allowStopAndContinue,
     cancellation: cancellation,
   );

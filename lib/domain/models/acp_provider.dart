@@ -19,25 +19,8 @@ const acpBuiltinProviderIdPrefix = kAgentBuiltinAcpProviderIdPrefix;
 const _listEquality = ListEquality<String>();
 const _mapEquality = MapEquality<String, String>();
 
-/// Provider of an "any agent" chat: one native chat answered by whichever
-/// installed agent's model is selected, turn by turn.
-///
-/// It is not in [acpBuiltinProviders] because nothing is installed for it:
-/// MonkeyMux itself is the provider process, and starts the real agents.
-const kAcpAnyAgentProviderId = kAgentAnyProviderId;
-
-/// Name of an any-agent chat.
-const kAcpAnyAgentLabel = 'Any agent';
-
-/// The command MonkeyMux is sent for an any-agent chat. MonkeyMux runs its
-/// own executable whatever this says; it only names the kind of chat.
-final acpAnyAgentLaunchCommand = AcpLaunchCommand(
-  executable: 'monkeymux',
-  arguments: const ['acp-any'],
-);
-
 /// Returns the built-in ACP provider matching [providerId], or `null` for
-/// `any-agent`, custom providers, and unrecognized IDs.
+/// custom providers and unrecognized IDs.
 AcpBuiltinProvider? acpBuiltinProviderForId(String providerId) =>
     acpBuiltinProviders.firstWhereOrNull(
       (provider) => provider.id == providerId,
@@ -46,19 +29,16 @@ AcpBuiltinProvider? acpBuiltinProviderForId(String providerId) =>
 /// Whether [providerId] is a provider the app defines, so its command needs
 /// no approval by the user.
 bool isAcpAppDefinedProviderId(String providerId) =>
-    providerId == kAcpAnyAgentProviderId ||
     acpBuiltinProviderForId(providerId) != null;
 
 /// Whether [providerId] refers to a user-defined custom provider rather than
-/// an app-defined built-in or `any-agent` provider.
+/// an app-defined built-in provider.
 bool isAcpCustomProviderId(String providerId) =>
     !isAcpAppDefinedProviderId(providerId);
 
 /// The name of a provider the app defines, or `null` for any other id.
 String? acpAppDefinedProviderLabel(String providerId) =>
-    providerId == kAcpAnyAgentProviderId
-    ? kAcpAnyAgentLabel
-    : acpBuiltinProviderForId(providerId)?.label;
+    acpBuiltinProviderForId(providerId)?.label;
 
 /// Resolves the terminal-agent identity sharing a built-in ACP provider.
 AgentLaunchTool? agentLaunchToolForBuiltinAcpProviderId(String providerId) =>
@@ -721,13 +701,9 @@ final acpCopilotCliProvider = _builtinProvider(
   tool: AgentLaunchTool.copilotCli,
   launchCommand: AcpLaunchCommand(
     executable: 'copilot',
-    arguments: const [
-      '--acp',
-      '--no-color',
-      '--no-auto-update',
-      '--log-level',
-      'error',
-    ],
+    // --no-auto-update also skips newer versions already downloaded by
+    // Copilot. Let the CLI choose the same version as a terminal launch.
+    arguments: const ['--acp'],
   ),
   // Explicitly runs Copilot CLI's own sign-in flow rather than an ambiguous
   // bare interactive session.
@@ -741,6 +717,8 @@ final acpCopilotCliProvider = _builtinProvider(
 final acpClaudeAgentProvider = _builtinProvider(
   tool: AgentLaunchTool.claudeCode,
   launchCommand: AcpLaunchCommand(executable: 'claude-agent-acp'),
+  posixLaunchPreamble: _claudePosixPreamble,
+  windowsLaunchPreamble: _claudeWindowsPreamble,
   terminalAuthCommand: AcpLaunchCommand(
     executable: 'claude',
     arguments: const ['/login'],
@@ -750,6 +728,20 @@ final acpClaudeAgentProvider = _builtinProvider(
     arguments: const ['--yes', '@agentclientprotocol/claude-agent-acp@0.100.0'],
   ),
 );
+
+// Probe from the adapter's environment after profile sourcing and launch
+// overrides. A standalone command without a MonkeyMux bridge skips it.
+// Mirrored in remote/monkeymux/orchestrator_acp_control.go.
+const _claudePosixPreamble =
+    r'if [ -n "${MONKEYMUX_CLAUDE_PROBE:-}" ]; '
+    r'then __flClaude=$("$MONKEYMUX_CLAUDE_PROBE" acp claude-probe </dev/null 2>/dev/null) || __flClaude=; '
+    r'[ -z "$__flClaude" ] || export CLAUDE_CODE_EXECUTABLE="$__flClaude"; '
+    'unset __flClaude MONKEYMUX_CLAUDE_PROBE MONKEYMUX_CLAUDE_DIR; fi; ';
+const _claudeWindowsPreamble =
+    r'if($env:MONKEYMUX_CLAUDE_PROBE){ $__flClaude=& $env:MONKEYMUX_CLAUDE_PROBE acp claude-probe; '
+    r'if($__flClaude){ $env:CLAUDE_CODE_EXECUTABLE=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__flClaude)) }; '
+    r'$env:MONKEYMUX_CLAUDE_PROBE=$null; '
+    r'$env:MONKEYMUX_CLAUDE_DIR=$null };';
 
 /// Built-in Codex ACP provider.
 final acpCodexProvider = _builtinProvider(
@@ -765,9 +757,8 @@ final acpCodexProvider = _builtinProvider(
   ),
   posixLaunchPreamble: _codexPosixExecutablePreamble,
   windowsLaunchPreamble: _codexWindowsExecutablePreamble,
-  // codex-acp's "ChatGPT" method opens a browser on the remote host, which a
-  // phone over SSH can never finish. NO_BROWSER drops it; the device-code
-  // and API-key methods stay.
+  // Prefer device-code or API-key sign-in over SSH. NO_BROWSER hides
+  // the host browser login in codex-acp. A host override still wins.
   defaultLaunchEnvironment: const {'NO_BROWSER': '1'},
 );
 

@@ -71,7 +71,15 @@ enum AcpComposerErrorKind {
 @immutable
 class AcpComposerError {
   /// Creates a composer error.
-  const AcpComposerError(this.kind, this.message, {this.attachmentFailure});
+  const AcpComposerError(
+    this.kind,
+    this.message, {
+    this.attachmentFailure,
+    this.inlineOnly = false,
+  });
+
+  /// Whether the attachment must remain inline through retries.
+  final bool inlineOnly;
 
   /// Error category.
   final AcpComposerErrorKind kind;
@@ -86,20 +94,22 @@ class AcpComposerError {
   /// Whether this error can be resolved by uploading attachments to the
   /// private remote directory instead of embedding them inline.
   bool get isUploadRecoverable =>
-      attachmentFailure == AcpAttachmentFailure.inlineSizeLimit ||
-      attachmentFailure == AcpAttachmentFailure.imageSizeLimit ||
-      attachmentFailure == AcpAttachmentFailure.audioSizeLimit ||
-      attachmentFailure == AcpAttachmentFailure.unsupportedCapability;
+      !inlineOnly &&
+      (attachmentFailure == AcpAttachmentFailure.inlineSizeLimit ||
+          attachmentFailure == AcpAttachmentFailure.imageSizeLimit ||
+          attachmentFailure == AcpAttachmentFailure.audioSizeLimit ||
+          attachmentFailure == AcpAttachmentFailure.unsupportedCapability);
 
   @override
   bool operator ==(Object other) =>
       other is AcpComposerError &&
       other.kind == kind &&
       other.message == message &&
-      other.attachmentFailure == attachmentFailure;
+      other.attachmentFailure == attachmentFailure &&
+      other.inlineOnly == inlineOnly;
 
   @override
-  int get hashCode => Object.hash(kind, message, attachmentFailure);
+  int get hashCode => Object.hash(kind, message, attachmentFailure, inlineOnly);
 }
 
 /// Preparation status of a single composer attachment.
@@ -737,6 +747,95 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Checks the whole shared item before changing any part of a draft.
+  String? sharedDraftProblem(
+    AcpMemoryAttachmentCandidate? file, {
+    String text = '',
+  }) {
+    if (!isSessionReady) return 'Connect to this agent first.';
+    if (!isEditable ||
+        isEditingQueuedPrompt ||
+        _session?.remoteWriter != null) {
+      return 'Finish editing or sending first.';
+    }
+    if (isShellCommandMode || _clientCommandForDraft() != null) {
+      return 'Finish the current command first.';
+    }
+    if (file != null) {
+      final used = _attachments.fold<int>(
+        0,
+        (sum, item) => sum + (item.candidate.sizeBytes ?? 0),
+      );
+      if (!canAddAttachment ||
+          file.bytes.length > limits.maxFileBytes ||
+          used + file.bytes.length > limits.maxTotalBytes) {
+        return 'Remove an attachment to make room.';
+      }
+    }
+    // Send reserves the complete prompt text first. Include the separator
+    // and literal prefix that will actually be added to this draft.
+    final prompt = _textWithShare(text).trim();
+    var remaining =
+        limits.effectiveMaxTotalEmbeddedBytes - utf8.encode(prompt).length;
+    var frameBytes = 4096 + utf8.encode(jsonEncode(prompt)).length;
+    const tooLarge =
+        'This draft would be too large to send. Shorten it or remove an attachment.';
+    if (remaining < 0) return tooLarge;
+    for (final (candidate, fallback) in [
+      for (final item in _attachments) (item.candidate, item.fallback),
+      if (file != null) (file, AcpAttachmentFallback.reject),
+    ]) {
+      try {
+        final size = _preparationService.inlinePayloadBytes(
+          candidate,
+          promptCapabilities,
+          fallback: fallback,
+          remainingEmbeddedWireBytes: remaining,
+        );
+        remaining -= size.embeddedWireBytes;
+        frameBytes += 1024 + size.frameBytes;
+        if (frameBytes > acpPromptQueueMaxBytes) return tooLarge;
+      } on AcpAttachmentException catch (error) {
+        if (error.failure == AcpAttachmentFailure.inlineSizeLimit) {
+          return candidate == file
+              ? 'This file is too large for this draft. Choose SFTP to upload it.'
+              : tooLarge;
+        }
+        if (candidate != file) {
+          return 'Check the existing attachments before adding this share.';
+        }
+        return switch (error.failure) {
+          AcpAttachmentFailure.invalidUtf8 =>
+            'This file isn’t UTF-8. Upload it with SFTP.',
+          AcpAttachmentFailure.unsupportedCapability => error.message,
+          _ => 'This file can’t be added. Choose another destination.',
+        };
+      }
+    }
+    return null;
+  }
+
+  String _textWithShare(String text) {
+    if (text.isEmpty) return _text;
+    final separator = _text.isEmpty ? '' : '\n\n';
+    final literal =
+        _text.trim().isEmpty &&
+        (text.startsWith('!') || text.trimLeft().startsWith('/'));
+    final addition = literal ? 'Shared text\n$text' : text;
+    return '$_text$separator$addition';
+  }
+
+  /// Appends an external share verbatim, keeping it out of shell and slash
+  /// command mode. There is deliberately no send or queue operation here.
+  bool appendShare(String text, AcpMemoryAttachmentCandidate? file) {
+    if (sharedDraftProblem(file, text: text) != null) return false;
+    if (file != null && !addAttachment(file.asInlineOnly())) {
+      return false;
+    }
+    if (text.isNotEmpty) setText(_textWithShare(text));
+    return true;
+  }
+
   /// Adds [candidate] as an ordered attachment.
   ///
   /// Obvious oversize selections (whose reported size already exceeds the
@@ -841,7 +940,7 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Marks every attachment to fall back to a private remote upload.
+  /// Marks eligible attachments to fall back to a private remote upload.
   ///
   /// The UI calls this only after an explicit user confirmation, so a large or
   /// unsupported attachment is never uploaded off-device without consent.
@@ -850,6 +949,7 @@ class AcpComposerController extends ChangeNotifier {
       return;
     }
     for (var i = 0; i < _attachments.length; i++) {
+      if (_attachments[i].candidate.inlineOnly) continue;
       _attachments[i] = _attachments[i].copyWith(
         fallback: AcpAttachmentFallback.remoteUpload,
         status: AcpComposerAttachmentStatus.ready,
@@ -1960,6 +2060,7 @@ class AcpComposerController extends ChangeNotifier {
         AcpComposerErrorKind.attachment,
         exception.message,
         attachmentFailure: exception.failure,
+        inlineOnly: exception.inlineOnly,
       ),
     );
   }

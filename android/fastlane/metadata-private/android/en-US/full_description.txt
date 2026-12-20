@@ -4,20 +4,21 @@ Work with coding agents
 
 - Open Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, Hermes, OpenClaw, Grok Build, or Muse Code. Choose native chat or a terminal. You can also add your own ACP agents.
 - Watch replies stream in, follow tool calls and subtasks, review plans and diffs, and approve changes. Attach a photo or a file from your device or server. Available controls depend on the agent.
-- Queue a follow-up or steer a running task. Run shell commands with ! in chat, use slash commands, and search or export conversations.
+- Queue a follow-up or steer a running task. Run commands in chat with ! to share the result with the agent or !! to keep it in the chat only. Search or export conversations.
 - Give supported agents the same project conventions in chat and the terminal. Open Custom instructions in MonkeyMux to edit a Markdown file for the project or your remote account.
 - Get notified when an agent finishes or needs a decision, even with the app closed. Choose which hosts can send alerts.
 
 Pick up where you left off
 
-- Keep work running in MonkeyMux or tmux. Pin and reorder MonkeyMux windows, share a workspace with your desktop, and connect to the same native chat from several devices.
+- Resume your last terminal or native chat from the host list. Open Connections to find questions and approval requests across connected hosts.
+- Keep work running in MonkeyMux or tmux. Pin and reorder MonkeyMux windows, share a workspace with your desktop, and choose a different native chat on each device.
 - Find recent conversations for the current project. Save launch presets per host, including an initial prompt and a separate Git worktree.
 - Check installed versions and available updates in Agent Management. Install, repair, or update supported agents and adapters on the host. See usage and reset times where available.
 
 Use the terminal and edit files
 
 - Type with modifier keys, gestures, macros, or keyboard dictation. View inline images, search terminal history, and save commands as snippets.
-- Browse and transfer files over SFTP. Create and edit text files, preview Markdown and HTML, and extract archives on the host. Review Git changes and ask an agent about a specific hunk.
+- Browse and transfer files over SFTP. Edit text files up to 10 MB, preview Markdown and HTML, and extract archives on the host. Review Git changes and ask an agent about a specific hunk.
 - Import hosts from ssh_config, generate or import Ed25519 and RSA keys, verify host fingerprints, and connect through jump hosts. Forward ports, use SOCKS proxies, and open remote previews in the built-in browser.
 - Debug an attached Android device by connecting the remote host's ADB client through the current SSH session.
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -7,6 +8,63 @@ import 'package:monkeyssh/domain/services/remote_file_edit_session.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 
 import '../../helpers/in_memory_sftp.dart';
+
+class _ShareStagingServer extends InMemorySftpClient {
+  int? directoryMode = 0x41C0; // Directory, 0700.
+  int opens = 0;
+  int? ancestorMode = 0x41ED;
+  int? parentOwner = 1000;
+  bool ignoresFileMode = false;
+  bool followedLinks = false;
+
+  @override
+  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
+    if (path == '/' || path == '/home' || path == home) {
+      followedLinks |= followLink;
+      final bits = path == '/home' ? ancestorMode : 0x41ED;
+      return SftpFileAttrs(
+        mode: bits == null ? null : SftpFileMode.value(bits),
+        userID: path == home ? parentOwner : 0,
+      );
+    }
+    if (directories.contains(path) && path.contains('.monkeyssh-save-')) {
+      followedLinks |= followLink;
+      return SftpFileAttrs(
+        userID: 1000,
+        mode: directoryMode == null ? null : SftpFileMode.value(directoryMode!),
+      );
+    }
+    if (ignoresFileMode && path.endsWith('/new')) {
+      followedLinks |= followLink;
+      return SftpFileAttrs(
+        mode: const SftpFileMode.value(0x81A4),
+        userID: 1000,
+      );
+    }
+    return super.stat(path, followLink: followLink);
+  }
+
+  @override
+  Future<SftpFile> open(
+    String path, {
+    SftpFileOpenMode mode = SftpFileOpenMode.read,
+  }) {
+    opens++;
+    return super.open(path, mode: mode);
+  }
+}
+
+class _StalledCleanupServer extends _ShareStagingServer {
+  final cleanup = Completer<void>();
+  int attempts = 0;
+
+  @override
+  Future<void> rmdir(String dirname) async {
+    attempts++;
+    await cleanup.future;
+    await super.rmdir(dirname);
+  }
+}
 
 const _path = '/home/demo/notes.txt';
 
@@ -994,6 +1052,178 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           isEmpty,
         );
       });
+
+      test('incoming share verifies private scratch and file permissions before writing', () async {
+        final staging = _ShareStagingServer();
+        await const RemoteFileService().createFileBytes(
+          sftp: staging,
+          remotePath: newPath,
+          bytes: _bytes('report'),
+          requireStaging: true,
+        );
+        expect(staging.followedLinks, isFalse);
+        expect(staging.modes[newPath], 0x180);
+        expect(staging.modeAtFirstWrite.values.single, 0x180);
+        expect(_text(staging, newPath), 'report');
+      });
+
+      testWidgets('incoming share commits before a stalled scratch rmdir', (
+        tester,
+      ) async {
+        final stalled = _StalledCleanupServer();
+        var acknowledgments = 0;
+        var cleaned = false;
+        final upload = const RemoteFileService()
+            .createFileBytes(
+              sftp: stalled,
+              onPublishedCleanup: (future) => unawaited(
+                future.then((_) {
+                  cleaned = true;
+                }),
+              ),
+              remotePath: newPath,
+              bytes: _bytes('report'),
+              requireStaging: true,
+            )
+            .then((_) {
+              acknowledgments++;
+            });
+        // The pipelined writer finalizes on the next event-loop turn.
+        await tester.pump(Duration.zero);
+        expect(stalled.attempts, 1);
+        expect(stalled.followedLinks, isFalse);
+        expect(stalled.opens, 1);
+        expect(stalled.files[newPath], _bytes('report'));
+        expect(acknowledgments, 1);
+        await upload;
+        expect(cleaned, isFalse);
+        await tester.pump(const Duration(minutes: 3));
+        expect(cleaned, isTrue);
+        stalled.cleanup.completeError(StateError('late cleanup failure'));
+        await tester.pump();
+        expect(acknowledgments, 1);
+        expect(_text(stalled, newPath), 'report');
+        expect(stalled.writes, hasLength(1));
+      });
+
+      for (final (ancestor, owner) in <(int?, int?)>[
+        (0x41FD, 1000), // group-writable ancestor
+        (0x41EF, 1000), // world-writable ancestor
+        (0xA1ED, 1000), // symlink
+        (null, 1000),
+        (0x41ED, null),
+        (0x41ED, 1001), // a different account can replace the staging directory
+      ]) {
+        test(
+          'incoming share refuses replaceable ancestors, mode $ancestor owner $owner',
+          () async {
+            final unsafe = _ShareStagingServer()
+              ..ancestorMode = ancestor
+              ..parentOwner = owner;
+            await expectLater(
+              const RemoteFileService().createFileBytes(
+                sftp: unsafe,
+                remotePath: newPath,
+                bytes: _bytes('report'),
+                requireStaging: true,
+              ),
+              throwsA(isA<RemoteFileRefusedException>()),
+            );
+            expect(unsafe.followedLinks, isFalse);
+            expect(unsafe.opens, 0);
+            expect(unsafe.files, isEmpty);
+            expect(
+              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          },
+        );
+      }
+
+      for (final mode in [null, 0x41C8, 0x41C1, 0xA1C0]) {
+        test(
+          'incoming share rejects an unverifiable scratch directory before open, mode $mode',
+          () async {
+            final unsafe = _ShareStagingServer()..directoryMode = mode;
+            await expectLater(
+              const RemoteFileService().createFileBytes(
+                sftp: unsafe,
+                remotePath: newPath,
+                bytes: _bytes('report'),
+                requireStaging: true,
+              ),
+              throwsA(isA<RemoteFileRefusedException>()),
+            );
+            expect(unsafe.followedLinks, isFalse);
+            expect(unsafe.opens, 0);
+            expect(unsafe.files, isEmpty);
+            expect(
+              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          },
+        );
+      }
+      for (final omit in [false, true]) {
+        test(
+          'incoming share checks the staged file mode before writing, missing $omit',
+          () async {
+            final unsafe = _ShareStagingServer()
+              ..omitMode = omit
+              ..rejectFstat = !omit
+              ..ignoresFileMode = !omit;
+            await expectLater(
+              const RemoteFileService().createFileBytes(
+                sftp: unsafe,
+                remotePath: newPath,
+                bytes: _bytes('report'),
+                requireStaging: true,
+              ),
+              throwsA(isA<RemoteFileRefusedException>()),
+            );
+            expect(unsafe.followedLinks, isFalse);
+            expect(unsafe.opens, 1);
+            expect(unsafe.writes, isEmpty);
+            expect(unsafe.files, isEmpty);
+            expect(
+              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          },
+        );
+      }
+
+      for (final denyMkdir in [true, false]) {
+        test(
+          'incoming share refuses an in-place fallback when ${denyMkdir ? "mkdir" : "chmod"} is denied',
+          () async {
+            final staging = _ShareStagingServer();
+            final denied = SftpStatusError(
+              SftpStatusCode.permissionDenied,
+              'denied',
+            );
+            if (denyMkdir) {
+              staging.mkdirFailure = denied;
+            } else {
+              staging.setStatFailure = denied;
+            }
+            await expectLater(
+              const RemoteFileService().createFileBytes(
+                sftp: staging,
+                remotePath: newPath,
+                bytes: _bytes('report'),
+                requireStaging: true,
+              ),
+              throwsA(isA<RemoteFileRefusedException>()),
+            );
+            expect(staging.files.containsKey(newPath), isFalse);
+            expect(
+              staging.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          },
+        );
+      }
 
       test('in-place fallback enforces owner-only creation and never truncates or deletes a target', () async {
         // Host denies scratch mkdir and creates files as 0644 -> refused before

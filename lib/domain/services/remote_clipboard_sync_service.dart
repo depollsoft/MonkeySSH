@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 
 import 'clipboard_sharing_service.dart';
 import 'remote_file_service.dart';
+import 'shell_quoting.dart' show remoteSystemPathPrefix;
 
 /// Builds shell commands for syncing the remote machine clipboard over SSH.
 ///
@@ -47,6 +48,7 @@ fi
 '''
         : '';
     return '''
+$remoteSystemPathPrefix
 if command -v pbpaste >/dev/null 2>&1; then
   flutty_clipboard_data="\$(pbpaste 2>/dev/null; printf .)"
 elif command -v wl-paste >/dev/null 2>&1; then
@@ -70,6 +72,7 @@ ${hashCheck}printf %s "\${flutty_clipboard_data%.}" | base64 | tr -d '\\r\\n'
     );
     final unsupported = shellEscapePosix(unsupportedMarker);
     return '''
+$remoteSystemPathPrefix
 flutty_clipboard_payload=$payload
 if command -v base64 >/dev/null 2>&1; then
   flutty_clipboard_data="\$(printf %s "\$flutty_clipboard_payload" | base64 -d 2>/dev/null || printf %s "\$flutty_clipboard_payload" | base64 -D 2>/dev/null; printf .)"

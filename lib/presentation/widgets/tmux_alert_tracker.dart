@@ -15,11 +15,19 @@ class TmuxAlertTracker {
     required String tmuxSessionName,
     required void Function(TmuxWindow, List<TmuxWindow>, int, String?) onAlert,
     required void Function(int) onClear,
+    bool muted = false,
   }) {
     final currentAlerts = <String, TmuxWindow>{
       for (final window in windows)
         if (window.hasAlert) _tmuxAlertWindowKey(window): window,
     };
+    windowNotificationSlots.trackMutedWindows(
+      hostId,
+      tmuxSessionName,
+      windows,
+      muted: muted,
+      keyFor: _tmuxAlertWindowKey,
+    );
     _seenAlertWindowKeys.retainAll(currentAlerts.keys);
     for (final key in _alertNotificationIdsByWindowKey.keys.toList()) {
       final window = currentAlerts[key];
@@ -29,11 +37,19 @@ class TmuxAlertTracker {
     }
     var hasNewAlert = false;
     for (final entry in currentAlerts.entries) {
-      if (entry.value.isActive || !_seenAlertWindowKeys.add(entry.key)) {
+      final window = entry.value;
+      if (window.isActive) continue;
+      if (windowNotificationSlots.mutedBell(
+        hostId,
+        tmuxSessionName,
+        entry.key,
+      )) {
+        // A later sequence can ring even if the original flag stays set.
+        _seenAlertWindowKeys.remove(entry.key);
         continue;
       }
+      if (!_seenAlertWindowKeys.add(entry.key)) continue;
       hasNewAlert = true;
-      final window = entry.value;
       final windowId = window.id;
       final stableWindowId = windowId != null && isValidTmuxWindowId(windowId)
           ? windowId

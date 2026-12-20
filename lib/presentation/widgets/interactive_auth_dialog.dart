@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -11,11 +13,24 @@ import '../../domain/services/interactive_auth_prompt.dart';
 Future<List<String>?> showInteractiveAuthDialog({
   required BuildContext context,
   required SshAuthChallenge challenge,
-}) => showDialog<List<String>>(
-  context: context,
-  barrierDismissible: false,
-  builder: (_) => _InteractiveAuthDialog(challenge: challenge),
-);
+}) {
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final dialog = DialogRoute<List<String>>(
+    context: context,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
+    barrierDismissible: false,
+    builder: (_) => _InteractiveAuthDialog(challenge: challenge),
+  );
+  final cancellation = challenge.cancellation;
+  if (cancellation != null) {
+    unawaited(
+      cancellation.then((_) {
+        if (navigator.mounted && dialog.isActive) navigator.removeRoute(dialog);
+      }),
+    );
+  }
+  return navigator.push(dialog);
+}
 
 class _InteractiveAuthDialog extends StatefulWidget {
   const _InteractiveAuthDialog({required this.challenge});

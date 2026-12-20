@@ -110,8 +110,6 @@ void registerDomainModelsAcpProviderTests() {
             ),
             isNull,
           );
-          expect(isAcpAppDefinedProviderId(kAcpAnyAgentProviderId), isTrue);
-          expect(isAcpCustomProviderId(kAcpAnyAgentProviderId), isFalse);
           expect(isAcpCustomProviderId('custom-goose'), isTrue);
         },
       );

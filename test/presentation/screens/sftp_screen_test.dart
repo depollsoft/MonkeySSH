@@ -12,18 +12,25 @@ import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/incoming_share_bridge.dart';
+import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
+import 'package:monkeyssh/presentation/models/incoming_share.dart';
+import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/remote_html_preview.dart';
 import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
+import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 import 'package:url_launcher_platform_interface/link.dart';
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
@@ -33,6 +40,7 @@ import '../../helpers/mocks.dart';
 import '../../helpers/preview_webview.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
+import '../../support/fake_acp_session_manager.dart';
 
 final _onePixelPngBytes = base64Decode(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/luzp0wAAAABJRU5ErkJggg==',
@@ -53,6 +61,11 @@ class _LinkLauncher extends UrlLauncherPlatform {
     opened.add(url);
     return true;
   }
+}
+
+class _UnlockedForShare extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.unlocked;
 }
 
 class _MockSftpClient extends Mock implements SftpClient {
@@ -213,12 +226,36 @@ SshSession _sftpSession(SSHClient client) => SshSession(
   ),
 );
 
+class _ReconnectingSessions extends TestActiveSessionsNotifier {
+  _ReconnectingSessions(SshSession first) : super(sessions: [first]);
+  SshSession? replacement;
+  bool lost = false;
+
+  @override
+  SshSession? getSession(int connectionId) {
+    if (connectionId == replacement?.connectionId) return replacement;
+    return lost ? null : super.getSession(connectionId);
+  }
+
+  void drop() {
+    lost = true;
+    state = {};
+  }
+
+  void reconnected(SshSession next) {
+    replacement = next;
+    state = {next.connectionId: SshConnectionState.connected};
+  }
+}
+
 Widget _buildSftpTestApp({
   required SshSession session,
   required Widget child,
   RemoteFileService? remoteFileService,
   MonetizationService? monetizationService,
   NavigatorObserver? observer,
+  bool receiveShares = false,
+  TestActiveSessionsNotifier? active,
   List<Override> overrides = const [],
 }) => ProviderScope(
   overrides: [
@@ -229,7 +266,7 @@ Widget _buildSftpTestApp({
     if (remoteFileService != null)
       remoteFileServiceProvider.overrideWithValue(remoteFileService),
     activeSessionsProvider.overrideWith(
-      () => TestActiveSessionsNotifier(sessions: [session]),
+      () => active ?? TestActiveSessionsNotifier(sessions: [session]),
     ),
     monetizationServiceProvider.overrideWithValue(
       monetizationService ??
@@ -239,7 +276,14 @@ Widget _buildSftpTestApp({
       (ref) => Stream.value(proMonetizationState),
     ),
   ],
-  child: MaterialApp(home: child, navigatorObservers: [?observer]),
+  child: MaterialApp(
+    navigatorKey: receiveShares ? appNavigatorKey : null,
+    builder: receiveShares
+        ? (_, child) => IncomingShareBridge(child: child!)
+        : null,
+    home: child,
+    navigatorObservers: [?observer],
+  ),
 );
 
 /// The text field inside an open dialog, not the browser's filter field.
@@ -427,6 +471,7 @@ class _MarkdownHost {
 Future<_MarkdownHost> _pumpMarkdownBrowser(
   WidgetTester tester, {
   String readme = _markdownReadme,
+  FakeAcpSessionManager? shareManager,
   int extraFiles = 0,
   bool includeHtml = false,
   String html = '<p>Hello</p>',
@@ -476,7 +521,23 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
   await tester.pumpWidget(
     _buildSftpTestApp(
       session: session,
-      overrides: [databaseProvider.overrideWithValue(db)],
+      receiveShares: shareManager != null,
+      overrides: [
+        databaseProvider.overrideWithValue(db),
+        if (shareManager != null) ...[
+          authStateProvider.overrideWith(_UnlockedForShare.new),
+          acpSessionManagerProvider.overrideWithValue(shareManager),
+          allHostsProvider.overrideWith(
+            (_) => Stream.value([
+              testHost(
+                label: 'Build Mac',
+                username: 'demo',
+                hostname: 'demo.example.com',
+              ),
+            ]),
+          ),
+        ],
+      ],
       child: SftpScreen(
         hostId: 1,
         connectionId: 7,
@@ -1380,6 +1441,457 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets(
+      'incoming share reuses the visible split folder and keeps the document open',
+      (tester) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(1120, 740);
+        addTearDown(tester.view.reset);
+        final manager = FakeAcpSessionManager();
+        addTearDown(manager.dispose);
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        var pending = false;
+        messenger.setMockMethodCallHandler(channel, (_) async {
+          if (!pending) return null;
+          pending = false;
+          return {'name': 'checkout.png', 'bytes': Uint8List(3)};
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await _pumpMarkdownBrowser(
+          tester,
+          readme: '# Storefront',
+          shareManager: manager,
+        );
+        await _openReadme(tester);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        pending = true;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Upload file with SFTP…'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Build Mac'));
+        await tester.pumpAndSettle();
+        final pane = find.byKey(const ValueKey('sftp-siblings'));
+        final upload = find.descendant(
+          of: pane,
+          matching: find.text('Upload here'),
+        );
+        expect(upload, findsOneWidget);
+        await tester.tap(
+          find.descendant(of: pane, matching: find.text('docs')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(upload);
+        await tester.pumpAndSettle();
+        expect(find.text('/home/demo/docs/checkout.png'), findsOneWidget);
+        expect(
+          find.bySemanticsLabel(RegExp(r'demo@demo\.example\.com:22')),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+        await tester.tap(
+          find.descendant(of: pane, matching: findTooltip('Filter files')),
+        );
+        tester.view.viewInsets = const FakeViewPadding(bottom: 310);
+        await tester.pumpAndSettle();
+        expect(tester.getBottomRight(upload).dy, lessThanOrEqualTo(430));
+        tester.view.resetViewInsets();
+        await tester.tap(findTooltip('Back to file browser'));
+        await tester.pumpAndSettle();
+        expect(find.text('Upload here'), findsOneWidget);
+        expect(find.text('guide.md'), findsOneWidget);
+        await tester.tap(findTooltip('Discard share'));
+        await tester.pumpAndSettle();
+        expect(find.text('Upload here'), findsNothing);
+        await _tearDownMarkdownBrowser(tester);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets(
+      'incoming share completion cannot replace a pending folder navigation',
+      (tester) async {
+        final ssh = ClosableMockSshClient();
+        final session = _sftpSession(ssh);
+        addTearDown(session.close);
+        final sftp = _MockSftpClient();
+        final files = MockRemoteFileService();
+        final listing = Completer<List<SftpName>>();
+        final written = Completer<void>();
+        final transfer = _MockSftpClient();
+        var channels = 0;
+        when(ssh.sftp)
+            .thenAnswer((_) async => channels++ == 0 ? sftp : transfer);
+        when(() => files.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/home/demo');
+        when(() => sftp.listdir('/home/demo'))
+            .thenAnswer((_) async => [_directoryEntry('docs')]);
+        when(() => sftp.listdir('/home/demo/docs'))
+            .thenAnswer((_) => listing.future);
+        final item = IncomingShare.decode({
+          'name': 'shot.png',
+          'bytes': Uint8List(3),
+        });
+        when(
+          () => files.createFileBytes(
+            sftp: transfer,
+            remotePath: '/home/demo/shot.png',
+            bytes: item.attachment!.bytes,
+            requireStaging: true,
+            onPublishedCleanup: any(named: 'onPublishedCleanup'),
+          ),
+        ).thenAnswer((_) => written.future);
+        var finished = 0;
+        await tester.pumpWidget(
+          _buildSftpTestApp(
+            session: session,
+            remoteFileService: files,
+            child: IncomingShareScope(
+              item: item,
+              destination: const ShareDestination.host(1, upload: true),
+              chooseAgain: () {},
+              finish: () {
+                finished++;
+                return true;
+              },
+              child: const SftpScreen(hostId: 1, connectionId: 7),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('docs'));
+        await tester.pump();
+        verify(() => sftp.listdir('/home/demo/docs')).called(1);
+        written.complete();
+        await tester.pump();
+        listing.complete([_fileEntry('guide.md')]);
+        await tester.pumpAndSettle();
+        expect(finished, 1);
+        verify(() => sftp.listdir('/home/demo')).called(1);
+        expect(find.text('guide.md'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'incoming share reconnects a lost SSH socket only on request and never retries the upload',
+      (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        final client = ClosableMockSshClient();
+        final session = _sftpSession(client);
+        final next = SshSession(
+          connectionId: 8,
+          hostId: 1,
+          client: client,
+          config: session.config,
+        );
+        addTearDown(session.close);
+        addTearDown(next.close);
+        final active = _ReconnectingSessions(session);
+        final sftp = _MockSftpClient();
+        final files = MockRemoteFileService();
+        final transfer = _MockSftpClient();
+        var channels = 0;
+        when(client.sftp)
+            .thenAnswer((_) async => channels++ == 1 ? transfer : sftp);
+        when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+        when(() => sftp.listdir('/home/demo'))
+            .thenAnswer((_) async => [_directoryEntry('work')]);
+        when(() => sftp.listdir('/home/demo/work')).thenAnswer((_) async => []);
+        when(() => files.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/home/demo');
+        final item = IncomingShare.decode({
+          'name': 'shot.png',
+          'bytes': Uint8List(3),
+        });
+        final write = Completer<void>();
+        var opens = 0;
+        Future<void> create() => files.createFileBytes(
+          sftp: transfer,
+          remotePath: '/home/demo/work/shot.png',
+          bytes: item.attachment!.bytes,
+          requireStaging: true,
+          onPublishedCleanup: any(named: 'onPublishedCleanup'),
+        );
+        when(create).thenAnswer((_) => write.future);
+        await tester.pumpWidget(
+          _buildSftpTestApp(
+            session: session,
+            active: active,
+            remoteFileService: files,
+            overrides: [authStateProvider.overrideWith(_UnlockedForShare.new)],
+            child: IncomingShareScope(
+              item: item,
+              destination: const ShareDestination.host(1, upload: true),
+              shareId: 'warm',
+              isCurrent: () => true,
+              finish: () => fail('not uploaded'),
+              chooseAgain: () {},
+              connect:
+                  ({
+                    required cancellationToken,
+                    required forceNew,
+                    required useHostThemeOverrides,
+                  }) async {
+                    opens++;
+                    expect(cancellationToken.deferAutomaticForwarding, isTrue);
+                    active.reconnected(next);
+                    return const SshConnectionResult(
+                      success: true,
+                      connectionId: 8,
+                    );
+                  },
+              child: const SftpScreen(hostId: 1, connectionId: 7),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('work'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        active.lost = true;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        await tester.pump(const Duration(minutes: 2, seconds: 1));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(opens, 0);
+        await tester.tap(find.widgetWithText(FilledButton, 'Reconnect'));
+        await tester.pumpAndSettle();
+        expect(opens, 1);
+        expect(find.text('Upload here'), findsOneWidget);
+        active.drop();
+        await tester.pumpAndSettle();
+        expect(find.text('Reconnect'), findsOneWidget);
+        expect(find.text('Upload here'), findsNothing);
+        verify(() => sftp.listdir('/home/demo/work')).called(2);
+        verify(create).called(1);
+        write.complete();
+        await tester.pump();
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets('incoming share confirms the SFTP path and never overwrites', (
+      tester,
+    ) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      const name = 'notes\u202E123\\draft';
+      const folder = '/home/demo/$name';
+      final ssh = ClosableMockSshClient();
+      final session = _sftpSession(ssh);
+      addTearDown(session.close);
+      final sftp = _MockSftpClient();
+      final files = MockRemoteFileService();
+      final transfer = _MockSftpClient();
+      var channels = 0;
+      when(ssh.sftp).thenAnswer((_) async => channels++ == 0 ? sftp : transfer);
+      when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+      when(() => sftp.listdir('/home/demo'))
+          .thenAnswer((_) async => [_directoryEntry(name)]);
+      when(() => sftp.listdir(folder)).thenAnswer((_) async => []);
+      when(() => files.resolveInitialDirectory(sftp))
+          .thenAnswer((_) async => '/home/demo');
+      final item = IncomingShare.decode({
+        'name': 'shot.png',
+        'bytes': Uint8List(3),
+      });
+      Future<void> create() => files.createFileBytes(
+        sftp: transfer,
+        remotePath: '$folder/shot.png',
+        bytes: item.attachment!.bytes,
+        requireStaging: true,
+        onPublishedCleanup: any(named: 'onPublishedCleanup'),
+      );
+      var finished = 0;
+      var authorized = true;
+      when(create).thenThrow(const RemoteFileAlreadyExistsException());
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          remoteFileService: files,
+          overrides: [authStateProvider.overrideWith(_UnlockedForShare.new)],
+          child: IncomingShareScope(
+            item: item,
+            destination: const ShareDestination.host(1, upload: true),
+            chooseAgain: () {},
+            isCurrent: () =>
+                authorized &&
+                tester.binding.lifecycleState == AppLifecycleState.resumed,
+            finish: () {
+              finished++;
+              return true;
+            },
+            child: const SftpScreen(hostId: 1, connectionId: 7),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+      for (final choice in ['Cancel', 'Upload']) {
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(r'/home/demo/notes\u{202E}123\\draft/shot.png'),
+          findsOneWidget,
+        );
+        expect(find.text('$folder/shot.png'), findsNothing);
+        verifyNever(create);
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text(choice),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+      verify(create).called(1);
+      expect(
+        find.text(
+          'A file with that name already exists. Choose another folder.',
+        ),
+        findsOneWidget,
+      );
+      expect(finished, 0);
+      for (final (error, message) in [
+        (
+          const RemoteFileRefusedException('server detail'),
+          'Can’t stage this file privately. Choose another folder.',
+        ),
+        (
+          const RemoteFileAlreadyExistsException(),
+          'A file with that name already exists. Choose another folder.',
+        ),
+        (
+          Exception('server detail'),
+          'Upload failed. Check the connection and try again.',
+        ),
+      ]) {
+        final pending = Completer<void>();
+        when(create).thenAnswer((_) => pending.future);
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        verify(create).called(1);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        pending.completeError(error);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(message), findsOneWidget);
+        expect(find.textContaining('server detail'), findsNothing);
+        expect(find.text('Upload here').hitTestable(), findsOneWidget);
+        expect(finished, 0);
+        verifyNever(create);
+      }
+      verify(transfer.close).called(4);
+      for (final inactive in [false, true]) {
+        final stalled = Completer<void>();
+        when(create).thenAnswer((_) => stalled.future);
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        if (inactive) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+        }
+        await tester.pump(const Duration(minutes: 2, seconds: 1));
+        await tester.pumpAndSettle();
+        verifyNever(sftp.close);
+        verify(transfer.close).called(1);
+        verify(create).called(1);
+        expect(finished, 0);
+        if (inactive) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Upload timed out'), findsOneWidget);
+          // A healthy browser still works. Only the transfer channel closed.
+          expect(find.text('Reconnect'), findsNothing);
+          authorized = false;
+          await tester.tap(find.text('Upload here'));
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+          authorized = true;
+          verifyNever(create);
+        } else {
+          expect(find.textContaining('Upload timed out'), findsOneWidget);
+        }
+        expect(
+          find.widgetWithText(FilledButton, 'Upload here').hitTestable(),
+          findsOneWidget,
+        );
+        stalled.complete();
+        await tester.pump();
+        expect(finished, 0);
+      }
+      final written = Completer<void>();
+      final cleanup = Completer<void>();
+      when(create).thenAnswer((invocation) async {
+        await written.future;
+        final onCleanup =
+            invocation.namedArguments[#onPublishedCleanup]
+                as void Function(Future<void>);
+        onCleanup(cleanup.future);
+      });
+      await tester.tap(find.text('Upload here'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      verify(create).called(1);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      when(() => sftp.listdir(any()))
+          .thenAnswer((_) async => [_fileEntry('shot.png')]);
+      written.complete();
+      await tester.pump();
+      expect(finished, 1);
+      verifyNever(transfer.close);
+      cleanup.complete();
+      await tester.pump();
+      verify(transfer.close).called(1);
+      verifyNever(sftp.close);
+      expect(find.text('File uploaded'), findsNothing);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text('shot.png'), findsNWidgets(2));
+      verifyNever(create);
+    });
 
     testWidgets('upload picker platform failure returns with feedback', (
       tester,

@@ -1334,13 +1334,15 @@ func acpBridgeWatch(
 // --- Built-in native ACP launch specs (matches lib/domain/models/acp_provider.dart) ---
 
 type orchestratorBuiltinAcpSpec struct {
-	providerID      string
-	label           string
-	executable      string
-	args            []string
-	directCLI       bool // true when yolo flags apply directly before ACP args
+	providerID string
+	label      string
+	executable string
+	args       []string
+	// Only flags accepted before the native entrypoint. Terminal flags
+	// can differ (OpenCode 2 rejects --auto before acp).
+	yoloFlag        string
+	yoloEnv         map[string]string
 	requiredExe     string
-	defaultEnv      map[string]string
 	posixPreamble   string
 	windowsPreamble string
 }
@@ -1348,7 +1350,8 @@ type orchestratorBuiltinAcpSpec struct {
 // Match the app's Codex launch in lib/domain/models/acp_provider.dart.
 // Resolve the CLI after the user's profile and explicit overrides, before
 // the adapter can substitute its own bundled version.
-const orchestratorCodexPosixPreamble = `if [ -n "${CODEX_PATH+x}" ]; then export CODEX_PATH; else ` +
+const orchestratorCodexPosixPreamble = `[ -n "${NO_BROWSER+x}" ] || NO_BROWSER='1'; export NO_BROWSER; ` +
+	`if [ -n "${CODEX_PATH+x}" ]; then export CODEX_PATH; else ` +
 	`__flDirs="${PATH-}:"; while [ -n "$__flDirs" ]; do ` +
 	`__flDir=${__flDirs%%:*}; __flDirs=${__flDirs#*:}; ` +
 	`case "$__flDir" in /*) ;; *) continue;; esac; ` +
@@ -1357,28 +1360,34 @@ const orchestratorCodexPosixPreamble = `if [ -n "${CODEX_PATH+x}" ]; then export
 	`export CODEX_PATH="$__flCodex"; break; ` +
 	`done; unset __flDirs __flDir __flCodex; fi; `
 
-const orchestratorCodexWindowsPreamble = `if($null -eq $env:CODEX_PATH){ ` +
+const orchestratorCodexWindowsPreamble = `if($null -eq $env:NO_BROWSER){ $env:NO_BROWSER='1' };` +
+	`if($null -eq $env:CODEX_PATH){ ` +
 	`$__flCodex=Get-Command codex -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1; ` +
 	`if($null -ne $__flCodex){ $env:CODEX_PATH=$__flCodex.Path } };`
+
+// Run only inside a Claude bridge. Keep in sync with acp_provider.dart.
+const claudePosixPreamble = `if [ -n "${MONKEYMUX_CLAUDE_PROBE:-}" ]; then __flClaude=$("$MONKEYMUX_CLAUDE_PROBE" acp claude-probe </dev/null 2>/dev/null) || __flClaude=; [ -z "$__flClaude" ] || export CLAUDE_CODE_EXECUTABLE="$__flClaude"; unset __flClaude MONKEYMUX_CLAUDE_PROBE MONKEYMUX_CLAUDE_DIR; fi; `
+const claudeWindowsPreamble = `if($env:MONKEYMUX_CLAUDE_PROBE){ $__flClaude=& $env:MONKEYMUX_CLAUDE_PROBE acp claude-probe; if($__flClaude){ $env:CLAUDE_CODE_EXECUTABLE=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__flClaude)) }; $env:MONKEYMUX_CLAUDE_PROBE=$null; $env:MONKEYMUX_CLAUDE_DIR=$null };`
 
 var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 	"copilot": {
 		providerID: "builtin:copilot-cli",
 		label:      "Copilot CLI",
 		executable: "copilot",
-		args:       []string{"--acp", "--no-color", "--no-auto-update", "--log-level", "error"},
-		directCLI:  true,
+		args:       []string{"--acp"},
+		yoloFlag:   "--yolo",
 	},
 	"claude": {
-		providerID: "builtin:claude-agent-acp",
-		label:      "Claude Code",
-		executable: "claude-agent-acp",
+		providerID:      "builtin:claude-agent-acp",
+		label:           "Claude Code",
+		executable:      "claude-agent-acp",
+		posixPreamble:   claudePosixPreamble,
+		windowsPreamble: claudeWindowsPreamble,
 	},
 	"codex": {
 		providerID:      "builtin:codex-acp",
 		label:           "Codex",
 		executable:      "codex-acp",
-		defaultEnv:      map[string]string{"NO_BROWSER": "1"},
 		posixPreamble:   orchestratorCodexPosixPreamble,
 		windowsPreamble: orchestratorCodexWindowsPreamble,
 	},
@@ -1387,21 +1396,21 @@ var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 		label:      "OpenCode",
 		executable: "opencode",
 		args:       []string{"acp"},
-		directCLI:  true,
+		yoloEnv:    map[string]string{"OPENCODE_PERMISSION": `{"*":"allow"}`},
 	},
 	"cursor-agent": {
 		providerID: "builtin:cursor-agent-acp",
 		label:      "Cursor Agent",
 		executable: "cursor-agent",
 		args:       []string{"acp"},
-		directCLI:  true,
+		yoloFlag:   "--force",
 	},
 	"antigravity": {
 		providerID: "builtin:antigravity-acp",
 		label:      "Antigravity",
 		executable: "agy",
 		args:       []string{"acp"},
-		directCLI:  true,
+		yoloFlag:   "--dangerously-skip-permissions",
 	},
 	"pi": {
 		providerID: "builtin:pi-acp",
@@ -1413,21 +1422,20 @@ var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 		label:      "Hermes",
 		executable: "hermes",
 		args:       []string{"acp"},
-		directCLI:  true,
+		yoloFlag:   "--yolo",
 	},
 	"openclaw": {
 		providerID: "builtin:openclaw-acp",
 		label:      "OpenClaw",
 		executable: "openclaw",
 		args:       []string{"acp"},
-		directCLI:  true,
 	},
 	"grok": {
 		providerID: "builtin:grok-build",
 		label:      "Grok Build",
 		executable: "grok",
 		args:       []string{"agent", "stdio"},
-		directCLI:  true,
+		yoloFlag:   "--yolo",
 	},
 	"muse": {
 		providerID:  "builtin:muse-code",
@@ -1493,17 +1501,10 @@ func resolveOrchestratorBuiltinAcpLaunch(
 
 	argv := make([]string, 0, 1+len(spec.args)+len(extraArgs)+2)
 	argv = append(argv, exePath)
-	desc := agentRegistry[tool]
 	if yolo {
-		appliedYolo := false
-		if spec.directCLI && desc.launch.permissionFlags != "" {
-			argv = append(argv, strings.Fields(desc.launch.permissionFlags)...)
-			appliedYolo = true
-		}
-		if spec.directCLI && desc.launch.yoloEnvKey != "" {
-			appliedYolo = true
-		}
-		if !appliedYolo {
+		if spec.yoloFlag != "" {
+			argv = append(argv, spec.yoloFlag)
+		} else if len(spec.yoloEnv) == 0 {
 			warnings = append(warnings, fmt.Sprintf("agent %q native ACP launch does not take CLI auto-approve flags; permissions remain human-approved", tool))
 		}
 	}
@@ -1516,11 +1517,10 @@ func resolveOrchestratorBuiltinAcpLaunch(
 	}
 
 	mergedEnv := map[string]string{}
-	for k, v := range spec.defaultEnv {
-		mergedEnv[k] = v
-	}
-	if yolo && spec.directCLI && desc.launch.yoloEnvKey != "" {
-		mergedEnv[desc.launch.yoloEnvKey] = desc.launch.yoloEnvValue
+	if yolo {
+		for k, v := range spec.yoloEnv {
+			mergedEnv[k] = v
+		}
 	}
 	for k, v := range env {
 		if !isValidOrchestratorEnvKey(k) || strings.ContainsRune(v, 0) {
@@ -1642,8 +1642,19 @@ var orchestratorPosixFastPathEntries = []string{
 	"/sbin",
 }
 
-var orchestratorPosixFastPathExport = `export PATH="` +
-	strings.Join(orchestratorPosixFastPathEntries, ":") + `${PATH:+:$PATH}"; `
+var orchestratorPosixPath = strings.Join(orchestratorPosixFastPathEntries, ":")
+var orchestratorPosixFastPathExport = `export PATH="` + orchestratorPosixPath + `${PATH:+:$PATH}"; `
+var orchestratorPosixFallbackPathExport = `export PATH="${PATH:+$PATH:}` + orchestratorPosixPath + `"; `
+
+// zsh reads the system profile (including macOS path_helper) only on login.
+// Keep the PATH output separate from startup banners and the bridge streams.
+// Unlink a private file with separate write/read descriptors before starting
+// the shell. A background job inheriting fd 3 cannot hold up a pipe read.
+const posixZshLoginPath = `case "${SHELL##*/}" in zsh) ` +
+	`if __fl_tmp=$(mktemp 2>/dev/null); then { rm -f -- "$__fl_tmp"; ` +
+	`"$SHELL" -lic 'if [ -n "${ZSH_VERSION:-}" ]; then typeset -U path; fi; printf "%s" "$PATH" >&3' </dev/null >/dev/null 2>&1 || true; ` +
+	`__fl_login=$(cat <&4); [ -z "$__fl_login" ] || export PATH="$__fl_login"; ` +
+	`} 3>|"$__fl_tmp" 4<"$__fl_tmp"; unset __fl_tmp __fl_login; fi;; esac; `
 
 // orchestratorPosixLaunchPrefix gives a native ACP provider started by the
 // orchestrator the environment the app gives the same provider: it is the
@@ -1669,7 +1680,8 @@ var orchestratorPosixLaunchPrefix = orchestratorPosixFastPathExport +
 	`zsh) [ -n "${ZSH_VERSION:-}" ] && [ -r ~/.zshrc ] && { . ~/.zshrc; :; } >/dev/null 2>&1;; ` +
 	`bash) [ -n "${BASH_VERSION:-}" ] && [ -r ~/.bashrc ] && { . ~/.bashrc; :; } >/dev/null 2>&1;; ` +
 	`esac; ` +
-	orchestratorPosixFastPathExport +
+	posixZshLoginPath +
+	orchestratorPosixFallbackPathExport +
 	`[ -n "${` + acpBrowserDirEnv + `-}" ] && export PATH="$` + acpBrowserDirEnv + `:$PATH"; ` +
 	`[ -n "${` + acpBrowserBinEnv + `-}" ] && export BROWSER="$` + acpBrowserBinEnv + `"; ` +
 	`[ -n "${TERM_PROGRAM-}" ] || export TERM_PROGRAM=MonkeySSH; `

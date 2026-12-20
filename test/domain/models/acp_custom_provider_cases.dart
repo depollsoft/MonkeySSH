@@ -41,7 +41,6 @@ void registerDomainModelsAcpCustomProviderTests() {
           'pi-acp',
           'opencode',
           'copilot-cli',
-          'any-agent',
         ]) {
           expect(
             () => validateAcpCustomProviderId(invalid),

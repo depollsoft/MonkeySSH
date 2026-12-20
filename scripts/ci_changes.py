@@ -132,6 +132,14 @@ MOBILE_PATHS = [
     '.github/actions/flutter-setup/**',
 ]
 
+# deploy-private.yml ships macOS TestFlight builds alongside Android and iOS.
+PRIVATE_DEPLOY_PATHS = [
+    *MOBILE_PATHS[: MOBILE_PATHS.index('!ios/fastlane/metadata-*/**') + 1],
+    'macos/**',
+    '!macos/fastlane/metadata-*/**',
+    *MOBILE_PATHS[MOBILE_PATHS.index('!ios/fastlane/metadata-*/**') + 1 :],
+]
+
 
 def classify(paths):
     result = dict.fromkeys(OUTPUTS, False)
