@@ -22,8 +22,8 @@ even if those two devices are never open together.
 **Treat the QR code like a private key.** It contains the reusable group secret.
 Anyone who copies it can join the group and read or change your library when
 reachable. Never scan a code sent to you by someone else. Don't save a screenshot
-or include one in a bug report. Android requests screenshot protection while
-the code is open. On iOS the app hides it during detected screen recording or
+or include one in a bug report. Android requests screenshot protection on both the
+QR display and the scanning device. On iOS the app hides both during detected screen recording or
 mirroring, but a still screenshot can capture it. The code also disappears
 when the app moves to the background.
 

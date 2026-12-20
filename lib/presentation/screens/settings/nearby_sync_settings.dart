@@ -231,10 +231,12 @@ class NearbySyncSettings extends ConsumerWidget {
       if (action == null || !context.mounted) return;
       String? scanned;
       if (action == _Action.join) {
-        scanned = await showDialog<String>(
+        final route = DialogRoute<String>(
           context: context,
-          builder: (_) => const _Scanner(),
+          builder: (_) => _PrivatePairingDialog(sync: sync),
         );
+        scanned = await Navigator.of(context, rootNavigator: true).push(route);
+        await route.completed;
         if (scanned == null || !context.mounted) return;
         final confirmed = await showDialog<bool>(
           context: context,
@@ -280,7 +282,7 @@ class NearbySyncSettings extends ConsumerWidget {
       if (!await sync.waitForPairing() || !context.mounted) return;
       final route = DialogRoute<void>(
         context: context,
-        builder: (_) => _PairingCode(code: code, sync: sync),
+        builder: (_) => _PrivatePairingDialog(code: code, sync: sync),
       );
       await Navigator.of(context, rootNavigator: true).push(route);
       // pop completes before disposal. Keep the lock until the QR has
@@ -294,20 +296,21 @@ class NearbySyncSettings extends ConsumerWidget {
 
 enum _Action { create, join }
 
-class _PairingCode extends StatefulWidget {
-  const _PairingCode({required this.code, required this.sync});
+class _PrivatePairingDialog extends StatefulWidget {
+  const _PrivatePairingDialog({required this.sync, this.code});
   final NearbySyncController sync;
-  final String code;
+  final String? code;
   @override
-  State<_PairingCode> createState() => _PairingCodeState();
+  State<_PrivatePairingDialog> createState() => _PrivatePairingDialogState();
 }
 
-class _PairingCodeState extends State<_PairingCode> {
+class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
   static const _privacy = MethodChannel(
     'xyz.depollsoft.monkeyssh/pairing_privacy',
   );
   late final AppLifecycleListener _listener;
   bool _private = false;
+  bool _captureChanged = false;
   bool _foreground = true;
 
   @override
@@ -327,6 +330,7 @@ class _PairingCodeState extends State<_PairingCode> {
     widget.sync.addListener(_checkAccess);
     _privacy.setMethodCallHandler((call) async {
       if (mounted && call.method == 'canDisplay') {
+        _captureChanged = true;
         setState(() => _private = call.arguments == true);
       }
     });
@@ -336,14 +340,16 @@ class _PairingCodeState extends State<_PairingCode> {
   Future<void> _protect() async {
     try {
       final available = await _privacy.invokeMethod<bool>('protect', true);
-      if (mounted) setState(() => _private = available == true);
+      if (mounted && !_captureChanged) {
+        setState(() => _private = available == true);
+      }
     } on Exception {
       // Fail closed if the native screen-capture check isn't available.
     }
   }
 
   void _checkAccess() {
-    if (!widget.sync.enabled ||
+    if (widget.sync.enabled != (widget.code != null) ||
         (!widget.sync.canPair &&
             WidgetsBinding.instance.lifecycleState ==
                 AppLifecycleState.resumed)) {
@@ -368,46 +374,63 @@ class _PairingCodeState extends State<_PairingCode> {
     super.dispose();
   }
 
+  // The camera also contains the reusable secret. Do not mount its
+  // platform preview until the same protection as the QR is in effect.
+  bool get _visible =>
+      _foreground &&
+      _private &&
+      widget.sync.canPair &&
+      widget.sync.enabled == (widget.code != null);
+
   @override
-  Widget build(BuildContext context) => AlertDialog(
-    scrollable: true,
-    title: const Text('Pair another device'),
-    content: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        const Text(
-          'On your other device, open Import & Export → Nearby sync → Scan code.',
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          child: !_foreground || !widget.sync.canPair || !widget.sync.enabled
-              ? const SizedBox.square(dimension: 208)
-              : !_private
-              ? const Text(
-                  'Pause screen recording or mirroring to show the pairing code.',
-                )
-              : PublicKeyQrCode(
-                  data: widget.code,
-                  semanticLabel: 'Private pairing code',
-                  size: 208,
-                ),
-        ),
-        const Text(
-          'Keep this code private. Anyone with a copy can join this group and access your SSH keys.',
+  Widget build(BuildContext context) {
+    final code = widget.code;
+    if (code == null) {
+      return _Scanner(visible: _visible, canAccept: () => mounted && _visible);
+    }
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('Pair another device'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            'On your other device, open Import & Export → Nearby sync → Scan code.',
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            child: !_foreground || !widget.sync.canPair || !widget.sync.enabled
+                ? const SizedBox.square(dimension: 208)
+                : !_private
+                ? const Text(
+                    'Pause screen recording or mirroring to show the pairing code.',
+                  )
+                : PublicKeyQrCode(
+                    data: code,
+                    semanticLabel: 'Private pairing code',
+                    size: 208,
+                  ),
+          ),
+          const Text(
+            'Keep this code private. Anyone with a copy can join this group and access your SSH keys.',
+          ),
+        ],
+      ),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Done'),
         ),
       ],
-    ),
-    actions: [
-      FilledButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Done'),
-      ),
-    ],
-  );
+    );
+  }
 }
 
 class _Scanner extends StatefulWidget {
-  const _Scanner();
+  const _Scanner({required this.visible, required this.canAccept});
+
+  final bool visible;
+  final bool Function() canAccept;
   @override
   State<_Scanner> createState() => _ScannerState();
 }
@@ -425,33 +448,40 @@ class _ScannerState extends State<_Scanner> {
       children: [
         SizedBox.square(
           dimension: 240,
-          child: MobileScanner(
-            errorBuilder: (_, _) => const Center(
-              child: Text(
-                'Camera unavailable. Check camera access in Settings.',
-              ),
-            ),
-            onDetect: (capture) {
-              if (!mounted ||
-                  _done ||
-                  ModalRoute.of(context)?.isCurrent != true) {
-                return;
-              }
-              for (final barcode in capture.barcodes) {
-                if (barcode.format != BarcodeFormat.qrCode) continue;
-                final code = barcode.rawValue;
-                if (code == null) continue;
-                try {
-                  NearbyGroup(code);
-                  _done = true;
-                  Navigator.pop(context, code);
-                  return;
-                } on FormatException {
-                  if (!_invalid) setState(() => _invalid = true);
-                }
-              }
-            },
-          ),
+          child: !widget.visible
+              ? const Center(
+                  child: Text(
+                    'Pause screen recording or mirroring to scan the pairing code.',
+                  ),
+                )
+              : MobileScanner(
+                  errorBuilder: (_, _) => const Center(
+                    child: Text(
+                      'Camera unavailable. Check camera access in Settings.',
+                    ),
+                  ),
+                  onDetect: (capture) {
+                    if (!mounted ||
+                        !widget.canAccept() ||
+                        _done ||
+                        ModalRoute.of(context)?.isCurrent != true) {
+                      return;
+                    }
+                    for (final barcode in capture.barcodes) {
+                      if (barcode.format != BarcodeFormat.qrCode) continue;
+                      final code = barcode.rawValue;
+                      if (code == null) continue;
+                      try {
+                        NearbyGroup(code);
+                        _done = true;
+                        Navigator.pop(context, code);
+                        return;
+                      } on FormatException {
+                        if (!_invalid) setState(() => _invalid = true);
+                      }
+                    }
+                  },
+                ),
         ),
         if (_invalid)
           const Text('Scan the code shown in MonkeySSH on your other device.'),

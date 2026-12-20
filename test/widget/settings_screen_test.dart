@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/app/routes.dart';
@@ -2221,6 +2222,46 @@ void main() {
       verify(network.close).called(1);
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets(
+      'pairing scanner stays hidden when capture protection is unavailable',
+      (tester) async {
+        const privacy = MethodChannel(
+          'xyz.depollsoft.monkeyssh/pairing_privacy',
+        );
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final protection = <bool>[];
+        final response = Completer<bool>();
+        messenger.setMockMethodCallHandler(privacy, (call) async {
+          protection.add(call.arguments as bool);
+          return response.future;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(privacy, null));
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        await _pumpSettingsScreen(tester, db: db, pro: true);
+        await _openCategory(tester, SettingsCategory.transfer);
+        await tester.tap(find.text('Nearby sync'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Scan code'));
+        await tester.pumpAndSettle();
+        expect(protection, [true]);
+        expect(find.byType(MobileScanner), findsNothing);
+        response.complete(false);
+        await tester.pumpAndSettle();
+        expect(find.byType(MobileScanner), findsNothing);
+        expect(find.textContaining('Pause screen recording'), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(protection, [true, false]);
+        expect(
+          await SettingsService(db).getString(SettingKeys.nearbySyncKey),
+          isNull,
+        );
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
 
     testWidgets('nearby sync explains what travels before pairing', (
       tester,
