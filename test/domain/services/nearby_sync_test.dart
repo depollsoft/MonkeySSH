@@ -41,8 +41,17 @@ class _Broadcast extends Fake implements BonsoirBroadcast {
 }
 
 class _Discovery extends Fake implements BonsoirDiscovery {
+  final events = StreamController<BonsoirDiscoveryEvent>.broadcast(sync: true);
   @override
-  bool get isReady => false;
+  bool get isReady => !events.isClosed;
+  @override
+  Stream<BonsoirDiscoveryEvent>? get eventStream => events.stream;
+  @override
+  Future<void> initialize() async {}
+  @override
+  Future<void> start() async {}
+  @override
+  Future<void> stop() => events.close();
 }
 
 class _Network extends Fake implements NearbyNetwork {
@@ -1012,6 +1021,161 @@ void main() {
     await controller.choose(controller.conflict!.choices.keys.single);
     expect(controller.conflict, isNull);
     expect((await a.hosts.getById(host))!.keyId, isNull);
+  });
+
+  test(
+    'a grant on a dependent host blocks a change two jump hosts away',
+    () async {
+      final entry = await a.add('entry');
+      final middle = await a.add('middle');
+      final finalId = await a.add('last');
+      await a.hosts.updateFields(
+        middle,
+        HostsCompanion(jumpHostId: Value(entry)),
+      );
+      await a.hosts.updateFields(
+        finalId,
+        HostsCompanion(jumpHostId: Value(middle)),
+      );
+      await _exchange(a, b);
+      final local = (await b.hosts.getAll()).singleWhere(
+        (h) => h.label == 'last',
+      );
+      final settings = SettingsService(b.db);
+      await settings.setJson(SettingKeys.hostAgentForwarding, {
+        local.id.toString(): {'enabled': true},
+      });
+      await b.hosts.setAutoForwardPorts(local.id, enabled: true);
+      await a.hosts.updateFields(
+        entry,
+        const HostsCompanion(hostname: Value('new.example.test')),
+      );
+      final remote = await a.snapshot();
+      await expectLater(
+        b.accept(remote),
+        throwsA(isA<SyncForwardingEnabled>()),
+      );
+      expect(
+        (await b.hosts.getAll())
+            .singleWhere((h) => h.label == 'entry')
+            .hostname,
+        'example.test',
+      );
+      expect((await b.hosts.getById(local.id))!.autoForwardPorts, isTrue);
+      await settings.delete(SettingKeys.hostAgentForwarding);
+      await b.accept(remote);
+      expect((await b.hosts.getById(local.id))!.autoForwardPorts, isFalse);
+    },
+  );
+
+  test(
+    'live tunnels stop after route changes and cascaded deletes commit',
+    () async {
+      final host = await a.add('server');
+      final forward = await a.db
+          .into(a.db.portForwards)
+          .insert(
+            PortForwardsCompanion.insert(
+              name: 'web',
+              hostId: host,
+              forwardType: 'local',
+              localPort: 8080,
+              remoteHost: 'localhost',
+              remotePort: 80,
+            ),
+          );
+      await _exchange(a, b);
+      final previous = await b.db.select(b.db.portForwards).getSingle();
+      await b.db
+          .update(b.db.portForwards)
+          .write(const PortForwardsCompanion(autoStart: Value(true)));
+      final stopped = <(int, int, bool)>[];
+      final repo = NearbySyncRepository(
+        b.db,
+        b.hosts,
+        b.keys,
+        b.encryption,
+        onStopForward: (old, {required deleted}) async {
+          final current = await b.db
+              .select(b.db.portForwards)
+              .getSingleOrNull();
+          expect(current?.autoStart ?? false, isFalse);
+          expect(current?.remotePort, deleted ? null : 81);
+          stopped.add((old.id, old.remotePort, deleted));
+        },
+      );
+      Future<void> apply() async {
+        await repo.reconcile(
+          enrollment: b.link,
+          active: () => true,
+          remote: await a.snapshot(),
+        );
+      }
+
+      await a.db
+          .update(a.db.portForwards)
+          .write(const PortForwardsCompanion(name: Value('renamed')));
+      await apply();
+      expect(stopped, isEmpty);
+      await (a.db.update(a.db.portForwards)
+            ..where((row) => row.id.equals(forward)))
+          .write(const PortForwardsCompanion(remotePort: Value(81)));
+      final remote = await a.snapshot();
+      var reads = 0;
+      await expectLater(
+        repo.reconcile(
+          enrollment: b.link,
+          active: () => ++reads == 1,
+          remote: remote,
+        ),
+        throwsStateError,
+      );
+      expect(stopped, isEmpty);
+      await apply();
+      expect(stopped, [(previous.id, 80, false)]);
+      await a.hosts.delete(host);
+      await apply();
+      expect(stopped, [(previous.id, 80, false), (previous.id, 81, true)]);
+    },
+  );
+
+  test('Sync now retries a discovered peer after temporary TCP failure until service loss', () async {
+    final broadcast = _Broadcast()..finish.complete();
+    final discovery = _Discovery();
+    final group = NearbyGroup(a.code);
+    final service = BonsoirService(
+      name: group.advertise(),
+      type: '_monkeyssh._tcp',
+      port: 6000,
+      hostAddresses: const ['192.168.0.1'],
+    );
+    var attempts = 0;
+    final network = NearbyNetwork(
+      group: group,
+      snapshot: a.snapshot,
+      accept: a.accept,
+      onReceipt: () {},
+      onError: (_) {},
+      address: () async => InternetAddress.loopbackIPv4,
+      discovery: discovery,
+      broadcast: (_) => broadcast,
+      connect: (_, _) async {
+        attempts++;
+        throw const SocketException('offline');
+      },
+    );
+    addTearDown(network.close);
+    await network.start();
+    discovery.events.add(
+      BonsoirDiscoveryServiceResolvedEvent(service: service),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(attempts, 1);
+    await network.sync();
+    expect(attempts, 2);
+    discovery.events.add(BonsoirDiscoveryServiceLostEvent(service: service));
+    await network.sync();
+    expect(attempts, 2);
   });
 
   test('the migration path never carries pairing authority', () async {

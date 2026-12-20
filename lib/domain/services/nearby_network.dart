@@ -19,12 +19,20 @@ class NearbyNetwork {
     BonsoirDiscovery? discovery,
     BonsoirBroadcast Function(BonsoirService)? broadcast,
     Future<InternetAddress> Function()? address,
+    Future<Socket> Function(InternetAddress, int)? connect,
   }) : _discovery =
            discovery ?? BonsoirDiscovery(type: _type, printLogs: false),
        _broadcastFactory =
            broadcast ??
            ((service) => BonsoirBroadcast(service: service, printLogs: false)),
-       _address = address ?? _lanAddress;
+       _address = address ?? _lanAddress,
+       _connectSocket =
+           connect ??
+           ((address, port) => Socket.connect(
+             address,
+             port,
+             timeout: const Duration(seconds: 4),
+           ));
 
   /// Shared secret used for service filtering and peer authentication.
   final NearbyGroup group;
@@ -50,6 +58,7 @@ class NearbyNetwork {
   final BonsoirDiscovery _discovery;
   final BonsoirBroadcast Function(BonsoirService) _broadcastFactory;
   final Future<InternetAddress> Function() _address;
+  final Future<Socket> Function(InternetAddress, int) _connectSocket;
   final _working = <String, String>{};
   int _incoming = 0;
   bool _opening = false;
@@ -201,11 +210,7 @@ class NearbyNetwork {
         final address = InternetAddress.tryParse(raw);
         if (address == null || !_private(address)) continue;
         try {
-          final socket = await Socket.connect(
-            address,
-            service.port,
-            timeout: const Duration(seconds: 4),
-          );
+          final socket = await _connectSocket(address, service.port);
           if (_closed) {
             socket.destroy();
             return;
@@ -221,11 +226,9 @@ class NearbyNetwork {
           continue;
         }
       }
-      if (!_closed) onError(const SocketException('Peer unreachable'));
-      if (identical(_peers[service.name], service)) {
-        _peers.remove(service.name);
-        _working.remove(service.name);
-      }
+      // TCP can fail while the service remains advertised. Bonjour need
+      // not emit another found event. Only a lost event retires a peer.
+      _working.remove(service.name);
     } on Exception catch (error) {
       if (!_closed) onError(error);
     }

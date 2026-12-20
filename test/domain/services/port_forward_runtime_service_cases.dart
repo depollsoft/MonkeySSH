@@ -559,6 +559,38 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       );
     });
 
+    test(
+      'stopping a synced route leaves the replacement available to start',
+      () async {
+        final session = _RecordingSshSession(
+          connectionId: 7,
+          hostId: 10,
+          client: _MockSshClient(),
+        );
+        addTearDown(session.changes.close);
+        final sessions = _TestActiveSessionsNotifier([session]);
+        final original = _portForward(id: 90);
+        await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: original,
+        );
+        expect(
+          await stopPortForwardOnConnectedSessions(
+            sessions: sessions,
+            portForward: original,
+            deleted: false,
+          ),
+          1,
+        );
+        expect(session.isPortForwardActive(original.id), isFalse);
+        final result = await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: original.copyWith(remotePort: 83),
+        );
+        expect(result.status, PortForwardActivationStatus.started);
+      },
+    );
+
     test('applies edits to a manually started non-auto rule', () {
       final session = _RecordingSshSession(
         connectionId: 7,

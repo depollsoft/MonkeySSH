@@ -204,9 +204,12 @@ Future<PortForwardActivationResult> _activatePortForwardOnConnectedSession({
 }
 
 /// Stops [portForward] on every connected session that currently owns it.
+/// For a route change, [deleted] is false so the replacement can be started
+/// explicitly with the same saved ID after cleanup.
 Future<int> stopPortForwardOnConnectedSessions({
   required ActiveSessionsNotifier sessions,
   required PortForward portForward,
+  bool deleted = true,
 }) async {
   _deletedPortForwardCreatedAt[portForward.id] = portForward.createdAt;
   var completed = false;
@@ -221,7 +224,7 @@ Future<int> stopPortForwardOnConnectedSessions({
     completed = true;
     return stoppedCount;
   } finally {
-    if (!completed) {
+    if (!completed || !deleted) {
       restorePortForwardAfterFailedDeletion(portForward);
     }
   }

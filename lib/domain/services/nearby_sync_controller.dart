@@ -14,6 +14,7 @@ import 'auth_service.dart';
 import 'monetization_service.dart';
 import 'nearby_group.dart';
 import 'nearby_network.dart';
+import 'port_forward_runtime_service.dart';
 import 'settings_service.dart';
 import 'ssh_service.dart';
 import 'sync_snapshot.dart';
@@ -295,7 +296,7 @@ class NearbySyncController extends ChangeNotifier {
         SyncSizeLimitExceeded() => 'The library exceeds the 5 MiB sync limit. Save an encrypted backup, then reduce the library size.',
         UnreadableSyncSecrets() =>
           'Check saved passwords and keys. A secret could not be read.',
-        SyncForwardingEnabled() => 'Turn off SSH agent forwarding before syncing a changed host address.',
+        SyncForwardingEnabled() => 'Turn off SSH agent forwarding on hosts that use the changed route, including hosts that connect through a jump host.',
         FormatException() => 'Couldn’t merge this library. Check host and folder references and update both apps.',
         _ => 'Sync interrupted. Check local network access and try again.',
       };
@@ -363,6 +364,14 @@ final nearbySyncProvider = Provider<NearbySyncController>((ref) {
       ref.watch(hostRepositoryProvider),
       ref.watch(keyRepositoryProvider),
       ref.watch(secretEncryptionServiceProvider),
+      onStopForward: (old, {required deleted}) async {
+        if (!ref.mounted) return;
+        await stopPortForwardOnConnectedSessions(
+          sessions: ref.read(activeSessionsProvider.notifier),
+          portForward: old,
+          deleted: deleted,
+        );
+      },
       onHostsChanged: (removed) async {
         if (!ref.mounted) return;
         final sessions = ref.read(activeSessionsProvider.notifier);

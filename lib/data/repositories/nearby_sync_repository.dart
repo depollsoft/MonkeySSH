@@ -91,6 +91,41 @@ enum _Kind {
 }
 
 const _equal = DeepCollectionEquality();
+const _endpoint = ['hostname', 'port', 'username', 'jumpHostId'];
+const _tunnel = [
+  'hostId',
+  'forwardType',
+  'localHost',
+  'localPort',
+  'remoteHost',
+  'remotePort',
+];
+
+// A route changes if any hop changes, including a hop several levels up
+// from a host whose own columns are identical on both devices.
+Set<String> _changedRoutes(SyncLibrary local, SyncLibrary merged) {
+  final children = <String, List<String>>{};
+  final affected = <String>{};
+  for (final entry in merged.entries) {
+    if (_Kind.of(entry.key) != _Kind.host) continue;
+    final next = entry.value.value;
+    final old = local[entry.key]?.value;
+    if (next?['jumpHostId'] case final String parent) {
+      (children[parent] ??= []).add(entry.key);
+    }
+    if (old != null &&
+        (next == null || _endpoint.any((key) => old[key] != next[key]))) {
+      affected.add(entry.key);
+    }
+  }
+  final pending = affected.toList();
+  while (pending.isNotEmpty) {
+    for (final child in children[pending.removeLast()] ?? const <String>[]) {
+      if (affected.add(child)) pending.add(child);
+    }
+  }
+  return affected;
+}
 
 /// Maps portable identities to this installation's SQLite IDs. Field digests
 /// and versions are retained under the device database key.
@@ -102,10 +137,15 @@ class NearbySyncRepository {
     this.keys,
     this.secrets, {
     this.onHostsChanged,
+    this.onStopForward,
   });
 
   /// Reconfigure live forwarding after, and only after, a host commit.
   final Future<void> Function(Set<int> removed)? onHostsChanged;
+
+  /// Stops the previous runtime route after its replacement or deletion commits.
+  final Future<void> Function(PortForward old, {required bool deleted})?
+  onStopForward;
 
   /// Database owning the transaction.
   final AppDatabase db;
@@ -240,6 +280,7 @@ class NearbySyncRepository {
     Map<String, String> decisions = const {},
   }) async {
     final removed = <int>{};
+    final stops = <PortForward, bool>{};
     var changed = false;
     final result = await db.transaction(() async {
       if (!active() || await _read(SettingKeys.nearbySyncKey) != enrollment) {
@@ -340,7 +381,20 @@ class NearbySyncRepository {
           removed.add(ids[entry.key]!);
         }
       }
-      await _apply(merged, local, rows, ids);
+      final affected = _changedRoutes(local, merged);
+      // Capture ownership before _apply removes IDs or cascades a host delete.
+      for (final entry in local.entries) {
+        final before = entry.value.value;
+        if (before == null || _Kind.of(entry.key) != _Kind.forward) continue;
+        final after = merged[entry.key]?.value;
+        if (after == null ||
+            affected.contains(before['hostId']) ||
+            _tunnel.any((key) => before[key] != after[key])) {
+          stops[PortForward.fromJson(rows['forward:${ids[entry.key]}']!)] =
+              after == null;
+        }
+      }
+      await _apply(merged, local, rows, ids, affected);
       final next = {
         for (final entry in merged.entries)
           entry.key: {
@@ -365,7 +419,13 @@ class NearbySyncRepository {
       if (!active()) throw StateError('Sync stopped');
       return merged;
     });
-    if (changed) await onHostsChanged?.call(removed);
+    // Run every cleanup even if a sibling tunnel fails to close.
+    await Future.wait<void>([
+      if (onStopForward case final stop?)
+        for (final entry in stops.entries)
+          stop(entry.key, deleted: entry.value),
+      if (changed && onHostsChanged != null) onHostsChanged!(removed),
+    ]);
     return result;
   }
 
@@ -724,6 +784,7 @@ class NearbySyncRepository {
     SyncLibrary local,
     Map<String, _Row> rows,
     Map<String, int> ids,
+    Set<String> affected,
   ) async {
     final visiting = <String>{};
     final done = <String>{};
@@ -744,7 +805,7 @@ class NearbySyncRepository {
       }
       final oldId = ids[id];
       final old = rows['${kind.name}:$oldId'];
-      if (!_equal.equals(value, local[id]?.value)) {
+      if (affected.contains(id) || !_equal.equals(value, local[id]?.value)) {
         final row = <String, dynamic>{
           ...?old,
           'id': oldId ?? 0,
@@ -752,7 +813,12 @@ class NearbySyncRepository {
           for (final field in kind.columns) field: value[field],
           ...resolved,
         };
-        ids[id] = await _save(kind, row, old);
+        ids[id] = await _save(
+          kind,
+          row,
+          old,
+          routeChanged: affected.contains(id),
+        );
       }
       visiting.remove(id);
       done.add(id);
@@ -771,7 +837,12 @@ class NearbySyncRepository {
     }
   }
 
-  Future<int> _save(_Kind kind, _Row row, _Row? old) async {
+  Future<int> _save(
+    _Kind kind,
+    _Row row,
+    _Row? old, {
+    required bool routeChanged,
+  }) async {
     final id = row['id'] as int;
     switch (kind) {
       case _Kind.key:
@@ -785,14 +856,7 @@ class NearbySyncRepository {
       case _Kind.host:
         final command = row['autoConnectCommand'] as String?;
         if (command != null) validateImportedAutoConnectCommandText(command);
-        final endpointChanged =
-            old == null ||
-            [
-              'hostname',
-              'port',
-              'username',
-              'jumpHostId',
-            ].any((k) => row[k] != old[k]);
+        final endpointChanged = old == null || routeChanged;
         final commandChanged =
             endpointChanged ||
             old['autoConnectCommand'] != command ||
@@ -888,14 +952,7 @@ class NearbySyncRepository {
       case _Kind.forward:
         final sameRoute =
             old != null &&
-            [
-              'hostId',
-              'forwardType',
-              'localHost',
-              'localPort',
-              'remoteHost',
-              'remotePort',
-            ].every((column) => row[column] == old[column]);
+            _tunnel.every((column) => row[column] == old[column]);
         // An endpoint change can also disable auto-start before this save.
         final keepAutoStart =
             sameRoute &&
