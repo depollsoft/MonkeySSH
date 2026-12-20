@@ -6,6 +6,7 @@ import 'package:drift/drift.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../domain/models/auto_connect_command.dart';
+import '../../domain/models/initial_sync.dart';
 import '../../domain/models/port_forward_type.dart';
 import '../../domain/services/key_service.dart';
 import '../../domain/services/serial_task_queue.dart';
@@ -18,6 +19,19 @@ import 'key_repository.dart';
 import 'snippet_repository.dart';
 
 typedef _Row = Map<String, dynamic>;
+
+typedef _Joining = ({
+  String code,
+  List<SyncLibrary> members,
+  ({InitialSyncPreview preview, InitialSyncMode mode})? choice,
+});
+
+// A preview exits the transaction by rollback. Even local read-time upgrades
+// (such as legacy snippet escaping) must not persist on cancellation.
+class _PreviewReady implements Exception {
+  const _PreviewReady(this.preview);
+  final InitialSyncPreview preview;
+}
 
 // Explicitly list portable columns. Future fields, usage, device preferences,
 // approvals and host key trust cannot start travelling by accident.
@@ -221,7 +235,13 @@ class NearbySyncRepository {
     }
   }
 
-  /// Enrolls a new device. The group key is never exported in an archive.
+  _Row _freshState() => {
+    'writer': const Uuid().v4(),
+    'counter': 0,
+    'rows': <String, dynamic>{},
+  };
+
+  /// Starts a new group. Existing group joins use [join] instead.
   Future<void> enroll(String key) => db.transaction(() async {
     if (await _read(SettingKeys.nearbySyncKey) != null) {
       throw StateError('Already enrolled');
@@ -229,15 +249,44 @@ class NearbySyncRepository {
     await _write(SettingKeys.nearbySyncKey, await secrets.encryptRequired(key));
     await _write(
       SettingKeys.nearbySyncState,
-      await secrets.encryptRequired(
-        jsonEncode({
-          'writer': const Uuid().v4(),
-          'counter': 0,
-          'rows': <String, dynamic>{},
-        }),
-      ),
+      await secrets.encryptRequired(jsonEncode(_freshState())),
     );
   });
+
+  /// Computes exact counts without enrolling or modifying the database.
+  Future<InitialSyncPreview> previewJoin({
+    required String code,
+    required List<SyncLibrary> members,
+    required bool Function() active,
+  }) async {
+    try {
+      await _reconcile(
+        active: active,
+        joining: (code: code, members: members, choice: null),
+      );
+    } on _PreviewReady catch (ready) {
+      return ready.preview;
+    }
+    throw StateError('Missing sync preview');
+  }
+
+  /// Rechecks both sides and enrolls atomically with the selected library.
+  Future<void> join({
+    required String code,
+    required List<SyncLibrary> members,
+    required InitialSyncPreview preview,
+    required InitialSyncMode mode,
+    required bool Function() active,
+  }) async {
+    await _reconcile(
+      active: active,
+      joining: (
+        code: code,
+        members: members,
+        choice: (preview: preview, mode: mode),
+      ),
+    );
+  }
 
   /// Stops sharing without deleting the user's records.
   Future<void> forget() async {
@@ -313,6 +362,19 @@ class NearbySyncRepository {
     required bool Function() active,
     SyncLibrary remote = const {},
     Map<String, String> decisions = const {},
+  }) => _reconcile(
+    enrollment: enrollment,
+    active: active,
+    remote: remote,
+    decisions: decisions,
+  );
+
+  Future<SyncLibrary> _reconcile({
+    required bool Function() active,
+    String? enrollment,
+    SyncLibrary remote = const {},
+    Map<String, String> decisions = const {},
+    _Joining? joining,
   }) => _exchanges.run(() async {
     await _flushCleanup();
     final removed = <int>{};
@@ -322,8 +384,24 @@ class NearbySyncRepository {
       if (!active() || await _read(SettingKeys.nearbySyncKey) != enrollment) {
         throw StateError('Sync stopped');
       }
-      final previous = await _state();
-      final peer = _validatePeer(remote);
+      final previous = joining == null ? await _state() : _freshState();
+      final peer = joining == null
+          ? _validatePeer(remote)
+          : _groupLibrary(joining.members);
+      // A matching group record may have been edited since it was created.
+      // Reuse its stable ID, once per exact match, including referenced rows.
+      final matches = <(String, String), List<String>>{};
+      if (joining != null) {
+        for (final entry in peer.entries) {
+          if (entry.value.value case final row?) {
+            final key = (_Kind.of(entry.key).name, _digest(row));
+            (matches[key] ??= []).add(entry.key);
+          }
+        }
+        for (final ids in matches.values) {
+          ids.sort();
+        }
+      }
       final writer = previous['writer'] as String;
       final counter = (previous['counter'] as int) + 1;
       final baseline = (previous['rows'] as Map).cast<String, _Row>();
@@ -364,25 +442,37 @@ class NearbySyncRepository {
         // originals. Subsequent edits keep the assigned identity, and duplicate
         // rows or re-creations never reuse a deleted identity.
         final hash = _digest(value);
-        var id = known[ref] ?? '${kind.name}:$hash';
+        final candidates = matches[(kind.name, hash)];
+        final matched = candidates != null && candidates.isNotEmpty
+            ? candidates.removeLast()
+            : null;
+        var id = known[ref] ?? matched ?? '${kind.name}:$hash';
         if (known[ref] == null &&
-            (baseline.containsKey(id) || local.containsKey(id))) {
+            matched == null &&
+            (baseline.containsKey(id) ||
+                local.containsKey(id) ||
+                (joining != null && peer.containsKey(id)))) {
           id = '${kind.name}:${const Uuid().v4()}';
         }
         mapping[ref] = id;
         ids[id] = row['id'] as int;
-        local[id] = SyncRecord.capture(
-          id: id,
-          value: value,
-          baseline: baseline[id],
-          writer: writer,
-          counter: counter,
-        );
+        local[id] = matched == null
+            ? SyncRecord.capture(
+                id: id,
+                value: value,
+                baseline: baseline[id],
+                writer: writer,
+                counter: counter,
+              )
+            : peer[id]!;
         visiting.remove(ref);
         return id;
       }
 
-      for (final ref in rows.keys) {
+      // Duplicate records compete for the same match. Keep the assignment
+      // stable even if SQL returns rows in a different order at confirmation.
+      final refs = joining == null ? rows.keys : (rows.keys.toList()..sort());
+      for (final ref in refs) {
         identify(ref);
       }
       for (final id in baseline.keys.where((id) => !local.containsKey(id))) {
@@ -391,12 +481,35 @@ class NearbySyncRepository {
           if (ids.remove(id) != null) writer: counter,
         }, null);
       }
-      final merged = mergeSyncLibraries(
-        [local, peer],
-        writer: writer,
-        counter: counter,
-        decisions: decisions,
-      );
+      final SyncLibrary merged;
+      if (joining != null) {
+        final current = InitialSyncPreview.compare(
+          code: joining.code,
+          rows: rows,
+          local: local,
+          group: peer,
+          respondingDevices: joining.members.length,
+        );
+        final choice = joining.choice;
+        if (!active()) throw StateError('Sync stopped');
+        if (choice == null) throw _PreviewReady(current);
+        if (!choice.preview.matches(current)) throw const InitialSyncChanged();
+        merged = _firstLibrary(local, peer, choice.mode, writer, counter);
+        final outgoing = <String, SyncRecord>{
+          for (final entry in merged.entries)
+            if (choice.mode != InitialSyncMode.group ||
+                peer.containsKey(entry.key))
+              entry.key: entry.value,
+        };
+        SyncCipher.checkSize(outgoing);
+      } else {
+        merged = mergeSyncLibraries(
+          [local, peer],
+          writer: writer,
+          counter: counter,
+          decisions: decisions,
+        );
+      }
       _resolveDependencies(merged, local, peer, writer, counter, decisions);
       _resolveCycles(merged, writer, counter, decisions);
       for (final record in merged.values) {
@@ -444,6 +557,17 @@ class NearbySyncRepository {
         }
       }
       await _apply(merged, local, rows, ids, affected);
+      if (joining != null) {
+        // Local-only removals are implementation details, never group
+        // tombstones. Their IDs and contents must not travel.
+        if (joining.choice!.mode == InitialSyncMode.group) {
+          merged.removeWhere((id, _) => !peer.containsKey(id));
+        }
+        await _write(
+          SettingKeys.nearbySyncKey,
+          await secrets.encryptRequired(joining.code),
+        );
+      }
       final next = {
         for (final entry in merged.entries)
           entry.key: {
@@ -457,7 +581,7 @@ class NearbySyncRepository {
                 : _digest(entry.value.value!),
           },
       };
-      if (!_equal.equals(next, baseline)) {
+      if (joining != null || !_equal.equals(next, baseline)) {
         await _write(
           SettingKeys.nearbySyncState,
           await secrets.encryptRequired(
@@ -482,6 +606,51 @@ class NearbySyncRepository {
     await _flushCleanup();
     return result;
   });
+
+  SyncLibrary _groupLibrary(List<SyncLibrary> members) {
+    if (members.isEmpty) throw const NoSyncMember();
+    // No decisions are implicit between existing members. If their edits
+    // conflict, let them finish resolving the conflict before onboarding.
+    final group = mergeSyncLibraries(
+      members.map(_validatePeer).toList(),
+      writer: '',
+      counter: 0,
+      decisions: const {},
+    );
+    for (final entry in group.entries) {
+      for (final column in _Kind.of(entry.key).refs.keys) {
+        final id = entry.value.value?[column];
+        if (id != null && group[id]?.value == null) {
+          throw const FormatException('Incomplete group library');
+        }
+      }
+    }
+    _resolveCycles(group, '', 0, const {});
+    return group;
+  }
+
+  SyncLibrary _firstLibrary(
+    SyncLibrary local,
+    SyncLibrary peer,
+    InitialSyncMode mode,
+    String writer,
+    int counter,
+  ) {
+    final result = <String, SyncRecord>{...peer, ...local};
+    if (mode == InitialSyncMode.merge) return result;
+    final keep = mode == InitialSyncMode.group ? peer : local;
+    // Only supersede versions seen in the confirmed preview. A later edit
+    // on an offline device remains concurrent and uses normal resolution.
+    for (final entry in result.entries.toList()) {
+      if (entry.value.value != null && !keep.containsKey(entry.key)) {
+        result[entry.key] = SyncRecord({
+          ...entry.value.version,
+          writer: counter,
+        }, null);
+      }
+    }
+    return result;
+  }
 
   void _guardRoutes(Iterable<int> ids) {
     final inUse = isRouteInUse;

@@ -108,6 +108,17 @@ class NearbyNetwork {
   Future<void> _open() async {
     final address = await _address();
     if (_closed) return;
+    if (!group.previewOnly) {
+      await _listen(address);
+      if (_closed) return;
+    }
+    await _discovery.initialize();
+    if (_closed) return;
+    _events = _discovery.eventStream!.listen(_handle, onError: onError);
+    await _discovery.start();
+  }
+
+  Future<void> _listen(InternetAddress address) async {
     final listener = _listener = await ServerSocket.bind(address, 0);
     if (_closed) {
       await listener.close();
@@ -127,12 +138,6 @@ class NearbyNetwork {
     if (_closed) return;
     _broadcastEvents = broadcast.eventStream!.listen((_) {}, onError: onError);
     await broadcast.start();
-    if (_closed) return;
-    await _discovery.initialize();
-    if (_closed) return;
-    _events = _discovery.eventStream!.listen(_handle, onError: onError);
-    await _discovery.start();
-    if (_closed) return;
   }
 
   // Ignore external destinations, even if advertised by a local participant.
@@ -166,7 +171,7 @@ class NearbyNetwork {
         service.port <= 65535) {
       if (_peers.length >= 32 && !_peers.containsKey(service.name)) return;
       _peers[service.name] = service;
-      unawaited(_connect(service));
+      if (!group.previewOnly) unawaited(_connect(service));
     }
   }
 
@@ -174,6 +179,17 @@ class NearbyNetwork {
   /// members that appear later.
   Future<void> sync() async {
     if (_closed) return;
+    if (group.previewOnly) {
+      // Let DNS-SD resolve the group, then sample each member once. Keep a
+      // bounded number of simultaneous connections and no open listener.
+      await Future<void>.delayed(const Duration(seconds: 2));
+      if (_closed) return;
+      final peers = _peers.values.toList();
+      for (var i = 0; i < peers.length && !_closed; i += 4) {
+        await Future.wait(peers.skip(i).take(4).map(_connect));
+      }
+      return;
+    }
     // A Wi-Fi handoff or DHCP renewal can happen without a lifecycle
     // transition. Never reuse the old network's peer addresses after it.
     InternetAddress? address;
@@ -264,6 +280,7 @@ class NearbyNetwork {
     _sockets.add(socket);
     if (!initiator) _incoming++;
     var authenticated = false;
+    var preview = false;
     try {
       await group.exchange(
         socket,
@@ -273,8 +290,9 @@ class NearbyNetwork {
         accept: accept,
         active: () => !_closed,
         onAuthenticated: () => authenticated = true,
+        onPreview: () => preview = true,
       );
-      if (!_closed) onReceipt();
+      if (!_closed && !preview) onReceipt();
     } on Object catch (error) {
       // Unauthenticated inbound traffic cannot set a device's sync status.
       if (!_closed && (initiator || authenticated)) onError(error);

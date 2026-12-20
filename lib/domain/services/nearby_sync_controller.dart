@@ -9,6 +9,7 @@ import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/key_repository.dart';
 import '../../data/repositories/nearby_sync_repository.dart';
 import '../../data/security/secret_encryption_service.dart';
+import '../models/initial_sync.dart';
 import '../models/monetization.dart';
 import 'auth_service.dart';
 import 'monetization_service.dart';
@@ -57,6 +58,7 @@ class NearbySyncController extends ChangeNotifier {
   late final StreamSubscription<String?> _enrollments;
   StreamSubscription<void>? _changes;
   NearbyNetwork? _network;
+  NearbyNetwork? _reader;
   String? _enrollment;
   Timer? _debounce;
   Timer? _retry;
@@ -124,7 +126,83 @@ class NearbySyncController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Links this installation after explicit local approval.
+  /// Request a read-only comparison after trust and local authentication.
+  Future<InitialSyncPreview> previewJoin(
+    String code, {
+    required bool Function() current,
+  }) => _withMembers(
+    code,
+    current,
+    (members, active) =>
+        _repository.previewJoin(code: code, members: members, active: active),
+  );
+
+  /// Re-read the group and commit only the reviewed combination.
+  Future<void> join(
+    String code,
+    InitialSyncPreview preview,
+    InitialSyncMode mode, {
+    required bool Function() current,
+  }) => _withMembers(
+    code,
+    current,
+    (members, active) => _repository.join(
+      code: code,
+      members: members,
+      active: active,
+      preview: preview,
+      mode: mode,
+    ),
+  );
+
+  /// Close any temporary browse when the preview is dismissed.
+  void cancelPreview() {
+    _reader?.close();
+    _reader = null;
+  }
+
+  Future<T> _withMembers<T>(
+    String code,
+    bool Function() current,
+    Future<T> Function(List<SyncLibrary>, bool Function()) apply,
+  ) async {
+    if (!canPair || enabled || !current() || _reader != null) {
+      throw StateError('Pairing unavailable');
+    }
+    final generation = _generation;
+    final members = <SyncLibrary>[];
+    Object? failure;
+    final reader = _networkFactory(
+      group: NearbyGroup.preview(code),
+      snapshot: () async => const {},
+      accept: (library) async {
+        members.add(library);
+      },
+      onReceipt: () {},
+      onError: (error) => failure ??= error,
+    );
+    _reader = reader;
+    bool active() =>
+        canPair &&
+        !enabled &&
+        generation == _generation &&
+        identical(_reader, reader) &&
+        current();
+    try {
+      await reader.start().timeout(const Duration(seconds: 10));
+      if (!active()) throw StateError('Pairing interrupted');
+      await reader.sync().timeout(const Duration(seconds: 30));
+      if (!active()) throw StateError('Pairing interrupted');
+      if (failure case final Exception problem) throw problem;
+      if (failure != null) throw StateError('Preview failed');
+      if (members.isEmpty) throw const NoSyncMember();
+      return await apply(members, active);
+    } finally {
+      if (identical(_reader, reader)) cancelPreview();
+    }
+  }
+
+  /// Starts a new group after explicit local approval.
   Future<void> enroll(String code) async {
     if (!_allowed) throw StateError('Sync unavailable');
     NearbyGroup(code);
@@ -188,6 +266,7 @@ class NearbySyncController extends ChangeNotifier {
 
   void _stop({bool transient = false}) {
     _generation++;
+    cancelPreview();
     _network?.close();
     _network = null;
     _changes?.cancel().ignore();

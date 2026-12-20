@@ -13,7 +13,13 @@ import 'sync_snapshot.dart';
 /// advertisement hides the group identity from passive discovery browsers.
 class NearbyGroup {
   /// Parses the exact QR payload, rejecting passwords and other QR formats.
-  NearbyGroup(String code) : _key = _parse(code);
+  NearbyGroup(String code) : _key = _parse(code), previewOnly = false;
+
+  /// An unpaired reader can request a snapshot but never offer its library.
+  NearbyGroup.preview(String code) : _key = _parse(code), previewOnly = true;
+
+  /// Preview readers browse existing members without advertising themselves.
+  final bool previewOnly;
 
   static const _prefix = 'monkeyssh-nearby-v1:';
   final Uint8List _key;
@@ -120,6 +126,7 @@ class NearbyGroup {
     required Future<void> Function(SyncLibrary) accept,
     required bool Function() active,
     void Function()? onAuthenticated,
+    void Function()? onPreview,
     int schemaVersion = 1,
     Duration proofTimeout = const Duration(seconds: 4),
   }) async {
@@ -181,7 +188,10 @@ class NearbyGroup {
       // Bump the schema before changing portable columns or merge units.
       // Neither side reads credentials until the peer proves membership
       // and confirms it understands the complete library.
-      await send('proof', {'schema': schemaVersion});
+      await send('proof', {
+        'schema': schemaVersion,
+        if (previewOnly) 'preview': true,
+      });
       final proof = await receive('proof');
       check();
       onAuthenticated?.call();
@@ -189,14 +199,21 @@ class NearbyGroup {
       timer.cancel();
       timer = Timer(const Duration(seconds: 20), socket.destroy);
       // Alternate the large frames so simultaneous flushes can't deadlock.
-      final mine = await snapshot();
+      final peerPreview = proof['preview'] == true;
+      if (previewOnly && peerPreview) throw const SyncSchemaMismatch();
+      if (previewOnly || peerPreview) onPreview?.call();
+      // Keep the empty frame compatible with older group members. Even a
+      // peer that ignores the optional flag has no local edits to apply.
+      final mine = previewOnly
+          ? const <String, SyncRecord>{}
+          : await snapshot();
       if (initiator) await send('library', mine);
       final theirs = SyncCipher.decodeLibrary(
         await receive('library', limit: SyncCipher.maxBytes),
       );
       if (!initiator) await send('library', mine);
       check();
-      await accept(theirs);
+      if (!peerPreview) await accept(theirs);
       await send('receipt', const {});
       await receive('receipt');
     } finally {
