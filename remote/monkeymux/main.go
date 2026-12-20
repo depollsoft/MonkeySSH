@@ -745,6 +745,8 @@ type controlMessage struct {
 	// explicitly turns workspace orchestrator MCP on or off host-wide;
 	// WindowOrchestratorMcp opts a single spawned native ACP window out of
 	// receiving the orchestrator MCP server without changing host policy.
+	// Only the orchestrator knows whether its launch added store overrides.
+	NativeAcpDefaultStore bool                 `json:"nativeAcpDefaultStore,omitempty"`
 	Orchestrator          bool                 `json:"orchestrator,omitempty"`
 	OrchestratorMcp       *bool                `json:"orchestratorMcp,omitempty"`
 	WindowOrchestratorMcp *bool                `json:"windowOrchestratorMcp,omitempty"`
@@ -841,6 +843,7 @@ type windowSnapshot struct {
 	// names one of them still opens this window.
 	NativeAcpPreviousBridgeIDs []string                  `json:"nativeAcpPreviousBridgeIds,omitempty"`
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpStoreUnverified   bool                      `json:"nativeAcpStoreUnverified,omitempty"`
 	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	TerminalReportsMouseWheel  bool                      `json:"terminalReportsMouseWheel,omitempty"`
@@ -927,6 +930,7 @@ type restoreWindowState struct {
 	NativeAcpBridgeID          string                    `json:"nativeAcpBridgeId,omitempty"`
 	NativeAcpPreviousBridgeIDs []string                  `json:"nativeAcpPreviousBridgeIds,omitempty"`
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpStoreUnverified   bool                      `json:"nativeAcpStoreUnverified,omitempty"`
 	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
 	OrchestratorMcpDisabled    bool                      `json:"orchestratorMcpDisabled,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
@@ -1138,6 +1142,7 @@ type muxWindow struct {
 	// nativeAcpPreviousBridgeIDs is immutable once the window is created.
 	nativeAcpPreviousBridgeIDs []string
 	nativeAcpProviderID        string
+	nativeAcpStoreUnverified   bool
 	nativeAcpSessionID         string
 	orchestratorMcpDisabled    bool
 	foregroundPid              int
@@ -4067,6 +4072,7 @@ func restoreFromWindowSnapshots(windows []windowSnapshot) *serverRestore {
 			NativeAcpPreviousBridgeIDs: window.NativeAcpPreviousBridgeIDs,
 			NativeAcpProviderID:        window.NativeAcpProviderID,
 			NativeAcpSessionID:         window.NativeAcpSessionID,
+			NativeAcpStoreUnverified:   window.NativeAcpStoreUnverified,
 			LastActivityEpochSeconds:   window.LastActivityEpochSeconds,
 			PrivateModes:               privateModesFromWindowSnapshot(window),
 			TerminalProgress:           copyTerminalProgressSnapshot(window.TerminalProgress),
@@ -5671,6 +5677,7 @@ func createWindowOptionsForRestore(
 			nativeAcpBridgeID:          state.NativeAcpBridgeID,
 			nativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
 			nativeAcpProviderID:        state.NativeAcpProviderID,
+			nativeAcpStoreUnverified:   state.NativeAcpStoreUnverified,
 			orchestratorMcp:            restoreOrchestratorMcp,
 			cursorVisible:              state.CursorVisible,
 			cursorVisibilityKnown:      state.CursorVisibilityKnown,
@@ -5857,6 +5864,7 @@ type createWindowOptions struct {
 	nativeAcpBridgeID          string
 	nativeAcpPreviousBridgeIDs []string
 	nativeAcpProviderID        string
+	nativeAcpStoreUnverified   bool
 	orchestratorMcp            *bool
 	mcpUnverified              bool
 	cursorVisible              bool
@@ -6149,6 +6157,7 @@ func (s *muxServer) createWindowWithStarter(
 		nativeAcpBridgeID:          options.nativeAcpBridgeID,
 		nativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(options.nativeAcpPreviousBridgeIDs, "", options.nativeAcpBridgeID),
 		nativeAcpProviderID:        options.nativeAcpProviderID,
+		nativeAcpStoreUnverified:   options.nativeAcpStoreUnverified,
 		orchestratorMcpDisabled:    orchestratorMcpDisabled,
 		foregroundPid:              proc.Pid(),
 		foregroundCommand:          filepath.Base(cmd.Path),
@@ -10545,7 +10554,7 @@ func startAcpBridgeInProcess(
 	if err != nil {
 		return nil, errors.New("unable to allocate ACP bridge")
 	}
-	bridge, err := newAcpBridge(id, providerID, provider, command, cwd)
+	bridge, err := newAcpBridgeContext(ctx, id, providerID, provider, command, cwd)
 	var preflightErr *acpProviderPreflightError
 	if errors.As(err, &preflightErr) {
 		return nil, preflightErr
@@ -10683,13 +10692,14 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			windowOrchestratorMcp = &disabled
 		}
 		window, err := s.createWindow(createWindowOptions{
-			name:                windowName,
-			cwd:                 request.Cwd,
-			args:                windowArgs,
-			background:          request.Background,
-			nativeAcpBridgeID:   bridgeID,
-			nativeAcpProviderID: request.ProviderID,
-			orchestratorMcp:     windowOrchestratorMcp,
+			name:                     windowName,
+			cwd:                      request.Cwd,
+			args:                     windowArgs,
+			background:               request.Background,
+			nativeAcpBridgeID:        bridgeID,
+			nativeAcpProviderID:      request.ProviderID,
+			nativeAcpStoreUnverified: request.Orchestrator && !request.NativeAcpDefaultStore,
+			orchestratorMcp:          windowOrchestratorMcp,
 		})
 		if err != nil {
 			_ = stopNativeAcpBridgeForWindow(bridgeID)
@@ -11127,6 +11137,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		NativeAcpPreviousBridgeIDs: slices.Clone(window.nativeAcpPreviousBridgeIDs),
 		NativeAcpProviderID:        window.nativeAcpProviderID,
 		NativeAcpSessionID:         window.nativeAcpSessionID,
+		NativeAcpStoreUnverified:   window.nativeAcpStoreUnverified,
 		LastActivityEpochSeconds:   window.lastActivity.Unix(),
 		TerminalReportsMouseWheel:  window.reportsMouseWheelLocked(),
 		TerminalMouseReportSgr:     window.mouseTrackingActiveLocked() && window.privateModes["1006"],

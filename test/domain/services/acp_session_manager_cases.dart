@@ -8726,6 +8726,27 @@ void registerDomainServicesAcpSessionManagerTests() {
           return gate;
         }
 
+        test(
+          'a lock during cold restored bridge lookup prevents attach',
+          () async {
+            final old = await start(manager);
+            final fresh = buildManagerWith(connector);
+            final next = (await recentSessions.list()).single
+                .copyWith(bridgeId: 'new')
+                .key;
+            connector.availableBridges.add(next.bridgeId);
+            final gate = heldGate();
+            connector.listGate = gate.future;
+            fresh.adoptRestoredBridge(next, previousBridgeIds: [old.bridgeId]);
+            final loading = reconnect(fresh, next);
+            await _pump();
+            fresh.setAppLocked(locked: true);
+            gate.complete();
+            expect(await loading, isDeferred());
+            expect(connector.servers[next.bridgeId], isNull);
+          },
+        );
+
         test('a restored bridge moves Recents and workspace settings after an app restart', () async {
           final old = await start(manager);
           await recentSessions.setLastSelected(old);

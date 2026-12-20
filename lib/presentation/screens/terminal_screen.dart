@@ -1113,6 +1113,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Object? _continuationChatLease;
   AcpResumeDecision? _finishContinueDispatch;
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
+  bool _pendingNativeTargetFromNotification = false;
   ShareReconnect? _pendingShareReconnect;
   late bool _pendingInitialShell = widget.initiallyShowShell;
   String? _pendingInitialNativeAcpBridgeId;
@@ -2431,6 +2432,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
     _pendingInitialTmuxWindowTarget = _buildInitialTmuxWindowTarget(widget);
     _pendingInitialNativeAcpSessionKey = widget.initialNativeAcpSessionKey;
+    _pendingNativeTargetFromNotification = widget.openedFromNotification;
     _pendingInitialNativeAcpBridgeId = widget.initialNativeAcpSessionKey == null
         ? widget.initialNativeAcpBridgeId
         : null;
@@ -10244,14 +10246,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (target != null &&
         target.bridgeId != window.nativeAcpBridgeId &&
         target.acpSessionId.isNotEmpty &&
-        !widget.openedFromNotification &&
+        !_pendingNativeTargetFromNotification &&
         target.acpSessionId != window.nativeAcpSessionId) {
       _defaultMuxWindow = null;
       return;
     }
     final requestedSessionId =
         window.nativeAcpBridgeId == target?.bridgeId ||
-            (target != null && !widget.openedFromNotification)
+            (target != null && !_pendingNativeTargetFromNotification)
         ? target?.acpSessionId
         : null;
     final requestedSessionRef =
@@ -10268,9 +10270,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session,
         window,
         share: share,
-        requestedSessionId: requestedSessionId?.isEmpty == true
-            ? null
-            : requestedSessionId,
+        requestedSessionId: requestedSessionId?.isNotEmpty == true
+            ? requestedSessionId
+            : requestedSessionRef == null &&
+                  window.nativeAcpPreviousBridgeIds.isNotEmpty
+            ? window.nativeAcpSessionId
+            : null,
         requestedSessionRef: requestedSessionRef,
       ),
     );
@@ -11833,6 +11838,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _pendingInitialNativeAcpBridgeId != null) {
       return;
     }
+    _pendingNativeTargetFromNotification = false;
     final pendingTarget = _pendingNativeAcpOpenTarget;
     if (pendingTarget != null &&
         pendingTarget.requestGeneration == _nativeAcpWindowRequestGeneration &&

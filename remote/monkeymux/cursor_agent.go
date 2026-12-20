@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,8 +18,8 @@ const cursorAgentAcpProviderID = "builtin:cursor-agent-acp"
 
 var errCursorAgentKeychainLocked = errors.New("Cursor Agent login keychain is locked")
 var acpRuntimeGOOS = runtime.GOOS
-var cursorAgentKeychainProbe = func() int {
-	command := exec.Command(
+var cursorAgentKeychainProbe = func(ctx context.Context) int {
+	command := exec.CommandContext(ctx,
 		"/usr/bin/security",
 		"find-generic-password",
 		"-a", "cursor-user",
@@ -35,7 +36,7 @@ var cursorAgentKeychainProbe = func() int {
 	return 0
 }
 
-func cursorAgentAcpPreflight() error {
+func cursorAgentAcpPreflight(ctx context.Context) error {
 	if acpRuntimeGOOS != "darwin" ||
 		strings.TrimSpace(os.Getenv("CURSOR_API_KEY")) != "" ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("AGENT_CLI_CREDENTIAL_STORE")), "file") {
@@ -43,10 +44,10 @@ func cursorAgentAcpPreflight() error {
 	}
 	// macOS `security` status 36 is the same lock state Cursor Agent reports.
 	// Output is discarded by exec.Cmd; only this fixed numeric status is used.
-	if cursorAgentKeychainProbe() == 36 {
+	if cursorAgentKeychainProbe(ctx) == 36 {
 		return &acpProviderPreflightError{err: errCursorAgentKeychainLocked}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func cursorAgentAuthCommand(args []string) {

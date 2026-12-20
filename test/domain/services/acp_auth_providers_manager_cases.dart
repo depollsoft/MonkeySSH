@@ -813,6 +813,45 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         expect(manager.state.byKeyValue(key.value)!.warning, isNull);
       });
 
+      test('a fresh helper adapter receives settings before loading the saved chat', () async {
+        await store.save(1, _agentId, _gateway);
+        final connector = _Agent(authStatus: false).connector();
+        final manager = build(connector);
+        final key = AcpSessionKey.of(
+          hostId: 1,
+          providerId: _agentId,
+          bridgeId: 'new',
+          acpSessionId: 'existing',
+        );
+        manager.adoptRestoredBridge(key, previousBridgeIds: ['old']);
+        final result = await manager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+          knownRemoteBridge: MonkeyMuxAcpBridgeMetadata(
+            id: key.bridgeId,
+            provider: 'Copilot CLI',
+            providerId: _agentId,
+            commandHash: 'hash',
+            state: MonkeyMuxAcpProviderState.running,
+            openSessionIds: {key.acpSessionId},
+            clientCount: 0,
+            pendingRequestCount: 0,
+            inFlightTurnCount: 0,
+            lastActivity: DateTime(2026),
+            startedAt: DateTime(2026),
+            nextSequence: 0,
+          ),
+        );
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(
+          connector.transports[key.bridgeId]!.methods,
+          containsAllInOrder(['initialize', 'providers/set', 'session/load']),
+        );
+      });
+
       test('saved settings are not sent without the capability', () async {
         await store.save(1, _agentId, _gateway);
         final agent = _Agent(providers: false);

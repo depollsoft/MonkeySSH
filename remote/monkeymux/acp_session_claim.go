@@ -63,6 +63,12 @@ func acpSessionLockPath(providerID string, sessionID string) (string, error) {
 // are started by more than one process: each MonkeyMux server, and
 // `monkeymux acp start` where there is none.
 func lockAcpSessionStart(ctx context.Context, providerID string, sessionID string) (func(), error) {
+	return acquireAcpSessionStart(ctx, providerID, sessionID, true)
+}
+
+// Cold recovery skips contention so one busy chat cannot consume the
+// startup budget of the remaining windows.
+func acquireAcpSessionStart(ctx context.Context, providerID, sessionID string, wait bool) (func(), error) {
 	path, err := acpSessionLockPath(providerID, sessionID)
 	if err != nil {
 		return nil, err
@@ -72,6 +78,9 @@ func lockAcpSessionStart(ctx context.Context, providerID string, sessionID strin
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if ctx.Err() != nil {
+			return nil, errAcpSessionStartBusy
+		}
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return nil, err
@@ -98,6 +107,9 @@ func lockAcpSessionStart(ctx context.Context, providerID string, sessionID strin
 			continue
 		}
 		_ = file.Close()
+		if !wait {
+			return nil, errAcpSessionStartBusy
+		}
 		select {
 		case <-ctx.Done():
 			return nil, errAcpSessionStartBusy

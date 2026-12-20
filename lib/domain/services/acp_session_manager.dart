@@ -1120,14 +1120,19 @@ class AcpSessionManager {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
+    // A cold app can discover a restored process before it has a controller
+    // for the lock handler to detach. Guard both lookup and history loading.
+    final recoveredWindow = _recentBridgeMoves.containsKey(key.value);
     bool cancelled() =>
-        (background?.userInitiated == true ||
-            (selectOnSuccess && stillWanted != null)) &&
-        (_appLocked || !(stillWanted?.call() ?? true));
+        (recoveredWindow && _appLocked) ||
+        ((background?.userInitiated == true ||
+                (selectOnSuccess && stillWanted != null)) &&
+            (_appLocked || !(stillWanted?.call() ?? true)));
     if (cancelled()) {
       return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
     }
-    final foregroundCancelled = selectOnSuccess && stillWanted != null
+    final foregroundCancelled =
+        selectOnSuccess && (stillWanted != null || recoveredWindow)
         ? cancelled
         : null;
     // The caller looked the bridge up before this call: once anything has
@@ -1556,11 +1561,16 @@ class AcpSessionManager {
         return _Continue(pending);
       }
 
-      // Another device held the input. Open afresh like any device joining
-      // a live bridge: its pending requests replay to the new attachment,
-      // and the history the frozen view is missing reloads. The frozen view
-      // stays until the new attach is ready, and comes back if it fails or
-      // finds the input still held.
+      // Only configure a newly started adapter with no previous client or
+      // traffic. An existing writer may already have applied its settings.
+      final freshAdapter =
+          recoveredWindow &&
+          liveBridge.providerId == providerId &&
+          liveBridge.sessionId == null &&
+          liveBridge.reportsSession(acpSessionId) &&
+          liveBridge.nextSequence == 0 &&
+          liveBridge.clientCount == 0 &&
+          liveBridge.writer == null;
       return _Continue(
         _attachAndOpen(
           hostId: hostId,
@@ -1575,13 +1585,14 @@ class AcpSessionManager {
               : permissionPolicy,
           workspace: reconnectWorkspace,
           liveBridge: liveBridge,
-          cancelled: restored
-              ? () => _appLocked || (foregroundCancelled?.call() ?? false)
+          cancelled: recoveredWindow || restored
+              ? cancelled
               : foregroundCancelled,
           selectOnSuccess: selectOnSuccess,
           takeOver: takeOver,
           replacing: heldElsewhere || restored ? existing : null,
-          loadStoredSession: restored,
+          loadStoredSession: restored || freshAdapter,
+          freshHelperAdapter: freshAdapter,
           onSessionPublished: onSessionPublished,
           background: background,
         ),
@@ -2959,7 +2970,7 @@ class AcpSessionManager {
     try {
       await _recentSessions.moveToBridge(key, previous);
     } on Object catch (error) {
-      unawaited(_recentBridgeMoves.remove(key.value));
+      // A storage failure must not remove the lock guard for this process.
       _diagnostics.warning(
         'acp.manager',
         'recent_move_failed',
@@ -4571,6 +4582,7 @@ class AcpSessionManager {
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     bool selectOnSuccess = true,
     bool startedBridge = false,
+    bool freshHelperAdapter = false,
     DateTime? bridgeStartedAt,
     bool takeOver = false,
     _SessionController? replacing,
@@ -4609,8 +4621,9 @@ class AcpSessionManager {
           ),
           clock: _clock,
           diagnostics: _diagnostics,
-          // Only a process this launch started lacks the saved settings.
-          afterFreshInitialize: startedBridge
+          // A fresh helper-owned bridge needs settings too, but must not
+          // be stopped as an orphan if this device's attach fails.
+          afterFreshInitialize: startedBridge || freshHelperAdapter
               ? _savedModelProviderApplier(hostId, launch.providerId)
               : null,
         );
@@ -4733,8 +4746,18 @@ class AcpSessionManager {
           !identical(_controllers[value], controller)) {
         return null;
       }
-      if (restoring) await replacing.disposeLocal(permanent: false);
-      controller._commitPublishedState();
+      if (restoring) {
+        // The writer declined the attach before any history arrived. Keep
+        // the detached transcript and update only who holds the new bridge.
+        replacing._state = replacing.state.copyWith(
+          transportState: controller.state.transportState,
+        );
+        replacing._commitPublishedState();
+        _controllers[value] = replacing;
+        await controller.disposeLocal(permanent: false);
+      } else {
+        controller._commitPublishedState();
+      }
       if (keepsSelection(value)) {
         _select(value);
       } else {

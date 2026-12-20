@@ -66,7 +66,9 @@ with helper 0.1.331, it also restarts built-in native chat providers in their
 saved directories. MonkeySSH loads each saved conversation on its new bridge
 when it attaches. Custom providers, Hermes and OpenClaw chats
 whose launch profile cannot be verified, chats without a confirmed session ID
-and providers that cannot start are skipped. Try opening those chats from Recents.
+and providers that cannot start are skipped. Agent launches with orchestrator
+argument or environment overrides also stay out of recovery because they may
+use a different session store. Try opening those chats from Recents.
 Old checkpoints lack native chat identities. Other programs come back as
 shells. Running processes and scrollback do not survive a reboot.
 

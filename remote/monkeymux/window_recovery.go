@@ -80,6 +80,9 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 			OrchestratorMcpDisabled: w.orchestratorMcpDisabled,
 		}
 		if w.nativeAcpBridgeID != "" {
+			if w.nativeAcpStoreUnverified {
+				continue
+			}
 			window.NativeAcpBridgeID = w.nativeAcpBridgeID
 			window.NativeAcpPreviousBridgeIDs = w.nativeAcpPreviousBridgeIDs
 			window.NativeAcpProviderID = w.nativeAcpProviderID
@@ -145,7 +148,7 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 		return nil, err
 	}
 	tool := nativeAgentToolForProvider(state.NativeAcpProviderID)
-	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(tool, false, nil, nil, func(name string) (string, error) {
+	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(ctx, tool, false, nil, nil, func(name string) (string, error) {
 		path, err := orchestratorLookPath(name)
 		if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
 			return path, err
@@ -165,7 +168,7 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	}
 	// Use the same cross-process lock as a normal start, but never join or
 	// stop another workspace's bridge. A busy or stopping owner keeps it.
-	release, err := lockAcpSessionStart(ctx, providerID, state.NativeAcpSessionID)
+	release, err := acquireAcpSessionStart(ctx, providerID, state.NativeAcpSessionID, false)
 	if err != nil {
 		return nil, err
 	}

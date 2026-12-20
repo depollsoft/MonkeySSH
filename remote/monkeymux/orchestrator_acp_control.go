@@ -1471,10 +1471,11 @@ func resolveOrchestratorBuiltinAcpLaunch(
 	extraArgs []string,
 	env map[string]string,
 ) (tool, providerID, label, command string, warnings []string, err error) {
-	return resolveBuiltinAcpLaunch(rawAgent, yolo, extraArgs, env, orchestratorLookPath)
+	return resolveBuiltinAcpLaunch(context.Background(), rawAgent, yolo, extraArgs, env, orchestratorLookPath)
 }
 
 func resolveBuiltinAcpLaunch(
+	ctx context.Context,
 	rawAgent string, yolo bool, extraArgs []string, env map[string]string,
 	lookPath func(string) (string, error),
 ) (tool, providerID, label, command string, warnings []string, err error) {
@@ -1501,7 +1502,7 @@ func resolveBuiltinAcpLaunch(
 		}
 	}
 	if desc, ok := agentRegistry[tool]; ok && desc.acpPreflight != nil {
-		if preErr := desc.acpPreflight(); preErr != nil {
+		if preErr := desc.acpPreflight(ctx); preErr != nil {
 			return "", "", "", "", nil, preErr
 		}
 	}

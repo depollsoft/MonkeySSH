@@ -63,6 +63,7 @@ func TestWindowRecoveryRejectsIncompleteOrCustomChats(t *testing.T) {
 	s.windows = []*muxWindow{
 		{id: "@1", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: provider},
 		{id: "@2", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: "custom:codex-acp", nativeAcpSessionID: "session"},
+		{id: "@3", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: provider, nativeAcpSessionID: "session", nativeAcpStoreUnverified: true},
 	}
 	if saved := s.recoveryWindowsLocked(); len(saved) != 0 {
 		t.Fatalf("unexpected fallback windows: %+v", saved)

@@ -1409,12 +1409,12 @@ func (e *acpProviderPreflightError) Unwrap() error {
 	return e.err
 }
 
-func validateAcpProviderEnvironment(providerID string) error {
+func validateAcpProviderEnvironment(ctx context.Context, providerID string) error {
 	descriptor, ok := agentDescriptorForProvider(providerID)
 	if !ok || descriptor.acpPreflight == nil {
 		return nil
 	}
-	return descriptor.acpPreflight()
+	return descriptor.acpPreflight(ctx)
 }
 
 // newAcpProviderCommand uses ordinary pipes to preserve NDJSON framing.
@@ -1429,11 +1429,15 @@ func newAcpBridge(
 	command string,
 	cwd string,
 ) (*acpBridge, error) {
+	return newAcpBridgeContext(context.Background(), id, providerID, provider, command, cwd)
+}
+
+func newAcpBridgeContext(ctx context.Context, id, providerID, provider, command, cwd string) (*acpBridge, error) {
 	expandedCwd, err := expandHomePath(cwd)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateAcpProviderEnvironment(providerID); err != nil {
+	if err := validateAcpProviderEnvironment(ctx, providerID); err != nil {
 		return nil, err
 	}
 	cmd := newAcpProviderCommand(command)

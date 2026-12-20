@@ -262,7 +262,10 @@ func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
 	}
 	bridge.stop()
 	<-bridge.servedDone
-	var restore = &serverRestore{Recovery: true}
+	originalArgs := nativeAcpWindowArguments
+	t.Cleanup(func() { nativeAcpWindowArguments = originalArgs })
+	nativeAcpWindowArguments = func(string) ([]string, error) { return []string{"/bin/sleep", "60"}, nil }
+	restore := &serverRestore{Recovery: true}
 	for _, id := range []string{"a", "b", "c"} {
 		release, err := lockAcpSessionStart(context.Background(), provider, id)
 		if err != nil {
@@ -272,7 +275,8 @@ func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
 		state.NativeAcpSessionID = id
 		restore.Windows = append(restore.Windows, state)
 	}
-	restore.Windows = append(restore.Windows, restoreWindowState{Name: "terminal", ID: "@7", Cwd: dir})
+	state.NativeAcpSessionID = "free"
+	restore.Windows = append(restore.Windows, state, restoreWindowState{Name: "terminal", ID: "@7", Cwd: dir})
 	start := time.Now()
 	if err := server.restoreOrCreateInitialWindow(restore, createWindowOptions{}); err != nil {
 		t.Fatal(err)
@@ -282,7 +286,7 @@ func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
 	}
 	server.mu.Lock()
 	defer server.mu.Unlock()
-	if len(server.windows) != 1 || server.windows[0].id != "@7" {
-		t.Fatal("missing healthy shell")
+	if len(server.windows) != 2 || server.windows[0].nativeAcpSessionID != "free" || server.windows[1].id != "@7" {
+		t.Fatal("busy chats prevented a later chat or shell from opening")
 	}
 }

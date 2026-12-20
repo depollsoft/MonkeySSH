@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -41,7 +42,7 @@ type agentDescriptor struct {
 	sessions     *agentSessionSpec
 	titles       *agentTitleSpec
 	lifecycle    *agentLifecycleSpec
-	acpPreflight func() error
+	acpPreflight func(context.Context) error
 	// wheelProfile governs wheel acceleration for a TUI that ramps scroll
 	// speed itself. It is keyed on the agent only because that is how the
 	// window learns which TUI it runs.
