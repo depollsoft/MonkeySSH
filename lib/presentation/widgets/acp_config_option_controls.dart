@@ -6,6 +6,8 @@ import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/services/acp_session_manager.dart';
+import '../models/acp_provider_chat_adapter.dart';
+import '../models/acp_select_choice_groups.dart';
 
 /// Sets a generic session configuration option by id.
 typedef AcpConfigOptionSetter = Future<void> Function(
@@ -322,7 +324,10 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
           id: option.id,
           name: option.name,
           currentValue: option.currentValue,
-          values: _flattenSelectValues(option),
+          choices: acpSelectConfigChoices(
+            option,
+            inferModelGroups: _categoryOf(option) == 'model',
+          ),
           onSelected: (value) => widget.onSetConfigOption(option.id, value),
         );
       case AcpBooleanConfigOption():
@@ -338,43 +343,20 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
     }
   }
 
-  List<(String value, String label, String? description)> _flattenSelectValues(
-    AcpSelectConfigOption option,
-  ) {
-    final values = <(String, String, String?)>[
-      for (final value in option.options)
-        (
-          value.value,
-          value.name.isEmpty ? value.value : value.name,
-          value.description,
-        ),
-    ];
-    for (final group in option.groups) {
-      for (final value in group.options) {
-        values.add((
-          value.value,
-          '${group.name} · ${value.name.isEmpty ? value.value : value.name}',
-          value.description,
-        ));
-      }
-    }
-    return values;
-  }
-
   Widget _buildSelect({
     required String id,
     required String name,
     required String currentValue,
-    required List<(String value, String label, String? description)> values,
+    required List<AcpQuickChoice> choices,
     required Future<void> Function(String value) onSelected,
   }) {
     final theme = Theme.of(context);
     final pending = _pending.contains(id);
     final error = _errors[id];
-    final current = values
-        .where((entry) => entry.$1 == currentValue)
-        .map((entry) => entry.$2)
+    final current = choices
+        .where((choice) => choice.value == currentValue)
         .firstOrNull;
+    final showGroupLine = current?.group != null && current!.group!.isNotEmpty;
     return ListTile(
       enabled: widget.enabled && !pending,
       contentPadding: _tilePadding,
@@ -383,7 +365,14 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(current ?? currentValue),
+          Text(current?.label ?? currentValue),
+          if (showGroupLine)
+            Text(
+              current.group!,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
           if (widget.deferredOptionIds.contains(id))
             Text(
               'Applies after the current turn',
@@ -412,7 +401,7 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
               final chosen = await _pickValue(
                 title: name,
                 currentValue: currentValue,
-                values: values,
+                choices: choices,
               );
               if (!mounted) {
                 return;
@@ -469,9 +458,13 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
     id: '__mode__',
     name: 'Mode',
     currentValue: state.currentModeId,
-    values: [
+    choices: [
       for (final mode in state.availableModes)
-        (mode.id, mode.name.isEmpty ? mode.id : mode.name, mode.description),
+        AcpQuickChoice(
+          value: mode.id,
+          label: mode.name.isEmpty ? mode.id : mode.name,
+          description: mode.description,
+        ),
     ],
     onSelected: (value) => widget.onSetMode!(value),
   );
@@ -480,53 +473,183 @@ class _AcpConfigOptionControlsState extends State<AcpConfigOptionControls> {
     id: '__model__',
     name: 'Model',
     currentValue: state.currentModelId,
-    values: [
-      for (final model in state.availableModels)
-        (
-          model.id,
-          model.name.isEmpty ? model.id : model.name,
-          model.description,
-        ),
-    ],
+    choices: acpLegacyModelChoices(state),
     onSelected: (value) => widget.onSetModel!(value),
   );
 
   Future<String?> _pickValue({
     required String title,
     required String currentValue,
-    required List<(String value, String label, String? description)> values,
+    required List<AcpQuickChoice> choices,
   }) => showModalBottomSheet<String>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
     showDragHandle: true,
-    builder: (context) => SafeArea(
+    builder: (context) => _AcpSelectOptionPickerSheet(
+      title: title,
+      currentValue: currentValue,
+      choices: choices,
+    ),
+  );
+}
+
+class _AcpSelectOptionPickerSheet extends StatefulWidget {
+  const _AcpSelectOptionPickerSheet({
+    required this.title,
+    required this.currentValue,
+    required this.choices,
+  });
+
+  final String title;
+  final String currentValue;
+  final List<AcpQuickChoice> choices;
+
+  @override
+  State<_AcpSelectOptionPickerSheet> createState() =>
+      _AcpSelectOptionPickerSheetState();
+}
+
+class _AcpSelectOptionPickerSheetState
+    extends State<_AcpSelectOptionPickerSheet> {
+  String? _openGroup;
+
+  Widget _buildRadioTile(
+    AcpQuickChoice choice, {
+    bool inGroup = false,
+    bool indented = false,
+  }) {
+    final description = choice.description?.trim();
+    return RadioListTile<String>(
+      value: choice.value,
+      contentPadding: indented
+          ? const EdgeInsetsDirectional.only(
+              start: FluttyTheme.spacingLg,
+              end: FluttyTheme.spacingMd,
+            )
+          : null,
+      title: Text(inGroup ? choice.name ?? choice.label : choice.label),
+      subtitle: description == null || description.isEmpty
+          ? null
+          : Text(description),
+    );
+  }
+
+  Widget _buildGroupHeader(
+    String name,
+    ThemeData theme, {
+    required bool firstSection,
+  }) => Semantics(
+    header: true,
+    child: Padding(
+      padding: EdgeInsets.fromLTRB(
+        FluttyTheme.spacingMd,
+        firstSection ? FluttyTheme.spacingXs : FluttyTheme.spacingMd,
+        FluttyTheme.spacingMd,
+        FluttyTheme.spacingXs,
+      ),
+      child: Text(
+        name,
+        style: theme.textTheme.labelMedium?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final sections = groupAcpChoices(widget.choices);
+    final openGroup =
+        _openGroup ??
+        widget.choices
+            .where((choice) => choice.value == widget.currentValue)
+            .firstOrNull
+            ?.group
+            ?.trim();
+    return SafeArea(
       top: false,
       child: SingleChildScrollView(
         child: RadioGroup<String>(
-          groupValue: currentValue,
+          groupValue: widget.currentValue,
           onChanged: (value) => Navigator.of(context).pop(value),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Padding(
-                padding: const EdgeInsets.all(FluttyTheme.spacingMd),
-                child: Text(
-                  title,
-                  style: Theme.of(context).textTheme.titleMedium,
+                padding: const EdgeInsets.fromLTRB(
+                  FluttyTheme.spacingMd,
+                  FluttyTheme.spacingSm,
+                  FluttyTheme.spacingMd,
+                  FluttyTheme.spacingSm,
                 ),
+                child: Text(widget.title, style: theme.textTheme.titleMedium),
               ),
-              for (final entry in values)
-                RadioListTile<String>(
-                  value: entry.$1,
-                  title: Text(entry.$2),
-                  subtitle: entry.$3 == null ? null : Text(entry.$3!),
-                ),
+              for (final choice in sections.ungrouped) _buildRadioTile(choice),
+              if (sections.groups.isNotEmpty) ...[
+                if (sections.ungrouped.isNotEmpty)
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: scheme.outlineVariant,
+                  ),
+                if (sections.collapsible)
+                  for (final group in sections.groups) ...[
+                    ListTile(
+                      key: ValueKey<String>('acp-config-group-${group.name}'),
+                      leading: Icon(
+                        group.name == openGroup
+                            ? Icons.expand_more
+                            : Icons.chevron_right,
+                        size: 20,
+                      ),
+                      title: Text(
+                        group.name,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      trailing: Text(
+                        '${group.choices.length}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      onTap: () => setState(
+                        () => _openGroup = group.name == openGroup
+                            ? ''
+                            : group.name,
+                      ),
+                    ),
+                    if (group.name == openGroup)
+                      for (final choice in group.choices)
+                        _buildRadioTile(choice, inGroup: true, indented: true),
+                  ]
+                else
+                  for (final (index, group) in sections.groups.indexed) ...[
+                    if (index > 0)
+                      Divider(
+                        height: 1,
+                        thickness: 1,
+                        color: scheme.outlineVariant,
+                      ),
+                    _buildGroupHeader(
+                      group.name,
+                      theme,
+                      firstSection: index == 0 && sections.ungrouped.isEmpty,
+                    ),
+                    for (final choice in group.choices)
+                      _buildRadioTile(choice, inGroup: true),
+                  ],
+              ],
             ],
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

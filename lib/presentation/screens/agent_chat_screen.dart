@@ -79,6 +79,7 @@ import '../models/acp_ongoing_activity.dart';
 import '../models/acp_provider_chat_adapter.dart';
 import '../models/acp_request_focus.dart';
 import '../models/acp_resumable_sessions.dart';
+import '../models/acp_select_choice_groups.dart';
 import '../models/acp_subagent_presentation.dart';
 import '../models/acp_task_board.dart';
 import '../models/acp_timeline.dart' as ui;
@@ -6085,10 +6086,6 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
   /// The group the user opened in a sectioned menu, `''` once they closed
   /// every group, or `null` to show the current value's group.
   String? _openGroup;
-
-  /// Above this many grouped choices a menu lists the groups and opens one
-  /// at a time, so a chat that offers every agent's models stays short.
-  static const _sectionedAbove = 12;
   AcpComposerSelectorScope? _selectorScope;
 
   AcpQuickSelectorData get selector => widget.selector;
@@ -6147,6 +6144,31 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     }
   }
 
+  Widget _groupHeader(
+    String group,
+    ThemeData theme, {
+    required bool firstSection,
+  }) => TextFieldTapRegion(
+    child: Semantics(
+      header: true,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          TerminalMenuStyles.itemHorizontalPadding,
+          firstSection ? 2 : 10,
+          TerminalMenuStyles.itemHorizontalPadding,
+          4,
+        ),
+        child: Text(
+          group,
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    ),
+  );
+
   Widget _groupItem(
     String group,
     int count,
@@ -6158,7 +6180,14 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
       key: ValueKey<String>('acp-quick-selector-group-$group'),
       closeOnActivate: false,
       requestFocusOnHover: false,
-      style: itemStyle,
+      style: itemStyle.copyWith(
+        padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
+          EdgeInsets.symmetric(
+            horizontal: TerminalMenuStyles.itemHorizontalPadding,
+            vertical: 8,
+          ),
+        ),
+      ),
       leadingIcon: SizedBox(
         width: 24,
         child: Icon(open ? Icons.expand_more : Icons.chevron_right, size: 18),
@@ -6172,8 +6201,6 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
       onPressed: () => setState(() => _openGroup = open ? '' : group),
       child: Text(
         group,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
         style: theme.textTheme.bodyMedium?.copyWith(
           color: theme.colorScheme.onSurface,
           fontWeight: FontWeight.w600,
@@ -6194,10 +6221,10 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
       child: MenuItemButton(
         requestFocusOnHover: false,
         style: itemStyle.copyWith(
-          padding: WidgetStatePropertyAll<EdgeInsetsGeometry>(
+          padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
             EdgeInsets.symmetric(
               horizontal: TerminalMenuStyles.itemHorizontalPadding,
-              vertical: hasDescription ? 8 : 0,
+              vertical: 8,
             ),
           ),
         ),
@@ -6244,33 +6271,27 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     ];
     final hasScope = selector.hiddenChoices.isNotEmpty;
     final visibleChoices = _showAll ? allChoices : selector.choices;
-    final groups = <String, List<AcpQuickChoice>>{};
-    for (final choice in visibleChoices) {
-      if (choice.group case final group?) {
-        (groups[group] ??= <AcpQuickChoice>[]).add(choice);
-      }
-    }
-    final sectioned =
-        groups.length > 1 &&
-        groups.values.fold(0, (sum, group) => sum + group.length) >
-            _sectionedAbove;
+    final sections = groupAcpChoices(visibleChoices);
     final openGroup =
         _openGroup ??
         visibleChoices
             .where((choice) => choice.value == selector.currentValue)
             .firstOrNull
-            ?.group;
+            ?.group
+            ?.trim();
     final overlayContext = Overlay.maybeOf(context)?.context;
     final mediaQuery =
         (overlayContext != null ? MediaQuery.maybeOf(overlayContext) : null) ??
         MediaQuery.of(context);
+    final availableWidth =
+        mediaQuery.size.width -
+        mediaQuery.padding.horizontal -
+        TerminalMenuStyles.screenMargin * 2;
     final maxMenuWidth = math.max<double>(
-      210,
-      math.min<double>(
-        320,
-        mediaQuery.size.width - TerminalMenuStyles.screenMargin * 2,
-      ),
+      0,
+      math.min<double>(360, availableWidth),
     );
+    final minMenuWidth = math.min<double>(210, maxMenuWidth);
     final reservedPadding = EdgeInsets.fromLTRB(
       TerminalMenuStyles.screenMargin + mediaQuery.padding.left,
       TerminalMenuStyles.screenMargin + mediaQuery.padding.top,
@@ -6287,6 +6308,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
       child: MenuAnchor(
         controller: _menuController,
         childFocusNode: TerminalMenuStyles.anchorFocusNode,
+        crossAxisUnconstrained: false,
         animated: true,
         onOpen: _handleMenuOpen,
         onClose: _handleMenuClose,
@@ -6294,7 +6316,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
         reservedPadding: reservedPadding,
         style: TerminalMenuStyles.menuStyle(
           context,
-          minimumSize: const Size(210, 0),
+          minimumSize: Size(minMenuWidth, 0),
           maximumSize: Size(maxMenuWidth, double.infinity),
         ).copyWith(alignment: AlignmentDirectional.bottomStart),
         menuChildren: <Widget>[
@@ -6333,23 +6355,41 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                 ),
               ),
             ),
-          for (final choice in visibleChoices)
-            if (!sectioned || choice.group == null)
-              _choiceItem(choice, theme, itemStyle),
-          if (sectioned)
-            for (final MapEntry(key: group, value: choices)
-                in groups.entries) ...[
-              _groupItem(
-                group,
-                choices.length,
-                theme,
-                itemStyle,
-                open: group == openGroup,
-              ),
-              if (group == openGroup)
-                for (final choice in choices)
+          for (final choice in sections.ungrouped)
+            _choiceItem(choice, theme, itemStyle),
+          if (sections.groups.isNotEmpty) ...[
+            if (sections.ungrouped.isNotEmpty)
+              Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+            if (sections.collapsible)
+              for (final group in sections.groups) ...[
+                _groupItem(
+                  group.name,
+                  group.choices.length,
+                  theme,
+                  itemStyle,
+                  open: group.name == openGroup,
+                ),
+                if (group.name == openGroup)
+                  for (final choice in group.choices)
+                    _choiceItem(choice, theme, itemStyle, inGroup: true),
+              ]
+            else
+              for (final (index, group) in sections.groups.indexed) ...[
+                if (index > 0)
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: scheme.outlineVariant,
+                  ),
+                _groupHeader(
+                  group.name,
+                  theme,
+                  firstSection: index == 0 && sections.ungrouped.isEmpty,
+                ),
+                for (final choice in group.choices)
                   _choiceItem(choice, theme, itemStyle, inGroup: true),
-            ],
+              ],
+          ],
           if (hasScope) ...[
             Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
             TextFieldTapRegion(
