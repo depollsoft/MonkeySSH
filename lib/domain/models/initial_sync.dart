@@ -17,6 +17,49 @@ enum InitialSyncMode {
   group,
 }
 
+// Discovery order, SQL row order and map order are not edits.
+List<int> _canonicalBytes(List<Object> values) {
+  Object? canonical(Object? value) => switch (value) {
+    SyncRecord record => canonical(record.toJson()),
+    Map<String, dynamic> map => SplayTreeMap<String, dynamic>.from(
+      map.map((key, item) => MapEntry(key, canonical(item))),
+    ),
+    List<Object?> list => list.map(canonical).toList(),
+    _ => value,
+  };
+  return utf8.encode(jsonEncode(canonical(values)));
+}
+
+/// Collects acknowledged replies for one comparison. Count every member
+/// but retain an identical record (including its version history) only once.
+class InitialSyncReplies {
+  // A full snapshot and another full revision can coexist during sampling.
+  int _remaining = 2 * SyncCipher.maxBytes;
+  final _seen = <Digest>{};
+
+  /// One entry per responding device, with redundant copies removed.
+  final members = <SyncLibrary>[];
+
+  /// Limit the aggregate before retaining decoded maps for another peer.
+  void add(SyncLibrary reply) {
+    final unique = <String, SyncRecord>{};
+    for (final entry in reply.entries) {
+      final bytes = _canonicalBytes([entry.key, entry.value]);
+      if (!_seen.add(sha256.convert(bytes))) continue;
+      _remaining -= bytes.length;
+      if (_remaining < 0) throw const PreviewSizeExceeded();
+      unique[entry.key] = entry.value;
+    }
+    members.add(unique);
+  }
+}
+
+/// The distinct versions received during a preview exceed the memory budget.
+class PreviewSizeExceeded implements Exception {
+  /// The group needs to converge or reduce its size before joining.
+  const PreviewSizeExceeded();
+}
+
 /// Counts and a fingerprint of the data reviewed before enrollment.
 /// No credentials, host names, commands or record values are retained here.
 class InitialSyncPreview {
@@ -27,7 +70,9 @@ class InitialSyncPreview {
     required SyncLibrary local,
     required SyncLibrary group,
     required this.respondingDevices,
-  }) : _revision = _fingerprint([code, rows, group]),
+  }) : _revision = sha256
+           .convert(_canonicalBytes([code, rows, group]))
+           .toString(),
        counts = List.unmodifiable([
          for (final kind in [
            'host',
@@ -54,21 +99,6 @@ class InitialSyncPreview {
         (entry) => entry.key.startsWith('$kind:') && entry.value.value != null,
       )
       .length;
-
-  // Discovery order, SQL row order and map order are not edits.
-  static String _fingerprint(List<Object> values) {
-    Object? canonical(Object? value) => switch (value) {
-      SyncRecord record => canonical(record.toJson()),
-      Map<String, dynamic> map => SplayTreeMap<String, dynamic>.from(
-        map.map((key, item) => MapEntry(key, canonical(item))),
-      ),
-      List<Object?> list => list.map(canonical).toList(),
-      _ => value,
-    };
-    return sha256
-        .convert(utf8.encode(jsonEncode(canonical(values))))
-        .toString();
-  }
 
   final String _revision;
 

@@ -170,13 +170,18 @@ class NearbySyncController extends ChangeNotifier {
       throw StateError('Pairing unavailable');
     }
     final generation = _generation;
-    final members = <SyncLibrary>[];
+    final replies = InitialSyncReplies();
     Object? failure;
     final reader = _networkFactory(
       group: NearbyGroup.preview(code),
       snapshot: () async => const {},
       accept: (library) async {
-        members.add(library);
+        if (failure != null) return;
+        try {
+          replies.add(library);
+        } on PreviewSizeExceeded catch (error) {
+          failure = error;
+        }
       },
       onReceipt: () {},
       onError: (error) => failure ??= error,
@@ -200,8 +205,8 @@ class NearbySyncController extends ChangeNotifier {
       if (!active()) throw StateError('Pairing interrupted');
       if (failure case final Exception problem) throw problem;
       if (failure != null) throw StateError('Preview failed');
-      if (members.isEmpty) throw const NoSyncMember();
-      return await apply(members, active);
+      if (replies.members.isEmpty) throw const NoSyncMember();
+      return await apply(replies.members, active);
     } finally {
       if (identical(_reader, reader)) cancelPreview();
     }

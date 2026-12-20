@@ -120,7 +120,10 @@ entry in Settings flags pending conflicts and sync problems.
 
 A sync library must fit in a 5 MiB encrypted frame. If it gets too large,
 save a recovery archive first, then remove unnecessary data. The limit
-includes deletion markers. If enough old markers accumulate, create a fresh
+includes deletion markers. A preview holds up to 10 MiB of distinct records
+and their revisions across all replies. When that limit is reached, sync
+the existing devices with each other before trying again.
+If enough old markers accumulate, create a fresh
 group after every device has caught up and you have saved a backup.
 
 ## Recovery and leaving

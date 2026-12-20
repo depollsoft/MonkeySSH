@@ -1754,6 +1754,76 @@ void main() {
     });
 
     test(
+      'group replacement skips one binding to keep two hosts and their drafts',
+      () async {
+        final group = await b.db
+            .into(b.db.groups)
+            .insert(GroupsCompanion.insert(name: 'same'));
+        final originalGroup = await b.db.select(b.db.groups).getSingle();
+        await a.db.into(a.db.groups).insert(originalGroup.toCompanion(false));
+        final drafts = <int, String>{};
+        final settings = SettingsService(a.db);
+        for (final name in ['one', 'two', 'three']) {
+          final host = await b.add(name);
+          await b.hosts.updateFields(
+            host,
+            HostsCompanion(groupId: Value(group)),
+          );
+          await a.hosts.insert(
+            (await b.hosts.getById(host))!.toCompanion(false),
+          );
+          if (name == 'one') continue;
+          final draft =
+              '${SettingKeys.acpComposerDraftHostPrefixes(host).first}"test"]';
+          drafts[host] = draft;
+          await settings.setString(draft, 'unsent');
+        }
+        final remote = await b.snapshot();
+        final first = remote.entries.singleWhere(
+          (entry) => entry.value.value?['label'] == 'one',
+        );
+        final members = [
+          {
+            ...remote,
+            'group:copy': remote[first.value.value!['groupId']]!,
+            first.key: SyncRecord(first.value.version, {
+              ...first.value.value!,
+              'groupId': 'group:copy',
+            }),
+          },
+        ];
+        final preview = await review(members);
+        expect(preview.common, 3);
+        expect(preview.localOnly, 1);
+        await join(preview, members, InitialSyncMode.group);
+        for (final entry in drafts.entries) {
+          expect((await a.hosts.getById(entry.key))!.groupId, group);
+          expect(await settings.getString(entry.value), 'unsent');
+        }
+      },
+    );
+
+    test('preview counts all peers and caps distinct record revisions', () {
+      final replies = InitialSyncReplies();
+      final large = 'x' * (SyncCipher.maxBytes ~/ 4);
+      SyncLibrary revision(int n) => {
+        'snippet:common': SyncRecord({'device': n}, {'command': large}),
+      };
+      for (var i = 0; i < 32; i++) {
+        replies.add(revision(1));
+      }
+      expect(replies.members, hasLength(32));
+      expect(replies.members.expand((member) => member.values), hasLength(1));
+      for (var n = 2; n < 8; n++) {
+        replies.add(revision(n));
+      }
+      expect(
+        () => replies.add(revision(8)),
+        throwsA(isA<PreviewSizeExceeded>()),
+      );
+    });
+
+    test(
       'local snippet usage does not invalidate the reviewed library',
       () async {
         await a.db

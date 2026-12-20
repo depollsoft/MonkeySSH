@@ -653,8 +653,10 @@ class NearbySyncRepository {
     // it on the first pass. Only branch when a record has interchangeable
     // candidates and its choice would also bind a dependency.
     final capacity = candidates.map((key, ids) => MapEntry(key, ids.length));
+    final localCounts = <String, int>{};
     var possible = 0;
     for (final key in keys.values) {
+      localCounts[key] = (localCounts[key] ?? 0) + 1;
       if ((capacity[key] ?? 0) > 0) {
         possible++;
         capacity[key] = capacity[key]! - 1;
@@ -696,8 +698,13 @@ class NearbySyncRepository {
           if (--remaining < 0) throw const AmbiguousSyncMatches();
           if (!bind(ref, id)) continue;
           if (skip-- > 0) continue;
-          if (proposed.length > 1 &&
-              options.length > (offsets[index] ?? 0) + 1) {
+          // Even a single candidate can force a shared folder to the
+          // wrong copy. Try skipping this referrer as well as trying each
+          // alternative, but only if a dependency is actually ambiguous.
+          if (proposed.keys.skip(1).any((target) {
+            final key = keys[target]!;
+            return candidates[key]!.length > 1 || localCounts[key]! > 1;
+          })) {
             retry = index;
           }
           matches.addAll(proposed);
@@ -707,10 +714,18 @@ class NearbySyncRepository {
           break;
         }
       }
-      if (matches.length > best.length) best = matches;
+      // Preserve host identity first because a replacement also removes
+      // the associated local chat and drafts.
+      int hostCount(Map<String, String> plan) =>
+          plan.keys.where((ref) => ref.startsWith('host:')).length;
+      final hostsKept = hostCount(matches).compareTo(hostCount(best));
+      if (hostsKept > 0 || (hostsKept == 0 && matches.length > best.length)) {
+        best = matches;
+      }
       if (best.length == possible || retry == null) return best;
       // Rewind the most recent decision with another possible assignment.
       // Rebuild the suffix so no binding from the previous branch survives.
+      remaining -= refs.length + candidates.length;
       final branch = retry;
       offsets.removeWhere((index, _) => index > branch);
       offsets[branch] = (offsets[branch] ?? 0) + 1;

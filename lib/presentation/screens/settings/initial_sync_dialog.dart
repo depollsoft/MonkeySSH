@@ -102,6 +102,7 @@ class _InitialSyncDialogState extends State<InitialSyncDialog> {
         SyncRouteInUse() => 'Disconnect sessions that would be removed or rerouted and try again.',
         SyncForwardingEnabled() =>
           'Turn off agent forwarding for the affected hosts and try again.',
+        PreviewSizeExceeded() => 'The combined preview exceeds 10 MiB. Sync the existing devices with each other first, then try again.',
         SyncSizeLimitExceeded() => 'This library exceeds the 5 MiB sync limit. Back up your data and reduce the library size before joining.',
         SyncSchemaMismatch() =>
           'Update MonkeySSH on both devices and try again.',
