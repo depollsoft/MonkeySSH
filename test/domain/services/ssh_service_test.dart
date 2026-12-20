@@ -10955,6 +10955,330 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       },
     );
 
+    test('connect prompts to replace a changed trusted host key when dartssh2 '
+        'aborts auth with SSHHostkeyError', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final knownHostsRepository = KnownHostsRepository(db);
+      final originalHostKey = VerifiedHostKey(
+        hostname: 'replace-abort-success.example.com',
+        port: 22,
+        keyType: 'ssh-ed25519',
+        hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
+      );
+      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+      final changedHostKey = VerifiedHostKey(
+        hostname: originalHostKey.hostname,
+        port: originalHostKey.port,
+        keyType: 'ssh-ed25519',
+        hostKeyBytes: changedHostKeyBytes,
+      );
+      await knownHostsRepository.upsertTrustedHost(
+        hostname: originalHostKey.hostname,
+        port: originalHostKey.port,
+        keyType: originalHostKey.trustedKeyType,
+        fingerprint: originalHostKey.fingerprint,
+        encodedHostKey: originalHostKey.encodedHostKey,
+        resetFirstSeen: true,
+      );
+      final sockets = [
+        _FakeHostKeySocket(changedHostKeyBytes),
+        _FakeHostKeySocket(changedHostKeyBytes),
+      ];
+      final firstClient = MockSshClient();
+      final retryClient = MockSshClient();
+      var socketIndex = 0;
+      var clientIndex = 0;
+      var promptCount = 0;
+
+      when(firstClient.close).thenAnswer((_) async {});
+      when(retryClient.close).thenAnswer((_) async {});
+
+      final service = SshService(
+        knownHostsRepository: knownHostsRepository,
+        hostKeyPromptHandler: (request) async {
+          promptCount++;
+          expect(request.isReplacement, isTrue);
+          expect(request.existingKnownHost, isNotNull);
+          return HostKeyTrustDecision.replace;
+        },
+        socketConnector: (host, port, {timeout}) async =>
+            sockets[socketIndex++],
+        clientFactory:
+            (
+              socket, {
+              required username,
+              onVerifyHostKey,
+              onPasswordRequest,
+              onUserInfoRequest,
+              identities,
+              keepAliveInterval,
+            }) {
+              final client = clientIndex == 0 ? firstClient : retryClient;
+              clientIndex++;
+              when(() => client.authenticated).thenAnswer((_) async {
+                final bytes = await (socket as HostKeySource).hostKeyBytes;
+                final trusted = await onVerifyHostKey!(
+                  'ssh-ed25519',
+                  _hostKeyCallbackFingerprint(bytes),
+                );
+                if (!trusted) {
+                  return Future<void>.error(
+                    SSHAuthAbortError(
+                      'Connection closed before authentication',
+                      SSHHostkeyError('Hostkey verification failed'),
+                    ),
+                  );
+                }
+              });
+              return client;
+            },
+      );
+
+      const config = SshConnectionConfig(
+        hostname: 'replace-abort-success.example.com',
+        port: 22,
+        username: 'tester',
+      );
+
+      final result = await service.connect(config);
+
+      expect(result.success, isTrue);
+      expect(socketIndex, 2);
+      expect(clientIndex, 2);
+      expect(promptCount, 1);
+      final storedHost = await knownHostsRepository.getByHost(
+        'replace-abort-success.example.com',
+        22,
+      );
+      expect(storedHost, isNotNull);
+      expect(storedHost!.hostKey, changedHostKey.encodedHostKey);
+      expect(storedHost.fingerprint, changedHostKey.fingerprint);
+    });
+
+    test('connect prompts and rejects a changed trusted host key when dartssh2 '
+        'aborts auth with SSHHostkeyError', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final knownHostsRepository = KnownHostsRepository(db);
+      final originalHostKey = VerifiedHostKey(
+        hostname: 'replace-abort-reject.example.com',
+        port: 22,
+        keyType: 'ssh-ed25519',
+        hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
+      );
+      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+      await knownHostsRepository.upsertTrustedHost(
+        hostname: originalHostKey.hostname,
+        port: originalHostKey.port,
+        keyType: originalHostKey.trustedKeyType,
+        fingerprint: originalHostKey.fingerprint,
+        encodedHostKey: originalHostKey.encodedHostKey,
+        resetFirstSeen: true,
+      );
+      final socket = _FakeHostKeySocket(changedHostKeyBytes);
+      final client = MockSshClient();
+      var socketCount = 0;
+      var clientFactoryCalls = 0;
+      var promptCount = 0;
+
+      when(client.close).thenAnswer((_) async {});
+
+      final service = SshService(
+        knownHostsRepository: knownHostsRepository,
+        hostKeyPromptHandler: (request) async {
+          promptCount++;
+          expect(request.isReplacement, isTrue);
+          return HostKeyTrustDecision.reject;
+        },
+        socketConnector: (host, port, {timeout}) async {
+          socketCount++;
+          return socket;
+        },
+        clientFactory:
+            (
+              socket, {
+              required username,
+              onVerifyHostKey,
+              onPasswordRequest,
+              onUserInfoRequest,
+              identities,
+              keepAliveInterval,
+            }) {
+              clientFactoryCalls++;
+              when(() => client.authenticated).thenAnswer((_) async {
+                final bytes = await (socket as HostKeySource).hostKeyBytes;
+                final trusted = await onVerifyHostKey!(
+                  'ssh-ed25519',
+                  _hostKeyCallbackFingerprint(bytes),
+                );
+                if (!trusted) {
+                  return Future<void>.error(
+                    SSHAuthAbortError(
+                      'Connection closed before authentication',
+                      SSHHostkeyError('Hostkey verification failed'),
+                    ),
+                  );
+                }
+              });
+              return client;
+            },
+      );
+
+      const config = SshConnectionConfig(
+        hostname: 'replace-abort-reject.example.com',
+        port: 22,
+        username: 'tester',
+      );
+
+      final result = await service.connect(config);
+
+      expect(result.success, isFalse);
+      expect(result.error, contains('changed'));
+      expect(socketCount, 1);
+      expect(clientFactoryCalls, 1);
+      expect(promptCount, 1);
+      final storedHost = await knownHostsRepository.getByHost(
+        'replace-abort-reject.example.com',
+        22,
+      );
+      expect(storedHost, isNotNull);
+      expect(storedHost!.hostKey, originalHostKey.encodedHostKey);
+    });
+
+    test('connect reports wrapped SSHHostkeyError without prompting when the '
+        'callback did not reject a trusted key', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final knownHostsRepository = KnownHostsRepository(db);
+      final originalHostKey = VerifiedHostKey(
+        hostname: 'signature-fail.example.com',
+        port: 22,
+        keyType: 'ssh-ed25519',
+        hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
+      );
+      await knownHostsRepository.upsertTrustedHost(
+        hostname: originalHostKey.hostname,
+        port: originalHostKey.port,
+        keyType: originalHostKey.trustedKeyType,
+        fingerprint: originalHostKey.fingerprint,
+        encodedHostKey: originalHostKey.encodedHostKey,
+        resetFirstSeen: true,
+      );
+      final socket = _FakeHostKeySocket(originalHostKey.hostKeyBytes);
+      final client = MockSshClient();
+      var promptCount = 0;
+
+      when(client.close).thenAnswer((_) async {});
+
+      final service = SshService(
+        knownHostsRepository: knownHostsRepository,
+        hostKeyPromptHandler: (_) async {
+          promptCount++;
+          return HostKeyTrustDecision.replace;
+        },
+        socketConnector: (host, port, {timeout}) async => socket,
+        clientFactory:
+            (
+              socket, {
+              required username,
+              onVerifyHostKey,
+              onPasswordRequest,
+              onUserInfoRequest,
+              identities,
+              keepAliveInterval,
+            }) {
+              when(() => client.authenticated).thenAnswer(
+                (_) => Future<void>.error(
+                  SSHAuthAbortError(
+                    'Connection closed before authentication',
+                    SSHHostkeyError('Signature verification failed'),
+                  ),
+                ),
+              );
+              return client;
+            },
+      );
+
+      const config = SshConnectionConfig(
+        hostname: 'signature-fail.example.com',
+        port: 22,
+        username: 'tester',
+      );
+
+      final result = await service.connect(config);
+
+      expect(result.success, isFalse);
+      expect(
+        result.error,
+        'Host key verification failed: Signature verification failed',
+      );
+      expect(promptCount, 0);
+    });
+
+    test('connect surfaces HostKeyVerificationException wrapped in '
+        'SSHAuthAbortError(SSHInternalError)', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final knownHostsRepository = KnownHostsRepository(db);
+      final probeHostKeyBytes = _ed25519HostKeyBlob([1, 2, 3]);
+      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+      final sockets = [
+        _FakeHostKeySocket(probeHostKeyBytes),
+        _FakeHostKeySocket(changedHostKeyBytes),
+      ];
+      final client = MockSshClient();
+      var socketIndex = 0;
+
+      when(client.close).thenAnswer((_) async {});
+
+      final service = SshService(
+        knownHostsRepository: knownHostsRepository,
+        hostKeyPromptHandler: (_) async => HostKeyTrustDecision.trust,
+        socketConnector: (host, port, {timeout}) async =>
+            sockets[socketIndex++],
+        clientFactory:
+            (
+              socket, {
+              required username,
+              onVerifyHostKey,
+              onPasswordRequest,
+              onUserInfoRequest,
+              identities,
+              keepAliveInterval,
+            }) {
+              when(() => client.authenticated).thenAnswer((_) async {
+                final bytes = await (socket as HostKeySource).hostKeyBytes;
+                try {
+                  await onVerifyHostKey!(
+                    'ssh-ed25519',
+                    _hostKeyCallbackFingerprint(bytes),
+                  );
+                } on Object catch (error) {
+                  return Future<void>.error(
+                    SSHAuthAbortError(
+                      'Connection closed before authentication',
+                      SSHInternalError(error),
+                    ),
+                  );
+                }
+              });
+              return client;
+            },
+      );
+
+      const config = SshConnectionConfig(
+        hostname: 'race-wrapped.example.com',
+        port: 22,
+        username: 'tester',
+      );
+
+      final result = await service.connect(config);
+
+      expect(result.success, isFalse);
+      expect(result.error, contains('changed between verification'));
+    });
+
     test('cancelling a host key prompt ignores a late approval without saving trust', () async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
