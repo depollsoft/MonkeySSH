@@ -1425,6 +1425,37 @@ void main() {
     expect(attempts, {80: 3, 81: 1});
   });
 
+  test('text code represents the same full group secret as the QR', () async {
+    final key = List.generate(32, (i) => i);
+    final payload = 'monkeyssh-nearby-v1:${base64Url.encode(key)}';
+    const expected =
+        'AAAQEAYE AUDAOCAJ BIFQYDIO B4IBCEQT CQKRMFYY DENBWHA5 DYPWGDON';
+    expect(NearbyGroup(payload).manualCode, expected);
+    expect(
+      NearbyGroup.decodeManualCode(
+        expected.toLowerCase().replaceAll(' ', '-\n'),
+      ),
+      payload,
+    );
+    for (final input in [
+      '',
+      expected.substring(0, 55),
+      'A$expected',
+      expected.replaceFirst('A', 'B'),
+      expected.replaceFirst('A', '1'),
+      expected.replaceFirst('A', '0'),
+      expected.replaceFirst('A', '!'),
+    ]) {
+      expect(NearbyGroup.decodeManualCode(input), isNull);
+    }
+    final typed = NearbyGroup.decodeManualCode(NearbyGroup(a.code).manualCode)!;
+    final mac = _Device(typed);
+    await mac.init();
+    await mac.add('desktop');
+    await _exchange(mac, a);
+    expect((await a.hosts.getAll()).single.label, 'desktop');
+  });
+
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);
     final archive = await transfer.createMigrationData();

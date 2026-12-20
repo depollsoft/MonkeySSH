@@ -19,11 +19,12 @@ import 'settings_service.dart';
 import 'ssh_service.dart';
 import 'sync_snapshot.dart';
 
-/// Release platforms with the local network permissions and QR scanner.
+/// Platforms with local network discovery and a pairing flow.
 bool get supportsNearbySync =>
     !kIsWeb &&
     (defaultTargetPlatform == TargetPlatform.iOS ||
-        defaultTargetPlatform == TargetPlatform.android);
+        defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.macOS);
 
 /// Creates one disposable transport per unlocked foreground session.
 typedef NearbyNetworkFactory = NearbyNetwork Function({
@@ -349,7 +350,7 @@ class NearbySyncController extends ChangeNotifier {
       if (generation == _generation &&
           lastReceipt == before &&
           conflict == null) {
-        problem ??= 'No reply yet. Open MonkeySSH on another paired device on the same Wi-Fi.';
+        problem ??= 'No reply yet. Open MonkeySSH on another paired device on the same local network.';
       }
     } finally {
       if (generation == _generation) {
