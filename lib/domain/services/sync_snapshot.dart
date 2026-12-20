@@ -409,6 +409,17 @@ class SyncCipher {
   /// Maximum length accepted by both readers and writers.
   static const maxBytes = 5 * 1024 * 1024;
 
+  /// Refuse to join with a library that cannot fit in the next exchange.
+  static void checkSize(SyncLibrary library) {
+    _encode(library);
+  }
+
+  static Uint8List _encode(SyncFields message) {
+    final clear = utf8.encode(jsonEncode(message));
+    if (clear.length + 28 > maxBytes) throw const SyncSizeLimitExceeded();
+    return clear;
+  }
+
   /// Encrypts a complete revision with a fresh nonce.
   Future<Uint8List> seal(String name, SyncLibrary records) =>
       sealMessage(name, records);
@@ -418,8 +429,7 @@ class SyncCipher {
     String name,
     Map<String, dynamic> message,
   ) async {
-    final clear = utf8.encode(jsonEncode(message));
-    if (clear.length + 28 > maxBytes) throw const SyncSizeLimitExceeded();
+    final clear = _encode(message);
     final box = await _algorithm.encrypt(
       clear,
       secretKey: _key,

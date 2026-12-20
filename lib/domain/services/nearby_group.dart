@@ -7,13 +7,20 @@ import 'package:async/async.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 
+import '../models/initial_sync.dart';
 import 'sync_snapshot.dart';
 
 /// Group secret transferred privately between trusted devices. A fresh
 /// advertisement hides the group identity from passive discovery browsers.
 class NearbyGroup {
   /// Parses the exact QR payload, rejecting passwords and other QR formats.
-  NearbyGroup(String code) : _key = _parse(code);
+  NearbyGroup(String code) : _key = _parse(code), previewOnly = false;
+
+  /// An unpaired reader can request a snapshot but never offer its library.
+  NearbyGroup.preview(String code) : _key = _parse(code), previewOnly = true;
+
+  /// Preview readers browse existing members without advertising themselves.
+  final bool previewOnly;
 
   static const _prefix = 'monkeyssh-nearby-v1:';
   final Uint8List _key;
@@ -120,13 +127,16 @@ class NearbyGroup {
     required Future<void> Function(SyncLibrary) accept,
     required bool Function() active,
     void Function()? onAuthenticated,
+    void Function()? onPreview,
+    void Function(Object)? onPreviewFailure,
     int schemaVersion = 1,
     Duration proofTimeout = const Duration(seconds: 4),
   }) async {
     final input = ChunkedStreamReader<int>(socket);
     var timer = Timer(proofTimeout, socket.destroy);
     void check() {
-      if (!timer.isActive || !active()) throw StateError('Sync stopped');
+      if (!timer.isActive) throw TimeoutException('Sync timed out');
+      if (!active()) throw StateError('Sync stopped');
     }
 
     Future<Uint8List> read(int length) async {
@@ -181,24 +191,77 @@ class NearbyGroup {
       // Bump the schema before changing portable columns or merge units.
       // Neither side reads credentials until the peer proves membership
       // and confirms it understands the complete library.
-      await send('proof', {'schema': schemaVersion});
+      await send('proof', {
+        'schema': schemaVersion,
+        if (previewOnly) 'preview': true,
+      });
       final proof = await receive('proof');
       check();
+      final peerPreview = proof['preview'] == true;
+      if (previewOnly || peerPreview) onPreview?.call();
       onAuthenticated?.call();
       if (proof['schema'] != schemaVersion) throw const SyncSchemaMismatch();
       timer.cancel();
       timer = Timer(const Duration(seconds: 20), socket.destroy);
       // Alternate the large frames so simultaneous flushes can't deadlock.
-      final mine = await snapshot();
+      if (initiator ? peerPreview : previewOnly) {
+        throw const SyncSchemaMismatch();
+      }
+      // Keep the empty frame compatible with older group members. Even a
+      // peer that ignores the optional flag has no local edits to apply.
+      var mine = previewOnly || peerPreview
+          ? const <String, SyncRecord>{}
+          : await snapshot();
       if (initiator) await send('library', mine);
-      final theirs = SyncCipher.decodeLibrary(
-        await receive('library', limit: SyncCipher.maxBytes),
+      final payload = await receive(
+        'library',
+        limit: peerPreview ? 64 : SyncCipher.maxBytes,
       );
-      if (!initiator) await send('library', mine);
+      if (previewOnly && payload.containsKey('previewError')) {
+        if (payload['previewError'] == 'tooLarge') {
+          throw const SyncSizeLimitExceeded();
+        }
+        throw const MemberLibraryUnavailable();
+      }
+      final theirs = SyncCipher.decodeLibrary(payload);
+      if (peerPreview) {
+        if (theirs.isNotEmpty) {
+          throw const FormatException('Invalid preview request');
+        }
+        try {
+          mine = await snapshot();
+        } on Object catch (error) {
+          // Only the member sees detailed repair instructions. A generic
+          // authenticated error prevents a partial join on the reader.
+          onPreviewFailure?.call(error);
+          await send('library', {
+            'previewError': error is SyncSizeLimitExceeded
+                ? 'tooLarge'
+                : 'unavailable',
+          });
+          return;
+        }
+      }
+      if (!initiator) {
+        try {
+          await send('library', mine);
+        } on SyncSizeLimitExceeded {
+          if (!peerPreview) rethrow;
+          // Only a reader that explicitly requested a preview can receive
+          // this authenticated error in place of the library.
+          await send('library', {'previewError': 'tooLarge'});
+          return;
+        }
+      }
       check();
-      await accept(theirs);
+      if (!previewOnly && !peerPreview) await accept(theirs);
       await send('receipt', const {});
       await receive('receipt');
+      // At the sampling deadline only fully acknowledged replies count.
+      if (previewOnly) {
+        check();
+        await accept(theirs);
+      }
     } finally {
       timer.cancel();
       socket.destroy();

@@ -14,6 +14,7 @@ import '../../widgets/premium_access.dart';
 import '../../widgets/premium_badge.dart';
 import '../../widgets/public_key_share_sheet.dart';
 import '../transfer_screen.dart';
+import 'initial_sync_dialog.dart';
 import 'settings_components.dart';
 import 'settings_selection.dart';
 
@@ -267,7 +268,7 @@ class NearbySyncSettings extends ConsumerWidget {
             scrollable: true,
             title: const Text('Trust this group?'),
             content: const Text(
-              'Only join if you got the code directly from MonkeySSH on your own device. Everyone with this code can read and change your saved credentials and private keys.',
+              'Only join if you got the code directly from MonkeySSH on your own device. Everyone with this code can read and change your saved credentials and private keys after you join. Previewing sends none of your records.',
             ),
             actions: [
               TextButton(
@@ -276,7 +277,7 @@ class NearbySyncSettings extends ConsumerWidget {
               ),
               FilledButton(
                 onPressed: () => Navigator.pop(context, true),
-                child: const Text('Join group'),
+                child: const Text('Preview libraries'),
               ),
             ],
           ),
@@ -296,12 +297,21 @@ class NearbySyncSettings extends ConsumerWidget {
           sync.enabled != existing) {
         return;
       }
-      final code = existing
-          ? await sync.pairingCode()
-          : joiningCode ?? NearbyGroup.generate();
+      if (joiningCode != null) {
+        final code = joiningCode;
+        final route = DialogRoute<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => InitialSyncDialog(controller: sync, code: code),
+        );
+        await Navigator.of(context, rootNavigator: true).push(route);
+        await route.completed;
+        return;
+      }
+      final code = existing ? await sync.pairingCode() : NearbyGroup.generate();
       if (!context.mounted) return;
       if (!existing) await sync.enroll(code);
-      if (joiningCode != null || !context.mounted) return;
+      if (!context.mounted) return;
       if (!await sync.waitForPairing() || !context.mounted) return;
       final route = DialogRoute<void>(
         context: context,

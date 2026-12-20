@@ -36,6 +36,7 @@ import 'package:monkeyssh/domain/services/nearby_sync_controller.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+import 'package:monkeyssh/presentation/screens/settings/initial_sync_dialog.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_search.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
@@ -2188,6 +2189,159 @@ void main() {
     });
 
     testWidgets(
+      'initial sync retries, cancels and rechecks before replacing a phone library',
+      (tester) async {
+        tester.view
+          ..physicalSize = const Size(360, 640)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final secrets = SecretEncryptionService.forTesting();
+        final hosts = HostRepository(db, secrets);
+        final repo = NearbySyncRepository(
+          db,
+          hosts,
+          KeyRepository(db, secrets),
+          secrets,
+        );
+        Future<int> addHost(String name) => hosts.insert(
+          HostsCompanion.insert(
+            label: name,
+            hostname: 'host.test',
+            username: 'user',
+          ),
+        );
+        await addHost('private');
+        final code = NearbyGroup.generate();
+        var available = false;
+        Completer<void>? stalledPeer;
+        final sync = NearbySyncController(
+          repo,
+          networkFactory:
+              ({
+                required group,
+                required snapshot,
+                required accept,
+                required onReceipt,
+                required onError,
+              }) {
+                final network = _NearbyNetwork();
+                when(network.start).thenAnswer((_) async {});
+                when(network.sync).thenAnswer((_) async {
+                  if (group.previewOnly && available) {
+                    await accept(const {});
+                    await stalledPeer?.future;
+                  }
+                });
+                return network;
+              },
+        )..setAllowed(allowed: true);
+        addTearDown(sync.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    builder: (_) =>
+                        InitialSyncDialog(controller: sync, code: code),
+                  ),
+                  child: const Text('Preview'),
+                ),
+              ),
+            ),
+          ),
+        );
+        Future<void> tap(String label) async {
+          final target = find.text(label);
+          await tester.ensureVisible(target);
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+        }
+
+        await tap('Preview');
+        expect(find.textContaining('No paired device replied'), findsOneWidget);
+        available = true;
+        stalledPeer = Completer<void>();
+        await tester.tap(find.text('Retry'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 31));
+        await tester.pumpAndSettle();
+        stalledPeer.complete();
+        stalledPeer = null;
+        expect(find.text('private'), findsNothing);
+        expect(
+          find.bySemanticsLabel('Hosts on this device, 1'),
+          findsOneWidget,
+        );
+        expect(find.bySemanticsLabel('Hosts in the group, 0'), findsOneWidget);
+        await tap('Use the existing group’s library');
+        await tap('Continue');
+        expect(
+          find.textContaining('Remove 1 item from this device'),
+          findsOneWidget,
+        );
+        await tap('Cancel');
+        expect(sync.enabled, isFalse);
+        expect(await hosts.getAll(), hasLength(1));
+
+        await tap('Preview');
+        sync.setAllowed(allowed: false);
+        await tester.pumpAndSettle();
+        expect(find.text('Initial sync'), findsNothing);
+        expect(sync.enabled, isFalse);
+        sync.setAllowed(allowed: true);
+
+        await tap('Preview');
+        stalledPeer = Completer<void>();
+        final dialogContext = tester.element(find.byType(InitialSyncDialog));
+        await tester.tap(find.text('Join group'));
+        await tester.pump();
+        unawaited(
+          showDialog<void>(
+            context: dialogContext,
+            builder: (context) => AlertDialog(
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Dismiss sheet'),
+                ),
+              ],
+            ),
+          ),
+        );
+        stalledPeer.complete();
+        stalledPeer = null;
+        await tester.pumpAndSettle();
+        await tap('Dismiss sheet');
+        expect(sync.enabled, isFalse);
+        expect(find.text('Retry'), findsOneWidget);
+        await tap('Retry');
+        await tap('Use the existing group’s library');
+        await tap('Continue');
+        await addHost('later');
+        await tap('Replace device library');
+        expect(find.textContaining('Review a fresh preview'), findsOneWidget);
+        expect(sync.enabled, isFalse);
+        expect(await hosts.getAll(), hasLength(2));
+        await tap('Retry');
+        expect(find.text('Join group'), findsOneWidget);
+        await tap('Use the existing group’s library');
+        await tap('Continue');
+        expect(
+          find.textContaining('Remove 2 items from this device'),
+          findsOneWidget,
+        );
+        await tap('Replace device library');
+        expect(sync.enabled, isTrue);
+        expect(await hosts.getAll(), isEmpty);
+      },
+    );
+
+    testWidgets(
       'Mac joins by text without a camera, confirms trust and hides the key on focus loss',
       (tester) async {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
@@ -2211,6 +2365,15 @@ void main() {
                 required onReceipt,
                 required onError,
               }) {
+                if (group.previewOnly) {
+                  final reader = _NearbyNetwork();
+                  when(reader.start).thenAnswer((_) async {});
+                  when(reader.sync).thenAnswer((_) async {
+                    expect(await snapshot(), isEmpty);
+                    await accept(const {});
+                  });
+                  return reader;
+                }
                 when(network.sync).thenAnswer((_) async => onReceipt());
                 return network;
               },
@@ -2252,6 +2415,21 @@ void main() {
         await tap('Continue');
         expect(sync.enabled, isFalse);
         expect(find.text('Trust this group?'), findsOneWidget);
+        await tap('Preview libraries');
+        expect(sync.enabled, isFalse);
+        expect(find.text('Initial sync'), findsOneWidget);
+        expect(find.text('Merge both libraries'), findsOneWidget);
+        await tap('Use this device’s library');
+        await tap('Continue');
+        expect(find.text('Replace group library?'), findsOneWidget);
+        expect(sync.enabled, isFalse);
+        await tap('Back');
+        await tap('Use the existing group’s library');
+        await tap('Continue');
+        expect(find.text('Replace device library?'), findsOneWidget);
+        expect(sync.enabled, isFalse);
+        await tap('Back');
+        await tap('Merge both libraries');
         await tap('Join group');
         expect(await sync.pairingCode(), code);
         await tap('Sync now');

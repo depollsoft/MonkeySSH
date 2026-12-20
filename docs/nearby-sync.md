@@ -14,10 +14,12 @@ even if those two devices are never open together.
    choose **Nearby sync → Start group** on the first device. To add another
    device later, use **Pair another device** on any member.
 3. On the other device, open **Nearby sync** and choose **Scan code**.
-   Scan the QR directly from your own device, then confirm **Join group**.
+   Scan the QR directly from your own device and select **Preview libraries**.
    Allow camera and local network access when prompted. On Mac, stop screen
    sharing and recording before choosing **Show code** or **Use camera**.
-4. Tap **Sync now** to check the connection. A reply means another paired device
+4. Compare the item counts and choose which library to keep. Leave both apps
+   open while MonkeySSH checks the counts and again when you confirm.
+5. Tap **Sync now** to check the connection. A reply means another paired device
    committed an exchange. It only confirms that peer. Check each device if
    you have several.
 
@@ -26,7 +28,7 @@ even if those two devices are never open together.
 On the paired device, select **Show text code** below the QR. On the new device
 choose **Enter code** and type the seven groups of eight characters. Spaces
 and capitalization are optional. A checksum catches typing errors before
-**Join group**. Both devices need the text-code option for this method.
+**Preview libraries**. Both devices need the text-code option for this method.
 The QR works with existing groups. To read the code with VoiceOver or
 TalkBack, use headphones, then choose **Screen reader access → Allow reading**.
 You can navigate the seven groups individually. Access ends when you hide
@@ -41,6 +43,35 @@ mirroring, but a still screenshot can capture it. On Mac, screenshots and
 recordings can include pairing information. Losing focus hides the code and
 camera preview. Confirm again to show them after returning to the app.
 
+### Choose what to keep on first sync
+
+The joining device reads encrypted copies from nearby members without sending
+any of its own records. **Initial sync** shows how many members replied, the
+counts on each side and how many items match exactly. An exact match includes
+the creation time, shared fields and links to other records. Separately created
+or edited copies can appear twice, even when the names match.
+
+- **Merge both libraries** keeps each exact match once and all other items
+  from both sides. This is the default. Select **Join group** to proceed.
+- **Use this device’s library** keeps the joining device's items and marks
+  group-only items in the preview for deletion. Those deletions reach other
+  devices as they sync.
+- **Use the existing group’s library** replaces the synced items on the
+  joining device. Items unique to that device are deleted locally without
+  being shared.
+
+For either replacement, select **Continue**, check the removal count and
+confirm the replacement. Deleting a host also removes its local chat history
+and drafts. Keep an encrypted backup on each affected device. You can cancel before
+confirming and stay unpaired.
+
+The preview covers the members that replied. A member that was offline can
+bring additional items or conflicting edits later. For the most complete
+preview, sync your existing devices with each other first. If no member
+replies, try again with a paired device open and unlocked. MonkeySSH checks
+both libraries again before joining and asks you to review any changes.
+Already paired devices continue syncing normally.
+
 ## What moves
 
 | Shared | Stays local |
@@ -53,10 +84,6 @@ A received auto-connect command needs local review. Received snippets have
 auto-execute off and received forwarding rules have auto-start off. If you
 have enabled agent forwarding and another device changes that host's endpoint,
 turn off forwarding locally before accepting the change.
-
-The initial exchange combines existing libraries. Identical original records
-with the same creation time and references can match. Separately created or
-edited copies can appear twice. Check those before deleting anything.
 
 If sync would change or delete a host while a session still uses its route,
 the update waits. Disconnect affected sessions, including those using a changed
@@ -93,7 +120,10 @@ entry in Settings flags pending conflicts and sync problems.
 
 A sync library must fit in a 5 MiB encrypted frame. If it gets too large,
 save a recovery archive first, then remove unnecessary data. The limit
-includes deletion markers. If enough old markers accumulate, create a fresh
+includes deletion markers. A preview holds up to 10 MiB of distinct records
+and their revisions across all replies. When that limit is reached, sync
+the existing devices with each other before trying again.
+If enough old markers accumulate, create a fresh
 group after every device has caught up and you have saved a backup.
 
 ## Recovery and leaving
@@ -126,7 +156,11 @@ version before opening the library. Both versions must match, and complete
 records must have the agreed columns. Update both apps if they disagree.
 The proof deadline is four seconds. The transfer gets another 20 seconds. AES-256-GCM frames use fresh nonces and bind the role and protocol step
 as associated data. A complete encrypted snapshot is limited to 5 MiB.
-Receipts follow committed transactions. Keep deletion markers so devices that
+During pairing the joining device only browses. Its authenticated proof
+requests a preview and it sends an empty library frame. The responding device
+skips the merge. Older versions can safely merge the empty frame. Current
+versions exclude preview receipts from the last successful sync time.
+Regular sync receipts follow committed transactions. Keep deletion markers so devices that
 have been offline can distinguish deleted records from new ones. Each exchange
 sends the full library. This protocol should receive an independent security
 audit before general release.

@@ -11,6 +11,7 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/nearby_sync_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/initial_sync.dart';
 import 'package:monkeyssh/domain/services/nearby_group.dart';
 import 'package:monkeyssh/domain/services/nearby_network.dart';
 import 'package:monkeyssh/domain/services/nearby_sync_controller.dart';
@@ -123,6 +124,7 @@ Future<void> _exchange(
   _Device b, {
   bool failCommit = false,
   int schema = 1,
+  void Function(SyncLibrary)? preview,
 }) async {
   final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
   final accept = listener.first;
@@ -131,14 +133,15 @@ Future<void> _exchange(
   final name = NearbyGroup(b.code).advertise();
   try {
     await Future.wait([
-      NearbyGroup(a.code).exchange(
-        client,
-        initiator: true,
-        advertisement: name,
-        snapshot: a.snapshot,
-        accept: a.accept,
-        active: () => true,
-      ),
+      (preview == null ? NearbyGroup(a.code) : NearbyGroup.preview(a.code))
+          .exchange(
+            client,
+            initiator: true,
+            advertisement: name,
+            snapshot: a.snapshot,
+            accept: preview == null ? a.accept : (data) async => preview(data),
+            active: () => true,
+          ),
       NearbyGroup(b.code).exchange(
         server,
         initiator: false,
@@ -1454,6 +1457,646 @@ void main() {
     await mac.add('desktop');
     await _exchange(mac, a);
     expect((await a.hosts.getAll()).single.label, 'desktop');
+  });
+
+  group('initial sync', () {
+    Future<InitialSyncPreview> review(List<SyncLibrary> members) =>
+        a.sync.previewJoin(code: a.code, members: members, active: () => true);
+    Future<void> join(
+      InitialSyncPreview preview,
+      List<SyncLibrary> members,
+      InitialSyncMode mode,
+    ) async {
+      await a.sync.join(
+        code: a.code,
+        preview: preview,
+        members: members,
+        mode: mode,
+        active: () => true,
+      );
+      a.link = (await a.sync.enrollment.first)!;
+    }
+
+    Future<List<String>> names(_Device device) async =>
+        (await device.hosts.getAll()).map((host) => host.label).toList()
+          ..sort();
+
+    setUp(() async {
+      await a.sync.forget();
+    });
+
+    test('a network preview cannot publish the joining library or apply an empty snapshot', () async {
+      await a.add('private');
+      await b.add('group');
+      late SyncLibrary snapshot;
+      await _exchange(
+        a,
+        b,
+        preview: (data) => snapshot = data,
+        failCommit: true,
+      );
+      expect(a.reads, 0);
+      expect(await names(a), ['private']);
+      expect(await names(b), ['group']);
+      final before = await a.db.select(a.db.settings).get();
+      final preview = await review([snapshot]);
+      expect(preview.localOnly, 1);
+      expect(preview.groupOnly, 1);
+      expect(await a.sync.enrollment.first, isNull);
+      expect(await a.db.select(a.db.settings).get(), before);
+    });
+
+    for (final mode in InitialSyncMode.values) {
+      test(
+        '${mode.name} keeps exactly the reviewed records across three devices',
+        () async {
+          await a.add('here');
+          await b.add('there');
+          await c.add('elsewhere');
+          await SettingsService(a.db).setString(SettingKeys.themeMode, 'dark');
+          final members = [await b.snapshot(), await c.snapshot()];
+          final preview = await review(members);
+          expect(preview.respondingDevices, 2);
+          expect(preview.groupOnly, 2);
+          expect(preview.localOnly, 1);
+          await join(preview, members.reversed.toList(), mode);
+          final expected = switch (mode) {
+            InitialSyncMode.merge => ['elsewhere', 'here', 'there'],
+            InitialSyncMode.thisDevice => ['here'],
+            InitialSyncMode.group => ['elsewhere', 'there'],
+          };
+          expect(await names(a), expected);
+          if (mode == InitialSyncMode.group) {
+            // A discarded local record must not even appear as a tombstone.
+            expect((await a.snapshot()).length, 2);
+          }
+          expect(
+            await SettingsService(a.db).getString(SettingKeys.themeMode),
+            'dark',
+          );
+          await _exchange(a, b);
+          await _exchange(b, c);
+          await _exchange(c, a);
+          for (final device in [a, b, c]) {
+            expect(await names(device), expected);
+          }
+          await expectLater(join(preview, members, mode), throwsStateError);
+        },
+      );
+    }
+
+    test(
+      'a group import remaps jump hosts and protects the password on disk',
+      () async {
+        await a.add('local');
+        final jump = await b.add('jump');
+        await b.hosts.insert(
+          HostsCompanion.insert(
+            label: 'target',
+            hostname: 'target.test',
+            username: 'user',
+            jumpHostId: Value(jump),
+            password: const Value('group value'),
+          ),
+        );
+        final members = [await b.snapshot()];
+        final preview = await review(members);
+        await join(preview, members, InitialSyncMode.group);
+        final rows = await a.hosts.getAll();
+        final target = rows.singleWhere((host) => host.label == 'target');
+        expect(
+          target.jumpHostId,
+          rows.singleWhere((host) => host.label == 'jump').id,
+        );
+        expect(target.password, 'group value');
+        final raw = await a.db.select(a.db.hosts).get();
+        expect(
+          raw.singleWhere((h) => h.id == target.id).password,
+          startsWith('ENCv1:'),
+        );
+        expect((await a.snapshot()).keys, unorderedEquals(members.single.keys));
+      },
+    );
+
+    test('conflicting group edits must be resolved before joining', () async {
+      final id = await b.add('original');
+      await _exchange(b, c);
+      await b.hosts.updateFields(
+        id,
+        const HostsCompanion(label: Value('option one')),
+      );
+      await c.hosts.updateFields(
+        (await c.hosts.getAll()).single.id,
+        const HostsCompanion(label: Value('option two')),
+      );
+      await expectLater(
+        review([await b.snapshot(), await c.snapshot()]),
+        throwsA(isA<SyncConflict>()),
+      );
+      expect(await a.sync.enrollment.first, isNull);
+    });
+
+    for (final mode in [InitialSyncMode.merge, InitialSyncMode.group]) {
+      test(
+        '${mode.name} uses host links to distinguish identical groups and preserve drafts',
+        () async {
+          final groupId = await b.db
+              .into(b.db.groups)
+              .insert(GroupsCompanion.insert(name: 'work'));
+          final hostId = await b.add('target');
+          await b.hosts.updateFields(
+            hostId,
+            HostsCompanion(groupId: Value(groupId)),
+          );
+          final group = (await b.db.select(b.db.groups).get()).single;
+          final localGroup = await a.db
+              .into(a.db.groups)
+              .insert(
+                group.toCompanion(false).copyWith(id: const Value.absent()),
+              );
+          final host = (await b.hosts.getAll()).single;
+          final localHost = await a.hosts.insert(
+            host
+                .toCompanion(false)
+                .copyWith(id: const Value.absent(), groupId: Value(localGroup)),
+          );
+          final draft =
+              '${SettingKeys.acpComposerDraftHostPrefixes(localHost).first}"test"]';
+          final settings = SettingsService(a.db);
+          await settings.setString(draft, 'unsent');
+          final remote = await b.snapshot();
+          final linkedGroup = remote.keys.singleWhere(
+            (id) => id.startsWith('group:'),
+          );
+          final members = [
+            {...remote, 'group:zz-duplicate': remote[linkedGroup]!},
+          ];
+          final preview = await review(members);
+          expect(preview.common, 2);
+          expect(preview.localOnly, 0);
+          expect(preview.groupOnly, 1);
+          await join(preview, members, mode);
+          final saved = (await a.hosts.getAll()).single;
+          expect(saved.id, localHost);
+          expect(saved.groupId, localGroup);
+          expect(await settings.getString(draft), 'unsent');
+          expect(await a.db.select(a.db.groups).get(), hasLength(2));
+        },
+      );
+    }
+
+    test('preview keeps completed replies across interrupted peers and reports incompatible schemas', () async {
+      final discovery = _Discovery();
+      final group = NearbyGroup.preview(a.code);
+      final peers = <int, String>{
+        for (final port in [6001, 6002, 6003, 6004]) port: group.advertise(),
+      };
+      final errors = <Object>[];
+      final repairs = <Object>[];
+      final replies = <SyncLibrary>[];
+      final exchanges = <Future<void>>[];
+      final network = NearbyNetwork(
+        group: group,
+        snapshot: a.snapshot,
+        accept: (library) async => replies.add(library),
+        onReceipt: () => fail('No receipt during preview'),
+        onError: errors.add,
+        address: () async => InternetAddress.loopbackIPv4,
+        discovery: discovery,
+        connect: (_, port) async {
+          final listener = await ServerSocket.bind(
+            InternetAddress.loopbackIPv4,
+            0,
+          );
+          final first = listener.first;
+          final client = await Socket.connect(listener.address, listener.port);
+          final peer = await first;
+          await listener.close();
+          var connected = true;
+          final exchange = NearbyGroup(a.code).exchange(
+            peer,
+            initiator: false,
+            advertisement: peers[port]!,
+            snapshot: () async {
+              if (port == 6002) connected = false;
+              if (port == 6004) throw const UnreadableSyncSecrets();
+              return b.snapshot();
+            },
+            accept: (_) async => fail('Preview wrote to a member'),
+            active: () => connected,
+            onPreviewFailure: repairs.add,
+            schemaVersion: port == 6003 ? 2 : 1,
+          );
+          exchanges.add(switch (port) {
+            6002 => expectLater(exchange, throwsStateError),
+            6003 => expectLater(exchange, throwsA(isA<SyncSchemaMismatch>())),
+            _ => exchange,
+          });
+          return client;
+        },
+      );
+      addTearDown(network.close);
+      await network.start();
+      for (final peer in peers.entries) {
+        discovery.events.add(
+          BonsoirDiscoveryServiceResolvedEvent(
+            service: BonsoirService(
+              name: peer.value,
+              type: '_monkeyssh._tcp',
+              port: peer.key,
+              hostAddresses: const ['192.168.0.1'],
+            ),
+          ),
+        );
+      }
+      await network.sync();
+      await Future.wait(exchanges);
+      expect(exchanges, hasLength(4));
+      expect(replies, hasLength(1));
+      expect(repairs.single, isA<UnreadableSyncSecrets>());
+      expect(
+        errors,
+        unorderedEquals([
+          isA<SyncSchemaMismatch>(),
+          isA<MemberLibraryUnavailable>(),
+        ]),
+      );
+    });
+
+    test('group replacement reconsiders a duplicate shared by two hosts', () async {
+      final group = await b.db
+          .into(b.db.groups)
+          .insert(GroupsCompanion.insert(name: 'same'));
+      final originalGroup = (await b.db.select(b.db.groups).get()).single;
+      await a.db.into(a.db.groups).insert(originalGroup.toCompanion(false));
+      for (final name in ['one', 'two']) {
+        final host = await b.add(name);
+        await b.hosts.updateFields(host, HostsCompanion(groupId: Value(group)));
+        await a.hosts.insert((await b.hosts.getById(host))!.toCompanion(false));
+      }
+      final local = await a.hosts.getAll();
+      final draft =
+          '${SettingKeys.acpComposerDraftHostPrefixes(local.last.id).first}"test"]';
+      final settings = SettingsService(a.db);
+      await settings.setString(draft, 'unsent');
+      final remote = await b.snapshot();
+      final first = remote.values.singleWhere(
+        (record) => record.value?['label'] == 'one',
+      );
+      // The first candidate for "one" points at a folder with no "two".
+      final members = [
+        {
+          ...remote,
+          'group:!duplicate': remote[first.value!['groupId']]!,
+          'host:!duplicate': SyncRecord(first.version, {
+            ...first.value!,
+            'groupId': 'group:!duplicate',
+          }),
+        },
+      ];
+      final preview = await review(members);
+      expect(preview.common, 3);
+      expect(preview.localOnly, 0);
+      await join(preview, members, InitialSyncMode.group);
+      for (final host in local) {
+        expect((await a.hosts.getById(host.id))!.groupId, group);
+      }
+      expect(await settings.getString(draft), 'unsent');
+    });
+
+    test(
+      'group replacement skips one binding to keep two hosts and their drafts',
+      () async {
+        final group = await b.db
+            .into(b.db.groups)
+            .insert(GroupsCompanion.insert(name: 'same'));
+        final originalGroup = await b.db.select(b.db.groups).getSingle();
+        await a.db.into(a.db.groups).insert(originalGroup.toCompanion(false));
+        final drafts = <int, String>{};
+        final settings = SettingsService(a.db);
+        for (final name in ['one', 'two', 'three']) {
+          final host = await b.add(name);
+          await b.hosts.updateFields(
+            host,
+            HostsCompanion(groupId: Value(group)),
+          );
+          await a.hosts.insert(
+            (await b.hosts.getById(host))!.toCompanion(false),
+          );
+          if (name == 'one') continue;
+          final draft =
+              '${SettingKeys.acpComposerDraftHostPrefixes(host).first}"test"]';
+          drafts[host] = draft;
+          await settings.setString(draft, 'unsent');
+        }
+        final remote = await b.snapshot();
+        final first = remote.entries.singleWhere(
+          (entry) => entry.value.value?['label'] == 'one',
+        );
+        final members = [
+          {
+            ...remote,
+            'group:copy': remote[first.value.value!['groupId']]!,
+            first.key: SyncRecord(first.value.version, {
+              ...first.value.value!,
+              'groupId': 'group:copy',
+            }),
+          },
+        ];
+        final preview = await review(members);
+        expect(preview.common, 3);
+        expect(preview.localOnly, 1);
+        await join(preview, members, InitialSyncMode.group);
+        for (final entry in drafts.entries) {
+          expect((await a.hosts.getById(entry.key))!.groupId, group);
+          expect(await settings.getString(entry.value), 'unsent');
+        }
+      },
+    );
+
+    test('independent split folders with a shared key do not multiply the search space', () async {
+      final key = await b.keys.insert(
+        SshKeysCompanion.insert(
+          name: 'shared',
+          keyType: 'rsa',
+          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
+          privateKey: 'private value',
+        ),
+      );
+      await a.keys.insert((await b.keys.getAll()).single.toCompanion(false));
+      for (var i = 0; i < 8; i++) {
+        final group = await b.db
+            .into(b.db.groups)
+            .insert(GroupsCompanion.insert(name: 'group $i'));
+        for (final label in ['A', 'B', 'C']) {
+          final host = await b.add('$label$i');
+          await b.hosts.updateFields(
+            host,
+            HostsCompanion(groupId: Value(group), keyId: Value(key)),
+          );
+          await a.hosts.insert(
+            (await b.hosts.getById(host))!.toCompanion(false),
+          );
+        }
+      }
+      for (final group in await b.db.select(b.db.groups).get()) {
+        await a.db.into(a.db.groups).insert(group.toCompanion(false));
+      }
+      final remote = await b.snapshot();
+      for (final entry in remote.entries.toList()) {
+        final row = entry.value.value!;
+        if ((row['label'] as String?)?.startsWith('A') != true) continue;
+        final copy = 'group:copy-${row['label']}';
+        remote[copy] = remote[row['groupId']]!;
+        remote[entry.key] = SyncRecord(entry.value.version, {
+          ...row,
+          'groupId': copy,
+        });
+      }
+      final preview = await review([remote]);
+      expect(preview.common, 25);
+      expect(preview.localOnly, 8);
+      await join(preview, [remote], InitialSyncMode.merge);
+      final hosts = await a.hosts.getAll();
+      expect(hosts, hasLength(32));
+      expect(hosts.every((host) => host.keyId == key), isTrue);
+      expect(await a.keys.getAll(), hasLength(1));
+    });
+
+    test('preview counts all peers and caps distinct record revisions', () {
+      final replies = InitialSyncReplies();
+      final large = 'x' * (SyncCipher.maxBytes ~/ 4);
+      SyncLibrary revision(int n) => {
+        'snippet:common': SyncRecord({'device': n}, {'command': large}),
+      };
+      for (var i = 0; i < 32; i++) {
+        replies.add(revision(1));
+      }
+      expect(replies.members, hasLength(32));
+      expect(replies.members.expand((member) => member.values), hasLength(1));
+      for (var n = 2; n < 8; n++) {
+        replies.add(revision(n));
+      }
+      expect(
+        () => replies.add(revision(8)),
+        throwsA(isA<PreviewSizeExceeded>()),
+      );
+    });
+
+    test(
+      'local snippet usage does not invalidate the reviewed library',
+      () async {
+        await a.db
+            .into(a.db.snippets)
+            .insert(SnippetsCompanion.insert(name: 'sample', command: 'ls'));
+        final members = [await b.snapshot()];
+        final preview = await review(members);
+        await a.db
+            .update(a.db.snippets)
+            .write(
+              SnippetsCompanion(
+                lastUsedAt: Value(DateTime.now()),
+                usageCount: const Value(3),
+              ),
+            );
+        await join(preview, members, InitialSyncMode.merge);
+        expect((await a.db.select(a.db.snippets).getSingle()).usageCount, 3);
+      },
+    );
+
+    test(
+      'an oversized member sends a size error to the preview reader',
+      () async {
+        await b.db
+            .into(b.db.snippets)
+            .insert(
+              SnippetsCompanion.insert(
+                name: 'sample',
+                command: 'x' * SyncCipher.maxBytes,
+              ),
+            );
+        await expectLater(
+          _exchange(a, b, preview: (_) => fail('No partial library')),
+          throwsA(isA<SyncSizeLimitExceeded>()),
+        );
+        expect(await a.sync.enrollment.first, isNull);
+      },
+    );
+
+    test(
+      'a merge keeps a restored record separate from a group deletion',
+      () async {
+        final id = await b.add('restored');
+        final original = (await b.hosts.getAll()).single;
+        final deletedId = (await b.snapshot()).keys.single;
+        await b.hosts.delete(id);
+        await a.hosts.insert(
+          original.toCompanion(false).copyWith(id: const Value.absent()),
+        );
+        final members = [await b.snapshot()];
+        final preview = await review(members);
+        expect(preview.common, 0);
+        expect(preview.localOnly, 1);
+        expect(preview.groupOnly, 0);
+        await join(preview, members, InitialSyncMode.merge);
+        final first = await a.snapshot();
+        expect(first[deletedId]!.value, isNull);
+        expect(first, hasLength(2));
+        await _exchange(a, b);
+        expect(await names(b), ['restored']);
+      },
+    );
+
+    test('preview discovery never listens or advertises, and samples a service once', () async {
+      final discovery = _Discovery();
+      final group = NearbyGroup.preview(a.code);
+      final services = [
+        for (var port = 6000; port <= 6004; port++)
+          BonsoirService(
+            name: NearbyGroup(a.code).advertise(),
+            type: '_monkeyssh._tcp',
+            port: port,
+            hostAddresses: const ['192.168.0.1'],
+          ),
+      ];
+      final lastStarted = Completer<void>();
+      final attempts = <int>[];
+      final network = NearbyNetwork(
+        group: group,
+        snapshot: a.snapshot,
+        accept: a.accept,
+        onReceipt: () => fail('No receipt during preview'),
+        onError: (error) => fail('Unexpected error'),
+        address: () async => InternetAddress.loopbackIPv4,
+        discovery: discovery,
+        broadcast: (_) => fail('Preview advertised'),
+        connect: (_, port) async {
+          attempts.add(port);
+          // The first peer cannot finish until a worker reaches the fifth.
+          if (port == 6000) await lastStarted.future;
+          if (port == 6004) lastStarted.complete();
+          throw const SocketException('offline');
+        },
+      );
+      addTearDown(network.close);
+      await network.start();
+      for (var i = 0; i < 2; i++) {
+        for (final service in services.take(4)) {
+          discovery.events.add(
+            BonsoirDiscoveryServiceResolvedEvent(service: service),
+          );
+        }
+      }
+      expect(attempts, isEmpty);
+      final sampling = network.sync();
+      // A late resolution must fill a free slot even after the initial
+      // discovery interval has ended.
+      await Future<void>.delayed(const Duration(milliseconds: 2100));
+      discovery.events.add(
+        BonsoirDiscoveryServiceResolvedEvent(service: services.last),
+      );
+      await sampling.timeout(const Duration(seconds: 8));
+      expect(
+        attempts,
+        unorderedEquals(services.map((service) => service.port)),
+      );
+    });
+
+    test(
+      'same content can match a renamed record and preserve local references',
+      () async {
+        final id = await b.add('initial');
+        await b.snapshot();
+        await b.hosts.updateFields(
+          id,
+          const HostsCompanion(label: Value('renamed')),
+        );
+        final original = (await b.hosts.getAll()).single;
+        final localId = await a.hosts.insert(
+          original.toCompanion(false).copyWith(id: const Value.absent()),
+        );
+        final members = [await b.snapshot()];
+        final preview = await review(members);
+        expect(preview.common, 1);
+        expect(preview.localOnly, 0);
+        expect(preview.groupOnly, 0);
+        await join(preview, members, InitialSyncMode.merge);
+        await _exchange(a, b);
+        expect((await a.hosts.getAll()).single.id, localId);
+        expect((await b.hosts.getAll()).single.label, 'renamed');
+      },
+    );
+
+    test('cancels stale choices on a changed group, local edit, or lack of replies', () async {
+      await a.add('keep');
+      final id = await b.add('original');
+      final original = [await b.snapshot()];
+      final preview = await review(original);
+      await expectLater(review([]), throwsA(isA<NoSyncMember>()));
+      await expectLater(
+        join(preview, [], InitialSyncMode.group),
+        throwsA(isA<NoSyncMember>()),
+      );
+      await b.hosts.updateFields(id, const HostsCompanion(label: Value('new')));
+      await expectLater(
+        join(preview, [await b.snapshot()], InitialSyncMode.thisDevice),
+        throwsA(isA<InitialSyncChanged>()),
+      );
+      await a.add('changed');
+      await expectLater(
+        join(preview, original, InitialSyncMode.group),
+        throwsA(isA<InitialSyncChanged>()),
+      );
+      expect(await names(a), ['changed', 'keep']);
+      expect(await a.sync.enrollment.first, isNull);
+    });
+
+    test('confirmed group replacement preserves concurrent changes from offline peers', () async {
+      await b.add('prior');
+      await _exchange(b, c);
+      final member = [await b.snapshot()];
+      await c.hosts.updateFields(
+        (await c.hosts.getAll()).single.id,
+        const HostsCompanion(label: Value('offline edit')),
+      );
+      await join(await review(member), member, InitialSyncMode.thisDevice);
+      await _exchange(a, b);
+      expect(await names(b), isEmpty);
+      await expectLater(
+        a.accept(await c.snapshot()),
+        throwsA(isA<SyncConflict>()),
+      );
+      expect(await names(c), ['offline edit']);
+    });
+
+    test(
+      'replacement of a busy route rolls back enrollment and all edits',
+      () async {
+        await a.add('active');
+        await b.add('incoming');
+        final members = [await b.snapshot()];
+        final preview = await review(members);
+        final locked = NearbySyncRepository(
+          a.db,
+          a.hosts,
+          a.keys,
+          a.encryption,
+          isRouteInUse: (_) => true,
+        );
+        await expectLater(
+          locked.join(
+            code: a.code,
+            members: members,
+            preview: preview,
+            mode: InitialSyncMode.group,
+            active: () => true,
+          ),
+          throwsA(isA<SyncRouteInUse>()),
+        );
+        expect(await a.sync.enrollment.first, isNull);
+        expect(await names(a), ['active']);
+      },
+    );
   });
 
   test('the migration path never carries pairing authority', () async {

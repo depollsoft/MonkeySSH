@@ -60,6 +60,8 @@ class NearbyNetwork {
   final _peers = <String, BonsoirService>{};
   final _outbound = <String, Future<void>>{};
   final _pending = <String>{};
+  final _resolving = <String>{};
+  void Function()? _previewChanged;
   final _sockets = <Socket>{};
   final BonsoirDiscovery _discovery;
   final BonsoirBroadcast Function(BonsoirService) _broadcastFactory;
@@ -108,6 +110,17 @@ class NearbyNetwork {
   Future<void> _open() async {
     final address = await _address();
     if (_closed) return;
+    if (!group.previewOnly) {
+      await _listen(address);
+      if (_closed) return;
+    }
+    await _discovery.initialize();
+    if (_closed) return;
+    _events = _discovery.eventStream!.listen(_handle, onError: onError);
+    await _discovery.start();
+  }
+
+  Future<void> _listen(InternetAddress address) async {
     final listener = _listener = await ServerSocket.bind(address, 0);
     if (_closed) {
       await listener.close();
@@ -127,12 +140,6 @@ class NearbyNetwork {
     if (_closed) return;
     _broadcastEvents = broadcast.eventStream!.listen((_) {}, onError: onError);
     await broadcast.start();
-    if (_closed) return;
-    await _discovery.initialize();
-    if (_closed) return;
-    _events = _discovery.eventStream!.listen(_handle, onError: onError);
-    await _discovery.start();
-    if (_closed) return;
   }
 
   // Ignore external destinations, even if advertised by a local participant.
@@ -156,17 +163,33 @@ class NearbyNetwork {
     if (event is BonsoirDiscoveryServiceLostEvent) {
       _peers.remove(service.name);
       _working.remove(service.name);
+      _resolving.remove(service.name);
+      _previewChanged?.call();
     } else if (event is BonsoirDiscoveryServiceFoundEvent &&
         service.hostAddresses.isEmpty) {
+      if (group.previewOnly) {
+        if (_resolving.length >= 32 || !_resolving.add(service.name)) return;
+        _previewChanged?.call();
+      }
       unawaited(
-        service.resolve(_discovery.serviceResolver).catchError(onError),
+        service.resolve(_discovery.serviceResolver).catchError((Object error) {
+          if (_closed) return;
+          _resolving.remove(service.name);
+          onError(error);
+          _previewChanged?.call();
+        }),
       );
     } else if (service.hostAddresses.isNotEmpty &&
         service.port > 0 &&
         service.port <= 65535) {
+      _resolving.remove(service.name);
       if (_peers.length >= 32 && !_peers.containsKey(service.name)) return;
       _peers[service.name] = service;
-      unawaited(_connect(service));
+      if (group.previewOnly) {
+        _previewChanged?.call();
+      } else {
+        unawaited(_connect(service));
+      }
     }
   }
 
@@ -174,6 +197,7 @@ class NearbyNetwork {
   /// members that appear later.
   Future<void> sync() async {
     if (_closed) return;
+    if (group.previewOnly) return _sample();
     // A Wi-Fi handoff or DHCP renewal can happen without a lifecycle
     // transition. Never reuse the old network's peer addresses after it.
     InternetAddress? address;
@@ -189,6 +213,56 @@ class NearbyNetwork {
       return;
     }
     await Future.wait(_peers.values.toList().map(_connect));
+  }
+
+  // Keep discovery open through a quiet interval and all in-flight
+  // connections. The controller closes this session at the overall deadline.
+  Future<void> _sample() async {
+    final done = Completer<void>();
+    final sampled = <String>{};
+    var running = 0;
+    Timer? quiet;
+    void pump() {
+      if (done.isCompleted) return;
+      if (_closed) {
+        done.complete();
+        return;
+      }
+      for (final peer in _peers.values.toList()) {
+        if (running >= 4 || sampled.length >= 32) break;
+        if (!sampled.add(peer.name)) continue;
+        running++;
+        unawaited(
+          _connect(peer).whenComplete(() {
+            running--;
+            pump();
+          }),
+        );
+      }
+      if (running == 0 &&
+          quiet == null &&
+          (_resolving.isEmpty || sampled.length == 32)) {
+        done.complete();
+      }
+    }
+
+    void changed() {
+      quiet?.cancel();
+      quiet = Timer(const Duration(seconds: 2), () {
+        quiet = null;
+        pump();
+      });
+      pump();
+    }
+
+    _previewChanged = changed;
+    try {
+      changed();
+      await done.future;
+    } finally {
+      _previewChanged = null;
+      quiet?.cancel();
+    }
   }
 
   Future<void> _connect(BonsoirService service) {
@@ -245,6 +319,9 @@ class NearbyNetwork {
           return;
         } on SocketException {
           continue;
+        } on TimeoutException {
+          if (!group.previewOnly) rethrow;
+          continue;
         }
       }
       // TCP can fail while the service remains advertised. Bonjour need
@@ -264,6 +341,7 @@ class NearbyNetwork {
     _sockets.add(socket);
     if (!initiator) _incoming++;
     var authenticated = false;
+    var preview = false;
     try {
       await group.exchange(
         socket,
@@ -273,11 +351,21 @@ class NearbyNetwork {
         accept: accept,
         active: () => !_closed,
         onAuthenticated: () => authenticated = true,
+        onPreview: () => preview = true,
+        onPreviewFailure: (error) {
+          if (!_closed) onError(error);
+        },
       );
-      if (!_closed) onReceipt();
+      if (!_closed && !preview) onReceipt();
     } on Object catch (error) {
-      // Unauthenticated inbound traffic cannot set a device's sync status.
-      if (!_closed && (initiator || authenticated)) onError(error);
+      // Previewing or cancelling a join must not change a member's status.
+      // A lost connection only means that member didn't finish replying.
+      // Authenticated schema/data errors still invalidate the whole preview.
+      final interrupted = error is SocketException || error is TimeoutException;
+      final report = group.previewOnly
+          ? authenticated && !interrupted
+          : !preview && (initiator || authenticated);
+      if (!_closed && report) onError(error);
     } finally {
       _sockets.remove(socket);
       if (!initiator) _incoming--;
@@ -289,6 +377,7 @@ class NearbyNetwork {
   void close() {
     if (_closed) return;
     _closed = true;
+    _previewChanged?.call();
     for (final socket in _sockets) {
       socket.destroy();
     }
