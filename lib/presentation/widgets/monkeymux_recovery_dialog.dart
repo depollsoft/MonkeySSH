@@ -58,6 +58,11 @@ class _MonkeyMuxRecoveryDialogState extends State<MonkeyMuxRecoveryDialog> {
       1 => ' MonkeyMux will try to resume 1 CLI agent.',
       final n => ' MonkeyMux will try to resume $n CLI agents.',
     };
+    final chats = switch (offer.nativeChats) {
+      0 => '',
+      1 => ' MonkeySSH will try to reopen 1 native chat.',
+      final n => ' MonkeySSH will try to reopen $n native chats.',
+    };
     final compact = MediaQuery.sizeOf(context).width < 600;
     final content = Column(
       mainAxisSize: MainAxisSize.min,
@@ -126,7 +131,7 @@ class _MonkeyMuxRecoveryDialogState extends State<MonkeyMuxRecoveryDialog> {
                 const Divider(height: 1),
                 const SizedBox(height: 16),
                 Text(
-                  'Windows reopen in their last directories.$agents',
+                  'Windows reopen in their last directories.$agents$chats',
                   style: muted,
                 ),
                 const SizedBox(height: 12),
@@ -141,7 +146,7 @@ class _MonkeyMuxRecoveryDialogState extends State<MonkeyMuxRecoveryDialog> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        offer.agents == 0
+                        offer.agents == 0 && offer.nativeChats == 0
                             ? 'Programs and scrollback won’t return.'
                             : 'Other programs and scrollback won’t return.',
                         style: theme.textTheme.bodyMedium?.copyWith(

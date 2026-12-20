@@ -1706,21 +1706,21 @@ func TestValidateAcpProviderEnvironmentDetectsLockedCursorKeychain(t *testing.T)
 	t.Setenv("CURSOR_API_KEY", "")
 	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
 	acpRuntimeGOOS = "darwin"
-	cursorAgentKeychainProbe = func() int { return 36 }
+	cursorAgentKeychainProbe = func(context.Context) int { return 36 }
 
-	if err := validateAcpProviderEnvironment(cursorAgentAcpProviderID); !errors.Is(err, errCursorAgentKeychainLocked) {
+	if err := validateAcpProviderEnvironment(t.Context(), cursorAgentAcpProviderID); !errors.Is(err, errCursorAgentKeychainLocked) {
 		t.Fatalf("locked Cursor keychain error = %v", err)
 	}
-	if err := validateAcpProviderEnvironment("builtin:other"); err != nil {
+	if err := validateAcpProviderEnvironment(t.Context(), "builtin:other"); err != nil {
 		t.Fatalf("other provider inherited Cursor keychain error: %v", err)
 	}
-	cursorAgentKeychainProbe = func() int { return 44 }
-	if err := validateAcpProviderEnvironment(cursorAgentAcpProviderID); err != nil {
+	cursorAgentKeychainProbe = func(context.Context) int { return 44 }
+	if err := validateAcpProviderEnvironment(t.Context(), cursorAgentAcpProviderID); err != nil {
 		t.Fatalf("missing Cursor credential was classified as locked: %v", err)
 	}
 	t.Setenv("CURSOR_API_KEY", "configured")
-	cursorAgentKeychainProbe = func() int { return 36 }
-	if err := validateAcpProviderEnvironment(cursorAgentAcpProviderID); err != nil {
+	cursorAgentKeychainProbe = func(context.Context) int { return 36 }
+	if err := validateAcpProviderEnvironment(t.Context(), cursorAgentAcpProviderID); err != nil {
 		t.Fatalf("API-key Cursor launch probed keychain: %v", err)
 	}
 }
@@ -2406,7 +2406,7 @@ func TestCursorAcpProviderRejectsLockedKeychainBeforeLaunch(t *testing.T) {
 	t.Setenv("CURSOR_API_KEY", "")
 	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
 	acpRuntimeGOOS = "darwin"
-	cursorAgentKeychainProbe = func() int { return 36 }
+	cursorAgentKeychainProbe = func(context.Context) int { return 36 }
 
 	bridge, err := newAcpBridge(
 		"0123456789abcdef0123456789abcdef",
@@ -2430,7 +2430,7 @@ func TestStartAcpBridgePreservesLockedKeychainError(t *testing.T) {
 	t.Setenv("CURSOR_API_KEY", "")
 	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
 	acpRuntimeGOOS = "darwin"
-	cursorAgentKeychainProbe = func() int { return 36 }
+	cursorAgentKeychainProbe = func(context.Context) int { return 36 }
 
 	bridge, err := startAcpBridgeInProcess(
 		context.Background(),

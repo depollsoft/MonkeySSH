@@ -172,6 +172,84 @@ func assertPrimary(t *testing.T, bridge *acpBridge, wantLabel string) {
 	}
 }
 
+func TestAcpSharedAttachWaitsForRestoredProviderSettings(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		bridge, lines := newCancelTestBridge(t)
+		bridge.recoveredChat = true
+		bridge.recoverySetup = make(chan struct{})
+		bridge.resumeSessionID = "s"
+		first, _, hello := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+		if !hello.CanSend {
+			t.Fatal("first device cannot initialize the chat")
+		}
+		second, reader := attachTestClient(t, bridge, acpWireMessage{
+			Capabilities: []string{acpWriterLeaseCapability, acpSharedAttachCapability},
+			DeviceLabel:  "phone", ClientToken: testTokenIPhone,
+		})
+		// Check that the second device has not been admitted while the
+		// first decides which provider settings apply.
+		_ = second.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, err := reader.Peek(1); err == nil {
+			t.Fatal("shared chat opened before setup")
+		}
+		if info := bridge.snapshot(); info.ClientCount != 1 {
+			t.Fatal("two clients would both skip configuration")
+		}
+		_ = second.SetReadDeadline(time.Time{})
+		if disconnect {
+			_ = first.Close()
+		} else {
+			sendTestClientInput(t, first, testLoadInput)
+			nextProviderLine(t, lines)
+		}
+		next := readTestAcpFrame(t, reader, second)
+		if !next.CanSend {
+			t.Fatalf("second device did not join, disconnect = %v", disconnect)
+		}
+		want := 2
+		if disconnect {
+			want = 1
+		}
+		if info := bridge.snapshot(); info.ClientCount != want {
+			t.Fatalf("client count = %d, want %d", info.ClientCount, want)
+		}
+	}
+}
+
+func TestRecoveredChatRearmsSetupOnFailedLoad(t *testing.T) {
+	bridge, lines := newCancelTestBridge(t)
+	bridge.recoveredChat = true
+	bridge.recoverySetup = make(chan struct{})
+	bridge.resumeSessionID = "s"
+	first, _, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	sendTestClientInput(t, first, testLoadInput)
+	nextProviderLine(t, lines)
+	peer, reader, peerHello := attachSharedClient(t, bridge, "phone", testTokenIPhone, 0)
+	if !peerHello.CanSend {
+		t.Fatal("peer cannot answer permissions during a load")
+	}
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"load-1","error":{"code":-32603,"message":"retry"}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	sendTestClientInput(t, peer, strings.Replace(testLoadInput, "load-1", "peer-load", 1))
+	refusal := readTestAcpFrame(t, reader, peer)
+	if !bytes.Contains(refusal.Data, []byte("peer-load")) || !bytes.Contains(refusal.Data, []byte("error")) {
+		t.Fatalf("peer retry was not refused: %+v", refusal)
+	}
+	expectNoProviderLine(t, lines)
+	bridge.mu.Lock()
+	rearmed := bridge.recoverySetup != nil && bridge.resumeSessionID == "s"
+	bridge.mu.Unlock()
+	if !rearmed {
+		t.Fatal("failed load left retries open to simultaneous setup")
+	}
+	sendTestClientInput(t, first, testLoadInput)
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"load-1","result":{}}`)
+	if bridge.snapshot().RecoveryPending {
+		t.Fatal("completed recovery still pending")
+	}
+}
+
 func TestAcpSharedAttachLetsEveryDeviceSendAndReceive(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)

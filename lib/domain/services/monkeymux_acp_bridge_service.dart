@@ -1075,6 +1075,36 @@ final class MonkeyMuxAcpBridgeService {
 
   String get _resolvedDeviceLabel => _deviceLabel ??= currentAcpDeviceLabel();
 
+  // Attest to the store before turning the typed launch into shell text.
+  // A custom invocation or a profile-scoped ID cannot be recovered with
+  // the helper's default built-in launch.
+  static bool _usesDefaultStore(String providerId, List<String> argv) {
+    final builtin = acpBuiltinProviderForId(providerId);
+    if (builtin == null ||
+        builtin.launchProfileSupport != null ||
+        argv.isEmpty) {
+      return false;
+    }
+    final command = AcpLaunchCommand(
+      executable: argv.first,
+      arguments: argv.skip(1).toList(),
+    );
+    // A pinned package-runner fallback may need a download. Recovery
+    // can only relaunch installed adapters.
+    final fallback = builtin.adapterFallbackCommand;
+    if (fallback != null && listEquals(command.arguments, fallback.arguments)) {
+      return false;
+    }
+    return command == builtin.launchCommand ||
+        isApprovedAcpBuiltinLaunchOverride(builtin, command) ||
+        command ==
+            applyAcpAgentLaunchSettings(
+              provider: builtin,
+              command: builtin.launchCommand,
+              startInYoloMode: true,
+            );
+  }
+
   /// Starts a persistent bridge using the exact approved [launchArgv].
   ///
   /// When [replaceBridgeId] is provided, replaces that bridge in place inside
@@ -1130,6 +1160,7 @@ final class MonkeyMuxAcpBridgeService {
         'These agent arguments cannot be passed exactly on Windows.',
       );
     }
+    final nativeAcpDefaultStore = _usesDefaultStore(providerId, launchArgv);
     final providerCommand = buildMonkeyMuxAcpProviderCommand(
       launchArgv,
       isWindows: installation.isWindows,
@@ -1158,6 +1189,7 @@ final class MonkeyMuxAcpBridgeService {
         providerId: providerId,
         providerLabel: providerLabel,
         providerCommand: providerCommand,
+        nativeAcpDefaultStore: nativeAcpDefaultStore,
         cwd: cwd,
         policy: policy,
         replacementPolicy:
@@ -1249,6 +1281,7 @@ final class MonkeyMuxAcpBridgeService {
         'These agent arguments cannot be passed exactly on Windows.',
       );
     }
+    final nativeAcpDefaultStore = _usesDefaultStore(providerId, launchArgv);
     final providerCommand = buildMonkeyMuxAcpProviderCommand(
       launchArgv,
       isWindows: installation.isWindows,
@@ -1271,6 +1304,7 @@ final class MonkeyMuxAcpBridgeService {
         providerId: providerId,
         provider: providerLabel,
         command: providerCommand,
+        nativeAcpDefaultStore: nativeAcpDefaultStore,
         cwd: cwd,
         orchestratorMcp: orchestratorLease != null
             ? orchestratorLease.enabled
@@ -1313,6 +1347,7 @@ final class MonkeyMuxAcpBridgeService {
     required String providerId,
     required String providerLabel,
     required String providerCommand,
+    required bool nativeAcpDefaultStore,
     required String cwd,
     required MonkeyMuxOrchestratorPolicy policy,
     Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
@@ -1365,6 +1400,7 @@ final class MonkeyMuxAcpBridgeService {
         providerId: providerId,
         provider: providerLabel,
         command: providerCommand,
+        nativeAcpDefaultStore: nativeAcpDefaultStore,
         cwd: cwd,
         orchestratorMcp: policy.enabled,
         unverified: policy.unverified,
@@ -4867,6 +4903,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     inFlightTurnCount: inFlightCount,
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
     openSessionIds: _readOpenSessionIds(map['openSessionIds']),
+    recoveryPending: map['recoveryPending'] == true,
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,

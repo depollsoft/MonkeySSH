@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -974,7 +975,7 @@ func TestAcpPreflightRoutesThroughRegistry(t *testing.T) {
 	previousGOOS := acpRuntimeGOOS
 	previousProbe := cursorAgentKeychainProbe
 	acpRuntimeGOOS = "darwin"
-	cursorAgentKeychainProbe = func() int { return 36 }
+	cursorAgentKeychainProbe = func(context.Context) int { return 36 }
 	t.Cleanup(func() {
 		acpRuntimeGOOS = previousGOOS
 		cursorAgentKeychainProbe = previousProbe
@@ -982,7 +983,7 @@ func TestAcpPreflightRoutesThroughRegistry(t *testing.T) {
 	t.Setenv("CURSOR_API_KEY", "")
 	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
 
-	err := validateAcpProviderEnvironment(cursorAgentAcpProviderID)
+	err := validateAcpProviderEnvironment(t.Context(), cursorAgentAcpProviderID)
 	if !errors.Is(err, errCursorAgentKeychainLocked) {
 		t.Fatalf("err = %v, want errCursorAgentKeychainLocked", err)
 	}
@@ -993,8 +994,19 @@ func TestAcpPreflightRoutesThroughRegistry(t *testing.T) {
 	if err.Error() != "Cursor Agent login keychain is locked" {
 		t.Fatalf("wire error text = %q", err.Error())
 	}
-	if otherErr := validateAcpProviderEnvironment("builtin:claude-agent-acp"); otherErr != nil {
+	if otherErr := validateAcpProviderEnvironment(t.Context(), "builtin:claude-agent-acp"); otherErr != nil {
 		t.Fatalf("claude preflight = %v, want nil", otherErr)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cursorAgentKeychainProbe = func(probeCtx context.Context) int {
+		if probeCtx != ctx {
+			t.Fatal("lost the recovery deadline")
+		}
+		return -1
+	}
+	if err := validateAcpProviderEnvironment(ctx, cursorAgentAcpProviderID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled preflight returned %v", err)
 	}
 }
 

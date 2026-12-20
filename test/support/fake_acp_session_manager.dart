@@ -850,6 +850,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     bool autoApprovePermissions = false,
     AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
+    bool restoredWindow = false,
     Future<bool> Function()? verifyResume,
     ValueChanged<AcpResumeDecision>? onResumeReady,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,

@@ -930,7 +930,9 @@ class AcpSessionManager {
   ///
   /// Used on app restart, host reconnect, and when opening a recent session.
   /// If the session is already live and attached, it is simply selected unless
-  /// [selectOnSuccess] is false for a background preload.
+  /// [selectOnSuccess] is false for a background preload. [restoredWindow]
+  /// identifies a replacement in the workspace snapshot even on a cold app
+  /// launch when neither a controller nor a Recent entry exists.
   ///
   /// [chooseAuthentication] behaves as in [startNewSession]; background
   /// preloads omit it and keep failing with an authentication-required error.
@@ -972,6 +974,7 @@ class AcpSessionManager {
     bool autoApprovePermissions = false,
     AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
+    bool restoredWindow = false,
     Future<bool> Function()? verifyResume,
     ValueChanged<AcpResumeDecision>? onResumeReady,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
@@ -991,6 +994,7 @@ class AcpSessionManager {
           );
     if (background != null) _backgroundAttaches.add(background);
     final result = _reconnectSession(
+      restoredWindow: restoredWindow,
       hostId: hostId,
       providerId: providerId,
       bridgeId: bridgeId,
@@ -1093,6 +1097,7 @@ class AcpSessionManager {
   /// Body of [reconnectSession]. A [background] preload is one that does not
   /// select its session.
   Future<AcpSessionLaunchResult> _reconnectSession({
+    required bool restoredWindow,
     required int hostId,
     required String providerId,
     required String bridgeId,
@@ -1120,21 +1125,28 @@ class AcpSessionManager {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
+    if (_bridgeAdoptions[key.value] case final adoption?) {
+      await adoption;
+      if (_disposed) throw const AcpConnectionClosedException();
+    }
+    // A cold app can discover a restored process before it has a controller
+    // for the lock handler to detach. Guard both lookup and history loading.
+    final snapshot = _controllers[key.value];
+    var recoveredWindow =
+        restoredWindow ||
+        (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
     bool cancelled() =>
-        (background?.userInitiated == true ||
-            (selectOnSuccess && stillWanted != null)) &&
-        (_appLocked || !(stillWanted?.call() ?? true));
+        (recoveredWindow && _appLocked) ||
+        ((background?.userInitiated == true ||
+                (selectOnSuccess && stillWanted != null)) &&
+            (_appLocked || !(stillWanted?.call() ?? true)));
     if (cancelled()) {
       return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
     }
-    final foregroundCancelled = selectOnSuccess && stillWanted != null
-        ? cancelled
-        : null;
     // The caller looked the bridge up before this call: once anything has
     // touched the bridge since, that answer is stale.
     final callerEpoch = _bridgeEpoch(key.bridge);
     final bridgeWasBusy = _hasBridgeWork({key.bridge.value});
-    final snapshot = _controllers[key.value];
     if (snapshot != null && snapshot.state.isLive) {
       // Already attached, or still opening: nothing to resolve.
       return _runOnBridges([key.bridge], () async {
@@ -1150,6 +1162,7 @@ class AcpSessionManager {
         }
         return _Continue(
           _reconnectSession(
+            restoredWindow: recoveredWindow,
             hostId: hostId,
             providerId: providerId,
             bridgeId: bridgeId,
@@ -1248,6 +1261,20 @@ class AcpSessionManager {
       }
     }
 
+    // Opening Recents can join a helper-restored adapter through the
+    // session claim before this device has seen its workspace snapshot.
+    if (remoteBridge != null &&
+        remoteBridge.recoveryPending &&
+        remoteBridge.providerId == providerId &&
+        remoteBridge.reportsSession(acpSessionId)) {
+      recoveredWindow = true;
+    }
+
+    final foregroundCancelled =
+        selectOnSuccess && (stillWanted != null || recoveredWindow)
+        ? cancelled
+        : null;
+
     bool bridgeCanResume() {
       final bridge = remoteBridge;
       return bridge != null &&
@@ -1306,6 +1333,7 @@ class AcpSessionManager {
         return _Done(AcpSessionLaunchStarted(key));
       }
       Future<AcpSessionLaunchResult> again() => _reconnectSession(
+        restoredWindow: recoveredWindow,
         hostId: hostId,
         providerId: providerId,
         bridgeId: bridgeId,
@@ -1458,7 +1486,11 @@ class AcpSessionManager {
 
       // Re-attach an existing (detached) controller in place when
       // possible. Its history load runs outside the queue.
-      if (existing != null && !heldElsewhere) {
+      // A recovered window has a new process. Its old sequence numbers,
+      // initialization and pending permission requests belong to the old one.
+      final restored =
+          existing != null && existing.attachment.bridgeKey != key.bridge;
+      if (existing != null && !heldElsewhere && !restored) {
         final selectedBefore = _selectedKeyValue;
         background?.hold(existing, priorReason: existing.state.detachReason);
         final held = foregroundCancelled == null ? null : _holdDispatch([key]);
@@ -1552,11 +1584,15 @@ class AcpSessionManager {
         return _Continue(pending);
       }
 
-      // Another device held the input. Open afresh like any device joining
-      // a live bridge: its pending requests replay to the new attachment,
-      // and the history the frozen view is missing reloads. The frozen view
-      // stays until the new attach is ready, and comes back if it fails or
-      // finds the input still held.
+      // A disconnect can interrupt setup after initialize but before the
+      // settings reach the adapter. Until the first successful session/load,
+      // reapply the saved settings when the unclaimed adapter is opened.
+      final freshAdapter =
+          recoveredWindow &&
+          liveBridge.providerId == providerId &&
+          liveBridge.sessionId == null &&
+          liveBridge.reportsSession(acpSessionId) &&
+          liveBridge.recoveryPending;
       return _Continue(
         _attachAndOpen(
           hostId: hostId,
@@ -1566,13 +1602,20 @@ class AcpSessionManager {
           existingSessionId: acpSessionId,
           confirmInstall: null,
           chooseAuthentication: chooseAuthentication,
-          permissionPolicy: permissionPolicy,
+          permissionPolicy: restored
+              ? existing._permissionPolicy
+              : permissionPolicy,
           workspace: reconnectWorkspace,
           liveBridge: liveBridge,
-          cancelled: foregroundCancelled,
+          cancelled: recoveredWindow || restored
+              ? cancelled
+              : foregroundCancelled,
           selectOnSuccess: selectOnSuccess,
           takeOver: takeOver,
-          replacing: heldElsewhere ? existing : null,
+          replacing: heldElsewhere || restored ? existing : null,
+          loadStoredSession: restored || freshAdapter,
+          freshHelperAdapter: freshAdapter,
+          restoredWindow: recoveredWindow,
           onSessionPublished: onSessionPublished,
           background: background,
         ),
@@ -2870,17 +2913,43 @@ class AcpSessionManager {
 
   Future<int> Function(AcpClient client)? _savedModelProviderApplier(
     int hostId,
-    String agentId,
-  ) {
+    String agentId, {
+    bool Function()? cancelled,
+    String? recoveryBridgeId,
+    String? recoverySessionId,
+  }) {
     final store = _modelProviders;
     if (store == null) return null;
-    return (client) => applySavedAcpModelProviders(
-      store: store,
-      client: client,
-      hostId: hostId,
-      agentId: agentId,
-      diagnostics: _diagnostics,
-    );
+    return (client) async {
+      if (recoveryBridgeId != null) {
+        // A previous writer can finish loading or disconnect during the
+        // handshake. Check the actual claim after this client initializes.
+        if (cancelled?.call() == true ||
+            !(client.initialization?.agentCapabilities.providers ?? false)) {
+          return 0;
+        }
+        final current = await _connector.bridgeStatus(hostId, recoveryBridgeId);
+        if (!current.recoveryPending ||
+            current.id != recoveryBridgeId ||
+            current.providerId != agentId ||
+            current.sessionId != null ||
+            current.state != MonkeyMuxAcpProviderState.running ||
+            current.clientCount != 1 ||
+            recoverySessionId == null ||
+            current.hasTurnInFlightFor(recoverySessionId) ||
+            !current.reportsSession(recoverySessionId)) {
+          return 0;
+        }
+      }
+      return applySavedAcpModelProviders(
+        store: store,
+        client: client,
+        hostId: hostId,
+        agentId: agentId,
+        diagnostics: _diagnostics,
+        cancelled: cancelled,
+      );
+    };
   }
 
   /// Detaches locally from [key] while leaving the remote bridge running.
@@ -2938,6 +3007,114 @@ class AcpSessionManager {
 
   /// Explicitly stops the remote bridge for [key] and releases resources.
   Future<void> stopSession(AcpSessionKey key) => _stopSessions([key]);
+
+  // Workspace lookup waits for this exact migration while it is in flight.
+  // The window snapshot, independent of this map, identifies restored chats.
+  final _recentBridgeMoves = <String, Future<void>>{};
+
+  Future<void> _moveRecentBridge(
+    AcpSessionKey key,
+    List<String> previous,
+  ) async {
+    try {
+      await _recentSessions.moveToBridge(key, previous);
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.manager',
+        'recent_move_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+    }
+  }
+
+  final _bridgeAdoptions = <String, Future<void>>{};
+
+  /// Waits for a prior bridge's teardown before choosing the default chat.
+  Future<void>? pendingBridgeAdoption(AcpSessionKey key) =>
+      _bridgeAdoptions[key.value];
+
+  /// Moves a detached conversation to the new bridge reported for its
+  /// restored window. Keep the transcript, draft and detach reason while
+  /// waiting for the next open. A fork on the same old bridge stays separate.
+  void adoptRestoredBridge(
+    AcpSessionKey key, {
+    required List<String> previousBridgeIds,
+  }) {
+    if (_disposed || key.acpSessionId.isEmpty || previousBridgeIds.isEmpty) {
+      return;
+    }
+    _recentBridgeMoves.putIfAbsent(
+      key.value,
+      () => _moveRecentBridge(key, previousBridgeIds).whenComplete(() {
+        unawaited(_recentBridgeMoves.remove(key.value));
+      }),
+    );
+    if (_controllers.containsKey(key.value) ||
+        _bridgeAdoptions.containsKey(key.value)) {
+      return;
+    }
+    for (final id in previousBridgeIds.reversed) {
+      final old = AcpSessionKey(
+        host: key.host,
+        provider: key.provider,
+        bridgeId: id,
+        acpSessionId: key.acpSessionId,
+      );
+      final controller = _controllers[old.value];
+      if (controller == null) continue;
+      if (controller._dispatchHolds > 0 ||
+          (controller.state.status == AcpConnectionStatus.detached &&
+              controller._holdsAttachment) ||
+          _hasBridgeWork({old.bridge.value, key.bridge.value})) {
+        // A detach publishes before releasing its lease. Join the lifecycle
+        // queue behind it and recheck both identities once it settles.
+        _bridgeAdoptions[key.value] = _finishBridgeAdoption(old, key)
+            .whenComplete(() {
+              unawaited(_bridgeAdoptions.remove(key.value));
+            });
+      } else {
+        _adoptDetachedController(old, key);
+      }
+      return;
+    }
+  }
+
+  Future<void> _finishBridgeAdoption(
+    AcpSessionKey old,
+    AcpSessionKey key,
+  ) async {
+    try {
+      await _runOnBridges<void>([old.bridge, key.bridge], () async {
+        _adoptDetachedController(old, key);
+        return const _Done(null);
+      });
+    } on AcpConnectionClosedException {
+      // The session manager was disposed while the detach finished.
+    }
+  }
+
+  void _adoptDetachedController(AcpSessionKey old, AcpSessionKey key) {
+    final controller = _controllers[old.value];
+    if (controller == null ||
+        _controllers.containsKey(key.value) ||
+        controller.state.status != AcpConnectionStatus.detached ||
+        controller._holdsAttachment ||
+        controller._replacementSessionId != null ||
+        _closedWindowBridges.contains(old.bridge.value) ||
+        _closedWindowBridges.contains(key.bridge.value)) {
+      return;
+    }
+    _controllers.remove(old.value);
+    controller
+      .._key = key
+      .._state = controller.state.copyWith(key: key)
+      .._commitPublishedState();
+    _controllers[key.value] = controller;
+    if (_selectedKeyValue == old.value) _selectedKeyValue = key.value;
+    _recordSuccessor(old.value, key.value);
+    _rekey(old, key);
+    _emit();
+  }
 
   /// Returns the key [key]'s session is currently tracked under.
   ///
@@ -4460,6 +4637,7 @@ class AcpSessionManager {
       fields: {'hostId': hostId, 'bridgeId': bridgeId},
     );
     return _reconnectSession(
+      restoredWindow: false,
       hostId: hostId,
       providerId: launch.providerId,
       bridgeId: bridgeId,
@@ -4494,6 +4672,8 @@ class AcpSessionManager {
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     bool selectOnSuccess = true,
     bool startedBridge = false,
+    bool freshHelperAdapter = false,
+    bool restoredWindow = false,
     DateTime? bridgeStartedAt,
     bool takeOver = false,
     _SessionController? replacing,
@@ -4532,9 +4712,16 @@ class AcpSessionManager {
           ),
           clock: _clock,
           diagnostics: _diagnostics,
-          // Only a process this launch started lacks the saved settings.
-          afterFreshInitialize: startedBridge
-              ? _savedModelProviderApplier(hostId, launch.providerId)
+          // A fresh helper-owned bridge needs settings too, but must not
+          // be stopped as an orphan if this device's attach fails.
+          afterFreshInitialize: startedBridge || freshHelperAdapter
+              ? _savedModelProviderApplier(
+                  hostId,
+                  launch.providerId,
+                  cancelled: cancelled,
+                  recoveryBridgeId: freshHelperAdapter ? bridgeId : null,
+                  recoverySessionId: existingSessionId,
+                )
               : null,
         );
     _attachments[bridgeKey.value] = attachment;
@@ -4581,6 +4768,11 @@ class AcpSessionManager {
         ? selectedKeyBeforeProvisional
         : selectionBaseline.value;
     final replacedKeyValue = replacing?.state.key.value;
+    // A recovered process can ask for approval before session/load answers.
+    // Publish the new controller for those requests, but retain the previous
+    // transcript until the load commits.
+    final restoring =
+        replacing != null && replacing.attachment.bridgeKey != bridgeKey;
     String? provisionalKeyValue;
     AcpSessionKey? publishedKey;
 
@@ -4599,6 +4791,17 @@ class AcpSessionManager {
     void discardProvisionalController() {
       final value = provisionalKeyValue;
       if (value == null || !identical(_controllers[value], controller)) return;
+      if (restoring) {
+        if (_appLocked) {
+          replacing._state = replacing.state.copyWith(
+            detachReason: AcpDetachReason.authLock,
+          );
+          replacing._commitPublishedState();
+        }
+        _controllers[value] = replacing;
+        _emit();
+        return;
+      }
       _controllers.remove(value);
       if (_selectedKeyValue == value) {
         final prior = selectedKeyBeforeProvisional;
@@ -4616,7 +4819,7 @@ class AcpSessionManager {
     // the new attach found.
     Future<AcpSessionLaunchResult?> keepHeldController() async {
       if (cancelled?.call() == true) return null;
-      if (replacing != null) {
+      if (replacing != null && !restoring) {
         final writer = controller.state.remoteWriter;
         if (writer == null) return null;
         await controller.disposeLocal(permanent: false);
@@ -4640,7 +4843,18 @@ class AcpSessionManager {
           !identical(_controllers[value], controller)) {
         return null;
       }
-      controller._commitPublishedState();
+      if (restoring) {
+        // The writer declined the attach before any history arrived. Keep
+        // the detached transcript and update only who holds the new bridge.
+        replacing._state = replacing.state.copyWith(
+          transportState: controller.state.transportState,
+        );
+        replacing._commitPublishedState();
+        _controllers[value] = replacing;
+        await controller.disposeLocal(permanent: false);
+      } else {
+        controller._commitPublishedState();
+      }
       if (keepsSelection(value)) {
         _select(value);
       } else {
@@ -4659,6 +4873,7 @@ class AcpSessionManager {
     // has loaded its history and still owns the destination.
     if (cancelled != null) controller._dispatchHolds++;
     final openFuture = controller.open(
+      fallbackTranscript: restoring ? replacing._timelineBuilder : null,
       cancelled: cancelled,
       background: background,
       hostId: hostId,
@@ -4671,7 +4886,7 @@ class AcpSessionManager {
     if ((existingSessionId != null ||
             onSessionPublished != null ||
             publishProvisional) &&
-        replacing == null) {
+        (replacing == null || restoring)) {
       // Publish the connecting state before setup finishes so the real
       // conversation shell can replace the terminal immediately. A
       // reconnect's identity is already stable, and its history rebuilds
@@ -4803,6 +5018,7 @@ class AcpSessionManager {
                   required replace,
                   required onSessionPublished,
                 }) => reconnectSession(
+                  restoredWindow: restoredWindow,
                   hostId: hostId,
                   providerId: launch.providerId,
                   bridgeId: bridgeId,
@@ -4862,7 +5078,7 @@ class AcpSessionManager {
         if (controller._backgroundIngest) {
           controller.setBackgroundIngest(background: false);
         }
-        if (background != null && _appLocked) {
+        if ((background != null || restoring) && _appLocked) {
           // The app locked while this attached: it stays detached like the
           // others.
           await controller.detach(AcpDetachReason.authLock);
@@ -5424,6 +5640,7 @@ class AcpSessionManager {
     AcpSessionKey key,
   ) async {
     try {
+      if (_recentBridgeMoves[key.value] case final move?) await move;
       final recents = await _recentSessions.list();
       return recents.firstWhereOrNull((recent) => recent.key == key)?.workspace;
     } on Object catch (error) {
@@ -9069,7 +9286,15 @@ class _SessionController {
     required String? existingSessionId,
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     AcpAuthenticationChooser? chooseAuthentication,
+    AcpTimelineBuilder? fallbackTranscript,
   }) async {
+    if (fallbackTranscript != null) {
+      // Reserve the local message IDs without inheriting any queued input.
+      _timelineBuilder.retainPendingPromptsFrom(
+        fallbackTranscript,
+        pendingMessageIds: const {},
+      );
+    }
     final now = _clock();
     // Provisional key until the real session id is known.
     _key = AcpSessionKey.of(
@@ -9101,16 +9326,7 @@ class _SessionController {
     // A fork may be busy while the parent is no longer loaded. In that
     // case require an exact load or resume, never a new conversation.
     final userInitiatedResume = background?.userInitiated == true;
-    final requireLoad =
-        userInitiatedResume &&
-        reattachingLiveBridge &&
-        !liveBridge.reportsSession(existingSessionId);
-    final reattachingActiveTurn =
-        reattachingLiveBridge &&
-        !requireLoad &&
-        (userInitiatedResume
-            ? liveBridge.hasTurnInFlightFor(existingSessionId)
-            : liveBridge.inFlightTurnCount > 0);
+    var reattachingActiveTurn = false;
     final holdHistoryReplay = existingSessionId != null;
     _needsInitialHistory = holdHistoryReplay;
     _historyRestoreUnavailable = false;
@@ -9203,6 +9419,29 @@ class _SessionController {
             });
       late final String resolvedSessionId;
       try {
+        // A shared recovery attach waits for the first client to start
+        // loading or disconnect. The pre-attach list cannot tell which won.
+        final recovering = reattachingLiveBridge && liveBridge.recoveryPending;
+        var setupBridge = liveBridge;
+        if (recovering) {
+          setupBridge = await _restoredBridgeForSetup(
+            existingSessionId,
+            cancelled,
+          );
+        }
+        final exact = userInitiatedResume || recovering;
+        final requireLoad =
+            exact &&
+            existingSessionId != null &&
+            setupBridge != null &&
+            !setupBridge.reportsSession(existingSessionId);
+        reattachingActiveTurn =
+            existingSessionId != null &&
+            setupBridge != null &&
+            !requireLoad &&
+            (exact
+                ? setupBridge.hasTurnInFlightFor(existingSessionId)
+                : setupBridge.inFlightTurnCount > 0);
         if (requireLoad &&
             !init.agentCapabilities.loadSession &&
             !init.agentCapabilities.session.resume) {
@@ -9214,11 +9453,15 @@ class _SessionController {
                 existingSessionId,
                 init,
                 chooseAuthentication,
-                liveBridge: liveBridge,
+                liveBridge: setupBridge,
                 cancelled: cancelled,
               );
         if (holdHistoryReplay) {
           await _drainHistoryReplayNotifications();
+          if (fallbackTranscript != null &&
+              resolvedSessionId == existingSessionId) {
+            _timelineBuilder.retainConversationIfEmpty(fallbackTranscript);
+          }
           _applyHistoryUnavailableWarningIfNeeded();
         }
         if (existingSessionId != null &&
@@ -9305,6 +9548,47 @@ class _SessionController {
     // so the readiness transition's earlier drain could not send input.
     scheduleMicrotask(() => unawaited(_drainPromptQueue()));
     return _key;
+  }
+
+  // A peer's initial load is setup, not a running prompt. Stay in the
+  // initializing state with permission routing enabled until it settles.
+  Future<MonkeyMuxAcpBridgeMetadata> _restoredBridgeForSetup(
+    String sessionId,
+    bool Function()? cancelled,
+  ) async {
+    final waiting = Stopwatch();
+    while (true) {
+      _checkSetupAuthorization(cancelled);
+      if (_disposed || !_holdsAttachment) {
+        throw const AcpConnectionClosedException();
+      }
+      final current = await attachment.readStatus();
+      _checkSetupAuthorization(cancelled);
+      if (_disposed ||
+          !_holdsAttachment ||
+          current.id != _key.bridgeId ||
+          current.providerId != _key.providerId ||
+          current.state != MonkeyMuxAcpProviderState.running) {
+        throw const AcpConnectionClosedException();
+      }
+      if (!current.recoveryPending || !current.hasTurnInFlightFor(sessionId)) {
+        if (!waiting.isRunning || current.sessionId == sessionId) {
+          return current;
+        }
+        break;
+      }
+      if (waiting.elapsed >= const Duration(seconds: 60)) break;
+      waiting.start();
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+    }
+    throw _LaunchException(
+      _key,
+      const AcpSessionError(
+        kind: AcpSessionErrorKind.bridgeUnavailable,
+        message: 'The other device did not finish restoring this conversation. Try again.',
+        retryable: true,
+      ),
+    );
   }
 
   /// Runs session setup, letting [chooseAuthentication] resolve one
@@ -15793,6 +16077,12 @@ class _SessionController {
       final queued = _promptQueue.removeFirst();
       if (queued.localMessageId == _state.steeringMessageId) continue;
       if (!queued.completer.isCompleted) {
+        // After a reboot the old bridge cannot confirm which prompts it
+        // dispatched. Offer the composer its normal lost-turn recovery.
+        if (queued.inBridgeQueue && attachment.bridgeKey != _key.bridge) {
+          queued.completer.completeError(const AcpConnectionClosedException());
+          continue;
+        }
         queued.completer.completeError(
           // The bridge still sends what waits in its queue, unless the
           // agent is being stopped and the bridge with it.

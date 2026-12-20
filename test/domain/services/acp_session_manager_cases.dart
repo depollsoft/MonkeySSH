@@ -8726,6 +8726,343 @@ void registerDomainServicesAcpSessionManagerTests() {
           return gate;
         }
 
+        test('locking while replacing an exited recovery from Recents prevents attach', () async {
+          final gate = heldGate();
+          connector
+            ..startGate = gate.future
+            ..remoteMetadata = [
+              MonkeyMuxAcpBridgeMetadata(
+                id: 'expired',
+                provider: 'Copilot CLI',
+                providerId: AcpBuiltinProviderIds.copilotCli,
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.exited,
+                openSessionIds: const {'saved'},
+                recoveryPending: true,
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 1,
+              ),
+            ];
+          final opening = manager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'expired',
+            acpSessionId: 'saved',
+            cwd: '/repo',
+          );
+          await _pump();
+          expect(connector.startedBridges, hasLength(1));
+          manager.setAppLocked(locked: true);
+          gate.complete();
+          expect(await opening, isA<AcpSessionLaunchFailed>());
+          expect(connector.servers, isEmpty);
+          expect(manager.liveSessionKeyValues, isEmpty);
+        });
+
+        for (final replay in [null, 'provider replay']) {
+          test(
+            'a restored resume keeps messages only without replay ($replay)',
+            () async {
+              final custom = _FakeConnector(
+                serverFactory: (_, id) => _FakeAcpServer(
+                  supportsLoad: false,
+                  replayTextOnResume: id == 'new' ? replay : null,
+                ),
+              );
+              final target = buildManagerWith(custom);
+              final old = await start(target);
+              custom.servers[old.bridgeId]!.pushUpdate(old.acpSessionId, {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'earlier conversation'},
+              });
+              await _pump();
+              await target.detachSession(
+                old,
+                reason: AcpDetachReason.connectionLost,
+              );
+              final next = AcpSessionKey(
+                host: old.host,
+                provider: old.provider,
+                bridgeId: 'new',
+                acpSessionId: old.acpSessionId,
+              );
+              custom.availableBridges.add(next.bridgeId);
+              target.adoptRestoredBridge(
+                next,
+                previousBridgeIds: [old.bridgeId],
+              );
+              expect(
+                await reconnect(target, next),
+                isA<AcpSessionLaunchStarted>(),
+              );
+              final state = target.state.sessions.single;
+              final message = state.timeline.entries
+                  .whereType<AcpMessageEntry>()
+                  .single;
+              expect(
+                message.content.whereType<AcpTextContent>().single.text,
+                replay ?? 'earlier conversation',
+              );
+              expect(state.pendingPermissions, isEmpty);
+              expect(state.timeline.queuedPrompts, isEmpty);
+            },
+          );
+        }
+
+        test(
+          'a restored bridge waits for a detach already requested',
+          () async {
+            final old = await start(manager);
+            final next = AcpSessionKey(
+              host: old.host,
+              provider: old.provider,
+              bridgeId: 'new',
+              acpSessionId: old.acpSessionId,
+            );
+            connector.availableBridges.add(next.bridgeId);
+            final detaching = manager.detachSession(old);
+            manager.adoptRestoredBridge(
+              next,
+              previousBridgeIds: [old.bridgeId],
+            );
+            final loading = reconnect(manager, next, background: true);
+            await detaching;
+            expect(await loading, isCancelled());
+            expect(manager.state.sessions.single.key, next);
+            expect(
+              manager.state.sessions.single.detachReason,
+              AcpDetachReason.user,
+            );
+            expect(connector.servers[next.bridgeId], isNull);
+          },
+        );
+
+        test(
+          'a retry on a cold restored bridge still checks the lock',
+          () async {
+            final custom = _FakeConnector(
+              serverFactory: (_, _) => _FakeAcpServer(rejectInitialize: true),
+            );
+            final target = buildManagerWith(custom);
+            custom.availableBridges.add('restored');
+            final result = await target.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'restored',
+              acpSessionId: 'session',
+              cwd: '/repo',
+              restoredWindow: true,
+              onSessionPublished: (_) {},
+            );
+            final key = (result as AcpSessionLaunchFailed).key!;
+            expect(target.setupFailure(key), isNotNull);
+            final gate = heldGate();
+            custom.listGate = gate.future;
+            final retry = target.retrySetup(key);
+            await _pump();
+            target.setAppLocked(locked: true);
+            gate.complete();
+            expect(await retry, isDeferred());
+            expect(custom.connectionAcknowledgements['restored'], [0]);
+          },
+        );
+
+        test(
+          'a lock during cold restored bridge lookup prevents attach',
+          () async {
+            final old = await start(manager);
+            final fresh = buildManagerWith(connector);
+            final next = (await recentSessions.list()).single
+                .copyWith(bridgeId: 'new')
+                .key;
+            connector.availableBridges.add(next.bridgeId);
+            final gate = heldGate();
+            connector.listGate = gate.future;
+            fresh.adoptRestoredBridge(next, previousBridgeIds: [old.bridgeId]);
+            for (var i = 1; i < 40; i++) {
+              fresh.adoptRestoredBridge(
+                AcpSessionKey(
+                  host: next.host,
+                  provider: next.provider,
+                  bridgeId: 'bridge-$i-new',
+                  acpSessionId: 'chat-$i',
+                ),
+                previousBridgeIds: ['bridge-$i-old'],
+              );
+            }
+            final loading = fresh.reconnectSession(
+              hostId: next.hostId,
+              providerId: next.providerId,
+              bridgeId: next.bridgeId,
+              acpSessionId: next.acpSessionId,
+              cwd: '/repo',
+              restoredWindow: true,
+            );
+            await _pump();
+            fresh.setAppLocked(locked: true);
+            gate.complete();
+            expect(await loading, isDeferred());
+            expect(connector.servers[next.bridgeId], isNull);
+          },
+        );
+
+        test('a restored bridge moves Recents and workspace settings after an app restart', () async {
+          final old = await start(manager);
+          await recentSessions.setLastSelected(old);
+          final ref = (await recentSessions.list()).single;
+          await recentSessions.record(
+            ref.copyWith(
+              additionalDirectories: ['/other'],
+              mcpServerIds: const [],
+            ),
+          );
+          final next = ref.copyWith(bridgeId: 'new').key;
+          connector.availableBridges
+            ..clear()
+            ..add(next.bridgeId);
+          final fresh = buildManagerWith(connector)
+            ..adoptRestoredBridge(next, previousBridgeIds: [old.bridgeId]);
+          expect(await reconnect(fresh, next), isA<AcpSessionLaunchStarted>());
+          final moved = (await recentSessions.list()).single;
+          expect(moved.key, next);
+          expect(moved.additionalDirectories, ['/other']);
+          expect(moved.mcpServerIds, isEmpty);
+          expect(await recentSessions.getLastSelected(), next);
+        });
+
+        for (final lock in [true, false]) {
+          test(
+            'a restored bridge exposes approvals during load, lock $lock',
+            () async {
+              final gate = heldGate();
+              final custom = _FakeConnector(
+                serverFactory: (_, _) => _FakeAcpServer(
+                  loadResponseGate: gate.future,
+                  permissionIdOnLoad: 'perm-load',
+                ),
+              );
+              final target = buildManagerWith(custom);
+              final old = await start(target);
+              await target.detachSession(
+                old,
+                reason: AcpDetachReason.connectionLost,
+              );
+              custom.availableBridges
+                ..clear()
+                ..add('restored');
+              final next = AcpSessionKey(
+                host: old.host,
+                provider: old.provider,
+                bridgeId: 'restored',
+                acpSessionId: old.acpSessionId,
+              );
+              target.adoptRestoredBridge(
+                next,
+                previousBridgeIds: [old.bridgeId],
+              );
+              final loading = reconnect(target, next);
+              await _pump();
+              final pending =
+                  target.state.sessions.single.pendingPermissions.single;
+              final server = custom.servers[next.bridgeId]!;
+              if (lock) {
+                target.setAppLocked(locked: true);
+                gate.complete();
+                expect(await loading, isA<AcpSessionLaunchFailed>());
+                expect(server.closed, isTrue);
+                expect(target.state.sessions.single.isLive, isFalse);
+                expect(
+                  target.state.sessions.single.detachReason,
+                  AcpDetachReason.authLock,
+                );
+              } else {
+                final answer = target.respondToPermission(
+                  next,
+                  pending.requestKey,
+                  'allow',
+                );
+                gate.complete();
+                await answer;
+                expect(await loading, isA<AcpSessionLaunchStarted>());
+                expect(server.permissionResponses, contains('perm-load'));
+              }
+            },
+          );
+        }
+
+        for (final reason in AcpDetachReason.values) {
+          test('restored native bridge keeps one chat after $reason', () async {
+            final old = await start(manager);
+            connector.lastDeliveredSequences[old.bridgeId] = 1234;
+            manager.setAppLocked(locked: reason == AcpDetachReason.authLock);
+            await manager.detachSession(old, reason: reason);
+            manager.setAppLocked(locked: false);
+            connector.availableBridges
+              ..clear()
+              ..add('restored');
+            final next = AcpSessionKey(
+              host: old.host,
+              provider: old.provider,
+              bridgeId: 'restored',
+              acpSessionId: old.acpSessionId,
+            );
+
+            manager.adoptRestoredBridge(
+              next,
+              previousBridgeIds: [old.bridgeId],
+            );
+            expect(manager.state.sessions.single.key, next);
+            expect(manager.state.sessions.single.detachReason, reason);
+            expect(manager.resolveCurrentKey(old), next);
+            final result = await reconnect(manager, next, background: true);
+            if (reason != AcpDetachReason.connectionLost) {
+              expect(result, isCancelled());
+              expect(connector.servers['restored'], isNull);
+              expect(
+                await reconnect(manager, next),
+                isA<AcpSessionLaunchStarted>(),
+              );
+            } else {
+              expect(result, isA<AcpSessionLaunchStarted>());
+            }
+            expect(manager.state.sessions.single.isLive, isTrue);
+            expect(connector.connectionAcknowledgements['restored'], [0]);
+            expect(connector.servers['restored']!.loadRequests, [
+              (old.acpSessionId, '/repo'),
+            ]);
+            expect(connector.startedBridges, [old.bridgeId]);
+            expect(connector.stoppedBridges, isEmpty);
+          });
+        }
+
+        test(
+          'a different conversation or live chat never changes bridge',
+          () async {
+            final old = await start(manager);
+            void adopt(String sessionId) => manager.adoptRestoredBridge(
+              AcpSessionKey(
+                host: old.host,
+                provider: old.provider,
+                bridgeId: 'new',
+                acpSessionId: sessionId,
+              ),
+              previousBridgeIds: [old.bridgeId],
+            );
+            adopt(old.acpSessionId);
+            expect(manager.state.sessions.single.key, old);
+            await manager.detachSession(
+              old,
+              reason: AcpDetachReason.connectionLost,
+            );
+            adopt('other');
+            expect(manager.state.sessions.single.key, old);
+          },
+        );
+
         test('a request for another window does not wait for a background '
             'history load', () async {
           isPro = true;

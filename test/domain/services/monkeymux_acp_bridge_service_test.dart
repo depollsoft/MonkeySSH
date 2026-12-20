@@ -1416,6 +1416,7 @@ void main() {
           session,
           'work',
           providerId: any(named: 'providerId'),
+          nativeAcpDefaultStore: any(named: 'nativeAcpDefaultStore'),
           provider: any(named: 'provider'),
           command: any(named: 'command'),
           cwd: any(named: 'cwd'),
@@ -1442,6 +1443,18 @@ void main() {
         monkeyMuxService: mux,
       );
       const launches = [
+        (
+          providerId: 'builtin:antigravity-acp',
+          label: 'Antigravity',
+          argv: ['/opt/bin/agy', 'acp'],
+          executable: '/opt/bin/agy',
+        ),
+        (
+          providerId: 'builtin:codex-acp',
+          label: 'Overridden Codex',
+          argv: ['env', 'CODEX_HOME=/other', 'codex-acp'],
+          executable: 'codex-acp',
+        ),
         (
           providerId: 'builtin:cursor-agent-acp',
           label: 'Cursor Agent',
@@ -1503,6 +1516,11 @@ void main() {
                     session,
                     'work',
                     providerId: launch.providerId,
+                    nativeAcpDefaultStore: const {
+                      'builtin:cursor-agent-acp',
+                      'builtin:opencode',
+                      'builtin:antigravity-acp',
+                    }.contains(launch.providerId),
                     provider: launch.label,
                     command: captureAny(named: 'command'),
                     cwd: '/home/demo/project',
@@ -1933,6 +1951,7 @@ void main() {
         session,
         'work',
         providerId: any(named: 'providerId'),
+        nativeAcpDefaultStore: any(named: 'nativeAcpDefaultStore'),
         provider: any(named: 'provider'),
         command: any(named: 'command'),
         cwd: any(named: 'cwd'),
@@ -2595,6 +2614,7 @@ touch "$HOME/installed"
                   {
                     ..._metadata(),
                     'openSessionIds': ['parent', '', 'x' * 257, 12],
+                    'recoveryPending': true,
                     'providerId': 'any-agent',
                     'provider': 'Any agent',
                     'sessionTitle': 'Fix UI Alignment And Reconnect State',
@@ -2618,6 +2638,7 @@ touch "$HOME/installed"
     expect(bridges, hasLength(3));
     expect(bridges[0].sessionTitle, 'Fix UI Alignment And Reconnect State');
     expect(bridges[0].openSessionIds, {'parent'});
+    expect(bridges[0].recoveryPending, isTrue);
     expect(bridges[0].reportsSession('parent'), isTrue);
     expect(bridges[0].reportsSession('session-1'), isTrue);
     expect(bridges[0].reportsSession('unrelated'), isFalse);
@@ -4902,6 +4923,7 @@ touch "$HOME/installed"
         session,
         'work',
         providerId: any(named: 'providerId'),
+        nativeAcpDefaultStore: any(named: 'nativeAcpDefaultStore'),
         provider: any(named: 'provider'),
         command: any(named: 'command'),
         cwd: any(named: 'cwd'),
@@ -7094,6 +7116,7 @@ touch "$HOME/installed"
             'main',
             windowId: '@3',
             providerId: AcpBuiltinProviderIds.claudeAgent,
+            nativeAcpDefaultStore: true,
             provider: 'Claude Code',
             command: any(named: 'command'),
             cwd: any(named: 'cwd'),

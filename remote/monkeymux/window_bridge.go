@@ -221,6 +221,7 @@ func (s *muxServer) promoteWindowToAcp(
 		nativeAcpBridgeID:          bridgeID,
 		nativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
 		nativeAcpProviderID:        request.ProviderID,
+		nativeAcpDefaultStore:      request.NativeAcpDefaultStore,
 		replaceOrder:               oldOrder,
 		activateOnlyIfNoActive:     true,
 	}

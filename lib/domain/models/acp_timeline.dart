@@ -3080,6 +3080,24 @@ class AcpTimelineBuilder {
     }
   }
 
+  /// Retains the visible conversation when a replacement provider resumes
+  /// without replaying history. No old permissions, queued prompts, tool
+  /// controls, routing state or in-progress message bindings are transferred.
+  void retainConversationIfEmpty(AcpTimelineBuilder previous) {
+    if (_entries.isNotEmpty) return;
+    for (final entry in previous._entries) {
+      if (entry is! AcpMessageEntry && entry is! AcpQuestionResponseEntry) {
+        continue;
+      }
+      _entries.add(entry);
+      _totalBytes += approximateTimelineEntryBytes(entry);
+      _nextOrder = math.max(_nextOrder, entry.order + 1);
+    }
+    _overflowed = _overflowed || previous._overflowed;
+    _turnStartOrder = _nextOrder;
+    _enforceLimits();
+  }
+
   /// Carries unsent local prompts into a replacement history after a reload.
   /// Their identifiers remain valid for dispatch and failed-send rollback.
   void retainPendingPromptsFrom(

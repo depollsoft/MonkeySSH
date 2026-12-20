@@ -199,8 +199,12 @@ Future<int> applySavedAcpModelProviders({
   required int hostId,
   required String agentId,
   required DiagnosticsLogger diagnostics,
+  bool Function()? cancelled,
 }) async {
-  if (!(client.initialization?.agentCapabilities.providers ?? false)) return 0;
+  if (cancelled?.call() == true ||
+      !(client.initialization?.agentCapabilities.providers ?? false)) {
+    return 0;
+  }
   List<AcpModelProviderOverride> overrides;
   try {
     overrides = await store.read(hostId, agentId);
@@ -215,6 +219,8 @@ Future<int> applySavedAcpModelProviders({
   var failed = 0;
   var applied = 0;
   for (final override in overrides) {
+    // The app may lock during the read or a preceding provider request.
+    if (cancelled?.call() == true) break;
     if (override.hasUnreadableSecrets) {
       failed++;
       continue;

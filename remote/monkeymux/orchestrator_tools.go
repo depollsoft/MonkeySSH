@@ -1702,6 +1702,7 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 	}
 	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:                  "start_acp_bridge",
+		NativeAcpDefaultStore: len(args.Env) == 0 && len(args.AgentArgs) == 0,
 		Name:                  windowName,
 		ProviderID:            providerID,
 		Provider:              providerLabel,

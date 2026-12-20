@@ -96,6 +96,36 @@ class AcpRecentSessionsService {
     await _write(bounded);
   });
 
+  /// Follows an exact restored chat without changing recency or replacing
+  /// newer workspace settings already recorded for its new bridge.
+  Future<void> moveToBridge(
+    AcpSessionKey key,
+    List<String> previousBridgeIds,
+  ) => _mutations.run(() async {
+    bool previous(AcpSessionKey candidate) =>
+        candidate.hostId == key.hostId &&
+        candidate.providerId == key.providerId &&
+        candidate.acpSessionId == key.acpSessionId &&
+        candidate.bridgeId != key.bridgeId &&
+        previousBridgeIds.contains(candidate.bridgeId);
+    final entries = await list();
+    if (entries.any((entry) => previous(entry.key))) {
+      var recorded = entries.any((entry) => entry.key == key);
+      final moved = <AcpRecentSessionRef>[];
+      for (final entry in entries) {
+        if (!previous(entry.key)) {
+          moved.add(entry);
+        } else if (!recorded) {
+          moved.add(entry.copyWith(bridgeId: key.bridgeId));
+          recorded = true;
+        }
+      }
+      await _write(moved);
+    }
+    final selected = await getLastSelected();
+    if (selected != null && previous(selected)) await _writeSelected(key);
+  });
+
   /// Removes the reference identified by [key], if present.
   Future<void> remove(AcpSessionKey key) => _mutations.run(() async {
     final existing = await list();
@@ -131,7 +161,10 @@ class AcpRecentSessionsService {
   }
 
   /// Persists [key] as the last selected session, or clears it when `null`.
-  Future<void> setLastSelected(AcpSessionKey? key) => _mutations.run(() async {
+  Future<void> setLastSelected(AcpSessionKey? key) =>
+      _mutations.run(() => _writeSelected(key));
+
+  Future<void> _writeSelected(AcpSessionKey? key) async {
     if (key == null) {
       await _settings.delete(SettingKeys.acpLastSelectedSession);
       return;
@@ -145,7 +178,7 @@ class AcpRecentSessionsService {
         'acpSessionId': key.acpSessionId,
       }),
     );
-  });
+  }
 
   static String? _bounded(String? value, int maxCharacters) {
     if (value == null || value.length <= maxCharacters) return value;

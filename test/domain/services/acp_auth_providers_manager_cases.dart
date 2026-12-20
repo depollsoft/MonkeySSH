@@ -37,6 +37,7 @@ class _Agent {
   final bool authStatus;
   final bool providers;
   final bool logout;
+  void Function(String method)? beforeReply;
 
   Map<String, Object?> status = {
     'state': 'authenticated',
@@ -75,11 +76,15 @@ class _Agent {
     if (providers) 'providers': <String, Object?>{},
   };
 
-  FakeAcpBridgeConnector connector() => FakeAcpBridgeConnector(
+  FakeAcpBridgeConnector connector({
+    MonkeyMuxAcpBridgeMetadata Function(String)? metadataBuilder,
+  }) => FakeAcpBridgeConnector(
+    metadataBuilder: metadataBuilder,
     transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
       agentCapabilities: capabilities,
       autoReplyPrompt: true,
       onRequest: (transport, id, method, params) {
+        beforeReply?.call(method);
         switch (method) {
           case 'initialize':
             transport.reply(id, <String, Object?>{
@@ -812,6 +817,126 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         });
         expect(manager.state.byKeyValue(key.value)!.warning, isNull);
       });
+
+      for (final lockAt in [
+        null,
+        'initialize',
+        'providers/set',
+        'already loaded',
+        'peer load failed',
+        'peer load finished',
+      ]) {
+        test(
+          'a restored adapter checks provider settings and peer load ($lockAt)',
+          () async {
+            await store.save(1, _agentId, _gateway);
+            await store.save(
+              1,
+              _agentId,
+              const AcpModelProviderOverride.disabled('second'),
+            );
+            final agent = _Agent(authStatus: false);
+            final joining = lockAt?.startsWith('peer load') ?? false;
+            var checks = 0;
+            final connector = agent.connector(
+              metadataBuilder: (id) {
+                final busy = joining && ++checks <= 2;
+                final loaded =
+                    lockAt == 'already loaded' ||
+                    (lockAt == 'peer load finished' && !busy);
+                return MonkeyMuxAcpBridgeMetadata(
+                  id: id,
+                  provider: 'Copilot CLI',
+                  providerId: _agentId,
+                  commandHash: 'hash',
+                  state: MonkeyMuxAcpProviderState.running,
+                  openSessionIds: const {'existing'},
+                  recoveryPending: !loaded,
+                  sessionId: loaded ? 'existing' : null,
+                  clientCount: 1,
+                  pendingRequestCount: 0,
+                  inFlightTurnCount: busy ? 1 : 0,
+                  lastActivity: DateTime(2026),
+                  startedAt: DateTime(2026),
+                  nextSequence: 4,
+                );
+              },
+            );
+            final manager = build(connector);
+            agent.beforeReply = (method) {
+              if (method == lockAt) manager.setAppLocked(locked: true);
+            };
+            final key = AcpSessionKey.of(
+              hostId: 1,
+              providerId: _agentId,
+              bridgeId: 'new',
+              acpSessionId: 'existing',
+            );
+            final result = await manager.reconnectSession(
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+              knownRemoteBridge: MonkeyMuxAcpBridgeMetadata(
+                id: key.bridgeId,
+                provider: 'Copilot CLI',
+                providerId: _agentId,
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.running,
+                openSessionIds: {key.acpSessionId},
+                recoveryPending: true,
+                clientCount: 1,
+                writer: MonkeyMuxAcpLeaseHolder(
+                  label: 'old',
+                  lastActiveAt: DateTime(2026),
+                  stale: true,
+                ),
+                pendingRequestCount: 0,
+                // The old writer may have disconnected, or begun loading
+                // while this client waited for admission.
+                inFlightTurnCount: lockAt == null ? 1 : 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 2,
+              ),
+            );
+            final methods = connector.transports[key.bridgeId]!.methods;
+            if (joining) expect(checks, greaterThanOrEqualTo(3));
+            if (lockAt == 'peer load failed') {
+              expect(methods, isNot(contains('session/load')));
+              expect(methods, isNot(contains('session/resume')));
+              expect(
+                (result as AcpSessionLaunchFailed).error.retryable,
+                isTrue,
+              );
+              expect(manager.liveSessionKeyValues, isEmpty);
+              return;
+            }
+            if (lockAt == 'already loaded' || lockAt == 'peer load finished') {
+              expect(result, isA<AcpSessionLaunchStarted>());
+              expect(methods, isNot(contains('providers/set')));
+            } else if (lockAt == null) {
+              expect(result, isA<AcpSessionLaunchStarted>());
+              expect(
+                methods,
+                containsAllInOrder([
+                  'initialize',
+                  'providers/set',
+                  'providers/disable',
+                  'session/load',
+                ]),
+              );
+            } else {
+              expect(result, isA<AcpSessionLaunchFailed>());
+              expect(methods, [
+                'initialize',
+                if (lockAt == 'providers/set') 'providers/set',
+              ]);
+            }
+          },
+        );
+      }
 
       test('saved settings are not sent without the capability', () async {
         await store.save(1, _agentId, _gateway);

@@ -178,20 +178,21 @@ type acpBridgeInfo struct {
 	// the one the bridge was started to load, until it is, and those its
 	// clients show. HandoffChild marks the bridge of an agent another agent
 	// handed a task to. See acp_session_claim.go.
-	OpenSessionIDs []string `json:"openSessionIds,omitempty"`
-	HandoffChild   bool     `json:"handoffChild,omitempty"`
-	SessionTitle   string   `json:"sessionTitle,omitempty"`
-	Cwd            string   `json:"cwd,omitempty"`
-	Provider       string   `json:"provider,omitempty"`
-	CommandHash    string   `json:"commandHash,omitempty"`
-	State          string   `json:"state"`
-	ClientCount    int      `json:"clientCount"`
-	PendingRequest int      `json:"pendingRequestCount"`
-	InFlightTurn   int      `json:"inFlightTurnCount"`
-	ActiveChildren int      `json:"activeSubagentCount,omitempty"` // child sessions still working
-	LastActivity   int64    `json:"lastActivityUnix"`
-	StartedAt      int64    `json:"startedAtUnix"`
-	NextSequence   uint64   `json:"nextSequence"`
+	RecoveryPending bool     `json:"recoveryPending,omitempty"`
+	OpenSessionIDs  []string `json:"openSessionIds,omitempty"`
+	HandoffChild    bool     `json:"handoffChild,omitempty"`
+	SessionTitle    string   `json:"sessionTitle,omitempty"`
+	Cwd             string   `json:"cwd,omitempty"`
+	Provider        string   `json:"provider,omitempty"`
+	CommandHash     string   `json:"commandHash,omitempty"`
+	State           string   `json:"state"`
+	ClientCount     int      `json:"clientCount"`
+	PendingRequest  int      `json:"pendingRequestCount"`
+	InFlightTurn    int      `json:"inFlightTurnCount"`
+	ActiveChildren  int      `json:"activeSubagentCount,omitempty"` // child sessions still working
+	LastActivity    int64    `json:"lastActivityUnix"`
+	StartedAt       int64    `json:"startedAtUnix"`
+	NextSequence    uint64   `json:"nextSequence"`
 	// InFlightSessionRefs names, by acpPushSessionIDRef, the sessions that
 	// InFlightTurn counts a request or a turn for, so a client showing one
 	// chat is not kept busy by another on the same bridge. It is null when
@@ -456,6 +457,9 @@ type acpBridge struct {
 	// resumeSessionID is the session this bridge was started to load, until
 	// a session is set up on it; see acp_session_claim.go.
 	resumeSessionID string
+	recoveredChat   bool
+	recoverySetup   chan struct{} // guarded by mu, closed when the first load starts
+	recoveryOwner   string        // connection admitted to configure this adapter
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
@@ -1409,12 +1413,12 @@ func (e *acpProviderPreflightError) Unwrap() error {
 	return e.err
 }
 
-func validateAcpProviderEnvironment(providerID string) error {
+func validateAcpProviderEnvironment(ctx context.Context, providerID string) error {
 	descriptor, ok := agentDescriptorForProvider(providerID)
 	if !ok || descriptor.acpPreflight == nil {
 		return nil
 	}
-	return descriptor.acpPreflight()
+	return descriptor.acpPreflight(ctx)
 }
 
 // newAcpProviderCommand uses ordinary pipes to preserve NDJSON framing.
@@ -1429,11 +1433,15 @@ func newAcpBridge(
 	command string,
 	cwd string,
 ) (*acpBridge, error) {
+	return newAcpBridgeContext(context.Background(), id, providerID, provider, command, cwd)
+}
+
+func newAcpBridgeContext(ctx context.Context, id, providerID, provider, command, cwd string) (*acpBridge, error) {
 	expandedCwd, err := expandHomePath(cwd)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateAcpProviderEnvironment(providerID); err != nil {
+	if err := validateAcpProviderEnvironment(ctx, providerID); err != nil {
 		return nil, err
 	}
 	cmd := newAcpProviderCommand(command)
@@ -2421,15 +2429,25 @@ func acpSessionID(raw json.RawMessage) string {
 // returns. Only a successful setup response commits the session identity;
 // failed writes release all registrations.
 func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
-	return b.trackClientRequestFromClient("", envelope)
+	id, tracked, _ := b.trackClientRequestFromClient("", envelope)
+	return id, tracked
 }
 
-func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEnvelope) (string, bool) {
+// A peer admitted during a load can still be here when that load fails.
+// Check ownership and reserve the request under one lock. Replies to
+// permission requests have no method and remain available to every peer.
+func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEnvelope) (string, bool, error) {
 	if len(envelope.ID) == 0 || len(envelope.Method) == 0 {
-		return "", false
+		return "", false, nil
 	}
 	id := acpRequestKey(envelope.ID)
 	b.mu.Lock()
+	if b.recoveredChat && b.resumeSessionID != "" && clientID != "" &&
+		(envelope.method == "session/load" || envelope.method == "session/resume") &&
+		(b.recoveryOwner != clientID || b.sessionSetupInFlightLocked(b.resumeSessionID)) {
+		b.mu.Unlock()
+		return "", false, errAcpSessionStartBusy
+	}
 	b.inFlightTurns[id] = struct{}{}
 	if session := acpSessionID(envelope.Params); session != "" {
 		if b.inFlightSessions == nil {
@@ -2460,6 +2478,11 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	if isAcpSessionSetupMethod(envelope.method) {
 		targetSessionID := acpSessionID(envelope.Params)
 		b.sessionSetupRequests[id] = targetSessionID
+		if b.recoverySetup != nil && targetSessionID == b.resumeSessionID &&
+			(envelope.method == "session/load" || envelope.method == "session/resume") {
+			close(b.recoverySetup)
+			b.recoverySetup = nil
+		}
 		if b.state == "stopped" {
 			b.recordStoppingSessionLocked(targetSessionID)
 		}
@@ -2518,7 +2541,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		b.initializeRequestIDs[id] = struct{}{}
 	}
 	b.mu.Unlock()
-	return id, true
+	return id, true, nil
 }
 
 func (b *acpBridge) untrackClientRequest(id string) {
@@ -2529,7 +2552,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.announcedSteers, id)
 	delete(b.inFlightAuthRequests, id)
 	delete(b.privateResponseClients, id)
-	delete(b.sessionSetupRequests, id)
+	b.finishSessionSetupRequestLocked(id)
 	delete(b.sessionOptionRequests, id)
 	delete(b.setTitleRequests, id)
 	delete(b.configOptionRequests, id)
@@ -2925,6 +2948,21 @@ func parseAcpUserMessageID(raw json.RawMessage) string {
 	return acpJSONIdentifier(params.Update.MessageID)
 }
 
+// Rearm exclusive setup for retries if a load failed or was never written.
+// A successful load has already established the session and cleared the
+// pending ID. Devices may share the chat while any load is in progress.
+func (b *acpBridge) finishSessionSetupRequestLocked(id string) {
+	session, ok := b.sessionSetupRequests[id]
+	if !ok {
+		return
+	}
+	delete(b.sessionSetupRequests, id)
+	if b.recoveredChat && b.recoverySetup == nil && b.sessionID == "" &&
+		session != "" && session == b.resumeSessionID && !b.sessionSetupInFlightLocked(session) {
+		b.recoverySetup = make(chan struct{})
+	}
+}
+
 func (b *acpBridge) sessionSetupInFlightLocked(sessionID string) bool {
 	if sessionID == "" {
 		return false
@@ -3251,7 +3289,7 @@ func (b *acpBridge) publishRouted(
 				requestedSessionID,
 				succeeded,
 			)
-			delete(b.sessionSetupRequests, providerResponseID)
+			b.finishSessionSetupRequestLocked(providerResponseID)
 		}
 		if optReq, ok := b.sessionOptionRequests[providerResponseID]; ok {
 			if len(envelope.Error) == 0 {
@@ -3716,6 +3754,33 @@ func (b *acpBridge) handleAttach(
 		displaced:      make(chan struct{}),
 	}
 	b.mu.Lock()
+	// A recovered provider accepts settings from one device before the
+	// first load. Join as soon as that load starts, so another device can
+	// answer any permissions the load itself raises.
+	setupBusy := false
+	if b.recoverySetup != nil && client.shared {
+		deadline := time.Now().Add(5 * time.Second)
+		for b.recoverySetup != nil && b.state == "running" && b.sharesInputLocked(client) &&
+			!b.wouldClaimWriterOnAttachLocked(client, lease, now) {
+			owner := b.clients[b.writerClientID]
+			if owner == nil || time.Now().After(deadline) {
+				// A slow setup stays with its owner. Return the usual
+				// read-only lease response within the handshake deadline.
+				setupBusy = true
+				break
+			}
+			ready := b.recoverySetup
+			b.mu.Unlock()
+			select {
+			case <-ready:
+			case <-owner.done:
+			case <-time.After(time.Until(deadline)):
+			}
+			b.mu.Lock()
+			now = b.clock()
+			client.lastSeen = now
+		}
+	}
 	// A connection accepted before stop may not send its hello until afterward.
 	// Pair registration with stop's state transition under the same lock.
 	if b.state == "stopped" {
@@ -3727,7 +3792,7 @@ func (b *acpBridge) handleAttach(
 	disconnect := b.reapStaleSharedLocked(now, client)
 	var displaced *acpBridgeClient
 	freshAttachRequired := b.resumeNeedsFreshAttachLocked(hello, lease)
-	wouldSend := !freshAttachRequired &&
+	wouldSend := !setupBusy && !freshAttachRequired &&
 		(b.wouldClaimWriterOnAttachLocked(client, lease, now) || b.sharesInputLocked(client))
 	if wouldSend && hello.OrchestratorMcp != nil {
 		if err := b.applyOrchestratorMcpPolicyLocked(*hello.OrchestratorMcp, hello.McpUnverified); err != nil {
@@ -3754,11 +3819,11 @@ func (b *acpBridge) handleAttach(
 			return
 		}
 	}
-	if !freshAttachRequired {
+	if !setupBusy && !freshAttachRequired {
 		displaced = b.claimWriterOnAttachLocked(client, lease, now)
 	}
 	canSend := b.writerClientID == clientID ||
-		(!freshAttachRequired && b.sharesInputLocked(client))
+		(!setupBusy && !freshAttachRequired && b.sharesInputLocked(client))
 	b.lastActivity = time.Now()
 	if !canSend && lease.aware {
 		snapshot := b.snapshotLocked()
@@ -3943,6 +4008,9 @@ func (b *acpBridge) handleAttach(
 	if b.beforeClientVisible != nil {
 		b.beforeClientVisible()
 	}
+	if b.recoverySetup != nil && b.writerClientID == clientID {
+		b.recoveryOwner = clientID
+	}
 	b.clients[clientID] = client
 	delete(b.detached, client.identity())
 	// A device whose place was given up above is editing nothing now. The
@@ -4097,7 +4165,20 @@ func (b *acpBridge) forwardInputFromClient(
 	}
 	providerData := data
 	var rollbackMcpServers func()
-	requestID, trackedRequest := b.trackClientRequestFromClient(clientID, envelope)
+	requestID, trackedRequest, admissionErr := b.trackClientRequestFromClient(clientID, envelope)
+	if admissionErr != nil {
+		b.mu.Lock()
+		client := b.clients[clientID]
+		b.mu.Unlock()
+		if client != nil {
+			refusal, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": envelope.ID,
+				"error": map[string]any{"code": -32603, "message": admissionErr.Error()},
+			})
+			b.publishNotice(refusal, acpEventRoute{only: client.identity()})
+		}
+		return nil
+	}
 	if isAcpSessionSetupMethod(envelope.method) {
 		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
 			b.injectOrchestratorMcpServerForRequest(
@@ -4609,24 +4690,25 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	// A held turn also ends when its last working child goes quiet.
 	b.settleHeldTurnsLocked(now)
 	info := acpBridgeInfo{
-		ID:             b.id,
-		ProviderID:     b.providerID,
-		SessionID:      b.sessionID,
-		OpenSessionIDs: b.openSessionIDsLocked(),
-		HandoffChild:   b.handoffParent != "",
-		SessionTitle:   b.sessionTitleLocked(),
-		Cwd:            b.cwd,
-		Provider:       b.provider,
-		CommandHash:    b.commandHash,
-		State:          b.state,
-		ClientCount:    len(b.clients),
-		PendingRequest: len(b.pendingRequests),
-		InFlightTurn:   len(b.inFlightTurns) + len(b.push.activeTurns),
-		LastActivity:   b.lastActivity.Unix(),
-		StartedAt:      b.startedAt.Unix(),
-		NextSequence:   b.nextSequence,
-		Writer:         b.writerInfoLocked(now),
-		ActiveChildren: b.activeSubagentCountLocked(now),
+		ID:              b.id,
+		ProviderID:      b.providerID,
+		SessionID:       b.sessionID,
+		OpenSessionIDs:  b.openSessionIDsLocked(),
+		RecoveryPending: b.recoveredChat && b.resumeSessionID != "" && b.sessionID == "",
+		HandoffChild:    b.handoffParent != "",
+		SessionTitle:    b.sessionTitleLocked(),
+		Cwd:             b.cwd,
+		Provider:        b.provider,
+		CommandHash:     b.commandHash,
+		State:           b.state,
+		ClientCount:     len(b.clients),
+		PendingRequest:  len(b.pendingRequests),
+		InFlightTurn:    len(b.inFlightTurns) + len(b.push.activeTurns),
+		LastActivity:    b.lastActivity.Unix(),
+		StartedAt:       b.startedAt.Unix(),
+		NextSequence:    b.nextSequence,
+		Writer:          b.writerInfoLocked(now),
+		ActiveChildren:  b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
 

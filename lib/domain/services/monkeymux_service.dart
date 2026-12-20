@@ -396,13 +396,15 @@ typedef MonkeyMuxRecoveryOffer = ({
   String token,
   int windows,
   int agents,
+  int nativeChats,
   List<MonkeyMuxRecoveryWindow> preview,
 });
 
 MonkeyMuxRecoveryOffer? _parseRecoveryOffer(String line) {
   if (!line.startsWith('{')) return null;
   try {
-    if (jsonDecode(line)
+    final decoded = jsonDecode(line);
+    if (decoded
         case {
           'token': final String token,
           'windows': final int count,
@@ -414,6 +416,12 @@ MonkeyMuxRecoveryOffer? _parseRecoveryOffer(String line) {
             agents >= 0 &&
             agents <= count &&
             rows.length == count) {
+      final nativeChats = decoded['nativeChats'] ?? 0;
+      if (nativeChats is! int ||
+          nativeChats < 0 ||
+          nativeChats + agents > count) {
+        return null;
+      }
       final preview = <MonkeyMuxRecoveryWindow>[];
       for (final row in rows) {
         if (row case {
@@ -430,7 +438,13 @@ MonkeyMuxRecoveryOffer? _parseRecoveryOffer(String line) {
           return null;
         }
       }
-      return (token: token, windows: count, agents: agents, preview: preview);
+      return (
+        token: token,
+        windows: count,
+        agents: agents,
+        nativeChats: nativeChats,
+        preview: preview,
+      );
     }
   } on FormatException {
     // A login banner can precede the helper's JSON.
@@ -2425,6 +2439,7 @@ class MonkeyMuxService
     required String provider,
     required String command,
     String? cwd,
+    bool nativeAcpDefaultStore = false,
     bool? orchestratorMcp,
     bool unverified = false,
     SshExecPriority priority = SshExecPriority.normal,
@@ -2469,6 +2484,7 @@ class MonkeyMuxService
     final trimmedCwd = cwd?.trim();
     final response = await observer.runCommand({
       'type': 'promote_window_to_acp',
+      if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
       'windowId': normalizedWindowId,
       'providerId': providerId,
       'provider': provider,
@@ -2627,6 +2643,7 @@ class MonkeyMuxService
     required String provider,
     required String command,
     required String cwd,
+    bool nativeAcpDefaultStore = false,
     bool? orchestratorMcp,
     bool unverified = false,
     Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
@@ -2693,6 +2710,7 @@ class MonkeyMuxService
         response = await observer.runCommand(
           {
             'type': 'start_acp_bridge',
+            if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
             // This device shows the bridge directly. Leave the shared terminal
             // selected for the other attached clients.
             'background': true,
@@ -2725,6 +2743,7 @@ class MonkeyMuxService
         sessionName,
         {
           'type': 'start_acp_bridge',
+          if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
           // This device shows the bridge directly. Leave the shared terminal
           // selected for the other attached clients.
           'background': true,

@@ -217,6 +217,45 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
       expect(connector.agents.single.methods, ['initialize']);
     });
 
+    test(
+      'a restored chat keeps its transcript when another device holds input',
+      () async {
+        final first = (await open() as AcpSessionLaunchStarted).key;
+        connector.agents.single.notify('session/update', {
+          'sessionId': first.acpSessionId,
+          'update': {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'kept'},
+          },
+        });
+        await _pump();
+        expect(_timelineTexts(stateOf(first)), ['kept']);
+        await manager.detachSession(
+          first,
+          reason: AcpDetachReason.connectionLost,
+        );
+        final next = AcpSessionKey(
+          host: first.host,
+          provider: first.provider,
+          bridgeId: 'new',
+          acpSessionId: first.acpSessionId,
+        );
+        manager.adoptRestoredBridge(next, previousBridgeIds: [first.bridgeId]);
+        connector.heldBy = ipad;
+        final result = await manager.reconnectSession(
+          hostId: 1,
+          providerId: next.providerId,
+          bridgeId: next.bridgeId,
+          acpSessionId: next.acpSessionId,
+          cwd: '/repo',
+          knownRemoteBridge: fakeAcpBridgeMetadata(next.bridgeId),
+        );
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(stateOf(next).remoteWriter, ipad);
+        expect(_timelineTexts(stateOf(next)), ['kept']);
+      },
+    );
+
     test('take over opens a writer attach and loads the history', () async {
       connector.heldBy = ipad;
       final held = (await open()) as AcpSessionLaunchStarted;

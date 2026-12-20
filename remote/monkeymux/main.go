@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.330"
+	monkeyMuxVersion                  = "0.1.331"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -745,6 +745,8 @@ type controlMessage struct {
 	// explicitly turns workspace orchestrator MCP on or off host-wide;
 	// WindowOrchestratorMcp opts a single spawned native ACP window out of
 	// receiving the orchestrator MCP server without changing host policy.
+	// The launch builder must confirm that no session-store overrides apply.
+	NativeAcpDefaultStore bool                 `json:"nativeAcpDefaultStore,omitempty"`
 	Orchestrator          bool                 `json:"orchestrator,omitempty"`
 	OrchestratorMcp       *bool                `json:"orchestratorMcp,omitempty"`
 	WindowOrchestratorMcp *bool                `json:"windowOrchestratorMcp,omitempty"`
@@ -841,6 +843,7 @@ type windowSnapshot struct {
 	// names one of them still opens this window.
 	NativeAcpPreviousBridgeIDs []string                  `json:"nativeAcpPreviousBridgeIds,omitempty"`
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpDefaultStore      bool                      `json:"nativeAcpDefaultStore,omitempty"`
 	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	TerminalReportsMouseWheel  bool                      `json:"terminalReportsMouseWheel,omitempty"`
@@ -927,6 +930,8 @@ type restoreWindowState struct {
 	NativeAcpBridgeID          string                    `json:"nativeAcpBridgeId,omitempty"`
 	NativeAcpPreviousBridgeIDs []string                  `json:"nativeAcpPreviousBridgeIds,omitempty"`
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpDefaultStore      bool                      `json:"nativeAcpDefaultStore,omitempty"`
+	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
 	OrchestratorMcpDisabled    bool                      `json:"orchestratorMcpDisabled,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	HistoryBase64              string                    `json:"historyBase64,omitempty"`
@@ -1137,6 +1142,7 @@ type muxWindow struct {
 	// nativeAcpPreviousBridgeIDs is immutable once the window is created.
 	nativeAcpPreviousBridgeIDs []string
 	nativeAcpProviderID        string
+	nativeAcpDefaultStore      bool
 	nativeAcpSessionID         string
 	orchestratorMcpDisabled    bool
 	foregroundPid              int
@@ -4065,6 +4071,8 @@ func restoreFromWindowSnapshots(windows []windowSnapshot) *serverRestore {
 			NativeAcpBridgeID:          window.NativeAcpBridgeID,
 			NativeAcpPreviousBridgeIDs: window.NativeAcpPreviousBridgeIDs,
 			NativeAcpProviderID:        window.NativeAcpProviderID,
+			NativeAcpSessionID:         window.NativeAcpSessionID,
+			NativeAcpDefaultStore:      window.NativeAcpDefaultStore,
 			LastActivityEpochSeconds:   window.LastActivityEpochSeconds,
 			PrivateModes:               privateModesFromWindowSnapshot(window),
 			TerminalProgress:           copyTerminalProgressSnapshot(window.TerminalProgress),
@@ -5488,9 +5496,33 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	var firstID string
 	var pendingRedraw []string
 	restored := 0
+	// All native starts share one budget. Leave room for the login PATH
+	// probe, the terminal windows and the first control handshake.
+	budget := socketTimeout / 3
+	if runtime.GOOS == "windows" {
+		// Windows has no login PATH probe before recovery. Use that time
+		// for one PowerShell user and profile PATH lookup.
+		budget += socketTimeout / 3
+	}
+	recoveryCtx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	var native nativeRecovery
 	for i, state := range restore.Windows {
+		var recovered *recoveredNativeChat
+		if restore.Recovery && state.NativeAcpProviderID != "" {
+			bridge, err := s.recoverNativeChat(recoveryCtx, state, &native)
+			if err != nil {
+				continue
+			}
+			recovered = bridge
+			state.NativeAcpBridgeID = bridge.id
+		}
 		options := createWindowOptionsForRestore(state, restore.StartInYoloMode)
 		options.windowID = reservedIDs[i]
+		if recovered != nil && len(options.args) == 0 {
+			s.abortRecoveredChat(recovered.acpBridge, recovered.release)
+			continue
+		}
 		window, err := s.createWindow(options)
 		if err != nil && options.programResume != nil {
 			// The reported command could not start; restore the usual way
@@ -5501,7 +5533,24 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 			window, err = s.createWindow(options)
 		}
 		if err != nil {
+			if recovered != nil {
+				s.abortRecoveredChat(recovered.acpBridge, recovered.release)
+			}
 			continue
+		}
+		if recovered != nil {
+			recovered.setOrchestratorContext(s.session, s.socketPath, window.id)
+			if current := recovered.setOnSessionChange(func(id string) {
+				s.updateNativeAcpSessionID(window.id, recovered.id, id)
+			}); current != "" {
+				state.NativeAcpSessionID = current
+			}
+		}
+		if options.nativeAcpBridgeID != "" {
+			s.seedNativeAcpSessionID(window.id, options.nativeAcpBridgeID, state.NativeAcpSessionID)
+		}
+		if recovered != nil {
+			recovered.release()
 		}
 		if lifecycle := agentRegistry[options.agentTool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
 			lifecycle.postRestoreWatch(s, window, options)
@@ -5638,6 +5687,7 @@ func createWindowOptionsForRestore(
 			nativeAcpBridgeID:          state.NativeAcpBridgeID,
 			nativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
 			nativeAcpProviderID:        state.NativeAcpProviderID,
+			nativeAcpDefaultStore:      state.NativeAcpDefaultStore,
 			orchestratorMcp:            restoreOrchestratorMcp,
 			cursorVisible:              state.CursorVisible,
 			cursorVisibilityKnown:      state.CursorVisibilityKnown,
@@ -5824,6 +5874,7 @@ type createWindowOptions struct {
 	nativeAcpBridgeID          string
 	nativeAcpPreviousBridgeIDs []string
 	nativeAcpProviderID        string
+	nativeAcpDefaultStore      bool
 	orchestratorMcp            *bool
 	mcpUnverified              bool
 	cursorVisible              bool
@@ -6116,6 +6167,7 @@ func (s *muxServer) createWindowWithStarter(
 		nativeAcpBridgeID:          options.nativeAcpBridgeID,
 		nativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(options.nativeAcpPreviousBridgeIDs, "", options.nativeAcpBridgeID),
 		nativeAcpProviderID:        options.nativeAcpProviderID,
+		nativeAcpDefaultStore:      options.nativeAcpDefaultStore,
 		orchestratorMcpDisabled:    orchestratorMcpDisabled,
 		foregroundPid:              proc.Pid(),
 		foregroundCommand:          filepath.Base(cmd.Path),
@@ -10502,6 +10554,14 @@ func startAcpBridgeInProcess(
 	cwd string,
 	configure func(*acpBridge),
 ) (*acpBridge, error) {
+	return startAcpBridgeWithAbort(ctx, providerID, provider, command, cwd, configure, (*acpBridge).stop)
+}
+
+func startAcpBridgeWithAbort(
+	ctx context.Context,
+	providerID, provider, command, cwd string,
+	configure, abort func(*acpBridge),
+) (*acpBridge, error) {
 	if err := validateAcpLaunch(provider, command, cwd); err != nil {
 		return nil, err
 	}
@@ -10512,7 +10572,7 @@ func startAcpBridgeInProcess(
 	if err != nil {
 		return nil, errors.New("unable to allocate ACP bridge")
 	}
-	bridge, err := newAcpBridge(id, providerID, provider, command, cwd)
+	bridge, err := newAcpBridgeContext(ctx, id, providerID, provider, command, cwd)
 	var preflightErr *acpProviderPreflightError
 	if errors.As(err, &preflightErr) {
 		return nil, preflightErr
@@ -10541,7 +10601,7 @@ func startAcpBridgeInProcess(
 		}
 	case <-ctx.Done():
 	}
-	bridge.stop()
+	abort(bridge)
 	return nil, errors.New("ACP bridge did not start")
 }
 
@@ -10650,13 +10710,14 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			windowOrchestratorMcp = &disabled
 		}
 		window, err := s.createWindow(createWindowOptions{
-			name:                windowName,
-			cwd:                 request.Cwd,
-			args:                windowArgs,
-			background:          request.Background,
-			nativeAcpBridgeID:   bridgeID,
-			nativeAcpProviderID: request.ProviderID,
-			orchestratorMcp:     windowOrchestratorMcp,
+			name:                  windowName,
+			cwd:                   request.Cwd,
+			args:                  windowArgs,
+			background:            request.Background,
+			nativeAcpBridgeID:     bridgeID,
+			nativeAcpProviderID:   request.ProviderID,
+			nativeAcpDefaultStore: request.NativeAcpDefaultStore,
+			orchestratorMcp:       windowOrchestratorMcp,
 		})
 		if err != nil {
 			_ = stopNativeAcpBridgeForWindow(bridgeID)
@@ -10782,6 +10843,7 @@ func (s *muxServer) nativeAcpWindowID(bridgeID string) string {
 }
 
 type runCommandOptions struct {
+	cwd               string // Explicit directory for a provider probe during recovery.
 	stdin             string
 	timeout           time.Duration
 	keepPartialOutput bool
@@ -11094,6 +11156,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		NativeAcpPreviousBridgeIDs: slices.Clone(window.nativeAcpPreviousBridgeIDs),
 		NativeAcpProviderID:        window.nativeAcpProviderID,
 		NativeAcpSessionID:         window.nativeAcpSessionID,
+		NativeAcpDefaultStore:      window.nativeAcpDefaultStore,
 		LastActivityEpochSeconds:   window.lastActivity.Unix(),
 		TerminalReportsMouseWheel:  window.reportsMouseWheelLocked(),
 		TerminalMouseReportSgr:     window.mouseTrackingActiveLocked() && window.privateModes["1006"],
@@ -11122,12 +11185,14 @@ func (s *muxServer) runShellCommandContextWithOptions(
 	command string,
 	opts runCommandOptions,
 ) (string, int, bool, error) {
-	s.mu.Lock()
-	cwd := ""
-	if window := s.windowByIDLocked(s.activeID); window != nil {
-		cwd = window.cwd
+	cwd := opts.cwd
+	if cwd == "" {
+		s.mu.Lock()
+		if window := s.windowByIDLocked(s.activeID); window != nil {
+			cwd = window.cwd
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

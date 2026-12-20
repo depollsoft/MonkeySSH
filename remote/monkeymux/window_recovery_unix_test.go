@@ -3,8 +3,12 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -130,4 +134,398 @@ func TestWindowRecoveryRechecksDetachedAgentAfterFinalOutput(t *testing.T) {
 		r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(s.session))
 		return r != nil && len(r.Windows) == 1 && r.Windows[0].AgentTool == ""
 	}, func() { t.Fatal("quiet window still offered an exited agent") })
+}
+
+func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
+	isolateTestRuntime(t)
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("SHELL", "/bin/sh")
+	const provider = "builtin:codex-acp"
+	const earlierID = "1123456789abcdef0123456789abcdef"
+	const oldID = "0123456789abcdef0123456789abcdef"
+	const conversation = "opaque-session-id"
+	cwd := t.TempDir()
+	old := newMuxServer("work")
+	old.activeID = "@4"
+	old.windows = []*muxWindow{
+		{id: "@4", name: "Codex", cwd: cwd, pinned: true, nativeAcpBridgeID: oldID,
+			nativeAcpProviderID: provider, nativeAcpSessionID: conversation, nativeAcpDefaultStore: true, nativeAcpPreviousBridgeIDs: []string{earlierID},
+			orchestratorMcpDisabled: true, launchCommand: "private", history: []byte("private")},
+		{id: "@6", name: "shell", cwd: cwd, command: "zsh"},
+	}
+	if err := writeSessionPIDFile(old.session, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	saved := windowRecovery{Version: 1, Session: old.session, ServerID: "prior", Windows: old.recoveryWindowsLocked()}
+	if err := saved.save(recoveryDirectory()); err != nil {
+		t.Fatal(err)
+	}
+	removeSessionPIDFile(old.session)
+	checkpoint, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(old.session))
+	if checkpoint == nil || checkpoint.Version != 2 {
+		t.Fatal("a v1 helper could interpret chats as shells")
+	}
+	offer := availableRecovery(old.session)
+	if offer == nil || offer.Windows != 2 || offer.NativeChats != 1 || offer.Agents != 0 || offer.Preview[0].Tool != "codex" {
+		t.Fatalf("lost native chat in preview: %+v", offer)
+	}
+	preview, _ := json.Marshal(offer)
+	if strings.Contains(string(preview), conversation) || strings.Contains(string(preview), oldID) {
+		t.Fatal("leaked session or bridge ID into preview")
+	}
+	restore, err := resolveRecovery(old.session, "restore-"+offer.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Attach passes the restore to a separate server through JSON.
+	data, err := json.Marshal(restore)
+	if err != nil || strings.Contains(string(data), "private") {
+		t.Fatalf("unsafe restore: %s", data)
+	}
+	var startup serverRestore
+	if err := json.Unmarshal(data, &startup); err != nil {
+		t.Fatal(err)
+	}
+	originalLaunch, originalArgs := orchestratorAcpLaunchOverride, nativeAcpWindowArguments
+	t.Cleanup(func() { orchestratorAcpLaunchOverride, nativeAcpWindowArguments = originalLaunch, originalArgs })
+	orchestratorAcpLaunchOverride = func(tool string, yolo bool, args []string, env map[string]string) (string, string, string, bool, error) {
+		if tool != "codex" || yolo || len(args) != 0 || len(env) != 0 {
+			t.Fatal("expected default built-in launch")
+		}
+		return provider, "Codex", "exec sleep 60", true, nil
+	}
+	nativeAcpWindowArguments = func(string) ([]string, error) { return []string{"/bin/sleep", "60"}, nil }
+	server := newMuxServer("work")
+	defer server.close()
+	if err := server.restoreOrCreateInitialWindow(&startup, createWindowOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	server.mu.Lock()
+	windows := server.snapshotsLocked()
+	next := server.recoveryWindowsLocked()
+	server.mu.Unlock()
+	if len(next) != 2 || next[0].NativeAcpSessionID != conversation {
+		t.Fatalf("restored chat lost from next checkpoint: %+v", next)
+	}
+	if !restoreFromWindowSnapshots(windows).Windows[0].NativeAcpDefaultStore {
+		t.Fatal("verified store lost on upgrade")
+	}
+	windows[0].NativeAcpDefaultStore = false
+	if restoreFromWindowSnapshots(windows).Windows[0].NativeAcpDefaultStore {
+		t.Fatal("assumed a default store for an older helper")
+	}
+	if len(windows) != 2 || windows[0].ID != "@4" || !windows[0].Pinned || !windows[0].Active ||
+		windows[1].ID != "@6" || windows[1].NativeAcpBridgeID != "" {
+		t.Fatalf("lost layout: %+v", windows)
+	}
+	chat := windows[0]
+	if !validAcpBridgeID(chat.NativeAcpBridgeID) || chat.NativeAcpBridgeID == oldID ||
+		!slices.Equal(chat.NativeAcpPreviousBridgeIDs, []string{earlierID, oldID}) ||
+		chat.NativeAcpProviderID != provider || chat.NativeAcpSessionID != conversation {
+		t.Fatalf("lost chat identity: %+v", chat)
+	}
+	info, err := acpBridgeStatus(chat.NativeAcpBridgeID)
+	unlock, errLock := acquireAcpSessionStart(t.Context(), provider, conversation, false)
+	if errLock != nil {
+		t.Fatalf("claim still held after window creation: %v", errLock)
+	}
+	unlock()
+	if err != nil || !info.RecoveryPending || !acpBridgeRunsSession(info, provider, conversation) || info.Cwd != cwd {
+		t.Fatalf("missing claimed session: %+v, %v", info, err)
+	}
+	// A second restore of the same conversation must not own or kill the
+	// first bridge. A missing adapter must not become a named shell either.
+	for _, missing := range []bool{false, true} {
+		if missing {
+			orchestratorAcpLaunchOverride = func(string, bool, []string, map[string]string) (string, string, string, bool, error) {
+				return "", "", "", true, os.ErrNotExist
+			}
+		}
+		other := newMuxServer("another")
+		if err := other.restoreOrCreateInitialWindow(&startup, createWindowOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		other.mu.Lock()
+		copies := other.snapshotsLocked()
+		other.mu.Unlock()
+		other.close()
+		if len(copies) != 1 || copies[0].ID != "@6" {
+			t.Fatalf("created shell copy of skipped chat: %+v", copies)
+		}
+		if _, err := acpBridgeStatus(chat.NativeAcpBridgeID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
+	isolateTestRuntime(t)
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("PATH", "/usr/bin:/bin")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "codex-acp"), []byte("#!/bin/sh\nexec sleep 30\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".profile"), []byte("export PATH=\"$HOME:$PATH\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+	const provider = "builtin:codex-acp"
+	server := newMuxServer("work")
+	defer server.close()
+	state := restoreWindowState{NativeAcpProviderID: provider, NativeAcpSessionID: "available", Cwd: dir}
+	// The provider is on the profile's PATH only.
+	recovery := &nativeRecovery{}
+	bridge, err := server.recoverNativeChat(t.Context(), state, recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unlock, err := acquireAcpSessionStart(t.Context(), provider, state.NativeAcpSessionID, false); err == nil {
+		unlock()
+		bridge.release()
+		bridge.stop()
+		t.Fatal("claim released before window creation")
+	}
+	bridge.release()
+	if recovery.bridges[bridge.id] != bridge.acpBridge {
+		t.Fatal("missing local bridge")
+	}
+	if duplicate, err := server.recoverNativeChat(t.Context(), state, recovery); err == nil {
+		duplicate.release()
+		duplicate.stop()
+		t.Fatal("duplicate conversation in one recovery")
+	}
+	bridge.stop()
+	<-bridge.servedDone
+	originalArgs := nativeAcpWindowArguments
+	t.Cleanup(func() { nativeAcpWindowArguments = originalArgs })
+	nativeAcpWindowArguments = func(string) ([]string, error) { return []string{"/bin/sleep", "60"}, nil }
+	restore := &serverRestore{Recovery: true}
+	for _, id := range []string{"a", "b", "c"} {
+		release, err := lockAcpSessionStart(context.Background(), provider, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		state.NativeAcpSessionID = id
+		restore.Windows = append(restore.Windows, state)
+	}
+	state.NativeAcpSessionID = "free"
+	restore.Windows = append(restore.Windows, state, restoreWindowState{Name: "terminal", ID: "@7", Cwd: dir})
+	start := time.Now()
+	if err := server.restoreOrCreateInitialWindow(restore, createWindowOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= socketTimeout {
+		t.Fatalf("busy recovery took %v", elapsed)
+	}
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if len(server.windows) != 2 || server.windows[0].nativeAcpSessionID != "free" || server.windows[1].id != "@7" {
+		t.Fatal("busy chats prevented a later chat or shell from opening")
+	}
+}
+
+func TestWindowRecoveryChecksAntigravityBeforeLaunching(t *testing.T) {
+	isolateTestRuntime(t)
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":/bin:/usr/bin")
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("SHELL", "/bin/sh")
+	// The adapter is discoverable on the daemon PATH but its interpreter
+	// is installed in a directory only the provider startup profile adds.
+	runtimeDir := filepath.Join(dir, "runtime")
+	if err := os.Mkdir(runtimeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/bin/sh", filepath.Join(runtimeDir, "test-agy-sh")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".profile"), []byte("export PATH=\"$HOME/runtime:$PATH\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const script = `#!/usr/bin/env test-agy-sh
+if [ "$1" = --help ]; then
+  echo checked >> "$HOME/checks"
+  echo "$HELP_LINE" >&2
+  exit "$HELP_EXIT"
+fi
+echo started > "$HOME/launched"
+exec sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := restoreWindowState{NativeAcpProviderID: "builtin:antigravity-acp", NativeAcpSessionID: "chat", Cwd: dir}
+	server := newMuxServer("work")
+	defer server.close()
+	t.Setenv("HOME", dir)
+	t.Setenv("HELP_LINE", "  chat  Start an acp conversation")
+	t.Setenv("HELP_EXIT", "0")
+	cache := &nativeRecovery{}
+	for range 2 {
+		if bridge, err := server.recoverNativeChat(t.Context(), state, cache); err == nil {
+			bridge.release()
+			bridge.stop()
+			t.Fatal("started an unsupported CLI")
+		}
+	}
+	if checks, err := os.ReadFile(filepath.Join(dir, "checks")); err != nil || string(checks) != "checked\n" {
+		t.Fatal("expected one help check")
+	}
+	t.Setenv("HELP_LINE", "  acp    Start an ACP session")
+	t.Setenv("HELP_EXIT", "1")
+	if server.supportsAgyAcp(t.Context(), filepath.Join(dir, "agy"), dir) {
+		t.Fatal("accepted failed help command")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "launched")); !os.IsNotExist(err) {
+		t.Fatal("sent an unintended prompt")
+	}
+	t.Setenv("HELP_EXIT", "0")
+	bridge, err := server.recoverNativeChat(t.Context(), state, &nativeRecovery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge.release()
+	bridge.stop()
+	<-bridge.servedDone
+}
+
+func TestWindowRecoveryFindsCursorPastGrokAliases(t *testing.T) {
+	isolateTestRuntime(t)
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("SHELL", "/bin/sh")
+	server := newMuxServer("test")
+	defer server.close()
+	grok := filepath.Join(dir, ".grok", "bin")
+	shim := filepath.Join(dir, "shim")
+	real := filepath.Join(dir, "cursor")
+	for _, d := range []string{grok, shim, real} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host := filepath.Join(dir, "agent-host-2.0")
+	cursor := filepath.Join(real, "cursor-agent")
+	for _, path := range []string{host, cursor, filepath.Join(grok, "cursor-agent")} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(host, filepath.Join(shim, "cursor-agent")); err != nil {
+		t.Fatal(err)
+	}
+	shadowed := grok + ":" + shim + ":/usr/bin:/bin"
+	t.Setenv("PATH", shadowed+":"+real)
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir, &nativeRecovery{}); err != nil || got != cursor {
+		t.Fatalf("inherited PATH selected %q, %v", got, err)
+	}
+	t.Setenv("PATH", shadowed)
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir, &nativeRecovery{}); err == nil || got != "" {
+		t.Fatal("accepted Grok as Cursor")
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".profile"), []byte("export PATH=\"$PATH:$HOME/cursor\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir, &nativeRecovery{}); err != nil || got != cursor {
+		t.Fatalf("profile PATH selected %q, %v", got, err)
+	}
+}
+
+func TestWindowRecoveryResolvesDirectAgentAliases(t *testing.T) {
+	isolateTestRuntime(t)
+	server := newMuxServer("test")
+	defer server.close()
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	t.Setenv("SHELL", "/bin/sh")
+	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte("#!/bin/sh\necho legacy\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{"opencode", "open-code"}, {"opencode", "opencode2"}, {"copilot", "github-copilot"}, {"agy", "antigravity"}} {
+		alias := filepath.Join(dir, pair[1])
+		if err := os.WriteFile(alias, []byte("#!/bin/sh\necho '  acp  Supported'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		path, err := server.recoveryExecutable(t.Context(), pair[0], dir, &nativeRecovery{})
+		if err != nil || path != alias {
+			t.Fatalf("wanted %q, got %q, %v", alias, path, err)
+		}
+	}
+}
+
+func TestWindowRecoveryAbortRetainsClaimUntilReaped(t *testing.T) {
+	isolateTestRuntime(t)
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("SHELL", "/bin/sh")
+	server := newMuxServer("work")
+	defer server.close()
+	bridge, err := startAcpBridgeInProcess(t.Context(), "test:agent", "test", "exec sleep 30", t.TempDir(), acpBridgeForChat("chat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	// Hold the teardown after it publishes stopping state.
+	bridge.providerReapMu.Lock()
+	aborted := make(chan struct{})
+	go func() {
+		server.abortRecoveredChat(bridge, func() { close(released) })
+		close(aborted)
+	}()
+	select {
+	case <-aborted:
+	case <-time.After(time.Second):
+		bridge.providerReapMu.Unlock()
+		t.Fatal("abort blocked startup")
+	}
+	info := bridge.snapshot()
+	if info.State != "stopped" || !acpBridgeMatchesSession(info, "test:agent", "chat") {
+		bridge.providerReapMu.Unlock()
+		t.Fatal("stopping status lost the session")
+	}
+	select {
+	case <-released:
+		bridge.providerReapMu.Unlock()
+		t.Fatal("claim released before provider exit")
+	default:
+	}
+	bridge.providerReapMu.Unlock()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("claim not released on exit")
+	}
+}
+
+func TestWindowRecoveryMuseOverridePrecedesPath(t *testing.T) {
+	isolateTestRuntime(t)
+	server := newMuxServer("test")
+	defer server.close()
+	dir, other := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	t.Setenv("SHELL", "/bin/sh")
+	for _, base := range []string{dir, other} {
+		if err := os.WriteFile(filepath.Join(base, "muse"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, override := range []string{filepath.Join(other, "muse"), "", "relative"} {
+		t.Setenv("MUSE_CODE_EXECUTABLE", override)
+		got, err := server.recoveryExecutable(t.Context(), "muse", dir, &nativeRecovery{})
+		if override == "relative" {
+			if err == nil {
+				t.Fatal("used PATH despite invalid override")
+			}
+			continue
+		}
+		want := override
+		if want == "" {
+			want = filepath.Join(dir, "muse")
+		}
+		if err != nil || got != want {
+			t.Fatalf("got %q, %v; want %q", got, err, want)
+		}
+	}
 }
