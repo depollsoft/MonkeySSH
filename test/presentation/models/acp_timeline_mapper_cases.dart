@@ -1162,6 +1162,20 @@ void registerAcpTimelineMapperTests() {
         remapped.toolCall.images.single.uri,
         'C:/Users/demo/repo/shots/ui.png',
       );
+
+      // Preserve trailing whitespace in valid POSIX directory names.
+      final spacedCwd =
+          mapAcpSessionTimeline(
+                _state(
+                  timeline: AcpTimeline(entries: [relativeEntry]),
+                  cwd: '/workspace/project ',
+                ),
+              ).single
+              as p.AcpToolCallEntry;
+      expect(
+        spacedCwd.toolCall.images.single.uri,
+        '/workspace/project /shots/ui.png',
+      );
     });
 
     test('displays viewed images for explicit view_image tools without resource links and saved imageGeneration links', () {
@@ -1177,8 +1191,16 @@ void registerAcpTimelineMapperTests() {
             rawInput: const {'path': '/tmp/bare.png'},
           ),
           AcpToolCallEntry(
-            toolCallId: 'img-gen-replay',
+            toolCallId: 'view-title-only',
             order: 1,
+            title: 'View Image /tmp/title-only.png',
+            toolKind: AcpToolKind.other,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: '/tmp/title-only.png')],
+          ),
+          AcpToolCallEntry(
+            toolCallId: 'img-gen-replay',
+            order: 2,
             title: 'Image generation',
             toolKind: AcpToolKind.other,
             status: AcpToolStatus.completed,
@@ -1192,8 +1214,28 @@ void registerAcpTimelineMapperTests() {
             ],
           ),
           AcpToolCallEntry(
+            toolCallId: 'img-gen-trimmed-raw',
+            order: 3,
+            title: 'Image generation',
+            toolKind: AcpToolKind.other,
+            status: AcpToolStatus.completed,
+            content: const [
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: '/tmp/generated-trimmed.png',
+                  uri: '/tmp/generated-trimmed.png',
+                ),
+              ),
+            ],
+            rawOutput: const {
+              'content': [
+                {'type': 'image', '_truncated': true},
+              ],
+            },
+          ),
+          AcpToolCallEntry(
             toolCallId: 'paired-inline-and-link',
-            order: 2,
+            order: 4,
             name: 'view_image',
             toolKind: AcpToolKind.read,
             status: AcpToolStatus.completed,
@@ -1218,11 +1260,16 @@ void registerAcpTimelineMapperTests() {
           .toList();
 
       expect(mapped[0].toolCall.images.single.uri, '/tmp/bare.png');
-      expect(mapped[1].toolCall.images.single.uri, '/tmp/generated.png');
-      expect(mapped[2].toolCall.images, hasLength(1));
-      expect(mapped[2].toolCall.images.single.uri, '/tmp/paired.png');
+      expect(mapped[1].toolCall.images.single.uri, '/tmp/title-only.png');
+      expect(mapped[2].toolCall.images.single.uri, '/tmp/generated.png');
       expect(
-        mapped[2].toolCall.images.single.dataUri,
+        mapped[3].toolCall.images.single.uri,
+        '/tmp/generated-trimmed.png',
+      );
+      expect(mapped[4].toolCall.images, hasLength(1));
+      expect(mapped[4].toolCall.images.single.uri, '/tmp/paired.png');
+      expect(
+        mapped[4].toolCall.images.single.dataUri,
         'data:image/png;base64,aGk=',
       );
     });
@@ -1305,6 +1352,7 @@ void registerAcpTimelineMapperTests() {
               name: 'view_image',
               toolKind: AcpToolKind.read,
               status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/fake.png')],
               content: const [
                 AcpToolContentBlock(
                   content: AcpResourceLinkContent(
@@ -1316,8 +1364,43 @@ void registerAcpTimelineMapperTests() {
               ],
             ),
             AcpToolCallEntry(
-              toolCallId: 'hidden-raw-image',
+              toolCallId: 'svg-mime-with-png-location',
               order: 5,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/vector.png')],
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: '/tmp/vector.png',
+                    uri: '/tmp/vector.png',
+                    mimeType: 'image/svg+xml',
+                  ),
+                ),
+              ],
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'private-text-link-with-png-location',
+              order: 6,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/secret.png')],
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: '/tmp/secret.png',
+                    uri: '/tmp/secret.png',
+                    mimeType: 'text/plain',
+                    annotations: AcpAnnotations(audience: ['assistant']),
+                  ),
+                ),
+              ],
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'hidden-raw-image',
+              order: 7,
               name: 'view_image',
               toolKind: AcpToolKind.read,
               status: AcpToolStatus.completed,

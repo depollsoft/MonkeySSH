@@ -1985,6 +1985,7 @@ AcpToolCallEntry _mapToolCall(
   final outputBlocks = <String>[];
   final resources = <AcpResourceRef>[];
   final resourceImageLinks = <AcpImageContent>[];
+  var hasUnpreviewableResourceLink = false;
   final terminalIds = <String>{};
   final displayTerminalsById = <String, AcpDisplayTerminal>{};
   final omittedTerminalIds = <String>{};
@@ -2034,7 +2035,9 @@ AcpToolCallEntry _mapToolCall(
               workingDirectory: sessionCwd,
               mimeType: inner.mimeType,
             );
-            if (imageUri != null && resourceImageLinks.length < 8) {
+            if (imageUri == null) {
+              hasUnpreviewableResourceLink = true;
+            } else if (resourceImageLinks.length < 8) {
               final linkedImage = AcpImageContent(
                 uri: imageUri,
                 mimeType: _isAllowedRasterImageMimeType(inner.mimeType)
@@ -2332,6 +2335,7 @@ AcpToolCallEntry _mapToolCall(
         trimmedImages,
         toolName: resolvedName,
         resourceImageLinks: resourceImageLinks,
+        hasUnpreviewableResourceLink: hasUnpreviewableResourceLink,
         hiddenRawImage: hiddenRawImage,
         sessionCwd: sessionCwd,
       ),
@@ -2340,27 +2344,9 @@ AcpToolCallEntry _mapToolCall(
   );
 }
 
-const _imageViewToolNames = <String>{
-  'view_image',
-  'viewimage',
-  'read_image',
-  'readimage',
-  'view_local_image',
-};
-
 final _acpImageSchemePattern = RegExp('^[A-Za-z][A-Za-z0-9+.-]*:');
 final _acpWindowsDrivePattern = RegExp(r'^[A-Za-z]:[/\\]');
 final _acpSftpWindowsDrivePattern = RegExp(r'^/?[A-Za-z]:[/\\]');
-
-bool _isExplicitImageViewTool(d.AcpToolCallEntry entry, String? toolName) {
-  final normalized = toolName?.trim().toLowerCase();
-  if (normalized != null && _imageViewToolNames.contains(normalized)) {
-    return true;
-  }
-  final title = entry.title?.trim().toLowerCase();
-  if (title == null || title.isEmpty) return false;
-  return title == 'view image' || title.startsWith('view image ');
-}
 
 bool _isAllowedRasterImageMimeType(String? mimeType) {
   final normalized = mimeType?.split(';').first.trim().toLowerCase();
@@ -2434,10 +2420,10 @@ String? _resolveLocalImagePreviewUri(
     return null;
   }
 
-  final cwd = workingDirectory?.trim();
+  final cwd = workingDirectory;
   if (cwd == null || cwd.isEmpty) return null;
   final String? resolved;
-  if (_acpSftpWindowsDrivePattern.hasMatch(cwd)) {
+  if (_acpSftpWindowsDrivePattern.hasMatch(cwd.trimLeft())) {
     resolved = resolveRequestedSftpPath(rawPath, workingDirectory: cwd);
   } else if (cwd.startsWith('/') && !cwd.startsWith('//')) {
     resolved = joinRemotePath(cwd, rawPath);
@@ -2467,6 +2453,7 @@ List<AcpImageContent> _readImagePreviews(
   int trimmedImages, {
   String? toolName,
   List<AcpImageContent> resourceImageLinks = const <AcpImageContent>[],
+  bool hasUnpreviewableResourceLink = false,
   bool hiddenRawImage = false,
   String? sessionCwd,
 }) {
@@ -2477,7 +2464,7 @@ List<AcpImageContent> _readImagePreviews(
 
   if (entry.status == d.AcpToolStatus.completed &&
       resourceImageLinks.isNotEmpty) {
-    if (images.isEmpty && trimmedImages == 0) {
+    if (images.isEmpty) {
       return resourceImageLinks;
     }
     if (images.length == 1 &&
@@ -2497,7 +2484,9 @@ List<AcpImageContent> _readImagePreviews(
     }
   }
 
-  final isExplicitImageView = _isExplicitImageViewTool(entry, toolName);
+  final isExplicitImageView =
+      isExplicitAcpImageViewTool(entry, toolName) &&
+      !hasUnpreviewableResourceLink;
   if (presentation is! AcpReadToolPresentation ||
       entry.status != d.AcpToolStatus.completed ||
       images.length + trimmedImages > 1 ||

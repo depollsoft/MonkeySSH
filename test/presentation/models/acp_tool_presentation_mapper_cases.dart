@@ -401,6 +401,22 @@ void registerAcpToolPresentationMapperTests() {
           (capitalizedPath.presentation! as p.AcpReadToolPresentation).filePath,
           '/tmp/diagram.png',
         );
+
+        final titleOnly = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'view-title-only',
+            order: 2,
+            title: 'View Image /tmp/title-only.png',
+            toolKind: AcpToolKind.other,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: '/tmp/title-only.png')],
+          ),
+        );
+        expect(titleOnly.presentation, isA<p.AcpReadToolPresentation>());
+        expect(
+          (titleOnly.presentation! as p.AcpReadToolPresentation).filePath,
+          '/tmp/title-only.png',
+        );
       },
     );
 
