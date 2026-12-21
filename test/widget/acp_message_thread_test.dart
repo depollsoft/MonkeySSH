@@ -28,6 +28,7 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
+import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
 import '../helpers/tap_selectable_text.dart';
@@ -454,6 +455,100 @@ void main() {
       );
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      'places prompt navigation in the vertical bar gutter when it fits',
+      (tester) async {
+        const windowSize = Size(466, 678);
+        const freeBand = Rect.fromLTRB(396, 226, 440, 384);
+        final controller = ScrollController();
+        addTearDown(controller.dispose);
+        await tester.binding.setSurfaceSize(windowSize);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.light,
+            home: VerticalBarRailSpaceScope(
+              freeBand: freeBand,
+              child: Scaffold(
+                body: Padding(
+                  padding: const EdgeInsets.only(right: 84),
+                  child: AcpMessageThread(
+                    entries: entries,
+                    controller: controller,
+                    maxContentWidth: 400,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        // Drag upward so prompt navigation fades in.
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        final threadRect = tester.getRect(find.byType(AcpMessageThread));
+        final navRect = tester.getRect(
+          find.byKey(const ValueKey('acp-user-prompt-navigation')),
+        );
+        expect(navRect.left, greaterThanOrEqualTo(threadRect.right));
+        expect(navRect.center.dx, closeTo(freeBand.center.dx, 0.01));
+        expect(navRect.center.dy, closeTo(freeBand.center.dy, 0.01));
+        expect(navRect.width, verticalBarItemExtent);
+        expect(navRect.height, kAcpVerticalBarPromptNavigationHeight);
+
+        await tester.tap(find.byKey(const ValueKey('acp-scroll-to-top')));
+        await tester.pumpAndSettle();
+        expect(controller.offset, closeTo(0, 1));
+        await tester.pump(const Duration(seconds: 4));
+      },
+    );
+
+    testWidgets(
+      'keeps prompt navigation inside the viewport when the vertical bar band '
+      'is too short',
+      (tester) async {
+        const windowSize = Size(466, 678);
+        const shortBand = Rect.fromLTRB(396, 226, 440, 320);
+        final controller = ScrollController();
+        addTearDown(controller.dispose);
+        await tester.binding.setSurfaceSize(windowSize);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.light,
+            home: VerticalBarRailSpaceScope(
+              freeBand: shortBand,
+              child: Scaffold(
+                body: Padding(
+                  padding: const EdgeInsets.only(right: 84),
+                  child: AcpMessageThread(
+                    entries: entries,
+                    controller: controller,
+                    maxContentWidth: 400,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        final threadRect = tester.getRect(find.byType(AcpMessageThread));
+        final navRect = tester.getRect(
+          find.byKey(const ValueKey('acp-user-prompt-navigation')),
+        );
+        expect(navRect.right, lessThan(threadRect.right));
+        await tester.pump(const Duration(seconds: 4));
+      },
+    );
 
     testWidgets('the measure follows the prose style and text scale', (
       tester,

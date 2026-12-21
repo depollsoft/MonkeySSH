@@ -86,6 +86,50 @@ int verticalBarItemCapacity(Rect column) => math.max(
       .floor(),
 );
 
+/// The unused middle band of [column] between [leadingCount] leading keys and
+/// [trailingCount] trailing keys, in window coordinates, or null when no room
+/// remains between them.
+Rect? resolveVerticalBarFreeBand(
+  Rect column, {
+  required int leadingCount,
+  required int trailingCount,
+}) {
+  final top =
+      column.top + leadingCount * (verticalBarItemExtent + verticalBarItemGap);
+  final bottom =
+      column.bottom -
+      trailingCount * (verticalBarItemExtent + verticalBarItemGap);
+  if (bottom <= top || column.width <= 0) return null;
+  return Rect.fromLTRB(column.left, top, column.right, bottom);
+}
+
+/// Provides the unused middle band of the active route's vertical bar, in
+/// window coordinates, to a subtree.
+///
+/// Transient page controls such as chat scroll navigation read this band so
+/// they can stand in the vertical bar instead of covering content, falling
+/// back to their in-content position when the band is absent or too short.
+class VerticalBarRailSpaceScope extends InheritedWidget {
+  /// Provides [freeBand] to [child].
+  const VerticalBarRailSpaceScope({
+    required this.freeBand,
+    required super.child,
+    super.key,
+  });
+
+  /// Unused middle band in window coordinates, or null when unavailable.
+  final Rect? freeBand;
+
+  /// The unused middle band for [context], or null when unavailable.
+  static Rect? maybeOf(BuildContext context) => context
+      .dependOnInheritedWidgetOfExactType<VerticalBarRailSpaceScope>()
+      ?.freeBand;
+
+  @override
+  bool updateShouldNotify(VerticalBarRailSpaceScope oldWidget) =>
+      oldWidget.freeBand != freeBand;
+}
+
 /// Lays out controls in the vertical bar, the way native iOS 27.1 apps do.
 ///
 /// [leading] controls (Back, or a screen's identity) start just below the
@@ -781,6 +825,38 @@ class VerticalBarAppBar extends StatelessWidget implements PreferredSizeWidget {
   /// The bar this adapts.
   final AppBar appBar;
 
+  /// The unused middle band left in the vertical bar after [appBar]'s leading
+  /// control and actions are placed, in window coordinates, or null when no
+  /// vertical bar is active or no room remains.
+  static Rect? resolveFreeBand(BuildContext context, AppBar appBar) {
+    final bar = SystemVerticalBarScope.maybeOf(context);
+    if (bar == null) return null;
+    final column = resolveVerticalBarColumn(bar, MediaQuery.of(context));
+    final capacity = verticalBarItemCapacity(column);
+    if (capacity < 1) return null;
+    final leading = appBar.leading ?? _impliedLeadingFor(context, appBar);
+    final actions = appBar.actions ?? const <Widget>[];
+    final leadingSlot = leading == null ? 0 : 1;
+    if (leadingSlot + actions.length <= capacity) {
+      return resolveVerticalBarFreeBand(
+        column,
+        leadingCount: leadingSlot,
+        trailingCount: actions.length,
+      );
+    }
+    final (leadingKeys, trailingKeys) = _fit(
+      context,
+      leading,
+      actions,
+      capacity,
+    );
+    return resolveVerticalBarFreeBand(
+      column,
+      leadingCount: leadingKeys.length,
+      trailingCount: trailingKeys.length,
+    );
+  }
+
   @override
   Size get preferredSize => appBar.preferredSize;
 
@@ -796,7 +872,7 @@ class VerticalBarAppBar extends StatelessWidget implements PreferredSizeWidget {
             1) {
       return appBar;
     }
-    final leading = appBar.leading ?? _impliedLeading(context);
+    final leading = appBar.leading ?? _impliedLeadingFor(context, appBar);
     final actions = appBar.actions ?? const <Widget>[];
     return VerticalBarRailPortal(
       rail: (context) {
@@ -1014,7 +1090,7 @@ class VerticalBarAppBar extends StatelessWidget implements PreferredSizeWidget {
     _selectPopupValue(popup, item.value);
   }
 
-  Widget? _impliedLeading(BuildContext context) {
+  static Widget? _impliedLeadingFor(BuildContext context, AppBar appBar) {
     if (!appBar.automaticallyImplyLeading) return null;
     final route = ModalRoute.of(context);
     if (route == null || !route.impliesAppBarDismissal) return null;

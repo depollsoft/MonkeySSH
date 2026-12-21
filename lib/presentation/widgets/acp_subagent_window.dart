@@ -153,119 +153,126 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
             ),
           );
 
-    return Scaffold(
-      appBar: VerticalBarAppBar(
-        AppBar(
-          toolbarHeight: math.max(
-            kToolbarHeight,
-            MediaQuery.textScalerOf(context).scale(40) + 12,
-          ),
-          title: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                displayTitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(),
-              ),
-              LayoutBuilder(
-                builder: (context, subtitleConstraints) => Row(
-                  children: [
-                    if (agentLabel != null || agentProviderId != null)
-                      AgentToolIcon(
-                        tool: agentTool,
-                        toolName: agentLabel,
-                        size: 13,
-                        color: subtitleColor,
-                        fallbackIcon: Icons.account_tree_outlined,
-                      )
-                    else
-                      Icon(
-                        Icons.account_tree_outlined,
-                        size: 13,
-                        color: subtitleColor,
-                      ),
-                    const SizedBox(width: FluttyTheme.spacingXs),
-                    Flexible(
-                      child: Text(
-                        agent != null ? '$primarySubtitle · ' : primarySubtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: subtitleColor,
-                        ),
-                      ),
-                    ),
-                    if (agent != null)
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: subtitleConstraints.maxWidth * 0.45,
-                        ),
-                        child: Text(
-                          agent.statusLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: mono.copyWith(
-                            fontSize: 12,
-                            fontWeight: isRunning || isFailed || isNeedsInput
-                                ? FontWeight.w600
-                                : FontWeight.w400,
-                            color: statusColor,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
+    final appBar = AppBar(
+      toolbarHeight: math.max(
+        kToolbarHeight,
+        MediaQuery.textScalerOf(context).scale(40) + 12,
       ),
-      body: SafeArea(
-        top: false,
-        child: description == null
-            ? bodyContent
-            : Column(
-                children: [
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: colors.surfaceContainerLow,
-                      border: Border(
-                        bottom: BorderSide(color: colors.outlineVariant),
-                      ),
+      title: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            displayTitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: FluttyTheme.displayMono(),
+          ),
+          LayoutBuilder(
+            builder: (context, subtitleConstraints) => Row(
+              children: [
+                if (agentLabel != null || agentProviderId != null)
+                  AgentToolIcon(
+                    tool: agentTool,
+                    toolName: agentLabel,
+                    size: 13,
+                    color: subtitleColor,
+                    fallbackIcon: Icons.account_tree_outlined,
+                  )
+                else
+                  Icon(
+                    Icons.account_tree_outlined,
+                    size: 13,
+                    color: subtitleColor,
+                  ),
+                const SizedBox(width: FluttyTheme.spacingXs),
+                Flexible(
+                  child: Text(
+                    agent != null ? '$primarySubtitle · ' : primarySubtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: subtitleColor,
                     ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: FluttyTheme.spacingMd,
-                        vertical: 6,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.account_tree_outlined,
-                            size: 13,
-                            color: colors.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: FluttyTheme.spacingXs),
-                          Expanded(
-                            child: Text(
-                              'Subagent · $description',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: colors.onSurfaceVariant,
-                              ),
-                            ),
-                          ),
-                        ],
+                  ),
+                ),
+                if (agent != null)
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: subtitleConstraints.maxWidth * 0.45,
+                    ),
+                    child: Text(
+                      agent.statusLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: mono.copyWith(
+                        fontSize: 12,
+                        fontWeight: isRunning || isFailed || isNeedsInput
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                        color: statusColor,
                       ),
                     ),
                   ),
-                  Expanded(child: bodyContent),
-                ],
-              ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+    final verticalBarFreeBand = VerticalBarAppBar.resolveFreeBand(
+      context,
+      appBar,
+    );
+
+    return Scaffold(
+      appBar: VerticalBarAppBar(appBar),
+      body: VerticalBarRailSpaceScope(
+        freeBand: verticalBarFreeBand,
+        child: SafeArea(
+          top: false,
+          child: description == null
+              ? bodyContent
+              : Column(
+                  children: [
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: colors.surfaceContainerLow,
+                        border: Border(
+                          bottom: BorderSide(color: colors.outlineVariant),
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: FluttyTheme.spacingMd,
+                          vertical: 6,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.account_tree_outlined,
+                              size: 13,
+                              color: colors.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: FluttyTheme.spacingXs),
+                            Expanded(
+                              child: Text(
+                                'Subagent · $description',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Expanded(child: bodyContent),
+                  ],
+                ),
+        ),
       ),
     );
   }

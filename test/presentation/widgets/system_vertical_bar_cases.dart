@@ -118,6 +118,56 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
       });
     });
 
+    group('resolveVerticalBarFreeBand', () {
+      test('leaves item gaps below leading and above trailing keys', () {
+        final band = resolveVerticalBarFreeBand(
+          _bar.itemColumn,
+          leadingCount: 1,
+          trailingCount: 4,
+        );
+        expect(
+          band,
+          Rect.fromLTRB(
+            _bar.itemColumn.left,
+            _bar.itemColumn.top + verticalBarItemExtent + verticalBarItemGap,
+            _bar.itemColumn.right,
+            _bar.itemColumn.bottom -
+                4 * (verticalBarItemExtent + verticalBarItemGap),
+          ),
+        );
+      });
+
+      test('returns the full column when no keys occupy either end', () {
+        expect(
+          resolveVerticalBarFreeBand(
+            _bar.itemColumn,
+            leadingCount: 0,
+            trailingCount: 0,
+          ),
+          _bar.itemColumn,
+        );
+      });
+
+      test('returns null when keys leave no middle band', () {
+        final shortColumn = resolveVerticalBarColumn(
+          _bar,
+          const MediaQueryData(
+            size: _outerDisplay,
+            padding: _outerPadding,
+            viewInsets: EdgeInsets.only(bottom: 265),
+          ),
+        );
+        expect(
+          resolveVerticalBarFreeBand(
+            shortColumn,
+            leadingCount: 1,
+            trailingCount: 4,
+          ),
+          isNull,
+        );
+      });
+    });
+
     group('VerticalBarRail', () {
       Widget rail({
         List<Widget> leading = const [],
@@ -226,6 +276,58 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
     });
 
     group('VerticalBarAppBar', () {
+      testWidgets(
+        'resolveFreeBand reports the space between Back and actions',
+        (tester) async {
+          useOuterDisplay(tester);
+          Rect? resolved;
+          await tester.pumpWidget(
+            withBar(
+              Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (context) {
+                        final appBar = AppBar(
+                          title: const Text('Chat'),
+                          actions: [
+                            IconButton(
+                              icon: const Icon(Icons.search),
+                              tooltip: 'Search',
+                              onPressed: () {},
+                            ),
+                          ],
+                        );
+                        resolved = VerticalBarAppBar.resolveFreeBand(
+                          context,
+                          appBar,
+                        );
+                        return Scaffold(
+                          appBar: VerticalBarAppBar(appBar),
+                          body: const SizedBox.shrink(),
+                        );
+                      },
+                    ),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('open'));
+          await tester.pumpAndSettle();
+
+          expect(
+            resolved,
+            resolveVerticalBarFreeBand(
+              _bar.itemColumn,
+              leadingCount: 1,
+              trailingCount: 1,
+            ),
+          );
+        },
+      );
+
       Widget screen({SystemVerticalBar? bar = _bar, VoidCallback? onSave}) =>
           withBar(
             bar: bar,
