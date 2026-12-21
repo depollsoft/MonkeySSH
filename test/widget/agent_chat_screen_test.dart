@@ -2975,6 +2975,50 @@ void main() {
     },
   );
 
+  testWidgets('a handed-off chat opens with the earlier conversation', (
+    tester,
+  ) async {
+    final earlier = AcpTimelineBuilder();
+    for (final (role, text) in [
+      ('user', 'Check the parser bug'),
+      ('agent', 'Found an off-by-one.'),
+    ]) {
+      earlier.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': '${role}_message_chunk',
+          'messageId': role,
+          'content': {'type': 'text', 'text': text},
+        }),
+      );
+    }
+    final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.codex);
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(key: key, providerLabel: 'Codex').copyWith(
+          pendingHandoffContext: buildAcpHandoffContext(
+            timeline: earlier.snapshot(),
+            sourceAgentLabel: 'Claude Code',
+          ),
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager, routeKey: key, embedded: true));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('Check the parser bug', findRichText: true),
+      findsWidgets,
+    );
+    expect(
+      find.textContaining('Found an off-by-one.', findRichText: true),
+      findsWidgets,
+    );
+    expect(
+      find.byKey(const ValueKey('acp-chat-handoff-context-banner')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets(
     'switching agents re-resolves the target launch command after permission policy changes',
     (tester) async {

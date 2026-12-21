@@ -9,7 +9,10 @@ import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
-List<p.AcpTimelineEntry> _map(List<AcpTimelineEntry> entries) {
+List<p.AcpTimelineEntry> _map(
+  List<AcpTimelineEntry> entries, {
+  AcpPendingHandoffContext? pendingHandoff,
+}) {
   final now = DateTime(2026);
   return mapAcpSessionTimeline(
     AcpSessionState(
@@ -25,6 +28,7 @@ List<p.AcpTimelineEntry> _map(List<AcpTimelineEntry> entries) {
       createdAt: now,
       lastActivityAt: now,
       timeline: AcpTimeline(entries: entries),
+      pendingHandoffContext: pendingHandoff,
     ),
   );
 }
@@ -401,67 +405,143 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
       expect(resource.mimeType, 'text/markdown');
     });
 
-    test(
-      'a handed-off user prompt renders a status row and clean user bubble',
-      () {
-        final previousTimeline = AcpTimelineBuilder()
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message_chunk',
-              'messageId': 'u1',
-              'content': {'type': 'text', 'text': 'Check the parser bug'},
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'agent_message_chunk',
-              'messageId': 'a1',
-              'content': {'type': 'text', 'text': 'Found an off-by-one.'},
-            }),
-          );
-        final handoff = buildAcpHandoffContext(
-          timeline: previousTimeline.snapshot(),
-          sourceAgentLabel: 'Claude Code',
-          sourceModelLabel: 'Sonnet',
+    group('a chat handed off from another agent', () {
+      AcpPendingHandoffContext handoffFrom(
+        List<Map<String, Object?>> updates, {
+        String agent = 'Claude Code',
+        String model = 'Sonnet',
+        AcpPendingHandoffContext? previous,
+        int budgetBytes = kAcpHandoffContextBudgetBytes,
+      }) {
+        final timeline = AcpTimelineBuilder();
+        for (final update in updates) {
+          timeline.apply(AcpSessionUpdate.fromJson(update));
+        }
+        return buildAcpHandoffContext(
+          timeline: timeline.snapshot(),
+          sourceAgentLabel: agent,
+          sourceModelLabel: model,
+          previousHandoff: previous,
+          budgetBytes: budgetBytes,
         )!;
+      }
 
-        // Separate content blocks (dispatched locally or echoed separately).
-        final separate = _map([
-          _message(AcpMessageRole.user, [
+      Map<String, Object?> said(String role, String id, String text) => {
+        'sessionUpdate': '${role}_message_chunk',
+        'messageId': id,
+        'content': {'type': 'text', 'text': text},
+      };
+      Map<String, Object?> tool(String id, Map<String, Object?> fields) => {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': id,
+        ...fields,
+      };
+      final chat = [
+        said('user', 'u1', 'Check the parser bug'),
+        tool('t1', {
+          'title': 'Run tests',
+          'kind': 'execute',
+          'status': 'failed',
+          'rawInput': {'command': 'dart test\ndart analyze'},
+          'rawOutput': {'stdout': '1 failed', 'exit_code': 1},
+        }),
+        tool('t2', {
+          'title': 'Edit',
+          'kind': 'edit',
+          'status': 'completed',
+          'locations': [
+            {'path': '/lib/parser.dart'},
+          ],
+        }),
+        tool('t3', {
+          'title': 'watch',
+          'kind': 'execute',
+          'status': 'in_progress',
+        }),
+        said('agent', 'a1', 'Found an off-by-one.'),
+      ];
+      String text(p.AcpTimelineEntry entry) => switch (entry) {
+        p.AcpUserPromptEntry(:final parts) =>
+          'user: ${parts.whereType<p.AcpTextPart>().map((e) => e.text).join()}',
+        p.AcpAssistantMessageEntry(:final markdown) => 'agent: $markdown',
+        p.AcpToolCallEntry(:final toolCall) =>
+          '${toolCall.status.name}: ${toolCall.title}',
+        p.AcpStatusEntry(:final message) => 'status: $message',
+        _ => '$entry',
+      };
+      const shown = [
+        'user: Check the parser bug',
+        'failed: dart test\ndart analyze',
+        'completed: /lib/parser.dart',
+        'cancelled: watch',
+        'agent: Found an off-by-one.',
+      ];
+
+      test('shows the earlier conversation before the first prompt', () {
+        final entries = _map(const [], pendingHandoff: handoffFrom(chat));
+        expect(entries.map(text), shown);
+        final command =
+            (entries[1] as p.AcpToolCallEntry).toolCall.presentation!
+                as p.AcpCommandToolPresentation;
+        expect(command.exitCode, 1);
+        expect(command.stdout, '1 failed');
+      });
+
+      test('keeps it in place once a prompt delivers it', () {
+        final handoff = handoffFrom(chat);
+        final pending = _map(const [], pendingHandoff: handoff);
+        // Sent as two blocks; some agents replay them joined into one.
+        for (final content in [
+          [
             {'type': 'text', 'text': handoff.note},
             {'type': 'text', 'text': 'Write a fix now'},
-          ]),
-        ]);
-        expect(separate, hasLength(2));
-        final status = separate[0] as p.AcpStatusEntry;
-        expect(status.message, 'Handed off from Claude Code · Sonnet');
-        expect(status.body?.markdown, contains('Check the parser bug'));
-        expect(status.body?.markdown, contains('Found an off-by-one.'));
-        final prompt = separate[1] as p.AcpUserPromptEntry;
-        expect(
-          prompt.parts.whereType<p.AcpTextPart>().map((part) => part.text),
-          ['Write a fix now'],
-        );
-
-        // Merged single text block (agents that concatenate prompt blocks on replay).
-        final merged = _map([
-          _message(AcpMessageRole.user, [
+          ],
+          [
             {'type': 'text', 'text': '${handoff.note}\n\nWrite a fix now'},
-          ]),
+          ],
+        ]) {
+          final entries = _map([_message(AcpMessageRole.user, content)]);
+          expect(entries.map(text), [
+            ...shown,
+            'status: Handed off from Claude Code · Sonnet',
+            'user: Write a fix now',
+          ]);
+          expect(entries.take(pending.length), pending);
+          expect(entries.map((entry) => entry.id).toSet(), hasLength(7));
+        }
+      });
+
+      test('names each agent after several handoffs', () {
+        final first = handoffFrom(
+          chat.take(1).toList()..add(said('agent', 'a1', 'Found it.')),
+          model: 'llama3:8b',
+        );
+        final second = handoffFrom(
+          [said('agent', 'a2', 'Fixed it.')],
+          agent: 'Codex',
+          model: '',
+          previous: first,
+        );
+        expect(_map(const [], pendingHandoff: second).map(text), [
+          'user: Check the parser bug',
+          'status: Claude Code · llama3:8b',
+          'agent: Found it.',
+          'status: Codex',
+          'agent: Fixed it.',
         ]);
-        expect(merged, hasLength(2));
-        expect(
-          (merged[0] as p.AcpStatusEntry).message,
-          'Handed off from Claude Code · Sonnet',
+      });
+
+      test('says when part of the conversation did not fit', () {
+        final entries = _map(
+          const [],
+          pendingHandoff: handoffFrom([
+            for (var i = 0; i < 40; i++) said('user', 'u$i', '$i ${'x' * 200}'),
+          ], budgetBytes: 2048),
         );
-        expect(
-          (merged[1] as p.AcpUserPromptEntry).parts
-              .whereType<p.AcpTextPart>()
-              .map((part) => part.text),
-          ['Write a fix now'],
-        );
-      },
-    );
+        expect(text(entries.first), contains('Left out '));
+        expect(text(entries.last), startsWith('user: 39 '));
+      });
+    });
 
     group('a message MonkeyMux wrote about handed-off tasks', () {
       p.AcpTimelineEntry mapped(String text) => _map([
