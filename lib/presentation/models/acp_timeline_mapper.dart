@@ -1945,9 +1945,19 @@ AcpToolCallEntry _mapToolCall(
               entry.status == d.AcpToolStatus.cancelled ||
               entry.status == d.AcpToolStatus.failed,
         );
+  // A dual-mode tool can reach us as an HTML descriptor in ACP and as a
+  // native result from the proxy. Show only the server-backed representation.
+  final nativeView = rawMcpUiAttachments
+      .where(
+        (item) => item.isA2ui && item.serverId != null && item.isVisibleToUser,
+      )
+      .firstOrNull;
   final mcpUiAttachments = List<McpUiAttachment>.unmodifiable(<McpUiAttachment>[
-    for (final attachment in rawMcpUiAttachments)
-      if (attachment.isVisibleToUser) attachment,
+    if (nativeView != null)
+      nativeView
+    else
+      for (final attachment in rawMcpUiAttachments)
+        if (attachment.isVisibleToUser) attachment,
   ]);
   final mcpUiUris = <String>{
     for (final attachment in mcpUiAttachments) attachment.resourceUri.trim(),
@@ -1958,7 +1968,7 @@ AcpToolCallEntry _mapToolCall(
   final rawOutputForUser =
       entry.imageResults == d.AcpToolImageResults.restricted
       ? null
-      : entry.rawOutput;
+      : _withoutA2uiMetadata(entry.rawOutput);
   final (images, outputText, trimmedImages, hiddenRawImage) =
       _extractRawToolOutput(rawOutputForUser);
   final outputBlocks = <String>[];
@@ -2450,6 +2460,17 @@ bool _isRawMcpUiResourceEntry(Map<Object?, Object?> map) {
     return McpUiResourcePayload.tryFromResourceObject(stringMap) != null;
   }
   return false;
+}
+
+// Renderer envelopes are view data, not tool output or text for the transcript.
+Object? _withoutA2uiMetadata(Object? raw) {
+  if (raw is! Map) return raw;
+  final meta = raw['_meta'];
+  if (meta is! Map || !meta.containsKey(kA2uiExtensionId)) return raw;
+  final rest = Map<Object?, Object?>.of(meta)..remove(kA2uiExtensionId);
+  final copy = Map<Object?, Object?>.of(raw)..remove('_meta');
+  if (rest.isNotEmpty) copy['_meta'] = rest;
+  return copy.isEmpty ? null : copy;
 }
 
 Object? _stripMcpUiResourcesFromRawOutput(Object? rawOutput) {

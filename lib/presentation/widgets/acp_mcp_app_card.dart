@@ -9,6 +9,7 @@ import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../models/acp_timeline.dart';
+import 'acp_a2ui_card.dart';
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
 import 'acp_mcp_app_actions.dart';
@@ -312,6 +313,18 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     final scheme = theme.colorScheme;
     final attachment = widget.attachment;
     final provenance = mcpUiAttachmentProvenance(attachment);
+    if (attachment.isA2ui) {
+      return AcpA2uiCard(
+        key: ValueKey((
+          attachment.id,
+          attachment.serverId,
+          attachment.resourceUri,
+        )),
+        attachment: attachment,
+        actions: _actions,
+        provenance: provenance,
+      );
+    }
     final badgeLabel = attachment.isLegacyUiResource ? 'MCP UI' : 'MCP App';
     final statusLabel = _statusLabel();
     final webViewSupported = _webViewSupported;

@@ -10,6 +10,19 @@ import 'acp_updates.dart';
 /// SEP-1865 MCP Apps extension identifier advertised in capabilities.
 const String kMcpUiExtensionId = 'io.modelcontextprotocol/ui';
 
+/// Native A2UI messages and fixed templates carried by MCP.
+const kA2uiExtensionId = 'org.a2ui/ui';
+
+/// JSON message list served by an A2UI resource.
+const kA2uiMimeType = 'application/a2ui+json';
+
+/// Accept only server-local declarative resources.
+bool isA2uiUri(String uri) =>
+    uri.startsWith('a2ui://') &&
+    uri.length > 7 &&
+    uri.length <= acpMaxIdentifierCharacters &&
+    !uri.contains(RegExp(r'[\x00-\x20\x7f]'));
+
 /// Stable SEP-1865 Host <-> View JSON-RPC bridge protocol version.
 const String kMcpUiProtocolVersion = '2026-01-26';
 
@@ -656,6 +669,9 @@ final class McpUiHostContext {
 
 /// Supported content kinds for a parsed [McpUiResourcePayload].
 enum McpUiResourceKind {
+  /// Declarative native widgets, never an HTML document.
+  a2ui,
+
   /// HTML document (`text/html;profile=mcp-app` or legacy `text/html` on
   /// `ui://`).
   html,
@@ -674,11 +690,13 @@ final class McpUiResourcePayload {
     required this.mimeType,
     required this.kind,
     this.html,
+    this.a2uiJson,
     this.externalUrl,
     this.meta = const McpUiResourceMeta(),
     this.isLegacyUiResource = false,
   }) : assert(
-         (kind == McpUiResourceKind.html && html != null) ||
+         (kind == McpUiResourceKind.a2ui && a2uiJson != null) ||
+             (kind == McpUiResourceKind.html && html != null) ||
              (kind == McpUiResourceKind.externalUrl && externalUrl != null),
        );
 
@@ -757,6 +775,9 @@ final class McpUiResourcePayload {
   /// Raw HTML document when [kind] is [McpUiResourceKind.html].
   final String? html;
 
+  /// JSON message list for a native A2UI view.
+  final String? a2uiJson;
+
   /// Validated `http:`/`https:` URL when [kind] is
   /// [McpUiResourceKind.externalUrl].
   final Uri? externalUrl;
@@ -774,6 +795,7 @@ final class McpUiResourcePayload {
       uri.length +
       mimeType.length +
       (html?.length ?? 0) +
+      (a2uiJson?.length ?? 0) +
       (externalUrl?.toString().length ?? 0) +
       256;
 
@@ -785,6 +807,7 @@ final class McpUiResourcePayload {
           mimeType == other.mimeType &&
           kind == other.kind &&
           html == other.html &&
+          a2uiJson == other.a2uiJson &&
           externalUrl == other.externalUrl &&
           meta == other.meta &&
           isLegacyUiResource == other.isLegacyUiResource;
@@ -795,6 +818,7 @@ final class McpUiResourcePayload {
     mimeType,
     kind,
     html,
+    a2uiJson,
     externalUrl,
     meta,
     isLegacyUiResource,
@@ -809,6 +833,17 @@ final class McpUiResourcePayload {
     final normalizedMime = _normalizeMimeType(mimeType);
     final isUiScheme = uri.toLowerCase().startsWith(kMcpUiUriScheme);
 
+    if (uri.startsWith('a2ui:')) {
+      if (!isA2uiUri(uri) || normalizedMime.split(';').first != kA2uiMimeType) {
+        return null;
+      }
+      return McpUiResourcePayload(
+        uri: uri,
+        mimeType: kA2uiMimeType,
+        kind: McpUiResourceKind.a2ui,
+        a2uiJson: text,
+      );
+    }
     if (_isSep1865HtmlMimeType(normalizedMime)) {
       if (uri.isEmpty) return null;
       return McpUiResourcePayload(
@@ -1161,12 +1196,16 @@ final class McpUiAttachment {
   /// MCP App card.
   final List<String>? audience;
 
+  /// A native message list, or a template supplied by the originating server.
+  bool get isA2ui => isA2uiUri(resourceUri) || resourceUri == 'a2ui:messages';
+
   /// Whether this attachment can lazy-load its resource via
   /// `monkeyssh/mcp_ui/resources_read`.
   bool get canFetchRemoteResource =>
       serverId != null &&
       serverId!.isNotEmpty &&
-      resourceUri.toLowerCase().startsWith(kMcpUiUriScheme);
+      (resourceUri.toLowerCase().startsWith(kMcpUiUriScheme) ||
+          isA2uiUri(resourceUri));
 
   /// Whether the view can invoke MCP tools on its originating server.
   bool get canCallTools => serverId != null && serverId!.isNotEmpty;
@@ -1340,7 +1379,8 @@ AcpJsonMap? extractMcpCallToolResult({
     final hasStructuredShape =
         outputMap.containsKey('content') ||
         outputMap.containsKey('structuredContent') ||
-        outputMap.containsKey('isError');
+        outputMap.containsKey('isError') ||
+        AcpJson.meta(outputMap).containsKey(kA2uiExtensionId);
     if (hasStructuredShape) {
       return AcpJson.immutableObject(<String, Object?>{
         if (outputMap['content'] is List) 'content': outputMap['content'],
@@ -1456,6 +1496,25 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
     addInline(extracted.payload, extracted.audience);
   }
 
+  final native = inlinePayloads
+      .where((e) => e.payload.kind == McpUiResourceKind.a2ui)
+      .firstOrNull;
+  if (native != null || _hasA2uiMessages(toolResult)) {
+    return [
+      McpUiAttachment(
+        id: '$toolCallId:a2ui',
+        resourceUri: native?.payload.uri ?? 'a2ui:messages',
+        title: resolvedTitle,
+        toolName: name,
+        toolInput: toolInput,
+        toolResult: toolResult,
+        inlineResource: native?.payload,
+        isCancelled: isCancelled,
+        visibility: visibility,
+        audience: native?.audience,
+      ),
+    ];
+  }
   final attachments = <McpUiAttachment>[];
   for (var i = 0; i < inlinePayloads.length; i++) {
     final item = inlinePayloads[i];
@@ -1531,13 +1590,48 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromContentBlocks(
   return List<McpUiAttachment>.unmodifiable(attachments);
 }
 
+bool _hasA2uiMessages(AcpJsonMap? result) {
+  if (result == null) return false;
+  final meta = AcpJson.objectField(AcpJson.meta(result), kA2uiExtensionId);
+  final uri = meta?['resourceUri'];
+  return meta?['messages'] is List && !(uri is List && uri.isEmpty);
+}
+
+/// Visible inline updates in wire order. Keep model-only data out of the view.
+Iterable<String> a2uiInlineUpdates(AcpJsonMap? result) sync* {
+  for (final item in _extractInlineResourcesFromRawOutput(result)) {
+    if (item.audience != null && !item.audience!.contains('user')) continue;
+    if (item.payload.a2uiJson case final String text) yield text;
+  }
+}
+
 /// Builds a [McpUiAttachment] from a [McpUiToolEvent], extracting any inline
 /// MCP UI resource carried in [McpUiToolEvent.result].
 McpUiAttachment? attachmentFromMcpUiToolEvent(McpUiToolEvent event) {
   final inlineResources = _extractInlineResourcesFromRawOutput(event.result);
-  final inlineEntry = inlineResources.firstOrNull;
+  final native = inlineResources
+      .where((e) => e.payload.kind == McpUiResourceKind.a2ui)
+      .firstOrNull;
+  // A template may come with model-only update blocks. They are excluded
+  // from a2uiInlineUpdates and must not re-enter via the inline fallback.
+  final inlineEntry = isA2uiUri(event.resourceUri ?? '')
+      ? inlineResources
+            .where(
+              (e) =>
+                  e.payload.uri == event.resourceUri &&
+                  (e.audience == null || e.audience!.contains('user')),
+            )
+            .firstOrNull
+      : event.resourceUri == null
+      ? native ?? inlineResources.firstOrNull
+      : inlineResources
+            .where((e) => e.payload.kind != McpUiResourceKind.a2ui)
+            .firstOrNull;
   final inlineResource = inlineEntry?.payload;
-  final resourceUri = event.resourceUri ?? inlineResource?.uri;
+  final resourceUri =
+      event.resourceUri ??
+      native?.payload.uri ??
+      (_hasA2uiMessages(event.result) ? 'a2ui:messages' : inlineResource?.uri);
   if (resourceUri == null || resourceUri.isEmpty) return null;
   return McpUiAttachment(
     id: event.eventId,

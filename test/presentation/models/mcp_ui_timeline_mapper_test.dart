@@ -31,6 +31,111 @@ List<p.AcpTimelineEntry> _map(List<AcpTimelineEntry> entries) {
 void main() {
   group('MCP UI timeline mapper', () {
     test(
+      'A2UI wins over HTML for a dual-mode tool in either arrival order',
+      () {
+        for (final proxyFirst in [false, true]) {
+          const update = AcpToolCallUpdate(
+            toolCallId: 'tc',
+            isInitial: true,
+            name: 'report',
+            title: 'report',
+            meta: {
+              'ui': {'resourceUri': 'ui://html'},
+            },
+            status: AcpToolStatus.completed,
+          );
+          final event = McpUiToolEvent(
+            eventId: 'evt',
+            serverId: 'server',
+            serverName: 'Builds',
+            toolName: 'report',
+            phase: McpUiToolEventPhase.result,
+            result: const {
+              '_meta': {
+                kA2uiExtensionId: {
+                  'messages': [
+                    {
+                      'version': '1.0',
+                      'createSurface': {'surfaceId': 'builds'},
+                    },
+                  ],
+                },
+              },
+              'content': [
+                {'type': 'text', 'text': 'Report'},
+              ],
+            },
+          );
+          final builder = AcpTimelineBuilder();
+          if (proxyFirst) {
+            builder.applyMcpUiToolEvent(event);
+          }
+          builder.apply(update);
+          if (!proxyFirst) {
+            builder.applyMcpUiToolEvent(event);
+          }
+          final tool =
+              (_map(builder.snapshot().entries).single as p.AcpToolCallEntry)
+                  .toolCall;
+          expect(tool.mcpUiAttachments.single.isA2ui, isTrue);
+          expect(tool.mcpUiAttachments.single.serverId, 'server');
+        }
+      },
+    );
+    test('native metadata stays out of display text and assistant-only content stays hidden', () {
+      final entry = AcpToolCallEntry(toolCallId: 'tc', order: 0).merge(
+        const AcpToolCallUpdate(
+          toolCallId: 'tc',
+          isInitial: true,
+          status: AcpToolStatus.completed,
+          rawOutput: {
+            '_meta': {
+              kA2uiExtensionId: {
+                'messages': [
+                  {
+                    'version': '1.0',
+                    'createSurface': {'surfaceId': 'internal'},
+                  },
+                ],
+              },
+            },
+            'content': [
+              {'type': 'text', 'text': 'Summary'},
+            ],
+          },
+        ),
+      );
+      final tool = (_map([entry]).single as p.AcpToolCallEntry).toolCall;
+      expect(tool.mcpUiAttachments.single.isA2ui, isTrue);
+      expect(tool.rawOutput ?? '', isNot(contains('internal')));
+      final hidden = attachmentFromMcpUiToolEvent(
+        McpUiToolEvent(
+          eventId: 'event',
+          serverId: 's',
+          serverName: 'Server',
+          toolName: 'show',
+          phase: McpUiToolEventPhase.result,
+          result: const {
+            'content': [
+              {
+                'type': 'resource',
+                'annotations': {
+                  'audience': ['assistant'],
+                },
+                'resource': {
+                  'uri': 'a2ui://inline',
+                  'mimeType': kA2uiMimeType,
+                  'text': '[]',
+                },
+              },
+            ],
+          },
+        ),
+      );
+      expect(hidden!.isVisibleToUser, isFalse);
+    });
+
+    test(
       'surfaces SEP-1865 tool-call _meta.ui attachment with input/result',
       () {
         final entry = AcpToolCallEntry(toolCallId: 'tc-1', order: 0).merge(

@@ -253,6 +253,7 @@ final class AcpClient {
       'steering': <String, Object?>{'supported': true},
       'subagent-transcript': true,
       'terminal_output': true,
+      kA2uiExtensionId: <String, Object?>{},
       kMcpUiExtensionId: <String, Object?>{
         'mimeTypes': <String>[kMcpUiHtmlMimeType],
       },
@@ -1064,7 +1065,7 @@ final class AcpClient {
     );
   }
 
-  /// Reads a `ui://` resource from a proxied MCP server via the MonkeyMux
+  /// Reads a `ui://` or `a2ui://` resource from a proxied MCP server via the MonkeyMux
   /// bridge (`monkeyssh/mcp_ui/resources_read`) and returns the raw MCP
   /// `ReadResourceResult` object.
   Future<AcpJsonMap> readMcpUiResourceRaw({
@@ -1077,8 +1078,13 @@ final class AcpClient {
     if (trimmedServerId.isEmpty) {
       throw ArgumentError.value(serverId, 'serverId', 'Must be non-empty');
     }
-    if (!trimmedUri.toLowerCase().startsWith(kMcpUiUriScheme)) {
-      throw ArgumentError.value(uri, 'uri', 'Must start with $kMcpUiUriScheme');
+    if (!trimmedUri.toLowerCase().startsWith(kMcpUiUriScheme) &&
+        !isA2uiUri(trimmedUri)) {
+      throw ArgumentError.value(
+        uri,
+        'uri',
+        'Expected a ui:// or a2ui:// resource',
+      );
     }
     final result = await connection.request(
       kMcpUiResourcesReadMethod,
@@ -1088,7 +1094,7 @@ final class AcpClient {
     return _requireObject(result);
   }
 
-  /// Reads and decodes a `ui://` resource from a proxied MCP server via
+  /// Reads and decodes a `ui://` or `a2ui://` resource from a proxied MCP server via
   /// `monkeyssh/mcp_ui/resources_read`.
   Future<McpUiResourcePayload> readMcpUiResource({
     required String serverId,

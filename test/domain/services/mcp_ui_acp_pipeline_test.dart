@@ -224,23 +224,24 @@ final class _FakeBridgeConnector implements AcpBridgeConnector {
 
 void main() {
   group('ACP client & capability MCP UI wiring', () {
-    test(
-      'AcpClientCapabilityService advertises io.modelcontextprotocol/ui',
-      () {
-        final service = AcpClientCapabilityService(
-          fileSystem: null,
-          terminalExecutor: null,
-          allowedRoots: const <String>[],
-          registry: AcpPendingRequestRegistry(),
-        );
-        expect(
-          service.capabilities.meta[kMcpUiExtensionId],
-          const <String, Object?>{
-            'mimeTypes': <String>[kMcpUiHtmlMimeType],
-          },
-        );
-      },
-    );
+    test('AcpClientCapabilityService advertises MCP Apps and native A2UI', () {
+      final service = AcpClientCapabilityService(
+        fileSystem: null,
+        terminalExecutor: null,
+        allowedRoots: const <String>[],
+        registry: AcpPendingRequestRegistry(),
+      );
+      expect(
+        service.capabilities.meta[kA2uiExtensionId],
+        const <String, Object?>{},
+      );
+      expect(
+        service.capabilities.meta[kMcpUiExtensionId],
+        const <String, Object?>{
+          'mimeTypes': <String>[kMcpUiHtmlMimeType],
+        },
+      );
+    });
 
     test('AcpClient streams mcpUiToolEvents and proxies resources_read & tools_call', () async {
       final transport = _FakeMcpUiTransport();

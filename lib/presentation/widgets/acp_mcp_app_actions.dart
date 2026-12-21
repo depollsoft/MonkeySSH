@@ -535,7 +535,7 @@ class _McpUiConfirmDialogState extends State<_McpUiConfirmDialog> {
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(10),
             ),
-            textStyle: const TextStyle(
+            textStyle: theme.textTheme.labelLarge?.copyWith(
               fontSize: 14,
               fontWeight: FontWeight.w600,
             ),
