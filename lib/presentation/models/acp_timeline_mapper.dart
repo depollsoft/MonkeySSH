@@ -495,9 +495,7 @@ List<AcpTimelineEntry> _mapHandoffTranscript(
             status: _handoffToolStatus(files.status),
             // The title is one line; a long list is read in the body.
             presentation: AcpStructuredToolPresentation(
-              inputs: [
-                AcpToolField(key: 'files', value: files.target, isPath: true),
-              ],
+              inputs: [AcpToolField(key: 'files', value: files.target)],
             ),
           ),
         ),

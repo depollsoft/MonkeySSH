@@ -435,7 +435,7 @@ final class AcpHandoffItem {
     final match = _commandPattern.firstMatch(body);
     if (match == null) return null;
     return (
-      command: match[1]!,
+      command: _unescapeLines(match[1]!, _escapedStatusPattern),
       status: match[2]!,
       exitCode: int.tryParse(match[3] ?? ''),
       output: match[4] ?? '',
@@ -459,15 +459,15 @@ final _escapedItemHeaderPattern = RegExp(
   multiLine: true,
 );
 
-/// Marks lines of [body] that look like an item header, such as a quoted
-/// note, so they do not split the item when the note is read back.
-String _escapeItemHeaders(String body) => body.replaceAllMapped(
-  _escapedItemHeaderPattern,
-  (match) => '\\${match[0]}',
-);
+final _escapedStatusPattern = RegExp(r'^(\\*)(Status: )', multiLine: true);
 
-String _unescapeItemHeaders(String body) => body.replaceAllMapped(
-  _escapedItemHeaderPattern,
+/// Marks lines of [text] that [pattern] finds reading like the note's own
+/// format, such as a quoted note, so they are not taken for it later.
+String _escapeLines(String text, RegExp pattern) =>
+    text.replaceAllMapped(pattern, (match) => '\\${match[0]}');
+
+String _unescapeLines(String text, RegExp pattern) => text.replaceAllMapped(
+  pattern,
   (match) => match[1]!.isEmpty ? match[0]! : match[0]!.substring(1),
 );
 
@@ -668,7 +668,9 @@ List<AcpHandoffItem> _flattenPriorHandoffItems(
       AcpHandoffItem(
         kind: _handoffItemKindForWho(who),
         who: who,
-        body: _sanitizeHandoffBody(_unescapeItemHeaders(itemBody)),
+        body: _sanitizeHandoffBody(
+          _unescapeLines(itemBody, _escapedItemHeaderPattern),
+        ),
       ),
     );
   }
@@ -808,7 +810,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
       switch (entry.toolKind) {
         case AcpToolKind.execute:
           final lines = <String>[
-            'Command: ${_toolCommandTitle(entry)}',
+            'Command: ${_escapeLines(_toolCommandTitle(entry), _escapedStatusPattern)}',
             'Status: ${entry.status?.value ?? 'unknown'}',
           ];
           if (_toolCommandExitCode(entry) case final code?) {
@@ -906,7 +908,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
 
   final formatted = <String>[
     for (var i = 0; i < items.length; i++)
-      '#${i + 1} · ${items[i].who}:\n${_escapeItemHeaders(items[i].body)}',
+      '#${i + 1} · ${items[i].who}:\n${_escapeLines(items[i].body, _escapedItemHeaderPattern)}',
   ];
   final formattedBytes = <int>[
     for (final entry in formatted) utf8.encode(entry).length,

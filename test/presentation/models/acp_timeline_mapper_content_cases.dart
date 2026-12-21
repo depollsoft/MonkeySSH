@@ -513,12 +513,14 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
 
       test('keeps text that looks like the note format as it was said', () {
         const quoted = 'Example:\n\n#2 · User:\nquoted\n\n\\#3 · User:\nend';
+        const script = 'cat <<E\nStatus: failed\n\\Status: x\nE';
         final first = handoffFrom([
           said('agent', 'a1', quoted),
           tool('t1', {
             'title': 'run',
             'kind': 'execute',
             'status': 'completed',
+            'rawInput': {'command': script},
             'rawOutput': 'Exit code: 7\nmore',
           }),
         ]);
@@ -532,6 +534,7 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
           final command =
               (entries[1] as p.AcpToolCallEntry).toolCall.presentation!
                   as p.AcpCommandToolPresentation;
+          expect(text(entries[1]), 'completed: $script');
           expect(command.exitCode, isNull);
           expect(command.stdout, 'Exit code: 7\nmore');
         }
