@@ -9,6 +9,7 @@ import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/port_forward_browser_service.dart';
 import '../models/acp_timeline.dart';
+import 'acp_a2ui_card.dart';
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
 import 'acp_mcp_app_actions.dart';
@@ -41,6 +42,7 @@ class AcpMcpAppCard extends StatefulWidget {
     required this.attachment,
     this.toolStatus,
     this.actions,
+    this.toolTitle,
     super.key,
   });
 
@@ -53,6 +55,9 @@ class AcpMcpAppCard extends StatefulWidget {
 
   /// Optional explicit action overrides; falls back to [AcpMcpAppActions.maybeOf].
   final AcpMcpAppActionsData? actions;
+
+  /// The enclosing tool title when this attachment already has a frame.
+  final String? toolTitle;
 
   @override
   State<AcpMcpAppCard> createState() => _AcpMcpAppCardState();
@@ -312,6 +317,19 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     final scheme = theme.colorScheme;
     final attachment = widget.attachment;
     final provenance = mcpUiAttachmentProvenance(attachment);
+    if (attachment.isA2ui) {
+      return AcpA2uiCard(
+        key: ValueKey((
+          attachment.id,
+          attachment.serverId,
+          attachment.resourceUri,
+        )),
+        attachment: attachment,
+        actions: _actions,
+        provenance: provenance,
+        toolTitle: widget.toolTitle,
+      );
+    }
     final badgeLabel = attachment.isLegacyUiResource ? 'MCP UI' : 'MCP App';
     final statusLabel = _statusLabel();
     final webViewSupported = _webViewSupported;

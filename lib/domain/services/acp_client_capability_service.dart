@@ -952,6 +952,7 @@ final class AcpClientCapabilityService {
       'subagent-transcript': true,
       'terminal-auth': true,
       'terminal_output': true,
+      kA2uiExtensionId: <String, Object?>{},
       kMcpUiExtensionId: <String, Object?>{
         'mimeTypes': <String>[kMcpUiHtmlMimeType],
       },

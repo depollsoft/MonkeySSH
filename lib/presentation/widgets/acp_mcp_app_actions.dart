@@ -351,6 +351,7 @@ Future<bool> confirmMcpUiCallTool(
   required McpUiAttachment attachment,
   required String toolName,
   required Map<String, Object?> arguments,
+  String? actionName,
 }) async {
   final formattedArgs = _formatToolArgumentsForConfirmation(arguments);
   if (formattedArgs == null) return false;
@@ -361,8 +362,10 @@ Future<bool> confirmMcpUiCallTool(
     context: context,
     builder: (dialogContext) => _McpUiConfirmDialog(
       icon: Icons.terminal_rounded,
-      title: 'Run MCP tool?',
-      description: '${attachment.title} wants to invoke this server tool.',
+      title: actionName == null ? 'Run MCP tool?' : 'Send action?',
+      description: actionName == null
+          ? '${attachment.title} wants to invoke this server tool.'
+          : '${attachment.title} requests “$actionName”.',
       targetRow: _ConfirmTargetPill(
         icon: Icons.dns_outlined,
         prefixLabel: serverLabel,
@@ -370,7 +373,7 @@ Future<bool> confirmMcpUiCallTool(
       ),
       payloadLabel: 'arguments',
       payloadText: formattedArgs,
-      confirmLabel: 'Run tool',
+      confirmLabel: actionName == null ? 'Run tool' : 'Send action',
       maxWidth: 440,
       maxPayloadHeight: 240,
     ),
@@ -497,6 +500,7 @@ class _McpUiConfirmDialogState extends State<_McpUiConfirmDialog> {
                 ),
                 child: Scrollbar(
                   controller: _payloadScrollController,
+                  thumbVisibility: true,
                   child: SingleChildScrollView(
                     controller: _payloadScrollController,
                     padding: const EdgeInsets.all(12),
@@ -535,7 +539,7 @@ class _McpUiConfirmDialogState extends State<_McpUiConfirmDialog> {
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(10),
             ),
-            textStyle: const TextStyle(
+            textStyle: theme.textTheme.labelLarge?.copyWith(
               fontSize: 14,
               fontWeight: FontWeight.w600,
             ),

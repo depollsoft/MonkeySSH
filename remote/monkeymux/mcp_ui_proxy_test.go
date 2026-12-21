@@ -36,7 +36,7 @@ func TestMcpUiHelperProcess(t *testing.T) {
 
 func runMockStdioMcpServer() {
 	reader := bufio.NewReader(os.Stdin)
-	var sawUIExtension bool
+	var sawUIExtension, sawA2UI bool
 	secretEnv := os.Getenv("MCP_SECRET_TOKEN")
 
 	writeResp := func(v any) {
@@ -67,6 +67,7 @@ func runMockStdioMcpServer() {
 						} `json:"capabilities"`
 					}
 					if json.Unmarshal(req.Params, &p) == nil {
+						_, sawA2UI = p.Capabilities.Extensions[a2uiExtensionID]
 						if ext, ok := p.Capabilities.Extensions[mcpUiExtensionID]; ok &&
 							slices.Contains(ext.MimeTypes, mcpUiHtmlMimeType) {
 							sawUIExtension = true
@@ -81,6 +82,7 @@ func runMockStdioMcpServer() {
 							"serverInfo": map[string]any{
 								"name":           "mock-mcp",
 								"sawUIExtension": sawUIExtension,
+								"sawA2UI":        sawA2UI,
 								"hasSecret":      secretEnv == "super-secret-value",
 							},
 						},
@@ -91,6 +93,7 @@ func runMockStdioMcpServer() {
 						"id":      req.ID,
 						"result": map[string]any{
 							"tools": []map[string]any{
+								{"name": "a2ui_action", "_meta": map[string]any{"org.a2ui/ui": map[string]any{"visibility": []string{"app"}}}},
 								{
 									"name":        "show_dashboard",
 									"description": "Show dashboard",
@@ -156,6 +159,8 @@ func runMockStdioMcpServer() {
 					}
 					_ = json.Unmarshal(req.Params, &p)
 					switch p.Name {
+					case "a2ui_action":
+						writeResp(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"content": []map[string]any{{"type": "text", "text": "accepted action"}}}})
 					case "show_dashboard":
 						writeResp(map[string]any{
 							"jsonrpc": "2.0",
@@ -236,6 +241,8 @@ func runMockStdioMcpServer() {
 					}
 					_ = json.Unmarshal(req.Params, &p)
 					switch p.URI {
+					case "a2ui://dash/template":
+						writeResp(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"contents": []map[string]any{{"uri": p.URI, "mimeType": a2uiMimeType, "text": "[]"}}}})
 					case "ui://dash/main":
 						writeResp(map[string]any{
 							"jsonrpc": "2.0",
@@ -448,7 +455,7 @@ func TestMcpUiCapabilityDetectionAndInjection(t *testing.T) {
 			}
 		}
 	}`)
-	rewritten, changed := injectMcpUiInitializeCapability(initReq)
+	rewritten, changed := injectMcpViewCapabilities(initReq, true, false)
 	if !changed {
 		t.Fatal("expected initialize request to be rewritten")
 	}
@@ -575,7 +582,7 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	}
 
 	// Enable MCP UI capability.
-	writeMcpUiClientInput(t, writerConn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientCapabilities":{"_meta":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}`)
+	writeMcpUiClientInput(t, writerConn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientCapabilities":{"_meta":{"org.a2ui/ui":{},"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}`)
 	_ = waitProviderLine(t, lines, 2*time.Second)
 
 	// Wrap a stdio MCP server pointing at our portable Go test helper subprocess.
@@ -671,6 +678,9 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	})
 	initResult := initResp["result"].(map[string]any)
 	serverInfo := initResult["serverInfo"].(map[string]any)
+	if serverInfo["sawA2UI"] != true {
+		t.Fatal("upstream server missed native A2UI capability")
+	}
 	if serverInfo["sawUIExtension"] != true {
 		t.Fatalf("upstream MCP server did not see UI extension: %#v", serverInfo)
 	}
@@ -689,6 +699,9 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	var visibleNames []string
 	for _, item := range rawTools {
 		visibleNames = append(visibleNames, item.(map[string]any)["name"].(string))
+	}
+	if slices.Contains(visibleNames, "a2ui_action") {
+		t.Fatal("agent received native action tool")
 	}
 	if slices.Contains(visibleNames, "refresh_widget") {
 		t.Fatalf("app-only tool refresh_widget leaked to agent: %v", visibleNames)
@@ -870,7 +883,23 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 		t.Fatalf("direct RPCs should never advance bridge sequence: before=%d after=%d", seqBefore, bridge.snapshot().NextSequence)
 	}
 
-	// 13. Stop bridge -> proxy shuts down cleanly.
+	// Only the UI path may invoke the renderer callback on this stdio server.
+	blocked := sendAgentMCP(map[string]any{"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": map[string]any{"name": "a2ui_action"}})
+	if blocked["error"] == nil {
+		t.Fatal("agent invoked a2ui_action")
+	}
+	writeMcpUiClientInput(t, writerConn, fmt.Sprintf(`{"jsonrpc":"2.0","id":"layout","method":%q,"params":{"serverId":%q,"uri":"a2ui://dash/template"}}`, mcpUiMethodResourcesRead, serverID))
+	layout := readMcpUiWireFrame(t, writerConn, writerReader, 3*time.Second)
+	if !bytes.Contains(layout.Data, []byte(a2uiMimeType)) {
+		t.Fatalf("template read failed: %s", layout.Data)
+	}
+	writeMcpUiClientInput(t, writerConn, fmt.Sprintf(`{"jsonrpc":"2.0","id":"act","method":%q,"params":{"serverId":%q,"name":"a2ui_action","arguments":{"name":"refresh","surfaceId":"dash"}}}`, mcpUiMethodToolsCall, serverID))
+	action := readMcpUiWireFrame(t, writerConn, writerReader, 3*time.Second)
+	if !bytes.Contains(action.Data, []byte("accepted action")) || action.Sequence != 0 {
+		t.Fatalf("callback failed: %s", action.Data)
+	}
+
+	// Stop bridge -> proxy shuts down cleanly.
 	bridge.stop()
 	_ = agentInWriter.Close()
 	select {

@@ -82,6 +82,7 @@ type mcpUiNameValue struct {
 }
 
 type mcpProxyServerConfig struct {
+	A2UI       bool             `json:"a2ui,omitempty"`
 	ServerID   string           `json:"serverId"`
 	ServerName string           `json:"serverName"`
 	Command    string           `json:"command"`
@@ -90,6 +91,8 @@ type mcpProxyServerConfig struct {
 }
 
 type mcpUiCachedTool struct {
+	A2uiSurfaceID     string          `json:"a2uiSurfaceId,omitempty"`
+	A2uiTemplate      string          `json:"a2uiTemplate,omitempty"`
 	Name              string          `json:"name"`
 	ResourceURI       string          `json:"resourceUri,omitempty"`
 	Visibility        []string        `json:"visibility,omitempty"`
@@ -99,6 +102,9 @@ type mcpUiCachedTool struct {
 }
 
 func (t mcpUiCachedTool) visibleToModel() bool {
+	if a2uiReservedTool(t.Name) {
+		return false
+	}
 	if !t.VisibilityPresent {
 		return true
 	}
@@ -145,6 +151,7 @@ type mcpProxyRPCResponse struct {
 }
 
 type mcpUiToolCache struct {
+	a2ui  bool // Client has a native renderer. Set before publishing the cache.
 	mu    sync.RWMutex
 	tools map[string]mcpUiCachedTool
 }
@@ -283,6 +290,29 @@ func parseMcpToolMetadata(raw json.RawMessage) (mcpUiCachedTool, bool) {
 			}
 		}
 	}
+	var native a2uiMeta
+	_ = json.Unmarshal(metaMap[a2uiExtensionID], &native)
+	tool.A2uiTemplate = native.template()
+	if len(native.StructuredContentSurfaceID) <= mcpUiMaxURILength {
+		tool.A2uiSurfaceID = native.StructuredContentSurfaceID
+	}
+	if len(native.ResourceURI) == 0 && native.acceptsTemplates() {
+		var legacy a2uiMeta
+		_ = json.Unmarshal(metaMap["ui"], &legacy)
+		tool.A2uiTemplate = legacy.template()
+	}
+	if len(native.Visibility) > 0 {
+		// Never broaden an existing MCP App restriction on a dual-mode tool.
+		var vis []string
+		if json.Unmarshal(native.Visibility, &vis) != nil {
+			vis = nil
+		}
+		if tool.VisibilityPresent {
+			vis = slices.DeleteFunc(vis, func(v string) bool { return !slices.Contains(tool.Visibility, v) })
+		}
+		tool.VisibilityPresent = true
+		tool.Visibility = vis
+	}
 	if tool.ResourceURI == "" {
 		if rawLegacyURI, ok := metaMap["ui/resourceUri"]; ok {
 			var uri string
@@ -310,6 +340,9 @@ func validMcpUiResourceURI(uri string) bool {
 // clientCapabilities._meta["io.modelcontextprotocol/ui"] (v1/hybrid) or
 // capabilities._meta["io.modelcontextprotocol/ui"] (v2).
 func hasMcpUiClientCapability(params json.RawMessage) bool {
+	return hasMcpViewCapability(params, mcpUiExtensionID)
+}
+func hasMcpViewCapability(params json.RawMessage, key string) bool {
 	if len(params) == 0 {
 		return false
 	}
@@ -328,7 +361,7 @@ func hasMcpUiClientCapability(params json.RawMessage) bool {
 		parsed.ClientCapabilities.Meta,
 		parsed.Capabilities.Meta,
 	} {
-		raw, ok := meta[mcpUiExtensionID]
+		raw, ok := meta[key]
 		if !ok {
 			continue
 		}
@@ -342,78 +375,6 @@ func hasMcpUiClientCapability(params json.RawMessage) bool {
 		}
 	}
 	return false
-}
-
-// injectMcpUiInitializeCapability injects capabilities.extensions["io.modelcontextprotocol/ui"]
-// into an MCP initialize JSON-RPC request while preserving existing fields.
-func injectMcpUiInitializeCapability(raw json.RawMessage) (json.RawMessage, bool) {
-	var msg map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &msg); err != nil {
-		return raw, false
-	}
-	var method string
-	if rawMethod, ok := msg["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || method != "initialize" {
-		return raw, false
-	}
-	paramsMap := map[string]json.RawMessage{}
-	if rawParams, ok := msg["params"]; ok && len(bytes.TrimSpace(rawParams)) > 0 && string(bytes.TrimSpace(rawParams)) != "null" {
-		if err := json.Unmarshal(rawParams, &paramsMap); err != nil {
-			return raw, false
-		}
-	}
-	capsMap := map[string]json.RawMessage{}
-	if rawCaps, ok := paramsMap["capabilities"]; ok && len(bytes.TrimSpace(rawCaps)) > 0 && string(bytes.TrimSpace(rawCaps)) != "null" {
-		if err := json.Unmarshal(rawCaps, &capsMap); err != nil {
-			return raw, false
-		}
-	}
-	extMap := map[string]json.RawMessage{}
-	if rawExt, ok := capsMap["extensions"]; ok && len(bytes.TrimSpace(rawExt)) > 0 && string(bytes.TrimSpace(rawExt)) != "null" {
-		if err := json.Unmarshal(rawExt, &extMap); err != nil {
-			return raw, false
-		}
-	}
-	uiExtMap := map[string]json.RawMessage{}
-	if existingUI, ok := extMap[mcpUiExtensionID]; ok && len(bytes.TrimSpace(existingUI)) > 0 && string(bytes.TrimSpace(existingUI)) != "null" {
-		_ = json.Unmarshal(existingUI, &uiExtMap)
-	}
-	var mimeTypes []string
-	if rawMimes, ok := uiExtMap["mimeTypes"]; ok {
-		_ = json.Unmarshal(rawMimes, &mimeTypes)
-	}
-	if !slices.Contains(mimeTypes, mcpUiHtmlMimeType) {
-		mimeTypes = append(mimeTypes, mcpUiHtmlMimeType)
-	}
-	encodedMimes, err := json.Marshal(mimeTypes)
-	if err != nil {
-		return raw, false
-	}
-	uiExtMap["mimeTypes"] = encodedMimes
-	encodedUIExt, err := json.Marshal(uiExtMap)
-	if err != nil {
-		return raw, false
-	}
-	extMap[mcpUiExtensionID] = encodedUIExt
-	encodedExt, err := json.Marshal(extMap)
-	if err != nil {
-		return raw, false
-	}
-	capsMap["extensions"] = encodedExt
-	encodedCaps, err := json.Marshal(capsMap)
-	if err != nil {
-		return raw, false
-	}
-	paramsMap["capabilities"] = encodedCaps
-	encodedParams, err := json.Marshal(paramsMap)
-	if err != nil {
-		return raw, false
-	}
-	msg["params"] = encodedParams
-	rewritten, err := json.Marshal(msg)
-	if err != nil {
-		return raw, false
-	}
-	return rewritten, true
 }
 
 func detectInlineUiResource(result json.RawMessage) (string, bool) {
@@ -611,17 +572,20 @@ func newMcpUiRandomHex(numBytes int) (string, error) {
 // --- Shared per-session JSON-RPC interceptor state ---
 
 type mcpPendingAgentCall struct {
-	kind         string // "tools/list" or "tools/call"
-	mergeTools   bool
-	eventID      string
-	toolName     string
-	resourceURI  string
-	visibility   []string
-	arguments    json.RawMessage
-	emittedInput bool
+	a2uiSurfaceID string
+	a2uiTemplate  string
+	kind          string // "tools/list" or "tools/call"
+	mergeTools    bool
+	eventID       string
+	toolName      string
+	resourceURI   string
+	visibility    []string
+	arguments     json.RawMessage
+	emittedInput  bool
 }
 
 type mcpUiSessionInterceptor struct {
+	modern     atomic.Bool
 	serverID   string
 	serverName string
 	tools      *mcpUiToolCache
@@ -700,10 +664,16 @@ func (s *mcpUiSessionInterceptor) processSingleAgentMessage(raw json.RawMessage)
 		return raw, "", false
 	}
 	idKey := acpRequestKey(env.ID)
-	switch env.method {
-	case "initialize":
-		rewritten, modified := injectMcpUiInitializeCapability(raw)
+	if env.method == "initialize" {
+		s.modern.Store(false)
+		rewritten, modified := injectMcpViewCapabilities(raw, true, s.tools.a2ui)
 		return rewritten, "", modified
+	}
+	rewritten, modified := injectMcpViewCapabilities(raw, false, s.tools.a2ui)
+	if modified {
+		s.modern.Store(true)
+	}
+	switch env.method {
 	case "tools/list":
 		var params struct {
 			Cursor string `json:"cursor"`
@@ -715,7 +685,7 @@ func (s *mcpUiSessionInterceptor) processSingleAgentMessage(raw json.RawMessage)
 			mergeTools: params.Cursor != "",
 		}
 		s.mu.Unlock()
-		return raw, idKey, false
+		return rewritten, idKey, modified
 	case "tools/call":
 		var params struct {
 			Name      string          `json:"name"`
@@ -731,16 +701,18 @@ func (s *mcpUiSessionInterceptor) processSingleAgentMessage(raw json.RawMessage)
 		}
 		boundedArgs := boundMcpUiArguments(params.Arguments)
 		pending := mcpPendingAgentCall{
-			kind:        "tools/call",
-			eventID:     eventID,
-			toolName:    params.Name,
-			resourceURI: cached.ResourceURI,
-			arguments:   boundedArgs,
+			kind:          "tools/call",
+			eventID:       eventID,
+			toolName:      params.Name,
+			resourceURI:   cached.ResourceURI,
+			a2uiTemplate:  cached.A2uiTemplate,
+			a2uiSurfaceID: cached.A2uiSurfaceID,
+			arguments:     boundedArgs,
 		}
 		if known && cached.VisibilityPresent {
 			pending.visibility = slices.Clone(cached.Visibility)
 		}
-		if known && cached.ResourceURI != "" {
+		if known && cached.ResourceURI != "" && (!s.tools.a2ui || cached.A2uiTemplate == "") {
 			pending.emittedInput = true
 		}
 		s.mu.Lock()
@@ -759,9 +731,9 @@ func (s *mcpUiSessionInterceptor) processSingleAgentMessage(raw json.RawMessage)
 				TimestampMs: time.Now().UnixMilli(),
 			})
 		}
-		return raw, idKey, false
+		return rewritten, idKey, modified
 	default:
-		return raw, "", false
+		return rewritten, "", modified
 	}
 }
 
@@ -880,11 +852,20 @@ func (s *mcpUiSessionInterceptor) processSingleServerMessage(raw json.RawMessage
 			return raw, false
 		}
 		inlineURI, hasInline := detectInlineUiResource(env.Result)
-		if !call.emittedInput && !hasInline {
+		var native bool
+		var template string
+		if s.tools.a2ui {
+			template, native = a2uiResult(env.Result, call.a2uiTemplate)
+		}
+		if call.resourceURI == "" && !hasInline && !native {
 			return raw, false
 		}
 		resourceURI := call.resourceURI
-		if resourceURI == "" && inlineURI != "" {
+		viewResult := env.Result
+		if native {
+			viewResult = withA2uiSurfaceTarget(viewResult, call.a2uiSurfaceID)
+			resourceURI = template
+		} else if resourceURI == "" && inlineURI != "" {
 			resourceURI = inlineURI
 		}
 		if s.emitEvent != nil {
@@ -896,7 +877,7 @@ func (s *mcpUiSessionInterceptor) processSingleServerMessage(raw json.RawMessage
 				Phase:       "result",
 				ResourceURI: resourceURI,
 				Visibility:  call.visibility,
-				Result:      boundMcpUiToolResult(env.Result),
+				Result:      boundMcpUiToolResult(viewResult),
 				TimestampMs: time.Now().UnixMilli(),
 			}
 			if !call.emittedInput && len(call.arguments) > 0 {
@@ -918,6 +899,7 @@ type mcpUiPendingSetup struct {
 }
 
 type mcpUiBridgeState struct {
+	a2ui         atomic.Bool
 	mu           sync.Mutex
 	enabled      bool
 	closed       bool
@@ -1124,6 +1106,9 @@ func (b *acpBridge) observeInitializeMcpUiCapability(envelope acpEnvelope) {
 	state := b.ensureMcpUiState()
 	state.mu.Lock()
 	if enabled {
+		if hasMcpViewCapability(envelope.Params, a2uiExtensionID) {
+			state.a2ui.Store(true)
+		}
 		state.enabled = true
 	}
 	state.mu.Unlock()
@@ -1442,6 +1427,7 @@ func (b *acpBridge) wrapStdioMcpServer(
 		state.mu.Unlock()
 		return raw, nil, false
 	}
+	entry.tools.a2ui = state.a2ui.Load()
 	state.byID[entry.id] = entry
 	state.byToken[entry.token] = entry
 	state.mu.Unlock()
@@ -1485,6 +1471,7 @@ func (b *acpBridge) wrapHTTPMcpServer(
 	}
 
 	tools := newMcpUiToolCache()
+	tools.a2ui = b.ensureMcpUiState().a2ui.Load()
 	entry := &mcpUiServerEntry{
 		id:        serverID,
 		name:      name,
@@ -1604,6 +1591,7 @@ func (b *acpBridge) handleMcpProxyConnection(
 	defer proxyConn.close()
 
 	cfgPayload, err := json.Marshal(mcpProxyServerConfig{
+		A2UI:       entry.tools.a2ui,
 		ServerID:   entry.id,
 		ServerName: entry.name,
 		Command:    entry.command,
@@ -1768,12 +1756,12 @@ func (b *acpBridge) startMcpUiResourcesRead(
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "invalid resources_read params"))
 			return
 		}
-		if strings.TrimSpace(req.ServerID) == "" || !validMcpUiResourceURI(req.URI) {
+		if strings.TrimSpace(req.ServerID) == "" || !(validMcpUiResourceURI(req.URI) || validA2uiURI(req.URI)) {
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "serverId and ui:// uri are required"))
 			return
 		}
 		entry := b.lookupMcpUiServerByID(req.ServerID)
-		if entry == nil {
+		if entry == nil || (validA2uiURI(req.URI) && !entry.tools.a2ui) {
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "unknown MCP server"))
 			return
 		}
@@ -1833,7 +1821,8 @@ func (b *acpBridge) startMcpUiToolsCall(
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "unknown MCP server"))
 			return
 		}
-		if !entry.tools.canAppCall(req.Name) {
+		tool, known := entry.tools.lookup(req.Name)
+		if !known || !tool.visibleToApp() {
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "tool is not callable from MCP UI app"))
 			return
 		}
@@ -1871,6 +1860,9 @@ func (b *acpBridge) startMcpUiToolsCall(
 		if len(rawErr) > 0 {
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCRawError(idCopy, rawErr, mcpUiErrServerError, "MCP tool call failed"))
 			return
+		}
+		if entry.tools.a2ui && req.Name == "a2ui_action" {
+			result = withA2uiSurfaceTarget(result, tool.A2uiSurfaceID)
 		}
 		if len(result) > mcpUiMaxResourceReadBytes {
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrServerError, "MCP tool response exceeded size limit"))
@@ -2022,12 +2014,21 @@ func (p *mcpUiHTTPProxy) applyUpstreamHeaders(dst http.Header, agentHeader http.
 			"Accept",
 			"Mcp-Session-Id",
 			"MCP-Protocol-Version",
+			"Mcp-Method",
+			"Mcp-Name",
 			"Last-Event-ID",
 		} {
 			if values := agentHeader.Values(key); len(values) > 0 {
 				for _, v := range values {
 					dst.Add(key, v)
 				}
+			}
+		}
+	}
+	if agentHeader != nil {
+		for k, v := range agentHeader {
+			if strings.HasPrefix(http.CanonicalHeaderKey(k), "Mcp-Param-") {
+				dst[k] = slices.Clone(v)
 			}
 		}
 	}
@@ -2090,6 +2091,15 @@ func (p *mcpUiHTTPProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 	forwardBody := rawBody
 	var trackedIDs []string
 	if len(bytes.TrimSpace(rawBody)) > 0 {
+		if reply, blocked := p.interceptor.rejectAgentCalls(rawBody); blocked {
+			if len(reply) == 0 {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(reply)
+			return
+		}
 		forwardBody, trackedIDs = p.interceptor.processAgentToServer(rawBody)
 	}
 
@@ -2309,6 +2319,10 @@ func (p *mcpUiHTTPProxy) callRPC(
 		return nil, nil, err
 	}
 	reqIDKey := acpRequestKey(reqIDJSON)
+	modern := p.interceptor.modern.Load()
+	if modern {
+		params = p.interceptor.viewParams(params)
+	}
 	body, err := json.Marshal(struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      string          `json:"id"`
@@ -2334,11 +2348,15 @@ func (p *mcpUiHTTPProxy) callRPC(
 	sessionID := p.sessionID
 	protoVer := p.protocolVersion
 	p.mu.RUnlock()
-	if sessionID != "" {
-		upReq.Header.Set("Mcp-Session-Id", sessionID)
-	}
-	if protoVer != "" {
-		upReq.Header.Set("MCP-Protocol-Version", protoVer)
+	if modern {
+		setMcpViewHeaders(upReq.Header, method, params)
+	} else {
+		if sessionID != "" {
+			upReq.Header.Set("Mcp-Session-Id", sessionID)
+		}
+		if protoVer != "" {
+			upReq.Header.Set("MCP-Protocol-Version", protoVer)
+		}
 	}
 	for _, h := range p.headers {
 		if strings.TrimSpace(h.Name) == "" {
@@ -2618,6 +2636,7 @@ func runMcpStdioProxy(
 	}
 
 	tools := newMcpUiToolCache()
+	tools.a2ui = cfg.A2UI
 	interceptor := newMcpUiSessionInterceptor(
 		cfg.ServerID,
 		cfg.ServerName,
@@ -2676,6 +2695,12 @@ func runMcpStdioProxy(
 		for {
 			line, err := readBoundedProtocolLine(reader, mcpUiMaxProxyFrameBytes)
 			if len(line) > 0 {
+				if reply, blocked := interceptor.rejectAgentCalls(line); blocked {
+					if len(reply) > 0 && writeAgentLine(reply) != nil {
+						return
+					}
+					continue
+				}
 				forward, _ := interceptor.processAgentToServer(line)
 				if writeErr := writeChildLine(forward); writeErr != nil {
 					return
@@ -2727,6 +2752,9 @@ func runMcpStdioProxy(
 				var req mcpProxyRPCRequest
 				if json.Unmarshal(msg.Data, &req) != nil || req.RPCID == "" || req.Method == "" {
 					continue
+				}
+				if interceptor.modern.Load() {
+					req.Params = interceptor.viewParams(req.Params)
 				}
 				internalID := mcpUiBridgeRPCPrefix + strconv.FormatUint(rpcSeq.Add(1), 10)
 				internalIDJSON, _ := json.Marshal(internalID)

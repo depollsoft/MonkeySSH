@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:collection/collection.dart';
@@ -9,6 +10,19 @@ import 'acp_updates.dart';
 
 /// SEP-1865 MCP Apps extension identifier advertised in capabilities.
 const String kMcpUiExtensionId = 'io.modelcontextprotocol/ui';
+
+/// Native A2UI messages and fixed templates carried by MCP.
+const kA2uiExtensionId = 'org.a2ui/ui';
+
+/// JSON message list served by an A2UI resource.
+const kA2uiMimeType = 'application/a2ui+json';
+
+/// Accept only server-local declarative resources.
+bool isA2uiUri(String uri) =>
+    uri.startsWith('a2ui://') &&
+    uri.length > 7 &&
+    uri.length <= acpMaxIdentifierCharacters &&
+    !uri.contains(RegExp(r'[\x00-\x20\x7f]'));
 
 /// Stable SEP-1865 Host <-> View JSON-RPC bridge protocol version.
 const String kMcpUiProtocolVersion = '2026-01-26';
@@ -656,6 +670,9 @@ final class McpUiHostContext {
 
 /// Supported content kinds for a parsed [McpUiResourcePayload].
 enum McpUiResourceKind {
+  /// Declarative native widgets, never an HTML document.
+  a2ui,
+
   /// HTML document (`text/html;profile=mcp-app` or legacy `text/html` on
   /// `ui://`).
   html,
@@ -674,11 +691,13 @@ final class McpUiResourcePayload {
     required this.mimeType,
     required this.kind,
     this.html,
+    this.a2uiJson,
     this.externalUrl,
     this.meta = const McpUiResourceMeta(),
     this.isLegacyUiResource = false,
   }) : assert(
-         (kind == McpUiResourceKind.html && html != null) ||
+         (kind == McpUiResourceKind.a2ui && a2uiJson != null) ||
+             (kind == McpUiResourceKind.html && html != null) ||
              (kind == McpUiResourceKind.externalUrl && externalUrl != null),
        );
 
@@ -757,6 +776,9 @@ final class McpUiResourcePayload {
   /// Raw HTML document when [kind] is [McpUiResourceKind.html].
   final String? html;
 
+  /// JSON message list for a native A2UI view.
+  final String? a2uiJson;
+
   /// Validated `http:`/`https:` URL when [kind] is
   /// [McpUiResourceKind.externalUrl].
   final Uri? externalUrl;
@@ -774,6 +796,7 @@ final class McpUiResourcePayload {
       uri.length +
       mimeType.length +
       (html?.length ?? 0) +
+      (a2uiJson?.length ?? 0) +
       (externalUrl?.toString().length ?? 0) +
       256;
 
@@ -785,6 +808,7 @@ final class McpUiResourcePayload {
           mimeType == other.mimeType &&
           kind == other.kind &&
           html == other.html &&
+          a2uiJson == other.a2uiJson &&
           externalUrl == other.externalUrl &&
           meta == other.meta &&
           isLegacyUiResource == other.isLegacyUiResource;
@@ -795,6 +819,7 @@ final class McpUiResourcePayload {
     mimeType,
     kind,
     html,
+    a2uiJson,
     externalUrl,
     meta,
     isLegacyUiResource,
@@ -809,6 +834,17 @@ final class McpUiResourcePayload {
     final normalizedMime = _normalizeMimeType(mimeType);
     final isUiScheme = uri.toLowerCase().startsWith(kMcpUiUriScheme);
 
+    if (uri.startsWith('a2ui:')) {
+      if (!isA2uiUri(uri) || normalizedMime.split(';').first != kA2uiMimeType) {
+        return null;
+      }
+      return McpUiResourcePayload(
+        uri: uri,
+        mimeType: kA2uiMimeType,
+        kind: McpUiResourceKind.a2ui,
+        a2uiJson: text,
+      );
+    }
     if (_isSep1865HtmlMimeType(normalizedMime)) {
       if (uri.isEmpty) return null;
       return McpUiResourcePayload(
@@ -1161,12 +1197,16 @@ final class McpUiAttachment {
   /// MCP App card.
   final List<String>? audience;
 
+  /// A native message list, or a template supplied by the originating server.
+  bool get isA2ui => isA2uiUri(resourceUri) || resourceUri == 'a2ui:messages';
+
   /// Whether this attachment can lazy-load its resource via
   /// `monkeyssh/mcp_ui/resources_read`.
   bool get canFetchRemoteResource =>
       serverId != null &&
       serverId!.isNotEmpty &&
-      resourceUri.toLowerCase().startsWith(kMcpUiUriScheme);
+      (resourceUri.toLowerCase().startsWith(kMcpUiUriScheme) ||
+          isA2uiUri(resourceUri));
 
   /// Whether the view can invoke MCP tools on its originating server.
   bool get canCallTools => serverId != null && serverId!.isNotEmpty;
@@ -1335,14 +1375,76 @@ AcpJsonMap? extractMcpCallToolResult({
   Object? rawOutput,
   List<AcpToolContent> content = const <AcpToolContent>[],
 }) {
+  final result = _baseToolResult(rawOutput, content);
+  if (rawOutput == null || result == null || content.isEmpty) return result;
+
+  // Some adapters return only a text summary in rawOutput and put the
+  // actual sequence of renderer messages in ACP content. Different updates
+  // can share a URI. Skip only blocks already mirrored by the adapter.
+  final native = <AcpJsonMap>[];
+  final positions = <(String, String), Queue<int>>{};
+  for (final item in content) {
+    if (item is! AcpToolContentBlock) continue;
+    final block = item.content;
+    if (block is! AcpResourceContent ||
+        !isA2uiUri(block.resource.uri) ||
+        !_visibleAudience(_extractResourceAudience(block))) {
+      continue;
+    }
+    final payload = McpUiResourcePayload.tryFromEmbeddedResource(
+      block.resource,
+    );
+    if (payload?.a2uiJson case final String text) {
+      // Identical frames can be distinct operations, such as deleting
+      // the first item of an array twice. Match each occurrence once.
+      (positions[(payload!.uri, text)] ??= Queue<int>()).addLast(native.length);
+      native.add(block.toJson());
+    }
+  }
+  if (native.isEmpty) return result;
+  final rawBlocks = result['content'];
+  final merged = <Object?>[];
+  var next = 0;
+  if (rawBlocks is List) {
+    for (final raw in rawBlocks) {
+      // A partial mirror may contain the last update but omit its layout.
+      // Insert missing predecessors before the matching raw block.
+      final item = _inlineResourceFromBlock(raw);
+      if (item != null &&
+          _visibleAudience(item.audience) &&
+          item.payload.a2uiJson != null) {
+        final matches = positions[(item.payload.uri, item.payload.a2uiJson!)];
+        if (matches != null) {
+          while (matches.isNotEmpty && matches.first < next) {
+            matches.removeFirst();
+          }
+          if (matches.isNotEmpty) {
+            final index = matches.removeFirst();
+            merged.addAll(native.getRange(next, index));
+            next = index + 1;
+          }
+        }
+      }
+      merged.add(raw);
+    }
+  }
+  merged.addAll(native.skip(next));
+  return AcpJson.immutableObject({...result, 'content': merged});
+}
+
+AcpJsonMap? _baseToolResult(Object? rawOutput, List<AcpToolContent> content) {
   final outputMap = AcpJson.object(rawOutput);
   if (outputMap != null) {
     final hasStructuredShape =
+        outputMap.containsKey('resultType') ||
         outputMap.containsKey('content') ||
         outputMap.containsKey('structuredContent') ||
-        outputMap.containsKey('isError');
+        outputMap.containsKey('isError') ||
+        AcpJson.meta(outputMap).containsKey(kA2uiExtensionId);
     if (hasStructuredShape) {
       return AcpJson.immutableObject(<String, Object?>{
+        if (outputMap.containsKey('resultType'))
+          'resultType': outputMap['resultType'],
         if (outputMap['content'] is List) 'content': outputMap['content'],
         if (outputMap.containsKey('structuredContent'))
           'structuredContent': outputMap['structuredContent'],
@@ -1418,8 +1520,7 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
     resourceUri: toolMeta?.resourceUri,
   );
 
-  final inlinePayloads =
-      <({McpUiResourcePayload payload, List<String>? audience})>[];
+  final inlinePayloads = <_InlineResource>[];
   final seenUriIndices = <String, int>{};
 
   void addInline(McpUiResourcePayload? payload, List<String>? audience) {
@@ -1431,6 +1532,16 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
     if (existingIndex == null) {
       seenUriIndices[payload.uri] = inlinePayloads.length;
       inlinePayloads.add((payload: payload, audience: normalizedAudience));
+    } else if (payload.kind == McpUiResourceKind.a2ui) {
+      // Successive updates may have the same URI but different audiences.
+      // Keep the first visible one as the attachment, never a hidden sibling.
+      if (!_visibleAudience(inlinePayloads[existingIndex].audience) &&
+          _visibleAudience(normalizedAudience)) {
+        inlinePayloads[existingIndex] = (
+          payload: payload,
+          audience: normalizedAudience,
+        );
+      }
     } else if (inlinePayloads[existingIndex].audience == null &&
         normalizedAudience != null) {
       inlinePayloads[existingIndex] = (
@@ -1456,6 +1567,29 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
     addInline(extracted.payload, extracted.audience);
   }
 
+  final native = inlinePayloads
+      .where(
+        (e) =>
+            e.payload.kind == McpUiResourceKind.a2ui &&
+            _visibleAudience(e.audience),
+      )
+      .firstOrNull;
+  if (native != null || _hasA2uiMessages(toolResult)) {
+    return [
+      McpUiAttachment(
+        id: '$toolCallId:a2ui',
+        resourceUri: native?.payload.uri ?? 'a2ui:messages',
+        title: resolvedTitle,
+        toolName: name,
+        toolInput: toolInput,
+        toolResult: toolResult,
+        inlineResource: native?.payload,
+        isCancelled: isCancelled,
+        visibility: visibility,
+        audience: native?.audience,
+      ),
+    ];
+  }
   final attachments = <McpUiAttachment>[];
   for (var i = 0; i < inlinePayloads.length; i++) {
     final item = inlinePayloads[i];
@@ -1531,13 +1665,52 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromContentBlocks(
   return List<McpUiAttachment>.unmodifiable(attachments);
 }
 
+bool _visibleAudience(List<String>? audience) =>
+    audience == null || audience.isEmpty || audience.contains('user');
+
+bool _hasA2uiMessages(AcpJsonMap? result) {
+  if (result == null) return false;
+  final meta = AcpJson.objectField(AcpJson.meta(result), kA2uiExtensionId);
+  final uri = meta?['resourceUri'];
+  return meta?['messages'] is List && !(uri is List && uri.isEmpty);
+}
+
+/// Visible inline updates in wire order. Keep model-only data out of the view.
+Iterable<String> a2uiInlineUpdates(AcpJsonMap? result) sync* {
+  for (final item in _extractInlineResourcesFromRawOutput(result)) {
+    if (!_visibleAudience(item.audience)) continue;
+    if (item.payload.a2uiJson case final String text) yield text;
+  }
+}
+
 /// Builds a [McpUiAttachment] from a [McpUiToolEvent], extracting any inline
 /// MCP UI resource carried in [McpUiToolEvent.result].
 McpUiAttachment? attachmentFromMcpUiToolEvent(McpUiToolEvent event) {
   final inlineResources = _extractInlineResourcesFromRawOutput(event.result);
-  final inlineEntry = inlineResources.firstOrNull;
+  final visible = inlineResources.where((e) => _visibleAudience(e.audience));
+  final native = visible
+      .where((e) => e.payload.kind == McpUiResourceKind.a2ui)
+      .firstOrNull;
+  final hasMessages = _hasA2uiMessages(event.result);
+
+  // A message-only view has its own audience. Never borrow an unrelated
+  // block's payload or visibility. Retain a sole hidden attachment so the
+  // timeline can filter it and suppress its raw resource text as usual.
+  final inlineEntry = switch (event.resourceUri) {
+    null when native != null || hasMessages => native,
+    null => visible.firstOrNull ?? inlineResources.firstOrNull,
+    final uri when isA2uiUri(uri) =>
+      visible.where((e) => e.payload.uri == uri).firstOrNull,
+    _ =>
+      visible
+          .where((e) => e.payload.kind != McpUiResourceKind.a2ui)
+          .firstOrNull,
+  };
   final inlineResource = inlineEntry?.payload;
-  final resourceUri = event.resourceUri ?? inlineResource?.uri;
+  final resourceUri =
+      event.resourceUri ??
+      inlineResource?.uri ??
+      (hasMessages ? 'a2ui:messages' : null);
   if (resourceUri == null || resourceUri.isEmpty) return null;
   return McpUiAttachment(
     id: event.eventId,
@@ -1578,73 +1751,59 @@ List<String>? _extractBlockAudience(Map<String, Object?> map) {
   return audience.isEmpty ? null : audience;
 }
 
-List<String>? _extractResourceAudience(AcpResourceContent block) {
-  final blockAudience = block.annotations?.audience;
-  if (blockAudience != null && blockAudience.isNotEmpty) {
-    return blockAudience;
-  }
-  return _extractBlockAudience(block.resource.extensions);
+// Both the outer block and the embedded resource can restrict display.
+// An empty list means unrestricted in ACP, so retain a denying audience
+// rather than intersecting disjoint lists and inadvertently granting access.
+List<String>? _resourceAudience(List<String>? outer, List<String>? inner) {
+  if (!_visibleAudience(outer)) return outer;
+  if (!_visibleAudience(inner)) return inner;
+  return outer != null && outer.isNotEmpty ? outer : inner;
 }
 
-List<({McpUiResourcePayload payload, List<String>? audience})>
-_extractInlineResourcesFromRawOutput(Object? rawOutput) {
-  final results = <({McpUiResourcePayload payload, List<String>? audience})>[];
-  void inspectList(List<Object?> items) {
-    for (final item in items) {
-      final map = AcpJson.object(item);
-      if (map == null) continue;
-      if (AcpJson.string(map, 'type') == 'resource') {
-        final resourceMap = AcpJson.objectField(map, 'resource');
-        if (resourceMap != null) {
-          final payload = McpUiResourcePayload.tryFromResourceObject(
-            resourceMap,
-          );
-          if (payload != null) {
-            results.add((
-              payload: payload,
-              audience:
-                  _extractBlockAudience(map) ??
-                  _extractBlockAudience(resourceMap),
-            ));
-          }
-        }
-      } else if (map.containsKey('uri') &&
-          (map.containsKey('text') || map.containsKey('blob'))) {
-        final payload = McpUiResourcePayload.tryFromResourceObject(map);
-        if (payload != null) {
-          results.add((payload: payload, audience: _extractBlockAudience(map)));
-        }
-      }
-    }
-  }
+List<String>? _extractResourceAudience(AcpResourceContent block) =>
+    _resourceAudience(
+      block.annotations?.audience,
+      _extractBlockAudience(block.resource.extensions),
+    );
 
-  if (rawOutput is List) {
-    inspectList(rawOutput);
-  } else {
-    final map = AcpJson.object(rawOutput);
-    if (map != null) {
-      final content = map['content'];
-      if (content is List) {
-        inspectList(content);
-      } else if (AcpJson.string(map, 'type') == 'resource') {
-        final resourceMap = AcpJson.objectField(map, 'resource');
-        if (resourceMap != null) {
-          final payload = McpUiResourcePayload.tryFromResourceObject(
-            resourceMap,
-          );
-          if (payload != null) {
-            results.add((
-              payload: payload,
-              audience:
-                  _extractBlockAudience(map) ??
-                  _extractBlockAudience(resourceMap),
-            ));
-          }
-        }
-      }
-    }
+typedef _InlineResource = ({
+  McpUiResourcePayload payload,
+  List<String>? audience,
+});
+
+// Render and match adapter echoes with exactly the same visibility rules.
+_InlineResource? _inlineResourceFromBlock(Object? raw) {
+  final block = AcpJson.object(raw);
+  if (block == null) return null;
+  final wrapped = block['type'] == 'resource';
+  final resource = wrapped ? AcpJson.objectField(block, 'resource') : block;
+  if (resource == null ||
+      !resource.containsKey('uri') ||
+      !(resource.containsKey('text') || resource.containsKey('blob'))) {
+    return null;
   }
-  return results;
+  final payload = McpUiResourcePayload.tryFromResourceObject(resource);
+  if (payload == null) return null;
+  return (
+    payload: payload,
+    audience: _resourceAudience(
+      wrapped ? _extractBlockAudience(block) : null,
+      _extractBlockAudience(resource),
+    ),
+  );
+}
+
+List<_InlineResource> _extractInlineResourcesFromRawOutput(Object? rawOutput) {
+  final map = AcpJson.object(rawOutput);
+  final content = map?['content'];
+  final blocks = rawOutput is List
+      ? rawOutput
+      : content is List
+      ? content
+      : map?['type'] == 'resource'
+      ? [map]
+      : const <Object?>[];
+  return [for (final block in blocks) ?_inlineResourceFromBlock(block)];
 }
 
 String _bestAttachmentTitle({

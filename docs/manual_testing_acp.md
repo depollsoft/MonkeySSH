@@ -177,6 +177,68 @@ Use a real agent that has earlier sessions on the host (Claude Code or Codex).
 5. Reopen the session from Recents and confirm it keeps the same servers and
    directories.
 
+## Native A2UI and MCP Apps
+
+Use a new chat with a configured stdio or Streamable HTTP MCP server and an
+agent that accepts session MCP servers. MonkeyMux 0.1.333 proxies these
+servers. The provider's own private MCP connections can bypass that proxy.
+A self-contained ACP embedded resource can still render without a proxy,
+but its buttons have no server to call.
+
+For a minimal [A2UI v1.0](https://a2ui.org/specification/v1.0-a2ui/) check,
+have the server return this MCP tool result. Also list `a2ui_action` with
+`_meta["org.a2ui/ui"].visibility` set to `["app"]` so the renderer can send
+the approved event back to the server.
+
+```json
+{
+  "content": [{"type": "text", "text": "Choose a branch for the report."}],
+  "_meta": {
+    "org.a2ui/ui": {
+      "messages": [{
+        "version": "1.0",
+        "createSurface": {
+          "surfaceId": "report",
+          "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+          "dataModel": {"branch": "main"},
+          "components": [
+            {"id": "root", "component": "Column", "children": ["branch", "submit"]},
+            {"id": "branch", "component": "TextField", "label": "Branch", "value": {"@path": "/branch"}},
+            {"id": "submit", "component": "Button", "child": "label", "action": {"event": {"name": "report", "context": {"branch": {"@path": "/branch"}}}}},
+            {"id": "label", "component": "Text", "text": "Create report"}
+          ]
+        }
+      }]
+    }
+  }
+}
+```
+
+1. Confirm the native form appears once, including on a platform without
+   a WebView. Edit the branch, tap **Create report**, and cancel. No tool
+   call should reach the server. The branch should keep its edited value.
+2. Submit again. Verify the server and arguments before tapping **Send action**.
+   Only that server should receive `a2ui_action`. Return an `updateComponents`
+   or `updateDataModel` message for `report` and check the card updates.
+3. Repeat with the message array serialized as the text of an
+   `application/a2ui+json` resource under `a2ui://`. For a linked template,
+   set `_meta["org.a2ui/ui"].resourceUri` on the descriptor or result.
+   Check that **Load view** reads the template on demand. A dual-mode tool
+   can suppress its template with an empty URI list and use its
+   [HTML MCP App](https://modelcontextprotocol.io/extensions/apps/overview).
+4. Verify read-only chats cannot submit. A malformed layout should leave the
+   server's text summary available.
+
+The renderer supports fixed layouts from the Basic catalog, with text,
+icons, dividers, cards, rows, columns, static lists, text fields, choices,
+checkboxes, sliders and event buttons. It reads one linked template per
+result and accepts inline updates in the same result or an action reply.
+Each card owns its state. Keep a text fallback for unsupported catalogs,
+function calls, validation expressions, remote media and automatic data
+model synchronization. See the [A2UI MCP binding](https://a2ui.org/specification/v1.0-mcp-extension-specification/)
+for the wire format and [MCP capability negotiation](https://modelcontextprotocol.io/extensions/overview)
+for the differences between initialization and per-request metadata.
+
 ## Agent handoff
 
 Needs a MonkeyMux host with two agents installed, for example Claude and

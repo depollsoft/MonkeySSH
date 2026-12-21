@@ -234,6 +234,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
               'subagent-transcript': true,
               'terminal-auth': true,
               'terminal_output': true,
+              'org.a2ui/ui': {},
               'io.modelcontextprotocol/ui': {
                 'mimeTypes': ['text/html;profile=mcp-app'],
               },
