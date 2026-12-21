@@ -474,23 +474,51 @@ void registerAcpConfigOptionControlsTests() {
 
       // Active group opens by default; the other stays collapsed behind its
       // count row.
-      expect(
-        find.text('ChatGPT or Codex Subscription model 7'),
-        findsOneWidget,
-      );
-      expect(find.text('Anthropic'), findsOneWidget);
-      expect(find.text('Anthropic model 1'), findsNothing);
+      final semantics = tester.ensureSemantics();
+      try {
+        expect(
+          find.text('ChatGPT or Codex Subscription model 7'),
+          findsOneWidget,
+        );
+        expect(find.text('Anthropic'), findsOneWidget);
+        expect(find.text('Anthropic model 1'), findsNothing);
+        expect(
+          tester.getSemantics(
+            find.byKey(
+              const ValueKey('acp-config-group-ChatGPT or Codex Subscription'),
+            ),
+          ),
+          isSemantics(hasExpandedState: true, isExpanded: true),
+        );
+        expect(
+          tester.getSemantics(
+            find.byKey(const ValueKey('acp-config-group-Anthropic')),
+          ),
+          isSemantics(hasExpandedState: true, isExpanded: false),
+        );
 
-      await tester.tap(
-        find.byKey(const ValueKey('acp-config-group-Anthropic')),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('ChatGPT or Codex Subscription model 7'), findsNothing);
-      expect(find.text('Anthropic model 3'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('acp-config-group-Anthropic')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.text('ChatGPT or Codex Subscription model 7'),
+          findsNothing,
+        );
+        expect(find.text('Anthropic model 3'), findsOneWidget);
+        expect(
+          tester.getSemantics(
+            find.byKey(const ValueKey('acp-config-group-Anthropic')),
+          ),
+          isSemantics(hasExpandedState: true, isExpanded: true),
+        );
 
-      await tester.tap(find.text('Anthropic model 3'));
-      await tester.pumpAndSettle();
-      expect(calls, [('model', 'anthropic/m3')]);
+        await tester.tap(find.text('Anthropic model 3'));
+        await tester.pumpAndSettle();
+        expect(calls, [('model', 'anthropic/m3')]);
+      } finally {
+        semantics.dispose();
+      }
     });
   });
 }

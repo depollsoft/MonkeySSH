@@ -2647,17 +2647,40 @@ void main() {
     await tester.tap(findTooltip('Change model'));
     await tester.pumpAndSettle();
     // The group of the model in use is open; the other is one row.
-    expect(find.text('Claude model 2'), findsWidgets);
-    expect(find.text('Claude model 7'), findsOneWidget);
-    expect(find.text('Codex'), findsOneWidget);
-    expect(find.text('Codex model 1'), findsNothing);
+    final semantics = tester.ensureSemantics();
+    try {
+      expect(find.text('Claude model 2'), findsWidgets);
+      expect(find.text('Claude model 7'), findsOneWidget);
+      expect(find.text('Codex'), findsOneWidget);
+      expect(find.text('Codex model 1'), findsNothing);
+      expect(
+        tester.getSemantics(
+          find.byKey(const ValueKey('acp-quick-selector-group-Claude')),
+        ),
+        isSemantics(hasExpandedState: true, isExpanded: true),
+      );
+      expect(
+        tester.getSemantics(
+          find.byKey(const ValueKey('acp-quick-selector-group-Codex')),
+        ),
+        isSemantics(hasExpandedState: true, isExpanded: false),
+      );
 
-    await tester.tap(find.text('Codex'));
-    await tester.pumpAndSettle();
-    expect(find.text('Claude model 7'), findsNothing);
-    await tester.tap(find.text('Codex model 3'));
-    await tester.pumpAndSettle();
-    expect(manager.configOptionSets, [('model', 'codex/m3')]);
+      await tester.tap(find.text('Codex'));
+      await tester.pumpAndSettle();
+      expect(find.text('Claude model 7'), findsNothing);
+      expect(
+        tester.getSemantics(
+          find.byKey(const ValueKey('acp-quick-selector-group-Codex')),
+        ),
+        isSemantics(hasExpandedState: true, isExpanded: true),
+      );
+      await tester.tap(find.text('Codex model 3'));
+      await tester.pumpAndSettle();
+      expect(manager.configOptionSets, [('model', 'codex/m3')]);
+    } finally {
+      semantics.dispose();
+    }
   });
 
   testWidgets(

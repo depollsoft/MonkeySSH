@@ -599,30 +599,33 @@ class _AcpSelectOptionPickerSheetState
                   ),
                 if (sections.collapsible)
                   for (final group in sections.groups) ...[
-                    ListTile(
-                      key: ValueKey<String>('acp-config-group-${group.name}'),
-                      leading: Icon(
-                        group.name == openGroup
-                            ? Icons.expand_more
-                            : Icons.chevron_right,
-                        size: 20,
-                      ),
-                      title: Text(
-                        group.name,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
+                    Semantics(
+                      expanded: group.name == openGroup,
+                      child: ListTile(
+                        key: ValueKey<String>('acp-config-group-${group.name}'),
+                        leading: Icon(
+                          group.name == openGroup
+                              ? Icons.expand_more
+                              : Icons.chevron_right,
+                          size: 20,
                         ),
-                      ),
-                      trailing: Text(
-                        '${group.choices.length}',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
+                        title: Text(
+                          group.name,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
-                      onTap: () => setState(
-                        () => _openGroup = group.name == openGroup
-                            ? ''
-                            : group.name,
+                        trailing: Text(
+                          '${group.choices.length}',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        onTap: () => setState(
+                          () => _openGroup = group.name == openGroup
+                              ? ''
+                              : group.name,
+                        ),
                       ),
                     ),
                     if (group.name == openGroup)

@@ -6199,11 +6199,14 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
         ),
       ),
       onPressed: () => setState(() => _openGroup = open ? '' : group),
-      child: Text(
-        group,
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: theme.colorScheme.onSurface,
-          fontWeight: FontWeight.w600,
+      child: Semantics(
+        expanded: open,
+        child: Text(
+          group,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: theme.colorScheme.onSurface,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
     ),
