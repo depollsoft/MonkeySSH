@@ -683,15 +683,17 @@ void main() {
             isFalse,
           );
           settings[SettingKeys.showKeyboardToolbar] = 'true';
-          await transferService.importMigrationData(
-            data: data,
-            mode: MigrationImportMode.merge,
-          );
-          expect(
-            await SettingsService(db)
-                .getBool(SettingKeys.showKeyboardToolbar, defaultValue: true),
-            isFalse,
-          );
+          for (final mode in [
+            MigrationImportMode.merge,
+            MigrationImportMode.replace,
+          ]) {
+            await transferService.importMigrationData(data: data, mode: mode);
+            expect(
+              await SettingsService(db)
+                  .getBool(SettingKeys.showKeyboardToolbar, defaultValue: true),
+              isFalse,
+            );
+          }
         },
       );
 

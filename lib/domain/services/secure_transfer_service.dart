@@ -1214,8 +1214,21 @@ class SecureTransferService {
     final localCustomProviders = await _settingsService.getString(
       SettingKeys.acpCustomProviders,
     );
+    final localShowKeyboardToolbar = clearExisting
+        ? await _settingsService.getString(SettingKeys.showKeyboardToolbar)
+        : null;
     if (clearExisting) {
       await _db.customStatement('DELETE FROM settings');
+    }
+    if (localShowKeyboardToolbar != null) {
+      await _db
+          .into(_db.settings)
+          .insertOnConflictUpdate(
+            SettingsCompanion.insert(
+              key: SettingKeys.showKeyboardToolbar,
+              value: localShowKeyboardToolbar,
+            ),
+          );
     }
     for (final entry in preparedSettings.entries) {
       final value = entry.key == SettingKeys.acpCustomProviders
