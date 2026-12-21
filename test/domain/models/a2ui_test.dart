@@ -30,6 +30,16 @@ Map<String, Object?> _update(Object? value) => {
   },
 };
 
+AcpToolContentBlock _nativeBlock(Object message) => AcpToolContentBlock(
+  content: AcpResourceContent(
+    resource: AcpTextResource(
+      uri: 'a2ui://report',
+      mimeType: kA2uiMimeType,
+      text: jsonEncode([message]),
+    ),
+  ),
+);
+
 void main() {
   test('both the block and the embedded resource must allow display', () {
     for (final hideInner in [true, false]) {
@@ -95,20 +105,29 @@ void main() {
   });
 
   test('text summaries preserve the whole ordered ACP resource stream', () {
-    final parts = [
-      for (final message in [_create, _update('current')])
-        AcpToolContentBlock(
-          content: AcpResourceContent(
-            resource: AcpTextResource(
-              uri: 'a2ui://report',
-              mimeType: kA2uiMimeType,
-              text: jsonEncode([message]),
-            ),
-          ),
-        ),
-    ];
+    final parts = [_nativeBlock(_create), _nativeBlock(_update('current'))];
+    final last = parts.last.content.toJson();
+    const hidden = {
+      'audience': ['assistant'],
+    };
     for (final raw in <Object?>[
       'Summary',
+      {
+        'content': [
+          {...last, 'annotations': hidden},
+        ],
+      },
+      {
+        'content': [
+          {
+            ...last,
+            'annotations': {
+              'audience': ['user'],
+            },
+            'resource': {...last['resource']! as Map, 'annotations': hidden},
+          },
+        ],
+      },
       {
         'content': [parts.first.content.toJson()],
       },
@@ -134,6 +153,44 @@ void main() {
         'current',
       );
       expect(a2uiInlineUpdates(view.toolResult), hasLength(2));
+    }
+  });
+
+  test('identical array deletions run once per occurrence across partial and full echoes', () {
+    final create = _nativeBlock({
+      'version': '1.0',
+      'createSurface': {
+        ..._create['createSurface']! as Map,
+        'dataModel': {
+          'items': ['first', 'second', 'third'],
+        },
+      },
+    });
+    final remove = _nativeBlock({
+      'version': '1.0',
+      'updateDataModel': {
+        'surfaceId': 'item',
+        'path': '/items/0',
+        'value': null,
+      },
+    });
+    final parts = [create, remove, remove];
+    for (final echoes in [
+      parts,
+      [remove, remove],
+      [create, remove],
+      [remove],
+    ]) {
+      final view = extractMcpUiAttachmentsFromToolCall(
+        toolCallId: 'tc',
+        content: parts,
+        rawOutput: {
+          'content': [for (final p in echoes) p.content.toJson()],
+        },
+      ).single;
+      final doc = A2uiDocument().apply(result: view.toolResult);
+      expect(doc.surfaces.single.resolve({'@path': '/items'}), ['third']);
+      expect(a2uiInlineUpdates(view.toolResult), hasLength(3));
     }
   });
 
