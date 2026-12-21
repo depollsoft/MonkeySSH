@@ -2494,6 +2494,89 @@ void registerDomainModelsAcpTimelineTests() {
         expect(withRestricted.imageResults, AcpToolImageResults.restricted);
       });
 
+      test('tracks image resource links and respects audience restrictions', () {
+        final visibleLink = AcpToolCallEntry(
+          toolCallId: 'view-img-1',
+          order: 0,
+          content: const [
+            AcpToolContentBlock(
+              content: AcpResourceLinkContent(
+                name: '/tmp/shot.png',
+                uri: '/tmp/shot.png',
+              ),
+            ),
+          ],
+        );
+        expect(visibleLink.imageResults, AcpToolImageResults.single);
+
+        final svgLink = AcpToolCallEntry(
+          toolCallId: 'view-svg',
+          order: 1,
+          content: const [
+            AcpToolContentBlock(
+              content: AcpResourceLinkContent(
+                name: '/tmp/logo.svg',
+                uri: '/tmp/logo.svg',
+              ),
+            ),
+          ],
+        );
+        expect(svgLink.imageResults, AcpToolImageResults.none);
+
+        final privateLink = AcpToolCallEntry(
+          toolCallId: 'view-private-img',
+          order: 2,
+          content: const [
+            AcpToolContentBlock(
+              content: AcpResourceLinkContent(
+                name: '/tmp/secret.png',
+                uri: '/tmp/secret.png',
+                annotations: AcpAnnotations(audience: ['assistant']),
+              ),
+            ),
+          ],
+        );
+        expect(privateLink.imageResults, AcpToolImageResults.restricted);
+
+        // An embedded image accompanied by a resource link stays single.
+        final paired = AcpToolCallEntry(
+          toolCallId: 'paired-img',
+          order: 3,
+          content: const [
+            AcpToolContentBlock(
+              content: AcpImageContent(data: 'AA==', mimeType: 'image/png'),
+            ),
+            AcpToolContentBlock(
+              content: AcpResourceLinkContent(
+                name: '/tmp/shot.png',
+                uri: '/tmp/shot.png',
+              ),
+            ),
+          ],
+        );
+        expect(paired.imageResults, AcpToolImageResults.single);
+
+        // Appending a resource link after an embedded image also stays single.
+        final appendedLink =
+            AcpToolCallEntry(
+              toolCallId: 'append-link',
+              order: 4,
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpImageContent(data: 'AA==', mimeType: 'image/png'),
+                ),
+              ],
+            ).appendToolContent(
+              const AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: '/tmp/shot.png',
+                  uri: '/tmp/shot.png',
+                ),
+              ),
+            );
+        expect(appendedLink.imageResults, AcpToolImageResults.single);
+      });
+
       test('shows the prompts that wait in a queue kept elsewhere, in that '
           "queue's order, until another client sends them", () {
         const a = 'monkeyssh-user-q-a';

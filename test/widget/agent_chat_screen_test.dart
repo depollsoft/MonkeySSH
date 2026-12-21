@@ -3950,6 +3950,66 @@ void main() {
     },
   );
 
+  testWidgets(
+    'a Codex view_image resource link loads the viewed image for preview and zoom',
+    (tester) async {
+      const path = '/tmp/viewed #1.png';
+      final png = buildTestPng(80, 40);
+      final timeline = AcpTimeline(
+        entries: [
+          AcpToolCallEntry(
+            toolCallId: 'view-image-1',
+            order: 0,
+            name: 'view_image',
+            title: 'View Image $path',
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: path)],
+            rawInput: const {'path': path},
+            content: const [
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(name: path, uri: path),
+              ),
+            ],
+          ),
+        ],
+      );
+      final sftp = MockSftpClient();
+      final file = MockSftpFile();
+      when(() => sftp.stat(path))
+          .thenAnswer((_) async => SftpFileAttrs(size: png.length));
+      when(() => sftp.open(path)).thenAnswer((_) async => file);
+      when(file.read).thenAnswer((_) => Stream.value(png));
+      when(file.close).thenAnswer((_) async {});
+
+      await tester.pumpWidget(
+        _wrap(
+          FakeAcpSessionManager(sessions: [fakeAcpSession(timeline: timeline)]),
+          hasActiveSshSession: true,
+          sftpClient: sftp,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final preview = find.byType(AcpInlineImage);
+      expect(
+        find.descendant(of: preview, matching: find.byType(Image)),
+        findsOneWidget,
+      );
+      verify(() => sftp.open(path)).called(1);
+      await tester.tap(preview);
+      await tester.pumpAndSettle();
+      expect(find.text('viewed #1.png'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(ImageViewerScreen),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
   testWidgets('opens an inline image at source resolution for zooming', (
     tester,
   ) async {

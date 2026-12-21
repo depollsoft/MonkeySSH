@@ -28,7 +28,7 @@ import '../../domain/models/mcp_ui.dart';
 import '../../domain/services/acp_copilot_event_bridge.dart'
     show kAcpCopilotTaskSessionPrefix;
 import '../../domain/services/remote_file_service.dart'
-    show normalizeSftpAbsolutePath;
+    show joinRemotePath, normalizeSftpAbsolutePath, resolveRequestedSftpPath;
 import '../screens/sftp_browser_logic.dart'
     show isPreviewableImageFileName, isSvgFileName;
 import '../widgets/syntax_highlight_language.dart';
@@ -81,9 +81,10 @@ final Expando<Map<String, AcpUserPromptEntry>> _sharedFallbackSubagentPrompts =
     Expando<Map<String, AcpUserPromptEntry>>('ACP fallback subagent prompt');
 
 final class _CachedMappedEntry {
-  const _CachedMappedEntry(this.value);
+  const _CachedMappedEntry(this.value, {this.sessionCwd});
 
   final AcpTimelineEntry? value;
+  final String? sessionCwd;
 }
 
 final class _CachedTimelinePreview {
@@ -345,6 +346,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
             entry.toolCallId,
           ),
           liveWatch: state.backgroundWork.watchForToolCall(entry.toolCallId),
+          sessionCwd: state.cwd,
         ),
       _ => _mapTimelineEntryCached(
         entry,
@@ -355,6 +357,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
         liveWatch: entry is d.AcpToolCallEntry
             ? state.backgroundWork.watchForToolCall(entry.toolCallId)
             : null,
+        sessionCwd: entry is d.AcpToolCallEntry ? state.cwd : null,
       ),
     };
     if (mapped != null) entries.add(mapped);
@@ -406,20 +409,27 @@ AcpTimelineEntry? _mapTimelineEntryCached(
   required bool streaming,
   bool inBackground = false,
   d.AcpLiveBackgroundWatch? liveWatch,
+  String? sessionCwd,
 }) {
   if (liveWatch != null && entry is d.AcpToolCallEntry) {
     final cached = _sharedWatchEntryMappings[entry];
     final desiredLabel = _watchStatusLabel(liveWatch.kind);
-    if (cached?.value case final AcpToolCallEntry mapped
-        when mapped.toolCall.backgroundStatusLabel == desiredLabel) {
-      return mapped;
+    if (cached?.sessionCwd == sessionCwd &&
+        cached?.value is AcpToolCallEntry &&
+        (cached!.value! as AcpToolCallEntry).toolCall.backgroundStatusLabel ==
+            desiredLabel) {
+      return cached.value;
     }
     final mapped = _mapToolCall(
       entry,
       inBackground: inBackground,
       liveWatch: liveWatch,
+      sessionCwd: sessionCwd,
     );
-    _sharedWatchEntryMappings[entry] = _CachedMappedEntry(mapped);
+    _sharedWatchEntryMappings[entry] = _CachedMappedEntry(
+      mapped,
+      sessionCwd: sessionCwd,
+    );
     return mapped;
   }
   final mappings = inBackground
@@ -428,7 +438,10 @@ AcpTimelineEntry? _mapTimelineEntryCached(
       ? _sharedStreamingEntryMappings
       : _sharedStableEntryMappings;
   final cached = mappings[entry];
-  if (cached != null) return cached.value;
+  if (cached != null &&
+      (entry is! d.AcpToolCallEntry || cached.sessionCwd == sessionCwd)) {
+    return cached.value;
+  }
 
   final mapped = switch (entry) {
     d.AcpActivityRecord() => _mapActivity(entry),
@@ -445,9 +458,16 @@ AcpTimelineEntry? _mapTimelineEntryCached(
       changedAt: entry.changedAt,
     ),
     d.AcpMessageEntry() => _mapMessage(entry, streaming: streaming),
-    d.AcpToolCallEntry() => _mapToolCall(entry, inBackground: inBackground),
+    d.AcpToolCallEntry() => _mapToolCall(
+      entry,
+      inBackground: inBackground,
+      sessionCwd: sessionCwd,
+    ),
   };
-  mappings[entry] = _CachedMappedEntry(mapped);
+  mappings[entry] = _CachedMappedEntry(
+    mapped,
+    sessionCwd: entry is d.AcpToolCallEntry ? sessionCwd : null,
+  );
   return mapped;
 }
 
@@ -1929,6 +1949,7 @@ AcpToolCallEntry _mapToolCall(
   Map<String, d.AcpDisplayTerminal> terminals = const {},
   bool inBackground = false,
   d.AcpLiveBackgroundWatch? liveWatch,
+  String? sessionCwd,
 }) {
   final childSessionId = d.acpChildSessionId(entry.parentToolCallId);
   final rawMcpUiAttachments = entry.mcpUiAttachments.isNotEmpty
@@ -1963,6 +1984,7 @@ AcpToolCallEntry _mapToolCall(
       _extractRawToolOutput(rawOutputForUser);
   final outputBlocks = <String>[];
   final resources = <AcpResourceRef>[];
+  final resourceImageLinks = <AcpImageContent>[];
   final terminalIds = <String>{};
   final displayTerminalsById = <String, AcpDisplayTerminal>{};
   final omittedTerminalIds = <String>{};
@@ -2007,6 +2029,22 @@ AcpToolCallEntry _mapToolCall(
         } else if (inner is d.AcpResourceLinkContent) {
           if (!mcpUiUris.contains(inner.uri.trim())) {
             resources.add(_resourceLinkRef(inner));
+            final imageUri = _resolveLocalImagePreviewUri(
+              inner.uri,
+              workingDirectory: sessionCwd,
+              mimeType: inner.mimeType,
+            );
+            if (imageUri != null && resourceImageLinks.length < 8) {
+              final linkedImage = AcpImageContent(
+                uri: imageUri,
+                mimeType: _isAllowedRasterImageMimeType(inner.mimeType)
+                    ? inner.mimeType!.split(';').first.trim()
+                    : null,
+              );
+              if (!resourceImageLinks.contains(linkedImage)) {
+                resourceImageLinks.add(linkedImage);
+              }
+            }
           }
         } else if (inner is d.AcpResourceContent) {
           if (!isMcpUiEmbeddedResource(inner.resource) &&
@@ -2287,26 +2325,185 @@ AcpToolCallEntry _mapToolCall(
       sessionLinks: sessionLinks.values.toList(growable: false),
       locations: mappedLocations,
       diffs: diffs,
-      images: _readImagePreviews(entry, presentation, images, trimmedImages),
+      images: _readImagePreviews(
+        entry,
+        presentation,
+        images,
+        trimmedImages,
+        toolName: resolvedName,
+        resourceImageLinks: resourceImageLinks,
+        hiddenRawImage: hiddenRawImage,
+        sessionCwd: sessionCwd,
+      ),
       audio: audio,
     ),
   );
 }
 
-/// A completed read can outlive its embedded image bytes in bounded history.
-/// Only pair a single result with an unambiguous raster file on this host.
+const _imageViewToolNames = <String>{
+  'view_image',
+  'viewimage',
+  'read_image',
+  'readimage',
+  'view_local_image',
+};
+
+final _acpImageSchemePattern = RegExp('^[A-Za-z][A-Za-z0-9+.-]*:');
+final _acpWindowsDrivePattern = RegExp(r'^[A-Za-z]:[/\\]');
+final _acpSftpWindowsDrivePattern = RegExp(r'^/?[A-Za-z]:[/\\]');
+
+bool _isExplicitImageViewTool(d.AcpToolCallEntry entry, String? toolName) {
+  final normalized = toolName?.trim().toLowerCase();
+  if (normalized != null && _imageViewToolNames.contains(normalized)) {
+    return true;
+  }
+  final title = entry.title?.trim().toLowerCase();
+  if (title == null || title.isEmpty) return false;
+  return title == 'view image' || title.startsWith('view image ');
+}
+
+bool _isAllowedRasterImageMimeType(String? mimeType) {
+  final normalized = mimeType?.split(';').first.trim().toLowerCase();
+  if (normalized == null || normalized.isEmpty) return false;
+  return normalized.startsWith('image/') && normalized != 'image/svg+xml';
+}
+
+bool _hasDisallowedNonImageMimeType(String? mimeType) {
+  final normalized = mimeType?.split(';').first.trim().toLowerCase();
+  if (normalized == null || normalized.isEmpty) return false;
+  return !normalized.startsWith('image/') || normalized == 'image/svg+xml';
+}
+
+/// Resolves [rawPath] to a same-host previewable raster image URI suitable for
+/// SFTP loading, or `null` when it is not a safe local/remote raster image.
+String? _resolveLocalImagePreviewUri(
+  String rawPath, {
+  String? workingDirectory,
+  String? mimeType,
+}) {
+  if (rawPath.isEmpty ||
+      _hasDisallowedNonImageMimeType(mimeType) ||
+      rawPath.startsWith('//') ||
+      rawPath.startsWith(r'\\')) {
+    return null;
+  }
+  final mimeAllowsImage = _isAllowedRasterImageMimeType(mimeType);
+  bool acceptsFileName(String path) =>
+      mimeAllowsImage ||
+      (isPreviewableImageFileName(path) && !isSvgFileName(path));
+
+  if (rawPath.length >= 5 && rawPath.substring(0, 5).toLowerCase() == 'file:') {
+    final parsed = Uri.tryParse(rawPath);
+    if (parsed == null || parsed.scheme.toLowerCase() != 'file') {
+      return null;
+    }
+    if (parsed.host.isNotEmpty && parsed.host.toLowerCase() != 'localhost') {
+      return null;
+    }
+    final String decodedPath;
+    try {
+      decodedPath = Uri.decodeComponent(parsed.path);
+    } on FormatException {
+      return null;
+    }
+    if (!decodedPath.startsWith('/') ||
+        decodedPath.startsWith('//') ||
+        decodedPath == '/' ||
+        !acceptsFileName(decodedPath)) {
+      return null;
+    }
+    return rawPath.startsWith('file:') ? rawPath : parsed.toString();
+  }
+
+  // POSIX paths from tools are literal: do not decode '%' or strip '#'.
+  if (rawPath.startsWith('/')) {
+    if (rawPath == '/' || !acceptsFileName(rawPath)) return null;
+    return rawPath;
+  }
+
+  if (_acpWindowsDrivePattern.hasMatch(rawPath)) {
+    final normalized = normalizeSftpAbsolutePath(rawPath);
+    if (normalized == null || !acceptsFileName(normalized)) return null;
+    return normalized;
+  }
+
+  if (_acpImageSchemePattern.hasMatch(rawPath) ||
+      rawPath == '~' ||
+      rawPath.startsWith('~/') ||
+      rawPath.startsWith(r'~\')) {
+    return null;
+  }
+
+  final cwd = workingDirectory?.trim();
+  if (cwd == null || cwd.isEmpty) return null;
+  final String? resolved;
+  if (_acpSftpWindowsDrivePattern.hasMatch(cwd)) {
+    resolved = resolveRequestedSftpPath(rawPath, workingDirectory: cwd);
+  } else if (cwd.startsWith('/') && !cwd.startsWith('//')) {
+    resolved = joinRemotePath(cwd, rawPath);
+  } else {
+    resolved = null;
+  }
+  if (resolved == null ||
+      resolved == '/' ||
+      resolved.startsWith('//') ||
+      !acceptsFileName(resolved)) {
+    return null;
+  }
+  return resolved;
+}
+
+/// Resolves inline image previews for completed tool calls.
+///
+/// Covers explicit image `resource_link` results (such as Codex `view_image`
+/// and saved `imageGeneration` links), explicit `view_image` read tools, and
+/// completed file reads whose embedded image bytes were trimmed by bounded
+/// history. Never infers previews for restricted, failed, ambiguous, or
+/// non-local results.
 List<AcpImageContent> _readImagePreviews(
   d.AcpToolCallEntry entry,
   AcpToolPresentation? presentation,
   List<AcpImageContent> images,
-  int trimmedImages,
-) {
+  int trimmedImages, {
+  String? toolName,
+  List<AcpImageContent> resourceImageLinks = const <AcpImageContent>[],
+  bool hiddenRawImage = false,
+  String? sessionCwd,
+}) {
+  if (entry.imageResults == d.AcpToolImageResults.restricted ||
+      hiddenRawImage) {
+    return images;
+  }
+
+  if (entry.status == d.AcpToolStatus.completed &&
+      resourceImageLinks.isNotEmpty) {
+    if (images.isEmpty && trimmedImages == 0) {
+      return resourceImageLinks;
+    }
+    if (images.length == 1 &&
+        trimmedImages == 0 &&
+        resourceImageLinks.length == 1) {
+      final image = images.single;
+      final source = image.uri;
+      if (source == null || source.startsWith('data:')) {
+        return [
+          AcpImageContent(
+            uri: resourceImageLinks.single.uri,
+            dataUri: image.dataUri ?? source,
+            mimeType: image.mimeType ?? resourceImageLinks.single.mimeType,
+          ),
+        ];
+      }
+    }
+  }
+
+  final isExplicitImageView = _isExplicitImageViewTool(entry, toolName);
   if (presentation is! AcpReadToolPresentation ||
       entry.status != d.AcpToolStatus.completed ||
       images.length + trimmedImages > 1 ||
-      entry.imageResults == d.AcpToolImageResults.restricted ||
       entry.imageResults == d.AcpToolImageResults.multiple ||
-      (images.isEmpty &&
+      (!isExplicitImageView &&
+          images.isEmpty &&
           trimmedImages == 0 &&
           entry.imageResults != d.AcpToolImageResults.single)) {
     return images;
@@ -2315,20 +2512,17 @@ List<AcpImageContent> _readImagePreviews(
   // the agent reports an absolute location for the same file.
   final path = entry.locations.firstOrNull?.path ?? presentation.filePath;
   if (path == null ||
-      !isPreviewableImageFileName(path) ||
-      isSvgFileName(path) ||
-      path.startsWith('//') ||
-      path.startsWith(r'\\') ||
       entry.locations.any((location) => location.path != path)) {
     return images;
   }
-  // POSIX paths from tools are literal: do not decode '%' or strip '#'.
-  final uri = path.startsWith('/') ? path : normalizeSftpAbsolutePath(path);
+  final uri = _resolveLocalImagePreviewUri(path, workingDirectory: sessionCwd);
   if (uri == null) return images;
   final image = images.firstOrNull;
   final source = image?.uri;
   if (source != null &&
-      (source.startsWith('/') || source.startsWith('file:'))) {
+      (source.startsWith('/') ||
+          source.startsWith('file:') ||
+          _acpWindowsDrivePattern.hasMatch(source))) {
     return images;
   }
   final embedded =

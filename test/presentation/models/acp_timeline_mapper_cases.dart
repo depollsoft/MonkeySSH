@@ -29,6 +29,7 @@ AcpSessionState _state({
   required AcpTimeline timeline,
   String providerId = 'copilot',
   String providerLabel = 'Copilot',
+  String cwd = '/home',
   AcpPromptStatus promptStatus = AcpPromptStatus.idle,
   List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
   List<AcpSessionConfigOption> configOptions = const <AcpSessionConfigOption>[],
@@ -45,7 +46,7 @@ AcpSessionState _state({
   return AcpSessionState(
     key: _key(providerId: providerId),
     providerLabel: providerLabel,
-    cwd: '/home',
+    cwd: cwd,
     status: status,
     createdAt: now,
     lastActivityAt: now,
@@ -1051,6 +1052,299 @@ void registerAcpTimelineMapperTests() {
         expect(previews(history.snapshot()), isEmpty);
       }
     });
+
+    test('displays viewed images for Codex view_image resource links across path styles', () {
+      const posixPath = '/tmp/screen #1.png';
+      const windowsPath = r'C:\Users\demo\shots\capture.jpg';
+      const fileUri = 'file:///tmp/photo%201.webp';
+      const relativePath = 'shots/ui.png';
+
+      final relativeEntry = AcpToolCallEntry(
+        toolCallId: 'view-rel',
+        order: 3,
+        name: 'view_image',
+        title: 'View Image $relativePath',
+        toolKind: AcpToolKind.read,
+        status: AcpToolStatus.completed,
+        locations: const [AcpToolLocation(path: relativePath)],
+        rawInput: const {'path': relativePath},
+        content: const [
+          AcpToolContentBlock(
+            content: AcpResourceLinkContent(
+              name: relativePath,
+              uri: relativePath,
+            ),
+          ),
+        ],
+      );
+      final timeline = AcpTimeline(
+        entries: [
+          AcpToolCallEntry(
+            toolCallId: 'view-posix',
+            order: 0,
+            name: 'view_image',
+            title: 'View Image $posixPath',
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: posixPath)],
+            rawInput: const {'path': posixPath},
+            content: const [
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: posixPath,
+                  uri: posixPath,
+                ),
+              ),
+            ],
+          ),
+          AcpToolCallEntry(
+            toolCallId: 'view-win',
+            order: 1,
+            name: 'view_image',
+            title: 'View Image $windowsPath',
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: windowsPath)],
+            rawInput: const {'path': windowsPath},
+            content: const [
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: windowsPath,
+                  uri: windowsPath,
+                ),
+              ),
+            ],
+          ),
+          AcpToolCallEntry(
+            toolCallId: 'view-file-uri',
+            order: 2,
+            name: 'view_image',
+            title: 'View Image $fileUri',
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: fileUri)],
+            rawInput: const {'path': fileUri},
+            content: const [
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(name: fileUri, uri: fileUri),
+              ),
+            ],
+          ),
+          relativeEntry,
+        ],
+      );
+
+      final mapped = mapAcpSessionTimeline(
+        _state(timeline: timeline, cwd: '/workspace/app'),
+      ).whereType<p.AcpToolCallEntry>().toList();
+
+      expect(mapped[0].toolCall.images.single.uri, posixPath);
+      expect(
+        mapped[1].toolCall.images.single.uri,
+        'C:/Users/demo/shots/capture.jpg',
+      );
+      expect(mapped[2].toolCall.images.single.uri, fileUri);
+      expect(
+        mapped[3].toolCall.images.single.uri,
+        '/workspace/app/shots/ui.png',
+      );
+
+      // Changing session cwd must not serve a stale cached relative path.
+      final remapped =
+          mapAcpSessionTimeline(
+                _state(
+                  timeline: AcpTimeline(entries: [relativeEntry]),
+                  cwd: r'C:\Users\demo\repo',
+                ),
+              ).single
+              as p.AcpToolCallEntry;
+      expect(
+        remapped.toolCall.images.single.uri,
+        'C:/Users/demo/repo/shots/ui.png',
+      );
+    });
+
+    test('displays viewed images for explicit view_image tools without resource links and saved imageGeneration links', () {
+      final timeline = AcpTimeline(
+        entries: [
+          AcpToolCallEntry(
+            toolCallId: 'view-no-content',
+            order: 0,
+            name: 'view_image',
+            title: 'View Image /tmp/bare.png',
+            toolKind: AcpToolKind.other,
+            status: AcpToolStatus.completed,
+            rawInput: const {'path': '/tmp/bare.png'},
+          ),
+          AcpToolCallEntry(
+            toolCallId: 'img-gen-replay',
+            order: 1,
+            title: 'Image generation',
+            toolKind: AcpToolKind.other,
+            status: AcpToolStatus.completed,
+            content: const [
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: '/tmp/generated.png',
+                  uri: '/tmp/generated.png',
+                ),
+              ),
+            ],
+          ),
+          AcpToolCallEntry(
+            toolCallId: 'paired-inline-and-link',
+            order: 2,
+            name: 'view_image',
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: '/tmp/paired.png')],
+            content: const [
+              AcpToolContentBlock(
+                content: AcpImageContent(data: 'aGk=', mimeType: 'image/png'),
+              ),
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: '/tmp/paired.png',
+                  uri: '/tmp/paired.png',
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final mapped = mapAcpSessionTimeline(_state(timeline: timeline))
+          .whereType<p.AcpToolCallEntry>()
+          .toList();
+
+      expect(mapped[0].toolCall.images.single.uri, '/tmp/bare.png');
+      expect(mapped[1].toolCall.images.single.uri, '/tmp/generated.png');
+      expect(mapped[2].toolCall.images, hasLength(1));
+      expect(mapped[2].toolCall.images.single.uri, '/tmp/paired.png');
+      expect(
+        mapped[2].toolCall.images.single.dataUri,
+        'data:image/png;base64,aGk=',
+      );
+    });
+
+    test(
+      'rejects unsafe, incomplete, SVG, or assistant-only view_image previews',
+      () {
+        final timeline = AcpTimeline(
+          entries: [
+            AcpToolCallEntry(
+              toolCallId: 'running-view',
+              order: 0,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.inProgress,
+              locations: const [AcpToolLocation(path: '/tmp/a.png')],
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: '/tmp/a.png',
+                    uri: '/tmp/a.png',
+                  ),
+                ),
+              ],
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'svg-view',
+              order: 1,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/vector.svg')],
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: '/tmp/vector.svg',
+                    uri: '/tmp/vector.svg',
+                  ),
+                ),
+              ],
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'private-link',
+              order: 2,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/secret.png')],
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: '/tmp/secret.png',
+                    uri: '/tmp/secret.png',
+                    annotations: AcpAnnotations(audience: ['assistant']),
+                  ),
+                ),
+              ],
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'remote-file-host',
+              order: 3,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [
+                AcpToolLocation(path: 'file://other-host/share/shot.png'),
+              ],
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: 'shot.png',
+                    uri: 'file://other-host/share/shot.png',
+                  ),
+                ),
+              ],
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'non-image-mime',
+              order: 4,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: '/tmp/fake.png',
+                    uri: '/tmp/fake.png',
+                    mimeType: 'text/plain',
+                  ),
+                ),
+              ],
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'hidden-raw-image',
+              order: 5,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/private.png')],
+              rawOutput: const {
+                'content': [
+                  {
+                    'type': 'image',
+                    'data': 'aGk=',
+                    'mimeType': 'image/png',
+                    'annotations': {
+                      'audience': ['assistant'],
+                    },
+                  },
+                ],
+              },
+            ),
+          ],
+        );
+
+        for (final entry in mapAcpSessionTimeline(
+          _state(timeline: timeline),
+        ).whereType<p.AcpToolCallEntry>()) {
+          expect(entry.toolCall.images, isEmpty, reason: entry.id);
+        }
+      },
+    );
 
     test('promotes textual unified diff output to a rich diff model', () {
       final timeline = AcpTimeline(

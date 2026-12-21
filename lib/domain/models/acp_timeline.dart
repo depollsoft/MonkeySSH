@@ -272,6 +272,41 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   );
 }
 
+/// Raster image file extensions recognized for tool `resource_link` previews.
+const _toolImageResourceExtensions = <String>{
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+};
+
+bool _looksLikeToolImageResourceLink({required String uri, String? mimeType}) {
+  final normalizedMime = mimeType?.split(';').first.trim().toLowerCase();
+  if (normalizedMime != null && normalizedMime.isNotEmpty) {
+    return normalizedMime.startsWith('image/') &&
+        normalizedMime != 'image/svg+xml';
+  }
+  var path = uri.trim();
+  if (path.isEmpty) return false;
+  if (path.length >= 5 && path.substring(0, 5).toLowerCase() == 'file:') {
+    final parsed = Uri.tryParse(path);
+    if (parsed == null) return false;
+    try {
+      path = Uri.decodeComponent(parsed.path);
+    } on FormatException {
+      return false;
+    }
+  }
+  final lastSlash = math.max(path.lastIndexOf('/'), path.lastIndexOf(r'\'));
+  final lastDot = path.lastIndexOf('.');
+  if (lastDot <= lastSlash) return false;
+  return _toolImageResourceExtensions.contains(
+    path.substring(lastDot).toLowerCase(),
+  );
+}
+
 /// Image results reported in typed tool content, before history drops bytes.
 enum AcpToolImageResults {
   /// No image was reported in typed content.
@@ -286,19 +321,30 @@ enum AcpToolImageResults {
   /// At least one image excludes the user. Raw duplicates have no reliable audience.
   restricted;
 
-  AcpToolImageResults _append(AcpToolContent item) {
+  AcpToolImageResults _append(
+    AcpToolContent item, {
+    bool hasEmbeddedImage = false,
+  }) {
     if (this == restricted) return restricted;
     final added = _from(<AcpToolContent>[item]);
     return switch (added) {
       none => this,
       restricted => restricted,
-      single => this == none ? single : multiple,
+      single =>
+        this == none
+            ? single
+            : hasEmbeddedImage &&
+                  item is AcpToolContentBlock &&
+                  item.content is AcpResourceLinkContent
+            ? this
+            : multiple,
       multiple => multiple,
     };
   }
 
   static AcpToolImageResults _from(List<AcpToolContent> content) {
-    var result = none;
+    var imageCount = 0;
+    var linkCount = 0;
     for (final item in content) {
       if (item case AcpToolContentBlock(
         content: AcpImageContent(:final annotations),
@@ -309,10 +355,31 @@ enum AcpToolImageResults {
             !audience.contains('user')) {
           return restricted;
         }
-        result = result == none ? single : multiple;
+        imageCount++;
+      } else if (item
+          case AcpToolContentBlock(
+            content: AcpResourceLinkContent(
+              :final uri,
+              :final mimeType,
+              :final annotations,
+            ),
+          )
+          when _looksLikeToolImageResourceLink(uri: uri, mimeType: mimeType)) {
+        final audience = annotations?.audience;
+        if (audience != null &&
+            audience.isNotEmpty &&
+            !audience.contains('user')) {
+          return restricted;
+        }
+        linkCount++;
       }
     }
-    return result;
+    final count = imageCount > 0 ? imageCount : linkCount;
+    return switch (count) {
+      0 => none,
+      1 => single,
+      _ => multiple,
+    };
   }
 }
 
@@ -608,7 +675,14 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     toolKind: toolKind,
     status: status,
     content: [...content, item],
-    imageResults: imageResults._append(item),
+    imageResults: imageResults._append(
+      item,
+      hasEmbeddedImage: content.any(
+        (existing) =>
+            existing is AcpToolContentBlock &&
+            existing.content is AcpImageContent,
+      ),
+    ),
     locations: locations,
     rawInput: rawInput,
     rawOutput: rawOutput,
