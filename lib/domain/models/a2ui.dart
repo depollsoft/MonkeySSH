@@ -257,7 +257,9 @@ final class A2uiSurface {
                   'event',
                 ) ??
                 _invalid();
-            _id(event['name']);
+            if (_id(event['name']).trim().isEmpty) _invalid();
+            // Validate dynamic accessibility bindings before mounting the view.
+            buttonLabel(id);
             if (event.containsKey('context') && event['context'] is! Map) {
               _invalid();
             }
@@ -351,6 +353,25 @@ final class A2uiSurface {
     final updated = _replace(_model, _segments(path), 0, value);
     _checkSize(updated);
     _model = updated;
+  }
+
+  /// Prefer the supplied accessible name. Let Flutter announce visible
+  /// button text, falling back to the event name for an unlabeled icon.
+  String? buttonLabel(String id) {
+    String? label(AcpJsonMap node) {
+      final attributes = AcpJson.objectField(node, '@accessibility');
+      final value = resolve(attributes?['label']);
+      return value is String && value.trim().isNotEmpty ? value.trim() : null;
+    }
+
+    final button = component(id);
+    final explicit = label(button);
+    if (explicit != null) return explicit;
+    final child = component(_id(button['child']));
+    if (child['component'] != 'Icon') return null;
+    final action = AcpJson.objectField(button, 'action') ?? _invalid();
+    final event = AcpJson.objectField(action, 'event') ?? _invalid();
+    return label(child) ?? _id(event['name']);
   }
 
   /// Resolves only the explicitly selected fields for an a2ui_action request.

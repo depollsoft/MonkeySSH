@@ -514,9 +514,17 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
           false,
           inButton: true,
         );
+        final accessibleName = surface.buttonLabel(id);
+        final buttonContent = accessibleName == null
+            ? content
+            : Semantics(
+                label: accessibleName,
+                excludeSemantics: true,
+                child: content,
+              );
         return node['variant'] == 'borderless' || node['variant'] == 'secondary'
-            ? OutlinedButton(onPressed: onPressed, child: content)
-            : FilledButton(onPressed: onPressed, child: content);
+            ? OutlinedButton(onPressed: onPressed, child: buttonContent)
+            : FilledButton(onPressed: onPressed, child: buttonContent);
       case 'TextField':
         return _BoundTextField(
           key: ValueKey(id),

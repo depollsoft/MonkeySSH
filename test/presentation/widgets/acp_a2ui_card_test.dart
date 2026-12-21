@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' show SemanticsAction;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -191,6 +192,59 @@ void main() {
   setUpAll(() {
     FluttyTheme.debugUseSystemFonts = true;
   });
+
+  testWidgets(
+    'icon buttons announce the bound label or action and retain their tap',
+    (tester) async {
+      for (final useLabel in [false, true]) {
+        final button = {
+          'id': 'root',
+          'component': 'Button',
+          'child': 'icon',
+          if (useLabel)
+            '@accessibility': {
+              'label': {'@path': '/description'},
+            },
+          'action': {
+            'event': {'name': 'refresh'},
+          },
+        };
+        final create = {
+          'version': '1.0',
+          'createSurface': {
+            'surfaceId': 'icons',
+            'catalogId': a2uiBasicCatalog,
+            'dataModel': {'description': 'Refresh builds'},
+            'components': [
+              button,
+              {'id': 'icon', 'component': 'Icon', 'name': 'check'},
+            ],
+          },
+        };
+        final view = _view().copyWith(
+          toolResult: {
+            '_meta': {
+              kA2uiExtensionId: {
+                'messages': [create],
+              },
+            },
+          },
+        );
+        await tester.pumpWidget(
+          _app(
+            view,
+            AcpMcpAppActionsData(
+              callTool: ({required serverId, required name, arguments}) async =>
+                  {},
+            ),
+          ),
+        );
+        final node = tester.getSemantics(find.byType(FilledButton));
+        expect(node.label, useLabel ? 'Refresh builds' : 'refresh');
+        expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+      }
+    },
+  );
 
   testWidgets('discrete sliders snap edits to the declared interval', (
     tester,
