@@ -671,6 +671,30 @@ void main() {
         );
       });
 
+      test(
+        'extended keyboard toolbar visibility stays on this device',
+        () async {
+          final local = SettingsService(db);
+          await local.setBool(SettingKeys.showKeyboardToolbar, value: false);
+          final data = await transferService.createMigrationData();
+          final settings = data['settings']! as Map;
+          expect(
+            settings.containsKey(SettingKeys.showKeyboardToolbar),
+            isFalse,
+          );
+          settings[SettingKeys.showKeyboardToolbar] = 'true';
+          await transferService.importMigrationData(
+            data: data,
+            mode: MigrationImportMode.merge,
+          );
+          expect(
+            await SettingsService(db)
+                .getBool(SettingKeys.showKeyboardToolbar, defaultValue: true),
+            isFalse,
+          );
+        },
+      );
+
       test('agent runtime snapshots stay on this device', () async {
         final localSnapshot = <String, Object?>{
           '1': {

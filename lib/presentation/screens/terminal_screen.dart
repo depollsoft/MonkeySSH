@@ -1014,7 +1014,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _connectionCancelled = false;
   SshConnectionCancellationToken? _connectionAttempt;
   String? _error;
-  bool _showKeyboardToolbar = !_hideStoreScreenshotKeyboardToolbar;
+  bool _showKeyboardToolbar = false;
   bool _detectedSensitiveKeyboardPrompt = false;
   bool _isUsingAltBuffer = false;
   bool _terminalReportsMouseWheel = false;
@@ -1289,6 +1289,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   late final ProviderSubscription<ThemeMode> _themeModeSubscription;
   late final ProviderSubscription<bool> _shellCompletionsSubscription;
   late final ProviderSubscription<bool> _muxSidebarExpandedSubscription;
+  late final ProviderSubscription<bool> _showKeyboardToolbarSubscription;
   late final ProviderSubscription<Object?> _acpHandoffSubscription;
   Timer? _localClipboardSyncTimer;
   Timer? _remoteClipboardSyncTimer;
@@ -2429,6 +2430,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (_isTmuxBarSidebar) {
           _tmuxBarKey.currentState?.setExpandedForSidebarSync(next);
         }
+      },
+    );
+    _showKeyboardToolbar =
+        !_hideStoreScreenshotKeyboardToolbar &&
+        ref.read(showKeyboardToolbarNotifierProvider);
+    _showKeyboardToolbarSubscription = ref.listenManual<bool>(
+      showKeyboardToolbarNotifierProvider,
+      (previous, next) {
+        if (_hideStoreScreenshotKeyboardToolbar ||
+            !mounted ||
+            _showKeyboardToolbar == next) {
+          return;
+        }
+        setState(() {
+          _showKeyboardToolbar = next;
+        });
       },
     );
     _pendingInitialTmuxWindowTarget = _buildInitialTmuxWindowTarget(widget);
@@ -14573,6 +14590,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _themeModeSubscription.close();
     _shellCompletionsSubscription.close();
     _muxSidebarExpandedSubscription.close();
+    _showKeyboardToolbarSubscription.close();
     _acpHandoffSubscription.close();
     unawaited(_muxWindowStates.cancel());
     _agentUpdateCheckTimer?.cancel();
@@ -16342,6 +16360,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           .logKeyboardToolbarToggled(enabled: nextValue),
     );
     setState(() => _showKeyboardToolbar = nextValue);
+    if (!_hideStoreScreenshotKeyboardToolbar) {
+      unawaited(
+        ref
+            .read(showKeyboardToolbarNotifierProvider.notifier)
+            .setVisible(visible: nextValue),
+      );
+    }
     if (shouldRestoreSystemKeyboard) {
       if (_activeNativeAcpSessionKey != null) {
         _nativeComposerFocusController.showKeyboard();

@@ -30818,6 +30818,142 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+      testWidgets(
+        'extended keyboard toggle stays sticky across screens and app restarts',
+        (tester) async {
+          final firstSettings = SettingsService(db);
+          await firstSettings.preload();
+          final screenKey = ValueNotifier<String>('terminal-a');
+          addTearDown(screenKey.dispose);
+
+          await tester.pumpWidget(
+            buildScreen(
+              overrides: [
+                settingsServiceProvider.overrideWithValue(firstSettings),
+              ],
+              child: MaterialApp(
+                theme: _defaultLightTheme(),
+                home: ValueListenableBuilder<String>(
+                  valueListenable: screenKey,
+                  builder: (context, key, _) => key == 'home'
+                      ? const Scaffold(body: Text('Home'))
+                      : TerminalScreen(
+                          key: ValueKey(key),
+                          hostId: host.id,
+                          connectionId: session.connectionId,
+                        ),
+                ),
+              ),
+            ),
+          );
+          await _settle(tester);
+
+          expect(findTooltip('Hide extra keys'), findsOneWidget);
+          expect(find.byType(KeyboardToolbar), findsOneWidget);
+
+          await tester.tap(findTooltip('Hide extra keys'));
+          await _settle(tester);
+          expect(findTooltip('Show extra keys'), findsOneWidget);
+          expect(find.byType(KeyboardToolbar), findsNothing);
+          expect(
+            await firstSettings.getBool(
+              SettingKeys.showKeyboardToolbar,
+              defaultValue: true,
+            ),
+            isFalse,
+          );
+
+          // Leave the terminal screen and re-enter a fresh TerminalScreen.
+          screenKey.value = 'home';
+          await _settle(tester);
+          expect(find.text('Home'), findsOneWidget);
+
+          screenKey.value = 'terminal-b';
+          await _settle(tester);
+          expect(findTooltip('Show extra keys'), findsOneWidget);
+          expect(find.byType(KeyboardToolbar), findsNothing);
+
+          // Simulate a fresh app run backed by the same database.
+          await tester.pumpWidget(const SizedBox.shrink());
+          await _settle(tester);
+          final restartedSettings = SettingsService(db);
+          await restartedSettings.preload();
+          await pumpScreen(
+            tester,
+            overrides: [
+              settingsServiceProvider.overrideWithValue(restartedSettings),
+            ],
+          );
+          await _settle(tester);
+          expect(findTooltip('Show extra keys'), findsOneWidget);
+          expect(find.byType(KeyboardToolbar), findsNothing);
+
+          // Re-enabling persists across another app run.
+          await tester.tap(findTooltip('Show extra keys'));
+          await _settle(tester);
+          expect(findTooltip('Hide extra keys'), findsOneWidget);
+          expect(find.byType(KeyboardToolbar), findsOneWidget);
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await _settle(tester);
+          final thirdSettings = SettingsService(db);
+          await thirdSettings.preload();
+          await pumpScreen(
+            tester,
+            overrides: [
+              settingsServiceProvider.overrideWithValue(thirdSettings),
+            ],
+          );
+          await _settle(tester);
+          expect(findTooltip('Hide extra keys'), findsOneWidget);
+          expect(find.byType(KeyboardToolbar), findsOneWidget);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'extended keyboard defaults to off on macOS and remembers when enabled',
+        (tester) async {
+          final firstSettings = SettingsService(db);
+          await firstSettings.preload();
+          await pumpScreen(
+            tester,
+            overrides: [
+              settingsServiceProvider.overrideWithValue(firstSettings),
+            ],
+          );
+          await _settle(tester);
+
+          expect(findTooltip('Show extra keys'), findsOneWidget);
+          expect(findTooltip('Hide extra keys'), findsNothing);
+          expect(find.byType(KeyboardToolbar), findsNothing);
+
+          await tester.tap(findTooltip('Show extra keys'));
+          await _settle(tester);
+          expect(findTooltip('Hide extra keys'), findsOneWidget);
+          expect(find.byType(KeyboardToolbar), findsOneWidget);
+          expect(
+            await firstSettings.getBool(SettingKeys.showKeyboardToolbar),
+            isTrue,
+          );
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await _settle(tester);
+          final restartedSettings = SettingsService(db);
+          await restartedSettings.preload();
+          await pumpScreen(
+            tester,
+            overrides: [
+              settingsServiceProvider.overrideWithValue(restartedSettings),
+            ],
+          );
+          await _settle(tester);
+          expect(findTooltip('Hide extra keys'), findsOneWidget);
+          expect(find.byType(KeyboardToolbar), findsOneWidget);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
       for (final keychainLocked in [false, true]) {
         testWidgets(
           'native Cursor Agent launch failure selects '

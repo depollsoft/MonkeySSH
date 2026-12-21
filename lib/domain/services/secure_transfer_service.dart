@@ -245,7 +245,8 @@ class SecureTransferService {
   /// at other hosts elsewhere. Agent forwarding hands a host this phone's
   /// keys, so it is an opt-in made again on each device; an import never
   /// turns it on. SOCKS browser store ids name website data stores that only
-  /// exist on this device.
+  /// exist on this device. Extended keyboard visibility depends on the
+  /// device's own keyboard and form factor.
   static const _deviceLocalSettingsKeys = {
     SettingKeys.nearbySyncKey,
     SettingKeys.nearbySyncState,
@@ -256,6 +257,7 @@ class SecureTransferService {
     SettingKeys.agentRuntimeSnapshots,
     SettingKeys.lastSession,
     SettingKeys.pushAwaitingHosts,
+    SettingKeys.showKeyboardToolbar,
   };
 
   /// Whether [key] is a setting that stays on this device: onboarding state
