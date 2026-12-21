@@ -420,7 +420,7 @@ final class AcpHandoffItem {
   final String body;
 
   static final _commandPattern = RegExp(
-    r'^Command: (.*?)\nStatus: ([^\n]*)(?:\nExit code: (-?\d+))?(?:\n(.*))?$',
+    r'^Command: (.*?)\nStatus: ([^\n]*)(?:\nExit code: (-?\d+|not reported))?(?:\n(.*))?$',
     dotAll: true,
   );
   static final _filesPattern = RegExp(
@@ -453,6 +453,23 @@ final class AcpHandoffItem {
     );
   }
 }
+
+final _escapedItemHeaderPattern = RegExp(
+  r'^(\\*)(#\d+ · [^\n]+:)$',
+  multiLine: true,
+);
+
+/// Marks lines of [body] that look like an item header, such as a quoted
+/// note, so they do not split the item when the note is read back.
+String _escapeItemHeaders(String body) => body.replaceAllMapped(
+  _escapedItemHeaderPattern,
+  (match) => '\\${match[0]}',
+);
+
+String _unescapeItemHeaders(String body) => body.replaceAllMapped(
+  _escapedItemHeaderPattern,
+  (match) => match[1]!.isEmpty ? match[0]! : match[0]!.substring(1),
+);
 
 String _sanitizeHandoffBody(String text) => text
     .replaceAll(kAcpHandoffContextFooter, '[End of prior handoff context.]')
@@ -651,7 +668,7 @@ List<AcpHandoffItem> _flattenPriorHandoffItems(
       AcpHandoffItem(
         kind: _handoffItemKindForWho(who),
         who: who,
-        body: _sanitizeHandoffBody(itemBody),
+        body: _sanitizeHandoffBody(_unescapeItemHeaders(itemBody)),
       ),
     );
   }
@@ -798,6 +815,10 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
             lines.add('Exit code: $code');
           }
           final output = _toolCommandOutput(entry);
+          // Keep output that opens like the line above from reading as it.
+          if (lines.length == 2 && output.startsWith('Exit code: ')) {
+            lines.add('Exit code: not reported');
+          }
           if (output.isNotEmpty) {
             lines.add(_clipUtf8Bytes(output, kAcpHandoffToolOutputBytes));
           }
@@ -885,7 +906,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
 
   final formatted = <String>[
     for (var i = 0; i < items.length; i++)
-      '#${i + 1} · ${items[i].who}:\n${items[i].body}',
+      '#${i + 1} · ${items[i].who}:\n${_escapeItemHeaders(items[i].body)}',
   ];
   final formattedBytes = <int>[
     for (final entry in formatted) utf8.encode(entry).length,

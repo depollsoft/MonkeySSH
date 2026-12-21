@@ -511,6 +511,57 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
         }
       });
 
+      test('keeps text that looks like the note format as it was said', () {
+        const quoted = 'Example:\n\n#2 · User:\nquoted\n\n\\#3 · User:\nend';
+        final first = handoffFrom([
+          said('agent', 'a1', quoted),
+          tool('t1', {
+            'title': 'run',
+            'kind': 'execute',
+            'status': 'completed',
+            'rawOutput': 'Exit code: 7\nmore',
+          }),
+        ]);
+        // A second handoff rebuilds the note from the first one.
+        final second = handoffFrom([
+          said('user', 'u2', 'Go on'),
+        ], previous: first);
+        for (final handoff in [first, second]) {
+          final entries = _map(const [], pendingHandoff: handoff);
+          expect(text(entries[0]), 'agent: $quoted');
+          final command =
+              (entries[1] as p.AcpToolCallEntry).toolCall.presentation!
+                  as p.AcpCommandToolPresentation;
+          expect(command.exitCode, isNull);
+          expect(command.stdout, 'Exit code: 7\nmore');
+        }
+      });
+
+      test('does not claim success for a change with no status', () {
+        final entries = _map(
+          const [],
+          pendingHandoff: handoffFrom([
+            tool('t1', {
+              'title': 'Edit',
+              'kind': 'edit',
+              'locations': [
+                {'path': '/a.dart'},
+                {'path': '/b.dart'},
+              ],
+            }),
+          ]),
+        );
+        final call = (entries.single as p.AcpToolCallEntry).toolCall;
+        expect(call.status, p.AcpToolStatus.cancelled);
+        expect(
+          (call.presentation! as p.AcpStructuredToolPresentation)
+              .inputs
+              .single
+              .value,
+          '/a.dart, /b.dart',
+        );
+      });
+
       test('names each agent after several handoffs', () {
         final first = handoffFrom(
           chat.take(1).toList()..add(said('agent', 'a1', 'Found it.')),

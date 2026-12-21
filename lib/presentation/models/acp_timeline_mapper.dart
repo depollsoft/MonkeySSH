@@ -493,6 +493,12 @@ List<AcpTimelineEntry> _mapHandoffTranscript(
             title: files.target,
             kind: AcpToolKind.edit,
             status: _handoffToolStatus(files.status),
+            // The title is one line; a long list is read in the body.
+            presentation: AcpStructuredToolPresentation(
+              inputs: [
+                AcpToolField(key: 'files', value: files.target, isPath: true),
+              ],
+            ),
           ),
         ),
       );
@@ -534,9 +540,10 @@ List<AcpTimelineEntry> _mapHandoffTranscript(
   return List<AcpTimelineEntry>.unmodifiable(entries);
 }
 
-/// A tool call still open at the handoff ended with its agent.
+/// A tool call still open at the handoff ended with its agent. One with no
+/// reported status is not known to have succeeded.
 AcpToolStatus _handoffToolStatus(String status) => switch (status) {
-  'completed' || 'unknown' => AcpToolStatus.completed,
+  'completed' => AcpToolStatus.completed,
   'failed' => AcpToolStatus.failed,
   _ => AcpToolStatus.cancelled,
 };
