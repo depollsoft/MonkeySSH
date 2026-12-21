@@ -326,7 +326,8 @@ extension _TerminalContinuation on _TerminalScreenState {
     _sessionsNotifier = sessions;
     final host = _host;
     int? created;
-    var adopted = false;
+    SshSession? adoptedSession;
+    var touchedAdoptedTerminal = false;
     var opened = false;
     try {
       if (!_continuationCurrent) return;
@@ -377,7 +378,7 @@ extension _TerminalContinuation on _TerminalScreenState {
               SshConnectionState.connected &&
           target.canAdoptRestoredConnection(host, candidates.single)) {
         session = candidates.single;
-        adopted = true;
+        adoptedSession = session;
       }
       if (session == null) {
         if (target.connection != null ||
@@ -406,6 +407,7 @@ extension _TerminalContinuation on _TerminalScreenState {
         }
       }
 
+      final adopted = adoptedSession != null;
       // Reused terminals retain their opt-ins. Block clipboard access before
       // _openShell resumes parsing or a window probe can replay output.
       // On cancellation stay suspended until the next explicit open.
@@ -430,6 +432,7 @@ extension _TerminalContinuation on _TerminalScreenState {
       }
       _connectionId = session.connectionId;
       final reusedTerminal = session.terminal != null;
+      if (adopted) touchedAdoptedTerminal = true;
       if (!await _openShell(session) || !_continuationCurrent) return;
       final chat = target.chat;
       if (chat != null) {
@@ -475,7 +478,7 @@ extension _TerminalContinuation on _TerminalScreenState {
       if (created != null) {
         unawaited(sessions.releaseAutomaticForwardingHold(host.id));
         unawaited(_startPortForwards(session));
-      } else if (adopted) {
+      } else if (adoptedSession != null) {
         unawaited(_startPortForwards(session));
       }
     } on Object catch (error) {
@@ -492,7 +495,21 @@ extension _TerminalContinuation on _TerminalScreenState {
       } finally {
         if (!opened) {
           _leaveContinuation();
-          if (created != null) await _disconnectConnection(created);
+          if (created != null) {
+            await _disconnectConnection(created);
+          } else if (adoptedSession != null &&
+              touchedAdoptedTerminal &&
+              _connectionId == adoptedSession.connectionId &&
+              identical(
+                sessions.getSession(adoptedSession.connectionId),
+                adoptedSession,
+              )) {
+            // Once _openShell started allocating terminal state on an adopted
+            // connection, leaving it connected without a resumable shell would
+            // block subsequent Continue attempts. Disconnect only while this
+            // screen still owns the session.
+            await _disconnectConnection(adoptedSession.connectionId);
+          }
         }
       }
     }

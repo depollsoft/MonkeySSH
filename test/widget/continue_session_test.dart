@@ -2136,4 +2136,50 @@ void main() {
       expect(find.text('Choose a connection'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'cancelling Continue after terminal allocation disconnects the adopted session',
+    (tester) async {
+      rememberWindow();
+      await tester.pump();
+      final mux = MockMonkeyMuxService();
+      final installer = _Installer();
+      final theme = _DelayedTheme(settings);
+      final restored = _Terminal(host, 23, cold: true, isAutoRestored: true)
+        ..terminalThemeLightId = 'delayed'
+        ..terminalThemeDarkId = 'delayed';
+      stubColdAttach(mux, installer, restored);
+      const target = TmuxWindow(index: 1, id: '@2', name: '', isActive: true);
+      const other = TmuxWindow(index: 2, id: '@3', name: '', isActive: false);
+      stubMux(mux, restored, [target, other]);
+      container = makeContainer(
+        cold: true,
+        mux: mux,
+        installer: installer,
+        theme: theme,
+        initialSessions: [restored],
+      );
+      await pumpHome(tester);
+      await tester.tap(find.text(_title));
+      for (var i = 0; i < 12 && !theme.restoring; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(theme.restoring, isTrue);
+      // Window switches away while theme restore is in flight, causing handoff
+      // to abort after _openShell allocated terminal state on the adopted session.
+      when(() => mux.refreshWindows(restored, _workspace)).thenAnswer(
+        (_) async => [
+          target.copyWith(isActive: false),
+          other.copyWith(isActive: true),
+        ],
+      );
+      theme.result.complete(null);
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byType(MonkeyTerminalView), findsNothing);
+      }
+      expect(sessions.disconnected, [23]);
+      expect(find.text(_title), findsOneWidget);
+    },
+  );
 }

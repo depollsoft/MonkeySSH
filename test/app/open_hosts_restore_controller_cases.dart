@@ -4,6 +4,8 @@ import 'dart:async';
 
 import 'package:drift/drift.dart' hide isNotNull, isNull;
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -47,6 +49,20 @@ class _ConnectCall {
   final SshConnectionCancellationToken? cancellationToken;
 }
 
+class _FailingDeleteSettingsService extends SettingsService {
+  _FailingDeleteSettingsService(super.db);
+
+  bool failOpenHostsDelete = false;
+
+  @override
+  Future<void> delete(String key) async {
+    if (failOpenHostsDelete && key == SettingKeys.openHostsRestore) {
+      throw StateError('Disk full');
+    }
+    await super.delete(key);
+  }
+}
+
 class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
   _FakeActiveSessionsNotifier({this.onConnect});
 
@@ -60,10 +76,20 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
   final List<_ConnectCall> connectCalls = [];
   final Set<int> clearedAttempts = {};
   final Map<int, Set<int>> _connectionsByHost = {};
+  final Set<int> _heldConnections = {};
   final Map<int, Object> _owners = {};
   final Map<int, ConnectionAttemptStatus> _attempts = {};
   final Set<int> _inFlightHostIds = {};
   int _nextConnectionId = 1;
+
+  @override
+  bool isForwardingHeldForConnection(int hostId, int connectionId) =>
+      _heldConnections.contains(connectionId);
+
+  void releaseHold(int hostId, int connectionId) {
+    _heldConnections.remove(connectionId);
+    _emit(ActiveSessionForwardingHoldReleasedEvent(hostId: hostId));
+  }
 
   @override
   VoidCallback addLifecycleListener(
@@ -130,9 +156,17 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
     _emit(ActiveSessionAttemptStartedEvent(hostId: hostId, owner: owner));
   }
 
-  int simulateConnect(int hostId, {bool isDemo = false, String? hostIdentity}) {
+  int simulateConnect(
+    int hostId, {
+    bool isDemo = false,
+    String? hostIdentity,
+    bool forwardingHeld = false,
+  }) {
     final connectionId = _nextConnectionId++;
     _connectionsByHost.putIfAbsent(hostId, () => <int>{}).add(connectionId);
+    if (forwardingHeld) {
+      _heldConnections.add(connectionId);
+    }
     state = {...state, connectionId: SshConnectionState.connected};
     _emit(
       ActiveSessionConnectedEvent(
@@ -140,6 +174,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
         connectionId: connectionId,
         isDemo: isDemo,
         hostIdentity: hostIdentity,
+        forwardingHeld: forwardingHeld,
       ),
     );
     return connectionId;
@@ -267,6 +302,7 @@ void registerOpenHostsRestoreControllerTests() {
     })
     createHarness({
       AuthState initialAuth = AuthState.notConfigured,
+      SettingsService? settingsOverride,
       Future<SshConnectionResult> Function(
         int hostId,
         SshConnectionCancellationToken? token,
@@ -279,7 +315,9 @@ void registerOpenHostsRestoreControllerTests() {
         overrides: [
           databaseProvider.overrideWithValue(db),
           hostRepositoryProvider.overrideWithValue(hostRepo),
-          settingsServiceProvider.overrideWithValue(settings),
+          settingsServiceProvider.overrideWithValue(
+            settingsOverride ?? settings,
+          ),
           monetizationServiceProvider.overrideWithValue(monetization),
           authStateProvider.overrideWith(
             () => auth = _TestAuthStateNotifier(initialAuth),
@@ -406,7 +444,10 @@ void registerOpenHostsRestoreControllerTests() {
       expect(secondRun.sessions.connectCalls, isEmpty);
     });
 
-    test('AppLifecycleState.detached clears persisted hosts, and cached-engine resume re-persists live hosts', () async {
+    test('non-Android AppLifecycleState.detached clears persisted hosts, and resume re-persists live hosts', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
       final hostA = await insertHost(label: 'A', hostname: 'a.local');
 
       final run = createHarness();
@@ -851,5 +892,155 @@ void registerOpenHostsRestoreControllerTests() {
       expect(run.sessions.connectCalls, hasLength(4));
       expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
     });
+
+    test('excludes hosts whose connections still hold a forwarding approval hold until released', () async {
+      final hostA = await insertHost(label: 'A', hostname: 'a.local');
+      final run = createHarness();
+      addTearDown(run.container.dispose);
+      await run.controller.flushForTesting();
+
+      final cId = run.sessions.simulateConnect(
+        hostA.id,
+        hostIdentity: openHostRestoreIdentity(hostA),
+        forwardingHeld: true,
+      );
+      await run.controller.flushForTesting();
+      expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+
+      run.sessions.releaseHold(hostA.id, cId);
+      await run.controller.flushForTesting();
+      final stored = await settings.getJson(SettingKeys.openHostsRestore);
+      expect((stored!['hosts'] as List).map((e) => (e as Map)['id']), [
+        hostA.id,
+      ]);
+    });
+
+    test(
+      'Android detached preserves persisted hosts until explicit app close',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+        final hostA = await insertHost(label: 'A', hostname: 'a.local');
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+
+        run.sessions.simulateConnect(
+          hostA.id,
+          hostIdentity: openHostRestoreIdentity(hostA),
+        );
+        await run.controller.flushForTesting();
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.detached);
+        await run.controller.flushForTesting();
+        expect(
+          await settings.getString(SettingKeys.openHostsRestore),
+          isNotNull,
+        );
+
+        await run.controller.handleExplicitAppExit();
+        expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+      },
+    );
+
+    test('skips queued restore for a host the user manually connected and disconnected', () async {
+      final hosts = [
+        for (var i = 1; i <= 5; i++)
+          await insertHost(label: 'Host $i', hostname: 'host$i.local'),
+      ];
+      await settings.setJson(SettingKeys.openHostsRestore, {
+        'v': 1,
+        'hosts': [
+          for (final host in hosts)
+            {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+        ],
+      });
+
+      final fourStarted = Completer<void>();
+      final releaseFour = Completer<void>();
+      var startedCount = 0;
+
+      final run = createHarness(
+        onConnect: (hostId, token) async {
+          startedCount++;
+          if (startedCount == 4 && !fourStarted.isCompleted) {
+            fourStarted.complete();
+          }
+          if (startedCount <= 4) {
+            await releaseFour.future;
+          }
+          return const SshConnectionResult(success: false, error: 'offline');
+        },
+      );
+      addTearDown(run.container.dispose);
+
+      await fourStarted.future;
+      // User manually connects and explicitly disconnects the queued 5th host.
+      run.sessions.simulateManualAttemptStarted(hosts[4].id);
+      final manualId = run.sessions.simulateConnect(
+        hosts[4].id,
+        hostIdentity: openHostRestoreIdentity(hosts[4]),
+      );
+      run.sessions.simulateDisconnect(hosts[4].id, manualId, explicit: true);
+
+      releaseFour.complete();
+      await run.controller.flushForTesting();
+
+      expect(run.sessions.connectCalls.map((call) => call.hostId).toList(), [
+        hosts[0].id,
+        hosts[1].id,
+        hosts[2].id,
+        hosts[3].id,
+      ]);
+    });
+
+    test('disconnecting newer sibling revalidates snapshot against surviving connection', () async {
+      final hostA = await insertHost(label: 'A', hostname: 'old-a.local');
+      final run = createHarness();
+      addTearDown(run.container.dispose);
+      await run.controller.flushForTesting();
+
+      final oldIdentity = openHostRestoreIdentity(hostA);
+      run.sessions.simulateConnect(hostA.id, hostIdentity: oldIdentity);
+      await run.controller.flushForTesting();
+
+      final editedHost = hostA.copyWith(hostname: 'new-a.local');
+      await hostRepo.update(editedHost);
+      final newIdentity = openHostRestoreIdentity(editedHost);
+      final newerId = run.sessions.simulateConnect(
+        hostA.id,
+        hostIdentity: newIdentity,
+      );
+      await run.controller.flushForTesting();
+      expect(await settings.getString(SettingKeys.openHostsRestore), isNotNull);
+
+      // Explicitly disconnecting the newer connection leaves only the older
+      // connection whose identity no longer matches the edited host row.
+      run.sessions.simulateDisconnect(hostA.id, newerId, explicit: true);
+      await run.controller.flushForTesting();
+      expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+    });
+
+    test(
+      'aborts startup restore if durable snapshot consumption fails',
+      () async {
+        final hostA = await insertHost(label: 'A', hostname: 'a.local');
+        await settings.setJson(SettingKeys.openHostsRestore, {
+          'v': 1,
+          'hosts': [
+            {'id': hostA.id, 'identity': openHostRestoreIdentity(hostA)},
+          ],
+        });
+
+        final failingSettings = _FailingDeleteSettingsService(db)
+          ..failOpenHostsDelete = true;
+        final run = createHarness(settingsOverride: failingSettings);
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+
+        expect(run.sessions.connectCalls, isEmpty);
+      },
+    );
   });
 }

@@ -8267,6 +8267,7 @@ final class ActiveSessionConnectedEvent extends ActiveSessionLifecycleEvent {
     required this.connectionId,
     required this.isDemo,
     this.hostIdentity,
+    this.forwardingHeld = false,
   });
 
   /// Connected host ID.
@@ -8280,6 +8281,20 @@ final class ActiveSessionConnectedEvent extends ActiveSessionLifecycleEvent {
 
   /// Identity digest of the host row used to establish this connection.
   final String? hostIdentity;
+
+  /// Whether automatic port forwarding is currently held awaiting approval on
+  /// this connection (link or share handoff).
+  final bool forwardingHeld;
+}
+
+/// An automatic port-forwarding approval hold was released for [hostId].
+final class ActiveSessionForwardingHoldReleasedEvent
+    extends ActiveSessionLifecycleEvent {
+  /// Creates an [ActiveSessionForwardingHoldReleasedEvent].
+  const ActiveSessionForwardingHoldReleasedEvent({required this.hostId});
+
+  /// Target host ID.
+  final int hostId;
 }
 
 /// A session was removed from [ActiveSessionsNotifier].
@@ -8642,6 +8657,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           connectionId: connectionId,
           isDemo: session != null && isAppReviewDemoSession(session),
           hostIdentity: session?.connectedHostIdentity,
+          forwardingHeld: isForwardingHeldForConnection(hostId, connectionId),
         ),
       );
       if (session != null) {
@@ -9145,7 +9161,12 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
 
   /// Ends a host-wide link hold. Share holds require the exact connection.
   Future<void> releaseAutomaticForwardingHold(int hostId) {
-    _automaticForwardHeldHostIds.remove(hostId);
+    final removed = _automaticForwardHeldHostIds.remove(hostId);
+    if (removed) {
+      _emitLifecycleEvent(
+        ActiveSessionForwardingHoldReleasedEvent(hostId: hostId),
+      );
+    }
     return reconfigureAutomaticPortForwardingForHost(hostId);
   }
 
@@ -9156,6 +9177,9 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       return Future<void>.value();
     }
     if (_forwardingHolds.remove(connectionId) != null) {
+      _emitLifecycleEvent(
+        ActiveSessionForwardingHoldReleasedEvent(hostId: hostId),
+      );
       return reconfigureAutomaticPortForwardingForHost(hostId);
     }
     return releaseAutomaticForwardingHold(hostId);
