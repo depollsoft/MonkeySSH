@@ -366,6 +366,61 @@ void registerAcpToolPresentationMapperTests() {
     });
 
     test(
+      'maps view_image and capitalized Path inputs to AcpReadToolPresentation',
+      () {
+        final viewImage = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'view-img-1',
+            order: 0,
+            name: 'view_image',
+            toolKind: AcpToolKind.other,
+            status: AcpToolStatus.completed,
+            rawInput: const {'image_path': '/tmp/screenshot.png'},
+          ),
+        );
+        expect(viewImage.subject, '/tmp/screenshot.png');
+        expect(viewImage.presentation, isA<p.AcpReadToolPresentation>());
+        expect(
+          (viewImage.presentation! as p.AcpReadToolPresentation).filePath,
+          '/tmp/screenshot.png',
+        );
+
+        final capitalizedPath = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'read-cap-path',
+            order: 1,
+            name: 'read_file',
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            rawInput: const {'Path': '/tmp/diagram.png'},
+          ),
+        );
+        expect(capitalizedPath.subject, '/tmp/diagram.png');
+        expect(capitalizedPath.presentation, isA<p.AcpReadToolPresentation>());
+        expect(
+          (capitalizedPath.presentation! as p.AcpReadToolPresentation).filePath,
+          '/tmp/diagram.png',
+        );
+
+        final titleOnly = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'view-title-only',
+            order: 2,
+            title: 'View Image /tmp/title-only.png',
+            toolKind: AcpToolKind.other,
+            status: AcpToolStatus.completed,
+            locations: const [AcpToolLocation(path: '/tmp/title-only.png')],
+          ),
+        );
+        expect(titleOnly.presentation, isA<p.AcpReadToolPresentation>());
+        expect(
+          (titleOnly.presentation! as p.AcpReadToolPresentation).filePath,
+          '/tmp/title-only.png',
+        );
+      },
+    );
+
+    test(
       'maps AcpSearchToolPresentation from grep lines and structured matches',
       () {
         final grepCall = _mapOne(

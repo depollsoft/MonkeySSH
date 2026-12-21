@@ -93,6 +93,8 @@ const _pathKeys = <String>{
   'file_path',
   'filepath',
   'path',
+  'image_path',
+  'imagepath',
   'abs_path',
   'notebook_path',
   'target_file',
@@ -132,14 +134,40 @@ const _writeToolNames = <String>{
   'write_to_file',
 };
 
+const _imageViewToolNames = <String>{
+  'view_image',
+  'viewimage',
+  'read_image',
+  'readimage',
+  'view_local_image',
+};
+
 const _readToolNames = <String>{
   'read',
   'read_file',
   'view',
   'view_file',
+  ..._imageViewToolNames,
   'read_text_file',
   'cat',
 };
+
+/// Whether [title] explicitly identifies an image-viewing tool call.
+bool isExplicitAcpImageViewTitle(String? title) {
+  final normalized = title?.trim().toLowerCase();
+  if (normalized == null || normalized.isEmpty) return false;
+  return normalized == 'view image' || normalized.startsWith('view image ');
+}
+
+/// Whether [entry] (with resolved [toolName]) explicitly represents an
+/// image-viewing tool call.
+bool isExplicitAcpImageViewTool(d.AcpToolCallEntry entry, String? toolName) {
+  final normalized = toolName?.trim().toLowerCase();
+  if (normalized != null && _imageViewToolNames.contains(normalized)) {
+    return true;
+  }
+  return isExplicitAcpImageViewTitle(entry.title);
+}
 
 const _searchToolNames = <String>{
   'grep',
@@ -252,6 +280,9 @@ String? _subjectFromInput(
     'file_path',
     'filePath',
     'path',
+    'Path',
+    'image_path',
+    'imagePath',
     'abs_path',
     'notebook_path',
     'target_file',
@@ -977,7 +1008,9 @@ AcpToolPresentation? buildAcpToolPresentation({
   }
 
   // 4. File read / view tools.
-  if (kind == AcpToolKind.read || _readToolNames.contains(normalizedName)) {
+  if (kind == AcpToolKind.read ||
+      _readToolNames.contains(normalizedName) ||
+      isExplicitAcpImageViewTitle(entry.title)) {
     return _buildReadPresentation(
       inputMap: inputMap,
       outputMap: outputMap,
@@ -1196,6 +1229,9 @@ AcpReadToolPresentation _buildReadPresentation({
         'file_path',
         'filePath',
         'path',
+        'Path',
+        'image_path',
+        'imagePath',
         'abs_path',
         'target_file',
         'filename',

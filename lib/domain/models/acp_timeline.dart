@@ -272,6 +272,178 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   );
 }
 
+/// Raster image file extensions recognized for tool `resource_link` previews.
+const _toolImageResourceExtensions = <String>{
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+};
+
+final _toolImageSchemePattern = RegExp('^[A-Za-z][A-Za-z0-9+.-]*:');
+final _toolImageWindowsDrivePattern = RegExp(r'^[A-Za-z]:[/\\]');
+
+bool _looksLikeToolImageResourceLink({required String uri, String? mimeType}) {
+  final normalizedMime = mimeType?.split(';').first.trim().toLowerCase();
+  if (normalizedMime != null && normalizedMime.isNotEmpty) {
+    if (!normalizedMime.startsWith('image/') ||
+        normalizedMime == 'image/svg+xml') {
+      return false;
+    }
+  }
+  var path = uri.trim();
+  if (path.isEmpty || path.startsWith('//') || path.startsWith(r'\\')) {
+    return false;
+  }
+  if (path.length >= 5 && path.substring(0, 5).toLowerCase() == 'file:') {
+    final parsed = Uri.tryParse(path);
+    if (parsed == null || parsed.scheme.toLowerCase() != 'file') {
+      return false;
+    }
+    if (parsed.host.isNotEmpty && parsed.host.toLowerCase() != 'localhost') {
+      return false;
+    }
+    try {
+      path = Uri.decodeComponent(parsed.path);
+    } on FormatException {
+      return false;
+    }
+    if (!path.startsWith('/') || path.startsWith('//') || path == '/') {
+      return false;
+    }
+  } else if (!path.startsWith('/') &&
+      !_toolImageWindowsDrivePattern.hasMatch(path) &&
+      (_toolImageSchemePattern.hasMatch(path) ||
+          path == '~' ||
+          path.startsWith('~/') ||
+          path.startsWith(r'~\'))) {
+    return false;
+  }
+  if (normalizedMime != null && normalizedMime.isNotEmpty) {
+    return true;
+  }
+  final lastSlash = math.max(path.lastIndexOf('/'), path.lastIndexOf(r'\'));
+  final lastDot = path.lastIndexOf('.');
+  if (lastDot <= lastSlash) return false;
+  return _toolImageResourceExtensions.contains(
+    path.substring(lastDot).toLowerCase(),
+  );
+}
+
+typedef _AcpToolImageState = ({int embedded, int links, bool restricted});
+
+const _AcpToolImageState _emptyToolImageState = (
+  embedded: 0,
+  links: 0,
+  restricted: false,
+);
+
+int _clampToolImageCount(int count) => count > 2 ? 2 : count;
+
+_AcpToolImageState _toolImageStateFromResults(
+  AcpToolImageResults results,
+) => switch (results) {
+  AcpToolImageResults.none => _emptyToolImageState,
+  AcpToolImageResults.single => (embedded: 1, links: 0, restricted: false),
+  AcpToolImageResults.multiple => (embedded: 2, links: 0, restricted: false),
+  AcpToolImageResults.restricted => (embedded: 0, links: 0, restricted: true),
+};
+
+_AcpToolImageState _appendToolImageState(
+  _AcpToolImageState current,
+  AcpToolContent item,
+) {
+  if (current.restricted) return current;
+  if (item case AcpToolContentBlock(
+    content: AcpImageContent(:final annotations),
+  )) {
+    final audience = annotations?.audience;
+    if (audience != null && audience.isNotEmpty && !audience.contains('user')) {
+      return (embedded: 0, links: 0, restricted: true);
+    }
+    return (
+      embedded: _clampToolImageCount(current.embedded + 1),
+      links: current.links,
+      restricted: false,
+    );
+  }
+  if (item case AcpToolContentBlock(
+    content: AcpResourceLinkContent(
+      :final uri,
+      :final mimeType,
+      :final annotations,
+    ),
+  )) {
+    final audience = annotations?.audience;
+    if (audience != null && audience.isNotEmpty && !audience.contains('user')) {
+      return (embedded: 0, links: 0, restricted: true);
+    }
+    if (_looksLikeToolImageResourceLink(uri: uri, mimeType: mimeType)) {
+      return (
+        embedded: current.embedded,
+        links: _clampToolImageCount(current.links + 1),
+        restricted: false,
+      );
+    }
+  }
+  return current;
+}
+
+bool _rawOutputHasRestrictedMedia(Object? rawOutput) {
+  const maxNodes = 256;
+  var visited = 0;
+  bool visit(Object? value, int depth) {
+    if (visited++ >= maxNodes || value == null || depth > 6) return false;
+    if (value is Map) {
+      final rawType = value['type'];
+      if (rawType is String) {
+        final lower = rawType.toLowerCase();
+        if (lower == 'image' || lower == 'resource_link') {
+          if (value['annotations'] case {'audience': final List audience}
+              when audience.isNotEmpty && !audience.contains('user')) {
+            return true;
+          }
+          return false;
+        }
+      }
+      for (final entry in value.entries) {
+        if (visited >= maxNodes) return false;
+        if (visit(entry.value, depth + 1)) return true;
+      }
+      return false;
+    }
+    if (value is Iterable) {
+      for (final child in value) {
+        if (visited >= maxNodes) return false;
+        if (visit(child, depth + 1)) return true;
+      }
+    }
+    return false;
+  }
+
+  return visit(rawOutput, 0);
+}
+
+_AcpToolImageState _toolImageStateFromContent(List<AcpToolContent> content) {
+  var state = _emptyToolImageState;
+  for (final item in content) {
+    state = _appendToolImageState(state, item);
+  }
+  return state;
+}
+
+AcpToolImageResults _toolImageResultsFromState(_AcpToolImageState state) {
+  if (state.restricted) return AcpToolImageResults.restricted;
+  final count = math.max(state.embedded, state.links);
+  return switch (count) {
+    0 => AcpToolImageResults.none,
+    1 => AcpToolImageResults.single,
+    _ => AcpToolImageResults.multiple,
+  };
+}
+
 /// Image results reported in typed tool content, before history drops bytes.
 enum AcpToolImageResults {
   /// No image was reported in typed content.
@@ -284,36 +456,7 @@ enum AcpToolImageResults {
   multiple,
 
   /// At least one image excludes the user. Raw duplicates have no reliable audience.
-  restricted;
-
-  AcpToolImageResults _append(AcpToolContent item) {
-    if (this == restricted) return restricted;
-    final added = _from(<AcpToolContent>[item]);
-    return switch (added) {
-      none => this,
-      restricted => restricted,
-      single => this == none ? single : multiple,
-      multiple => multiple,
-    };
-  }
-
-  static AcpToolImageResults _from(List<AcpToolContent> content) {
-    var result = none;
-    for (final item in content) {
-      if (item case AcpToolContentBlock(
-        content: AcpImageContent(:final annotations),
-      )) {
-        final audience = annotations?.audience;
-        if (audience != null &&
-            audience.isNotEmpty &&
-            !audience.contains('user')) {
-          return restricted;
-        }
-        result = result == none ? single : multiple;
-      }
-    }
-    return result;
-  }
+  restricted,
 }
 
 /// A single tool call assembled by merging its initial `tool_call` update with
@@ -321,16 +464,76 @@ enum AcpToolImageResults {
 @immutable
 final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Creates a tool-call entry.
-  AcpToolCallEntry({
+  factory AcpToolCallEntry({
+    required String toolCallId,
+    required int order,
+    String? title,
+    String? name,
+    String? reason,
+    AcpToolKind? toolKind,
+    AcpToolStatus? status,
+    List<AcpToolContent> content = const <AcpToolContent>[],
+    AcpToolImageResults? imageResults,
+    List<AcpToolLocation> locations = const <AcpToolLocation>[],
+    Object? rawInput,
+    Object? rawOutput,
+    bool canCancel = false,
+    String? parentToolCallId,
+    bool isSubagent = false,
+    AcpJsonMap meta = const <String, Object?>{},
+    List<McpUiAttachment> mcpUiAttachments = const <McpUiAttachment>[],
+    DateTime? startedAt,
+    DateTime? updatedAt,
+    DateTime? completedAt,
+    int streamUpdateCount = 0,
+    String? streamedTerminalOutput,
+    bool streamedTerminalOutputTruncated = false,
+    String? streamedTerminalId,
+    String? streamedTerminalCwd,
+    int? streamedTerminalExitCode,
+    String? streamedTerminalSignal,
+  }) => AcpToolCallEntry._(
+    toolCallId: toolCallId,
+    order: order,
+    title: title,
+    name: name,
+    reason: reason,
+    toolKind: toolKind,
+    status: status,
+    content: content,
+    imageState: imageResults == null
+        ? _toolImageStateFromContent(content)
+        : _toolImageStateFromResults(imageResults),
+    locations: locations,
+    rawInput: rawInput,
+    rawOutput: rawOutput,
+    canCancel: canCancel,
+    parentToolCallId: parentToolCallId,
+    isSubagent: isSubagent,
+    meta: meta,
+    mcpUiAttachments: mcpUiAttachments,
+    startedAt: startedAt,
+    updatedAt: updatedAt,
+    completedAt: completedAt,
+    streamUpdateCount: streamUpdateCount,
+    streamedTerminalOutput: streamedTerminalOutput,
+    streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
+    streamedTerminalId: streamedTerminalId,
+    streamedTerminalCwd: streamedTerminalCwd,
+    streamedTerminalExitCode: streamedTerminalExitCode,
+    streamedTerminalSignal: streamedTerminalSignal,
+  );
+
+  AcpToolCallEntry._({
     required this.toolCallId,
     required this.order,
+    required _AcpToolImageState imageState,
     this.title,
     this.name,
     this.reason,
     this.toolKind,
     this.status,
     List<AcpToolContent> content = const <AcpToolContent>[],
-    AcpToolImageResults? imageResults,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     this.rawInput,
     this.rawOutput,
@@ -350,7 +553,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.streamedTerminalExitCode,
     this.streamedTerminalSignal,
   }) : content = List<AcpToolContent>.unmodifiable(content),
-       imageResults = imageResults ?? AcpToolImageResults._from(content),
+       _imageState = imageState,
        locations = List<AcpToolLocation>.unmodifiable(locations),
        meta = meta.isEmpty
            ? const <String, Object?>{}
@@ -381,8 +584,11 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Latest known content payloads.
   final List<AcpToolContent> content;
 
+  final _AcpToolImageState _imageState;
+
   /// Count and visibility of image results, retained even when [content] is trimmed.
-  final AcpToolImageResults imageResults;
+  AcpToolImageResults get imageResults =>
+      _toolImageResultsFromState(_imageState);
 
   /// Latest known associated file locations.
   final List<AcpToolLocation> locations;
@@ -557,7 +763,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       ),
       isCancelled: isCancelled,
     );
-    final mergedEntry = AcpToolCallEntry(
+    final mergedEntry = AcpToolCallEntry._(
       toolCallId: toolCallId,
       order: order,
       title: nextTitle,
@@ -567,7 +773,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       status: nextStatus,
       content: nextContent,
       locations: nextLocations,
-      imageResults: update.content == null ? imageResults : null,
+      imageState: update.content == null
+          ? _imageState
+          : _toolImageStateFromContent(nextContent),
       rawInput: nextRawInput,
       rawOutput: nextRawOutput,
       canCancel: update.hasCapabilities ? update.canCancel : canCancel,
@@ -599,7 +807,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   AcpToolCallEntry appendToolContent(
     AcpToolContent item, {
     DateTime? timestamp,
-  }) => AcpToolCallEntry(
+  }) => AcpToolCallEntry._(
     toolCallId: toolCallId,
     order: order,
     title: title,
@@ -608,7 +816,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     toolKind: toolKind,
     status: status,
     content: [...content, item],
-    imageResults: imageResults._append(item),
+    imageState: _appendToolImageState(_imageState, item),
     locations: locations,
     rawInput: rawInput,
     rawOutput: rawOutput,
@@ -631,7 +839,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
 
   /// Returns a copy synced with an ACP v2 agent-owned display terminal state.
   AcpToolCallEntry withDisplayTerminal(AcpDisplayTerminal terminal) =>
-      AcpToolCallEntry(
+      AcpToolCallEntry._(
         toolCallId: toolCallId,
         order: order,
         title: title,
@@ -641,7 +849,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         status: status,
         content: content,
         locations: locations,
-        imageResults: imageResults,
+        imageState: _imageState,
         rawInput: rawInput,
         rawOutput: rawOutput,
         canCancel: canCancel,
@@ -672,7 +880,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     AcpToolStatus? status,
     Object? rawInput,
     Object? rawOutput,
-  }) => AcpToolCallEntry(
+  }) => AcpToolCallEntry._(
     toolCallId: toolCallId,
     order: order,
     title: title,
@@ -682,7 +890,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     status: status ?? this.status,
     content: content,
     locations: locations,
-    imageResults: imageResults,
+    imageState: _imageState,
     rawInput: rawInput ?? this.rawInput,
     rawOutput: rawOutput ?? this.rawOutput,
     canCancel: canCancel,
@@ -3130,7 +3338,7 @@ class AcpTimelineBuilder {
 
   AcpToolCallEntry _newToolCall(String id, int order) {
     final defaults = _toolCallDefaults[id];
-    return AcpToolCallEntry(
+    return AcpToolCallEntry._(
       toolCallId: id,
       order: order,
       title: defaults?.title,
@@ -3139,7 +3347,7 @@ class AcpTimelineBuilder {
       toolKind: defaults?.toolKind,
       status: defaults?.status,
       content: defaults?.content ?? const [],
-      imageResults: defaults?.imageResults,
+      imageState: defaults?._imageState ?? _emptyToolImageState,
       locations: defaults?.locations ?? const [],
       rawInput: defaults?.rawInput,
       rawOutput: defaults?.rawOutput,
@@ -4518,13 +4726,19 @@ class AcpTimelineBuilder {
       remaining = math.max(0, remaining - used);
     }
 
+    final boundedImageState =
+        !entry._imageState.restricted &&
+            _rawOutputHasRestrictedMedia(entry.rawOutput)
+        ? (embedded: 0, links: 0, restricted: true)
+        : entry._imageState;
+
     var rawOutput = entry.rawOutput;
     if (rawOutput != null) {
       final share = remaining + 4;
       rawOutput = _boundStructuredToolPayload(rawOutput, share, keepTail: true);
     }
 
-    return AcpToolCallEntry(
+    return AcpToolCallEntry._(
       toolCallId: entry.toolCallId,
       order: entry.order,
       title: title,
@@ -4532,7 +4746,7 @@ class AcpTimelineBuilder {
       reason: reason,
       toolKind: entry.toolKind,
       status: entry.status,
-      imageResults: entry.imageResults,
+      imageState: boundedImageState,
       content: [
         for (var i = 0; i < entry.content.length; i++)
           if (keptContent.contains(i)) entry.content[i],
@@ -5107,8 +5321,14 @@ Object? _boundStructuredToolPayload(
   }
   if (payload is Map) {
     if (payload
-        case {'type': 'image', 'annotations': {'audience': final List audience}}
-        when audience.isNotEmpty && !audience.contains('user')) {
+        case {
+          'type': final String rawType,
+          'annotations': {'audience': final List audience},
+        }
+        when (rawType.toLowerCase() == 'image' ||
+                rawType.toLowerCase() == 'resource_link') &&
+            audience.isNotEmpty &&
+            !audience.contains('user')) {
       // Do not trim away the audience but keep the image or its URI.
       return const {'_truncated': true};
     }

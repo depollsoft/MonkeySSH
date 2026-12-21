@@ -2029,6 +2029,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (uri.startsWith('file:')) {
       final parsed = Uri.tryParse(uri);
       if (parsed == null) return null;
+      if (parsed.host.isNotEmpty && parsed.host.toLowerCase() != 'localhost') {
+        return null;
+      }
       final String path;
       try {
         path = Uri.decodeComponent(parsed.path);
