@@ -208,10 +208,11 @@ func validA2uiURI(uri string) bool {
 }
 
 type a2uiMeta struct {
-	ResourceURI json.RawMessage `json:"resourceUri"`
-	MimeType    string          `json:"mimeType"`
-	Messages    json.RawMessage `json:"messages"`
-	Visibility  json.RawMessage `json:"visibility"`
+	StructuredContentSurfaceID string          `json:"structuredContentSurfaceId"`
+	ResourceURI                json.RawMessage `json:"resourceUri"`
+	MimeType                   string          `json:"mimeType"`
+	Messages                   json.RawMessage `json:"messages"`
+	Visibility                 json.RawMessage `json:"visibility"`
 }
 
 func (m a2uiMeta) template() string {
@@ -236,6 +237,45 @@ func (m a2uiMeta) template() string {
 	return ""
 }
 
+// Fill the descriptor default on the view's copy only. A result may choose
+// a different surface, and unrelated metadata and numeric IDs must survive.
+func withA2uiSurfaceTarget(result json.RawMessage, target string) json.RawMessage {
+	if target == "" {
+		return result
+	}
+	var body map[string]json.RawMessage
+	if json.Unmarshal(result, &body) != nil || len(body["structuredContent"]) == 0 {
+		return result
+	}
+	meta := map[string]json.RawMessage{}
+	if raw := body["_meta"]; len(raw) > 0 && (json.Unmarshal(raw, &meta) != nil || meta == nil) {
+		return result
+	}
+	ui := map[string]json.RawMessage{}
+	if raw := meta[a2uiExtensionID]; len(raw) > 0 && (json.Unmarshal(raw, &ui) != nil || ui == nil) {
+		return result
+	}
+	if _, ok := ui["structuredContentSurfaceId"]; ok {
+		return result
+	}
+	ui["structuredContentSurfaceId"], _ = json.Marshal(target)
+	meta[a2uiExtensionID], _ = json.Marshal(ui)
+	body["_meta"], _ = json.Marshal(meta)
+	data, err := json.Marshal(body)
+	if err != nil {
+		return result
+	}
+	return data
+}
+
+type a2uiAnnotations struct {
+	Audience []string `json:"audience"`
+}
+
+func (a a2uiAnnotations) userVisible() bool {
+	return len(a.Audience) == 0 || slices.Contains(a.Audience, "user")
+}
+
 // A per-call template replaces the descriptor. An explicit empty list
 // suppresses the native view, allowing a dual-mode tool's HTML fallback.
 func a2uiResult(result json.RawMessage, template string) (string, bool) {
@@ -244,10 +284,12 @@ func a2uiResult(result json.RawMessage, template string) (string, bool) {
 		IsError    bool                       `json:"isError"`
 		ResultType string                     `json:"resultType"`
 		Content    []struct {
-			Type     string `json:"type"`
-			Resource struct {
-				URI      string `json:"uri"`
-				MimeType string `json:"mimeType"`
+			Type        string          `json:"type"`
+			Annotations a2uiAnnotations `json:"annotations"`
+			Resource    struct {
+				Annotations a2uiAnnotations `json:"annotations"`
+				URI         string          `json:"uri"`
+				MimeType    string          `json:"mimeType"`
 			} `json:"resource"`
 		} `json:"content"`
 	}
@@ -271,7 +313,7 @@ func a2uiResult(result json.RawMessage, template string) (string, bool) {
 		return "", true
 	}
 	for _, item := range body.Content {
-		if item.Type == "resource" && validA2uiURI(item.Resource.URI) {
+		if item.Type == "resource" && validA2uiURI(item.Resource.URI) && item.Annotations.userVisible() && item.Resource.Annotations.userVisible() {
 			if mt, _, err := mime.ParseMediaType(item.Resource.MimeType); err == nil && mt == a2uiMimeType {
 				return "", true
 			}

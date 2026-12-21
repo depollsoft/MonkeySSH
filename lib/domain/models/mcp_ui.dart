@@ -1497,7 +1497,11 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
   }
 
   final native = inlinePayloads
-      .where((e) => e.payload.kind == McpUiResourceKind.a2ui)
+      .where(
+        (e) =>
+            e.payload.kind == McpUiResourceKind.a2ui &&
+            _visibleAudience(e.audience),
+      )
       .firstOrNull;
   if (native != null || _hasA2uiMessages(toolResult)) {
     return [
@@ -1590,6 +1594,9 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromContentBlocks(
   return List<McpUiAttachment>.unmodifiable(attachments);
 }
 
+bool _visibleAudience(List<String>? audience) =>
+    audience == null || audience.isEmpty || audience.contains('user');
+
 bool _hasA2uiMessages(AcpJsonMap? result) {
   if (result == null) return false;
   final meta = AcpJson.objectField(AcpJson.meta(result), kA2uiExtensionId);
@@ -1600,7 +1607,7 @@ bool _hasA2uiMessages(AcpJsonMap? result) {
 /// Visible inline updates in wire order. Keep model-only data out of the view.
 Iterable<String> a2uiInlineUpdates(AcpJsonMap? result) sync* {
   for (final item in _extractInlineResourcesFromRawOutput(result)) {
-    if (item.audience != null && !item.audience!.contains('user')) continue;
+    if (!_visibleAudience(item.audience)) continue;
     if (item.payload.a2uiJson case final String text) yield text;
   }
 }
@@ -1609,29 +1616,30 @@ Iterable<String> a2uiInlineUpdates(AcpJsonMap? result) sync* {
 /// MCP UI resource carried in [McpUiToolEvent.result].
 McpUiAttachment? attachmentFromMcpUiToolEvent(McpUiToolEvent event) {
   final inlineResources = _extractInlineResourcesFromRawOutput(event.result);
-  final native = inlineResources
+  final visible = inlineResources.where((e) => _visibleAudience(e.audience));
+  final native = visible
       .where((e) => e.payload.kind == McpUiResourceKind.a2ui)
       .firstOrNull;
-  // A template may come with model-only update blocks. They are excluded
-  // from a2uiInlineUpdates and must not re-enter via the inline fallback.
-  final inlineEntry = isA2uiUri(event.resourceUri ?? '')
-      ? inlineResources
-            .where(
-              (e) =>
-                  e.payload.uri == event.resourceUri &&
-                  (e.audience == null || e.audience!.contains('user')),
-            )
-            .firstOrNull
-      : event.resourceUri == null
-      ? native ?? inlineResources.firstOrNull
-      : inlineResources
-            .where((e) => e.payload.kind != McpUiResourceKind.a2ui)
-            .firstOrNull;
+  final hasMessages = _hasA2uiMessages(event.result);
+
+  // A message-only view has its own audience. Never borrow an unrelated
+  // block's payload or visibility. Retain a sole hidden attachment so the
+  // timeline can filter it and suppress its raw resource text as usual.
+  final inlineEntry = switch (event.resourceUri) {
+    null when native != null || hasMessages => native,
+    null => visible.firstOrNull ?? inlineResources.firstOrNull,
+    final uri when isA2uiUri(uri) =>
+      visible.where((e) => e.payload.uri == uri).firstOrNull,
+    _ =>
+      visible
+          .where((e) => e.payload.kind != McpUiResourceKind.a2ui)
+          .firstOrNull,
+  };
   final inlineResource = inlineEntry?.payload;
   final resourceUri =
       event.resourceUri ??
-      native?.payload.uri ??
-      (_hasA2uiMessages(event.result) ? 'a2ui:messages' : inlineResource?.uri);
+      inlineResource?.uri ??
+      (hasMessages ? 'a2ui:messages' : null);
   if (resourceUri == null || resourceUri.isEmpty) return null;
   return McpUiAttachment(
     id: event.eventId,

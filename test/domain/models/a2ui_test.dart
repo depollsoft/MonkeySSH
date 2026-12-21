@@ -29,6 +29,172 @@ Map<String, Object?> _update(Object? value) => {
 };
 
 void main() {
+  test('nonfinite numbers in decoded metadata produce a format error', () {
+    expect(
+      () => A2uiDocument().apply(
+        result: {
+          '_meta': {
+            kA2uiExtensionId: {
+              'messages': [_create, _update(double.infinity)],
+            },
+          },
+        },
+      ),
+      throwsFormatException,
+    );
+  });
+
+  test(
+    'per-call data takes precedence over both kinds of template default',
+    () {
+      final template = jsonEncode([
+        {
+          'version': '1.0',
+          'createSurface': {
+            ..._create['createSurface']! as Map,
+            'dataModel': {'name': 'initial'},
+          },
+        },
+        {
+          'version': '1.0',
+          'updateDataModel': {
+            'surfaceId': 'item',
+            'value': {'name': 'placeholder'},
+          },
+        },
+      ]);
+      for (final explicit in [false, true]) {
+        final document = A2uiDocument().apply(
+          templates: [template],
+          result: {
+            'structuredContent': {'name': 'structured'},
+            if (explicit)
+              '_meta': {
+                kA2uiExtensionId: {
+                  'messages': [
+                    {
+                      'version': '1.0',
+                      'updateDataModel': {
+                        'surfaceId': 'item',
+                        'path': '/name',
+                        'value': 'explicit',
+                      },
+                    },
+                  ],
+                },
+              },
+          },
+        );
+        expect(
+          document.surfaces.single.resolve({'@path': '/name'}),
+          explicit ? 'explicit' : 'structured',
+        );
+      }
+    },
+  );
+
+  test(
+    'action replies bind only to an explicitly identified existing surface',
+    () {
+      final original = A2uiDocument().apply(
+        inline: jsonEncode([
+          _create,
+          {
+            'version': '1.0',
+            'createSurface': {
+              ..._create['createSurface']! as Map,
+              'surfaceId': 'other',
+            },
+          },
+        ]),
+      );
+      final next = original.apply(
+        result: const {
+          'structuredContent': {'name': 'updated'},
+          '_meta': {
+            kA2uiExtensionId: {'structuredContentSurfaceId': 'other'},
+          },
+        },
+      );
+      expect(next.surfaces.map((s) => s.resolve({'@path': '/name'})), [
+        null,
+        'updated',
+      ]);
+      expect(original.surfaces.last.resolve({'@path': '/name'}), isNull);
+    },
+  );
+
+  test(
+    'hidden native blocks cannot suppress user layouts, HTML or metadata',
+    () {
+      for (final fallback in ['native', 'html', 'messages']) {
+        final result = <String, Object?>{
+          'content': [
+            {
+              'type': 'resource',
+              'annotations': {
+                'audience': ['assistant'],
+              },
+              'resource': {
+                'uri': 'a2ui://private',
+                'mimeType': kA2uiMimeType,
+                'text': '[]',
+              },
+            },
+            if (fallback == 'native')
+              {
+                'type': 'resource',
+                'resource': {
+                  'uri': 'a2ui://visible',
+                  'mimeType': kA2uiMimeType,
+                  'text': jsonEncode([_create]),
+                },
+              },
+            if (fallback == 'html')
+              {
+                'type': 'resource',
+                'resource': {
+                  'uri': 'ui://visible',
+                  'mimeType': kMcpUiHtmlMimeType,
+                  'text': '<html/>',
+                },
+              },
+          ],
+          if (fallback == 'messages')
+            '_meta': {
+              kA2uiExtensionId: {
+                'messages': [_create],
+              },
+            },
+        };
+        final acp = extractMcpUiAttachmentsFromToolCall(
+          toolCallId: 'tc',
+          rawOutput: result,
+        );
+        final proxy = attachmentFromMcpUiToolEvent(
+          McpUiToolEvent(
+            eventId: 'event',
+            serverId: 'server',
+            serverName: 'Reports',
+            toolName: 'build',
+            phase: McpUiToolEventPhase.result,
+            result: result,
+          ),
+        )!;
+        final expected = switch (fallback) {
+          'native' => 'a2ui://visible',
+          'html' => 'ui://visible',
+          _ => 'a2ui:messages',
+        };
+        expect(acp.where((a) => a.isVisibleToUser).map((a) => a.resourceUri), [
+          expected,
+        ]);
+        expect(proxy.isVisibleToUser, isTrue);
+        expect(proxy.resourceUri, expected);
+        if (fallback == 'messages') expect(proxy.inlineResource, isNull);
+      }
+    },
+  );
   test('orders metadata and visible inline updates after the template', () {
     final doc = A2uiDocument().apply(
       templates: [

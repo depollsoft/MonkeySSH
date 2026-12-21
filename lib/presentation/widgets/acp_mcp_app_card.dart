@@ -42,6 +42,7 @@ class AcpMcpAppCard extends StatefulWidget {
     required this.attachment,
     this.toolStatus,
     this.actions,
+    this.toolTitle,
     super.key,
   });
 
@@ -54,6 +55,9 @@ class AcpMcpAppCard extends StatefulWidget {
 
   /// Optional explicit action overrides; falls back to [AcpMcpAppActions.maybeOf].
   final AcpMcpAppActionsData? actions;
+
+  /// The enclosing tool title when this attachment already has a frame.
+  final String? toolTitle;
 
   @override
   State<AcpMcpAppCard> createState() => _AcpMcpAppCardState();
@@ -323,6 +327,7 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
         attachment: attachment,
         actions: _actions,
         provenance: provenance,
+        toolTitle: widget.toolTitle,
       );
     }
     final badgeLabel = attachment.isLegacyUiResource ? 'MCP UI' : 'MCP App';

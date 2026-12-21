@@ -971,6 +971,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
                       'tool-mcp-app-${call.mcpUiAttachments[index].id}',
                     ),
                     attachment: call.mcpUiAttachments[index],
+                    toolTitle: call.title,
                   ),
                 ],
               ],

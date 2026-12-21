@@ -20,9 +20,15 @@ String _id(Object? value) =>
     : _invalid();
 
 void _checkSize(Object? data) {
-  // A JSON number with an excessive exponent can decode to infinity.
-  // Reject it before encoding the retained state.
-  final text = jsonEncode(data);
+  // Metadata and structured results arrive decoded. A large exponent can
+  // produce infinity even when the source was syntactically valid JSON.
+  final String text;
+  try {
+    text = jsonEncode(data);
+  } on Object catch (error) {
+    if (error is! JsonUnsupportedObjectError) rethrow;
+    _invalid();
+  }
   if (text.length > _maxBytes || utf8.encode(text).length > _maxBytes) {
     _invalid();
   }
@@ -166,6 +172,12 @@ final class A2uiDocument {
     for (final template in templates) {
       parse(template);
     }
+    // Only updates in this call outrank its structured data. A template's
+    // own values are placeholders, including those set via updateDataModel.
+    final implicitTarget = templates.isNotEmpty && next._surfaces.length == 1
+        ? next._surfaces.keys.single
+        : null;
+    explicit.clear();
     final meta = result == null
         ? null
         : AcpJson.objectField(AcpJson.meta(result), kA2uiExtensionId);
@@ -185,13 +197,8 @@ final class A2uiDocument {
     }
     if (!hasInline && inline != null) parse(inline);
     final structured = AcpJson.object(result?['structuredContent']);
-    final target =
-        meta?['structuredContentSurfaceId'] ??
-        (next._surfaces.length == 1 ? next._surfaces.keys.single : null);
-    if (structured != null &&
-        target != null &&
-        !explicit.contains(target) &&
-        templates.isNotEmpty) {
+    final target = meta?['structuredContentSurfaceId'] ?? implicitTarget;
+    if (structured != null && target is String && !explicit.contains(target)) {
       next._surfaces[target]?._model = structured;
     }
     for (final surface in next.surfaces) {
@@ -268,6 +275,11 @@ final class A2uiSurface {
             'CheckBox' ||
             'ChoicePicker' ||
             'Slider':
+          if (node['component'] == 'Slider' &&
+              node.containsKey('steps') &&
+              (AcpJson.integer(node, 'steps') ?? 0) <= 0) {
+            _invalid();
+          }
           if (node['component'] == 'TextField' &&
               !const {
                 null,

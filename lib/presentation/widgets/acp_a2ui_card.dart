@@ -5,7 +5,10 @@ import '../../app/theme.dart';
 import '../../domain/models/a2ui.dart';
 import '../../domain/models/acp_json.dart';
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
+import 'acp_chat_typography.dart';
 import 'acp_mcp_app_actions.dart';
+import 'acp_tool_chrome.dart';
 
 /// Native, per-tool A2UI view. Loading a remote template requires a tap.
 /// The remote layout has no access to navigation, the WebView or the network.
@@ -15,6 +18,7 @@ class AcpA2uiCard extends StatefulWidget {
     required this.attachment,
     required this.actions,
     required this.provenance,
+    required this.toolTitle,
     super.key,
   });
 
@@ -27,6 +31,9 @@ class AcpA2uiCard extends StatefulWidget {
   /// Human-readable server name outside the provider's layout.
   final String provenance;
 
+  /// A tool row already provides the outer frame and title.
+  final String? toolTitle;
+
   @override
   State<AcpA2uiCard> createState() => _AcpA2uiCardState();
 }
@@ -34,6 +41,7 @@ class AcpA2uiCard extends StatefulWidget {
 class _AcpA2uiCardState extends State<AcpA2uiCard> {
   A2uiDocument? _document;
   var _busy = false;
+  var _confirming = false;
   var _expanded = true;
   var _generation = 0;
   String? _error;
@@ -67,6 +75,7 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
   void _reset() {
     _generation++;
     _busy = false;
+    _confirming = false;
     _error = null;
     _response = null;
     _document = null;
@@ -76,7 +85,7 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
       _document = _parse();
       if (_document!.surfaces.isEmpty) throw const FormatException();
     } on FormatException {
-      _error = 'This view uses an unsupported layout or contains invalid data.';
+      _error = 'This view has an unsupported layout or invalid data.';
     }
   }
 
@@ -118,30 +127,40 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
   Future<void> _submit(A2uiSurface surface, String id) async {
     final attachment = widget.attachment;
     final server = attachment.serverId;
-    if (_busy || server == null || widget.actions?.callTool == null) return;
+    if (_busy ||
+        _confirming ||
+        server == null ||
+        widget.actions?.callTool == null) {
+      return;
+    }
     final generation = _generation;
-    setState(() {
-      _busy = true;
-      _error = null;
-      _response = null;
-    });
+    // Approval is local. Keep the form steady while the dialog is open.
+    _confirming = true;
+    var receivedReply = false;
     try {
       final args = surface.action(id);
       final confirmed = await confirmMcpUiCallTool(
         context,
         attachment: attachment,
         toolName: 'a2ui_action',
+        actionName: args['name']! as String,
         arguments: args,
       );
       if (!mounted || !confirmed || generation != _generation) return;
       final call = widget.actions?.callTool;
       if (call == null) return;
+      setState(() {
+        _busy = true;
+        _error = null;
+        _response = null;
+      });
       final result = await call(
         serverId: server,
         name: 'a2ui_action',
         arguments: args,
       );
       if (!mounted || generation != _generation) return;
+      receivedReply = result['isError'] != true;
       _document = _document!.apply(result: result);
       final content = result['content'];
       if (content is List) {
@@ -159,10 +178,17 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
       _response ??= 'Action completed.';
     } on Object {
       if (mounted && generation == _generation) {
-        _error = 'Could not complete this action. Your changes are still here.';
+        _error = receivedReply
+            ? 'The server replied, but this view could not display the result.'
+            : _busy
+            ? 'Could not confirm the result. Check the server before trying again.'
+            : 'Could not prepare this action. Check the form values.';
       }
     } finally {
-      if (mounted && generation == _generation) setState(() => _busy = false);
+      if (mounted && generation == _generation) {
+        _confirming = false;
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -178,59 +204,111 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
         widget.actions?.readResource != null;
     final canSubmit =
         attachment.canCallTools && widget.actions?.callTool != null;
-    return Material(
-      color: scheme.surface,
-      shape: RoundedRectangleBorder(
-        side: BorderSide(color: scheme.outlineVariant),
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-      ),
-      clipBehavior: Clip.antiAlias,
+    final surfaces = AcpToolSurfaces.of(context);
+    final readOnly =
+        !canSubmit && document != null && document.surfaces.isNotEmpty;
+    final source = attachment.serverName ?? widget.provenance;
+    final title = widget.toolTitle != null
+        ? 'A2UI · ${source == widget.toolTitle ? attachment.title : source}'
+        : attachment.title;
+    final body = Material(
+      type: MaterialType.transparency,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          InkWell(
-            onTap: () => setState(() => _expanded = !_expanded),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
-              child: Row(
-                children: [
-                  Icon(Icons.layers_outlined, color: scheme.primary, size: 22),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          attachment.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleSmall,
-                        ),
-                        Text(
-                          'A2UI · ${widget.provenance}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
+          if (widget.toolTitle != null)
+            Divider(height: 1, color: surfaces.divider),
+          Semantics(
+            button: true,
+            expanded: _expanded,
+            child: InkWell(
+              onTap: () => setState(() => _expanded = !_expanded),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    vertical: AcpCardMetrics.rowVerticalPadding,
+                    horizontal: widget.toolTitle != null
+                        ? FluttyTheme.spacingXs
+                        : AcpCardMetrics.inset,
                   ),
-                  Icon(
-                    _expanded ? Icons.expand_less : Icons.expand_more,
-                    size: 20,
+                  child: Row(
+                    children: [
+                      AcpCardLeading(
+                        child: Icon(
+                          Icons.layers_outlined,
+                          color: surfaces.mutedText,
+                          size: AcpCardMetrics.leadingExtent,
+                        ),
+                      ),
+                      const SizedBox(width: AcpCardMetrics.leadingGap),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: AcpChatTypography.monoStyleOf(context)
+                                  .copyWith(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: scheme.onSurface,
+                                  ),
+                            ),
+                            if (widget.toolTitle == null)
+                              Text(
+                                'A2UI · $source',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: surfaces.mutedText,
+                                ),
+                              ),
+                            if (readOnly)
+                              Text(
+                                'Read only',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: surfaces.mutedText,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        _expanded ? Icons.expand_less : Icons.expand_more,
+                        size: AcpCardMetrics.disclosureSize,
+                        color: surfaces.mutedText,
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
           if (_expanded) ...[
-            const Divider(height: 1),
-            if (_busy) const LinearProgressIndicator(),
+            if (_busy)
+              LinearProgressIndicator(
+                semanticsLabel: document == null
+                    ? 'Loading view'
+                    : 'Sending action',
+              ),
             Padding(
-              padding: const EdgeInsets.all(16),
+              padding: widget.toolTitle != null
+                  ? const EdgeInsets.fromLTRB(
+                      FluttyTheme.spacingSm,
+                      FluttyTheme.spacingXs,
+                      FluttyTheme.spacingSm,
+                      FluttyTheme.spacingSm,
+                    )
+                  : const EdgeInsets.fromLTRB(
+                      FluttyTheme.spacingMd,
+                      FluttyTheme.spacingXs,
+                      FluttyTheme.spacingMd,
+                      FluttyTheme.spacingMd,
+                    ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 spacing: 12,
@@ -248,34 +326,14 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
                           canSubmit && !_busy,
                         ),
                       ),
-                    if (!canSubmit && document.surfaces.isNotEmpty)
-                      Text(
-                        'Read only',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
                   ] else if (_linked && !canLoad)
                     const Text(
                       'Connect to the original server to load this view.',
                     ),
                   if (_error case final String message)
-                    Text(
-                      message,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: scheme.error,
-                      ),
-                    ),
-                  if (_response case final String message)
-                    Semantics(
-                      liveRegion: true,
-                      child: Text(
-                        message,
-                        maxLines: 6,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium,
-                      ),
-                    ),
+                    _status(context, message, error: true)
+                  else if (_response case final String message)
+                    _status(context, message),
                   if (canLoad && document == null && !attachment.isCancelled)
                     OutlinedButton.icon(
                       onPressed: _busy ? null : _load,
@@ -286,6 +344,42 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
               ),
             ),
           ],
+        ],
+      ),
+    );
+    return widget.toolTitle != null
+        ? body
+        : AcpCardFrame(
+            color: surfaces.header,
+            borderColor: surfaces.border,
+            child: body,
+          );
+  }
+
+  Widget _status(BuildContext context, String message, {bool error = false}) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final color = legibleColor(
+      error ? scheme.error : scheme.onSurfaceVariant,
+      background: AcpToolSurfaces.of(context).header,
+    );
+    return Semantics(
+      liveRegion: true,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            error ? Icons.error_outline : Icons.check_circle_outline,
+            size: 18,
+            color: color,
+          ),
+          const SizedBox(width: FluttyTheme.spacingSm),
+          Expanded(
+            child: Text(
+              message,
+              style: theme.textTheme.bodyMedium?.copyWith(color: color),
+            ),
+          ),
         ],
       ),
     );
@@ -333,10 +427,10 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
         return DecoratedBox(
           decoration: BoxDecoration(
             color: scheme.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
           ),
           child: Padding(
-            padding: const EdgeInsets.all(14),
+            padding: const EdgeInsets.all(12),
             child: child(node['child']),
           ),
         );
@@ -348,7 +442,8 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
         if (horizontal && children.length <= 4) {
           return LayoutBuilder(
             builder: (context, bounds) {
-              if (bounds.maxWidth < children.length * 110) {
+              final minWidth = MediaQuery.textScalerOf(context).scale(110);
+              if (bounds.maxWidth < children.length * minWidth) {
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   spacing: 10,
@@ -388,7 +483,7 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
           _ =>
             raw.startsWith('# ')
                 ? theme.textTheme.titleLarge
-                : theme.textTheme.bodyMedium,
+                : theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurface),
         };
         return Text(
           raw.startsWith('# ') ? raw.substring(2) : raw,
@@ -407,7 +502,7 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
           'warning' => Icons.warning_amber_rounded,
           'location_on' || 'locationOn' => Icons.location_on_outlined,
           _ => Icons.info_outline,
-        }, color: inButton ? null : scheme.primary);
+        }, color: inButton ? null : scheme.onSurfaceVariant);
       case 'Button':
         final onPressed = enabled && _invalidEdits.isEmpty
             ? () => _submit(surface, id)
@@ -425,7 +520,13 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
       case 'TextField':
         return TextFormField(
           key: ValueKey(id),
-          enabled: enabled && path != null,
+          readOnly: !enabled || path == null,
+          keyboardType: switch (node['variant']) {
+            'email' => TextInputType.emailAddress,
+            'tel' => TextInputType.phone,
+            'number' => TextInputType.number,
+            _ => null,
+          },
           initialValue: value is String ? value : '',
           maxLines: node['variant'] == 'longText' ? 3 : 1,
           maxLength: 4096,
@@ -435,10 +536,15 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
       case 'CheckBox':
         return CheckboxListTile(
           contentPadding: EdgeInsets.zero,
-          dense: true,
+          visualDensity: VisualDensity.standard,
           controlAffinity: ListTileControlAffinity.leading,
           value: value == true,
-          title: Text(label),
+          title: Text(
+            label,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: scheme.onSurface,
+            ),
+          ),
           onChanged: enabled && path != null ? change : null,
         );
       case 'ChoicePicker':
@@ -460,7 +566,17 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
                     in (node['options']! as List)
                         .whereType<Map<Object?, Object?>>())
                   ChoiceChip(
+                    materialTapTargetSize: MaterialTapTargetSize.padded,
                     label: Text(text(opt['label'])),
+                    labelStyle: !enabled || path == null
+                        ? theme.textTheme.labelLarge?.copyWith(
+                            color: scheme.onSurface,
+                          )
+                        : null,
+                    disabledColor: scheme.surfaceContainerHigh,
+                    checkmarkColor: !enabled || path == null
+                        ? scheme.onSurface
+                        : null,
                     selected: selection.contains(opt['value']),
                     onSelected: enabled && path != null
                         ? (selected) {
@@ -500,6 +616,9 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
               min: min,
               max: max,
               value: current,
+              divisions: AcpJson.integer(node, 'steps'),
+              semanticFormatterCallback: (v) =>
+                  '$label ${v.toStringAsFixed(1)}',
               onChanged: enabled && path != null ? change : null,
             ),
           ],

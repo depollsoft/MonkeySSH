@@ -192,6 +192,74 @@ void main() {
     FluttyTheme.debugUseSystemFonts = true;
   });
 
+  testWidgets('discrete sliders snap edits to the declared interval', (
+    tester,
+  ) async {
+    final payload = _view().copyWith(
+      toolResult: const {
+        '_meta': {
+          kA2uiExtensionId: {
+            'messages': [
+              {
+                'version': '1.0',
+                'createSurface': {
+                  'surfaceId': 'test',
+                  'catalogId': a2uiBasicCatalog,
+                  'dataModel': {'level': 0},
+                  'components': [
+                    {
+                      'id': 'root',
+                      'component': 'Slider',
+                      'label': 'Level',
+                      'min': 0,
+                      'max': 100,
+                      'steps': 5,
+                      'value': {'@path': '/level'},
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    );
+    await tester.pumpWidget(
+      _app(
+        payload,
+        AcpMcpAppActionsData(
+          callTool: ({required serverId, required name, arguments}) async => {},
+        ),
+      ),
+    );
+    final slider = find.byType(Slider);
+    expect(tester.widget<Slider>(slider).divisions, 5);
+    await tester.tapAt(tester.getCenter(slider) + const Offset(40, 0));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Slider>(slider).value, 60);
+  });
+
+  testWidgets('narrow layouts wrap choices and expose the disclosure state', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(_app(_view(), const AcpMcpAppActionsData()));
+    expect(find.text('Read only'), findsOneWidget);
+    expect(tester.widget<TextField>(find.byType(TextField)).readOnly, isTrue);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byIcon(Icons.expand_less));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
+    await tester.tap(find.byIcon(Icons.expand_more));
+    await tester.pumpAndSettle();
+    expect(find.text('Build activity'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'an MCP A2UI event binds edits and applies the approved action reply',
     (tester) async {
@@ -217,7 +285,11 @@ void main() {
       await tester.tap(find.text('Create report'));
       await tester.pump(const Duration(milliseconds: 350));
       await tester.pump(const Duration(milliseconds: 350));
-      expect(find.text('Run MCP tool?'), findsOneWidget);
+      expect(find.text('Send action?'), findsOneWidget);
+      expect(
+        find.text('build_report requests “create_report”.'),
+        findsOneWidget,
+      );
       expect(calls, isEmpty);
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
@@ -225,7 +297,7 @@ void main() {
       await tester.tap(find.text('Create report'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
-      await tester.tap(find.text('Run tool'));
+      await tester.tap(find.text('Send action'));
       await tester.pumpAndSettle();
       final args = calls.single;
       expect(args['name'], 'create_report');

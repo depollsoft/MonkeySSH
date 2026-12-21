@@ -238,3 +238,39 @@ func TestMcpUiModernHeaderEncoding(t *testing.T) {
 		}
 	}
 }
+
+func TestMcpUiA2uiDescriptorSurfaceTarget(t *testing.T) {
+	tools := newMcpUiToolCache()
+	tools.a2ui = true
+	var events []mcpUiToolEventParams
+	s := newMcpUiSessionInterceptor("one", "builds", tools, func(e mcpUiToolEventParams) { events = append(events, e) }, nil)
+	s.processAgentToServer(json.RawMessage(`{"id":1,"method":"tools/list","params":{}}`))
+	s.processServerToAgent(json.RawMessage(`{"id":1,"result":{"tools":[{"name":"build","_meta":{"org.a2ui/ui":{"resourceUri":"a2ui://report","structuredContentSurfaceId":"details"}}}]}}`))
+	for _, tc := range []struct{ meta, want string }{
+		{"", "details"},
+		{`,"_meta":{"org.a2ui/ui":{"messages":[]},"vendor/key":true}`, "details"},
+		{`,"_meta":{"org.a2ui/ui":{"structuredContentSurfaceId":"summary"}}`, "summary"},
+	} {
+		events = nil
+		s.processAgentToServer(json.RawMessage(`{"id":2,"method":"tools/call","params":{"name":"build"}}`))
+		reply := json.RawMessage(`{"id":2,"result":{"structuredContent":{"id":9007199254740993}` + tc.meta + `}}`)
+		forwarded, _ := s.processServerToAgent(reply)
+		if !bytes.Equal(reply, forwarded) || len(events) != 1 {
+			t.Fatalf("agent result changed or event missing: %s", forwarded)
+		}
+		result := events[0].Result
+		if !bytes.Contains(result, []byte(`"structuredContentSurfaceId":"`+tc.want+`"`)) || !bytes.Contains(result, []byte("9007199254740993")) {
+			t.Errorf("expected target %q, got %s", tc.want, result)
+		}
+		if bytes.Contains(reply, []byte("vendor/key")) && !bytes.Contains(result, []byte("vendor/key")) {
+			t.Error("lost other metadata")
+		}
+	}
+}
+
+func TestMcpUiHiddenNativeContentKeepsHTMLFallback(t *testing.T) {
+	result := json.RawMessage(`{"content":[{"type":"resource","annotations":{"audience":["assistant"]},"resource":{"uri":"a2ui://hidden","mimeType":"application/a2ui+json","text":"[]"}}]}`)
+	if _, native := a2uiResult(result, ""); native {
+		t.Fatal("model-only resource displaced HTML fallback")
+	}
+}

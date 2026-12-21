@@ -217,7 +217,7 @@ the approved event back to the server.
 1. Confirm the native form appears once, including on a platform without
    a WebView. Edit the branch, tap **Create report**, and cancel. No tool
    call should reach the server. The branch should keep its edited value.
-2. Submit again. Verify the server and arguments before tapping **Run tool**.
+2. Submit again. Verify the server and arguments before tapping **Send action**.
    Only that server should receive `a2ui_action`. Return an `updateComponents`
    or `updateDataModel` message for `report` and check the card updates.
 3. Repeat with the message array serialized as the text of an

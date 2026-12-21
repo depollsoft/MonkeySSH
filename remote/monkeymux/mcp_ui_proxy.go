@@ -91,6 +91,7 @@ type mcpProxyServerConfig struct {
 }
 
 type mcpUiCachedTool struct {
+	A2uiSurfaceID     string          `json:"a2uiSurfaceId,omitempty"`
 	A2uiTemplate      string          `json:"a2uiTemplate,omitempty"`
 	Name              string          `json:"name"`
 	ResourceURI       string          `json:"resourceUri,omitempty"`
@@ -292,6 +293,9 @@ func parseMcpToolMetadata(raw json.RawMessage) (mcpUiCachedTool, bool) {
 	var native a2uiMeta
 	_ = json.Unmarshal(metaMap[a2uiExtensionID], &native)
 	tool.A2uiTemplate = native.template()
+	if len(native.StructuredContentSurfaceID) <= mcpUiMaxURILength {
+		tool.A2uiSurfaceID = native.StructuredContentSurfaceID
+	}
 	if len(native.ResourceURI) == 0 && native.MimeType == "" {
 		var legacy a2uiMeta
 		_ = json.Unmarshal(metaMap["ui"], &legacy)
@@ -568,15 +572,16 @@ func newMcpUiRandomHex(numBytes int) (string, error) {
 // --- Shared per-session JSON-RPC interceptor state ---
 
 type mcpPendingAgentCall struct {
-	a2uiTemplate string
-	kind         string // "tools/list" or "tools/call"
-	mergeTools   bool
-	eventID      string
-	toolName     string
-	resourceURI  string
-	visibility   []string
-	arguments    json.RawMessage
-	emittedInput bool
+	a2uiSurfaceID string
+	a2uiTemplate  string
+	kind          string // "tools/list" or "tools/call"
+	mergeTools    bool
+	eventID       string
+	toolName      string
+	resourceURI   string
+	visibility    []string
+	arguments     json.RawMessage
+	emittedInput  bool
 }
 
 type mcpUiSessionInterceptor struct {
@@ -696,12 +701,13 @@ func (s *mcpUiSessionInterceptor) processSingleAgentMessage(raw json.RawMessage)
 		}
 		boundedArgs := boundMcpUiArguments(params.Arguments)
 		pending := mcpPendingAgentCall{
-			kind:         "tools/call",
-			eventID:      eventID,
-			toolName:     params.Name,
-			resourceURI:  cached.ResourceURI,
-			a2uiTemplate: cached.A2uiTemplate,
-			arguments:    boundedArgs,
+			kind:          "tools/call",
+			eventID:       eventID,
+			toolName:      params.Name,
+			resourceURI:   cached.ResourceURI,
+			a2uiTemplate:  cached.A2uiTemplate,
+			a2uiSurfaceID: cached.A2uiSurfaceID,
+			arguments:     boundedArgs,
 		}
 		if known && cached.VisibilityPresent {
 			pending.visibility = slices.Clone(cached.Visibility)
@@ -855,7 +861,9 @@ func (s *mcpUiSessionInterceptor) processSingleServerMessage(raw json.RawMessage
 			return raw, false
 		}
 		resourceURI := call.resourceURI
+		viewResult := env.Result
 		if native {
+			viewResult = withA2uiSurfaceTarget(viewResult, call.a2uiSurfaceID)
 			resourceURI = template
 		} else if resourceURI == "" && inlineURI != "" {
 			resourceURI = inlineURI
@@ -869,7 +877,7 @@ func (s *mcpUiSessionInterceptor) processSingleServerMessage(raw json.RawMessage
 				Phase:       "result",
 				ResourceURI: resourceURI,
 				Visibility:  call.visibility,
-				Result:      boundMcpUiToolResult(env.Result),
+				Result:      boundMcpUiToolResult(viewResult),
 				TimestampMs: time.Now().UnixMilli(),
 			}
 			if !call.emittedInput && len(call.arguments) > 0 {
@@ -1813,7 +1821,8 @@ func (b *acpBridge) startMcpUiToolsCall(
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "unknown MCP server"))
 			return
 		}
-		if !entry.tools.canAppCall(req.Name) {
+		tool, known := entry.tools.lookup(req.Name)
+		if !known || !tool.visibleToApp() {
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "tool is not callable from MCP UI app"))
 			return
 		}
@@ -1851,6 +1860,9 @@ func (b *acpBridge) startMcpUiToolsCall(
 		if len(rawErr) > 0 {
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCRawError(idCopy, rawErr, mcpUiErrServerError, "MCP tool call failed"))
 			return
+		}
+		if entry.tools.a2ui && req.Name == "a2ui_action" {
+			result = withA2uiSurfaceTarget(result, tool.A2uiSurfaceID)
 		}
 		if len(result) > mcpUiMaxResourceReadBytes {
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrServerError, "MCP tool response exceeded size limit"))
