@@ -5,6 +5,7 @@ import '../../domain/models/acp_permission_policy.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../models/acp_provider_chat_adapter.dart';
+import '../models/acp_select_choice_groups.dart';
 
 export '../models/acp_provider_chat_adapter.dart'
     show
@@ -78,7 +79,10 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
     if (option == null) {
       return;
     }
-    final allChoices = _quickConfigChoices(option);
+    final allChoices = acpSelectConfigChoices(
+      option,
+      inferModelGroups: isModelOption,
+    );
     if (allChoices.isEmpty) {
       return;
     }
@@ -159,14 +163,7 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   if (modelOption == null) {
     final state = session.modelState;
     if (state != null && state.availableModels.isNotEmpty) {
-      final allChoices = [
-        for (final model in state.availableModels)
-          AcpQuickChoice(
-            value: model.id,
-            label: model.name.isEmpty ? model.id : model.name,
-            description: model.description,
-          ),
-      ];
+      final allChoices = acpLegacyModelChoices(state);
       rawModelChoices = allChoices;
       currentModelId = state.currentModelId;
       final partition = adapter != null
@@ -443,23 +440,3 @@ bool _isEffortLevel(String value) {
 
 String _normalizedConfigValue(String value) =>
     value.trim().toLowerCase().replaceAll(RegExp(r'[\s_-]+'), '');
-
-List<AcpQuickChoice> _quickConfigChoices(AcpSelectConfigOption option) => [
-  for (final value in option.options)
-    AcpQuickChoice(
-      value: value.value,
-      label: value.name.isEmpty ? value.value : value.name,
-      description: value.description,
-    ),
-  for (final group in option.groups)
-    for (final value in group.options)
-      AcpQuickChoice(
-        value: value.value,
-        label: group.name.isEmpty
-            ? (value.name.isEmpty ? value.value : value.name)
-            : '${group.name} · ${value.name.isEmpty ? value.value : value.name}',
-        description: value.description,
-        group: group.name.isEmpty ? null : group.name,
-        name: value.name.isEmpty ? value.value : value.name,
-      ),
-];

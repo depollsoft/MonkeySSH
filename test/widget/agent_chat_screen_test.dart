@@ -2642,22 +2642,165 @@ void main() {
     await tester.pumpAndSettle();
     await _openComposer(tester);
 
-    // The pill names the group as well as the model.
-    expect(find.text('Claude · Claude model 2'), findsOneWidget);
+    // The pill names the active model without a long group prefix.
+    expect(find.text('Claude model 2'), findsOneWidget);
     await tester.tap(findTooltip('Change model'));
     await tester.pumpAndSettle();
     // The group of the model in use is open; the other is one row.
-    expect(find.text('Claude model 2'), findsOneWidget);
-    expect(find.text('Claude model 7'), findsOneWidget);
-    expect(find.text('Codex'), findsOneWidget);
-    expect(find.text('Codex model 1'), findsNothing);
+    final semantics = tester.ensureSemantics();
+    try {
+      expect(find.text('Claude model 2'), findsWidgets);
+      expect(find.text('Claude model 7'), findsOneWidget);
+      expect(find.text('Codex'), findsOneWidget);
+      expect(find.text('Codex model 1'), findsNothing);
+      expect(
+        tester.getSemantics(
+          find.byKey(const ValueKey('acp-quick-selector-group-Claude')),
+        ),
+        isSemantics(hasExpandedState: true, isExpanded: true),
+      );
+      expect(
+        tester.getSemantics(
+          find.byKey(const ValueKey('acp-quick-selector-group-Codex')),
+        ),
+        isSemantics(hasExpandedState: true, isExpanded: false),
+      );
 
-    await tester.tap(find.text('Codex'));
+      await tester.tap(find.text('Codex'));
+      await tester.pumpAndSettle();
+      expect(find.text('Claude model 7'), findsNothing);
+      expect(
+        tester.getSemantics(
+          find.byKey(const ValueKey('acp-quick-selector-group-Codex')),
+        ),
+        isSemantics(hasExpandedState: true, isExpanded: true),
+      );
+      await tester.tap(find.text('Codex model 3'));
+      await tester.pumpAndSettle();
+      expect(manager.configOptionSets, [('model', 'codex/m3')]);
+    } finally {
+      semantics.dispose();
+    }
+  });
+
+  testWidgets(
+    'a model menu groups Hermes-style provider-prefixed models under a section '
+    'header without repeating or clipping names',
+    (tester) async {
+      final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.hermes);
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            key: key,
+            providerLabel: 'Hermes',
+            modelState: const AcpModelState(
+              currentModelId: 'openai-codex:gpt-6.2-codex',
+              availableModels: [
+                AcpModelInfo(
+                  id: 'openai-codex:gpt-6.2-codex',
+                  name: 'ChatGPT or Codex Subscription · gpt-6.2-codex',
+                  description:
+                      'Provider: ChatGPT or Codex Subscription • current',
+                ),
+                AcpModelInfo(
+                  id: 'openai-codex:gpt-6.2-codex-mini',
+                  name: 'ChatGPT or Codex Subscription · gpt-6.2-codex-mini',
+                  description: 'Provider: ChatGPT or Codex Subscription',
+                ),
+                AcpModelInfo(
+                  id: 'openai-codex:gpt-6.2-codex-max',
+                  name: 'ChatGPT or Codex Subscription · gpt-6.2-codex-max',
+                  description: 'Provider: ChatGPT or Codex Subscription',
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+      await tester.pumpWidget(_wrap(manager, routeKey: key));
+      await tester.pumpAndSettle();
+      await _openComposer(tester);
+
+      // The pill shows the model name rather than the long provider prefix.
+      expect(find.text('gpt-6.2-codex'), findsOneWidget);
+      expect(
+        find.text('ChatGPT or Codex Subscription · gpt-6.2-codex'),
+        findsNothing,
+      );
+
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+
+      // The provider appears once as a section header and each row shows only
+      // the model name.
+      expect(find.text('ChatGPT or Codex Subscription'), findsOneWidget);
+      expect(find.text('gpt-6.2-codex-mini'), findsOneWidget);
+      expect(find.text('gpt-6.2-codex-max'), findsOneWidget);
+      expect(
+        find.text('Provider: ChatGPT or Codex Subscription'),
+        findsNothing,
+      );
+
+      await tester.tap(find.text('gpt-6.2-codex-max'));
+      await tester.pumpAndSettle();
+      expect(manager.modelSets, ['openai-codex:gpt-6.2-codex-max']);
+    },
+  );
+
+  testWidgets('a model menu wraps long model names instead of clipping them '
+      'horizontally', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const shortName = 'gpt-6.2';
+    const longName =
+        'anthropic/claude-opus-4-6-20260501-extended-thinking-high-reasoning-preview';
+    final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.openCode);
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          key: key,
+          providerLabel: 'OpenCode',
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'short',
+              options: [
+                AcpConfigValue(value: 'short', name: shortName),
+                AcpConfigValue(value: 'long', name: longName),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager, routeKey: key));
     await tester.pumpAndSettle();
-    expect(find.text('Claude model 7'), findsNothing);
-    await tester.tap(find.text('Codex model 3'));
+    await _openComposer(tester);
+
+    await tester.tap(findTooltip('Change model'));
     await tester.pumpAndSettle();
-    expect(manager.configOptionSets, [('model', 'codex/m3')]);
+
+    final shortItem = find.widgetWithText(MenuItemButton, shortName);
+    final longItem = find.widgetWithText(MenuItemButton, longName);
+    expect(shortItem, findsOneWidget);
+    expect(longItem, findsOneWidget);
+
+    final shortRect = tester.getRect(shortItem);
+    final longRect = tester.getRect(longItem);
+    final longTextRect = tester.getRect(find.text(longName));
+
+    // Wrapping keeps the label inside the menu button and expands the row
+    // vertically instead of hard-clipping the text past the right edge.
+    expect(longTextRect.right, lessThanOrEqualTo(longRect.right));
+    expect(longRect.width, lessThanOrEqualTo(360));
+    expect(longRect.left, greaterThanOrEqualTo(0));
+    expect(longRect.right, lessThanOrEqualTo(390));
+    expect(longRect.height, greaterThan(shortRect.height));
   });
 
   testWidgets('a chat switches directly to another agent from the model menu '

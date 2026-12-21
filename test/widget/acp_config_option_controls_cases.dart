@@ -387,5 +387,138 @@ void registerAcpConfigOptionControlsTests() {
         }
       },
     );
+
+    testWidgets(
+      'groups provider-prefixed legacy models under section headers in '
+      'settings and picker',
+      (tester) async {
+        final modelCalls = <String>[];
+        await _pump(
+          tester,
+          AcpConfigOptionControls(
+            options: const [],
+            onSetConfigOption: (_, _) async {},
+            modelState: const AcpModelState(
+              currentModelId: 'openai-codex:gpt-6.2-codex',
+              availableModels: [
+                AcpModelInfo(
+                  id: 'openai-codex:gpt-6.2-codex',
+                  name: 'ChatGPT or Codex Subscription · gpt-6.2-codex',
+                  description:
+                      'Provider: ChatGPT or Codex Subscription • current',
+                ),
+                AcpModelInfo(
+                  id: 'openai-codex:gpt-6.2-codex-mini',
+                  name: 'ChatGPT or Codex Subscription · gpt-6.2-codex-mini',
+                  description: 'Provider: ChatGPT or Codex Subscription',
+                ),
+              ],
+            ),
+            onSetModel: (modelId) async => modelCalls.add(modelId),
+          ),
+        );
+
+        // Summary tile shows model name and provider group on separate lines.
+        expect(find.text('gpt-6.2-codex'), findsOneWidget);
+        expect(find.text('ChatGPT or Codex Subscription'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(ListTile, 'Model'));
+        await tester.pumpAndSettle();
+
+        // Bottom sheet displays the provider once as a header with clean
+        // radio items underneath.
+        expect(find.text('gpt-6.2-codex-mini'), findsOneWidget);
+        expect(
+          find.text('ChatGPT or Codex Subscription · gpt-6.2-codex-mini'),
+          findsNothing,
+        );
+        await tester.tap(find.text('gpt-6.2-codex-mini'));
+        await tester.pumpAndSettle();
+        expect(modelCalls, ['openai-codex:gpt-6.2-codex-mini']);
+      },
+    );
+
+    testWidgets('collapses large multi-group select pickers consistently', (
+      tester,
+    ) async {
+      final calls = <(String, Object)>[];
+      AcpConfigValueGroup group(String id, String name) => AcpConfigValueGroup(
+        id: id,
+        name: name,
+        options: [
+          for (var i = 1; i <= 7; i++)
+            AcpConfigValue(value: '$id/m$i', name: '$name model $i'),
+        ],
+      );
+      await _pump(
+        tester,
+        AcpConfigOptionControls(
+          options: [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'openai/m2',
+              groups: [
+                group('openai', 'ChatGPT or Codex Subscription'),
+                group('anthropic', 'Anthropic'),
+              ],
+            ),
+          ],
+          onSetConfigOption: (id, value) async => calls.add((id, value)),
+        ),
+      );
+
+      await tester.tap(find.widgetWithText(ListTile, 'Model'));
+      await tester.pumpAndSettle();
+
+      // Active group opens by default; the other stays collapsed behind its
+      // count row.
+      final semantics = tester.ensureSemantics();
+      try {
+        expect(
+          find.text('ChatGPT or Codex Subscription model 7'),
+          findsOneWidget,
+        );
+        expect(find.text('Anthropic'), findsOneWidget);
+        expect(find.text('Anthropic model 1'), findsNothing);
+        expect(
+          tester.getSemantics(
+            find.byKey(
+              const ValueKey('acp-config-group-ChatGPT or Codex Subscription'),
+            ),
+          ),
+          isSemantics(hasExpandedState: true, isExpanded: true),
+        );
+        expect(
+          tester.getSemantics(
+            find.byKey(const ValueKey('acp-config-group-Anthropic')),
+          ),
+          isSemantics(hasExpandedState: true, isExpanded: false),
+        );
+
+        await tester.tap(
+          find.byKey(const ValueKey('acp-config-group-Anthropic')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.text('ChatGPT or Codex Subscription model 7'),
+          findsNothing,
+        );
+        expect(find.text('Anthropic model 3'), findsOneWidget);
+        expect(
+          tester.getSemantics(
+            find.byKey(const ValueKey('acp-config-group-Anthropic')),
+          ),
+          isSemantics(hasExpandedState: true, isExpanded: true),
+        );
+
+        await tester.tap(find.text('Anthropic model 3'));
+        await tester.pumpAndSettle();
+        expect(calls, [('model', 'anthropic/m3')]);
+      } finally {
+        semantics.dispose();
+      }
+    });
   });
 }

@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_initial_config_options.dart';
 import '../../domain/models/acp_protocol.dart';
+import '../models/acp_select_choice_groups.dart';
 import 'acp_config_option_controls.dart';
 
 /// Where reading one agent's new-session options stands.
@@ -237,13 +238,14 @@ class _AcpNewSessionOptionsSectionState
             .firstOrNull ??
         options.whereType<AcpSelectConfigOption>().firstOrNull;
     if (summarized == null) return null;
-    final values = [
-      ...summarized.options,
-      for (final group in summarized.groups) ...group.options,
-    ];
-    final label = values
-        .where((value) => value.value == summarized.currentValue)
-        .map((value) => value.name.trim())
+    final isModel = summarized.category?.toLowerCase() == 'model';
+    final choices = acpSelectConfigChoices(
+      summarized,
+      inferModelGroups: isModel,
+    );
+    final label = choices
+        .where((choice) => choice.value == summarized.currentValue)
+        .map((choice) => choice.label.trim())
         .where((name) => name.isNotEmpty)
         .firstOrNull;
     return label ??

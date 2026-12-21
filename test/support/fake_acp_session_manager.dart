@@ -430,6 +430,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<AcpPermissionPolicy> permissionPolicySets =
       <AcpPermissionPolicy>[];
   final List<String> modeSets = <String>[];
+  final List<String> modelSets = <String>[];
   final List<(AcpSessionKey, String)> cancelledToolCalls =
       <(AcpSessionKey, String)>[];
   final List<(AcpSessionKey, String)> cancelledTerminals =
@@ -1084,7 +1085,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
   }
 
   @override
-  Future<void> setModel(AcpSessionKey key, String modelId) async {}
+  Future<void> setModel(AcpSessionKey key, String modelId) async {
+    modelSets.add(modelId);
+  }
 
   @override
   Future<AcpSessionError?> authenticateSession(
