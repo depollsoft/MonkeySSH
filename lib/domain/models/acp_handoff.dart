@@ -379,19 +379,97 @@ AcpParsedHandoffPrompt? parseAcpHandoffContextBlocks(
   );
 }
 
-enum _HandoffItemKind { user, agent, command, files, plan, priorContext }
+/// What one item of a handoff context note records.
+enum AcpHandoffItemKind {
+  /// Something the user said.
+  user,
 
-final class _HandoffItem {
-  const _HandoffItem({
+  /// Something an agent said, or a handed-off task's report.
+  agent,
+
+  /// A command an agent ran.
+  command,
+
+  /// Files an agent changed or tried to change.
+  files,
+
+  /// The agent's plan at the time of the handoff.
+  plan,
+
+  /// Earlier context that could not be split into items.
+  priorContext,
+}
+
+/// One message, command, file change or plan in a handoff context note.
+@immutable
+final class AcpHandoffItem {
+  /// Creates a handoff item.
+  const AcpHandoffItem({
     required this.kind,
     required this.who,
     required this.body,
   });
 
-  final _HandoffItemKind kind;
+  /// What the item records.
+  final AcpHandoffItemKind kind;
+
+  /// Who said or did it, as written in the note.
   final String who;
+
+  /// The item's text.
   final String body;
+
+  static final _commandPattern = RegExp(
+    r'^Command: (.*?)\nStatus: ([^\n]*)(?:\nExit code: (-?\d+|not reported))?(?:\n(.*))?$',
+    dotAll: true,
+  );
+  static final _filesPattern = RegExp(
+    r'^(?:Status: ([^\n]*)\n)?(.*)$',
+    dotAll: true,
+  );
+
+  /// The command [body] describes, or null for other kinds and for a body
+  /// clipped too short to read.
+  ({String command, String status, int? exitCode, String output})? get command {
+    if (kind != AcpHandoffItemKind.command) return null;
+    final match = _commandPattern.firstMatch(body);
+    if (match == null) return null;
+    return (
+      command: _unescapeLines(match[1]!, _escapedStatusPattern),
+      status: match[2]!,
+      exitCode: int.tryParse(match[3] ?? ''),
+      output: match[4] ?? '',
+    );
+  }
+
+  /// The changed files [body] names, or null for other kinds. A change the
+  /// note gives no status for was completed.
+  ({String target, String status})? get files {
+    if (kind != AcpHandoffItemKind.files) return null;
+    final match = _filesPattern.firstMatch(body)!;
+    return (
+      target: match[2]!,
+      status: match[1] ?? AcpToolStatus.completed.value,
+    );
+  }
 }
+
+final _escapedItemHeaderPattern = RegExp(
+  r'^(\\*)(#\d+ · [^\n]+:)$',
+  multiLine: true,
+);
+
+final _escapedStatusPattern = RegExp(r'^(\\*)(Status: )', multiLine: true);
+
+/// Marks lines of [text] that [pattern] finds reading like the note's own
+/// format, such as a quoted note, so they are not taken for it later.
+String _escapeLines(String text, RegExp pattern) =>
+    text.replaceAllMapped(pattern, (match) => '\\${match[0]}');
+
+String _unescapeLines(String text, RegExp pattern) => text.replaceAllMapped(
+  pattern,
+  (match) => match[1]!.isEmpty ? match[0]! : match[0]!.substring(1),
+);
 
 String _sanitizeHandoffBody(String text) => text
     .replaceAll(kAcpHandoffContextFooter, '[End of prior handoff context.]')
@@ -524,45 +602,60 @@ int? _toolCommandExitCode(AcpToolCallEntry entry) {
 }
 
 final _handoffOmittedLinePattern = RegExp(
-  r'^\[Left out \d+ of \d+ items to fit\.\]\s*',
+  r'^\[(Left out \d+ of \d+ items to fit)\.\]\s*',
 );
-final _handoffItemHeaderPattern = RegExp(r'(?:^|\n\n)#\d+ · ([^\n:]+):\n');
+// A label may itself hold a colon, as in the model name `llama3:8b`.
+final _handoffItemHeaderPattern = RegExp(r'(?:^|\n\n)#\d+ · ([^\n]+):\n');
 
-_HandoffItemKind _handoffItemKindForWho(String who) {
-  if (who == 'User') return _HandoffItemKind.user;
-  if (who.endsWith(' ran a command')) return _HandoffItemKind.command;
+AcpHandoffItemKind _handoffItemKindForWho(String who) {
+  if (who == 'User') return AcpHandoffItemKind.user;
+  if (who.endsWith(' ran a command')) return AcpHandoffItemKind.command;
   if (who.endsWith(' changed files') ||
       who.endsWith(' attempted file changes')) {
-    return _HandoffItemKind.files;
+    return AcpHandoffItemKind.files;
   }
-  if (who.endsWith("'s plan")) return _HandoffItemKind.plan;
-  return _HandoffItemKind.agent;
+  if (who.endsWith("'s plan")) return AcpHandoffItemKind.plan;
+  return AcpHandoffItemKind.agent;
 }
+
+/// Reads the conversation recorded in a delivered or pending handoff note,
+/// oldest first, with the note's own remark about items it left out.
+({List<AcpHandoffItem> items, String? omitted}) acpHandoffTranscript(
+  AcpParsedHandoffPrompt handoff,
+) => (
+  items: _flattenPriorHandoffItems(
+    handoff.contextBody,
+    fallbackSourceLabel: handoff.sourceLabel,
+  ),
+  omitted: _handoffOmittedLinePattern.firstMatch(
+    handoff.contextBody.trim(),
+  )?[1],
+);
 
 /// Flattens a prior MonkeySSH handoff context body into individual budgeted
 /// items so multi-hop switches drop only the oldest middle entries instead of
 /// an entire earlier conversation at once.
-List<_HandoffItem> _flattenPriorHandoffItems(
+List<AcpHandoffItem> _flattenPriorHandoffItems(
   String contextBody, {
   required String fallbackSourceLabel,
 }) {
   var body = contextBody.trim();
-  if (body.isEmpty) return const <_HandoffItem>[];
+  if (body.isEmpty) return const <AcpHandoffItem>[];
   body = body.replaceFirst(_handoffOmittedLinePattern, '').trim();
-  if (body.isEmpty) return const <_HandoffItem>[];
+  if (body.isEmpty) return const <AcpHandoffItem>[];
 
   final matches = _handoffItemHeaderPattern.allMatches(body).toList();
   if (matches.isEmpty || matches.first.start != 0) {
-    return <_HandoffItem>[
-      _HandoffItem(
-        kind: _HandoffItemKind.priorContext,
+    return <AcpHandoffItem>[
+      AcpHandoffItem(
+        kind: AcpHandoffItemKind.priorContext,
         who: 'Earlier context (from $fallbackSourceLabel)',
         body: _sanitizeHandoffBody(body),
       ),
     ];
   }
 
-  final parsed = <_HandoffItem>[];
+  final parsed = <AcpHandoffItem>[];
   for (var i = 0; i < matches.length; i++) {
     final match = matches[i];
     final who = match.group(1)!.trim();
@@ -572,17 +665,19 @@ List<_HandoffItem> _flattenPriorHandoffItems(
     final itemBody = body.substring(match.end, contentEnd).trim();
     if (who.isEmpty || itemBody.isEmpty) continue;
     parsed.add(
-      _HandoffItem(
+      AcpHandoffItem(
         kind: _handoffItemKindForWho(who),
         who: who,
-        body: _sanitizeHandoffBody(itemBody),
+        body: _sanitizeHandoffBody(
+          _unescapeLines(itemBody, _escapedItemHeaderPattern),
+        ),
       ),
     );
   }
   if (parsed.isEmpty) {
-    return <_HandoffItem>[
-      _HandoffItem(
-        kind: _HandoffItemKind.priorContext,
+    return <AcpHandoffItem>[
+      AcpHandoffItem(
+        kind: AcpHandoffItemKind.priorContext,
         who: 'Earlier context (from $fallbackSourceLabel)',
         body: _sanitizeHandoffBody(body),
       ),
@@ -619,7 +714,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
       ? '$cleanAgent · $cleanModel'
       : cleanAgent;
 
-  final items = <_HandoffItem>[];
+  final items = <AcpHandoffItem>[];
   var sawDeliveredHandoff = false;
   var sawReset = resetAfterOrder != null;
   var awaitingPostResetTurn = false;
@@ -656,8 +751,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
             final userText = _handoffBlocksToText(parsedHandoff.userBlocks);
             if (userText.isNotEmpty) {
               items.add(
-                _HandoffItem(
-                  kind: _HandoffItemKind.user,
+                AcpHandoffItem(
+                  kind: AcpHandoffItemKind.user,
                   who: 'User',
                   body: _sanitizeHandoffBody(userText),
                 ),
@@ -673,8 +768,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
                 : '${report.detail}\n${report.body}';
             if (reportBody.trim().isNotEmpty) {
               items.add(
-                _HandoffItem(
-                  kind: _HandoffItemKind.agent,
+                AcpHandoffItem(
+                  kind: AcpHandoffItemKind.agent,
                   who: report.label,
                   body: _sanitizeHandoffBody(reportBody.trim()),
                 ),
@@ -683,8 +778,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
             continue;
           }
           items.add(
-            _HandoffItem(
-              kind: _HandoffItemKind.user,
+            AcpHandoffItem(
+              kind: AcpHandoffItemKind.user,
               who: 'User',
               body: _sanitizeHandoffBody(rawText),
             ),
@@ -701,8 +796,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
           final text = _handoffBlocksToText(visible);
           if (text.isEmpty) continue;
           items.add(
-            _HandoffItem(
-              kind: _HandoffItemKind.agent,
+            AcpHandoffItem(
+              kind: AcpHandoffItemKind.agent,
               who: sourceDisplay,
               body: _sanitizeHandoffBody(text),
             ),
@@ -715,19 +810,23 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
       switch (entry.toolKind) {
         case AcpToolKind.execute:
           final lines = <String>[
-            'Command: ${_toolCommandTitle(entry)}',
+            'Command: ${_escapeLines(_toolCommandTitle(entry), _escapedStatusPattern)}',
             'Status: ${entry.status?.value ?? 'unknown'}',
           ];
           if (_toolCommandExitCode(entry) case final code?) {
             lines.add('Exit code: $code');
           }
           final output = _toolCommandOutput(entry);
+          // Keep output that opens like the line above from reading as it.
+          if (lines.length == 2 && output.startsWith('Exit code: ')) {
+            lines.add('Exit code: not reported');
+          }
           if (output.isNotEmpty) {
             lines.add(_clipUtf8Bytes(output, kAcpHandoffToolOutputBytes));
           }
           items.add(
-            _HandoffItem(
-              kind: _HandoffItemKind.command,
+            AcpHandoffItem(
+              kind: AcpHandoffItemKind.command,
               who: '$sourceDisplay ran a command',
               body: _sanitizeHandoffBody(lines.join('\n')),
             ),
@@ -749,8 +848,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
                 ? target
                 : 'Status: ${entry.status?.value ?? 'unknown'}\n$target';
             items.add(
-              _HandoffItem(
-                kind: _HandoffItemKind.files,
+              AcpHandoffItem(
+                kind: AcpHandoffItemKind.files,
                 who: confirmed
                     ? '$sourceDisplay changed files'
                     : '$sourceDisplay attempted file changes',
@@ -771,8 +870,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     ].join('\n').trim();
     if (planLines.isNotEmpty) {
       items.add(
-        _HandoffItem(
-          kind: _HandoffItemKind.plan,
+        AcpHandoffItem(
+          kind: AcpHandoffItemKind.plan,
           who: "$sourceDisplay's plan",
           body: _sanitizeHandoffBody(planLines),
         ),
@@ -790,9 +889,9 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
             parsedPending.contextBody,
             fallbackSourceLabel: parsedPending.sourceLabel,
           )
-        : <_HandoffItem>[
-            _HandoffItem(
-              kind: _HandoffItemKind.priorContext,
+        : <AcpHandoffItem>[
+            AcpHandoffItem(
+              kind: AcpHandoffItemKind.priorContext,
               who:
                   'Earlier context (from ${previousHandoff.sourceDisplayLabel})',
               body: _sanitizeHandoffBody(previousHandoff.note),
@@ -809,7 +908,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
 
   final formatted = <String>[
     for (var i = 0; i < items.length; i++)
-      '#${i + 1} · ${items[i].who}:\n${items[i].body}',
+      '#${i + 1} · ${items[i].who}:\n${_escapeLines(items[i].body, _escapedItemHeaderPattern)}',
   ];
   final formattedBytes = <int>[
     for (final entry in formatted) utf8.encode(entry).length,
@@ -835,7 +934,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     remaining -= cost;
   }
 
-  int lastOf(_HandoffItemKind kind) {
+  int lastOf(AcpHandoffItemKind kind) {
     for (var i = items.length - 1; i >= 0; i--) {
       if (items[i].kind == kind) return i;
     }
@@ -844,9 +943,9 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
 
   // Prioritize the latest user message, latest agent answer, first user
   // message, then the newest of everything else.
-  take(lastOf(_HandoffItemKind.user));
-  take(lastOf(_HandoffItemKind.agent));
-  take(items.indexWhere((item) => item.kind == _HandoffItemKind.user));
+  take(lastOf(AcpHandoffItemKind.user));
+  take(lastOf(AcpHandoffItemKind.agent));
+  take(items.indexWhere((item) => item.kind == AcpHandoffItemKind.user));
   for (var i = items.length - 1; i >= 0; i--) {
     take(i);
   }
@@ -856,8 +955,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
   if (!chosen.any((picked) => picked)) {
     final fallbackIndex = math.max(
       0,
-      lastOf(_HandoffItemKind.agent) >= 0
-          ? lastOf(_HandoffItemKind.agent)
+      lastOf(AcpHandoffItemKind.agent) >= 0
+          ? lastOf(AcpHandoffItemKind.agent)
           : items.length - 1,
     );
     final clipped = _clipUtf8Bytes(

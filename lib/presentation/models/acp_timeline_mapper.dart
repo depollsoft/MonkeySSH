@@ -53,6 +53,11 @@ final Expando<List<AcpTimelineEntry>> _sharedTimelineMappings =
     Expando<List<AcpTimelineEntry>>('ACP presentation timeline');
 final Expando<_CachedTimelinePreview> _sharedTimelinePreviews =
     Expando<_CachedTimelinePreview>('ACP connection preview');
+
+/// The conversation carried by a handoff note, keyed by the pending context
+/// or the prompt that delivered it.
+final Expando<List<AcpTimelineEntry>> _sharedHandoffTranscripts =
+    Expando<List<AcpTimelineEntry>>('ACP handoff transcript');
 final Expando<_CachedMappedEntry> _sharedStableEntryMappings =
     Expando<_CachedMappedEntry>('ACP stable timeline entry');
 final Expando<_CachedMappedEntry> _sharedStreamingEntryMappings =
@@ -232,7 +237,8 @@ String acpPresentationEntryId(d.AcpTimelineEntry entry) => switch (entry) {
 
 /// Maps [state] into an ordered list of presentation timeline entries.
 ///
-/// The returned list is ordered as: the conversation timeline (user prompts,
+/// A chat handed off from another agent opens with the conversation it took
+/// over. The returned list then holds: the conversation timeline (user prompts,
 /// assistant Markdown, thoughts, and tool calls in first-seen order), followed
 /// by the latest plan, the latest usage, and finally any terminal status or
 /// error surfaced for the turn. Waiting prompts appear below those rows.
@@ -273,6 +279,25 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
       ).name,
   };
   final timelineTerminals = state.timeline.terminals;
+  // The earlier chat comes before anything said here, whether its note is
+  // still waiting for a prompt or went out with one.
+  final handoffDelivery = _handoffDelivery(domainEntries);
+  if (handoffDelivery != null) {
+    entries.addAll(
+      _sharedHandoffTranscripts[handoffDelivery.entry] ??=
+          _mapHandoffTranscript(handoffDelivery.handoff, delivered: true),
+    );
+  } else if (state.pendingHandoffContext case final pending?) {
+    entries.addAll(
+      _sharedHandoffTranscripts[pending] ??=
+          switch (parseAcpHandoffContextBlocks([
+            d.AcpTextContent(pending.note),
+          ])) {
+            final handoff? => _mapHandoffTranscript(handoff, delivered: false),
+            null => const <AcpTimelineEntry>[],
+          },
+    );
+  }
   for (final entry in domainEntries) {
     if (entry is d.AcpMessageEntry &&
         entry.role == d.AcpMessageRole.user &&
@@ -280,20 +305,22 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
       final handoffPrompt = parseAcpHandoffContextBlocks(entry.content);
       if (handoffPrompt != null) {
         final id = acpPresentationEntryId(entry);
-        entries.add(
-          AcpStatusEntry(
-            id: '$id-handoff',
-            parentToolCallId: entry.parentToolCallId,
-            message: 'Handed off from ${handoffPrompt.sourceLabel}',
-            body: handoffPrompt.contextBody.isEmpty
-                ? null
-                : AcpAssistantMessageEntry(
-                    id: '$id-handoff-body',
-                    parentToolCallId: entry.parentToolCallId,
-                    markdown: handoffPrompt.contextBody,
-                  ),
-          ),
-        );
+        if (!identical(entry, handoffDelivery?.entry)) {
+          entries.add(
+            AcpStatusEntry(
+              id: '$id-handoff',
+              parentToolCallId: entry.parentToolCallId,
+              message: 'Handed off from ${handoffPrompt.sourceLabel}',
+              body: handoffPrompt.contextBody.isEmpty
+                  ? null
+                  : AcpAssistantMessageEntry(
+                      id: '$id-handoff-body',
+                      parentToolCallId: entry.parentToolCallId,
+                      markdown: handoffPrompt.contextBody,
+                    ),
+            ),
+          );
+        }
         final parts = _mapPromptParts(handoffPrompt.userBlocks);
         if (parts.isNotEmpty) {
           entries.add(
@@ -403,6 +430,121 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
 
   return List<AcpTimelineEntry>.unmodifiable(entries);
 }
+
+/// The first prompt of this chat that delivered a handoff note.
+({d.AcpMessageEntry entry, AcpParsedHandoffPrompt handoff})? _handoffDelivery(
+  List<d.AcpTimelineEntry> entries,
+) {
+  for (final entry in entries) {
+    if (entry is! d.AcpMessageEntry ||
+        entry.role != d.AcpMessageRole.user ||
+        entry.queued ||
+        entry.parentToolCallId != null) {
+      continue;
+    }
+    final handoff = parseAcpHandoffContextBlocks(entry.content);
+    if (handoff != null) return (entry: entry, handoff: handoff);
+  }
+  return null;
+}
+
+/// Maps the conversation in [handoff] to rows that read like the chat it came
+/// from. Row ids do not depend on [delivered], so sending the note keeps the
+/// rows in place. While the note waits, the banner above the composer names
+/// the source; once [delivered], a row closing the transcript does.
+List<AcpTimelineEntry> _mapHandoffTranscript(
+  AcpParsedHandoffPrompt handoff, {
+  required bool delivered,
+}) {
+  final (:items, :omitted) = acpHandoffTranscript(handoff);
+  final entries = <AcpTimelineEntry>[
+    if (omitted != null)
+      AcpStatusEntry(id: 'handoff-omitted', message: 'Earlier chat: $omitted'),
+  ];
+  var speaker = handoff.sourceLabel;
+  for (final (index, item) in items.indexed) {
+    final id = 'handoff-$index';
+    if (item.command case final command?) {
+      entries.add(
+        AcpToolCallEntry(
+          id: id,
+          toolCall: AcpToolCall(
+            id: id,
+            title: command.command,
+            kind: AcpToolKind.execute,
+            status: _handoffToolStatus(command.status),
+            presentation: AcpCommandToolPresentation(
+              command: command.command,
+              stdout: command.output.isEmpty ? null : command.output,
+              exitCode: command.exitCode,
+              exited: true,
+            ),
+          ),
+        ),
+      );
+      continue;
+    }
+    if (item.files case final files?) {
+      entries.add(
+        AcpToolCallEntry(
+          id: id,
+          toolCall: AcpToolCall(
+            id: id,
+            title: files.target,
+            kind: AcpToolKind.edit,
+            status: _handoffToolStatus(files.status),
+            // The title is one line; a long list is read in the body.
+            presentation: AcpStructuredToolPresentation(
+              inputs: [AcpToolField(key: 'files', value: files.target)],
+            ),
+          ),
+        ),
+      );
+      continue;
+    }
+    switch (item.kind) {
+      case AcpHandoffItemKind.user:
+        entries.add(
+          AcpUserPromptEntry(id: id, parts: [AcpTextPart(item.body)]),
+        );
+      case AcpHandoffItemKind.agent:
+        // After several handoffs the replies come from different agents.
+        if (item.who != speaker) {
+          speaker = item.who;
+          entries.add(AcpStatusEntry(id: '$id-speaker', message: speaker));
+        }
+        entries.add(AcpAssistantMessageEntry(id: id, markdown: item.body));
+      case AcpHandoffItemKind.command ||
+          AcpHandoffItemKind.files ||
+          AcpHandoffItemKind.plan ||
+          AcpHandoffItemKind.priorContext:
+        entries.add(
+          AcpStatusEntry(
+            id: id,
+            message: item.who,
+            body: AcpAssistantMessageEntry(id: '$id-body', markdown: item.body),
+          ),
+        );
+    }
+  }
+  if (delivered) {
+    entries.add(
+      AcpStatusEntry(
+        id: 'handoff-source',
+        message: 'Handed off from ${handoff.sourceLabel}',
+      ),
+    );
+  }
+  return List<AcpTimelineEntry>.unmodifiable(entries);
+}
+
+/// A tool call still open at the handoff ended with its agent. One with no
+/// reported status is not known to have succeeded.
+AcpToolStatus _handoffToolStatus(String status) => switch (status) {
+  'completed' => AcpToolStatus.completed,
+  'failed' => AcpToolStatus.failed,
+  _ => AcpToolStatus.cancelled,
+};
 
 AcpTimelineEntry? _mapTimelineEntryCached(
   d.AcpTimelineEntry entry, {
