@@ -1022,6 +1022,41 @@ void main() {
       },
     );
 
+    testWidgets('a desktop offers and persists Enter sends message', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      await _pumpSettingsScreen(tester, db: db, pro: true);
+      await _openCategory(tester, SettingsCategory.agents);
+      final tile = find.descendant(
+        of: find.byKey(const ValueKey('settings-chat-enter-sends')),
+        matching: find.byType(SwitchListTile),
+      );
+
+      expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+
+      expect(tester.widget<SwitchListTile>(tile).value, isTrue);
+      expect(
+        await SettingsService(db).getBool(SettingKeys.chatEnterSends),
+        isTrue,
+      );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('a phone does not offer Enter sends message', (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      await _pumpSettingsScreen(tester, db: db, pro: true);
+      await _openCategory(tester, SettingsCategory.agents);
+
+      expect(find.text('Enter sends message'), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     testWidgets('shows and persists the agent update indicator toggle', (
       tester,
     ) async {

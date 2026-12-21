@@ -433,6 +433,7 @@ void registerDomainServicesSettingsServiceTests() {
           SettingKeys.tapToShowKeyboard,
           true,
         ),
+        (chatEnterSendsNotifierProvider, SettingKeys.chatEnterSends, false),
       ]) {
         test('$key uses its default and persistence key', () async {
           final settings = container.read(settingsServiceProvider);

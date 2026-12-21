@@ -303,6 +303,7 @@ class AcpComposer extends StatefulWidget {
     this.controls,
     this.useBottomSafeArea = true,
     this.collapsesWhenUnfocused,
+    this.enterSends = false,
     this.onSteerQueuedPrompt,
     this.onSteerFallbackToQueue,
   });
@@ -337,6 +338,12 @@ class AcpComposer extends StatefulWidget {
   /// the full composer compete for a short screen. A desktop keeps the full
   /// composer, so a click into the transcript does not move it.
   final bool? collapsesWhenUnfocused;
+
+  /// Whether a hardware keyboard's plain Enter sends the message.
+  ///
+  /// Shift+Enter and Alt/Option+Enter then add a line. When false, Enter adds
+  /// a line and only Ctrl/⌘+Enter sends.
+  final bool enterSends;
 
   /// Offers a newly queued draft to the active turn.
   ///
@@ -803,11 +810,13 @@ class _AcpComposerState extends State<AcpComposer>
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
+    final isEnter =
+        event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter;
     final sendShortcut =
+        isEnter &&
         (HardwareKeyboard.instance.isControlPressed ||
-            HardwareKeyboard.instance.isMetaPressed) &&
-        (event.logicalKey == LogicalKeyboardKey.enter ||
-            event.logicalKey == LogicalKeyboardKey.numpadEnter);
+            HardwareKeyboard.instance.isMetaPressed);
     if (sendShortcut && _controller.canSend) {
       unawaited(_controller.send());
       return KeyEventResult.handled;
@@ -827,6 +836,19 @@ class _AcpComposerState extends State<AcpComposer>
       _ => null,
     };
     if (slashKey != null && _handleSlashKey(slashKey)) {
+      return KeyEventResult.handled;
+    }
+    if (widget.enterSends && isEnter) {
+      // Shift+Enter adds a line by itself on some platforms, and Alt+Enter on
+      // none, so both are inserted here.
+      if (HardwareKeyboard.instance.isShiftPressed ||
+          HardwareKeyboard.instance.isAltPressed) {
+        _insertExternalText('\n');
+      } else if (event is KeyDownEvent && _controller.canSend) {
+        // A held Enter must not send whatever the next draft holds.
+        unawaited(_controller.send());
+      }
+      // An Enter that cannot send does nothing, like the send button.
       return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.escape &&
