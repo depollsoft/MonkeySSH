@@ -142,6 +142,7 @@ Future<void> _pump(
   TextScaler? textScaler,
   Widget? controls,
   AcpComposerFocusController? focusController,
+  bool enterSends = false,
   void Function(
     AcpSessionKey key,
     String localMessageId, {
@@ -181,6 +182,7 @@ Future<void> _pump(
               attachmentActions: actions,
               focusController: focusController,
               controls: controls,
+              enterSends: enterSends,
               onSteerQueuedPrompt: onSteerQueuedPrompt,
               onSteerFallbackToQueue: onSteerFallbackToQueue,
             ),
@@ -520,6 +522,164 @@ void registerWidgetAcpComposerTests() {
       await tester.pumpAndSettle();
 
       expect(manager.promptCount, 1);
+    });
+
+    testWidgets('plain Enter leaves sending to Cmd/Ctrl+Enter by default', (
+      tester,
+    ) async {
+      final manager = _RecordingManager();
+      final controller = _makeController(manager)..setText('ship it');
+      addTearDown(controller.dispose);
+      await _pump(tester, controller);
+      await tester.tap(find.byType(TextField));
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+
+      expect(manager.promptCount, 0);
+    });
+
+    group('with Enter set to send', () {
+      testWidgets('plain Enter sends once, even when held', (tester) async {
+        final manager = _RecordingManager();
+        final controller = _makeController(manager)..setText('ship it');
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, enterSends: true);
+        await tester.tap(find.byType(TextField));
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        controller.setText('next draft');
+        await tester.pump();
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 1);
+        expect(controller.text, 'next draft');
+      });
+
+      testWidgets('numpad Enter sends', (tester) async {
+        final manager = _RecordingManager();
+        final controller = _makeController(manager)..setText('ship it');
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, enterSends: true);
+        await tester.tap(find.byType(TextField));
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 1);
+      });
+
+      for (final modifier in [
+        LogicalKeyboardKey.shiftLeft,
+        LogicalKeyboardKey.altLeft,
+      ]) {
+        testWidgets('${modifier.keyLabel} + Enter adds a line at the caret', (
+          tester,
+        ) async {
+          final manager = _RecordingManager();
+          final controller = _makeController(manager)
+            ..setText('ship it', caret: 4);
+          addTearDown(controller.dispose);
+          await _pump(tester, controller, enterSends: true);
+          await tester.tap(find.byType(TextField));
+          controller.setText('ship it', caret: 4);
+          await tester.pump();
+
+          await tester.sendKeyDownEvent(modifier);
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+          await tester.sendKeyUpEvent(modifier);
+          await tester.pumpAndSettle();
+
+          expect(manager.promptCount, 0);
+          expect(controller.text, 'ship\n it');
+          expect(controller.caret, 5);
+        });
+      }
+
+      testWidgets('Cmd/Ctrl+Enter still sends', (tester) async {
+        final manager = _RecordingManager();
+        final controller = _makeController(manager)..setText('ship it');
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, enterSends: true);
+        await tester.tap(find.byType(TextField));
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 1);
+      });
+
+      testWidgets('Enter on an empty draft adds no line', (tester) async {
+        final manager = _RecordingManager();
+        final controller = _makeController(manager);
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, enterSends: true);
+        await tester.tap(find.byType(TextField));
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+
+        expect(manager.promptCount, 0);
+        expect(controller.text, isEmpty);
+      });
+
+      testWidgets('Enter accepts the open slash picker instead of sending', (
+        tester,
+      ) async {
+        final manager = _RecordingManager();
+        final controller = _makeController(
+          manager,
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(name: 'debug', description: 'Debug'),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, enterSends: true);
+        await tester.tap(find.byType(TextField));
+        await tester.enterText(find.byType(TextField), '/');
+        await tester.pump();
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+
+        expect(controller.text, '/debug ');
+        expect(manager.promptCount, 0);
+      });
+
+      testWidgets('Shift+Enter adds a line past an open slash picker', (
+        tester,
+      ) async {
+        final manager = _RecordingManager();
+        final controller = _makeController(
+          manager,
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(name: 'debug', description: 'Debug'),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, enterSends: true);
+        await tester.tap(find.byType(TextField));
+        await tester.enterText(find.byType(TextField), '/de');
+        await tester.pump();
+        expect(controller.isSlashActive, isTrue);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pump();
+
+        expect(controller.text, '/de\n');
+        expect(manager.promptCount, 0);
+      });
     });
 
     testWidgets(

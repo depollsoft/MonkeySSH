@@ -101,6 +101,26 @@ class AgentsSettingsBody extends ConsumerWidget {
             ).forSetting(SettingsControl.agentUpdates),
           ],
         ),
+        if (supportsChatEnterSends(theme.platform)) ...[
+          const SettingsSectionHeader(title: 'native chat'),
+          SettingsGroupCard(
+            children: [
+              SettingsSwitchRow(
+                key: const ValueKey('settings-chat-enter-sends'),
+                provider: chatEnterSendsNotifierProvider,
+                icon: Icons.keyboard_return_rounded,
+                title: 'Enter sends message',
+                subtitle: theme.platform == TargetPlatform.macOS
+                    ? 'Shift or Option + Enter adds a line; otherwise Enter '
+                          'adds a line and ⌘ + Enter sends'
+                    : 'Shift or Alt + Enter adds a line; otherwise Enter '
+                          'adds a line and Ctrl + Enter sends',
+                setEnabled: (notifier, {required enabled}) =>
+                    notifier.setEnabled(enabled: enabled),
+              ).forSetting(SettingsControl.chatEnterSends),
+            ],
+          ),
+        ],
         const SettingsSectionHeader(title: 'extensions'),
         SettingsGroupCard(
           children: [

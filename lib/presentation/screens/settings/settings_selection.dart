@@ -66,6 +66,9 @@ enum SettingsControl {
   /// Agent update indicators.
   agentUpdates,
 
+  /// Enter sends message.
+  chatEnterSends,
+
   /// Custom agents.
   customAgents,
 

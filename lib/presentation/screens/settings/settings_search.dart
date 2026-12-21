@@ -7,6 +7,7 @@ import '../../../domain/models/agent_catalog.dart';
 import '../../../domain/services/background_ssh_service.dart';
 import '../../../domain/services/nearby_sync_controller.dart';
 import '../../../domain/services/port_forward_browser_service.dart';
+import '../../../domain/services/settings_service.dart';
 import '../../shortcuts/app_shortcuts.dart';
 import '../../widgets/cursor_block.dart';
 import 'settings_components.dart';
@@ -259,6 +260,15 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       icon: Icons.system_update_alt_rounded,
       keywords: ['pro', 'updates', 'cli', 'version'],
     ),
+    if (supportsChatEnterSends(defaultTargetPlatform))
+      const SettingsSearchEntry(
+        target: SettingsControl.chatEnterSends,
+        title: 'Enter sends message',
+        subtitle: 'Shift or Alt + Enter adds a line in native chats',
+        category: SettingsCategory.agents,
+        icon: Icons.keyboard_return_rounded,
+        keywords: ['return', 'submit', 'newline', 'composer', 'chat', 'shift'],
+      ),
     const SettingsSearchEntry(
       target: SettingsControl.customAgents,
       title: 'Custom agents',

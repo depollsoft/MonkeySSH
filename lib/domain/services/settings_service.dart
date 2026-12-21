@@ -233,6 +233,12 @@ abstract final class SettingKeys {
   /// When disabled, the keyboard can only be toggled via the toolbar button.
   static const tapToShowKeyboard = 'tap_to_show_keyboard';
 
+  /// Whether a hardware keyboard's Enter sends the native chat message.
+  ///
+  /// When enabled, Shift+Enter and Alt/Option+Enter add a line instead. Only
+  /// desktop platforms offer it; see [supportsChatEnterSends].
+  static const chatEnterSends = 'chat_enter_sends';
+
   /// Whether anonymous analytics and crash reporting are enabled.
   static const telemetryCollection = 'telemetry_collection';
 
@@ -1279,4 +1285,23 @@ final sharedClipboardLocalReadNotifierProvider = _booleanSettingsProvider(
 final tapToShowKeyboardNotifierProvider = _booleanSettingsProvider(
   SettingKeys.tapToShowKeyboard,
   defaultValue: true,
+);
+
+/// Whether [platform] offers the "Enter sends message" chat setting.
+///
+/// Desktop only: a phone's on-screen Return key has no Shift or Alt to add a
+/// line with, and Android keyboards can report it as a hardware key event.
+bool supportsChatEnterSends(TargetPlatform platform) => switch (platform) {
+  TargetPlatform.macOS ||
+  TargetPlatform.windows ||
+  TargetPlatform.linux => true,
+  TargetPlatform.android ||
+  TargetPlatform.iOS ||
+  TargetPlatform.fuchsia => false,
+};
+
+/// Provider for sending a native chat message with a plain Enter.
+final chatEnterSendsNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.chatEnterSends,
+  defaultValue: false,
 );

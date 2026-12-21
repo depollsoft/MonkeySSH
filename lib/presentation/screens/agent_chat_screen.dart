@@ -2296,6 +2296,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   void _handleForkAtPoint(AcpForkPoint point) => unawaited(_forkAt(point));
 
+  /// Whether a plain hardware Enter sends the draft. The setting is read only
+  /// where it is offered, so a phone never loads it.
+  bool get _enterSends =>
+      supportsChatEnterSends(defaultTargetPlatform) &&
+      ref.watch(chatEnterSendsNotifierProvider);
+
   @override
   Widget build(BuildContext context) {
     ref.listen<Map<AcpSessionKey, AcpPendingComposerContext>>(
@@ -3098,6 +3104,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                       controls: _buildQuickConfigControls(
                                         session,
                                       ),
+                                      enterSends: _enterSends,
                                       onSteerQueuedPrompt:
                                           (key, id, {expectedTurnToken}) =>
                                               unawaited(
@@ -3544,6 +3551,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             providerLabel: session.providerLabel,
             cwd: acpCwdSummary(session.cwd),
             embedded: widget.embedded,
+            enterSends: _enterSends,
           ),
         )
       else
@@ -6729,11 +6737,13 @@ class _AcpEmptyConversation extends StatelessWidget {
     required this.providerLabel,
     required this.cwd,
     required this.embedded,
+    required this.enterSends,
   });
 
   final String providerLabel;
   final String cwd;
   final bool embedded;
+  final bool enterSends;
 
   @override
   Widget build(BuildContext context) {
@@ -6744,6 +6754,9 @@ class _AcpEmptyConversation extends StatelessWidget {
         theme.platform == TargetPlatform.android;
     final primaryHint = isMobile
         ? 'Type / for commands · pinch to resize.'
+        : enterSends
+        ? 'Type / for commands · Enter to send · Shift + Enter for a new line '
+              '· pinch to resize.'
         : 'Type / for commands · Ctrl/⌘ + Enter to send · pinch to resize.';
     final navHint = embedded
         ? 'Switch windows or agents from the bottom bar.'
