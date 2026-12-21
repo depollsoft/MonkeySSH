@@ -1272,6 +1272,78 @@ void registerAcpTimelineMapperTests() {
         mapped[4].toolCall.images.single.dataUri,
         'data:image/png;base64,aGk=',
       );
+
+      // Distinct resource links are preserved alongside embedded images and
+      // deduplicated against matching image URIs.
+      final mixedTimeline = AcpTimeline(
+        entries: [
+          AcpToolCallEntry(
+            toolCallId: 'embedded-plus-two-links',
+            order: 0,
+            name: 'view_image',
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            content: const [
+              AcpToolContentBlock(
+                content: AcpImageContent(data: 'aGk=', mimeType: 'image/png'),
+              ),
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: '/tmp/a.png',
+                  uri: '/tmp/a.png',
+                ),
+              ),
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: '/tmp/b.png',
+                  uri: '/tmp/b.png',
+                ),
+              ),
+            ],
+          ),
+          AcpToolCallEntry(
+            toolCallId: 'embedded-uri-plus-distinct-and-dup-links',
+            order: 1,
+            name: 'view_image',
+            toolKind: AcpToolKind.read,
+            status: AcpToolStatus.completed,
+            content: const [
+              AcpToolContentBlock(
+                content: AcpImageContent(
+                  data: 'aGk=',
+                  mimeType: 'image/png',
+                  uri: '/tmp/a.png',
+                ),
+              ),
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: '/tmp/a.png',
+                  uri: '/tmp/a.png',
+                ),
+              ),
+              AcpToolContentBlock(
+                content: AcpResourceLinkContent(
+                  name: '/tmp/b.png',
+                  uri: '/tmp/b.png',
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+      final mixedMapped = mapAcpSessionTimeline(_state(timeline: mixedTimeline))
+          .whereType<p.AcpToolCallEntry>()
+          .toList();
+      expect(mixedMapped[0].toolCall.images, hasLength(3));
+      expect(
+        mixedMapped[0].toolCall.images.map((image) => image.uri).toList(),
+        [null, '/tmp/a.png', '/tmp/b.png'],
+      );
+      expect(mixedMapped[1].toolCall.images, hasLength(2));
+      expect(
+        mixedMapped[1].toolCall.images.map((image) => image.uri).toList(),
+        ['/tmp/a.png', '/tmp/b.png'],
+      );
     });
 
     test(
@@ -1411,6 +1483,42 @@ void registerAcpTimelineMapperTests() {
                     'type': 'image',
                     'data': 'aGk=',
                     'mimeType': 'image/png',
+                    'annotations': {
+                      'audience': ['assistant'],
+                    },
+                  },
+                ],
+              },
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'remote-file-host-with-local-location',
+              order: 8,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/shot.png')],
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: 'shot.png',
+                    uri: 'file://other-host/share/shot.png',
+                  ),
+                ),
+              ],
+            ),
+            AcpToolCallEntry(
+              toolCallId: 'hidden-raw-resource-link',
+              order: 9,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/secret.png')],
+              rawOutput: const {
+                'content': [
+                  {
+                    'type': 'resource_link',
+                    'name': '/tmp/secret.png',
+                    'uri': '/tmp/secret.png',
                     'annotations': {
                       'audience': ['assistant'],
                     },

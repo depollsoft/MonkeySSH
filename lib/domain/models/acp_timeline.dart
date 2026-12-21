@@ -282,22 +282,47 @@ const _toolImageResourceExtensions = <String>{
   '.bmp',
 };
 
+final _toolImageSchemePattern = RegExp('^[A-Za-z][A-Za-z0-9+.-]*:');
+final _toolImageWindowsDrivePattern = RegExp(r'^[A-Za-z]:[/\\]');
+
 bool _looksLikeToolImageResourceLink({required String uri, String? mimeType}) {
   final normalizedMime = mimeType?.split(';').first.trim().toLowerCase();
   if (normalizedMime != null && normalizedMime.isNotEmpty) {
-    return normalizedMime.startsWith('image/') &&
-        normalizedMime != 'image/svg+xml';
+    if (!normalizedMime.startsWith('image/') ||
+        normalizedMime == 'image/svg+xml') {
+      return false;
+    }
   }
   var path = uri.trim();
-  if (path.isEmpty) return false;
+  if (path.isEmpty || path.startsWith('//') || path.startsWith(r'\\')) {
+    return false;
+  }
   if (path.length >= 5 && path.substring(0, 5).toLowerCase() == 'file:') {
     final parsed = Uri.tryParse(path);
-    if (parsed == null) return false;
+    if (parsed == null || parsed.scheme.toLowerCase() != 'file') {
+      return false;
+    }
+    if (parsed.host.isNotEmpty && parsed.host.toLowerCase() != 'localhost') {
+      return false;
+    }
     try {
       path = Uri.decodeComponent(parsed.path);
     } on FormatException {
       return false;
     }
+    if (!path.startsWith('/') || path.startsWith('//') || path == '/') {
+      return false;
+    }
+  } else if (!path.startsWith('/') &&
+      !_toolImageWindowsDrivePattern.hasMatch(path) &&
+      (_toolImageSchemePattern.hasMatch(path) ||
+          path == '~' ||
+          path.startsWith('~/') ||
+          path.startsWith(r'~\'))) {
+    return false;
+  }
+  if (normalizedMime != null && normalizedMime.isNotEmpty) {
+    return true;
   }
   final lastSlash = math.max(path.lastIndexOf('/'), path.lastIndexOf(r'\'));
   final lastDot = path.lastIndexOf('.');
@@ -5255,8 +5280,14 @@ Object? _boundStructuredToolPayload(
   }
   if (payload is Map) {
     if (payload
-        case {'type': 'image', 'annotations': {'audience': final List audience}}
-        when audience.isNotEmpty && !audience.contains('user')) {
+        case {
+          'type': final String rawType,
+          'annotations': {'audience': final List audience},
+        }
+        when (rawType.toLowerCase() == 'image' ||
+                rawType.toLowerCase() == 'resource_link') &&
+            audience.isNotEmpty &&
+            !audience.contains('user')) {
       // Do not trim away the audience but keep the image or its URI.
       return const {'_truncated': true};
     }

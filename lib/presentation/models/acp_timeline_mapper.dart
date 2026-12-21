@@ -2457,6 +2457,7 @@ List<AcpImageContent> _readImagePreviews(
   bool hiddenRawImage = false,
   String? sessionCwd,
 }) {
+  const maxImages = 8;
   if (entry.imageResults == d.AcpToolImageResults.restricted ||
       hiddenRawImage) {
     return images;
@@ -2482,11 +2483,26 @@ List<AcpImageContent> _readImagePreviews(
         ];
       }
     }
+    final merged = <AcpImageContent>[...images];
+    final seenUris = <String>{
+      for (final image in images)
+        if (image.uri case final uri? when !uri.startsWith('data:')) uri,
+    };
+    for (final link in resourceImageLinks) {
+      if (merged.length >= maxImages) break;
+      final uri = link.uri;
+      if (uri != null && seenUris.contains(uri)) continue;
+      if (uri != null) seenUris.add(uri);
+      merged.add(link);
+    }
+    return merged;
   }
 
-  final isExplicitImageView =
-      isExplicitAcpImageViewTool(entry, toolName) &&
-      !hasUnpreviewableResourceLink;
+  if (hasUnpreviewableResourceLink && images.isEmpty && trimmedImages == 0) {
+    return images;
+  }
+
+  final isExplicitImageView = isExplicitAcpImageViewTool(entry, toolName);
   if (presentation is! AcpReadToolPresentation ||
       entry.status != d.AcpToolStatus.completed ||
       images.length + trimmedImages > 1 ||
@@ -2554,7 +2570,15 @@ List<AcpImageContent> _readImagePreviews(
     if (visitedNodes++ >= maxNodes || value == null || depth > 6) return;
     if (value is Map) {
       final map = value;
-      if (map['type']?.toString().toLowerCase() == 'image') {
+      final blockType = map['type']?.toString().toLowerCase();
+      if (blockType == 'resource_link') {
+        if (map['annotations'] case {'audience': final List audience}
+            when audience.isNotEmpty && !audience.contains('user')) {
+          hiddenImage = true;
+        }
+        return;
+      }
+      if (blockType == 'image') {
         if (map['annotations'] case {'audience': final List audience}
             when audience.isNotEmpty && !audience.contains('user')) {
           hiddenImage = true;

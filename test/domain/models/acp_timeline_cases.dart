@@ -2681,6 +2681,21 @@ void registerDomainModelsAcpTimelineTests() {
           ],
         );
         expect(privateTextLink.imageResults, AcpToolImageResults.restricted);
+
+        // Non-local resource links do not count as same-host single images.
+        final remoteHostLink = AcpToolCallEntry(
+          toolCallId: 'remote-host-link',
+          order: 7,
+          content: const [
+            AcpToolContentBlock(
+              content: AcpResourceLinkContent(
+                name: 'shot.png',
+                uri: 'file://other-host/share/shot.png',
+              ),
+            ),
+          ],
+        );
+        expect(remoteHostLink.imageResults, AcpToolImageResults.none);
       });
 
       test('shows the prompts that wait in a queue kept elsewhere, in that '
