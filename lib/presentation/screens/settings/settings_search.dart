@@ -152,6 +152,24 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['wakelock', 'sleep', 'dim', 'display'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.autoReconnectOpenHosts,
+      title: 'Reconnect open hosts',
+      subtitle:
+          'Reconnect hosts that were still open after an unexpected close',
+      category: SettingsCategory.terminal,
+      icon: Icons.sync_rounded,
+      keywords: [
+        'reconnect',
+        'restore',
+        'launch',
+        'startup',
+        'crash',
+        'background',
+        'sessions',
+        'hosts',
+      ],
+    ),
+    const SettingsSearchEntry(
       target: SettingsControl.confirmClose,
       title: 'Confirm before closing mux windows',
       subtitle: 'Ask before closing tmux or MonkeyMux windows',

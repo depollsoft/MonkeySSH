@@ -171,6 +171,12 @@ abstract final class SettingKeys {
   /// Device-local reference to the last foreground terminal or native chat.
   static const lastSession = 'last_session';
 
+  /// Whether to reconnect hosts that were still open after an unexpected close.
+  static const autoReconnectOpenHosts = 'auto_reconnect_open_hosts';
+
+  /// Device-local list of hosts that were open before an unexpected app close.
+  static const openHostsRestore = 'open_hosts_restore';
+
   /// Canonical key of the last selected ACP session (JSON string).
   static const acpLastSelectedSession = 'acp_last_selected_session';
 
@@ -1364,4 +1370,10 @@ bool supportsChatEnterSends(TargetPlatform platform) => switch (platform) {
 final chatEnterSendsNotifierProvider = _booleanSettingsProvider(
   SettingKeys.chatEnterSends,
   defaultValue: false,
+);
+
+/// Provider for automatically reconnecting open hosts after an unexpected close.
+final autoReconnectOpenHostsNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.autoReconnectOpenHosts,
+  defaultValue: true,
 );

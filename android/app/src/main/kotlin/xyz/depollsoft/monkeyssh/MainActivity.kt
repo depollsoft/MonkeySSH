@@ -338,6 +338,9 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onDestroy() {
         transferGeneration++
+        if (isFinishing && !isChangingConfigurations) {
+            SshServiceChannelHandler.notifyExplicitAppClose()
+        }
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null)
         SshServiceChannelHandler.detachActivity(this)
         pairingPrivacyChannel?.setMethodCallHandler(null)

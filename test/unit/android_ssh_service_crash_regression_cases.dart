@@ -197,5 +197,28 @@ void registerAndroidSshServiceCrashRegressionTests() {
         );
       },
     );
+
+    test('explicit app close notifications never initialize a new engine', () {
+      expect(
+        _body(service, 'onTaskRemoved'),
+        contains('SshServiceChannelHandler.notifyExplicitAppClose()'),
+      );
+      expect(
+        _body(activity, 'onDestroy'),
+        contains('if (isFinishing && !isChangingConfigurations)'),
+      );
+      expect(
+        _body(activity, 'onDestroy'),
+        contains('SshServiceChannelHandler.notifyExplicitAppClose()'),
+      );
+      expect(
+        _body(channel, 'notifyExplicitAppClose'),
+        contains('methodChannel?.invokeMethod("onExplicitAppClose", null)'),
+      );
+      expect(
+        _body(channel, 'notifyExplicitAppClose'),
+        isNot(contains('ensureSharedFlutterEngine')),
+      );
+    });
   });
 }

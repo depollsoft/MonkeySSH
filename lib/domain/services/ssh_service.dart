@@ -1442,13 +1442,22 @@ enum _ForwardingHold { link, share }
 /// attempt can be abandoned immediately instead of waiting for its timeout.
 class SshConnectionCancellationToken {
   /// Creates a single-use token for one connection attempt.
-  SshConnectionCancellationToken({bool deferAutomaticForwarding = false})
-    : _hold = deferAutomaticForwarding ? _ForwardingHold.share : null;
+  SshConnectionCancellationToken({
+    bool deferAutomaticForwarding = false,
+    this.allowInteractivePrompts = true,
+  }) : _hold = deferAutomaticForwarding ? _ForwardingHold.share : null;
 
   /// A link grants permission to connect without starting saved forwards.
-  SshConnectionCancellationToken.forLink() : _hold = _ForwardingHold.link;
+  SshConnectionCancellationToken.forLink()
+    : _hold = _ForwardingHold.link,
+      allowInteractivePrompts = true;
 
   final _ForwardingHold? _hold;
+
+  /// Whether this attempt may open interactive UI prompts (host key trust or
+  /// interactive authentication). Background startup restore disables this so
+  /// unexpected-close recovery never interrupts the user with modal dialogs.
+  final bool allowInteractivePrompts;
 
   /// A new connection needs a separate decision to start forwarding.
   /// Reusing a connection never changes its configuration.
@@ -2460,9 +2469,12 @@ class SshService {
           'timeoutSeconds': config.connectionTimeout.inSeconds,
         },
       );
+      final allowInteractivePrompts =
+          cancellationToken?.allowInteractivePrompts ?? true;
       final verificationService = _createHostKeyVerificationService(
         config,
         cancellationToken,
+        allowInteractivePrompts: allowInteractivePrompts,
       );
       final gate = _InteractiveAuthGate();
       authGate = gate;
@@ -2470,6 +2482,7 @@ class SshService {
         config,
         gate,
         cancellationToken,
+        allowInteractivePrompts: allowInteractivePrompts,
       );
 
       final identitiesFuture = parsedIdentities != null
@@ -2917,10 +2930,13 @@ class SshService {
   _InteractiveAuthHandlers _buildInteractiveAuthHandlers(
     SshConnectionConfig config,
     _InteractiveAuthGate gate,
-    SshConnectionCancellationToken? cancellationToken,
-  ) {
+    SshConnectionCancellationToken? cancellationToken, {
+    bool allowInteractivePrompts = true,
+  }) {
     final staticPassword = config.password;
-    final promptHandler = interactiveAuthPromptHandler;
+    final promptHandler = allowInteractivePrompts
+        ? interactiveAuthPromptHandler
+        : null;
     final hostLabel = '${config.username}@${config.hostname}:${config.port}';
 
     SSHPasswordRequestHandler? onPasswordRequest;
@@ -3187,8 +3203,9 @@ class SshService {
 
   HostKeyVerificationService _createHostKeyVerificationService(
     SshConnectionConfig config,
-    SshConnectionCancellationToken? token,
-  ) {
+    SshConnectionCancellationToken? token, {
+    bool allowInteractivePrompts = true,
+  }) {
     final repository = knownHostsRepository;
     if (repository == null) {
       throw HostKeyVerificationException(
@@ -3199,7 +3216,7 @@ class SshService {
 
     return HostKeyVerificationService(
       knownHostsRepository: repository,
-      promptHandler: hostKeyPromptHandler,
+      promptHandler: allowInteractivePrompts ? hostKeyPromptHandler : null,
       cancellation: token?.cancelled,
     );
   }
@@ -8139,12 +8156,96 @@ final connectionAttemptProvider =
           .getConnectionAttempt(hostId);
     });
 
+/// Lifecycle transition emitted by [ActiveSessionsNotifier].
+sealed class ActiveSessionLifecycleEvent {
+  const ActiveSessionLifecycleEvent();
+}
+
+/// A connection attempt started for [hostId] with progress [owner].
+final class ActiveSessionAttemptStartedEvent
+    extends ActiveSessionLifecycleEvent {
+  /// Creates an [ActiveSessionAttemptStartedEvent].
+  const ActiveSessionAttemptStartedEvent({
+    required this.hostId,
+    required this.owner,
+  });
+
+  /// Target host ID.
+  final int hostId;
+
+  /// Progress owner token identity for the new attempt.
+  final Object owner;
+}
+
+/// A session reached [SshConnectionState.connected].
+final class ActiveSessionConnectedEvent extends ActiveSessionLifecycleEvent {
+  /// Creates an [ActiveSessionConnectedEvent].
+  const ActiveSessionConnectedEvent({
+    required this.hostId,
+    required this.connectionId,
+    required this.isDemo,
+  });
+
+  /// Connected host ID.
+  final int hostId;
+
+  /// Connection ID within the current process.
+  final int connectionId;
+
+  /// Whether this connection targets the synthetic App Review demo host.
+  final bool isDemo;
+}
+
+/// A session was removed from [ActiveSessionsNotifier].
+final class ActiveSessionDisconnectedEvent extends ActiveSessionLifecycleEvent {
+  /// Creates an [ActiveSessionDisconnectedEvent].
+  const ActiveSessionDisconnectedEvent({
+    required this.hostId,
+    required this.connectionId,
+    required this.explicit,
+  });
+
+  /// Disconnected host ID.
+  final int hostId;
+
+  /// Removed connection ID.
+  final int connectionId;
+
+  /// Whether the disconnect was initiated explicitly rather than by a drop.
+  final bool explicit;
+}
+
+/// All sessions were explicitly disconnected via `disconnectAll`.
+final class ActiveSessionsClearedEvent extends ActiveSessionLifecycleEvent {
+  /// Creates an [ActiveSessionsClearedEvent].
+  const ActiveSessionsClearedEvent();
+}
+
 /// Notifier for active SSH sessions state.
 class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   static const _previewStateRefreshInterval = Duration(milliseconds: 150);
   static const _maxTerminalNotificationExpiries = 256;
 
   late final SshService _sshService;
+  final Set<void Function(ActiveSessionLifecycleEvent)> _lifecycleListeners =
+      {};
+
+  /// Registers [listener] for connect, disconnect, and attempt-start events.
+  /// Returns a callback that removes the listener.
+  VoidCallback addLifecycleListener(
+    void Function(ActiveSessionLifecycleEvent) listener,
+  ) {
+    _lifecycleListeners.add(listener);
+    return () => _lifecycleListeners.remove(listener);
+  }
+
+  void _emitLifecycleEvent(ActiveSessionLifecycleEvent event) {
+    if (_lifecycleListeners.isEmpty) return;
+    for (final listener in _lifecycleListeners.toList(growable: false)) {
+      listener(event);
+    }
+  }
+
   final Map<int, int> _connectionHostIds = {};
   final Map<int, String> _connectionSessionTitles = {};
   final Map<int, ConnectionAttemptStatus> _connectionAttempts = {};
@@ -8217,6 +8318,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       _automaticForwardHostReconfigurationQueues.clear();
       _automaticForwardReconfigurationQueues.clear();
       _automaticForwardHeldHostIds.clear();
+      _lifecycleListeners.clear();
     });
     _connectionHostIds.clear();
     _forwardingHolds.clear();
@@ -8290,6 +8392,12 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     // Only the newest attempt may publish progress for a host. An older
     // cancellation or late callback can outlive a new connection dialog.
     _progressOwners[hostId] = cancellationToken._progressKey;
+    _emitLifecycleEvent(
+      ActiveSessionAttemptStartedEvent(
+        hostId: hostId,
+        owner: cancellationToken._progressKey,
+      ),
+    );
     _connectionAttempts.remove(hostId);
     _connectionCancellationTokens
         .putIfAbsent(hostId, () => <SshConnectionCancellationToken>{})
@@ -8440,6 +8548,13 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         _attachSessionListeners(session);
       }
       state = {...state, connectionId: SshConnectionState.connected};
+      _emitLifecycleEvent(
+        ActiveSessionConnectedEvent(
+          hostId: hostId,
+          connectionId: connectionId,
+          isDemo: session != null && isAppReviewDemoSession(session),
+        ),
+      );
       if (session != null) {
         unawaited(reconfigureAutomaticPortForwardingForHost(hostId));
       }
@@ -8546,6 +8661,15 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     try {
       final closing = _sshService.disconnect(connectionId);
       state = {...state}..remove(connectionId);
+      if (hostId != null) {
+        _emitLifecycleEvent(
+          ActiveSessionDisconnectedEvent(
+            hostId: hostId,
+            connectionId: connectionId,
+            explicit: message == null,
+          ),
+        );
+      }
       if (hostId != null && message != null) {
         reportConnectionAttemptError(hostId, message);
       }
@@ -8600,6 +8724,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     try {
       final closing = _sshService.disconnectAll();
       state = {...state}..removeWhere((id, _) => sessions.containsKey(id));
+      _emitLifecycleEvent(const ActiveSessionsClearedEvent());
       await closing;
     } finally {
       try {

@@ -14,6 +14,31 @@ class BackgroundSshService {
   BackgroundSshService._();
 
   static const _channel = MethodChannel('xyz.depollsoft.monkeyssh/ssh_service');
+  static final Set<VoidCallback> _explicitAppCloseListeners = {};
+  static bool _channelHandlerInstalled = false;
+
+  /// Registers [listener] to be notified when the native platform reports an
+  /// explicit whole-app close (for example Android finishing the activity or
+  /// swiping away from Recents). Returns a callback that unregisters it.
+  static VoidCallback addExplicitAppCloseListener(VoidCallback listener) {
+    _explicitAppCloseListeners.add(listener);
+    if (!_channelHandlerInstalled) {
+      _channelHandlerInstalled = true;
+      _channel.setMethodCallHandler(_handleIncomingMethodCall);
+    }
+    return () => _explicitAppCloseListeners.remove(listener);
+  }
+
+  static Future<void> _handleIncomingMethodCall(MethodCall call) async {
+    if (call.method == 'onExplicitAppClose') {
+      for (final listener in _explicitAppCloseListeners.toList(
+        growable: false,
+      )) {
+        listener();
+      }
+    }
+  }
+
   static bool get _supportsPlatform =>
       debugIsSupportedPlatformOverride ??
       (!kIsWeb && (Platform.isAndroid || Platform.isIOS));
