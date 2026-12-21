@@ -4,6 +4,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -1058,6 +1060,107 @@ void registerDomainServicesSettingsServiceTests() {
           await Future.wait([collapse, expand, finalCollapse]);
           expect(
             await restartedService.getBool(SettingKeys.muxSidebarExpanded),
+            isFalse,
+          );
+        });
+
+        test(
+          'defaultShowKeyboardToolbar defaults off on macOS and on elsewhere',
+          () {
+            expect(defaultShowKeyboardToolbar(TargetPlatform.macOS), isFalse);
+            expect(defaultShowKeyboardToolbar(TargetPlatform.iOS), isTrue);
+            expect(defaultShowKeyboardToolbar(TargetPlatform.android), isTrue);
+            expect(defaultShowKeyboardToolbar(TargetPlatform.linux), isTrue);
+            expect(defaultShowKeyboardToolbar(TargetPlatform.windows), isTrue);
+          },
+        );
+
+        test('showKeyboardToolbarNotifierProvider defaults off on macOS and persists across runs', () async {
+          final previousPlatform = debugDefaultTargetPlatformOverride;
+          debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+          addTearDown(
+            () => debugDefaultTargetPlatformOverride = previousPlatform,
+          );
+
+          final container = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              settingsServiceProvider.overrideWithValue(service),
+            ],
+          );
+          addTearDown(container.dispose);
+
+          expect(container.read(showKeyboardToolbarNotifierProvider), isFalse);
+
+          final showWrite = container
+              .read(showKeyboardToolbarNotifierProvider.notifier)
+              .setVisible(visible: true);
+          expect(container.read(showKeyboardToolbarNotifierProvider), isTrue);
+          await showWrite;
+          expect(
+            await service.getBool(SettingKeys.showKeyboardToolbar),
+            isTrue,
+          );
+
+          final restartedService = SettingsService(db);
+          await restartedService.preload();
+          final restartedContainer = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              settingsServiceProvider.overrideWithValue(restartedService),
+            ],
+          );
+          addTearDown(restartedContainer.dispose);
+          expect(
+            restartedContainer.read(showKeyboardToolbarNotifierProvider),
+            isTrue,
+          );
+        });
+
+        test('showKeyboardToolbarNotifierProvider defaults on outside macOS and serializes toggles', () async {
+          final previousPlatform = debugDefaultTargetPlatformOverride;
+          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+          addTearDown(
+            () => debugDefaultTargetPlatformOverride = previousPlatform,
+          );
+
+          final container = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              settingsServiceProvider.overrideWithValue(service),
+            ],
+          );
+          addTearDown(container.dispose);
+
+          expect(container.read(showKeyboardToolbarNotifierProvider), isTrue);
+
+          final notifier = container.read(
+            showKeyboardToolbarNotifierProvider.notifier,
+          );
+          final hide = notifier.setVisible(visible: false);
+          final show = notifier.setVisible(visible: true);
+          final finalHide = notifier.setVisible(visible: false);
+          expect(container.read(showKeyboardToolbarNotifierProvider), isFalse);
+          await Future.wait([hide, show, finalHide]);
+          expect(
+            await service.getBool(
+              SettingKeys.showKeyboardToolbar,
+              defaultValue: true,
+            ),
+            isFalse,
+          );
+
+          final restartedService = SettingsService(db);
+          await restartedService.preload();
+          final restartedContainer = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              settingsServiceProvider.overrideWithValue(restartedService),
+            ],
+          );
+          addTearDown(restartedContainer.dispose);
+          expect(
+            restartedContainer.read(showKeyboardToolbarNotifierProvider),
             isFalse,
           );
         });

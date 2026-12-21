@@ -10,6 +10,7 @@ import 'package:drift/drift.dart'
         GeneratedColumn,
         StringExpressionOperators,
         Value;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -232,6 +233,12 @@ abstract final class SettingKeys {
   ///
   /// When disabled, the keyboard can only be toggled via the toolbar button.
   static const tapToShowKeyboard = 'tap_to_show_keyboard';
+
+  /// Whether the terminal's extended keyboard toolbar is shown.
+  ///
+  /// Device-local because desktop platforms with a hardware keyboard (such as
+  /// macOS) default to off while touch platforms default to on.
+  static const showKeyboardToolbar = 'show_keyboard_toolbar';
 
   /// Whether a hardware keyboard's Enter sends the native chat message.
   ///
@@ -1286,6 +1293,59 @@ final tapToShowKeyboardNotifierProvider = _booleanSettingsProvider(
   SettingKeys.tapToShowKeyboard,
   defaultValue: true,
 );
+
+/// Whether the terminal's extended keyboard toolbar starts visible on
+/// [platform] when the user has not saved a choice yet.
+bool defaultShowKeyboardToolbar(TargetPlatform platform) =>
+    platform != TargetPlatform.macOS;
+
+/// Notifier for terminal extended keyboard toolbar visibility with optimistic
+/// updates and serialized persistence.
+class ShowKeyboardToolbarNotifier extends _AsyncSettingsNotifier<bool> {
+  Future<void> _writeChain = Future<void>.value();
+  int _latestWriteToken = 0;
+
+  @override
+  bool get _defaultValue => defaultShowKeyboardToolbar(defaultTargetPlatform);
+
+  @override
+  bool? _tryLoadSync(SettingsService settings) => settings.isPreloaded
+      ? settings.peekBool(
+          SettingKeys.showKeyboardToolbar,
+          defaultValue: _defaultValue,
+        )
+      : null;
+
+  @override
+  Future<bool> _loadValue(SettingsService settings) => settings.getBool(
+    SettingKeys.showKeyboardToolbar,
+    defaultValue: _defaultValue,
+  );
+
+  /// Persists whether the terminal extended keyboard toolbar should be shown.
+  Future<void> setVisible({required bool visible}) async {
+    _setPersistedState(visible);
+    final writeToken = ++_latestWriteToken;
+    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
+      if (_isDisposed || writeToken != _latestWriteToken) {
+        return;
+      }
+      await _settingsService.setBool(
+        SettingKeys.showKeyboardToolbar,
+        value: visible,
+      );
+    });
+    _writeChain = nextWrite;
+    await nextWrite;
+  }
+}
+
+/// Provider for terminal extended keyboard toolbar visibility with write
+/// capability.
+final showKeyboardToolbarNotifierProvider =
+    NotifierProvider<ShowKeyboardToolbarNotifier, bool>(
+      ShowKeyboardToolbarNotifier.new,
+    );
 
 /// Whether [platform] offers the "Enter sends message" chat setting.
 ///
