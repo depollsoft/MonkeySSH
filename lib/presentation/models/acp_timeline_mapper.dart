@@ -2498,7 +2498,7 @@ List<AcpImageContent> _readImagePreviews(
     return merged;
   }
 
-  if (hasUnpreviewableResourceLink && images.isEmpty && trimmedImages == 0) {
+  if (hasUnpreviewableResourceLink) {
     return images;
   }
 

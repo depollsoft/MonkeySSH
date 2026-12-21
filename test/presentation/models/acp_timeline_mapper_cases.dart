@@ -1526,6 +1526,27 @@ void registerAcpTimelineMapperTests() {
                 ],
               },
             ),
+            AcpToolCallEntry(
+              toolCallId: 'remote-link-with-trimmed-raw-image',
+              order: 10,
+              name: 'view_image',
+              toolKind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+              locations: const [AcpToolLocation(path: '/tmp/shot.png')],
+              content: const [
+                AcpToolContentBlock(
+                  content: AcpResourceLinkContent(
+                    name: 'shot.png',
+                    uri: 'file://other-host/share/shot.png',
+                  ),
+                ),
+              ],
+              rawOutput: const {
+                'content': [
+                  {'type': 'image', '_truncated': true},
+                ],
+              },
+            ),
           ],
         );
 
@@ -1534,6 +1555,42 @@ void registerAcpTimelineMapperTests() {
         ).whereType<p.AcpToolCallEntry>()) {
           expect(entry.toolCall.images, isEmpty, reason: entry.id);
         }
+
+        // An oversized assistant-only raw resource_link stays restricted even
+        // after history bounding trims rawOutput to a truncation marker.
+        final paddedNote = 'x' * 2048;
+        final trimmedRawPrivate =
+            AcpTimelineBuilder(
+              limits: const AcpTimelineLimits(maxEntryBytes: 512),
+            )..apply(
+              AcpToolCallUpdate(
+                toolCallId: 'trimmed-raw-private-link',
+                isInitial: true,
+                name: 'view_image',
+                toolKind: AcpToolKind.read,
+                status: AcpToolStatus.completed,
+                locations: const [AcpToolLocation(path: '/tmp/secret.png')],
+                rawOutput: {
+                  'content': [
+                    {
+                      'type': 'resource_link',
+                      'name': '/tmp/secret.png',
+                      'uri': '/tmp/secret.png',
+                      'description': paddedNote,
+                      'annotations': {
+                        'audience': ['assistant'],
+                      },
+                    },
+                  ],
+                },
+              ),
+            );
+        final trimmedEntry =
+            mapAcpSessionTimeline(
+                  _state(timeline: trimmedRawPrivate.snapshot()),
+                ).single
+                as p.AcpToolCallEntry;
+        expect(trimmedEntry.toolCall.images, isEmpty);
       },
     );
 

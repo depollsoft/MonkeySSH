@@ -391,6 +391,41 @@ _AcpToolImageState _appendToolImageState(
   return current;
 }
 
+bool _rawOutputHasRestrictedMedia(Object? rawOutput) {
+  const maxNodes = 256;
+  var visited = 0;
+  bool visit(Object? value, int depth) {
+    if (visited++ >= maxNodes || value == null || depth > 6) return false;
+    if (value is Map) {
+      final rawType = value['type'];
+      if (rawType is String) {
+        final lower = rawType.toLowerCase();
+        if (lower == 'image' || lower == 'resource_link') {
+          if (value['annotations'] case {'audience': final List audience}
+              when audience.isNotEmpty && !audience.contains('user')) {
+            return true;
+          }
+          return false;
+        }
+      }
+      for (final entry in value.entries) {
+        if (visited >= maxNodes) return false;
+        if (visit(entry.value, depth + 1)) return true;
+      }
+      return false;
+    }
+    if (value is Iterable) {
+      for (final child in value) {
+        if (visited >= maxNodes) return false;
+        if (visit(child, depth + 1)) return true;
+      }
+    }
+    return false;
+  }
+
+  return visit(rawOutput, 0);
+}
+
 _AcpToolImageState _toolImageStateFromContent(List<AcpToolContent> content) {
   var state = _emptyToolImageState;
   for (final item in content) {
@@ -4691,6 +4726,12 @@ class AcpTimelineBuilder {
       remaining = math.max(0, remaining - used);
     }
 
+    final boundedImageState =
+        !entry._imageState.restricted &&
+            _rawOutputHasRestrictedMedia(entry.rawOutput)
+        ? (embedded: 0, links: 0, restricted: true)
+        : entry._imageState;
+
     var rawOutput = entry.rawOutput;
     if (rawOutput != null) {
       final share = remaining + 4;
@@ -4705,7 +4746,7 @@ class AcpTimelineBuilder {
       reason: reason,
       toolKind: entry.toolKind,
       status: entry.status,
-      imageState: entry._imageState,
+      imageState: boundedImageState,
       content: [
         for (var i = 0; i < entry.content.length; i++)
           if (keptContent.contains(i)) entry.content[i],
