@@ -826,6 +826,16 @@ class _AcpComposerState extends State<AcpComposer>
     if (isComposing) {
       return KeyEventResult.ignored;
     }
+    if (widget.enterSends &&
+        isEnter &&
+        (HardwareKeyboard.instance.isShiftPressed ||
+            HardwareKeyboard.instance.isAltPressed)) {
+      // Before the slash picker, which would take the Enter as its accept key.
+      // Shift+Enter adds a line by itself on some platforms, and Alt+Enter on
+      // none, so both are inserted here.
+      _insertExternalText('\n');
+      return KeyEventResult.handled;
+    }
     final slashKey = switch (event.logicalKey) {
       LogicalKeyboardKey.arrowDown => _SlashKey.next,
       LogicalKeyboardKey.arrowUp => _SlashKey.previous,
@@ -839,13 +849,8 @@ class _AcpComposerState extends State<AcpComposer>
       return KeyEventResult.handled;
     }
     if (widget.enterSends && isEnter) {
-      // Shift+Enter adds a line by itself on some platforms, and Alt+Enter on
-      // none, so both are inserted here.
-      if (HardwareKeyboard.instance.isShiftPressed ||
-          HardwareKeyboard.instance.isAltPressed) {
-        _insertExternalText('\n');
-      } else if (event is KeyDownEvent && _controller.canSend) {
-        // A held Enter must not send whatever the next draft holds.
+      // A held Enter must not send whatever the next draft holds.
+      if (event is KeyDownEvent && _controller.canSend) {
         unawaited(_controller.send());
       }
       // An Enter that cannot send does nothing, like the send button.

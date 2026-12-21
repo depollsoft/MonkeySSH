@@ -652,6 +652,34 @@ void registerWidgetAcpComposerTests() {
         expect(controller.text, '/debug ');
         expect(manager.promptCount, 0);
       });
+
+      testWidgets('Shift+Enter adds a line past an open slash picker', (
+        tester,
+      ) async {
+        final manager = _RecordingManager();
+        final controller = _makeController(
+          manager,
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(name: 'debug', description: 'Debug'),
+            ],
+          ),
+        );
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, enterSends: true);
+        await tester.tap(find.byType(TextField));
+        await tester.enterText(find.byType(TextField), '/de');
+        await tester.pump();
+        expect(controller.isSlashActive, isTrue);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pump();
+
+        expect(controller.text, '/de\n');
+        expect(manager.promptCount, 0);
+      });
     });
 
     testWidgets(
