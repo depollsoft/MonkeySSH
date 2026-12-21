@@ -10,6 +10,7 @@ class MainFlutterWindow: NSWindow {
     self.minSize = NSSize(width: 480, height: 400)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    AppPermissionsPlugin.register(in: flutterViewController)
     if let appDelegate = NSApplication.shared.delegate as? AppDelegate {
       appDelegate.setupFlutterMethodChannels(with: flutterViewController)
     }

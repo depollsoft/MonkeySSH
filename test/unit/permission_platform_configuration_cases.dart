@@ -6,6 +6,7 @@ import 'package:monkeyssh/domain/services/app_permission_service.dart';
 const _androidPlugin =
     'android/app/src/main/kotlin/xyz/depollsoft/monkeyssh/AppPermissionsPlugin.kt';
 const _iosPlugin = 'ios/Runner/AppPermissionsPlugin.swift';
+const _macosPlugin = 'macos/Runner/AppPermissionsPlugin.swift';
 
 /// Asserts [registration] (built from the registry argument captured by
 /// [generated]) appears in [source] inside the same function as that
@@ -148,6 +149,49 @@ void registerPermissionPlatformConfigurationTests() {
             'AppPermissionsPlugin.register(in: $registry)',
         functionKeyword: 'func ',
       );
+    });
+
+    test('macos compiles and registers the location handler', () {
+      // CoreWLAN gives the Wi-Fi SSID only to apps allowed to use Location
+      // Services, so without this handler "Skip jump host on Wi-Fi" never
+      // matches on macOS.
+      final plugin = File(_macosPlugin).readAsStringSync();
+      expect(plugin, contains('"${AppPermissionService.channelName}"'));
+      expect(plugin, contains('"${AppPermission.locationWhenInUse.name}"'));
+      expect(plugin, contains('requestWhenInUseAuthorization()'));
+      expect(plugin, contains('"openAppSettings"'));
+
+      final project = File('macos/Runner.xcodeproj/project.pbxproj')
+          .readAsStringSync();
+      expect(project, contains('AppPermissionsPlugin.swift in Sources'));
+      _expectRegisteredBesideGeneratedPlugins(
+        File('macos/Runner/MainFlutterWindow.swift').readAsStringSync(),
+        generated: RegExp(r'RegisterGeneratedPlugins\(registry: (\w+)\)'),
+        registration: (registry) =>
+            'AppPermissionsPlugin.register(in: $registry)',
+        functionKeyword: 'func ',
+      );
+    });
+
+    test('macos declares the location purpose string and entitlement', () {
+      final infoPlist = File('macos/Runner/Info.plist').readAsStringSync();
+      expect(
+        infoPlist,
+        contains('<key>NSLocationWhenInUseUsageDescription</key>'),
+      );
+      // The sandbox blocks Location Services without this entitlement.
+      for (final path in [
+        'macos/Runner/DebugProfile.entitlements',
+        'macos/Runner/Release.entitlements',
+      ]) {
+        expect(
+          File(path).readAsStringSync(),
+          contains(
+            '<key>com.apple.security.personal-information.location</key>',
+          ),
+          reason: path,
+        );
+      }
     });
 
     test('ios declares a purpose string for every prompt', () {

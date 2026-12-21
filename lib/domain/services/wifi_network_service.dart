@@ -42,15 +42,17 @@ class WifiNetworkService {
   ///   return the actual SSID.
   /// - **iOS** needs the location prompt to back the
   ///   `com.apple.developer.networking.wifi-info` entitlement.
-  /// - **macOS** uses CoreLocation's first-use prompt natively, fired by
-  ///   `network_info_plus` without an [AppPermissionService] round-trip.
+  /// - **macOS** 14 and later give CoreWLAN's SSID only to apps allowed to
+  ///   use Location Services. `network_info_plus` never asks for that, so
+  ///   without this grant every lookup reads `null`.
   /// - **Windows** and **Linux** read from system services (Win32 WLAN /
   ///   NetworkManager) that don't require a per-app grant for read-only
   ///   SSID lookups.
   static bool get _requiresLocationPermission =>
       isSupported &&
       (defaultTargetPlatform == TargetPlatform.android ||
-          defaultTargetPlatform == TargetPlatform.iOS);
+          defaultTargetPlatform == TargetPlatform.iOS ||
+          defaultTargetPlatform == TargetPlatform.macOS);
 
   /// Result of a permission request, surfaced to the UI so it can guide the
   /// user to Settings when the OS has permanently denied access.

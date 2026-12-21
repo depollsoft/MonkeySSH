@@ -7,6 +7,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 /// `AppPermissionsPlugin.kt` (Android). Only these are implemented; adding one
 /// means adding it on both sides and declaring it in the Android manifest and,
 /// when iOS needs a purpose string for it, the iOS `Info.plist`.
+///
+/// macOS has its own `macos/Runner/AppPermissionsPlugin.swift`, which serves
+/// only [locationWhenInUse] (the Wi-Fi SSID needs it there too) and answers
+/// the others with [MissingPluginException].
 enum AppPermission {
   /// Camera capture (`AVMediaType.video` / `android.permission.CAMERA`).
   camera,
@@ -60,8 +64,9 @@ enum AppPermissionStatus {
 /// Requests runtime permissions over the `xyz.depollsoft.monkeyssh/permissions`
 /// channel and opens the app's system settings page.
 ///
-/// Implemented on iOS and Android. On other platforms the channel has no
-/// handler and calls throw [MissingPluginException].
+/// Implemented on iOS and Android, and on macOS for location and
+/// [openAppSettings]. On other platforms the channel has no handler and calls
+/// throw [MissingPluginException].
 class AppPermissionService {
   /// Creates an [AppPermissionService] backed by [channel].
   const AppPermissionService({
@@ -94,6 +99,10 @@ class AppPermissionService {
 
   /// Opens this app's page in the system settings, returning whether the OS
   /// accepted the request.
+  ///
+  /// macOS has no per-app page, so there it opens Privacy & Security >
+  /// Location Services, the only permission macOS asks for through this
+  /// service.
   Future<bool> openAppSettings() async =>
       await _channel.invokeMethod<Object?>('openAppSettings') == true;
 }

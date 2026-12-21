@@ -19,7 +19,13 @@ void registerDomainServicesWifiNetworkServiceTests() {
 
       tearDown(() => debugDefaultTargetPlatformOverride = null);
 
-      for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+      // macOS needs the grant too: CoreWLAN reports no SSID without Location
+      // Services authorization, and nothing else asks for it.
+      for (final platform in [
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.macOS,
+      ]) {
         for (final (status, expected) in [
           (AppPermissionStatus.granted, WifiPermissionStatus.granted),
           (AppPermissionStatus.approximate, WifiPermissionStatus.approximate),
@@ -43,11 +49,7 @@ void registerDomainServicesWifiNetworkServiceTests() {
         }
       }
 
-      for (final platform in [
-        TargetPlatform.macOS,
-        TargetPlatform.windows,
-        TargetPlatform.linux,
-      ]) {
+      for (final platform in [TargetPlatform.windows, TargetPlatform.linux]) {
         test('needs no runtime grant on ${platform.name}', () async {
           debugDefaultTargetPlatformOverride = platform;
           final calls = answerPermissionChannel((_) async => 'denied');
