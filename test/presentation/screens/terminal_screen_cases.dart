@@ -27,6 +27,7 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -35,6 +36,7 @@ import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
@@ -95,6 +97,7 @@ import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart'
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcut_scope.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
@@ -23637,6 +23640,146 @@ void registerTerminalScreenTests({required int partIndex}) {
           await _settle(tester);
           expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
           await tester.pump(const Duration(seconds: 3));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'places embedded native chat scroll controls in the right vertical bar '
+        'on iPhone Duo book layout and falls back when the keyboard opens',
+        (tester) async {
+          useFoldedDisplay(
+            tester,
+            size: const Size(951, 669),
+            fold: const Rect.fromLTRB(455.5, 0, 495.5, 669),
+          );
+          tester.view
+            ..padding = const FakeViewPadding(right: 84, bottom: 34)
+            ..viewPadding = const FakeViewPadding(right: 84, bottom: 34);
+          const innerVerticalBar = SystemVerticalBar(
+            edge: SystemVerticalBarEdge.right,
+            itemColumn: Rect.fromLTRB(881, 124, 925, 635),
+          );
+
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          const claudeBridgeId = '22222222222222222222222222222222';
+          final claudeKey = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            bridgeId: claudeBridgeId,
+            acpSessionId: 'claude-duo-scroll',
+          );
+          final acpManager = FakeAcpSessionManager(
+            sessions: [
+              fakeAcpSession(
+                key: claudeKey,
+                providerLabel: 'Claude Code',
+                timeline: AcpTimeline(
+                  entries: [
+                    for (var i = 0; i < 30; i++)
+                      AcpMessageEntry(
+                        order: i,
+                        role: i.isEven
+                            ? AcpMessageRole.user
+                            : AcpMessageRole.agent,
+                        messageId: 'duo-book-$i',
+                        content: [
+                          AcpTextContent(
+                            'Book layout transcript entry $i ' * 8,
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+          addTearDown(acpManager.dispose);
+
+          const windows = <TmuxWindow>[
+            TmuxWindow(
+              index: 0,
+              id: '@1',
+              name: 'Claude Code',
+              isActive: true,
+              currentPath: '/home/dev/project',
+              nativeAcpBridgeId: claudeBridgeId,
+              nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
+            ),
+          ];
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+            verticalBar: innerVerticalBar,
+          );
+          await _settle(tester);
+
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+          await tester.drag(
+            find.byType(AcpMessageThread),
+            const Offset(0, 260),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+
+          final threadRect = tester.getRect(find.byType(AcpMessageThread));
+          final filesRect = tester.getRect(findTooltip('Browse files'));
+          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
+          final navRect = tester.getRect(
+            find.byKey(const ValueKey('acp-user-prompt-navigation')),
+          );
+
+          // Both scroll controls sit in the right vertical bar above the rail's
+          // trailing keys, clear of the chat content.
+          expect(jumpRect.left, greaterThanOrEqualTo(threadRect.right));
+          expect(navRect.left, greaterThanOrEqualTo(threadRect.right));
+          expect(
+            jumpRect.center.dx,
+            closeTo(innerVerticalBar.itemColumn.center.dx, 0.01),
+          );
+          expect(
+            navRect.center.dx,
+            closeTo(innerVerticalBar.itemColumn.center.dx, 0.01),
+          );
+          expect(
+            jumpRect.bottom + verticalBarItemGap,
+            lessThanOrEqualTo(filesRect.top),
+          );
+          expect(
+            navRect.bottom + verticalBarItemGap,
+            lessThanOrEqualTo(jumpRect.top),
+          );
+
+          // Opening the keyboard shrinks the vertical bar so the scroll
+          // controls fall back into the chat pane instead of colliding with
+          // rail keys.
+          tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+
+          final fallbackJumpRect = tester.getRect(
+            findTooltip('Jump to latest'),
+          );
+          expect(fallbackJumpRect.right, lessThan(951 - 84));
+          await tester.pump(const Duration(seconds: 4));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );

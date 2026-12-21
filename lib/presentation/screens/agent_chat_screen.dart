@@ -2779,18 +2779,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         focusedInlineTerminal != null &&
         focusedInlineTerminal.isInteractive;
 
+    final standaloneAppBar = widget.embedded
+        ? null
+        : _buildAppBar(session, activity, showBack: showBack, isWide: isWide);
+    final verticalBarFreeBand = widget.embedded
+        ? VerticalBarRailSpaceScope.maybeOf(context)
+        : VerticalBarAppBar.resolveFreeBand(context, standaloneAppBar!);
+
     return Scaffold(
       resizeToAvoidBottomInset: !widget.embedded,
-      appBar: widget.embedded
+      appBar: standaloneAppBar == null
           ? null
-          : VerticalBarAppBar(
-              _buildAppBar(
-                session,
-                activity,
-                showBack: showBack,
-                isWide: isWide,
-              ),
-            ),
+          : VerticalBarAppBar(standaloneAppBar),
       body: SafeArea(
         top: false,
         bottom: false,
@@ -3228,6 +3228,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     measure: measure,
                                     gutter: gutter,
                                     bottomInset: bottomInset,
+                                    verticalBarFreeBand: verticalBarFreeBand,
                                   ),
                                 ),
                           ),
@@ -3539,157 +3540,233 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     required double measure,
     required double gutter,
     required double bottomInset,
-  }) => Stack(
-    children: [
-      if (showsStartingEmptyView)
-        Padding(
-          padding: EdgeInsets.only(bottom: bottomInset),
-          child: _buildStartingView(session),
-        )
-      // Providers such as Antigravity emit an initial usage_update before any
-      // turn begins; usage alone is not conversation history.
-      else if (entries.every((entry) => entry is ui.AcpUsageEntry))
-        Padding(
-          padding: EdgeInsets.only(bottom: bottomInset),
-          child: _AcpEmptyConversation(
-            providerLabel: session.providerLabel,
-            cwd: acpCwdSummary(session.cwd),
-            embedded: widget.embedded,
-            enterSends: _enterSends,
-          ),
-        )
-      else
-        NotificationListener<ScrollMetricsNotification>(
-          onNotification: (notification) {
-            _scheduleAutoScroll();
-            // A resize moves the offset by correcting it, which notifies no
-            // scroll listener.
-            if (notification.depth == 0) _publishScrollState();
-            return false;
-          },
-          child: NotificationListener<ScrollNotification>(
-            onNotification: _handleTranscriptScroll,
-            child: AcpMessageThread(
-              entries: entries,
-              // Kept while a steer is in flight, so queued headers keep their
-              // layout; Steer is disabled instead.
-              onSteerQueuedPrompt: session.initialization != null
-                  ? (id) => unawaited(_steerQueuedPrompt(session.key, id))
-                  : null,
-              canSteerQueuedPrompt: session.canSteerQueuedPrompt,
-              steeringMessageId: session.steeringMessageId,
-              editingQueuedMessageId: session.editingQueuedMessageId,
-              onEditQueuedPrompt: (id) {
-                if (_composer.beginEditingQueuedPrompt(id)) {
-                  widget.composerFocusController?.showKeyboard();
-                }
-              },
-              onCancelQueuedPrompt: _composer.cancelQueuedPrompt,
-              controller: _scroll,
-              maxContentWidth: measure,
-              bottomOverlayInset: bottomInset,
-              followTail: _autoScroll,
-              searchFocus: _summaryFocus(
-                entries,
-                _search.isOpen
-                    ? _search.focus
-                    : (_activitySession == _key ? _activityFocus : null),
-              ),
-              onStickyPromptTap: _handleStickyPromptTap,
-              footer:
-                  session.promptStatus == AcpPromptStatus.idle &&
-                      !session.backgroundWork.agentTurn
-                  ? null
-                  : IgnorePointer(
-                      key: const ValueKey('acp-running-cursor'),
-                      child: CursorBlock(
-                        color: Theme.of(context).colorScheme.primary,
-                        size: 12,
-                      ),
-                    ),
-              imageResolver: _resolveChatImage,
-              onTapImage: _openImageViewer,
-              onOpenResource: _openResource,
-              onCopyResource: _copyResource,
-              mcpAppActions: _mcpAppActions(context),
-              onTapLink: _openMarkdownLink,
-              onCopyCode: _copyCode,
-              onOpenLocation: _openLocation,
-              onOpenSubagent: _openSubagentFromThread,
-              initialTargetAtTop: _targetAtTop,
-              onTargetAtTopChanged: _handleTargetAtTopChanged,
-              initialScrollAnchor: _scrollAnchor,
-              onScrollAnchorChanged: _handleScrollAnchorChanged,
-              initialExpandedActivities: _expandedActivities,
-              onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
-              onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
-              unreadDivider: unread?.dividerEntryIndex == null
-                  ? null
-                  : AcpThreadUnreadDivider(
-                      entryIndex: unread!.dividerEntryIndex!,
-                      earlierHistoryUnavailable:
-                          unread.earlierHistoryUnavailable,
-                    ),
-              unreadJumpSerial: _unread.jumpSerial,
-              onUnreadDividerPositionChanged:
-                  _handleUnreadDividerPositionChanged,
-              onStickyPromptVisibilityChanged:
-                  _handleStickyPromptVisibilityChanged,
-              entryActions: AcpEntryActions(
-                forkPoints: _forkPointsOf(session),
-                onCopy: _copyToClipboard,
-                onFork: _handleForkAtPoint,
+    required Rect? verticalBarFreeBand,
+  }) {
+    final showsJumpToLatest = _showJumpToLatest && !_search.isOpen;
+    final jumpFitsInVerticalBar =
+        verticalBarFreeBand != null &&
+        verticalBarFreeBand.width >= verticalBarItemExtent &&
+        verticalBarFreeBand.height >= verticalBarItemExtent;
+    final jumpInVerticalBar = showsJumpToLatest && jumpFitsInVerticalBar;
+    Rect? threadVerticalBarFreeBand;
+    if (verticalBarFreeBand != null) {
+      const combinedHeight =
+          kAcpVerticalBarPromptNavigationHeight +
+          verticalBarItemGap +
+          verticalBarItemExtent;
+      final reserveJumpSlot =
+          jumpInVerticalBar || verticalBarFreeBand.height >= combinedHeight;
+      if (!reserveJumpSlot) {
+        threadVerticalBarFreeBand = verticalBarFreeBand;
+      } else {
+        final remainingBottom =
+            verticalBarFreeBand.bottom -
+            verticalBarItemExtent -
+            verticalBarItemGap;
+        if (remainingBottom > verticalBarFreeBand.top) {
+          threadVerticalBarFreeBand = Rect.fromLTRB(
+            verticalBarFreeBand.left,
+            verticalBarFreeBand.top,
+            verticalBarFreeBand.right,
+            remainingBottom,
+          );
+        }
+      }
+    }
+    return Stack(
+      children: [
+        if (showsStartingEmptyView)
+          Padding(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: _buildStartingView(session),
+          )
+        // Providers such as Antigravity emit an initial usage_update before any
+        // turn begins; usage alone is not conversation history.
+        else if (entries.every((entry) => entry is ui.AcpUsageEntry))
+          Padding(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: _AcpEmptyConversation(
+              providerLabel: session.providerLabel,
+              cwd: acpCwdSummary(session.cwd),
+              embedded: widget.embedded,
+              enterSends: _enterSends,
+            ),
+          )
+        else
+          NotificationListener<ScrollMetricsNotification>(
+            onNotification: (notification) {
+              _scheduleAutoScroll();
+              // A resize moves the offset by correcting it, which notifies no
+              // scroll listener.
+              if (notification.depth == 0) _publishScrollState();
+              return false;
+            },
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _handleTranscriptScroll,
+              child: VerticalBarRailSpaceScope(
+                freeBand: threadVerticalBarFreeBand,
+                child: AcpMessageThread(
+                  entries: entries,
+                  // Kept while a steer is in flight, so queued headers keep their
+                  // layout; Steer is disabled instead.
+                  onSteerQueuedPrompt: session.initialization != null
+                      ? (id) => unawaited(_steerQueuedPrompt(session.key, id))
+                      : null,
+                  canSteerQueuedPrompt: session.canSteerQueuedPrompt,
+                  steeringMessageId: session.steeringMessageId,
+                  editingQueuedMessageId: session.editingQueuedMessageId,
+                  onEditQueuedPrompt: (id) {
+                    if (_composer.beginEditingQueuedPrompt(id)) {
+                      widget.composerFocusController?.showKeyboard();
+                    }
+                  },
+                  onCancelQueuedPrompt: _composer.cancelQueuedPrompt,
+                  controller: _scroll,
+                  maxContentWidth: measure,
+                  bottomOverlayInset: bottomInset,
+                  followTail: _autoScroll,
+                  searchFocus: _summaryFocus(
+                    entries,
+                    _search.isOpen
+                        ? _search.focus
+                        : (_activitySession == _key ? _activityFocus : null),
+                  ),
+                  onStickyPromptTap: _handleStickyPromptTap,
+                  footer:
+                      session.promptStatus == AcpPromptStatus.idle &&
+                          !session.backgroundWork.agentTurn
+                      ? null
+                      : IgnorePointer(
+                          key: const ValueKey('acp-running-cursor'),
+                          child: CursorBlock(
+                            color: Theme.of(context).colorScheme.primary,
+                            size: 12,
+                          ),
+                        ),
+                  imageResolver: _resolveChatImage,
+                  onTapImage: _openImageViewer,
+                  onOpenResource: _openResource,
+                  onCopyResource: _copyResource,
+                  mcpAppActions: _mcpAppActions(context),
+                  onTapLink: _openMarkdownLink,
+                  onCopyCode: _copyCode,
+                  onOpenLocation: _openLocation,
+                  onOpenSubagent: _openSubagentFromThread,
+                  initialTargetAtTop: _targetAtTop,
+                  onTargetAtTopChanged: _handleTargetAtTopChanged,
+                  initialScrollAnchor: _scrollAnchor,
+                  onScrollAnchorChanged: _handleScrollAnchorChanged,
+                  initialExpandedActivities: _expandedActivities,
+                  onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
+                  onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
+                  unreadDivider: unread?.dividerEntryIndex == null
+                      ? null
+                      : AcpThreadUnreadDivider(
+                          entryIndex: unread!.dividerEntryIndex!,
+                          earlierHistoryUnavailable:
+                              unread.earlierHistoryUnavailable,
+                        ),
+                  unreadJumpSerial: _unread.jumpSerial,
+                  onUnreadDividerPositionChanged:
+                      _handleUnreadDividerPositionChanged,
+                  onStickyPromptVisibilityChanged:
+                      _handleStickyPromptVisibilityChanged,
+                  entryActions: AcpEntryActions(
+                    forkPoints: _forkPointsOf(session),
+                    onCopy: _copyToClipboard,
+                    onFork: _handleForkAtPoint,
+                  ),
+                ),
               ),
             ),
           ),
-        ),
-      // Floating unread pill at the top of the transcript (below the sticky
-      // prompt when shown). Automatically hidden while the unread divider is
-      // already visible on screen or scrolled below the viewport.
-      if (unread != null &&
-          !_unread.digestDismissed &&
-          !_search.isOpen &&
-          (unread.dividerEntryIndex == null ||
-              _unreadDividerPosition == AcpUnreadDividerPosition.aboveViewport))
-        AnimatedPositioned(
-          duration: MediaQuery.maybeDisableAnimationsOf(context) ?? false
-              ? Duration.zero
-              : const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          top: _stickyPromptVisible ? kAcpThreadStickyPromptHeight + 4 : 4,
-          // The transcript runs on behind the floating dock; the pill's room
-          // ends at the dock's top.
-          bottom: bottomInset + 4,
-          left: gutter + kAcpMessageThreadPadding.left,
-          right: gutter + kAcpMessageThreadPadding.right,
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: AcpUnreadDigestBar(
-              state: unread,
-              onJump: () => setState(_unread.jumpToDivider),
-              onDismiss: () => setState(_unread.dismissDigest),
+        // Floating unread pill at the top of the transcript (below the sticky
+        // prompt when shown). Automatically hidden while the unread divider is
+        // already visible on screen or scrolled below the viewport.
+        if (unread != null &&
+            !_unread.digestDismissed &&
+            !_search.isOpen &&
+            (unread.dividerEntryIndex == null ||
+                _unreadDividerPosition ==
+                    AcpUnreadDividerPosition.aboveViewport))
+          AnimatedPositioned(
+            duration: MediaQuery.maybeDisableAnimationsOf(context) ?? false
+                ? Duration.zero
+                : const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            top: _stickyPromptVisible ? kAcpThreadStickyPromptHeight + 4 : 4,
+            // The transcript runs on behind the floating dock; the pill's room
+            // ends at the dock's top.
+            bottom: bottomInset + 4,
+            left: gutter + kAcpMessageThreadPadding.left,
+            right: gutter + kAcpMessageThreadPadding.right,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: AcpUnreadDigestBar(
+                state: unread,
+                onJump: () => setState(_unread.jumpToDivider),
+                onDismiss: () => setState(_unread.dismissDigest),
+              ),
             ),
           ),
-        ),
-      // Search steers the scroll position while it is open, and the button
-      // would sit over the newest match.
-      if (_showJumpToLatest && !_search.isOpen)
-        Positioned(
-          right: acpScrollControlRightInset(
-            gutter,
-            minInset: kAcpMessageThreadPadding.right,
+        // Search steers the scroll position while it is open, and the button
+        // would sit over the newest match.
+        if (jumpInVerticalBar)
+          VerticalBarRailPortal(
+            rail: (context) => Positioned(
+              left: verticalBarFreeBand.center.dx - verticalBarItemExtent / 2,
+              width: verticalBarItemExtent,
+              top: verticalBarFreeBand.bottom - verticalBarItemExtent,
+              height: verticalBarItemExtent,
+              child: Material(
+                type: MaterialType.transparency,
+                child: _buildVerticalBarJumpToLatest(context),
+              ),
+            ),
+            child: const SizedBox.shrink(),
+          )
+        else if (showsJumpToLatest)
+          Positioned(
+            right: acpScrollControlRightInset(
+              gutter,
+              minInset: kAcpMessageThreadPadding.right,
+            ),
+            bottom: bottomInset + FluttyTheme.spacingMd,
+            child: FloatingActionButton.small(
+              heroTag: 'acp-jump-latest',
+              tooltip: 'Jump to latest',
+              materialTapTargetSize: MaterialTapTargetSize.padded,
+              onPressed: _jumpToLatest,
+              child: const Icon(Icons.arrow_downward),
+            ),
           ),
-          bottom: bottomInset + FluttyTheme.spacingMd,
-          child: FloatingActionButton.small(
-            heroTag: 'acp-jump-latest',
-            tooltip: 'Jump to latest',
-            materialTapTargetSize: MaterialTapTargetSize.padded,
-            onPressed: _jumpToLatest,
-            child: const Icon(Icons.arrow_downward),
-          ),
-        ),
-    ],
-  );
+      ],
+    );
+  }
+
+  Widget _buildVerticalBarJumpToLatest(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final fabTheme = theme.floatingActionButtonTheme;
+    final backgroundColor = fabTheme.backgroundColor ?? colorScheme.primary;
+    final foregroundColor = fabTheme.foregroundColor ?? colorScheme.onPrimary;
+    return IconButton(
+      tooltip: 'Jump to latest',
+      onPressed: _jumpToLatest,
+      style: IconButton.styleFrom(
+        fixedSize: const Size.square(verticalBarItemExtent),
+        minimumSize: const Size.square(verticalBarItemExtent),
+        maximumSize: const Size.square(verticalBarItemExtent),
+        padding: EdgeInsets.zero,
+        iconSize: 22,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        backgroundColor: backgroundColor,
+        foregroundColor: foregroundColor,
+        shape: const CircleBorder(),
+      ),
+      icon: const Icon(Icons.arrow_downward),
+    );
+  }
 
   Widget _withChatZoom(Widget child) {
     final size = widget.preferredFontSize;

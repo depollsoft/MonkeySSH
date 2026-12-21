@@ -83,6 +83,7 @@ import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 import 'package:monkeyssh/presentation/widgets/image_viewer_screen.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_edge_fade.dart';
 import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
+import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handler.dart';
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
@@ -9229,6 +9230,202 @@ void main() {
         expect(findTooltip('Dismiss notice'), findsNothing);
       },
     );
+
+    group('vertical bar scroll controls', () {
+      AcpSessionState longSession() => fakeAcpSession(
+        timeline: AcpTimeline(
+          entries: [
+            for (var i = 0; i < 30; i++)
+              AcpMessageEntry(
+                order: i,
+                role: i.isEven ? AcpMessageRole.user : AcpMessageRole.agent,
+                messageId: 'duo-scroll-$i',
+                content: [AcpTextContent('Conversation message $i ' * 10)],
+              ),
+          ],
+        ),
+      );
+
+      testWidgets(
+        'places both jump-to-latest and prompt navigation in the vertical bar '
+        'gutter without overlapping content',
+        (tester) async {
+          const outerDisplay = Size(466, 678);
+          // Matches outer portrait with Back leading and 4 trailing keys.
+          const freeBand = Rect.fromLTRB(396, 226, 440, 436);
+          await tester.binding.setSurfaceSize(outerDisplay);
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          final manager = FakeAcpSessionManager(sessions: [longSession()]);
+          addTearDown(manager.dispose);
+
+          await tester.pumpWidget(
+            VerticalBarRailSpaceScope(
+              freeBand: freeBand,
+              child: _wrap(
+                manager,
+                size: outerDisplay,
+                embedded: true,
+                mediaPadding: const EdgeInsets.only(right: 84, bottom: 34),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+
+          await tester.drag(
+            find.byType(AcpMessageThread),
+            const Offset(0, 260),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+
+          final threadRect = tester.getRect(find.byType(AcpMessageThread));
+          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
+          final navRect = tester.getRect(
+            find.byKey(const ValueKey('acp-user-prompt-navigation')),
+          );
+
+          expect(jumpRect.left, greaterThanOrEqualTo(threadRect.right));
+          expect(navRect.left, greaterThanOrEqualTo(threadRect.right));
+          expect(jumpRect.center.dx, closeTo(freeBand.center.dx, 0.01));
+          expect(navRect.center.dx, closeTo(freeBand.center.dx, 0.01));
+          expect(jumpRect.bottom, closeTo(freeBand.bottom, 0.01));
+          expect(
+            navRect.bottom + verticalBarItemGap,
+            lessThanOrEqualTo(jumpRect.top),
+          );
+          expect(navRect.top, greaterThanOrEqualTo(freeBand.top));
+
+          // Tapping Jump to latest scrolls back to bottom and keeps the prompt
+          // navigation steady instead of shifting it vertically.
+          final navTopBefore = navRect.top;
+          await tester.tap(findTooltip('Jump to latest'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(findTooltip('Jump to latest'), findsNothing);
+          expect(
+            tester
+                .getRect(
+                  find.byKey(const ValueKey('acp-user-prompt-navigation')),
+                )
+                .top,
+            closeTo(navTopBefore, 0.01),
+          );
+          await tester.pump(const Duration(seconds: 4));
+        },
+      );
+
+      testWidgets(
+        'keeps jump-to-latest in a tight vertical bar and falls back prompt '
+        'navigation inside the viewport',
+        (tester) async {
+          const outerLandscape = Size(678, 466);
+          const tightBand = Rect.fromLTRB(26, 134, 70, 224);
+          await tester.binding.setSurfaceSize(outerLandscape);
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          final manager = FakeAcpSessionManager(sessions: [longSession()]);
+          addTearDown(manager.dispose);
+
+          await tester.pumpWidget(
+            VerticalBarRailSpaceScope(
+              freeBand: tightBand,
+              child: _wrap(
+                manager,
+                size: outerLandscape,
+                embedded: true,
+                mediaPadding: const EdgeInsets.only(left: 84, bottom: 21),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+
+          await tester.drag(
+            find.byType(AcpMessageThread),
+            const Offset(0, 260),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+
+          final threadRect = tester.getRect(find.byType(AcpMessageThread));
+          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
+          final navRect = tester.getRect(
+            find.byKey(const ValueKey('acp-user-prompt-navigation')),
+          );
+
+          expect(jumpRect.center.dx, closeTo(tightBand.center.dx, 0.01));
+          expect(jumpRect.right, lessThanOrEqualTo(threadRect.left));
+          expect(navRect.right, lessThan(threadRect.right));
+          await tester.pump(const Duration(seconds: 4));
+        },
+      );
+
+      testWidgets(
+        'standalone chat places scroll controls in its VerticalBarAppBar '
+        'free band',
+        (tester) async {
+          const innerWide = Size(951, 669);
+          const innerBar = SystemVerticalBar(
+            edge: SystemVerticalBarEdge.right,
+            itemColumn: Rect.fromLTRB(881, 124, 925, 635),
+          );
+          await tester.binding.setSurfaceSize(innerWide);
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          final manager = FakeAcpSessionManager(sessions: [longSession()]);
+          addTearDown(manager.dispose);
+
+          await tester.pumpWidget(
+            SystemVerticalBarScope(
+              bar: innerBar,
+              child: _wrap(
+                manager,
+                size: innerWide,
+                mediaPadding: const EdgeInsets.only(right: 84, bottom: 34),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+
+          await tester.drag(
+            find.byType(AcpMessageThread),
+            const Offset(0, 260),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+
+          final searchRect = tester.getRect(findTooltip('Search chat'));
+          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
+          final navRect = tester.getRect(
+            find.byKey(const ValueKey('acp-user-prompt-navigation')),
+          );
+
+          expect(
+            jumpRect.center.dx,
+            closeTo(innerBar.itemColumn.center.dx, 0.01),
+          );
+          expect(
+            navRect.center.dx,
+            closeTo(innerBar.itemColumn.center.dx, 0.01),
+          );
+          expect(
+            jumpRect.bottom + verticalBarItemGap,
+            lessThanOrEqualTo(searchRect.top),
+          );
+          expect(
+            navRect.bottom + verticalBarItemGap,
+            lessThanOrEqualTo(jumpRect.top),
+          );
+          await tester.pump(const Duration(seconds: 4));
+        },
+      );
+    });
   });
 }
 

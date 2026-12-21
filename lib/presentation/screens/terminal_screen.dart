@@ -15963,6 +15963,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               ),
             ),
     );
+    final verticalBarFreeBand =
+        verticalBar == null ||
+            (_isTmuxBarExpanded && isTmuxBarOverlay) ||
+            (terminalFoldLayout == TerminalFoldLayout.book &&
+                verticalBar.edge != SystemVerticalBarEdge.right)
+        ? null
+        : resolveVerticalBarFreeBand(
+            verticalBarColumn!,
+            leadingCount: leadingKeys.length,
+            trailingCount: trailingKeys.length,
+          );
     return PopScope(
       canPop: resolveTerminalScreenCanPop(
         isTmuxBarExpanded: _isTmuxBarExpanded && isTmuxBarOverlay,
@@ -15999,7 +16010,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 leading: leadingKeys,
                 trailing: trailingKeys,
               ),
-              child: scaffold,
+              child: VerticalBarRailSpaceScope(
+                freeBand: verticalBarFreeBand,
+                child: scaffold,
+              ),
             ),
     );
   }
@@ -16870,7 +16884,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) => Stack(
     fit: StackFit.expand,
     children: [
-      ExcludeFocus(child: AbsorbPointer(child: child)),
+      ExcludeFocus(
+        child: AbsorbPointer(
+          child: VerticalBarRailSpaceScope(freeBand: null, child: child),
+        ),
+      ),
       SafeArea(
         top: false,
         bottom: false,
