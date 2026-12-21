@@ -1437,6 +1437,25 @@ enum _ForwardingHold { link, share }
 
 /// Cooperative cancellation signal for a single SSH connection attempt.
 ///
+/// Computes an opaque identity digest for [host] so unexpected-close recovery
+/// never reconnects to a different server after a host edit, deletion, or
+/// replacement.
+String computeOpenHostRestoreIdentity(Host host) => sha256
+    .convert(
+      utf8.encode(
+        jsonEncode([
+          host.id,
+          host.createdAt.millisecondsSinceEpoch,
+          host.hostname,
+          host.port,
+          host.username,
+          host.keyId,
+          host.jumpHostId,
+        ]),
+      ),
+    )
+    .toString();
+
 /// A token is single-use: once [cancel] is called it stays cancelled. Long
 /// waits inside [SshService.connect] race against [cancelled] so a stalled
 /// attempt can be abandoned immediately instead of waiting for its timeout.
@@ -1445,12 +1464,23 @@ class SshConnectionCancellationToken {
   SshConnectionCancellationToken({
     bool deferAutomaticForwarding = false,
     this.allowInteractivePrompts = true,
+    this.expectedHostIdentity,
+    this.isAutoRestore = false,
   }) : _hold = deferAutomaticForwarding ? _ForwardingHold.share : null;
 
   /// A link grants permission to connect without starting saved forwards.
   SshConnectionCancellationToken.forLink()
     : _hold = _ForwardingHold.link,
-      allowInteractivePrompts = true;
+      allowInteractivePrompts = true,
+      expectedHostIdentity = null,
+      isAutoRestore = false;
+
+  /// Creates a token for silent startup unexpected-close host restoration.
+  SshConnectionCancellationToken.forAutoRestore({
+    required String this.expectedHostIdentity,
+  }) : _hold = null,
+       allowInteractivePrompts = false,
+       isAutoRestore = true;
 
   final _ForwardingHold? _hold;
 
@@ -1458,6 +1488,15 @@ class SshConnectionCancellationToken {
   /// interactive authentication). Background startup restore disables this so
   /// unexpected-close recovery never interrupts the user with modal dialogs.
   final bool allowInteractivePrompts;
+
+  /// Optional expected identity digest from [computeOpenHostRestoreIdentity].
+  /// When set, [SshService.connectToHost] aborts before opening any socket if
+  /// the loaded host row no longer matches.
+  final String? expectedHostIdentity;
+
+  /// Whether this attempt is establishing an unattached connection for
+  /// unexpected-close startup recovery.
+  final bool isAutoRestore;
 
   /// A new connection needs a separate decision to start forwarding.
   /// Reusing a connection never changes its configuration.
@@ -1858,11 +1897,32 @@ class SshService {
       );
 
       if (isAppReviewDemoHost(host)) {
+        if (cancellationToken?.expectedHostIdentity != null) {
+          return const SshConnectionResult(
+            success: false,
+            error: 'Host configuration changed',
+          );
+        }
         return await _connectToAppReviewDemoHost(
           host,
           useHostThemeOverrides: useHostThemeOverrides,
           onProgress: onProgress,
           cancellationToken: cancellationToken,
+        );
+      }
+
+      final connectedHostIdentity = computeOpenHostRestoreIdentity(host);
+      final expectedHostIdentity = cancellationToken?.expectedHostIdentity;
+      if (expectedHostIdentity != null &&
+          connectedHostIdentity != expectedHostIdentity) {
+        DiagnosticsLogService.instance.warning(
+          'ssh.connect',
+          'connect_to_host_identity_mismatch',
+          fields: {'hostId': hostId},
+        );
+        return const SshConnectionResult(
+          success: false,
+          error: 'Host configuration changed',
         );
       }
 
@@ -1951,6 +2011,8 @@ class SshService {
           terminalThemeDarkId: useHostThemeOverrides
               ? host.terminalThemeDarkId
               : null,
+          connectedHostIdentity: connectedHostIdentity,
+          isAutoRestored: cancellationToken?.isAutoRestore ?? false,
         );
 
         unawaited(_updateLastConnected(hostId));
@@ -4335,6 +4397,8 @@ class SshSession {
     this.terminalThemeLightId,
     this.terminalThemeDarkId,
     this.terminalFontSize,
+    this.connectedHostIdentity,
+    this.isAutoRestored = false,
     bool clipboardSharingEnabled = false,
     bool localClipboardReadEnabled = false,
     String? monkeyMuxClientId,
@@ -4373,6 +4437,14 @@ class SshSession {
 
   /// The connection ID for this active session.
   final int connectionId;
+
+  /// Opaque identity digest of the saved host row used to establish this
+  /// connection, or `null` for synthetic/test sessions.
+  final String? connectedHostIdentity;
+
+  /// Whether this connection was established by unexpected-close startup
+  /// recovery (without an attached terminal or shell yet).
+  final bool isAutoRestored;
 
   /// Unique foreground-client identity shared by MonkeyMux attach and control
   /// channels for this SSH session.
@@ -8177,6 +8249,16 @@ final class ActiveSessionAttemptStartedEvent
   final Object owner;
 }
 
+/// A connection attempt settled (succeeded, failed, cancelled, or cleared).
+final class ActiveSessionAttemptSettledEvent
+    extends ActiveSessionLifecycleEvent {
+  /// Creates an [ActiveSessionAttemptSettledEvent].
+  const ActiveSessionAttemptSettledEvent({required this.hostId});
+
+  /// Target host ID.
+  final int hostId;
+}
+
 /// A session reached [SshConnectionState.connected].
 final class ActiveSessionConnectedEvent extends ActiveSessionLifecycleEvent {
   /// Creates an [ActiveSessionConnectedEvent].
@@ -8184,6 +8266,7 @@ final class ActiveSessionConnectedEvent extends ActiveSessionLifecycleEvent {
     required this.hostId,
     required this.connectionId,
     required this.isDemo,
+    this.hostIdentity,
   });
 
   /// Connected host ID.
@@ -8194,6 +8277,9 @@ final class ActiveSessionConnectedEvent extends ActiveSessionLifecycleEvent {
 
   /// Whether this connection targets the synthetic App Review demo host.
   final bool isDemo;
+
+  /// Identity digest of the host row used to establish this connection.
+  final String? hostIdentity;
 }
 
 /// A session was removed from [ActiveSessionsNotifier].
@@ -8355,6 +8441,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       // the attempt fails or is cancelled, no session takes it, so nothing
       // else would end it and a later normal connect would inherit it.
       _dropUnclaimedAutomaticForwardingHold(hostId);
+      _emitLifecycleEvent(ActiveSessionAttemptSettledEvent(hostId: hostId));
     }
   }
 
@@ -8380,6 +8467,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       );
     } finally {
       _dropUnclaimedAutomaticForwardingHold(hostId);
+      _emitLifecycleEvent(ActiveSessionAttemptSettledEvent(hostId: hostId));
     }
   }
 
@@ -8553,6 +8641,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           hostId: hostId,
           connectionId: connectionId,
           isDemo: session != null && isAppReviewDemoSession(session),
+          hostIdentity: session?.connectedHostIdentity,
         ),
       );
       if (session != null) {
@@ -9343,6 +9432,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     if (_connectionAttempts.remove(hostId) != null) {
       state = {...state};
     }
+    _emitLifecycleEvent(ActiveSessionAttemptSettledEvent(hostId: hostId));
   }
 
   void _attachSessionListeners(SshSession session) {

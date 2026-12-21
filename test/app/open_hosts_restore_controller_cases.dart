@@ -102,6 +102,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
     clearedAttempts.add(hostId);
     _owners.remove(hostId);
     _attempts.remove(hostId);
+    _emit(ActiveSessionAttemptSettledEvent(hostId: hostId));
   }
 
   void setInProgressAttempt(int hostId) {
@@ -113,13 +114,23 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
     );
   }
 
+  void failInProgressAttempt(int hostId) {
+    _attempts[hostId] = ConnectionAttemptStatus(
+      hostId: hostId,
+      state: SshConnectionState.error,
+      latestMessage: 'Connection failed',
+      logLines: const ['Connection failed'],
+    );
+    _emit(ActiveSessionAttemptSettledEvent(hostId: hostId));
+  }
+
   void simulateManualAttemptStarted(int hostId) {
     final owner = Object();
     _owners[hostId] = owner;
     _emit(ActiveSessionAttemptStartedEvent(hostId: hostId, owner: owner));
   }
 
-  int simulateConnect(int hostId, {bool isDemo = false}) {
+  int simulateConnect(int hostId, {bool isDemo = false, String? hostIdentity}) {
     final connectionId = _nextConnectionId++;
     _connectionsByHost.putIfAbsent(hostId, () => <int>{}).add(connectionId);
     state = {...state, connectionId: SshConnectionState.connected};
@@ -128,6 +139,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
         hostId: hostId,
         connectionId: connectionId,
         isDemo: isDemo,
+        hostIdentity: hostIdentity,
       ),
     );
     return connectionId;
@@ -640,6 +652,203 @@ void registerOpenHostsRestoreControllerTests() {
           .read(autoReconnectOpenHostsNotifierProvider.notifier)
           .setEnabled(enabled: false);
       await run.controller.flushForTesting();
+      expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+    });
+
+    test('editing a connected host omits it instead of overwriting its persisted digest', () async {
+      final hostA = await insertHost(label: 'A', hostname: 'a.local');
+      final hostB = await insertHost(label: 'B', hostname: 'b.local');
+
+      final run = createHarness();
+      addTearDown(run.container.dispose);
+      await run.controller.flushForTesting();
+
+      run.sessions.simulateConnect(
+        hostA.id,
+        hostIdentity: openHostRestoreIdentity(hostA),
+      );
+      await run.controller.flushForTesting();
+
+      // Edit hostA while connected, then connect hostB to trigger another
+      // persistence pass. HostA's edited endpoint was never connected, so it
+      // must be omitted rather than saved under its new identity.
+      await hostRepo.update(hostA.copyWith(hostname: 'edited-a.local'));
+      run.sessions.simulateConnect(
+        hostB.id,
+        hostIdentity: openHostRestoreIdentity(hostB),
+      );
+      await run.controller.flushForTesting();
+
+      final stored = await settings.getJson(SettingKeys.openHostsRestore);
+      expect((stored!['hosts'] as List).map((e) => (e as Map)['id']), [
+        hostB.id,
+      ]);
+    });
+
+    test('revalidates queued hosts before connecting and passes expectedHostIdentity', () async {
+      final hosts = [
+        for (var i = 1; i <= 5; i++)
+          await insertHost(label: 'Host $i', hostname: 'host$i.local'),
+      ];
+      await settings.setJson(SettingKeys.openHostsRestore, {
+        'v': 1,
+        'hosts': [
+          for (final host in hosts)
+            {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+        ],
+      });
+
+      final fourStarted = Completer<void>();
+      final releaseFour = Completer<void>();
+      var startedCount = 0;
+
+      final run = createHarness(
+        onConnect: (hostId, token) async {
+          startedCount++;
+          if (startedCount == 4 && !fourStarted.isCompleted) {
+            fourStarted.complete();
+          }
+          if (startedCount <= 4) {
+            await releaseFour.future;
+          }
+          return const SshConnectionResult(success: false, error: 'offline');
+        },
+      );
+      addTearDown(run.container.dispose);
+
+      await fourStarted.future;
+      // Edit the 5th host while the 4 workers are occupied.
+      await hostRepo.update(hosts[4].copyWith(hostname: 'changed5.local'));
+      releaseFour.complete();
+      await run.controller.flushForTesting();
+
+      expect(run.sessions.connectCalls.map((call) => call.hostId).toList(), [
+        hosts[0].id,
+        hosts[1].id,
+        hosts[2].id,
+        hosts[3].id,
+      ]);
+      for (var i = 0; i < 4; i++) {
+        final token = run.sessions.connectCalls[i].cancellationToken!;
+        expect(token.isAutoRestore, isTrue);
+        expect(token.allowInteractivePrompts, isFalse);
+        expect(token.expectedHostIdentity, openHostRestoreIdentity(hosts[i]));
+      }
+    });
+
+    test(
+      'prunes a background-dropped host when its foreground reconnect fails',
+      () async {
+        final hostA = await insertHost(label: 'A', hostname: 'a.local');
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+
+        final aId = run.sessions.simulateConnect(
+          hostA.id,
+          hostIdentity: openHostRestoreIdentity(hostA),
+        );
+        await run.controller.flushForTesting();
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(hostA.id, aId, explicit: false);
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+        run.sessions.setInProgressAttempt(hostA.id);
+        run.controller.syncAfterResumeProbe();
+        await run.controller.flushForTesting();
+        expect(
+          await settings.getString(SettingKeys.openHostsRestore),
+          isNotNull,
+        );
+
+        // Once the foreground reconnect settles in error, hostA must be pruned
+        // immediately without waiting for another resume lifecycle event.
+        run.sessions.failInProgressAttempt(hostA.id);
+        await run.controller.flushForTesting();
+        expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+      },
+    );
+
+    test(
+      'disconnectAll during startup restore cancels active and queued workers',
+      () async {
+        final hosts = [
+          for (var i = 1; i <= 5; i++)
+            await insertHost(label: 'Host $i', hostname: 'host$i.local'),
+        ];
+        await settings.setJson(SettingKeys.openHostsRestore, {
+          'v': 1,
+          'hosts': [
+            for (final host in hosts)
+              {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+          ],
+        });
+
+        final fourStarted = Completer<void>();
+        final releaseFour = Completer<void>();
+        final activeTokens = <SshConnectionCancellationToken>[];
+
+        final run = createHarness(
+          onConnect: (hostId, token) async {
+            if (token != null) activeTokens.add(token);
+            if (activeTokens.length == 4 && !fourStarted.isCompleted) {
+              fourStarted.complete();
+            }
+            await releaseFour.future;
+            return const SshConnectionResult.userCancelled();
+          },
+        );
+        addTearDown(run.container.dispose);
+
+        await fourStarted.future;
+        run.sessions.simulateDisconnectAll();
+        expect(activeTokens.every((t) => t.isCancelled), isTrue);
+        releaseFour.complete();
+        await run.controller.flushForTesting();
+
+        expect(run.sessions.connectCalls, hasLength(4));
+        expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+      },
+    );
+
+    test('disabling Reconnect open hosts stops queued workers beyond the concurrency limit', () async {
+      final hosts = [
+        for (var i = 1; i <= 5; i++)
+          await insertHost(label: 'Host $i', hostname: 'host$i.local'),
+      ];
+      await settings.setJson(SettingKeys.openHostsRestore, {
+        'v': 1,
+        'hosts': [
+          for (final host in hosts)
+            {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+        ],
+      });
+
+      final fourStarted = Completer<void>();
+      final releaseFour = Completer<void>();
+      final activeTokens = <SshConnectionCancellationToken>[];
+
+      final run = createHarness(
+        onConnect: (hostId, token) async {
+          if (token != null) activeTokens.add(token);
+          if (activeTokens.length == 4 && !fourStarted.isCompleted) {
+            fourStarted.complete();
+          }
+          await releaseFour.future;
+          return const SshConnectionResult.userCancelled();
+        },
+      );
+      addTearDown(run.container.dispose);
+
+      await fourStarted.future;
+      await run.container
+          .read(autoReconnectOpenHostsNotifierProvider.notifier)
+          .setEnabled(enabled: false);
+      expect(activeTokens.every((t) => t.isCancelled), isTrue);
+      releaseFour.complete();
+      await run.controller.flushForTesting();
+
+      expect(run.sessions.connectCalls, hasLength(4));
       expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
     });
   });

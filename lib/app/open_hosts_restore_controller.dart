@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
 
-import 'package:crypto/crypto.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -45,21 +43,8 @@ class _InFlightRestore {
 /// Computes an opaque identity digest for [host] so a restored entry never
 /// connects to a different server after a host edit, deletion, or replacement.
 @visibleForTesting
-String openHostRestoreIdentity(Host host) => sha256
-    .convert(
-      utf8.encode(
-        jsonEncode([
-          host.id,
-          host.createdAt.millisecondsSinceEpoch,
-          host.hostname,
-          host.port,
-          host.username,
-          host.keyId,
-          host.jumpHostId,
-        ]),
-      ),
-    )
-    .toString();
+String openHostRestoreIdentity(Host host) =>
+    computeOpenHostRestoreIdentity(host);
 
 /// Tracks open SSH hosts and restores them on cold start after an unexpected
 /// close (OS background kill, crash, or reboot).
@@ -82,8 +67,9 @@ class OpenHostsRestoreController {
       (previous, next) {
         if (previous == next) return;
         if (!next) {
+          _startupRestoreGeneration++;
           _cancelInFlightRestores();
-          _backgroundLostHostIds.clear();
+          _backgroundLostHostIdentities.clear();
           _trackedHostOrder.clear();
           unawaited(_clearPersistedHosts());
         } else if (!_isExplicitExit && _connectedConnectionsByHost.isNotEmpty) {
@@ -96,7 +82,7 @@ class OpenHostsRestoreController {
       settingsGenerationProvider,
       (_, _) {
         if (_connectedConnectionsByHost.isEmpty) {
-          _backgroundLostHostIds.clear();
+          _backgroundLostHostIdentities.clear();
           _trackedHostOrder.clear();
         }
       },
@@ -106,9 +92,17 @@ class OpenHostsRestoreController {
 
   final Ref _ref;
   final _writes = SerialTaskQueue();
-  final Map<int, Set<int>> _connectedConnectionsByHost = {};
+
+  /// Maps `hostId` -> (`connectionId` -> established host identity digest).
+  ///
+  /// Retaining the identity from connection time ensures editing a host while
+  /// connected never overwrites the persisted digest with an untested endpoint.
+  final Map<int, Map<int, String?>> _connectedConnectionsByHost = {};
   final List<int> _trackedHostOrder = [];
-  final Set<int> _backgroundLostHostIds = {};
+
+  /// Hosts whose last connection dropped unexpectedly while backgrounded,
+  /// paired with the identity digest of that established connection.
+  final Map<int, String?> _backgroundLostHostIdentities = {};
   final Map<int, _InFlightRestore> _inFlightRestores = {};
 
   late final VoidCallback _removeLifecycleListener;
@@ -118,6 +112,7 @@ class OpenHostsRestoreController {
 
   int? _startingRestoreHostId;
   int _persistRevision = 0;
+  int _startupRestoreGeneration = 0;
   bool _isBackgrounded = false;
   bool _isExplicitExit = false;
   bool _startupRestoreTriggered = false;
@@ -138,6 +133,7 @@ class OpenHostsRestoreController {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _startupRestoreGeneration++;
     _cancelInFlightRestores();
     _removeLifecycleListener();
     _authSubscription.close();
@@ -179,21 +175,14 @@ class OpenHostsRestoreController {
     if (_disposed ||
         _isBackgrounded ||
         _isExplicitExit ||
-        _backgroundLostHostIds.isEmpty) {
+        _backgroundLostHostIdentities.isEmpty) {
       return;
     }
-    final sessions = _ref.read(activeSessionsProvider.notifier);
     var changed = false;
-    for (final hostId in _backgroundLostHostIds.toList(growable: false)) {
-      if (_connectedConnectionsByHost.containsKey(hostId)) {
-        _backgroundLostHostIds.remove(hostId);
-        continue;
-      }
-      if (sessions.getConnectionAttempt(hostId)?.isInProgress == true) {
-        continue;
-      }
-      _backgroundLostHostIds.remove(hostId);
-      if (_trackedHostOrder.remove(hostId)) {
+    for (final hostId in _backgroundLostHostIdentities.keys.toList(
+      growable: false,
+    )) {
+      if (_reconcileBackgroundLostHost(hostId)) {
         changed = true;
       }
     }
@@ -202,13 +191,28 @@ class OpenHostsRestoreController {
     }
   }
 
+  bool _reconcileBackgroundLostHost(int hostId) {
+    if (!_backgroundLostHostIdentities.containsKey(hostId)) return false;
+    if (_connectedConnectionsByHost.containsKey(hostId)) {
+      _backgroundLostHostIdentities.remove(hostId);
+      return false;
+    }
+    final sessions = _ref.read(activeSessionsProvider.notifier);
+    if (sessions.getConnectionAttempt(hostId)?.isInProgress == true) {
+      return false;
+    }
+    _backgroundLostHostIdentities.remove(hostId);
+    return _trackedHostOrder.remove(hostId);
+  }
+
   /// Marks an explicit whole-app close, cancelling in-flight startup restores
   /// and clearing the persisted open-hosts list before exit.
   Future<void> handleExplicitAppExit() async {
     if (_disposed) return;
     _isExplicitExit = true;
+    _startupRestoreGeneration++;
     _cancelInFlightRestores();
-    _backgroundLostHostIds.clear();
+    _backgroundLostHostIdentities.clear();
     _trackedHostOrder.clear();
     DiagnosticsLogService.instance.info('session.restore', 'explicit_app_exit');
     await _clearPersistedHosts();
@@ -227,17 +231,26 @@ class OpenHostsRestoreController {
           inFlight.token.cancel();
         }
         return;
+      case ActiveSessionAttemptSettledEvent(:final hostId):
+        if (_isBackgrounded || _isExplicitExit) return;
+        if (_reconcileBackgroundLostHost(hostId)) {
+          _schedulePersist();
+        }
+        return;
       case ActiveSessionConnectedEvent(
         :final hostId,
         :final connectionId,
         :final isDemo,
+        :final hostIdentity,
       ):
         if (isDemo) return;
-        _connectedConnectionsByHost
-            .putIfAbsent(hostId, () => <int>{})
-            .add(connectionId);
+        final connections = _connectedConnectionsByHost.putIfAbsent(
+          hostId,
+          () => <int, String?>{},
+        );
+        connections[connectionId] = hostIdentity;
         if (_isExplicitExit) return;
-        _backgroundLostHostIds.remove(hostId);
+        _backgroundLostHostIdentities.remove(hostId);
         _trackedHostOrder
           ..remove(hostId)
           ..insert(0, hostId);
@@ -247,7 +260,11 @@ class OpenHostsRestoreController {
             _trackedHostOrder.length,
           );
         }
-        _schedulePersist();
+        if (hostIdentity == null) {
+          _captureConnectionIdentityOnce(hostId, connectionId);
+        } else {
+          _schedulePersist();
+        }
         return;
       case ActiveSessionDisconnectedEvent(
         :final hostId,
@@ -255,11 +272,9 @@ class OpenHostsRestoreController {
         :final explicit,
       ):
         final connections = _connectedConnectionsByHost[hostId];
-        if (connections != null) {
-          connections.remove(connectionId);
-          if (connections.isEmpty) {
-            _connectedConnectionsByHost.remove(hostId);
-          }
+        final removedIdentity = connections?.remove(connectionId);
+        if (connections != null && connections.isEmpty) {
+          _connectedConnectionsByHost.remove(hostId);
         }
         if (_isExplicitExit) return;
         if (_connectedConnectionsByHost.containsKey(hostId)) {
@@ -267,18 +282,20 @@ class OpenHostsRestoreController {
         }
         if (!explicit && _isBackgrounded) {
           if (_trackedHostOrder.contains(hostId)) {
-            _backgroundLostHostIds.add(hostId);
+            _backgroundLostHostIdentities[hostId] = removedIdentity;
           }
           return;
         }
-        _backgroundLostHostIds.remove(hostId);
+        _backgroundLostHostIdentities.remove(hostId);
         if (_trackedHostOrder.remove(hostId)) {
           _schedulePersist();
         }
         return;
       case ActiveSessionsClearedEvent():
+        _startupRestoreGeneration++;
+        _cancelInFlightRestores();
         _connectedConnectionsByHost.clear();
-        _backgroundLostHostIds.clear();
+        _backgroundLostHostIdentities.clear();
         if (_trackedHostOrder.isNotEmpty) {
           _trackedHostOrder.clear();
           _schedulePersist();
@@ -287,6 +304,60 @@ class OpenHostsRestoreController {
         }
         return;
     }
+  }
+
+  /// Fallback for test doubles that emit [ActiveSessionConnectedEvent] without
+  /// a precomputed `hostIdentity`: capture the host row once at connect time
+  /// rather than re-reading a later edited row during unrelated writes.
+  void _captureConnectionIdentityOnce(int hostId, int connectionId) {
+    final revision = ++_persistRevision;
+    _writes
+        .run(() async {
+          if (_disposed || _isExplicitExit) return;
+          final connections = _connectedConnectionsByHost[hostId];
+          if (connections != null && connections.containsKey(connectionId)) {
+            final host = await _ref
+                .read(hostRepositoryProvider)
+                .getById(hostId);
+            if (_disposed || _isExplicitExit) return;
+            if (host != null && !isAppReviewDemoHost(host)) {
+              final identity = computeOpenHostRestoreIdentity(host);
+              final current = _connectedConnectionsByHost[hostId];
+              if (current != null && current.containsKey(connectionId)) {
+                current[connectionId] = identity;
+              } else if (_backgroundLostHostIdentities.containsKey(hostId) &&
+                  _backgroundLostHostIdentities[hostId] == null) {
+                _backgroundLostHostIdentities[hostId] = identity;
+              }
+            }
+          }
+          await _persistHostSnapshot(_currentSnapshot(), revision: revision);
+        })
+        .catchError((Object error) {
+          DiagnosticsLogService.instance.warning(
+            'session.restore',
+            'persist_failed',
+            fields: {'errorType': error.runtimeType},
+          );
+        });
+  }
+
+  List<_StoredOpenHost> _currentSnapshot() => <_StoredOpenHost>[
+    for (final hostId in _trackedHostOrder)
+      if (_establishedIdentityForHost(hostId) case final identity?)
+        (hostId: hostId, identity: identity),
+  ];
+
+  String? _establishedIdentityForHost(int hostId) {
+    final connections = _connectedConnectionsByHost[hostId];
+    if (connections != null && connections.isNotEmpty) {
+      for (final identity
+          in connections.values.toList(growable: false).reversed) {
+        if (identity != null) return identity;
+      }
+      return null;
+    }
+    return _backgroundLostHostIdentities[hostId];
   }
 
   void _restoreTrackedOrderFromConnected() {
@@ -304,16 +375,16 @@ class OpenHostsRestoreController {
 
   void _schedulePersist() {
     final revision = ++_persistRevision;
-    final hostIds = List<int>.unmodifiable(_trackedHostOrder);
-    _writes.run(() => _persistHostIds(hostIds, revision: revision)).catchError((
-      Object error,
-    ) {
-      DiagnosticsLogService.instance.warning(
-        'session.restore',
-        'persist_failed',
-        fields: {'errorType': error.runtimeType},
-      );
-    });
+    final snapshot = _currentSnapshot();
+    _writes
+        .run(() => _persistHostSnapshot(snapshot, revision: revision))
+        .catchError((Object error) {
+          DiagnosticsLogService.instance.warning(
+            'session.restore',
+            'persist_failed',
+            fields: {'errorType': error.runtimeType},
+          );
+        });
   }
 
   Future<void> _clearPersistedHosts() {
@@ -334,8 +405,8 @@ class OpenHostsRestoreController {
         });
   }
 
-  Future<void> _persistHostIds(
-    List<int> hostIds, {
+  Future<void> _persistHostSnapshot(
+    List<_StoredOpenHost> snapshot, {
     required int revision,
   }) async {
     if (_disposed || revision != _persistRevision) return;
@@ -344,21 +415,22 @@ class OpenHostsRestoreController {
         .read(autoReconnectOpenHostsNotifierProvider.notifier)
         .initializedValue();
     if (_disposed || revision != _persistRevision) return;
-    if (_isExplicitExit || !enabled || hostIds.isEmpty) {
+    if (_isExplicitExit || !enabled || snapshot.isEmpty) {
       await settings.delete(SettingKeys.openHostsRestore);
       return;
     }
 
     final hostRepository = _ref.read(hostRepositoryProvider);
     final entries = <Map<String, Object>>[];
-    for (final hostId in hostIds) {
+    for (final item in snapshot) {
       if (_disposed || revision != _persistRevision || _isExplicitExit) return;
-      final host = await hostRepository.getById(hostId);
-      if (host == null || isAppReviewDemoHost(host)) continue;
-      entries.add(<String, Object>{
-        'id': host.id,
-        'identity': openHostRestoreIdentity(host),
-      });
+      final host = await hostRepository.getById(item.hostId);
+      if (host == null ||
+          isAppReviewDemoHost(host) ||
+          computeOpenHostRestoreIdentity(host) != item.identity) {
+        continue;
+      }
+      entries.add(<String, Object>{'id': host.id, 'identity': item.identity});
     }
     if (_disposed || revision != _persistRevision || _isExplicitExit) return;
     if (entries.isEmpty) {
@@ -375,7 +447,8 @@ class OpenHostsRestoreController {
     if (_disposed || _startupRestoreTriggered || _isExplicitExit) return;
     if (!canContinue(_ref.read(authStateProvider))) return;
     _startupRestoreTriggered = true;
-    final future = Future<void>.microtask(_runStartupRestore)
+    final generation = _startupRestoreGeneration;
+    final future = Future<void>.microtask(() => _runStartupRestore(generation))
         .catchError((Object error, StackTrace stackTrace) {
           DiagnosticsLogService.instance.warning(
             'session.restore',
@@ -397,14 +470,29 @@ class OpenHostsRestoreController {
     unawaited(future);
   }
 
-  Future<void> _runStartupRestore() async {
-    if (_disposed || _isExplicitExit) return;
+  bool _isStartupRestoreActive(int generation) =>
+      !_disposed &&
+      !_isExplicitExit &&
+      generation == _startupRestoreGeneration &&
+      canContinue(_ref.read(authStateProvider)) &&
+      _ref.read(autoReconnectOpenHostsNotifierProvider);
+
+  Future<void> _runStartupRestore(int generation) async {
+    if (_disposed ||
+        _isExplicitExit ||
+        generation != _startupRestoreGeneration) {
+      return;
+    }
     if (!canContinue(_ref.read(authStateProvider))) return;
 
     final enabled = await _ref
         .read(autoReconnectOpenHostsNotifierProvider.notifier)
         .initializedValue();
-    if (_disposed || _isExplicitExit) return;
+    if (_disposed ||
+        _isExplicitExit ||
+        generation != _startupRestoreGeneration) {
+      return;
+    }
     if (!enabled) {
       await _clearPersistedHosts();
       return;
@@ -412,7 +500,7 @@ class OpenHostsRestoreController {
 
     final settings = _ref.read(settingsServiceProvider);
     final raw = await settings.getJson(SettingKeys.openHostsRestore);
-    if (_disposed || _isExplicitExit) return;
+    if (!_isStartupRestoreActive(generation)) return;
     final stored = _decodeStoredHosts(raw);
     if (stored.isEmpty) {
       if (raw != null && _trackedHostOrder.isEmpty) {
@@ -430,32 +518,31 @@ class OpenHostsRestoreController {
       _schedulePersist();
       await _writes.run(() async {});
     }
-    if (_disposed || _isExplicitExit) return;
-    if (!canContinue(_ref.read(authStateProvider))) return;
+    if (!_isStartupRestoreActive(generation)) return;
 
     final hostRepository = _ref.read(hostRepositoryProvider);
     final sessions = _ref.read(activeSessionsProvider.notifier);
-    final hostIdsToReconnect = <int>[];
+    final entriesToReconnect = <_StoredOpenHost>[];
     for (final entry in stored) {
-      if (_disposed || _isExplicitExit) return;
+      if (!_isStartupRestoreActive(generation)) return;
       if (sessions.isHostRouteInUse(entry.hostId)) continue;
       final host = await hostRepository.getById(entry.hostId);
       if (host == null ||
           isAppReviewDemoHost(host) ||
-          openHostRestoreIdentity(host) != entry.identity) {
+          computeOpenHostRestoreIdentity(host) != entry.identity) {
         continue;
       }
-      hostIdsToReconnect.add(host.id);
+      entriesToReconnect.add(entry);
     }
 
-    if (hostIdsToReconnect.isEmpty || _disposed || _isExplicitExit) {
+    if (entriesToReconnect.isEmpty || !_isStartupRestoreActive(generation)) {
       return;
     }
 
     DiagnosticsLogService.instance.info(
       'session.restore',
       'startup_restore_start',
-      fields: {'hostCount': hostIdsToReconnect.length},
+      fields: {'hostCount': entriesToReconnect.length},
     );
 
     final monetizationState =
@@ -467,20 +554,19 @@ class OpenHostsRestoreController {
 
     var nextIndex = 0;
     final workerCount =
-        hostIdsToReconnect.length < _maxConcurrentStartupReconnects
-        ? hostIdsToReconnect.length
+        entriesToReconnect.length < _maxConcurrentStartupReconnects
+        ? entriesToReconnect.length
         : _maxConcurrentStartupReconnects;
 
     Future<void> runWorker() async {
-      while (nextIndex < hostIdsToReconnect.length) {
-        if (_disposed ||
-            _isExplicitExit ||
-            !canContinue(_ref.read(authStateProvider))) {
+      while (nextIndex < entriesToReconnect.length) {
+        if (!_isStartupRestoreActive(generation)) {
           return;
         }
-        final hostId = hostIdsToReconnect[nextIndex++];
+        final entry = entriesToReconnect[nextIndex++];
         await _reconnectHost(
-          hostId,
+          entry,
+          generation: generation,
           useHostThemeOverrides: useHostThemeOverrides,
         );
       }
@@ -490,15 +576,30 @@ class OpenHostsRestoreController {
   }
 
   Future<void> _reconnectHost(
-    int hostId, {
+    _StoredOpenHost entry, {
+    required int generation,
     required bool useHostThemeOverrides,
   }) async {
-    if (_disposed || _isExplicitExit) return;
+    if (!_isStartupRestoreActive(generation)) return;
+    final hostId = entry.hostId;
     final sessions = _ref.read(activeSessionsProvider.notifier);
     if (sessions.isHostRouteInUse(hostId)) return;
 
-    final token = SshConnectionCancellationToken(
-      allowInteractivePrompts: false,
+    // Revalidate immediately before connecting so a host edited while queued
+    // behind slower workers is skipped before opening any socket. The token
+    // also carries expectedHostIdentity so SshService.connectToHost rechecks
+    // the exact row it loads.
+    final host = await _ref.read(hostRepositoryProvider).getById(hostId);
+    if (!_isStartupRestoreActive(generation) ||
+        sessions.isHostRouteInUse(hostId) ||
+        host == null ||
+        isAppReviewDemoHost(host) ||
+        computeOpenHostRestoreIdentity(host) != entry.identity) {
+      return;
+    }
+
+    final token = SshConnectionCancellationToken.forAutoRestore(
+      expectedHostIdentity: entry.identity,
     );
     final restore = _InFlightRestore(token: token);
     _inFlightRestores[hostId] = restore;
