@@ -436,6 +436,11 @@ void registerDomainServicesSettingsServiceTests() {
           true,
         ),
         (chatEnterSendsNotifierProvider, SettingKeys.chatEnterSends, false),
+        (
+          autoReconnectOpenHostsNotifierProvider,
+          SettingKeys.autoReconnectOpenHosts,
+          true,
+        ),
       ]) {
         test('$key uses its default and persistence key', () async {
           final settings = container.read(settingsServiceProvider);

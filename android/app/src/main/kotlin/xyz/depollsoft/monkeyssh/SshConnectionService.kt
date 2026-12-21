@@ -241,6 +241,11 @@ class SshConnectionService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        SshServiceChannelHandler.notifyExplicitAppClose()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         mainHandler.removeCallbacks(stopBeforeTimeout)
         if (Companion.instance === this) Companion.instance = null

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -30,6 +31,7 @@ import 'app_metadata.dart';
 import 'auth_lifecycle_controller.dart';
 import 'incoming_share_bridge.dart';
 import 'notification_navigation.dart';
+import 'open_hosts_restore_controller.dart';
 import 'push_notification_bridge.dart';
 import 'router.dart';
 import 'swipe_snack_bar_messenger.dart';
@@ -163,6 +165,9 @@ class _BackgroundLifecycleBridgeState
   ProviderSubscription<void>? _hostOrchestratorSyncSubscription;
   ProviderSubscription<void>? _nearbySyncSubscription;
   ProviderSubscription<AcpHandoffService>? _acpHandoffServiceSubscription;
+  ProviderSubscription<OpenHostsRestoreController>?
+  _openHostsRestoreSubscription;
+  VoidCallback? _removeExplicitAppCloseListener;
   List<Host> _latestHomeScreenShortcutHosts = const <Host>[];
   Set<int> _latestPinnedHomeScreenShortcutHostIds = const <int>{};
   bool _hasLoadedHomeScreenShortcutHosts = false;
@@ -271,6 +276,24 @@ class _BackgroundLifecycleBridgeState
       acpHandoffServiceProvider,
       (_, _) {},
     );
+    // Tracks connected hosts and restores them on cold start after an
+    // unexpected close (skipping explicit disconnects and explicit app exits).
+    _openHostsRestoreSubscription = ref
+        .listenManual<OpenHostsRestoreController>(
+          openHostsRestoreControllerProvider,
+          (_, _) {},
+        );
+    _removeExplicitAppCloseListener =
+        BackgroundSshService.addExplicitAppCloseListener(() {
+          if (!mounted) return;
+          _runLifecycleSync(
+            () => ref
+                .read(openHostsRestoreControllerProvider)
+                .handleExplicitAppExit(),
+            errorContext:
+                'while clearing open-hosts restore state on explicit app close',
+          );
+        });
   }
 
   @override
@@ -281,10 +304,12 @@ class _BackgroundLifecycleBridgeState
     unawaited(_tmuxAlertTapSubscription?.cancel());
     unawaited(_terminalNotificationTapSubscription?.cancel());
     unawaited(_acpNotificationTapSubscription?.cancel());
+    _removeExplicitAppCloseListener?.call();
     _authStateSubscription?.close();
     _hostOrchestratorSyncSubscription?.close();
     _nearbySyncSubscription?.close();
     _acpHandoffServiceSubscription?.close();
+    _openHostsRestoreSubscription?.close();
     super.dispose();
   }
 
@@ -447,9 +472,25 @@ class _BackgroundLifecycleBridgeState
   }
 
   @override
+  Future<AppExitResponse> didRequestAppExit() async {
+    try {
+      await ref
+          .read(openHostsRestoreControllerProvider)
+          .handleExplicitAppExit()
+          .timeout(const Duration(seconds: 2));
+    } on Object {
+      // Never block or throw while the user is closing the app.
+    }
+    return AppExitResponse.exit;
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final previousState = _lastLifecycleState;
     _lastLifecycleState = state;
+    ref
+        .read(openHostsRestoreControllerProvider)
+        .handleLifecycleStateChanged(state);
     final returningToForeground =
         state == AppLifecycleState.resumed &&
         (previousState == AppLifecycleState.inactive ||
@@ -471,6 +512,13 @@ class _BackgroundLifecycleBridgeState
               ref
                   .read(activeSessionsProvider.notifier)
                   .probeActiveSessionsOnResume()
+                  .then((_) {
+                    if (mounted) {
+                      ref
+                          .read(openHostsRestoreControllerProvider)
+                          .syncAfterResumeProbe();
+                    }
+                  })
                   .catchError((Object _) {}),
             );
           }

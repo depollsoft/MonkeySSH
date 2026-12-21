@@ -197,13 +197,18 @@ AcpRecentSessionRef _chat({
 );
 
 class _Terminal extends SshSession {
-  _Terminal(Host host, int id, {bool cold = false})
-    : super(
-        hostId: host.id,
-        connectionId: id,
-        config: SshConnectionConfig.fromHost(host),
-        client: MockSshClient(),
-      ) {
+  _Terminal(
+    Host host,
+    int id, {
+    bool cold = false,
+    super.isAutoRestored = false,
+  }) : _shellOpened = !cold,
+       super(
+         hostId: host.id,
+         connectionId: id,
+         config: SshConnectionConfig.fromHost(host),
+         client: MockSshClient(),
+       ) {
     if (!cold) getOrCreateTerminal();
     when(() => shell.done).thenAnswer((_) => done.future);
   }
@@ -211,10 +216,11 @@ class _Terminal extends SshSession {
   final shell = MockSSHSession();
   final commands = <String?>[];
   final loginFallbacks = <bool>[];
+  bool _shellOpened;
 
   @override
   ({Object id, SSHSession channel})? get resumableShell =>
-      done.isCompleted ? null : (id: shell, channel: shell);
+      !_shellOpened || done.isCompleted ? null : (id: shell, channel: shell);
 
   late final done = Completer<void>();
   Completer<void>? shellGate;
@@ -237,6 +243,7 @@ class _Terminal extends SshSession {
     commands.add(command);
     loginFallbacks.add(returnToLoginShell);
     await shellGate?.future;
+    _shellOpened = true;
     return shell;
   }
 }
@@ -260,13 +267,14 @@ void main() {
 
   ProviderContainer makeContainer({
     bool cold = false,
+    List<SshSession>? initialSessions,
     MockMonkeyMuxService? mux,
     _Installer? installer,
     _DelayedTheme? theme,
     List<WaitingOnYouItem>? requests,
     AcpSessionManager? chatManager,
   }) {
-    sessions = _Sessions(cold ? [] : [first, second]);
+    sessions = _Sessions(initialSessions ?? (cold ? [] : [first, second]));
     auth = _Auth();
     return ProviderContainer.test(
       overrides: [
@@ -2078,6 +2086,99 @@ void main() {
       await tester.pumpAndSettle();
       expect(sessions.attempts, 1);
       expect(find.byType(TerminalScreen), findsNothing);
+      expect(find.text(_title), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'cold start adopts a single unattached auto-restored connection in one tap',
+    (tester) async {
+      rememberWindow();
+      await tester.pump();
+      final mux = MockMonkeyMuxService();
+      final installer = _Installer();
+      final restored = _Terminal(host, 21, cold: true, isAutoRestored: true);
+      stubColdAttach(mux, installer, restored);
+      stubMux(mux, restored, const [
+        TmuxWindow(index: 1, id: '@2', name: '', isActive: true),
+      ]);
+      container = makeContainer(
+        cold: true,
+        mux: mux,
+        installer: installer,
+        initialSessions: [restored],
+      );
+      await pumpHome(tester);
+      expect(find.text(_title), findsOneWidget);
+      expect(find.text('Choose a connection'), findsNothing);
+
+      await tester.tap(find.text(_title));
+      await tester.pumpAndSettle();
+
+      expect(sessions.attempts, 0);
+      expect(sessions.ordinaryConnects, 0);
+      expect(find.byType(TerminalScreen), findsOneWidget);
+      expect(restored.commands, isNotEmpty);
+      expect(restored.clipboardAccessSuspended, isFalse);
+    },
+  );
+
+  testWidgets(
+    'cold start does not adopt an unattached non-auto-restored connection',
+    (tester) async {
+      rememberWindow();
+      await tester.pump();
+      final unrelated = _Terminal(host, 22, cold: true);
+      container = makeContainer(cold: true, initialSessions: [unrelated]);
+      await pumpHome(tester);
+
+      expect(find.text(_title), findsNothing);
+      expect(find.text('Choose a connection'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'cancelling Continue after terminal allocation disconnects the adopted session',
+    (tester) async {
+      rememberWindow();
+      await tester.pump();
+      final mux = MockMonkeyMuxService();
+      final installer = _Installer();
+      final theme = _DelayedTheme(settings);
+      final restored = _Terminal(host, 23, cold: true, isAutoRestored: true)
+        ..terminalThemeLightId = 'delayed'
+        ..terminalThemeDarkId = 'delayed';
+      stubColdAttach(mux, installer, restored);
+      const target = TmuxWindow(index: 1, id: '@2', name: '', isActive: true);
+      const other = TmuxWindow(index: 2, id: '@3', name: '', isActive: false);
+      stubMux(mux, restored, [target, other]);
+      container = makeContainer(
+        cold: true,
+        mux: mux,
+        installer: installer,
+        theme: theme,
+        initialSessions: [restored],
+      );
+      await pumpHome(tester);
+      await tester.tap(find.text(_title));
+      for (var i = 0; i < 12 && !theme.restoring; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(theme.restoring, isTrue);
+      // Window switches away while theme restore is in flight, causing handoff
+      // to abort after _openShell allocated terminal state on the adopted session.
+      when(() => mux.refreshWindows(restored, _workspace)).thenAnswer(
+        (_) async => [
+          target.copyWith(isActive: false),
+          other.copyWith(isActive: true),
+        ],
+      );
+      theme.result.complete(null);
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byType(MonkeyTerminalView), findsNothing);
+      }
+      expect(sessions.disconnected, [23]);
       expect(find.text(_title), findsOneWidget);
     },
   );

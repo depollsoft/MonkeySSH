@@ -48,6 +48,14 @@ class TerminalSettingsBody extends ConsumerWidget {
                   notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.keepAwake),
             SettingsSwitchRow(
+              provider: autoReconnectOpenHostsNotifierProvider,
+              icon: Icons.sync_rounded,
+              title: 'Reconnect open hosts',
+              subtitle: 'Reconnect hosts that were still open after an unexpected close',
+              setEnabled: (notifier, {required enabled}) =>
+                  notifier.setEnabled(enabled: enabled),
+            ).forSetting(SettingsControl.autoReconnectOpenHosts),
+            SettingsSwitchRow(
               provider: confirmMuxWindowCloseNotifierProvider,
               icon: Icons.warning_amber_rounded,
               title: 'Confirm before closing mux windows',

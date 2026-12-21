@@ -134,6 +134,33 @@ void registerDomainServicesBackgroundSshServiceTests() {
         expect(opened, isFalse);
         expect(methodCalls, isEmpty);
       });
+
+      test(
+        'addExplicitAppCloseListener fires on native onExplicitAppClose',
+        () async {
+          var closedCount = 0;
+          final removeListener =
+              BackgroundSshService.addExplicitAppCloseListener(
+                () => closedCount++,
+              );
+          addTearDown(removeListener);
+
+          const codec = StandardMethodCodec();
+          final message = codec.encodeMethodCall(
+            const MethodCall('onExplicitAppClose'),
+          );
+          await TestDefaultBinaryMessengerBinding
+              .instance
+              .defaultBinaryMessenger
+              .handlePlatformMessage(
+                _backgroundSshChannel.name,
+                message,
+                (_) {},
+              );
+
+          expect(closedCount, 1);
+        },
+      );
     });
   });
 }

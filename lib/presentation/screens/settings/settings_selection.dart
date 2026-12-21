@@ -27,6 +27,9 @@ enum SettingsControl {
   /// Keep screen awake.
   keepAwake,
 
+  /// Reconnect open hosts on launch.
+  autoReconnectOpenHosts,
+
   /// Confirm before closing mux windows.
   confirmClose,
 

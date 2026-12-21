@@ -12912,6 +12912,191 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       },
     );
   });
+
+  group('allowInteractivePrompts', () {
+    test('skips host key and interactive auth prompt handlers when false', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final knownHostsRepository = KnownHostsRepository(db);
+      final unknownHostKey = _ed25519HostKeyBlob(List<int>.filled(32, 0x41));
+      final trustedHostKey = _ed25519HostKeyBlob(List<int>.filled(32, 0x42));
+      await _seedTrustedHost(
+        knownHostsRepository,
+        hostname: 'trusted.example.com',
+        hostKeyBytes: trustedHostKey,
+      );
+
+      var hostKeyPrompts = 0;
+      var authPrompts = 0;
+      SSHPasswordRequestHandler? capturedPassword;
+      SSHUserInfoRequestHandler? capturedUserInfo;
+
+      final service = SshService(
+        knownHostsRepository: knownHostsRepository,
+        hostKeyPromptHandler: (_) async {
+          hostKeyPrompts++;
+          return HostKeyTrustDecision.trust;
+        },
+        interactiveAuthPromptHandler: (_) async {
+          authPrompts++;
+          return ['prompted-secret'];
+        },
+        socketConnector: (host, port, {timeout}) async => _FakeHostKeySocket(
+          host == 'trusted.example.com' ? trustedHostKey : unknownHostKey,
+        ),
+        clientFactory:
+            (
+              socket, {
+              required username,
+              onVerifyHostKey,
+              onPasswordRequest,
+              onUserInfoRequest,
+              identities,
+              keepAliveInterval,
+            }) {
+              capturedPassword = onPasswordRequest;
+              capturedUserInfo = onUserInfoRequest;
+              final client = MockSshClient();
+              when(client.close).thenAnswer((_) async {});
+              when(() => client.authenticated).thenAnswer((_) async {
+                final bytes = await (socket as HostKeySource).hostKeyBytes;
+                await onVerifyHostKey!(
+                  'ssh-ed25519',
+                  _hostKeyCallbackFingerprint(bytes),
+                );
+              });
+              return client;
+            },
+      );
+
+      // Unknown host fails without invoking hostKeyPromptHandler.
+      final unknownResult = await service.connect(
+        const SshConnectionConfig(
+          hostname: 'unknown.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+        cancellationToken: SshConnectionCancellationToken(
+          allowInteractivePrompts: false,
+        ),
+      );
+      expect(unknownResult.success, isFalse);
+      expect(hostKeyPrompts, 0);
+
+      // Trusted host without static password installs no interactive handlers.
+      final noPasswordResult = await service.connect(
+        const SshConnectionConfig(
+          hostname: 'trusted.example.com',
+          port: 22,
+          username: 'alice',
+        ),
+        cancellationToken: SshConnectionCancellationToken(
+          allowInteractivePrompts: false,
+        ),
+      );
+      expect(noPasswordResult.success, isTrue);
+      expect(capturedPassword, isNull);
+      expect(capturedUserInfo, isNull);
+      expect(authPrompts, 0);
+      await noPasswordResult.closeAll();
+
+      // Trusted host with static password still answers static password
+      // requests without prompting interactively.
+      final savedPasswordResult = await service.connect(
+        const SshConnectionConfig(
+          hostname: 'trusted.example.com',
+          port: 22,
+          username: 'alice',
+          password: 'saved-password',
+        ),
+        cancellationToken: SshConnectionCancellationToken(
+          allowInteractivePrompts: false,
+        ),
+      );
+      expect(savedPasswordResult.success, isTrue);
+      expect(capturedPassword?.call(), 'saved-password');
+      expect(authPrompts, 0);
+      await savedPasswordResult.closeAll();
+    });
+
+    test('connectToHost enforces expectedHostIdentity and marks auto-restored sessions', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final hostRepo = HostRepository(db, SecretEncryptionService.forTesting());
+      final knownHostsRepository = KnownHostsRepository(db);
+      final hostId = await hostRepo.insert(
+        HostsCompanion.insert(
+          label: 'Restorable',
+          hostname: 'restore.example.com',
+          username: 'alice',
+        ),
+      );
+      final host = (await hostRepo.getById(hostId))!;
+      final originalIdentity = computeOpenHostRestoreIdentity(host);
+      final hostKey = _ed25519HostKeyBlob(List<int>.filled(32, 0x45));
+      await _seedTrustedHost(
+        knownHostsRepository,
+        hostname: 'restore.example.com',
+        hostKeyBytes: hostKey,
+      );
+
+      var socketConnects = 0;
+      final service = SshService(
+        hostRepository: hostRepo,
+        knownHostsRepository: knownHostsRepository,
+        socketConnector: (hostname, port, {timeout}) async {
+          socketConnects++;
+          return _FakeHostKeySocket(hostKey);
+        },
+        clientFactory:
+            (
+              socket, {
+              required username,
+              onVerifyHostKey,
+              onPasswordRequest,
+              onUserInfoRequest,
+              identities,
+              keepAliveInterval,
+            }) {
+              final client = MockSshClient();
+              when(client.close).thenAnswer((_) async {});
+              when(() => client.authenticated).thenAnswer((_) async {
+                final bytes = await (socket as HostKeySource).hostKeyBytes;
+                await onVerifyHostKey!(
+                  'ssh-ed25519',
+                  _hostKeyCallbackFingerprint(bytes),
+                );
+              });
+              return client;
+            },
+      );
+
+      // Matching identity connects and stamps session metadata.
+      final okResult = await service.connectToHost(
+        hostId,
+        cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+          expectedHostIdentity: originalIdentity,
+        ),
+      );
+      expect(okResult.success, isTrue);
+      expect(socketConnects, 1);
+      final session = service.getSession(okResult.connectionId!)!;
+      expect(session.isAutoRestored, isTrue);
+      expect(session.connectedHostIdentity, originalIdentity);
+      await service.disconnect(okResult.connectionId!);
+
+      // Editing the host causes a mismatch before opening any socket.
+      await hostRepo.update(host.copyWith(hostname: 'other.example.com'));
+      final mismatchResult = await service.connectToHost(
+        hostId,
+        cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+          expectedHostIdentity: originalIdentity,
+        ),
+      );
+      expect(mismatchResult.success, isFalse);
+      expect(socketConnects, 1);
+    });
+  });
 }
 
 Future<Uint8List> _captureHostKeyFromHandshakeChunks(

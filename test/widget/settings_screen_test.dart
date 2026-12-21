@@ -1147,6 +1147,35 @@ void main() {
       );
     });
 
+    testWidgets(
+      'Reconnect open hosts is searchable and toggles from terminal settings',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final entry = buildSettingsSearchIndex(
+          pushAvailable: false,
+        ).singleWhere((candidate) => candidate.matches('reconnect open hosts'));
+        expect(entry.category, SettingsCategory.terminal);
+        expect(entry.target, SettingsControl.autoReconnectOpenHosts);
+
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, entry.category);
+
+        final tile = find.widgetWithText(SwitchListTile, entry.title);
+        expect(tile, findsOneWidget);
+        expect(tester.widget<SwitchListTile>(tile).value, isTrue);
+
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+
+        expect(
+          await SettingsService(db)
+              .getBool(SettingKeys.autoReconnectOpenHosts, defaultValue: true),
+          isFalse,
+        );
+      },
+    );
+
     testWidgets('HTML preview is searchable and can be enabled and disabled', (
       tester,
     ) async {

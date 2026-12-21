@@ -125,6 +125,18 @@ extension ContinueIdentity on ContinueTarget {
           : window!.backend == RemoteMuxBackend.monkeyMux &&
                 window!.server != null);
 
+  /// Whether [session] is an unattached SSH connection created by startup
+  /// unexpected-close recovery that a cold-start bookmark can safely adopt.
+  bool canAdoptRestoredConnection(Host host, SshSession session) =>
+      connection == null &&
+      durable &&
+      session.isAutoRestored &&
+      matchesContinueHost(host, session) &&
+      session.terminal == null &&
+      session.resumableShell == null &&
+      session.remoteMuxSessionName == null &&
+      session.activeNativeAcpSessionKey == null;
+
   /// Reconnect to the same remote work after the original transport died.
   ContinueTarget get detached => (
     hostId: hostId,
@@ -540,6 +552,7 @@ final continueSessionProvider = Provider.autoDispose<ContinueRow?>((ref) {
     activeSessionsProvider.select((states) {
       var count = 0;
       var matches = 0;
+      var adoptable = 0;
       int? number;
       var hasLive = false;
       for (final id in states.keys) {
@@ -553,14 +566,17 @@ final continueSessionProvider = Provider.autoDispose<ContinueRow?>((ref) {
         if (target.matchesConnection(host, session)) {
           matches++;
           number = _windowNumber(target, session, mux);
+        } else if (target.canAdoptRestoredConnection(host, session)) {
+          adoptable++;
         }
       }
+      final attemptInProgress =
+          sessions.getConnectionAttempt(host.id)?.isInProgress == true;
+      final canAdopt = count == 1 && adoptable == 1 && !attemptInProgress;
       final canConnect =
-          target.connection == null &&
-          count == 0 &&
-          sessions.getConnectionAttempt(host.id)?.isInProgress != true;
+          target.connection == null && count == 0 && !attemptInProgress;
       return (
-        canOpen: matches == 1 || canConnect,
+        canOpen: matches == 1 || canAdopt || canConnect,
         number: number,
         multiple: count > 1,
         hasLive: hasLive,

@@ -633,6 +633,20 @@ void main() {
         },
       );
 
+      test('open hosts restore list stays on this device', () async {
+        final local = SettingsService(db);
+        await local.setString(SettingKeys.openHostsRestore, 'local');
+        final data = await transferService.createMigrationData();
+        final settings = data['settings']! as Map;
+        expect(settings.containsKey(SettingKeys.openHostsRestore), isFalse);
+        settings[SettingKeys.openHostsRestore] = 'foreign';
+        await transferService.importMigrationData(
+          data: data,
+          mode: MigrationImportMode.merge,
+        );
+        expect(await local.getString(SettingKeys.openHostsRestore), 'local');
+      });
+
       test('SOCKS browser store ids stay on this device', () async {
         const storeId = '00000000-0000-4000-8000-000000000001';
         await SettingsService(db)

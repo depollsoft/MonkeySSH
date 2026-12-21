@@ -4,6 +4,8 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
@@ -17,6 +19,7 @@ object SshServiceChannelHandler {
     private const val CHANNEL = "xyz.depollsoft.monkeyssh/ssh_service"
     private const val TAG = "SshServiceChannel"
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var currentActivityRef = WeakReference<MainActivity>(null)
     private var methodChannel: MethodChannel? = null
 
@@ -44,6 +47,17 @@ object SshServiceChannelHandler {
     fun detachActivity(activity: MainActivity) {
         if (currentActivityRef.get() === activity) {
             currentActivityRef.clear()
+        }
+    }
+
+    fun notifyExplicitAppClose() {
+        val dispatch = {
+            methodChannel?.invokeMethod("onExplicitAppClose", null)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatch()
+        } else {
+            mainHandler.post { dispatch() }
         }
     }
 

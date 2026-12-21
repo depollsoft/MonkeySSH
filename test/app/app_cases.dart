@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs, directives_ordering
 
 import 'dart:async';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
@@ -21,6 +22,7 @@ import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -215,6 +217,19 @@ void registerAppTests() {
             await tester.pump();
             expect(calls, ['foreground', 'probe:resume']);
           }
+          final settings = SettingsService(db);
+          await settings.setJson(SettingKeys.openHostsRestore, {
+            'v': 1,
+            'hosts': [
+              {'id': 1, 'identity': 'a' * 64},
+            ],
+          });
+          final exitResponse = await bridge.didRequestAppExit();
+          expect(exitResponse, AppExitResponse.exit);
+          expect(
+            await settings.getString(SettingKeys.openHostsRestore),
+            isNull,
+          );
           await tester.pumpWidget(const SizedBox.shrink());
         } finally {
           debugDefaultTargetPlatformOverride = null;
