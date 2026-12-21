@@ -274,3 +274,22 @@ func TestMcpUiHiddenNativeContentKeepsHTMLFallback(t *testing.T) {
 		t.Fatal("model-only resource displaced HTML fallback")
 	}
 }
+
+func TestMcpUiCanonicalMimeControlsLegacyTemplate(t *testing.T) {
+	for _, tc := range []struct{ mime, want string }{
+		{`"text/html"`, ""},
+		{`""`, ""},
+		{`null`, ""},
+		{`"application/a2ui+json; charset=utf-8"`, "a2ui://legacy"},
+	} {
+		meta := `{"org.a2ui/ui":{"mimeType":` + tc.mime + `},"ui":{"resourceUri":"a2ui://legacy"}}`
+		tool, ok := parseMcpToolMetadata(json.RawMessage(`{"name":"test","_meta":` + meta + `}`))
+		if !ok || tool.A2uiTemplate != tc.want {
+			t.Errorf("descriptor MIME %s: got %q", tc.mime, tool.A2uiTemplate)
+		}
+		uri, active := a2uiResult(json.RawMessage(`{"_meta":`+meta+`}`), "")
+		if uri != tc.want || active != (tc.want != "") {
+			t.Errorf("result MIME %s: got %q, active=%v", tc.mime, uri, active)
+		}
+	}
+}

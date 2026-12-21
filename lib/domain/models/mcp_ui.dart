@@ -1374,15 +1374,73 @@ AcpJsonMap? extractMcpCallToolResult({
   Object? rawOutput,
   List<AcpToolContent> content = const <AcpToolContent>[],
 }) {
+  final result = _baseToolResult(rawOutput, content);
+  if (rawOutput == null || result == null || content.isEmpty) return result;
+
+  // Some adapters return only a text summary in rawOutput and put the
+  // actual sequence of renderer messages in ACP content. Different updates
+  // can share a URI. Skip only blocks already mirrored by the adapter.
+  final native = <AcpJsonMap>[];
+  final positions = <(String, String), int>{};
+  for (final item in content) {
+    if (item is! AcpToolContentBlock) continue;
+    final block = item.content;
+    if (block is! AcpResourceContent ||
+        !isA2uiUri(block.resource.uri) ||
+        !_visibleAudience(_extractResourceAudience(block))) {
+      continue;
+    }
+    final payload = McpUiResourcePayload.tryFromEmbeddedResource(
+      block.resource,
+    );
+    if (payload?.a2uiJson case final String text) {
+      positions[(payload!.uri, text)] = native.length;
+      native.add(block.toJson());
+    }
+  }
+  if (native.isEmpty) return result;
+  final rawBlocks = result['content'];
+  final merged = <Object?>[];
+  var next = 0;
+  if (rawBlocks is List) {
+    for (final raw in rawBlocks) {
+      // A partial mirror may contain the last update but omit its layout.
+      // Insert missing predecessors before the matching raw block.
+      final block = AcpJson.object(raw);
+      final resource = block?['type'] == 'resource'
+          ? AcpJson.objectField(block!, 'resource')
+          : block;
+      if (resource != null &&
+          isA2uiUri(AcpJson.string(resource, 'uri') ?? '')) {
+        final payload = McpUiResourcePayload.tryFromResourceObject(resource);
+        if (payload?.a2uiJson case final String text) {
+          final index = positions[(payload!.uri, text)];
+          if (index != null && index >= next) {
+            merged.addAll(native.getRange(next, index));
+            next = index + 1;
+          }
+        }
+      }
+      merged.add(raw);
+    }
+  }
+  merged.addAll(native.skip(next));
+  return AcpJson.immutableObject({...result, 'content': merged});
+}
+
+AcpJsonMap? _baseToolResult(Object? rawOutput, List<AcpToolContent> content) {
   final outputMap = AcpJson.object(rawOutput);
   if (outputMap != null) {
     final hasStructuredShape =
+        outputMap.containsKey('resultType') ||
         outputMap.containsKey('content') ||
         outputMap.containsKey('structuredContent') ||
         outputMap.containsKey('isError') ||
         AcpJson.meta(outputMap).containsKey(kA2uiExtensionId);
     if (hasStructuredShape) {
       return AcpJson.immutableObject(<String, Object?>{
+        if (outputMap.containsKey('resultType'))
+          'resultType': outputMap['resultType'],
         if (outputMap['content'] is List) 'content': outputMap['content'],
         if (outputMap.containsKey('structuredContent'))
           'structuredContent': outputMap['structuredContent'],
@@ -1471,6 +1529,16 @@ List<McpUiAttachment> extractMcpUiAttachmentsFromToolCall({
     if (existingIndex == null) {
       seenUriIndices[payload.uri] = inlinePayloads.length;
       inlinePayloads.add((payload: payload, audience: normalizedAudience));
+    } else if (payload.kind == McpUiResourceKind.a2ui) {
+      // Successive updates may have the same URI but different audiences.
+      // Keep the first visible one as the attachment, never a hidden sibling.
+      if (!_visibleAudience(inlinePayloads[existingIndex].audience) &&
+          _visibleAudience(normalizedAudience)) {
+        inlinePayloads[existingIndex] = (
+          payload: payload,
+          audience: normalizedAudience,
+        );
+      }
     } else if (inlinePayloads[existingIndex].audience == null &&
         normalizedAudience != null) {
       inlinePayloads[existingIndex] = (
@@ -1680,13 +1748,20 @@ List<String>? _extractBlockAudience(Map<String, Object?> map) {
   return audience.isEmpty ? null : audience;
 }
 
-List<String>? _extractResourceAudience(AcpResourceContent block) {
-  final blockAudience = block.annotations?.audience;
-  if (blockAudience != null && blockAudience.isNotEmpty) {
-    return blockAudience;
-  }
-  return _extractBlockAudience(block.resource.extensions);
+// Both the outer block and the embedded resource can restrict display.
+// An empty list means unrestricted in ACP, so retain a denying audience
+// rather than intersecting disjoint lists and inadvertently granting access.
+List<String>? _resourceAudience(List<String>? outer, List<String>? inner) {
+  if (!_visibleAudience(outer)) return outer;
+  if (!_visibleAudience(inner)) return inner;
+  return outer != null && outer.isNotEmpty ? outer : inner;
 }
+
+List<String>? _extractResourceAudience(AcpResourceContent block) =>
+    _resourceAudience(
+      block.annotations?.audience,
+      _extractBlockAudience(block.resource.extensions),
+    );
 
 List<({McpUiResourcePayload payload, List<String>? audience})>
 _extractInlineResourcesFromRawOutput(Object? rawOutput) {
@@ -1704,9 +1779,10 @@ _extractInlineResourcesFromRawOutput(Object? rawOutput) {
           if (payload != null) {
             results.add((
               payload: payload,
-              audience:
-                  _extractBlockAudience(map) ??
-                  _extractBlockAudience(resourceMap),
+              audience: _resourceAudience(
+                _extractBlockAudience(map),
+                _extractBlockAudience(resourceMap),
+              ),
             ));
           }
         }
@@ -1729,20 +1805,7 @@ _extractInlineResourcesFromRawOutput(Object? rawOutput) {
       if (content is List) {
         inspectList(content);
       } else if (AcpJson.string(map, 'type') == 'resource') {
-        final resourceMap = AcpJson.objectField(map, 'resource');
-        if (resourceMap != null) {
-          final payload = McpUiResourcePayload.tryFromResourceObject(
-            resourceMap,
-          );
-          if (payload != null) {
-            results.add((
-              payload: payload,
-              audience:
-                  _extractBlockAudience(map) ??
-                  _extractBlockAudience(resourceMap),
-            ));
-          }
-        }
+        inspectList([map]);
       }
     }
   }

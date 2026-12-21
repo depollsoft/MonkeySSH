@@ -210,17 +210,28 @@ func validA2uiURI(uri string) bool {
 type a2uiMeta struct {
 	StructuredContentSurfaceID string          `json:"structuredContentSurfaceId"`
 	ResourceURI                json.RawMessage `json:"resourceUri"`
-	MimeType                   string          `json:"mimeType"`
+	MimeType                   json.RawMessage `json:"mimeType"`
 	Messages                   json.RawMessage `json:"messages"`
 	Visibility                 json.RawMessage `json:"visibility"`
 }
 
+// An omitted type permits the legacy alias. An explicit invalid type
+// rejects layout linkage on this metadata object, including that alias.
+func (m a2uiMeta) acceptsTemplates() bool {
+	if len(m.MimeType) == 0 {
+		return true
+	}
+	var value string
+	if json.Unmarshal(m.MimeType, &value) != nil {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(value)
+	return err == nil && mt == a2uiMimeType
+}
+
 func (m a2uiMeta) template() string {
-	if m.MimeType != "" {
-		mt, _, err := mime.ParseMediaType(m.MimeType)
-		if err != nil || mt != a2uiMimeType {
-			return ""
-		}
+	if !m.acceptsTemplates() {
+		return ""
 	}
 	var uri string
 	if json.Unmarshal(m.ResourceURI, &uri) == nil && validA2uiURI(uri) {
@@ -303,7 +314,7 @@ func a2uiResult(result json.RawMessage, template string) (string, bool) {
 		uri := meta.template()
 		return uri, uri != ""
 	}
-	if legacy := legacyMeta.template(); legacy != "" {
+	if legacy := legacyMeta.template(); meta.acceptsTemplates() && legacy != "" {
 		template = legacy
 	}
 	if template != "" {

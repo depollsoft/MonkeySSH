@@ -296,7 +296,7 @@ func parseMcpToolMetadata(raw json.RawMessage) (mcpUiCachedTool, bool) {
 	if len(native.StructuredContentSurfaceID) <= mcpUiMaxURILength {
 		tool.A2uiSurfaceID = native.StructuredContentSurfaceID
 	}
-	if len(native.ResourceURI) == 0 && native.MimeType == "" {
+	if len(native.ResourceURI) == 0 && native.acceptsTemplates() {
 		var legacy a2uiMeta
 		_ = json.Unmarshal(metaMap["ui"], &legacy)
 		tool.A2uiTemplate = legacy.template()

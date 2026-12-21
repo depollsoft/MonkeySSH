@@ -261,6 +261,76 @@ void main() {
   });
 
   testWidgets(
+    'two mounted fields reflect one binding without moving focus or the caret',
+    (tester) async {
+      final view = _view().copyWith(
+        toolResult: const {
+          '_meta': {
+            kA2uiExtensionId: {
+              'messages': [
+                {
+                  'version': '1.0',
+                  'createSurface': {
+                    'surfaceId': 's',
+                    'catalogId': a2uiBasicCatalog,
+                    'dataModel': {'branch': 'main'},
+                    'components': [
+                      {
+                        'id': 'root',
+                        'component': 'Column',
+                        'children': ['left', 'right'],
+                      },
+                      {
+                        'id': 'left',
+                        'component': 'TextField',
+                        'label': 'Source',
+                        'value': {'@path': '/branch'},
+                      },
+                      {
+                        'id': 'right',
+                        'component': 'TextField',
+                        'label': 'Mirror',
+                        'value': {'@path': '/branch'},
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      );
+      await tester.pumpWidget(
+        _app(
+          view,
+          AcpMcpAppActionsData(
+            callTool: ({required serverId, required name, arguments}) async =>
+                {},
+          ),
+        ),
+      );
+      final fields = find.byType(EditableText);
+      await tester.showKeyboard(fields.first);
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: 'release',
+          selection: TextSelection.collapsed(offset: 3),
+        ),
+      );
+      await tester.pump();
+      final left = tester.widget<EditableText>(fields.first);
+      final right = tester.widget<EditableText>(fields.last);
+      expect(left.focusNode.hasFocus, isTrue);
+      expect(left.controller.selection.baseOffset, 3);
+      expect(right.controller.text, 'release');
+      await tester.enterText(fields.last, 'dev');
+      await tester.pump();
+      expect(left.controller.text, 'dev');
+      expect(right.focusNode.hasFocus, isTrue);
+    },
+  );
+
+  testWidgets(
     'an MCP A2UI event binds edits and applies the approved action reply',
     (tester) async {
       tester.view.physicalSize = const Size(390, 900);

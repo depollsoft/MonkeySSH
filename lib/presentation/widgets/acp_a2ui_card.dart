@@ -518,20 +518,12 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
             ? OutlinedButton(onPressed: onPressed, child: content)
             : FilledButton(onPressed: onPressed, child: content);
       case 'TextField':
-        return TextFormField(
+        return _BoundTextField(
           key: ValueKey(id),
-          readOnly: !enabled || path == null,
-          keyboardType: switch (node['variant']) {
-            'email' => TextInputType.emailAddress,
-            'tel' => TextInputType.phone,
-            'number' => TextInputType.number,
-            _ => null,
-          },
-          initialValue: value is String ? value : '',
-          maxLines: node['variant'] == 'longText' ? 3 : 1,
-          maxLength: 4096,
-          decoration: InputDecoration(labelText: label, counterText: ''),
-          onChanged: change,
+          value: value is String ? value : '',
+          label: label,
+          variant: AcpJson.string(node, 'variant'),
+          onChanged: enabled && path != null ? change : null,
         );
       case 'CheckBox':
         return CheckboxListTile(
@@ -627,4 +619,67 @@ class _AcpA2uiCardState extends State<AcpA2uiCard> {
         return const SizedBox.shrink();
     }
   }
+}
+
+// Each control owns its selection and focus even when several fields read
+// the same model path. User edits already have the right text and must not
+// have their composing range reset when the surface rebuilds.
+class _BoundTextField extends StatefulWidget {
+  const _BoundTextField({
+    required this.value,
+    required this.label,
+    required this.variant,
+    required this.onChanged,
+    super.key,
+  });
+  final String value;
+  final String label;
+  final String? variant;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  State<_BoundTextField> createState() => _BoundTextFieldState();
+}
+
+class _BoundTextFieldState extends State<_BoundTextField> {
+  late final _controller = TextEditingController(text: widget.value);
+
+  @override
+  void didUpdateWidget(_BoundTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final text = widget.value;
+    if (oldWidget.value == text || _controller.text == text) return;
+    final selection = _controller.selection;
+    _controller.value = TextEditingValue(
+      text: text,
+      selection: selection.isValid
+          ? selection.copyWith(
+              baseOffset: selection.baseOffset.clamp(0, text.length),
+              extentOffset: selection.extentOffset.clamp(0, text.length),
+            )
+          : selection,
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => TextField(
+    controller: _controller,
+    readOnly: widget.onChanged == null,
+    keyboardType: switch (widget.variant) {
+      'email' => TextInputType.emailAddress,
+      'tel' => TextInputType.phone,
+      'number' => TextInputType.number,
+      _ => null,
+    },
+    maxLines: widget.variant == 'longText' ? 3 : 1,
+    maxLength: 4096,
+    decoration: InputDecoration(labelText: widget.label, counterText: ''),
+    onChanged: widget.onChanged,
+  );
 }

@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/a2ui.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
 
 const _create = {
@@ -29,6 +31,112 @@ Map<String, Object?> _update(Object? value) => {
 };
 
 void main() {
+  test('both the block and the embedded resource must allow display', () {
+    for (final hideInner in [true, false]) {
+      final data = <String, Object?>{
+        'type': 'resource',
+        'annotations': {
+          'audience': [if (hideInner) 'user' else 'assistant'],
+        },
+        'resource': {
+          'uri': 'a2ui://updates',
+          'mimeType': kA2uiMimeType,
+          'text': jsonEncode([_update('hidden')]),
+          'annotations': {
+            'audience': [if (hideInner) 'assistant' else 'user'],
+          },
+        },
+      };
+      final block = AcpContentBlock.fromJson(data);
+      expect(
+        extractMcpUiAttachmentsFromContentBlocks([
+          block,
+        ], ownerId: 'msg').single.isVisibleToUser,
+        isFalse,
+      );
+      expect(
+        extractMcpUiAttachmentsFromToolCall(
+          toolCallId: 'tc',
+          content: [AcpToolContentBlock(content: block)],
+        ).single.isVisibleToUser,
+        isFalse,
+      );
+      for (final raw in [
+        data,
+        {
+          'content': [data],
+        },
+      ]) {
+        expect(a2uiInlineUpdates(raw), isEmpty);
+        expect(
+          extractMcpUiAttachmentsFromToolCall(
+            toolCallId: 'tc',
+            rawOutput: raw,
+          ).single.isVisibleToUser,
+          isFalse,
+        );
+      }
+    }
+  });
+
+  test('metadata-only intermediate results cannot render a completed view', () {
+    final result = extractMcpCallToolResult(
+      rawOutput: {
+        'resultType': 'input_required',
+        '_meta': {
+          kA2uiExtensionId: {
+            'messages': [_create],
+          },
+        },
+      },
+    );
+    expect(result?['resultType'], 'input_required');
+    expect(() => A2uiDocument().apply(result: result), throwsFormatException);
+  });
+
+  test('text summaries preserve the whole ordered ACP resource stream', () {
+    final parts = [
+      for (final message in [_create, _update('current')])
+        AcpToolContentBlock(
+          content: AcpResourceContent(
+            resource: AcpTextResource(
+              uri: 'a2ui://report',
+              mimeType: kA2uiMimeType,
+              text: jsonEncode([message]),
+            ),
+          ),
+        ),
+    ];
+    for (final raw in <Object?>[
+      'Summary',
+      {
+        'content': [parts.first.content.toJson()],
+      },
+      {
+        'content': [parts.last.content.toJson()],
+      },
+      {
+        'content': [for (final p in parts) p.content.toJson()],
+      },
+      null,
+    ]) {
+      final view = extractMcpUiAttachmentsFromToolCall(
+        toolCallId: 'tc',
+        content: parts,
+        rawOutput: raw,
+      ).single;
+      final doc = A2uiDocument().apply(
+        inline: view.inlineResource?.a2uiJson,
+        result: view.toolResult,
+      );
+      expect(
+        doc.surfaces.single.resolve({'@path': '/items/0/a~1b~0'}),
+        'current',
+      );
+      expect(a2uiInlineUpdates(view.toolResult), hasLength(2));
+    }
+  });
+
   test('nonfinite numbers in decoded metadata produce a format error', () {
     expect(
       () => A2uiDocument().apply(
