@@ -33,6 +33,7 @@ import 'acp_user_prompt.dart';
 import 'scroll_anchoring_sliver_list.dart';
 import 'system_vertical_bar.dart';
 import 'viewport_end_anchored_scroll_physics.dart';
+import 'widget_memo.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
@@ -3097,6 +3098,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     );
   }
 
+  final _promptNavigationMemo = WidgetMemo();
+  final _stickyPromptMemo = WidgetMemo();
+
   @override
   Widget build(BuildContext context) {
     _syncThreadChildren();
@@ -3129,6 +3133,26 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _builtEarlierSemanticCount = earlierSemanticCount;
     final semanticChildCount = earlierSemanticCount + _forwardChildren.length;
     final direction = Directionality.of(context);
+    Widget promptNavigation({required bool inVerticalBar}) =>
+        _promptNavigationMemo(
+          (
+            _promptNavigationVisible,
+            _awayFromTop,
+            previousPromptIndex,
+            nextPromptIndex,
+            inVerticalBar,
+          ),
+          () => _UserPromptNavigation(
+            visible: _promptNavigationVisible,
+            topEnabled: _awayFromTop,
+            previousEnabled: previousPromptIndex != null,
+            nextEnabled: nextPromptIndex != null,
+            onTop: _scrollToTop,
+            onPrevious: () => _navigateToPrompt(previousPromptIndex),
+            onNext: () => _navigateToPrompt(nextPromptIndex),
+            inVerticalBar: inVerticalBar,
+          ),
+        );
     final threadContent = AcpImageActions(
       resolver: widget.imageResolver,
       onTap: widget.onTapImage,
@@ -3296,10 +3320,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                         top: 0,
                         left: 0,
                         right: 0,
-                        child: _StickyUserPromptSummary(
-                          summary: acpUserPromptSummary(stickyPrompt),
-                          gutter: gutter,
-                          onTap: () => _navigateToPrompt(stickyIndex),
+                        child: _stickyPromptMemo(
+                          (stickyPrompt, stickyIndex, gutter),
+                          () => _StickyUserPromptSummary(
+                            summary: acpUserPromptSummary(stickyPrompt),
+                            gutter: gutter,
+                            onTap: () => _navigateToPrompt(stickyIndex),
+                          ),
                         ),
                       ),
                     if (hasNavigation && navigationInGutter)
@@ -3314,17 +3341,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           height: kAcpVerticalBarPromptNavigationHeight,
                           child: Material(
                             type: MaterialType.transparency,
-                            child: _UserPromptNavigation(
-                              visible: _promptNavigationVisible,
-                              topEnabled: _awayFromTop,
-                              previousEnabled: previousPromptIndex != null,
-                              nextEnabled: nextPromptIndex != null,
-                              onTop: _scrollToTop,
-                              onPrevious: () =>
-                                  _navigateToPrompt(previousPromptIndex),
-                              onNext: () => _navigateToPrompt(nextPromptIndex),
-                              inVerticalBar: true,
-                            ),
+                            child: promptNavigation(inVerticalBar: true),
                           ),
                         ),
                         child: const SizedBox.shrink(),
@@ -3342,16 +3359,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                             padding: EdgeInsets.only(
                               right: acpScrollControlRightInset(gutter),
                             ),
-                            child: _UserPromptNavigation(
-                              visible: _promptNavigationVisible,
-                              topEnabled: _awayFromTop,
-                              previousEnabled: previousPromptIndex != null,
-                              nextEnabled: nextPromptIndex != null,
-                              onTop: _scrollToTop,
-                              onPrevious: () =>
-                                  _navigateToPrompt(previousPromptIndex),
-                              onNext: () => _navigateToPrompt(nextPromptIndex),
-                            ),
+                            child: promptNavigation(inVerticalBar: false),
                           ),
                         ),
                       ),

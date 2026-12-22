@@ -82,18 +82,41 @@ String? resolveAcpMarkdownPath(String href) {
 /// Existing links and images are left alone, and fenced code never enters the
 /// inline parser. Code-span paths contain an anchor so link decoration overrides
 /// the configured code style without changing its monospace face.
+///
+/// An instance remembers what it parsed in the last document. One that serves
+/// a reply as it streams in only parses the paragraph that grew.
 class AcpMarkdownPathSyntax extends md.InlineSyntax {
   /// Creates the native-chat path extension.
   AcpMarkdownPathSyntax() : super(r'[\s\S]+');
 
+  md.Document? _document;
+  var _parsed = <String, List<md.Node>>{};
+  var _parsedBefore = <String, List<md.Node>>{};
+
   @override
   bool onMatch(md.InlineParser parser, Match match) {
-    final inner = md.InlineParser(match[0]!, parser.document);
-    inner.syntaxes.removeWhere((syntax) => syntax is AcpMarkdownPathSyntax);
-    for (final node in _linkPaths(inner.parse())) {
-      parser.addNode(node);
+    final document = parser.document;
+    if (!identical(document, _document)) {
+      _document = document;
+      _parsedBefore = _parsed;
+      _parsed = {};
     }
+    final text = match[0]!;
+    // Definitions elsewhere in the document decide how references parse.
+    final standsAlone =
+        document.linkReferences.isEmpty && document.footnoteReferences.isEmpty;
+    final nodes =
+        (standsAlone ? _parsed[text] ?? _parsedBefore[text] : null) ??
+        _parse(text, document);
+    if (standsAlone) _parsed[text] = nodes;
+    nodes.forEach(parser.addNode);
     return true;
+  }
+
+  List<md.Node> _parse(String text, md.Document document) {
+    final inner = md.InlineParser(text, document);
+    inner.syntaxes.removeWhere((syntax) => syntax is AcpMarkdownPathSyntax);
+    return _linkPaths(inner.parse());
   }
 
   List<md.Node> _linkPaths(List<md.Node> nodes) {
