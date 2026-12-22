@@ -1215,11 +1215,11 @@ func (n *pushNotifier) wasRaisedLocked(deviceID string, kind string, windowID st
 	return ok && at.Sub(raised) <= pushRaisedWindow()
 }
 
-// requestRaisedLocked is whether the device's app itself raised request, the
-// one of kind that is pending on bridgeID now.
-func (n *pushNotifier) requestRaisedLocked(deviceID string, kind string, bridgeID string, request acpPendingRequest) bool {
-	raised, ok := n.raisedByApp[pushReceipt{deviceID, pushEventName(kind, "", bridgeID) + ":" + request.ID}]
-	return ok && request.ID != "" && !raised.Before(time.UnixMilli(request.AtUnixMs))
+// requestRaisedLocked is whether the device's app itself raised the request of
+// kind that bridgeID knows by requestID.
+func (n *pushNotifier) requestRaisedLocked(deviceID string, kind string, bridgeID string, requestID string) bool {
+	_, raised := n.raisedByApp[pushReceipt{deviceID, pushEventName(kind, "", bridgeID) + ":" + requestID}]
+	return raised && requestID != ""
 }
 
 func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView, now time.Time) bool {
@@ -2073,7 +2073,7 @@ func (s *muxServer) raisePushAttention(
 			notifier.delivered[key] = previous
 			continue
 		}
-		if notifier.requestRaisedLocked(device.DeviceID, kind, chat.BridgeID, info.OldestPendingRequests[kind]) {
+		if notifier.requestRaisedLocked(device.DeviceID, kind, chat.BridgeID, info.OldestPendingIDs[kind]) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			notifier.delivered[key] = generation
 			raised = append(raised, key)

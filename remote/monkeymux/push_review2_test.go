@@ -101,7 +101,7 @@ func TestPushIsNotRepeatedForWhatTheAppRaised(t *testing.T) {
 	})
 	// The app raised these before they got this far.
 	h.raise("@5", pushKindAlert)
-	pending := pushTestPending("7", h.clock.Now())
+	pending := pushTestPending("7")
 	ask := func() {
 		h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, pending)
 	}
@@ -150,7 +150,7 @@ func TestPushReceiptCountsWithoutLocalCoverage(t *testing.T) {
 	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{"alert:@2": 0, "finished:" + pushTestBridgeID: 0, "permission:" + pushTestBridgeID + ":7": 0}})
 	h.raise("@2", pushKindAlert)
 	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
-	h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, pushTestPending("7", h.clock.Now()))
+	h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, pushTestPending("7"))
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "" {
 		t.Fatalf("pushes = %q, want none of what the app raised", got)
@@ -164,10 +164,8 @@ func TestPushReceiptCountsWithoutLocalCoverage(t *testing.T) {
 }
 
 // pushTestPending is the status of a bridge that waits on permission request id.
-func pushTestPending(id string, at time.Time) acpBridgeInfo {
-	return acpBridgeInfo{OldestPendingRequests: map[string]acpPendingRequest{
-		pushKindPermission: {ID: id, AtUnixMs: at.UnixMilli()},
-	}}
+func pushTestPending(id string) acpBridgeInfo {
+	return acpBridgeInfo{OldestPendingIDs: map[string]string{pushKindPermission: id}}
 }
 
 func TestPushReceiptCoversTheRequestItNames(t *testing.T) {
@@ -178,7 +176,9 @@ func TestPushReceiptCoversTheRequestItNames(t *testing.T) {
 		// covers has the app claim to raise what comes, and reports tell what
 		// it raised without such a claim.
 		covers, reports bool
-		want            string
+		// inFlight is how long the report took to get here.
+		inFlight time.Duration
+		want     string
 	}
 	const instant = 100 * time.Millisecond
 	for name, steps := range map[string][]step{
@@ -203,6 +203,13 @@ func TestPushReceiptCoversTheRequestItNames(t *testing.T) {
 			{ask: `""`},
 			{after: instant, raise: []string{`""`}, reports: true},
 			{after: 10 * time.Second},
+		},
+		"its id used again while the report was on its way": {
+			{ask: `7`},
+			{after: 500 * time.Millisecond, raise: []string{`7`}},
+			{after: instant, answer: `7`, ask: `7`},
+			{after: instant, reports: true, inFlight: 2 * instant},
+			{after: 10 * time.Second, want: "permission"},
 		},
 		"a report that only a retry got through": {
 			{ask: `"a"`},
@@ -272,7 +279,7 @@ func TestPushReceiptCoversTheRequestItNames(t *testing.T) {
 				if step.reports {
 					ago := map[string]int64{}
 					for event, at := range raised {
-						ago[event] = h.clock.Now().Sub(at).Milliseconds()
+						ago[event] = (h.clock.Now().Sub(at) - step.inFlight).Milliseconds()
 					}
 					h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: ago})
 				}
