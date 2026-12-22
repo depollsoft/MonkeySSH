@@ -699,12 +699,12 @@ func TestWindowRecoveryKeepsSkippedWindows(t *testing.T) {
 		s.startRecoveryWriter()
 		waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
 			windows := checkpoint()
-			return len(windows) == 2 && windows[0].NativeAcpBridgeID == ""
+			return len(windows) == 2 && windows[1].NativeAcpBridgeID == ""
 		}, func() { t.Fatalf("skipped chat left the checkpoint: %+v", checkpoint()) })
 		return s
 	}
 	server := start(saved.restore(), false)
-	kept := checkpoint()[1]
+	kept := checkpoint()[0]
 	if !kept.Unrestored || kept.ID != "@4" || kept.Active || kept.NativeAcpBridgeID != saved.Windows[0].NativeAcpBridgeID ||
 		kept.NativeAcpSessionID != "chat" || kept.Cwd != saved.Windows[0].Cwd {
 		t.Fatalf("lost the skipped chat's identity: %+v", kept)
@@ -809,7 +809,8 @@ func TestWindowRecoveryRetiresOnlyTheReopenedConversation(t *testing.T) {
 		return &muxWindow{nativeAcpBridgeID: id, nativeAcpProviderID: recoveryTestProvider,
 			nativeAcpSessionID: session, nativeAcpDefaultStore: defaultStore}
 	}
-	terminal := &muxWindow{agentTool: "codex", agentToolConfirmed: true, agentSessionID: "chat"}
+	terminal := &muxWindow{agentTool: "codex", agentToolConfirmed: true, agentSessionID: "chat", foregroundCommand: "codex"}
+	exited := &muxWindow{agentTool: "codex", agentToolConfirmed: true, agentSessionID: "chat", foregroundCommand: "zsh"}
 	for name, tc := range map[string]struct {
 		saved  recoveryWindow
 		window *muxWindow
@@ -823,10 +824,39 @@ func TestWindowRecoveryRetiresOnlyTheReopenedConversation(t *testing.T) {
 		"CLI opened as a chat":   {cli, native(otherID, "chat", true), true},
 		"CLI in another profile": {cli, native(otherID, "chat", false), false},
 		"CLI in the CLI":         {cli, terminal, true},
+		"shell of an exited CLI": {chat, exited, false},
 		"shell":                  {recoveryWindow{Name: "shell"}, &muxWindow{name: "shell"}, false},
 	} {
 		if got := tc.saved.reopenedInLocked(tc.window); got != tc.want {
 			t.Errorf("%s: reopened = %t, want %t", name, got, tc.want)
+		}
+	}
+}
+
+func TestWindowRecoveryKeepsLayoutAroundSkippedWindows(t *testing.T) {
+	open := func(ids ...string) (windows []recoveryWindow) {
+		for _, id := range ids {
+			windows = append(windows, recoveryWindow{ID: id})
+		}
+		return windows
+	}
+	skipped := []recoveryWindow{
+		{ID: "@2", Preceding: []string{"@1"}},
+		{ID: "@3", Preceding: []string{"@1", "@2"}},
+		{ID: "@5", Preceding: []string{"@1", "@2", "@3", "@4"}},
+	}
+	for want, windows := range map[string][]recoveryWindow{
+		"@1 @2 @3 @4 @5 @6": open("@1", "@4", "@6"),
+		"@2 @3 @4 @5":       open("@4"), // @1 was closed since
+		"@2 @3 @5 @7":       open("@7"), // only a new shell is open
+		"@4 @5 @1 @2 @3":    open("@4", "@1"),
+	} {
+		var got []string
+		for _, w := range mergeUnrestoredWindows(windows, skipped) {
+			got = append(got, w.ID)
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("layout = %v, want %s", got, want)
 		}
 	}
 }

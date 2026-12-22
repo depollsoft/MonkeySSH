@@ -5533,7 +5533,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		if restore.Recovery && state.NativeAcpProviderID != "" {
 			chat, err := s.recoverNativeChat(recoveryCtx, state, &native)
 			if err != nil {
-				s.keepUnrestoredWindow(state)
+				s.keepUnrestoredWindow(state, reservedIDs[:i])
 				continue
 			}
 			recovered = chat
@@ -5548,7 +5548,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		options.windowID = reservedIDs[i]
 		if recovered != nil && len(options.args) == 0 {
 			s.abandonRecoveredChat(recovered)
-			s.keepUnrestoredWindow(state)
+			s.keepUnrestoredWindow(state, reservedIDs[:i])
 			continue
 		}
 		window, err := s.createWindow(options)
@@ -5565,7 +5565,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 				s.abandonRecoveredChat(recovered)
 			}
 			if restore.Recovery {
-				s.keepUnrestoredWindow(state)
+				s.keepUnrestoredWindow(state, reservedIDs[:i])
 			}
 			continue
 		}

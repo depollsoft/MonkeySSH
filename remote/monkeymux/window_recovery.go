@@ -45,6 +45,9 @@ type recoveryWindow struct {
 	// Unrestored marks a window that an accepted Restore could not bring
 	// back. It is not open, but the next Restore tries it again.
 	Unrestored bool `json:"unrestored,omitempty"`
+	// Preceding lists the ids of the windows saved before an unrestored one,
+	// in order, so that it keeps its place among those still open.
+	Preceding []string `json:"preceding,omitempty"`
 }
 
 // A native chat is recoverable only by an exact session on a built-in
@@ -108,7 +111,23 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 		}
 		windows = append(windows, window)
 	}
-	return append(windows, s.unrestoredWindowsLocked()...)
+	return mergeUnrestoredWindows(windows, s.unrestoredWindowsLocked())
+}
+
+// mergeUnrestoredWindows puts each skipped window after the nearest window
+// that preceded it in the saved layout, or first if none of those is left.
+func mergeUnrestoredWindows(windows, unrestored []recoveryWindow) []recoveryWindow {
+	for _, saved := range unrestored {
+		at := 0
+		for _, id := range slices.Backward(saved.Preceding) {
+			if i := slices.IndexFunc(windows, func(w recoveryWindow) bool { return w.ID == id }); i >= 0 {
+				at = i + 1
+				break
+			}
+		}
+		windows = slices.Insert(windows, at, saved)
+	}
+	return windows
 }
 
 // unrestoredWindowsLocked lists the saved windows Restore could not bring
@@ -138,7 +157,8 @@ func (saved recoveryWindow) reopenedInLocked(w *muxWindow) bool {
 		return false
 	}
 	if w.nativeAcpBridgeID == "" {
-		return w.agentToolLocked() == tool && w.agentSessionID == session
+		// A shell left by an agent that exited still carries its session id.
+		return w.agentToolConfirmedLocked() && w.liveAgentToolForRestartLocked() == tool && w.agentSessionID == session
 	}
 	// Another profile's store can hold a different chat under the same id.
 	return nativeAgentToolForProvider(w.nativeAcpProviderID) == tool && w.nativeAcpSessionID == session &&
@@ -146,7 +166,8 @@ func (saved recoveryWindow) reopenedInLocked(w *muxWindow) bool {
 }
 
 // keepUnrestoredWindow saves a window that Restore skipped for next time.
-func (s *muxServer) keepUnrestoredWindow(state restoreWindowState) {
+// preceding holds the ids of the windows saved before it.
+func (s *muxServer) keepUnrestoredWindow(state restoreWindowState, preceding []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.unrestored = append(s.unrestored, recoveryWindow{
@@ -155,7 +176,7 @@ func (s *muxServer) keepUnrestoredWindow(state restoreWindowState) {
 		AgentTool:               state.AgentTool, AgentSessionID: state.AgentSessionID, AgentSessionPath: state.AgentSessionPath,
 		NativeAcpBridgeID: state.NativeAcpBridgeID, NativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
 		NativeAcpProviderID: state.NativeAcpProviderID, NativeAcpSessionID: state.NativeAcpSessionID,
-		Unrestored: true,
+		Unrestored: true, Preceding: slices.Clone(preceding),
 	})
 }
 
