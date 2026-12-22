@@ -892,13 +892,13 @@ String buildAcpNotificationLocation(AcpNotificationPayload payload) =>
       tmuxWindowId: payload.tmuxWindowId,
     );
 
-/// A notification the app raised itself, and the [event] of the host it is
-/// about, named as MonkeyMux names it (docs/push-notifications.md).
+/// A notification the app raised itself, and the [events] of the host it is
+/// about, named as MonkeyMux names them (docs/push-notifications.md).
 typedef RaisedNotification = ({
   int hostId,
   int? connectionId,
   String? sessionName,
-  String event,
+  List<String> events,
 });
 
 /// Service for showing local notifications inside the app.
@@ -1348,13 +1348,15 @@ class LocalNotificationService {
   /// [title], [subtitle], and [body] must never include prompt text, tool
   /// arguments or output, paths, or commands. [subtitle] carries the host
   /// and session context the tap navigates to; see
-  /// [buildNotificationSubtitle].
+  /// [buildNotificationSubtitle]. [requestIds] are the pending requests it is
+  /// about, as the host knows them.
   Future<void> showAcpNotification({
     required int notificationId,
     required String title,
     required String body,
     required AcpNotificationPayload payload,
     String? subtitle,
+    List<String> requestIds = const [],
   }) => _showNotification(
     notificationId: notificationId,
     title: title,
@@ -1364,11 +1366,16 @@ class LocalNotificationService {
       hostId: payload.hostId,
       connectionId: null,
       sessionName: payload.tmuxSessionName,
-      event: switch (payload.kind) {
-        AcpNotificationKind.completion => 'finished:${payload.bridgeId}',
-        AcpNotificationKind.permission ||
-        AcpNotificationKind.writeApproval => 'permission:${payload.bridgeId}',
-        AcpNotificationKind.input => 'input:${payload.bridgeId}',
+      events: switch (payload.kind) {
+        AcpNotificationKind.completion => ['finished:${payload.bridgeId}'],
+        AcpNotificationKind.permission => [
+          for (final id in requestIds) 'permission:${payload.bridgeId}:$id',
+        ],
+        AcpNotificationKind.input => [
+          for (final id in requestIds) 'input:${payload.bridgeId}:$id',
+        ],
+        // The host does not push these.
+        AcpNotificationKind.writeApproval => const [],
       },
     ),
     details: _alertDetails(_acpNotificationChannel, subtitle: subtitle),
@@ -1385,7 +1392,7 @@ class LocalNotificationService {
           hostId: hostId,
           connectionId: connectionId,
           sessionName: sessionName,
-          event: 'alert:$windowId',
+          events: ['alert:$windowId'],
         );
 
   NotificationDetails _alertDetails(

@@ -212,10 +212,13 @@ type acpBridgeInfo struct {
 	// newer ones come and go. Bridges before 0.1.245 leave them out.
 	OldestPendingPermission uint64 `json:"oldestPendingPermission,omitempty"`
 	OldestPendingInput      uint64 `json:"oldestPendingInput,omitempty"`
-	CompletedSessionRef     string `json:"completedSessionRef,omitempty"`
-	CompletedSessionSince   uint64 `json:"completedSessionSince,omitempty"`
-	PermissionSessionRef    string `json:"permissionSessionRef,omitempty"`
-	InputSessionRef         string `json:"inputSessionRef,omitempty"`
+	// OldestPendingRequests identifies those two requests, by push kind.
+	// Bridges before 0.1.336 leave it out.
+	OldestPendingRequests map[string]acpPendingRequest `json:"oldestPendingRequests,omitempty"`
+	CompletedSessionRef   string                       `json:"completedSessionRef,omitempty"`
+	CompletedSessionSince uint64                       `json:"completedSessionSince,omitempty"`
+	PermissionSessionRef  string                       `json:"permissionSessionRef,omitempty"`
+	InputSessionRef       string                       `json:"inputSessionRef,omitempty"`
 	// LegacyPendingAttention is the combined count an earlier build of this
 	// branch reported; read only so a bridge preserved across an upgrade keeps
 	// raising its pending requests.
@@ -3142,7 +3145,7 @@ func (b *acpBridge) publishRouted(
 		// A reused id is a new request; an answer still on its way was for
 		// the old one and must not touch this one if its write fails.
 		delete(b.claimedRequests, pendingID)
-		b.push.observeProviderRequestLocked(envelope.method, pendingID, envelope.Params)
+		b.push.observeProviderRequestLocked(envelope.method, pendingID, envelope.Params, now)
 		// A subagent asks in its parent's chat, which is the chat a client
 		// shows and the one a notification is about.
 		if request, waits := b.push.attention[pendingID]; waits {
@@ -4719,6 +4722,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	pending := b.push.pendingAttentionLocked(b.pendingRequests)
 	info.PendingPermission, info.PendingInput = pending.permission, pending.input
 	info.OldestPendingPermission, info.OldestPendingInput = pending.oldestPermission.generation, pending.oldestInput.generation
+	info.OldestPendingRequests = pending.oldestRequests()
 	info.PermissionSessionRef, info.InputSessionRef = pending.oldestPermission.sessionRef, pending.oldestInput.sessionRef
 	info.CompletedSessionRef, info.CompletedSessionSince = b.push.completedSessionRef, b.push.completedSessionSince
 	info.PushDelivered = b.push.deliveredSnapshotLocked()

@@ -1133,9 +1133,9 @@ func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 	var signals acpBridgePushSignals
 	signals.trackClientRequestLocked(acpPromptMethod, "1", paramsA)
 	signals.trackClientRequestLocked(acpPromptMethod, "2", paramsB)
-	signals.observeProviderRequestLocked(acpElicitationMethod, "3", json.RawMessage(`{"requestId":2}`))
-	signals.observeProviderRequestLocked(acpPermissionRequestMethod, "4", paramsA)
-	signals.observeProviderRequestLocked(acpPermissionRequestMethod, "5", paramsB)
+	signals.observeProviderRequestLocked(acpElicitationMethod, "3", json.RawMessage(`{"requestId":2}`), time.Now())
+	signals.observeProviderRequestLocked(acpPermissionRequestMethod, "4", paramsA, time.Now())
+	signals.observeProviderRequestLocked(acpPermissionRequestMethod, "5", paramsB, time.Now())
 	pending := map[string]struct{}{"3": {}, "4": {}, "5": {}}
 	requests := signals.pendingAttentionLocked(pending)
 	if requests.oldestInput.sessionRef != chatB.SessionRef || requests.oldestPermission.sessionRef != chatA.SessionRef {

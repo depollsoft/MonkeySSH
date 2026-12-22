@@ -625,12 +625,18 @@ remembers its categories, so it is sent when the claim for any of them lapses.
 Between checks an Android phone may sleep through several heartbeats, which also
 lapses a claim. The app therefore reports at once when it raised a notification
 itself, and names the event in its report to that host with how many
-milliseconds ago that was: `raised: {"alert:<window id>": 0, "permission:<bridge
-id>": 350}` (also `input` and `finished`), repeated until the host acknowledges
-it. The helper drops what it kept for that device and event, and takes the same
-event as delivered if it only gets that far in the next few seconds, also when
-nothing covers it any more. A request is then recorded in its bridge like a
-pushed one. What was raised before a request never counts for that request.
+milliseconds ago that was, repeated until the host acknowledges it:
+`raised: {"alert:<window id>": 0, "finished:<bridge id>": 0,
+"permission:<bridge id>:<request id>": 350}` (`input` like `permission`). The
+helper drops what it kept for that device and event, and takes the same event
+as delivered if it only gets that far in the next few seconds, also when
+nothing covers it any more.
+
+A permission or input request is matched exactly: by its JSON-RPC id, and only
+if the app raised it after the bridge received it, because an agent may use an
+id again. A notification names every request that was waiting. The request is
+then recorded in its bridge like a pushed one. A bridge from before 0.1.336
+does not say which request is waiting, so its requests may be pushed as well.
 
 - `permission`, `input` and `finished` skip the devices that attend the window
   or are covered locally. For native agent events, attendance requires the
@@ -729,7 +735,8 @@ The ACP bridge reports monotonic counters of permission requests, input
 requests and completed prompt turns, plus how many permission and input
 requests are pending right now. From 0.1.245 it also reports the generation of
 the oldest pending request of each kind (`oldestPendingPermission`,
-`oldestPendingInput`). While at least one device is registered for
+`oldestPendingInput`), and from 0.1.336 its JSON-RPC id and when it arrived
+(`oldestPendingRequests`). While at least one device is registered for
 its workspace, each server polls the bridges behind its native agent windows
 every 2 seconds.
 

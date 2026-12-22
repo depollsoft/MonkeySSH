@@ -3844,7 +3844,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           hostId: 1,
           connectionId: 10,
           sessionName: link.sessionName,
-          event: event,
+          events: [event],
         ));
         await h.start();
         await h.controller.enable();

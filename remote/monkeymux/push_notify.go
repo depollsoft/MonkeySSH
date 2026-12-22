@@ -1168,7 +1168,8 @@ type pushReceipt struct {
 }
 
 // pushEventName names an event as both the app and the helper know it: by its
-// kind and the window of an alert, or the bridge of a native chat.
+// kind and the window of an alert, or the bridge of a native chat. The JSON-RPC
+// id of a permission or input request follows (requestRaisedLocked).
 func pushEventName(kind string, windowID string, bridgeID string) string {
 	if kind == pushKindAlert {
 		return kind + ":" + windowID
@@ -1188,7 +1189,7 @@ func (n *pushNotifier) recordRaisedLocked(deviceID string, events map[string]int
 		}
 	}
 	for event, ago := range events {
-		if len(event) <= 128 && ago <= pushDeferWindow.Milliseconds() && len(n.raisedByApp) < maxPushStatusSent {
+		if len(event) <= 256 && ago <= pushDeferWindow.Milliseconds() && len(n.raisedByApp) < maxPushStatusSent {
 			n.raisedByApp[pushReceipt{deviceID, event}] = now.Add(-time.Duration(max(ago, 0)) * time.Millisecond)
 		}
 	}
@@ -1211,13 +1212,11 @@ func (n *pushNotifier) wasRaisedLocked(deviceID string, kind string, windowID st
 	return ok && at.Sub(raised) <= pushRaisedWindow()
 }
 
-// requestRaisedLocked is whether the device's app itself raised the request
-// that is pending now. It may do so up to a poll before that request is first
-// seen here. What it raised earlier was a request before it.
-func (n *pushNotifier) requestRaisedLocked(key pushAttentionKey) bool {
-	raised, ok := n.raisedByApp[pushReceipt{key.deviceID, pushEventName(key.kind, "", key.bridgeID)}]
-	seen := n.pending[pushPendingKey{bridgeID: key.bridgeID, kind: key.kind}].since
-	return ok && !raised.Before(seen.Add(-pushBridgePollInterval))
+// requestRaisedLocked is whether the device's app itself raised request, the
+// one of kind that is pending on bridgeID now.
+func (n *pushNotifier) requestRaisedLocked(deviceID string, kind string, bridgeID string, request acpPendingRequest) bool {
+	raised, ok := n.raisedByApp[pushReceipt{deviceID, pushEventName(kind, "", bridgeID) + ":" + request.ID}]
+	return ok && request.ID != "" && !raised.Before(time.UnixMilli(request.AtUnixMs))
 }
 
 func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView, now time.Time) bool {
@@ -2036,14 +2035,13 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 // (shown in windowID) to every device that has not been sent this generation
 // of it yet. A device that is watching, covered locally, backed off or capped
 // is not marked, so the next poll tries again while the request is pending.
-// bridgeDelivered is the bridge's own delivery record, which outlives this
-// server.
+// info is the bridge's status, whose own delivery record outlives this server.
 func (s *muxServer) raisePushAttention(
 	windowID string,
 	chat pushNativeChat,
 	kind string,
 	generation uint64,
-	bridgeDelivered map[string]uint64,
+	info acpBridgeInfo,
 ) {
 	notifier := s.pushNotifier()
 	devices, allDevices, salt := notifier.store.deliverySnapshot(s.session)
@@ -2067,12 +2065,12 @@ func (s *muxServer) raisePushAttention(
 	var raised []pushAttentionKey
 	for _, device := range pushRecipients(devices, kind, 0, now) {
 		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
-		previous := max(notifier.delivered[key], bridgeDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
+		previous := max(notifier.delivered[key], info.PushDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
 		if previous >= generation {
 			notifier.delivered[key] = previous
 			continue
 		}
-		if notifier.requestRaisedLocked(key) {
+		if notifier.requestRaisedLocked(device.DeviceID, kind, chat.BridgeID, info.OldestPendingRequests[kind]) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			notifier.delivered[key] = generation
 			raised = append(raised, key)
@@ -2697,10 +2695,10 @@ func (s *muxServer) pollPushBridges() {
 		}
 		pendingPermission, pendingInput := pushPendingRequests(info)
 		if notifier.pendingHeld(target.bridgeID, pushKindPermission, pendingPermission) {
-			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.PermissionSessionRef}, pushKindPermission, pendingPermission, info.PushDelivered)
+			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.PermissionSessionRef}, pushKindPermission, pendingPermission, info)
 		}
 		if notifier.pendingHeld(target.bridgeID, pushKindInput, pendingInput) {
-			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.InputSessionRef}, pushKindInput, pendingInput, info.PushDelivered)
+			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.InputSessionRef}, pushKindInput, pendingInput, info)
 		}
 	}
 	notifier.mu.Lock()

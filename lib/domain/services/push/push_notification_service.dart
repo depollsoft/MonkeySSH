@@ -1457,13 +1457,17 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// background the phone may go back to sleep at once, which ends the app's
   /// claim to raise them, and the host would push the same event again.
   void _onNotificationRaised(RaisedNotification raised) {
+    if (raised.events.isEmpty) return;
     var reports = false;
     for (final MapEntry(:key, :value) in _lastPresence.entries) {
       if (value == _Presence.local &&
           key.hostId == raised.hostId &&
           key.connectionId == (raised.connectionId ?? key.connectionId) &&
           key.sessionName == (raised.sessionName ?? key.sessionName)) {
-        (_raisedEvents[key] ??= {})[raised.event] = _now();
+        final events = _raisedEvents[key] ??= {};
+        for (final event in raised.events) {
+          events[event] = _now();
+        }
         reports = true;
       }
     }

@@ -310,6 +310,71 @@ void registerDomainServicesLocalNotificationServiceTests() {
         });
       }
 
+      test(
+        'a native chat notification says which host events it is about',
+        () async {
+          const channel = MethodChannel(
+            'dexterous.com/flutter/local_notifications',
+          );
+          final previousPlatform = FlutterLocalNotificationsPlatform.instance;
+          FlutterLocalNotificationsPlatform.instance =
+              IOSFlutterLocalNotificationsPlugin();
+          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+          answerPermissionChannel(
+            (_) async => AppPermissionStatus.granted.name,
+          );
+          final service = LocalNotificationService();
+          final messenger =
+              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+                ..setMockMethodCallHandler(
+                  channel,
+                  (call) async =>
+                      call.method == 'getNotificationAppLaunchDetails'
+                      ? null
+                      : true,
+                );
+          final raised = <AcpNotificationKind, List<String>>{};
+          late AcpNotificationKind showing;
+          final subscription = LocalNotificationService.raised.stream.listen(
+            (notification) => raised[showing] = notification.events,
+          );
+          addTearDown(() async {
+            await subscription.cancel();
+            service.dispose();
+            messenger.setMockMethodCallHandler(channel, null);
+            FlutterLocalNotificationsPlatform.instance = previousPlatform;
+            debugDefaultTargetPlatformOverride = null;
+          });
+
+          for (final kind in AcpNotificationKind.values) {
+            showing = kind;
+            await service.showAcpNotification(
+              notificationId: kind.index,
+              title: 'Agent',
+              body: 'Open the app.',
+              payload: AcpNotificationPayload(
+                kind: kind,
+                hostId: 7,
+                providerId: 'claude',
+                bridgeId: 'bridge',
+                acpSessionId: 'session',
+              ),
+              requestIds: ['3', '"x"'],
+            );
+          }
+          expect(raised, {
+            AcpNotificationKind.completion: ['finished:bridge'],
+            AcpNotificationKind.permission: [
+              'permission:bridge:3',
+              'permission:bridge:"x"',
+            ],
+            AcpNotificationKind.input: ['input:bridge:3', 'input:bridge:"x"'],
+            // The host has no such event.
+            AcpNotificationKind.writeApproval: <String>[],
+          });
+        },
+      );
+
       test('a push clears only what the app raised in a slot', () {
         final active = [
           const ActiveNotification(id: 1, channelId: 'agent-updates-v2'),

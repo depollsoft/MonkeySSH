@@ -38,7 +38,7 @@ func TestPushLocalCoverageIsPerDeviceBridgeAndAlertListener(t *testing.T) {
 	h.raise("@2", pushKindAlert)
 	h.server.raisePushEvent("@3", pushKindFinished, pushTestBridgeID)
 	h.notifier.inflight.Wait()
-	h.server.raisePushAttention("@3", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+	h.server.raisePushAttention("@3", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "alert,finished,permission" {
 		t.Fatalf("events nobody raises locally = %q", got)
@@ -97,12 +97,13 @@ func TestPushIsNotRepeatedForWhatTheAppRaised(t *testing.T) {
 	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
 	h.presenceReport(t, phone, "phone-client", pushControlRequest{
 		Local: true, Alerts: true, Bridges: bridges,
-		Raised: map[string]int64{"alert:@2": 0, "finished:" + pushTestBridgeID: 0, "permission:" + pushTestBridgeID: 0, "alert:@5": 0},
+		Raised: map[string]int64{"alert:@2": 0, "finished:" + pushTestBridgeID: 0, "permission:" + pushTestBridgeID + ":7": 0, "alert:@5": 0},
 	})
 	// The app raised these before they got this far.
 	h.raise("@5", pushKindAlert)
+	pending := pushTestPending("7", h.clock.Now())
 	ask := func() {
-		h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+		h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, pending)
 	}
 	ask()
 	// The phone sleeps, and the claim lapses.
@@ -146,10 +147,10 @@ func TestPushReceiptCountsWithoutLocalCoverage(t *testing.T) {
 		return nil
 	}
 	// The app raised these, then showed another host before it could say so.
-	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{"alert:@2": 0, "finished:" + pushTestBridgeID: 0, "permission:" + pushTestBridgeID: 0}})
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{"alert:@2": 0, "finished:" + pushTestBridgeID: 0, "permission:" + pushTestBridgeID + ":7": 0}})
 	h.raise("@2", pushKindAlert)
 	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
-	h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, nil)
+	h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, pushTestPending("7", h.clock.Now()))
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "" {
 		t.Fatalf("pushes = %q, want none of what the app raised", got)
@@ -162,63 +163,130 @@ func TestPushReceiptCountsWithoutLocalCoverage(t *testing.T) {
 	}
 }
 
-// pollRequest has a poll find generation pending, and reports it when due.
-func (h *pushTestHarness) pollRequest(generation uint64) {
-	if h.notifier.pendingHeld(pushTestBridgeID, pushKindPermission, generation) {
-		h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, generation, nil)
-		h.notifier.inflight.Wait()
-	}
+// pushTestPending is the status of a bridge that waits on permission request id.
+func pushTestPending(id string, at time.Time) acpBridgeInfo {
+	return acpBridgeInfo{OldestPendingRequests: map[string]acpPendingRequest{
+		pushKindPermission: {ID: id, AtUnixMs: at.UnixMilli()},
+	}}
 }
 
-func TestPushReceiptDoesNotCoverANewerRequest(t *testing.T) {
-	for _, late := range []time.Duration{0, 20 * time.Second} {
-		t.Run(late.String(), func(t *testing.T) {
+func TestPushReceiptCoversTheRequestItNames(t *testing.T) {
+	type step struct {
+		after       time.Duration
+		ask, answer string
+		raise       []string
+		// covers has the app claim to raise what comes, and reports tell what
+		// it raised without such a claim.
+		covers, reports bool
+		want            string
+	}
+	const instant = 100 * time.Millisecond
+	for name, steps := range map[string][]step{
+		"answered, and another waits by the same poll": {
+			{ask: `"a"`},
+			{after: 500 * time.Millisecond, raise: []string{`"a"`}, reports: true},
+			{after: instant, answer: `"a"`, ask: `"b"`},
+			{after: 10 * time.Second, want: "permission"},
+		},
+		"answered, and its id used again": {
+			{ask: `7`},
+			{after: 500 * time.Millisecond, raise: []string{`7`}, reports: true},
+			{after: instant, answer: `7`, ask: `7`},
+			{after: 10 * time.Second, want: "permission"},
+		},
+		"a report that only a retry got through": {
+			{ask: `"a"`},
+			{after: instant, raise: []string{`"a"`}, covers: true},
+			{after: 20 * time.Second, reports: true},
+			{after: 10 * time.Second},
+		},
+		"the same, once another one waits": {
+			{ask: `"a"`},
+			{after: instant, raise: []string{`"a"`}, covers: true},
+			{after: instant, answer: `"a"`, ask: `"b"`},
+			{after: 2 * time.Second, reports: true},
+			{after: 10 * time.Second, want: "permission"},
+		},
+		"a second one that waited behind the first": {
+			{ask: `"a"`},
+			{after: instant, raise: []string{`"a"`}},
+			{after: instant, ask: `"b"`},
+			{after: instant, raise: []string{`"a"`, `"b"`}, reports: true},
+			{after: 20 * time.Second, answer: `"a"`},
+			{after: 10 * time.Second},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
 			h := newPushTestHarness(t)
 			phone := newPushTestDevice(t, 1)
 			h.register(t, phone)
 			registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-			raised := h.clock.Now()
-			report := func() {
-				h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{
-					"permission:" + pushTestBridgeID: h.clock.Now().Sub(raised).Milliseconds(),
-				}})
+			h.server.mu.Lock()
+			h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: pushTestBridgeID})
+			h.server.mu.Unlock()
+			bridge := newTestAcpBridge()
+			bridge.now = h.clock.Now
+			previous := pushBridgeStatus
+			pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+				data, err := json.Marshal(bridge.snapshot())
+				if err != nil {
+					return acpBridgeInfo{}, err
+				}
+				var info acpBridgeInfo
+				return info, json.Unmarshal(data, &info)
 			}
-			if late == 0 {
-				report()
+			t.Cleanup(func() { pushBridgeStatus = previous })
+
+			raised := map[string]time.Time{}
+			start := h.clock.Now()
+			for _, step := range steps {
+				for end := h.clock.Now().Add(step.after); h.clock.Now().Before(end); {
+					h.clock.Advance(instant)
+					if h.clock.Now().Sub(start)%pushBridgePollInterval == 0 {
+						h.server.pollPushBridges()
+						h.notifier.inflight.Wait()
+					}
+				}
+				if step.answer != "" {
+					bridge.observeClientMessage(parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":` + step.answer + `,"result":{}}`)))
+				}
+				if step.ask != "" {
+					bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":`+step.ask+`,"method":"session/request_permission","params":{}}`), "", nil)
+				}
+				for _, id := range step.raise {
+					raised["permission:"+pushTestBridgeID+":"+id] = h.clock.Now()
+				}
+				if step.covers {
+					h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Bridges: []string{pushTestBridgeID}})
+				}
+				if step.reports {
+					ago := map[string]int64{}
+					for event, at := range raised {
+						ago[event] = h.clock.Now().Sub(at).Milliseconds()
+					}
+					h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: ago})
+				}
 			}
-			h.clock.Advance(500 * time.Millisecond)
-			h.pollRequest(1)
-			h.clock.Advance(pushBridgePollInterval)
-			// It was answered, and another one waits.
-			h.pollRequest(2)
-			h.clock.Advance(max(late, pushAttentionHold))
-			if late > 0 {
-				report()
-			}
-			h.pollRequest(2)
-			if got := h.kinds(); got != "permission" {
-				t.Fatalf("pushes = %q, want the newer request", got)
+			if got, want := h.kinds(), steps[len(steps)-1].want; got != want {
+				t.Fatalf("pushes = %q, want %q", got, want)
 			}
 		})
 	}
 }
 
-func TestPushLateReceiptCoversItsOwnEvent(t *testing.T) {
+func TestPushLateReceiptCoversADeferredAlert(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
 	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true})
 	h.raise("@2", pushKindAlert)
-	h.pollRequest(1)
 	// The first report did not get through, and the claim lapsed.
 	h.clock.Advance(pushLocalTTL + time.Second)
-	ago := (pushLocalTTL + time.Second).Milliseconds()
 	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{
-		"alert:@2": ago, "permission:" + pushTestBridgeID: ago,
+		"alert:@2": (pushLocalTTL + time.Second).Milliseconds(),
 	}})
 	h.server.flushPushDeferred()
-	h.pollRequest(1)
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "" {
 		t.Fatalf("pushes = %q, want none of what the app raised", got)
@@ -337,10 +405,10 @@ func TestPushPermanentRejectionIsNotRetried(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			h := newPushTestHarness(t, status, status, status)
 			h.register(t, newPushTestDevice(t, 1))
-			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
 			h.notifier.inflight.Wait()
 			h.clock.Advance(pushCoalesceWindow + time.Second)
-			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
 			h.notifier.inflight.Wait()
 			if got := len(h.endpoint.received()); got != 1 {
 				t.Fatalf("a refused event was sent %d times", got)
@@ -361,7 +429,7 @@ func TestPushDeliveryRecordInTheBridgeSurvivesTheServer(t *testing.T) {
 		recorded[bridgeID+"/"+acpPushDeliveredKey(deviceID, kind)] = generation
 		return nil
 	}
-	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, nil)
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, acpBridgeInfo{})
 	h.notifier.inflight.Wait()
 	mu.Lock()
 	got := recorded[pushTestBridgeID+"/"+acpPushDeliveredKey(phone.id, pushKindPermission)]
@@ -374,7 +442,7 @@ func TestPushDeliveryRecordInTheBridgeSurvivesTheServer(t *testing.T) {
 	fresh := newPushTestHarness(t)
 	fresh.register(t, phone)
 	fresh.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3,
-		map[string]uint64{acpPushDeliveredKey(phone.id, pushKindPermission): 3})
+		acpBridgeInfo{PushDelivered: map[string]uint64{acpPushDeliveredKey(phone.id, pushKindPermission): 3}})
 	fresh.notifier.inflight.Wait()
 	if got := len(fresh.endpoint.received()); got != 0 {
 		t.Fatalf("a successor re-sent a delivered approval %d times", got)
@@ -441,13 +509,13 @@ func TestPushRefusedRegistrationLeavesThePendingRequestToRaise(t *testing.T) {
 				}
 				return copied
 			}
-			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, snapshot())
+			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{PushDelivered: snapshot()})
 			h.notifier.inflight.Wait()
 			// The app registers again with a fresh ticket.
 			phone.record.Ticket = "v1.k2.fresh"
 			h.register(t, phone)
 			h.clock.Advance(pushCoalesceWindow + time.Second)
-			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, snapshot())
+			h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{PushDelivered: snapshot()})
 			h.notifier.inflight.Wait()
 			requests := h.endpoint.received()
 			if len(requests) != 2 || requests[1].Ticket != "v1.k2.fresh" {

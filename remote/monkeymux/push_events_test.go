@@ -29,8 +29,8 @@ func (h *pushTestHarness) raiseEveryCategory() {
 	h.server.raisePushAlert("@2", pushAlertBell)
 	h.server.raisePushAlert("@3", pushAlertNotice)
 	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
-	h.server.raisePushAttention("@5", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
-	h.server.raisePushAttention("@6", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindInput, 1, nil)
+	h.server.raisePushAttention("@5", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
+	h.server.raisePushAttention("@6", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindInput, 1, acpBridgeInfo{})
 	h.notifier.inflight.Wait()
 }
 
@@ -226,7 +226,7 @@ func TestPushMutePendingApprovalSurvivesExpiry(t *testing.T) {
 	request.Push.MutedUntilMs = h.clock.Now().Add(time.Minute).UnixMilli()
 	h.control(t, request)
 	recheck := func() {
-		h.server.raisePushAttention("@2", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+		h.server.raisePushAttention("@2", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
 		h.notifier.inflight.Wait()
 	}
 	recheck()
@@ -709,7 +709,7 @@ func TestPushMuteRechecksBeforeEveryAttempt(t *testing.T) {
 			}
 
 			chat := pushNativeChat{BridgeID: pushTestBridgeID}
-			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, nil)
+			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, acpBridgeInfo{})
 			select {
 			case <-blocked:
 			case <-time.After(5 * time.Second):
@@ -747,7 +747,7 @@ func TestPushMuteRechecksBeforeEveryAttempt(t *testing.T) {
 				t.Fatalf("explicit test while muted = %+v", result)
 			}
 			h.clock.Advance(time.Minute)
-			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, nil)
+			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, acpBridgeInfo{})
 			n.inflight.Wait()
 			if got := h.kinds(); !strings.HasSuffix(got, "test,permission") {
 				t.Fatalf("approval never retried after expiry: %q", got)
@@ -791,7 +791,7 @@ func TestPushAttentionFailuresStillCoalesce(t *testing.T) {
 	h := newPushTestHarness(t, 503, 503, 503)
 	h.register(t, newPushTestDevice(t, 1))
 	raise := func() {
-		h.server.raisePushAttention("@2", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+		h.server.raisePushAttention("@2", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
 		h.notifier.inflight.Wait()
 	}
 	raise()

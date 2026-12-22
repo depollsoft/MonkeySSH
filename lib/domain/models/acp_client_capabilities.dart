@@ -8,6 +8,15 @@ import 'acp_updates.dart';
 /// `s:<string>`, so numeric `1` and string `"1"` never collide.
 String acpPendingRequestKey(AcpRequestId id) => id is int ? 'n:$id' : 's:$id';
 
+/// The JSON-RPC id in an [AcpPendingClientRequest.decisionKey], as MonkeyMux
+/// writes it (`acpRequestKey`), or null when the key holds none.
+String? acpHostRequestId(String decisionKey) {
+  final end = decisionKey.lastIndexOf('#');
+  if (end <= 2) return null;
+  final id = decisionKey.substring(2, end);
+  return decisionKey.startsWith('n:') ? id : jsonEncode(id);
+}
+
 /// A user-decision request retained until it is explicitly answered.
 sealed class AcpPendingClientRequest {
   /// Creates a retained client request.

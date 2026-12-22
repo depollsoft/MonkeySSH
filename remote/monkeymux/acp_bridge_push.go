@@ -198,6 +198,8 @@ func (p *acpBridgePushSignals) oldestUnsettledPromptLocked(sessionID string, eve
 
 // acpAttentionRequest is a provider request that waits on the user.
 type acpAttentionRequest struct {
+	id     string
+	at     time.Time
 	method string
 	// generation is the request's number among requests of its kind: the
 	// kind's counter just after the request.
@@ -212,7 +214,29 @@ type acpPendingAttention struct {
 	oldestPermission, oldestInput acpAttentionRequest
 }
 
-func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id string, params json.RawMessage) {
+// acpPendingRequest identifies a pending request to a server. An app names the
+// request it raised a notification for by the same JSON-RPC id, which an agent
+// may use again later.
+type acpPendingRequest struct {
+	ID       string `json:"id"`
+	AtUnixMs int64  `json:"atUnixMs"`
+}
+
+// oldestRequests identifies the oldest pending request of each kind.
+func (a acpPendingAttention) oldestRequests() map[string]acpPendingRequest {
+	requests := map[string]acpPendingRequest{}
+	for kind, request := range map[string]acpAttentionRequest{
+		acpPushKindPermission: a.oldestPermission,
+		acpPushKindInput:      a.oldestInput,
+	} {
+		if request.generation > 0 {
+			requests[kind] = acpPendingRequest{ID: request.id, AtUnixMs: request.at.UnixMilli()}
+		}
+	}
+	return requests
+}
+
+func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id string, params json.RawMessage, now time.Time) {
 	var generation uint64
 	switch method {
 	case acpPermissionRequestMethod:
@@ -237,7 +261,7 @@ func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id st
 			sessionRef = acpPushSessionIDRef(p.prompts[acpRequestKey(scope.RequestID)].sessionID)
 		}
 	}
-	p.attention[id] = acpAttentionRequest{method: method, generation: generation, sessionRef: sessionRef}
+	p.attention[id] = acpAttentionRequest{id: id, at: now, method: method, generation: generation, sessionRef: sessionRef}
 }
 
 // observeProviderResponseLocked ends the prompt turn id. busy, when set,
