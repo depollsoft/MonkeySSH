@@ -205,6 +205,9 @@ jobs:
           files-folder: ${{ github.workspace }}\windows-signed
           files-folder-filter: exe
           files-folder-recurse: true
+          # The build job runs PR code that can write to the same cache scope.
+          # A cached signing module would run here with Azure credentials.
+          cache-dependencies: false
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256

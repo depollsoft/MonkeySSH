@@ -494,7 +494,8 @@ jobs:
           if [ -f scripts/windows_monkeymux_signing.py ]; then
             python3 scripts/windows_monkeymux_signing.py package assets/monkeymux "$RUNNER_TEMP/windows-signed"
           else
-            echo "::warning::Shipping unsigned Windows helpers. Merge main into this branch to sign them."
+            echo "::error::This commit cannot package signed Windows helpers. Merge main into the branch."
+            exit 1
           fi
 
       - name: Report preview without a matching signed helper

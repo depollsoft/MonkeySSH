@@ -352,6 +352,10 @@ class DeploymentContractsTest(unittest.TestCase):
         self.assertEqual(sign['environment'], '${{ needs.authorize.outputs.environment }}')
         # No checkout and no shell: PR code cannot run beside the credentials.
         self.assertFalse([s for s in sign['steps'] if 'run' in s or 'checkout' in s['uses']])
+        # Nor through a cached signing module that PR code could have written.
+        self.assertFalse([s for s in sign['steps'] if s['uses'].startswith('actions/cache')])
+        signer, = [s for s in sign['steps'] if s['uses'].startswith('azure/artifact-signing-action@')]
+        self.assertIs(signer['with']['cache-dependencies'], False)
         steps = jobs['verify']['steps']
         check = next(i for i, s in enumerate(steps) if 'verify_windows_signatures.ps1' in s.get('run', ''))
         self.assertNotIn('if', steps[check])

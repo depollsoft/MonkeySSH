@@ -254,7 +254,9 @@ Azure subscription and is open to individuals in the US and Canada and to
 
 5. Set `MONKEYMUX_WINDOWS_SIGNING` to `true`. While it is unset, builds warn and
    ship unsigned helpers. Once it is set, any signing or verification failure
-   stops distribution.
+   stops distribution. PR branches from before this support need `main` merged
+   in. Rebuild open previews before using `/deploy`, which can otherwise reuse
+   an iOS preview built with unsigned helpers.
 6. On Windows with Defender on, install a signed build, start a workspace and
    leave it running for several minutes. The 0.1.334 verdict arrived about seven
    seconds after install, so a clean scan is not enough. Check the installed file:
