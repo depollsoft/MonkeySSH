@@ -7,6 +7,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/acp_agent_config_preferences.dart';
 import '../../domain/models/acp_initial_config_options.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../models/acp_select_choice_groups.dart';
@@ -40,10 +41,13 @@ class AcpNewSessionOptionsController extends ChangeNotifier {
   AcpNewSessionOptionsController(
     this._load, {
     Future<Map<String, Object>> Function()? loadSaved,
-  }) : _loadSaved = loadSaved;
+    Future<bool> Function()? skipSavedPermissions,
+  }) : _loadSaved = loadSaved,
+       _skipSavedPermissions = skipSavedPermissions;
 
   final Future<AcpSessionOptions?> Function() _load;
   final Future<Map<String, Object>> Function()? _loadSaved;
+  final Future<bool> Function()? _skipSavedPermissions;
   var _status = AcpNewSessionOptionsStatus.loading;
   var _listed = const <AcpSessionConfigOption>[];
   final _savedPicks = <String, Object>{};
@@ -97,14 +101,19 @@ class AcpNewSessionOptionsController extends ChangeNotifier {
         _listed.isNotEmpty &&
         _loadSaved != null) {
       var saved = const <String, Object>{};
+      var skipPermissions = false;
       try {
         saved = await _loadSaved();
+        if (_skipSavedPermissions != null) {
+          skipPermissions = await _skipSavedPermissions();
+        }
       } on Object {
         saved = const <String, Object>{};
       }
       if (_disposed) return;
       _savedPicks.clear();
       for (final option in _listed) {
+        if (skipPermissions && isAcpPermissionConfigOption(option)) continue;
         final value = saved[option.id];
         if (value == null) continue;
         final valid = switch (option) {

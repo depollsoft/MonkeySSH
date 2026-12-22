@@ -374,6 +374,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                 (typed.isEmpty ? '~' : typed);
       final manager = ref.read(acpSessionManagerProvider);
       final configStore = ref.read(acpAgentConfigStoreProvider);
+      final launchPrefs = ref.read(hostCliLaunchPreferencesServiceProvider);
       return AcpNewSessionOptionsController(
         () => manager.newSessionOptions(
           hostId: hostId,
@@ -382,6 +383,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ),
         loadSaved: () async =>
             (await configStore.read(hostId, providerId)).configOptions,
+        skipSavedPermissions: () async =>
+            (await launchPrefs.getPreferencesForHost(hostId)).startInYoloMode,
       )..start();
     });
   }

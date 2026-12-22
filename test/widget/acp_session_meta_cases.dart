@@ -95,6 +95,7 @@ Future<void> _openNewSessionSheet(
   WidgetTester tester,
   FakeAcpSessionManager manager, {
   SettingsService? settings,
+  bool startInYoloMode = false,
 }) async {
   final ssh = MockSshService();
   final presets = MockAgentLaunchPresetService();
@@ -103,8 +104,9 @@ Future<void> _openNewSessionSheet(
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   when(() => ssh.getSession(any())).thenReturn(null);
   when(presets.getAllPresets).thenAnswer((_) async => {});
-  when(() => launchPreferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
+  when(() => launchPreferences.getPreferencesForHost(any())).thenAnswer(
+    (_) async => HostCliLaunchPreferences(startInYoloMode: startInYoloMode),
+  );
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
@@ -612,6 +614,54 @@ void registerWidgetAcpSessionMetaTests() {
 
         final saved = await store.read(1, AcpBuiltinProviderIds.claudeAgent);
         expect(saved.configOptions['model'], 'sonnet');
+      });
+
+      testWidgets('does not pre-fill saved permission options when host YOLO '
+          'mode is enabled', (tester) async {
+        final settings = MemorySettingsService();
+        final store = AcpAgentConfigStore(settings);
+        await store.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'approval_policy': 'ask'},
+        );
+        final optionsWithPermission = AcpSessionOptions(
+          configOptions: [
+            ..._options.configOptions,
+            const AcpSelectConfigOption(
+              id: 'approval_policy',
+              name: 'Approval',
+              category: 'permissions',
+              currentValue: 'yolo',
+              options: [
+                AcpConfigValue(value: 'ask', name: 'Ask'),
+                AcpConfigValue(value: 'yolo', name: 'YOLO'),
+              ],
+            ),
+          ],
+        );
+        final manager = FakeAcpSessionManager()
+          ..newSessionOptionsResult = optionsWithPermission
+          ..startNewSessionResult = AcpSessionLaunchStarted(_claudeKey);
+        addTearDown(manager.dispose);
+        await _openNewSessionSheet(
+          tester,
+          manager,
+          settings: settings,
+          startInYoloMode: true,
+        );
+
+        // Model is pre-filled from saved config.
+        expect(find.text(' · Opus'), findsOneWidget);
+        final toggle = find.byKey(
+          const ValueKey('acp-new-session-options-toggle'),
+        );
+        await tester.ensureVisible(toggle);
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        // Permission option keeps host YOLO default rather than saved Ask.
+        expect(find.text('YOLO'), findsOneWidget);
+        expect(find.text('Ask'), findsNothing);
       });
 
       testWidgets('nothing shows without a running agent, and a failure says '

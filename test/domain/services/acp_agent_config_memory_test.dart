@@ -10,6 +10,7 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/commands/duplicate_host_command.dart';
 import 'package:monkeyssh/domain/models/acp_agent_config_preferences.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
@@ -71,6 +72,7 @@ void main() {
         configOptions: const {'model': 'opus', 'effort': 'high', 'fast': true},
         legacyModelId: 'claude-opus-4-6',
         legacyModeId: 'code',
+        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
       );
       expect(AcpAgentConfigPreferences.fromJson(prefs.toJson()), prefs);
 
@@ -83,10 +85,12 @@ void main() {
         },
         'legacyModelId': '',
         'legacyModeId': 123,
+        'permissionPolicy': 'not_a_policy',
       });
       expect(parsed.configOptions, {'model': 'opus', 'fast': false});
       expect(parsed.legacyModelId, isNull);
       expect(parsed.legacyModeId, isNull);
+      expect(parsed.permissionPolicy, isNull);
       expect(AcpAgentConfigPreferences.fromJson('not-a-map').isEmpty, isTrue);
     });
 
@@ -372,6 +376,8 @@ void main() {
       AcpSessionManager manager, {
       int hostId = 1,
       String providerId = AcpBuiltinProviderIds.claudeAgent,
+      bool autoApprovePermissions = false,
+      AcpPermissionPolicy? permissionPolicy,
       AcpSessionWorkspaceOptions? workspace,
       ValueChanged<AcpSessionKey>? onSessionPublished,
     }) async {
@@ -379,6 +385,8 @@ void main() {
         hostId: hostId,
         providerId: providerId,
         cwd: '~',
+        autoApprovePermissions: autoApprovePermissions,
+        permissionPolicy: permissionPolicy,
         workspace: workspace,
         onSessionPublished: onSessionPublished,
       );
@@ -926,6 +934,194 @@ void main() {
       expect(
         (await configStore.read(1, AcpBuiltinProviderIds.claudeAgent)).isEmpty,
         isTrue,
+      );
+    });
+
+    test(
+      'remembers local permissionPolicy per host and agent without overriding '
+      'host YOLO mode or explicit overrides',
+      () async {
+        var nextSession = 0;
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {'sessionId': 'perm-${++nextSession}'});
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+
+        final firstKey = await startNew(manager);
+        expect(
+          manager.state.byKeyValue(firstKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+
+        await manager.setPermissionPolicy(
+          firstKey,
+          AcpPermissionPolicy.autoAcceptEdits,
+        );
+
+        // Next window on host 1 (host YOLO off) restores autoAcceptEdits.
+        final secondKey = await startNew(manager);
+        expect(
+          manager.state.byKeyValue(secondKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.autoAcceptEdits,
+        );
+
+        // Different host and different agent stay at default ask.
+        final otherHostKey = await startNew(manager, hostId: 2);
+        expect(
+          manager.state.byKeyValue(otherHostKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+        final otherAgentKey = await startNew(
+          manager,
+          providerId: AcpBuiltinProviderIds.codex,
+        );
+        expect(
+          manager.state.byKeyValue(otherAgentKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+
+        // When host YOLO mode is on, do not override it with remembered
+        // autoAcceptEdits (or ask).
+        final yoloHostKey = await startNew(
+          manager,
+          autoApprovePermissions: true,
+        );
+        expect(
+          manager.state.byKeyValue(yoloHostKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.yolo,
+        );
+
+        // Explicit permissionPolicy override (e.g. handoff) wins over saved.
+        final explicitKey = await startNew(
+          manager,
+          permissionPolicy: AcpPermissionPolicy.ask,
+        );
+        expect(
+          manager.state.byKeyValue(explicitKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+      },
+    );
+
+    test('remembers agent permission configOptions when host YOLO is off, and '
+        'does not override them when host YOLO is on', () async {
+      const optionsWithPermission = <Map<String, Object?>>[
+        ..._defaultConfigOptions,
+        {
+          'id': 'approval_policy',
+          'name': 'Approval',
+          'category': 'permissions',
+          'type': 'select',
+          'currentValue': 'yolo',
+          'options': [
+            {'value': 'ask', 'name': 'Ask'},
+            {'value': 'yolo', 'name': 'YOLO'},
+          ],
+        },
+      ];
+
+      final postNewCalls = <(String configId, Object value)>[];
+      var nextSession = 0;
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 's-${++nextSession}',
+                'configOptions': optionsWithPermission,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final configId = params['configId']! as String;
+              final value = params['value']!;
+              postNewCalls.add((configId, value));
+              transport.reply(id, {
+                'configOptions': _applyOptionChange(
+                  optionsWithPermission,
+                  configId,
+                  value,
+                ),
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+
+      await configStore.saveConfigOptions(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        const {'model': 'opus', 'approval_policy': 'ask'},
+      );
+
+      // Host YOLO on: model restores, saved permission option is skipped.
+      await startNew(manager, autoApprovePermissions: true);
+      expect(postNewCalls, [('model', 'opus')]);
+
+      // Host YOLO off: both model and saved permission option restore.
+      postNewCalls.clear();
+      await startNew(manager);
+      expect(postNewCalls, [('model', 'opus'), ('approval_policy', 'ask')]);
+
+      // Same behavior on agents advertising session/options.
+      final optionsConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          agentCapabilities: const {
+            'loadSession': true,
+            'sessionCapabilities': {'options': <String, Object?>{}},
+          },
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'opt-${++nextSession}',
+                'configOptions': optionsWithPermission,
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final optionsManager = buildManager(optionsConnector);
+      final yoloKey = await startNew(
+        optionsManager,
+        autoApprovePermissions: true,
+      );
+      expect(
+        optionsConnector.transports[yoloKey.bridgeId]!
+            .paramsFor('session/new')
+            .single['configOptions'],
+        [
+          {'configId': 'model', 'value': 'opus'},
+        ],
+      );
+
+      final normalKey = await startNew(optionsManager);
+      expect(
+        optionsConnector.transports[normalKey.bridgeId]!
+            .paramsFor('session/new')
+            .single['configOptions'],
+        [
+          {'configId': 'model', 'value': 'opus'},
+          {'configId': 'approval_policy', 'value': 'ask'},
+        ],
       );
     });
   });

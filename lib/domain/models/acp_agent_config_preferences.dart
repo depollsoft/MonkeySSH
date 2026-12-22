@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import 'acp_json.dart';
+import 'acp_permission_policy.dart';
 import 'acp_protocol.dart';
 
 /// Maximum number of saved config options retained per host and agent.
@@ -17,9 +18,9 @@ bool _isValidConfigValue(Object? value) =>
 
 /// Remembered native-chat configuration choices for one ACP agent on one host.
 ///
-/// Holds generic ACP `configOptions` (select and boolean values) plus legacy
-/// `session/set_model` and `session/set_mode` ids for agents that do not use
-/// generic config options for them.
+/// Holds generic ACP `configOptions` (select and boolean values), legacy
+/// `session/set_model` and `session/set_mode` ids, and MonkeySSH's local
+/// [permissionPolicy] for agents that rely on client-side permission handling.
 @immutable
 final class AcpAgentConfigPreferences {
   /// Creates remembered agent configuration preferences.
@@ -27,6 +28,7 @@ final class AcpAgentConfigPreferences {
     Map<String, Object> configOptions = const <String, Object>{},
     String? legacyModelId,
     String? legacyModeId,
+    this.permissionPolicy,
   }) : configOptions = Map<String, Object>.unmodifiable(
          _sanitizeConfigOptions(configOptions),
        ),
@@ -52,10 +54,21 @@ final class AcpAgentConfigPreferences {
     }
     final rawModel = json['legacyModelId'];
     final rawMode = json['legacyModeId'];
+    final rawPolicy = json['permissionPolicy'];
+    AcpPermissionPolicy? policy;
+    if (rawPolicy is String) {
+      for (final candidate in AcpPermissionPolicy.values) {
+        if (candidate.name == rawPolicy) {
+          policy = candidate;
+          break;
+        }
+      }
+    }
     return AcpAgentConfigPreferences(
       configOptions: options,
       legacyModelId: _isValidIdentifier(rawModel) ? rawModel as String : null,
       legacyModeId: _isValidIdentifier(rawMode) ? rawMode as String : null,
+      permissionPolicy: policy,
     );
   }
 
@@ -71,9 +84,15 @@ final class AcpAgentConfigPreferences {
   /// Remembered legacy mode id for `session/set_mode`.
   final String? legacyModeId;
 
+  /// Remembered local permission policy (`ask`, `autoAcceptEdits`, or `yolo`).
+  final AcpPermissionPolicy? permissionPolicy;
+
   /// Whether no configuration choices have been saved.
   bool get isEmpty =>
-      configOptions.isEmpty && legacyModelId == null && legacyModeId == null;
+      configOptions.isEmpty &&
+      legacyModelId == null &&
+      legacyModeId == null &&
+      permissionPolicy == null;
 
   /// Returns a copy with [configId] set to [value].
   ///
@@ -102,6 +121,7 @@ final class AcpAgentConfigPreferences {
       configOptions: ordered,
       legacyModelId: legacyModelId,
       legacyModeId: legacyModeId,
+      permissionPolicy: permissionPolicy,
     );
   }
 
@@ -112,6 +132,7 @@ final class AcpAgentConfigPreferences {
       configOptions: configOptions,
       legacyModelId: modelId,
       legacyModeId: legacyModeId,
+      permissionPolicy: permissionPolicy,
     );
   }
 
@@ -122,8 +143,18 @@ final class AcpAgentConfigPreferences {
       configOptions: configOptions,
       legacyModelId: legacyModelId,
       legacyModeId: modeId,
+      permissionPolicy: permissionPolicy,
     );
   }
+
+  /// Returns a copy with [policy] saved as the local permission policy.
+  AcpAgentConfigPreferences withPermissionPolicy(AcpPermissionPolicy policy) =>
+      AcpAgentConfigPreferences(
+        configOptions: configOptions,
+        legacyModelId: legacyModelId,
+        legacyModeId: legacyModeId,
+        permissionPolicy: policy,
+      );
 
   /// Encodes this record as JSON.
   Map<String, Object?> toJson() => <String, Object?>{
@@ -131,6 +162,7 @@ final class AcpAgentConfigPreferences {
       'configOptions': Map<String, Object>.of(configOptions),
     if (legacyModelId != null) 'legacyModelId': legacyModelId,
     if (legacyModeId != null) 'legacyModeId': legacyModeId,
+    if (permissionPolicy != null) 'permissionPolicy': permissionPolicy!.name,
   };
 
   @override
@@ -139,12 +171,14 @@ final class AcpAgentConfigPreferences {
       other is AcpAgentConfigPreferences &&
           legacyModelId == other.legacyModelId &&
           legacyModeId == other.legacyModeId &&
+          permissionPolicy == other.permissionPolicy &&
           mapEquals(configOptions, other.configOptions);
 
   @override
   int get hashCode => Object.hash(
     legacyModelId,
     legacyModeId,
+    permissionPolicy,
     Object.hashAllUnordered(
       configOptions.entries.map((entry) => Object.hash(entry.key, entry.value)),
     ),
@@ -191,6 +225,23 @@ bool isAcpModelConfigOption(AcpSessionConfigOption option) {
   return id == 'model';
 }
 
+/// Whether a config identifier or label names an agent-side permission/approval
+/// option (matching the quick selector permission matcher).
+bool isAcpPermissionConfigId(String identity) {
+  final lower = identity.trim().toLowerCase();
+  return lower.contains('permission') ||
+      lower.contains('approval') ||
+      lower.contains('auto-approve') ||
+      lower.contains('yolo');
+}
+
+/// Whether [option] represents an agent-side permission or approval setting.
+bool isAcpPermissionConfigOption(AcpSessionConfigOption option) {
+  final category = (option.category ?? '').trim().toLowerCase();
+  if (category == 'permission' || category == 'permissions') return true;
+  return isAcpPermissionConfigId('${option.id} ${option.name}');
+}
+
 /// Returns [options] ordered so model options run before dependent options
 /// (such as effort, speed, or model_config), preserving the agent's order
 /// within each group.
@@ -214,16 +265,27 @@ List<AcpSessionConfigOption> orderAcpConfigOptionsForApply(
 /// Merges [saved] config preferences with [explicit] picks from a new-session
 /// launch, letting [explicit] win on colliding keys.
 ///
-/// When [saved] is empty, [explicit] is returned in its original order. When
-/// [saved] contributes entries, model-id options are placed first so agents
-/// apply the model before reasoning/effort options that depend on it.
+/// When [skipSavedPermissions] is true (for example when host YOLO mode is
+/// enabled), saved permission-related entries are omitted so they do not
+/// override host YOLO defaults; explicit picks are still honored.
+///
+/// When [saved] contributes no entries, [explicit] is returned in its original
+/// order. Otherwise model-id options are placed first so agents apply the model
+/// before reasoning/effort options that depend on it.
 Map<String, Object> mergeAcpInitialConfigOptions({
   required Map<String, Object> saved,
   required Map<String, Object> explicit,
+  bool skipSavedPermissions = false,
 }) {
-  if (saved.isEmpty) return explicit;
-  if (explicit.isEmpty) return _prioritizeModelOption(saved);
-  final merged = <String, Object>{...saved, ...explicit};
+  final filteredSaved = skipSavedPermissions
+      ? <String, Object>{
+          for (final MapEntry(:key, :value) in saved.entries)
+            if (!isAcpPermissionConfigId(key)) key: value,
+        }
+      : saved;
+  if (filteredSaved.isEmpty) return explicit;
+  if (explicit.isEmpty) return _prioritizeModelOption(filteredSaved);
+  final merged = <String, Object>{...filteredSaved, ...explicit};
   return _prioritizeModelOption(merged);
 }
 

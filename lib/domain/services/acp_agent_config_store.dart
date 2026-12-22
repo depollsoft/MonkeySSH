@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_agent_config_preferences.dart';
+import '../models/acp_permission_policy.dart';
 import 'serial_task_queue.dart';
 import 'settings_service.dart';
 
@@ -89,6 +90,17 @@ class AcpAgentConfigStore {
         providerId,
         (current) => current.withLegacyMode(modeId),
       );
+
+  /// Records MonkeySSH's local permission policy for [providerId] on [hostId].
+  Future<void> savePermissionPolicy(
+    int hostId,
+    String providerId,
+    AcpPermissionPolicy policy,
+  ) => _updateProvider(
+    hostId,
+    providerId,
+    (current) => current.withPermissionPolicy(policy),
+  );
 
   /// Copies every remembered agent configuration from [sourceHostId] to
   /// [targetHostId].
