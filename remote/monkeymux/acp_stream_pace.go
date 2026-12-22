@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"time"
 )
 
@@ -30,25 +31,29 @@ type acpStreamPace struct {
 // well before the client's credit (acpControlStreamWindow) runs out.
 const acpStreamPaceFlushBytes = 128 * 1024
 
-var (
-	acpSessionUpdateMethod = []byte(`"session/update"`)
-	acpSessionUpdateKey    = []byte(`"sessionUpdate"`)
-)
+// acpPacedFrame is the part of a bridge frame (acpWireMessage) that says
+// whether the agent's message in it is a session update, and of which kind.
+type acpPacedFrame struct {
+	Type string `json:"type"`
+	Data struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params struct {
+			Update struct {
+				Kind string `json:"sessionUpdate"`
+			} `json:"update"`
+		} `json:"params"`
+	} `json:"data"`
+}
 
-// acpLineCanWait reports whether a bridge line only adds to a transcript.
-// Text inside a message cannot pass for a key: its quotes are escaped.
+// acpLineCanWait reports whether a bridge frame only adds to a transcript.
 func acpLineCanWait(line []byte) bool {
-	_, rest, found := bytes.Cut(line, acpSessionUpdateKey)
-	// A request that carries an update of its own is still a request.
-	if !found || !bytes.Contains(line, acpSessionUpdateMethod) {
+	var frame acpPacedFrame
+	if json.Unmarshal(line, &frame) != nil || frame.Type != "output" ||
+		len(frame.Data.ID) > 0 || frame.Data.Method != "session/update" {
 		return false
 	}
-	rest = bytes.TrimLeft(rest, " :\"")
-	kind, _, found := bytes.Cut(rest, []byte{'"'})
-	if !found {
-		return false
-	}
-	switch string(kind) {
+	switch frame.Data.Params.Update.Kind {
 	case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
 		"tool_call_update", "tool_call_content_chunk", "terminal_output_chunk",
 		"session_message_chunk", "compaction_summary_chunk", "usage_update":

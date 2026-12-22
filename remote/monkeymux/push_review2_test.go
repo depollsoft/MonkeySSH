@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"strings"
@@ -126,6 +127,73 @@ func TestPushIsNotRepeatedForWhatTheAppRaised(t *testing.T) {
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "alert,alert" {
 		t.Fatalf("pushes = %q, want the later alert too", got)
+	}
+}
+
+func TestPushReceiptCountsWithoutLocalCoverage(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	h.register(t, phone)
+	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
+	recorded := map[string]uint64{}
+	pushRecordBridgeDelivered = func(bridgeID string, deviceID string, kind string, generation uint64) error {
+		if h.notifier.mu.TryLock() {
+			h.notifier.mu.Unlock()
+		} else {
+			t.Error("the bridge is asked while the notifier is locked")
+		}
+		recorded[bridgeID+"/"+acpPushDeliveredKey(deviceID, kind)] = generation
+		return nil
+	}
+	// The app raised these, then showed another host before it could say so.
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: []string{
+		"alert:@2", "finished:" + pushTestBridgeID, "permission:" + pushTestBridgeID,
+	}})
+	h.raise("@2", pushKindAlert)
+	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
+	h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, nil)
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "" {
+		t.Fatalf("pushes = %q, want none of what the app raised", got)
+	}
+	// A replacement server learns of the request from the bridge.
+	if want := map[string]uint64{
+		pushTestBridgeID + "/" + acpPushDeliveredKey(phone.id, pushKindPermission): 3,
+	}; !maps.Equal(recorded, want) {
+		t.Fatalf("bridge delivery records = %v, want %v", recorded, want)
+	}
+}
+
+func TestPushReceiptDoesNotCoverANewerRequest(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	h.register(t, phone)
+	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
+	poll := func(generation uint64) {
+		if h.notifier.pendingHeld(pushTestBridgeID, pushKindPermission, generation) {
+			h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, generation, nil)
+			h.notifier.inflight.Wait()
+		}
+	}
+	// The app reports the first request just before a poll sees it.
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: []string{"permission:" + pushTestBridgeID}})
+	h.clock.Advance(500 * time.Millisecond)
+	poll(1)
+	h.clock.Advance(pushBridgePollInterval)
+	// It was answered, and another one waits.
+	poll(2)
+	h.clock.Advance(pushAttentionHold - pushBridgePollInterval)
+	poll(2)
+	if got := h.kinds(); got != "" {
+		t.Fatalf("pushes = %q before the hold ended", got)
+	}
+	h.clock.Advance(pushBridgePollInterval)
+	if now := h.clock.Now(); !h.notifier.wasRaisedLocked(phone.id, pushKindPermission, "", pushTestBridgeID, now) {
+		t.Fatal("the report expired before the newer request was due")
+	}
+	poll(2)
+	if got := h.kinds(); got != "permission" {
+		t.Fatalf("pushes = %q, want the newer request", got)
 	}
 }
 

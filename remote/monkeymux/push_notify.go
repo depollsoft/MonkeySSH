@@ -1210,6 +1210,18 @@ func (n *pushNotifier) wasRaisedLocked(deviceID string, kind string, windowID st
 	return ok && now.Sub(at) <= pushRaisedWindow()
 }
 
+// requestRaisedLocked is whether the device's app just raised the request that
+// is pending now. Its report can be up to a poll older than the first sight of
+// that request here. An older report is about a request before it.
+func (n *pushNotifier) requestRaisedLocked(key pushAttentionKey, now time.Time) bool {
+	if !n.wasRaisedLocked(key.deviceID, key.kind, "", key.bridgeID, now) {
+		return false
+	}
+	reported := n.raisedByApp[pushReceipt{key.deviceID, pushEventName(key.kind, "", key.bridgeID)}]
+	seen := n.pending[pushPendingKey{bridgeID: key.bridgeID, kind: key.kind}].since
+	return !reported.Before(seen.Add(-pushBridgePollInterval))
+}
+
 func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView, now time.Time) bool {
 	return now.Sub(presence.reportedAt) <= pushPresenceTTL+presence.slack && view.attached[presence.clientID]
 }
@@ -1979,6 +1991,10 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 			(kind == pushKindAlert && notifier.alertRedundantLocked(device, windowID, view, now)) {
 			continue
 		}
+		if notifier.wasRaisedLocked(device.DeviceID, kind, windowID, chat.BridgeID, now) {
+			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
+			continue
+		}
 		wanted := device.wantedAlerts(alerts)
 		if notifier.coveredLocallyLocked(allDevices, device.DeviceID, kind, chat.BridgeID, wanted, view, now) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
@@ -2050,6 +2066,7 @@ func (s *muxServer) raisePushAttention(
 		return
 	}
 	admitted := make([]admittedDevice, 0, len(devices))
+	var raised []pushAttentionKey
 	for _, device := range pushRecipients(devices, kind, 0, now) {
 		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
 		previous := max(notifier.delivered[key], bridgeDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
@@ -2057,14 +2074,17 @@ func (s *muxServer) raisePushAttention(
 			notifier.delivered[key] = previous
 			continue
 		}
+		if notifier.requestRaisedLocked(key, now) {
+			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
+			notifier.delivered[key] = generation
+			raised = append(raised, key)
+			continue
+		}
 		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) {
 			continue
 		}
 		if notifier.coveredLocallyLocked(allDevices, device.DeviceID, kind, chat.BridgeID, 0, view, now) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
-			if notifier.wasRaisedLocked(device.DeviceID, kind, windowID, chat.BridgeID, now) {
-				notifier.delivered[key] = generation
-			}
 			continue
 		}
 		coalesceKey := pushCoalesceKey{deviceID: device.DeviceID, windowID: windowID, kind: kind}
@@ -2076,6 +2096,9 @@ func (s *muxServer) raisePushAttention(
 	}
 	notifier.mu.Unlock()
 
+	for _, key := range raised {
+		_ = pushRecordBridgeDelivered(chat.BridgeID, key.deviceID, kind, generation)
+	}
 	for _, entry := range admitted {
 		job, err := buildPushJob(entry.record, salt, view.session, windowID, chat, view.agents[windowID], view.titles[windowID], kind, 0, false, now)
 		if err != nil {
@@ -2779,9 +2802,6 @@ func pushPendingRequests(info acpBridgeInfo) (permission uint64, input uint64) {
 }
 
 func (n *pushNotifier) deferLocked(event pushDeferred, devices []pushDeviceRecord) {
-	if n.wasRaisedLocked(event.deviceID, event.kind, event.windowID, event.chat.BridgeID, event.at) {
-		return
-	}
 	event.eligible = pushEligibleAt(devices, event.deviceID, event.kind, event.alerts, event.at)
 	for index, existing := range n.deferred {
 		if existing.deviceID == event.deviceID && existing.windowID == event.windowID &&

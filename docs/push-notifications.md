@@ -628,7 +628,9 @@ itself, and names the event in its local report to that host:
 `raised: ["alert:<window id>", "permission:<bridge id>"]` (also `input` and
 `finished`), repeated until the host acknowledges it. The helper drops what it
 kept for that device and event, and takes the same event as delivered if it only
-gets that far in the next few seconds.
+gets that far in the next few seconds, also when nothing covers it any more. A
+request is then recorded in its bridge like a pushed one. A report never counts
+for a request that is newer than it.
 
 - `permission`, `input` and `finished` skip the devices that attend the window
   or are covered locally. For native agent events, attendance requires the
