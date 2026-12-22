@@ -42,6 +42,12 @@ type recoveryWindow struct {
 	NativeAcpPreviousBridgeIDs []string `json:"nativeAcpPreviousBridgeIds,omitempty"`
 	NativeAcpProviderID        string   `json:"nativeAcpProviderId,omitempty"`
 	NativeAcpSessionID         string   `json:"nativeAcpSessionId,omitempty"`
+	// Unrestored marks a window that an accepted Restore could not bring
+	// back. It is not open, but the next Restore tries it again.
+	Unrestored bool `json:"unrestored,omitempty"`
+	// Preceding lists the ids of the windows saved before an unrestored one,
+	// in order, so that it keeps its place among those still open.
+	Preceding []string `json:"preceding,omitempty"`
 }
 
 // A native chat is recoverable only by an exact session on a built-in
@@ -105,7 +111,94 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 		}
 		windows = append(windows, window)
 	}
+	return mergeUnrestoredWindows(windows, s.unrestoredWindowsLocked())
+}
+
+// mergeUnrestoredWindows puts each skipped window after the nearest window
+// that preceded it in the saved layout, or first if none of those is left.
+func mergeUnrestoredWindows(windows, unrestored []recoveryWindow) []recoveryWindow {
+	for _, saved := range unrestored {
+		at := 0
+		for _, id := range slices.Backward(saved.Preceding) {
+			if i := slices.IndexFunc(windows, func(w recoveryWindow) bool { return w.ID == id }); i >= 0 {
+				at = i + 1
+				break
+			}
+		}
+		windows = slices.Insert(windows, at, saved)
+	}
 	return windows
+}
+
+// unrestoredWindowsLocked lists the saved windows Restore could not bring
+// back, until their conversation is opened some other way (e.g. Recents).
+func (s *muxServer) unrestoredWindowsLocked() []recoveryWindow {
+	// Captured checkpoints share this slice, so replace it, never edit it.
+	var kept []recoveryWindow
+	for _, saved := range s.unrestored {
+		if !slices.ContainsFunc(s.windows, func(w *muxWindow) bool {
+			return !w.closed && saved.reopenedInLocked(w)
+		}) {
+			kept = append(kept, saved)
+		}
+	}
+	s.unrestored = kept
+	return kept
+}
+
+// reopenedInLocked reports whether w shows the saved conversation, as a native
+// chat or in the agent's terminal UI.
+func (saved recoveryWindow) reopenedInLocked(w *muxWindow) bool {
+	tool, session := saved.AgentTool, saved.AgentSessionID
+	if saved.NativeAcpBridgeID != "" {
+		tool, session = saved.nativeTool(), saved.NativeAcpSessionID
+	}
+	if tool == "" || session == "" {
+		return false
+	}
+	if w.nativeAcpBridgeID == "" {
+		// A shell left by an agent that exited still carries its session id.
+		return w.agentToolConfirmedLocked() && w.liveAgentToolForRestartLocked() == tool && w.agentSessionID == session
+	}
+	// Another profile's store can hold a different chat under the same id.
+	return nativeAgentToolForProvider(w.nativeAcpProviderID) == tool && w.nativeAcpSessionID == session &&
+		(w.nativeAcpDefaultStore || w.nativeAcpBridgeID == saved.NativeAcpBridgeID)
+}
+
+// keepUnrestoredWindow saves a window that Restore skipped for next time.
+// preceding holds the ids of the windows saved before it.
+func (s *muxServer) keepUnrestoredWindow(state restoreWindowState, preceding []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unrestored = append(s.unrestored, recoveryWindow{
+		ID: state.ID, Name: state.Name, Cwd: state.Cwd, Pinned: state.Pinned,
+		OrchestratorMcpDisabled: state.OrchestratorMcpDisabled,
+		AgentTool:               state.AgentTool, AgentSessionID: state.AgentSessionID, AgentSessionPath: state.AgentSessionPath,
+		NativeAcpBridgeID: state.NativeAcpBridgeID, NativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
+		NativeAcpProviderID: state.NativeAcpProviderID, NativeAcpSessionID: state.NativeAcpSessionID,
+		Unrestored: true, Preceding: slices.Clone(preceding),
+	})
+}
+
+// adoptUnrestoredWindows carries skipped windows across a live upgrade. The
+// outgoing server's snapshot lists open windows only.
+func (s *muxServer) adoptUnrestoredWindows() {
+	r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(s.session))
+	if r == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, saved := range r.Windows {
+		if !saved.Unrestored {
+			continue
+		}
+		s.unrestored = append(s.unrestored, saved)
+		// A new window must not reuse the id of a saved one.
+		if num, ok := parseWindowIDNumber(saved.ID); ok && num > s.nextID {
+			s.nextID = num
+		}
+	}
 }
 
 func (r windowRecovery) restore() *serverRestore {
@@ -123,9 +216,10 @@ func (r windowRecovery) restore() *serverRestore {
 			if saved.nativeTool() == "" {
 				continue
 			}
-			// Only the new bridge will own this window. The old id lets a
-			// reconnecting device recognize its detached conversation.
-			state.NativeAcpPreviousBridgeIDs = previousNativeAcpBridgeIDs(saved.NativeAcpPreviousBridgeIDs, saved.NativeAcpBridgeID, "")
+			// The bridge outlives its server when an older helper hosts it.
+			// Restore reattaches to it, or replaces it if it has stopped.
+			state.NativeAcpBridgeID = saved.NativeAcpBridgeID
+			state.NativeAcpPreviousBridgeIDs = saved.NativeAcpPreviousBridgeIDs
 			state.NativeAcpProviderID = saved.NativeAcpProviderID
 			state.NativeAcpSessionID = saved.NativeAcpSessionID
 			state.NativeAcpDefaultStore = true
@@ -203,6 +297,103 @@ type nativeRecovery struct {
 	agySupport  map[string]bool
 	bridges     map[string]*acpBridge
 	windowsPath *string
+	// ownersErr is set once a live workspace has not answered. Asking it
+	// again for every chat would use up the restore budget.
+	ownersErr error
+}
+
+// A workspace that is slow to answer must not use up the restore budget.
+const recoveryOwnerTimeout = socketTimeout / 8
+
+// bridgesOwnedElsewhere lists the bridges shown by other live workspaces. It
+// fails when a workspace does not answer, since that one may own any of them.
+// Two concurrent restores cannot both miss each other: a workspace accepts
+// connections only after its own restore. A running one can open a chat at any
+// time, so ask again for each chat, with its session claim held.
+func (s *muxServer) bridgesOwnedElsewhere(recovery *nativeRecovery) (map[string]bool, error) {
+	if recovery.ownersErr != nil {
+		return nil, recovery.ownersErr
+	}
+	owned, err := listOwnedBridges(s.socketPath)
+	recovery.ownersErr = err
+	return owned, err
+}
+
+func listOwnedBridges(ownSocket string) (map[string]bool, error) {
+	runDir, err := runtimeDirectory()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(runDir)
+	if err != nil {
+		return nil, err
+	}
+	// A live workspace can lose its socket for a moment before it binds a new
+	// one, so look for the process records beside the sockets too.
+	sockets := make(map[string]bool)
+	for _, entry := range entries {
+		name := entry.Name()
+		if stem, ok := strings.CutSuffix(name, ".pid"); ok {
+			name = stem + ".sock"
+		}
+		if path := filepath.Join(runDir, name); isWorkspaceSocketName(name) && path != ownSocket {
+			sockets[path] = true
+		}
+	}
+	type answer struct {
+		info runningSessionInfo
+		err  error
+	}
+	answers := make(chan answer)
+	for path := range sockets {
+		go func() {
+			info, err := querySessionAtSocketWithin(path, recoveryOwnerTimeout)
+			if (isStaleUnixSocketError(err) || errors.Is(err, os.ErrNotExist)) && workspaceProcessGone(path) {
+				err = nil
+			}
+			answers <- answer{info, err}
+		}()
+	}
+	owned := make(map[string]bool)
+	for range sockets {
+		got := <-answers
+		if got.err != nil {
+			err = got.err
+		}
+		for _, w := range got.info.windows {
+			if w.NativeAcpBridgeID != "" {
+				owned[w.NativeAcpBridgeID] = true
+			}
+		}
+	}
+	return owned, err
+}
+
+// workspaceProcessGone reports whether no server is left behind a workspace
+// socket that has no listener.
+func workspaceProcessGone(socket string) bool {
+	record, err := readPIDRecord(strings.TrimSuffix(socket, ".sock") + ".pid")
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return pidRecordOwnership(record, "") == pidOwnershipGone
+}
+
+// reattachable reports whether the saved bridge still runs the saved session
+// and no window shows it. Call with the session claim held.
+func (s *muxServer) reattachable(ctx context.Context, state restoreWindowState, recovery *nativeRecovery) bool {
+	id := state.NativeAcpBridgeID
+	if !validAcpBridgeID(id) || recovery.bridges[id] != nil {
+		return false
+	}
+	info, err := acpBridgeStatusContext(ctx, id)
+	if err != nil || !acpBridgeRunsSession(info, state.NativeAcpProviderID, state.NativeAcpSessionID) ||
+		s.nativeAcpWindowID(id) != "" {
+		return false
+	}
+	owned, err := s.bridgesOwnedElsewhere(recovery)
+	// The bridge must not stop as unused before its window opens.
+	return err == nil && !owned[id] && requestAcpBridgeExpectClient(id)
 }
 
 func recoverySessionOccupied(info acpBridgeInfo, providerID, sessionID string) bool {
@@ -214,27 +405,35 @@ func recoverySessionOccupied(info acpBridgeInfo, providerID, sessionID string) b
 // The session claim stays held until the window and callback are installed.
 // A concurrent start from Recents may then safely join the bridge.
 type recoveredNativeChat struct {
+	// Nil when the chat's saved bridge still runs in another process.
 	*acpBridge
 	release func()
 }
 
-// recoverNativeChat starts the adapter only after Restore was accepted.
+// abandonRecoveredChat undoes a recovery whose window could not open. A reattached bridge
+// was running before Restore, so it keeps running.
+func (s *muxServer) abandonRecoveredChat(chat *recoveredNativeChat) {
+	if chat.acpBridge == nil {
+		chat.release()
+		return
+	}
+	s.abortRecoveredChat(chat.acpBridge, chat.release)
+}
+
+// recoverNativeChat reattaches to the saved bridge if it still runs, and
+// otherwise starts the adapter, only after Restore was accepted.
 // The app initializes it and requests session/load on first attach. Claim
 // that session now, so another device cannot start a second writer.
 func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowState, recovery *nativeRecovery) (*recoveredNativeChat, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	tool := nativeAgentToolForProvider(state.NativeAcpProviderID)
-	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(ctx, tool, false, nil, nil, true, func(name string) (string, error) {
-		return s.recoveryExecutable(ctx, name, state.Cwd, recovery)
-	})
-	if err != nil || providerID != state.NativeAcpProviderID || !validAcpSessionID(state.NativeAcpSessionID) {
-		return nil, errors.New("native chat provider unavailable")
+	if !validAcpSessionID(state.NativeAcpSessionID) {
+		return nil, errors.New("native chat session unavailable")
 	}
 	// Use the same cross-process lock as a normal start, but never join or
 	// stop another workspace's bridge. A busy or stopping owner keeps it.
-	release, err := acquireAcpSessionStart(ctx, providerID, state.NativeAcpSessionID, false)
+	release, err := acquireAcpSessionStart(ctx, state.NativeAcpProviderID, state.NativeAcpSessionID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +442,19 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 			release()
 		}
 	}()
+	// A running chat needs no installed adapter.
+	if s.reattachable(ctx, state, recovery) {
+		chat := &recoveredNativeChat{release: release}
+		release = nil
+		return chat, nil
+	}
+	tool := nativeAgentToolForProvider(state.NativeAcpProviderID)
+	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(ctx, tool, false, nil, nil, true, func(name string) (string, error) {
+		return s.recoveryExecutable(ctx, name, state.Cwd, recovery)
+	})
+	if err != nil || providerID != state.NativeAcpProviderID {
+		return nil, errors.New("native chat provider unavailable")
+	}
 	ids, err := listAcpBridgeIDs()
 	if err != nil {
 		return nil, err
@@ -473,7 +685,8 @@ func (s *muxServer) startRecoveryWriter() {
 	if s.closed {
 		// A fast initial command can finish idle shutdown before registration.
 		// Startup succeeded and ended normally, so retire the old layout too.
-		state := windowRecovery{Session: s.session}
+		// Only windows that Restore could not bring back remain.
+		state := windowRecovery{Session: s.session, ServerID: s.serverIDLocked(), Windows: s.unrestoredWindowsLocked()}
 		s.mu.Unlock()
 		_ = state.save(dir)
 		return
@@ -670,6 +883,20 @@ func promptForRecovery(in io.Reader, out io.Writer, session string, offer recove
 		default:
 			fmt.Fprint(out, "Please enter y, n or all.\r\n")
 		}
+	}
+}
+
+// reportUnrestoredWindows says that Restore skipped windows. The workspace is
+// about to repaint the screen, so an interactive user acknowledges it first.
+func reportUnrestoredWindows(in io.Reader, out io.Writer, count int, interactive bool) {
+	subject := "1 window"
+	if count != 1 {
+		subject = fmt.Sprintf("%d windows", count)
+	}
+	fmt.Fprintf(out, "monkeymux: could not restore %s. MonkeyMux will offer to restore again after this workspace stops.\r\n", subject)
+	if interactive {
+		fmt.Fprint(out, "Press Enter to continue. ")
+		_, _ = bufio.NewReader(in).ReadString('\n')
 	}
 }
 

@@ -266,9 +266,20 @@ final class _MonkeyMuxAcpControlStream
     _returnCredit();
   }
 
+  /// While nobody touches the app, credit below this is kept until more is
+  /// due, so a streaming reply does not send a packet for every batch it
+  /// receives. The server lets a stream run 512 KiB ahead, so holding back an
+  /// eighth never delays what is on screen.
+  static const _restingCreditBytes = 64 * 1024;
+
   void _returnCredit() {
     final bytes = _creditDue;
     if (bytes <= 0 || !_isLive) return;
+    if (bytes < _restingCreditBytes &&
+        UserEngagementMonitor.instance.level.value !=
+            UserEngagement.interacting) {
+      return;
+    }
     _creditDue = 0;
     try {
       _writeFrame({'type': 'acp_stream_ack', 'stream': id, 'bytes': bytes});

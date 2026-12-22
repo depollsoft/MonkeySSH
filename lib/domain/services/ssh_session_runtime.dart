@@ -27,6 +27,12 @@ class _SshSessionRuntime {
   void Function(String)? _runtimeTerminalOutputHandler;
   final List<int> _pendingReplacementInput = [];
   Timer? _previewRefreshTimer;
+  DateTime? _lastPreviewRefreshAt;
+  // A repaint held back because nobody can see the terminal.
+  Timer? _pacedRepaintTimer;
+  DateTime? _lastRepaintAt;
+  static const _drainGrace = Duration(milliseconds: 100);
+  bool _followsEngagement = false;
   Timer? _shellIoDiagnosticsTimer;
   Timer? _terminalOutputFlushTimer;
   Timer? _monkeyMuxReplayCoalesceTimer;
@@ -667,6 +673,9 @@ if(!$__flResolved){$__flResolved='cmd'}
     );
     _previewRefreshTimer?.cancel();
     _previewRefreshTimer = null;
+    _pacedRepaintTimer?.cancel();
+    _pacedRepaintTimer = null;
+    _stopFollowingEngagement();
     if (waitForStreams) {
       await _shellStdoutSubscription?.cancel();
       await _shellStderrSubscription?.cancel();
@@ -1585,9 +1594,17 @@ if(!$__flResolved){$__flResolved='cmd'}
     required bool drained,
   }) {
     if (_terminalParsingPaused) return;
+    final pace = terminalOutputPace(
+      UserEngagementMonitor.instance.level.value,
+      hidden: _session.terminalViewHidden,
+      previewed: _session.previewed.value,
+    );
+    if (pace > Duration.zero) {
+      _schedulePacedRepaint(terminal, pace, drained: drained);
+      return;
+    }
     if (drained) {
-      _lastTerminalParseNotifyAtMs = null;
-      terminal.notifyListeners();
+      _repaint(terminal);
       return;
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1598,6 +1615,76 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
     _lastTerminalParseNotifyAtMs = nowMs;
     terminal.notifyListeners();
+  }
+
+  void _repaint(Terminal terminal) {
+    _pacedRepaintTimer?.cancel();
+    _pacedRepaintTimer = null;
+    _lastTerminalParseNotifyAtMs = null;
+    _lastRepaintAt = DateTime.now();
+    terminal.notifyListeners();
+  }
+
+  /// Announces output at [terminalOutputPace] while the terminal is out of
+  /// sight: an agent's spinner redraws many times a second for as long as it
+  /// works. The output is parsed as it arrives, so programs get their answers
+  /// at once and the terminal is current when it is shown again.
+  ///
+  /// Output that is not [drained] yet waits a little for the rest, so that a
+  /// half-parsed screen does not stay up until the next repaint.
+  void _schedulePacedRepaint(
+    Terminal terminal,
+    Duration pace, {
+    required bool drained,
+  }) {
+    final last = _lastRepaintAt;
+    final wait = last == null
+        ? Duration.zero
+        : pace - DateTime.now().difference(last);
+    // A clock set back must not stretch the wait.
+    final isDue = wait <= Duration.zero || wait > pace;
+    if (isDue && drained) {
+      _repaint(terminal);
+      return;
+    }
+    if (_pacedRepaintTimer != null) return;
+    _pacedRepaintTimer = Timer(isDue ? _drainGrace : wait, () {
+      _pacedRepaintTimer = null;
+      if (identical(_terminal, terminal) && !_terminalParsingPaused) {
+        _repaint(terminal);
+      }
+    });
+    _followEngagement();
+  }
+
+  /// Draws output that still waits, now that someone looks at it.
+  void showPacedOutput() {
+    if (_pacedRepaintTimer == null) return;
+    _pacedRepaintTimer?.cancel();
+    _pacedRepaintTimer = null;
+    final terminal = _terminal;
+    if (terminal != null && !_terminalParsingPaused) _repaint(terminal);
+  }
+
+  void _followEngagement() {
+    if (_followsEngagement) return;
+    _followsEngagement = true;
+    UserEngagementMonitor.instance.level.addListener(_onEngagementChanged);
+  }
+
+  void _stopFollowingEngagement() {
+    if (!_followsEngagement) return;
+    _followsEngagement = false;
+    UserEngagementMonitor.instance.level.removeListener(_onEngagementChanged);
+  }
+
+  // Catches up the moment the app is back on screen.
+  void _onEngagementChanged() {
+    if (UserEngagementMonitor.instance.level.value == UserEngagement.away) {
+      return;
+    }
+    _stopFollowingEngagement();
+    showPacedOutput();
   }
 
   void _updateSynchronizedOutputWatchdog(Terminal terminal) {
@@ -1915,11 +2002,21 @@ if(!$__flResolved){$__flResolved='cmd'}
     _ => null,
   };
 
+  /// Refreshes the preview if one is on screen. MonkeyMux already held the
+  /// output back for up to [terminalPreviewInterval], so the first output after
+  /// that long shows at once.
   void _scheduleTerminalPreviewRefresh() {
-    if (_previewRefreshTimer?.isActive ?? false) {
+    if (!_session.previewed.value ||
+        (_previewRefreshTimer?.isActive ?? false)) {
       return;
     }
-    _previewRefreshTimer = Timer(SshSession._previewRefreshInterval, () {
+    final last = _lastPreviewRefreshAt;
+    final wait = last == null
+        ? Duration.zero
+        : terminalPreviewInterval - DateTime.now().difference(last);
+    // A clock set back must not stretch the wait.
+    final isDue = wait <= Duration.zero || wait > terminalPreviewInterval;
+    _previewRefreshTimer = Timer(isDue ? Duration.zero : wait, () {
       _previewRefreshTimer = null;
       _refreshTerminalPreview();
     });
@@ -1988,6 +2085,7 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void _refreshTerminalPreview() {
+    _lastPreviewRefreshAt = DateTime.now();
     final terminal = _terminal;
     if (terminal != null &&
         identical(terminal, _lastPreviewTerminal) &&

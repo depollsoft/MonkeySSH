@@ -82,7 +82,9 @@ void main() {
     );
     await tester.pump();
 
-    final markdown = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    final markdown = tester.widget<MarkdownBody>(
+      find.bySubtype<MarkdownBody>(),
+    );
     expect(markdown.styleSheet?.p?.fontSize, 15);
     expect(markdown.styleSheet?.p?.height, 1.45);
     expect(markdown.styleSheet?.blockSpacing, FluttyTheme.spacingSm);
@@ -103,7 +105,7 @@ void main() {
       wrap(const AcpMarkdown(data: '# Heading\n\nhello world')),
     );
     await tester.pump();
-    var body = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    var body = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
     expect(body.selectable, isTrue);
     expect(body.styleSheet?.h1?.fontFamily, FluttyTheme.monoStyle.fontFamily);
     expect(
@@ -115,7 +117,7 @@ void main() {
       wrap(const AcpMarkdown(data: 'literal output', machineContent: true)),
     );
     await tester.pump();
-    body = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    body = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
     expect(body.styleSheet?.p?.fontFamily, FluttyTheme.monoStyle.fontFamily);
   });
 
@@ -140,7 +142,7 @@ void main() {
 
     // The markdown package wraps each `pre` in a decorated container. Only the
     // code block's own rounded box may paint; a filled wrapper bleeds past it.
-    final body = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    final body = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
     final wrapper = body.styleSheet?.codeblockDecoration;
     expect(wrapper, isA<BoxDecoration>());
     expect((wrapper! as BoxDecoration).color, isNull);
@@ -339,7 +341,7 @@ void main() {
       ),
     );
     await tester.pump();
-    final body = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    final body = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
     expect(body.onTapLink, isNotNull);
     body.onTapLink!('docs', 'https://example.com', '');
     expect(tappedHref, 'https://example.com');
@@ -379,11 +381,11 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final before = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    final before = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
 
     rebuildParent(() {});
     await tester.pump();
-    final after = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    final after = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
 
     expect(identical(after, before), isTrue);
     expect(identical(after.data, before.data), isTrue);
@@ -440,7 +442,7 @@ void main() {
     await tester.pump();
 
     final styleSheet = tester
-        .widget<MarkdownBody>(find.byType(MarkdownBody))
+        .widget<MarkdownBody>(find.bySubtype<MarkdownBody>())
         .styleSheet!;
     expect(fontSizeOf(tester, 'Keep it short.'), styleSheet.p!.fontSize);
     expect(fontSizeOf(tester, 'Next part.'), styleSheet.p!.fontSize);
@@ -459,7 +461,7 @@ void main() {
     await tester.pump();
 
     final styleSheet = tester
-        .widget<MarkdownBody>(find.byType(MarkdownBody))
+        .widget<MarkdownBody>(find.bySubtype<MarkdownBody>())
         .styleSheet!;
     expect(fontSizeOf(tester, 'Title'), styleSheet.h1!.fontSize);
   });

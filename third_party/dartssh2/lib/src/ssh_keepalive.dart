@@ -1,15 +1,35 @@
 import 'dart:async';
 
+import 'package:meta/meta.dart';
+
 /// A wrapper around [Timer] that calls [ping] every [interval] while the
 /// connection is silent, and can be started or stopped idempotently.
+///
+/// Every probe wakes a phone's radio, so [interval] can be long, and longer
+/// still while nobody would notice a lost connection ([currentInterval]):
+/// after an unanswered probe the next ones follow every [retryInterval], and
+/// [checkNow] probes at once when it matters that the connection works. From
+/// [sharedTickInterval] on, probes fall on multiples of the interval on the
+/// wall clock, so those of several connections wake the radio once.
 ///
 /// When [timeout] is set, each keepalive probe must either complete or see
 /// inbound transport activity within [timeout]. Reaching [maxMissed]
 /// consecutive timed-out probes invokes [onTimeout] and stops the timer.
 class SSHKeepAlive {
+  /// The shortest interval whose probes go out together with those of other
+  /// connections.
+  static const sharedTickInterval = Duration(seconds: 30);
+
   Timer? _timer;
 
   final Duration interval;
+
+  /// The interval to use now, read before each probe is scheduled. Defaults to
+  /// [interval].
+  final Duration Function()? currentInterval;
+
+  /// The interval after a missed probe. Defaults to [interval].
+  final Duration? retryInterval;
 
   final Duration? timeout;
 
@@ -24,7 +44,14 @@ class SSHKeepAlive {
 
   final void Function(Object error, StackTrace stackTrace)? onTimeout;
 
+  /// The wall clock that shared ticks follow.
+  @visibleForTesting
+  static DateTime Function() now = DateTime.now;
+
   bool _isChecking = false;
+
+  /// The check in progress, if any.
+  Future<void>? _check;
 
   bool _stopped = false;
 
@@ -37,6 +64,8 @@ class SSHKeepAlive {
   SSHKeepAlive({
     required this.ping,
     this.interval = const Duration(seconds: 10),
+    this.currentInterval,
+    this.retryInterval,
     this.timeout,
     this.maxMissed = 3,
     this.readInboundPacketCount,
@@ -48,7 +77,50 @@ class SSHKeepAlive {
     _stopped = false;
     _missedCount = 0;
     _lastObservedInboundPackets = readInboundPacketCount?.call();
-    _timer = Timer.periodic(interval, (_) => _tick());
+    _schedule(_untilNextProbe());
+  }
+
+  /// At most a tenth more than the interval when it is shared.
+  Duration _untilNextProbe() {
+    final interval = currentInterval?.call() ?? this.interval;
+    if (interval < sharedTickInterval) return interval;
+    final period = interval.inMilliseconds;
+    final wait = period - now().millisecondsSinceEpoch % period;
+    return Duration(milliseconds: wait * 10 < period ? wait + period : wait);
+  }
+
+  /// Checks the connection now instead of waiting for the next interval.
+  /// Completes when the probe was answered or timed out.
+  ///
+  /// Only sends a probe when nothing arrived since the last check, unless
+  /// [thorough]. A thorough check always sends one, because a router may drop
+  /// a connection that was silent for minutes, and repeats it at once until it
+  /// is answered or the connection is given up. It is for a phone that sleeps
+  /// again afterwards, which stops the timers here as well.
+  Future<void> checkNow({bool thorough = false}) async {
+    if (thorough) _lastObservedInboundPackets = readInboundPacketCount?.call();
+    for (var probe = 0; probe < (thorough ? maxMissed : 1); probe++) {
+      if (_timer == null || _stopped) return;
+      await _run();
+      if (_missedCount == 0) return;
+    }
+  }
+
+  void _schedule(Duration delay) {
+    _timer?.cancel();
+    _timer = Timer(delay, _run);
+  }
+
+  Future<void> _run() =>
+      _check ??= _checkAndReschedule().whenComplete(() => _check = null);
+
+  Future<void> _checkAndReschedule() async {
+    if (_stopped) return;
+    await _tick();
+    if (_stopped) return;
+    _schedule(
+      _missedCount > 0 ? retryInterval ?? interval : _untilNextProbe(),
+    );
   }
 
   Future<void> _tick() async {

@@ -428,6 +428,12 @@ class TmuxWindow {
       idleSeconds != null &&
       idleSeconds! <= _idleThreshold;
 
+  /// How long until [needsLocalIdleRefresh] turns false without new output,
+  /// or null when it already is.
+  Duration? get timeUntilLocallyIdle => needsLocalIdleRefresh
+      ? Duration(seconds: _idleThreshold + 1 - idleSeconds!)
+      : null;
+
   /// Returns a copy of this window with selectively overridden fields.
   TmuxWindow copyWith({
     int? index,
@@ -435,6 +441,7 @@ class TmuxWindow {
     bool? isActive,
     bool? isPinned,
     String? currentCommand,
+    String? paneTitle,
     TmuxAgentLaunchProfile? activeAgentLaunchProfile,
     String? activeAgentSessionId,
     String? agentSessionTitle,
@@ -458,7 +465,7 @@ class TmuxWindow {
     currentPath: currentPath,
     flags: flags,
     bellSequence: bellSequence,
-    paneTitle: paneTitle,
+    paneTitle: paneTitle ?? this.paneTitle,
     paneStartCommand: paneStartCommand,
     agentTool: agentTool,
     hasUnsupportedAgentTool: hasUnsupportedAgentTool,
@@ -928,7 +935,12 @@ class TmuxWindowSnapshotEvent extends TmuxWindowChangeEvent {
 /// A signal that callers should refetch the full window list.
 class TmuxWindowReloadEvent extends TmuxWindowChangeEvent {
   /// Creates a new [TmuxWindowReloadEvent].
-  const TmuxWindowReloadEvent();
+  const TmuxWindowReloadEvent({this.isRoutineCheck = false});
+
+  /// Whether nothing is known to have changed: the control channel was merely
+  /// silent for a while. Work a change calls for waits until the refetched
+  /// list shows one.
+  final bool isRoutineCheck;
 }
 
 /// A full live window-list snapshot.

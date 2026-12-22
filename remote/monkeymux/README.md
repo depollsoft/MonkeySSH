@@ -56,7 +56,8 @@ workspaces, interactive `monkeymux` also finds saved workspaces by name. Check t
 preview for the last active window. With more than four windows, tap **Show all**
 or type `all` at the CLI prompt to see every name in order. Choose **Restore**
 or **Start fresh**.
-Closing the last window or using `kill-workspace` clears the saved workspace.
+Closing the last window clears the saved workspace, except for windows that
+Restore could not bring back. `kill-workspace` clears it completely.
 Reattaching to a live server leaves it running.
 
 Restore reopens the windows in order with their names, IDs, pins, last reported
@@ -65,6 +66,16 @@ normal permissions and tries to resume known exact conversation IDs. Starting
 with helper 0.1.331, it also restarts built-in native chat providers in their
 saved directories. MonkeySSH loads each saved conversation on its new bridge
 when it attaches.
+
+A native chat can outlive its workspace server when an older helper still hosts
+it. Starting with helper 0.1.336, Restore reattaches to that running chat
+instead of starting a second one. It leaves a chat alone if another live
+workspace shows it, or if a live workspace does not answer the check.
+
+If Restore cannot bring a window back, it says so and keeps the window in the
+saved workspace. The next Restore tries again. The entry goes away when you
+open its conversation another way, stop the workspace with `kill-workspace`, or
+choose **Start fresh**.
 
 Automatic recovery requires an installed adapter, a verified default session
 store and a confirmed session ID. It skips custom providers, package runners
@@ -486,6 +497,30 @@ pipes on every platform—never a POSIX PTY or Windows ConPTY.
 `status` also reports cumulative counts of permission requests, input
 (elicitation) requests and completed prompt turns, plus how many permission and
 input requests are pending right now. Push notifications use them; see below.
+
+### Output that nobody can see
+
+An agent's spinner redraws many times a second, and each redraw wakes the
+radio and processor of a phone, also while another screen covers the terminal
+or the app is in the background. A server that reports the `output-pace-v1`
+capability sends output in batches to a client that asks:
+
+- `{"type":"client_visibility", "clientId":..., "paceMs":1000}` lets terminal
+  output for that attach client wait up to a second (at most five minutes).
+  With a pace of a second or more, screen changes that are only a spinner, a
+  counter or a color wait twelve times as long. Input from the client, bells,
+  notifications, clipboard writes and queries a program sends its terminal end
+  the wait at once. Without `paceMs` output is sent as it arrives, which is what
+  the app asks for whenever the terminal is on screen.
+- `"away":true` in the same message says that nothing on screen shows the
+  workspace: another page covers it, or the app is in the background.
+  The control connection then skips window updates that only change a title or
+  the time of the last activity, and sends the latest ones when the app returns.
+  `"titlesHidden":true` does the same for every window but the active one, while
+  no list of windows is on screen.
+- `{"type":"acp_stream_pace", "paceMs":10000}` lets the text and tool updates
+  of the native chats on a control connection wait. Replies, permission
+  requests and all other messages go out at once, after the updates before them.
 
 ### Agent handoff
 

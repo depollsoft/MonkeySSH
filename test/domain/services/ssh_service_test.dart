@@ -25,6 +25,7 @@ import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/known_hosts_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -50,6 +51,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/terminal_command_mark_tracker.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/domain/services/wifi_network_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 import 'package:xterm/xterm.dart';
@@ -4736,6 +4738,53 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(terminalNotifications, 1);
     });
 
+    test('a terminal on screen stays live while nobody touches it', () async {
+      final level = UserEngagementMonitor.instance.level;
+      addTearDown(() => level.value = UserEngagement.interacting);
+      final shell = await openShell();
+      final session = shell.session;
+      final terminal = session.terminal!;
+      var repaints = 0;
+      terminal.addListener(() => repaints += 1);
+
+      level.value = UserEngagement.watching;
+      for (var i = 0; i < 20; i++) {
+        shell.stdout.add(Uint8List.fromList(utf8.encode('\rspin $i')));
+        await _waitUntil(() => firstLineText(terminal) == 'spin $i');
+        expect(repaints, i + 1);
+      }
+
+      // Off screen, output is parsed at once but drawn on return.
+      level.value = UserEngagement.away;
+      for (var i = 20; i < 30; i++) {
+        shell.stdout.add(Uint8List.fromList(utf8.encode('\rspin $i')));
+        await _waitUntil(() => firstLineText(terminal) == 'spin $i');
+      }
+      expect(repaints, 20);
+      session.debugFlushPendingTerminalOutput();
+      level.value = UserEngagement.interacting;
+      expect(repaints, 21);
+    });
+
+    test('a hidden terminal draws in batches until it is shown', () async {
+      final shell = await openShell();
+      final session = shell.session;
+      final terminal = session.terminal!;
+      var repaints = 0;
+      terminal.addListener(() => repaints += 1);
+
+      session.terminalViewHidden = true;
+      for (var i = 0; i < 5; i++) {
+        shell.stdout.add(Uint8List.fromList(utf8.encode('\rspin $i')));
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        session.debugFlushPendingTerminalOutput();
+      }
+      await _waitUntil(() => firstLineText(terminal) == 'spin 4');
+      expect(repaints, 1);
+      session.terminalViewHidden = false;
+      expect(repaints, 2);
+    });
+
     test(
       'native viewport drops hidden terminal replay until restored',
       () async {
@@ -7265,6 +7314,104 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         );
       },
     );
+
+    test('previews follow a terminal only while they are on screen', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final result = await notifier.connect(42, forceNew: true);
+      final connectionId = result.connectionId!;
+      final session = fakeSshService.getSession(connectionId)!;
+      final shell = MockSessionWithChannel();
+      final stdout = StreamController<Uint8List>();
+      addTearDown(stdout.close);
+      when(() => shell.stdout).thenAnswer((_) => stdout.stream);
+      when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
+      when(() => shell.done).thenAnswer((_) => Completer<void>().future);
+      when(() => session.client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async => shell);
+      await session.getShell();
+      addTearDown(() => session.closeShell(waitForStreams: false));
+      String? preview() =>
+          notifier.getActiveConnection(connectionId)!.preview?.trim();
+      Future<void> receive(String text) async {
+        stdout.add(utf8.encode('\r$text'));
+        await _waitUntil(
+          () =>
+              session.terminal!.buffer.lines[0].getText(0, 80).startsWith(text),
+        );
+      }
+
+      var updates = 0;
+      final subscription = container.listen(
+        activeSessionsProvider,
+        (_, _) => updates++,
+      );
+      addTearDown(subscription.close);
+      await receive('unseen');
+      await Future<void>.delayed(terminalPreviewInterval * 3);
+      expect(preview(), isNull);
+      expect(updates, 0);
+
+      // Coming on screen it is current at once, and then follows.
+      final viewers = container.read(previewedConnectionsProvider);
+      final removeFirst = viewers.add(connectionId);
+      final removeSecond = viewers.add(connectionId);
+      expect(preview(), 'unseen');
+      await pumpEventQueue();
+      expect(updates, 1);
+      await receive('watched');
+      await _waitUntil(() => preview() == 'watched');
+
+      removeFirst();
+      await receive('visible');
+      await _waitUntil(() => preview() == 'visible');
+      removeSecond();
+      expect(session.previewed.value, isFalse);
+    });
+
+    test('a chat preview is built only when somebody looks', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final result = await notifier.connect(42, forceNew: true);
+      final connectionId = result.connectionId!;
+      final session = fakeSshService.getSession(connectionId)!;
+      var built = 0;
+      bool defer(String text) =>
+          notifier.deferSessionNativeAcpPreview(connectionId, () {
+            built++;
+            return (
+              text: text,
+              snapshot: AcpNativePreviewSnapshot(lines: const []),
+            );
+          });
+
+      expect(defer('no chat'), isFalse);
+      notifier.updateSessionNativeAcpFocus(
+        connectionId,
+        key: AcpSessionKey.of(
+          hostId: 42,
+          providerId: 'pi',
+          bridgeId: 'bridge-1',
+          acpSessionId: 'session-1',
+        ),
+      );
+      for (var i = 0; i < 20; i++) {
+        expect(defer('chunk $i'), isTrue);
+      }
+      expect(built, 0);
+      expect(notifier.getActiveConnection(connectionId)!.preview, 'chunk 19');
+      expect(session.activeNativeAcpPreviewSnapshot, isNotNull);
+      expect(built, 1);
+
+      // A card on screen needs every update now.
+      final remove = container
+          .read(previewedConnectionsProvider)
+          .add(connectionId);
+      expect(defer('live'), isFalse);
+      notifier.updateSessionNativeAcpPreview(connectionId, 'live');
+      expect(session.activeNativeAcpPreview, 'live');
+      remove();
+      expect(defer('later'), isTrue);
+      expect(session.activeNativeAcpPreview, 'later');
+    });
 
     test('persists native focus in active connection metadata', () async {
       final notifier = container.read(activeSessionsProvider.notifier);

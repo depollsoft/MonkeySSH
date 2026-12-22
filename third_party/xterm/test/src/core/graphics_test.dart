@@ -811,6 +811,11 @@ void main() {
         waited += 20;
       }
       final image = terminal.graphics.imageById(61)!;
+      final start = DateTime(2026);
+      expect(
+        terminal.graphics.nextAnimationFrameAt(start),
+        start.add(image.frameDuration(1)!),
+      );
 
       expect(
         terminal.graphics.advanceAnimations(
@@ -820,12 +825,79 @@ void main() {
       );
       expect(image.currentFrame, 2);
       expect(
+        terminal.graphics
+            .nextAnimationFrameAt(start)!
+            .isBefore(start.add(image.frameDuration(2)!)),
+        isTrue,
+        reason: 'The overshoot counts towards the next frame.',
+      );
+      expect(
+        terminal.graphics.nextAnimationFrameAt(start, imageIds: const {}),
+        isNull,
+      );
+      expect(
         terminal.graphics.advanceAnimations(
           const Duration(milliseconds: 120),
         ),
         isTrue,
       );
       expect(image.currentFrame, 1);
+    });
+  });
+
+  testWidgets('each animation times its frames by itself', (tester) async {
+    await tester.runAsync(() async {
+      final terminal = Terminal();
+      final graphics = terminal.graphics;
+      for (final id in [71, 72]) {
+        terminal.write(
+          '\x1b_Ga=T,i=$id,f=100,c=2,r=2;$_animatedGifBase64\x1b\\',
+        );
+      }
+      var waited = 0;
+      while ([71, 72].any((id) => graphics.imageById(id)?.frameCount != 2) &&
+          waited < 2000) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        waited += 20;
+      }
+      final slow = graphics.imageById(71)!;
+      final fast = graphics.imageById(72)!;
+      const gap = Duration(milliseconds: 100);
+      graphics
+        ..controlAnimation(71, gapFrame: 1, gap: gap * 100)
+        ..controlAnimation(72, state: TerminalAnimationState.stopped)
+        ..controlAnimation(72, gapFrame: 1, gap: gap)
+        ..controlAnimation(72, gapFrame: 2, gap: gap);
+      final start = DateTime(2026);
+      DateTime at(int ms) => start.add(Duration(milliseconds: ms));
+      expect(graphics.nextAnimationFrameAt(start), at(10000));
+
+      // One that starts between two frames shows its first one in full.
+      graphics.controlAnimation(72, state: TerminalAnimationState.running);
+      expect(graphics.nextAnimationFrameAt(at(9000)), at(9100));
+      expect(graphics.advanceAnimationsTo(at(9099)), isFalse);
+      expect(graphics.advanceAnimationsTo(at(9100)), isTrue);
+      expect((slow.currentFrame, fast.currentFrame), (1, 2));
+      expect(graphics.nextAnimationFrameAt(at(9100)), at(9200));
+
+      // One out of view neither moves nor catches up when it returns.
+      expect(
+        graphics.nextAnimationFrameAt(at(9150), imageIds: {71}),
+        at(10000),
+      );
+      expect(graphics.advanceAnimationsTo(at(9900), imageIds: {71}), isFalse);
+      expect(graphics.nextAnimationFrameAt(at(9900)), at(10000));
+      expect(graphics.advanceAnimationsTo(at(10000)), isTrue);
+      expect((slow.currentFrame, fast.currentFrame), (2, 1));
+
+      // A frame the program chooses shows in full as well.
+      graphics.nextAnimationFrameAt(at(10000));
+      graphics.controlAnimation(72, currentFrame: 2);
+      graphics.nextAnimationFrameAt(at(10050), imageIds: {72});
+      expect(
+        graphics.nextAnimationFrameAt(at(10050), imageIds: {72}),
+        at(10150),
+      );
     });
   });
 

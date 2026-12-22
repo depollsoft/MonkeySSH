@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show max;
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:drift/drift.dart' show Value;
@@ -15,12 +16,14 @@ import '../../models/host_notifications.dart';
 import '../../models/remote_multiplexer.dart';
 import '../acp_session_manager.dart';
 import '../diagnostics_log_service.dart';
+import '../local_notification_service.dart';
 import '../monkeymux_service.dart';
 import '../serial_task_queue.dart';
 import '../settings_service.dart';
 import '../ssh_exec_queue.dart';
 import '../ssh_service.dart';
 import '../telemetry_service.dart';
+import '../user_engagement.dart';
 import 'push_crypto.dart';
 import 'push_device_store.dart';
 import 'push_event.dart';
@@ -47,6 +50,14 @@ const _legacyPushAgentUpdatesChannelId = 'agent-updates';
 /// How often the app refreshes its presence with hosts. MonkeyMux treats a
 /// report older than 45 seconds as stale.
 const pushPresenceHeartbeatInterval = Duration(seconds: 20);
+
+/// The heartbeat once every host accepts a longer one, because each report
+/// wakes the radio. MonkeyMux 0.1.337 and later stretches its limits to match.
+const pushPresenceSlowHeartbeatInterval = Duration(minutes: 1);
+
+/// The longest the slow heartbeat takes, which is what MonkeyMux is told. It
+/// leaves time for a slow connection.
+const pushPresenceSlowHeartbeatLimit = Duration(seconds: 75);
 
 /// Tickets older than this are renewed. The Firebase Function refuses
 /// tickets older than 90 days.
@@ -494,6 +505,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   int? _viewedConnectionId;
   PushNativeChat? _viewedChat;
   Timer? _heartbeat;
+  // Links whose helper accepted pushPresenceSlowHeartbeatInterval. Kept while
+  // idle, when nothing is reported.
+  final _slowHeartbeatLinks = <_LinkKey>{};
+  bool _slowHeartbeat = false;
+  // The events the app raised a notification for that their host has not
+  // acknowledged yet.
+  final _raisedEvents = <_LinkKey, Map<String, DateTime>>{};
   StreamSubscription<String>? _registrations;
   bool _disposed = false;
   DateTime? _retryFcmCheckAt;
@@ -544,8 +562,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     _hasAlertListener = ref.watch(pushLocalAlertListenerProvider);
     _localBridges = ref.watch(pushLocalBridgesProvider);
     _disposed = false;
+    final raised = LocalNotificationService.raised.stream.listen(
+      _onNotificationRaised,
+    );
     ref.onDispose(() {
       _disposed = true;
+      unawaited(raised.cancel());
       _heartbeat?.cancel();
       unawaited(_registrations?.cancel());
       unawaited(_hostChanges?.cancel());
@@ -1423,6 +1445,35 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return links.where((other) => other.hostId == link.hostId).length == 1;
   }
 
+  /// Uses the long heartbeat unless a live link needs the short one.
+  void _syncHeartbeatInterval(Iterable<_LinkKey> reporting) {
+    final slow = reporting.every(_slowHeartbeatLinks.contains);
+    if (slow == _slowHeartbeat) return;
+    _slowHeartbeat = slow;
+    if (_heartbeat != null) _restartHeartbeat();
+  }
+
+  /// Tells the host of an event that this app raised its notification. In the
+  /// background the phone may go back to sleep at once, which ends the app's
+  /// claim to raise them, and the host would push the same event again.
+  void _onNotificationRaised(RaisedNotification raised) {
+    if (raised.events.isEmpty) return;
+    var reports = false;
+    for (final MapEntry(:key, :value) in _lastPresence.entries) {
+      if (value == _Presence.local &&
+          key.hostId == raised.hostId &&
+          key.connectionId == (raised.connectionId ?? key.connectionId) &&
+          key.sessionName == (raised.sessionName ?? key.sessionName)) {
+        final events = _raisedEvents[key] ??= {};
+        for (final event in raised.events) {
+          events[event] = _now();
+        }
+        reports = true;
+      }
+    }
+    if (reports) scheduleSync();
+  }
+
   void _restartHeartbeat() {
     _heartbeat?.cancel();
     _heartbeat = null;
@@ -1436,6 +1487,16 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     // Runs in the background too: a backgrounded app that keeps its
     // connection (Android's background service) tells hosts it raises its own
     // notifications, and stops doing so the moment it is suspended or killed.
+    if (_slowHeartbeat) {
+      _heartbeat = Timer(
+        untilSharedTick(pushPresenceSlowHeartbeatInterval),
+        () {
+          _restartHeartbeat();
+          scheduleSync();
+        },
+      );
+      return;
+    }
     _heartbeat = Timer.periodic(
       pushPresenceHeartbeatInterval,
       (_) => scheduleSync(),
@@ -1765,6 +1826,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     final liveKeys = {for (final link in links) _keyOf(link)};
     _registered.removeWhere((key, _) => !liveKeys.contains(key));
     _lastPresence.removeWhere((key, _) => !liveKeys.contains(key));
+    _raisedEvents.removeWhere((key, _) => !liveKeys.contains(key));
+    _slowHeartbeatLinks.removeWhere((key) => !liveKeys.contains(key));
     final now = _now();
     _unsupported.removeWhere(
       (key, at) =>
@@ -1932,6 +1995,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       await _sendPresence(link, links, secrets, prefs);
     }
+    _syncHeartbeatInterval([
+      for (final MapEntry(:key, :value) in _lastPresence.entries)
+        if (value != _Presence.idle) key,
+    ]);
     if (bookkeepingChanged) await _persistHostBookkeeping();
     if (_pendingUnregister.isEmpty &&
         !state.enabled &&
@@ -2240,9 +2307,14 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         : (localAlerts || localNotices || localBridges.isNotEmpty)
         ? _Presence.local
         : _Presence.idle;
-    if (presence == _Presence.idle && _lastPresence[key] == _Presence.idle) {
+    // Another one may be raised while this report is on its way.
+    final raised = _raisedEvents.remove(key);
+    if (presence == _Presence.idle &&
+        _lastPresence[key] == _Presence.idle &&
+        raised == null) {
       return;
     }
+    var accepted = false;
     try {
       final result = await link.send(<String, Object?>{
         'type': 'push_presence',
@@ -2250,6 +2322,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         'push': {
           'deviceId': secrets.deviceId,
           'foreground': presence == _Presence.viewing,
+          'heartbeatSeconds': pushPresenceSlowHeartbeatLimit.inSeconds,
           if (presence == _Presence.viewing && _viewedChat != null) ...{
             'bridgeId': _viewedChat!.bridgeId,
             'acpSessionRef': _viewedChat!.sessionRef,
@@ -2263,11 +2336,28 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           if (presence == _Presence.local) 'alerts': localAlerts,
           if (presence == _Presence.local) 'notices': localNotices,
           if (presence == _Presence.local) 'bridges': localBridges,
+          // How long ago, so that a retry does not pass for a newer event.
+          if (raised != null)
+            'raised': {
+              for (final MapEntry(key: event, value: at) in raised.entries)
+                event: max(0, _now().difference(at).inMilliseconds),
+            },
         },
       }, lowPriority: true);
-      if (result.ok) _lastPresence[key] = presence;
+      if (!result.ok) return;
+      accepted = true;
+      _lastPresence[key] = presence;
+      if (result.heartbeatSeconds == pushPresenceSlowHeartbeatLimit.inSeconds) {
+        _slowHeartbeatLinks.add(key);
+      } else {
+        _slowHeartbeatLinks.remove(key);
+      }
     } on Object {
       // Presence is advisory; the next heartbeat retries.
+    } finally {
+      if (!accepted && raised != null) {
+        _raisedEvents[key] = {...raised, ...?_raisedEvents[key]};
+      }
     }
   }
 

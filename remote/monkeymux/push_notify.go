@@ -39,7 +39,14 @@ const (
 
 	defaultPushEndpoint = "https://us-central1-monkeyssh.cloudfunctions.net/pushNotify"
 	pushEndpointEnv     = "MONKEYMUX_PUSH_ENDPOINT"
-	pushPresenceTTL     = 45 * time.Second
+	// pushPresenceHeartbeat is how often an app reports its presence unless it
+	// says otherwise. The limits below allow for it; an app that reports less
+	// often, to spare its radio, extends them by the difference, but never so
+	// far that a deferred event expires (pushDeferWindow) before the claim that
+	// deferred it.
+	pushPresenceHeartbeat    = 20 * time.Second
+	pushMaxPresenceHeartbeat = 90 * time.Second
+	pushPresenceTTL          = 45 * time.Second
 	// A background ("local") report lapses after one app heartbeat plus slack:
 	// iOS suspends a backgrounded app within about 30 seconds and Android can
 	// kill it, and a stale claim must not swallow events.
@@ -298,6 +305,13 @@ type pushControlRequest struct {
 	Alerts  bool     `json:"alerts,omitempty"`
 	Notices *bool    `json:"notices,omitempty"`
 	Bridges []string `json:"bridges,omitempty"`
+	// Raised names the events (pushEventName) the app raised a notification for
+	// itself, and how many milliseconds ago. They need no push any more, even
+	// if its claim lapses because the phone went back to sleep.
+	Raised map[string]int64 `json:"raised,omitempty"`
+	// HeartbeatSeconds is how often the app would like to repeat this report.
+	// The acknowledgement names the heartbeat that is actually allowed.
+	HeartbeatSeconds int `json:"heartbeatSeconds,omitempty"`
 	// Kind, Message, and Force are used by push_orchestrator_notify.
 	Kind    string `json:"kind,omitempty"`
 	Message string `json:"message,omitempty"`
@@ -319,6 +333,7 @@ type pushControlResult struct {
 	SkippedAttending  int       `json:"skippedAttending,omitempty"`
 	SkippedPreference int       `json:"skippedPreference,omitempty"`
 	RateLimited       int       `json:"rateLimited,omitempty"`
+	HeartbeatSeconds  int       `json:"heartbeatSeconds,omitempty"`
 }
 
 // pushPresence is what one device last told this server about itself.
@@ -334,6 +349,9 @@ type pushPresence struct {
 	// localBridges are the bridges the backgrounded app raises events for.
 	localBridges map[string]bool
 	reportedAt   time.Time
+	// slack extends how long a report stays valid for an app with a long
+	// heartbeat.
+	slack time.Duration
 	// viewed records when a report last saw the device viewing each window.
 	viewed map[pushViewedTarget]time.Time
 	chat   pushNativeChat
@@ -535,6 +553,8 @@ type pushNotifier struct {
 	// pushAttentionHold.
 	pending  map[pushPendingKey]pushPendingSighting
 	deferred []pushDeferred
+	// raisedByApp records when each device last raised an event itself.
+	raisedByApp map[pushReceipt]time.Time
 	// held are window alerts waiting out pushAlertHold.
 	held []pushHeldAlert
 	// statusSent records, per device and window, the last program status
@@ -574,6 +594,7 @@ func newPushNotifier() *pushNotifier {
 		alerts:        make(chan pushAlertEvent, pushEventQueueSize),
 		closedNotify:  make(chan struct{}, 1),
 		presence:      map[string]*pushPresence{},
+		raisedByApp:   map[pushReceipt]time.Time{},
 		lastSent:      map[pushCoalesceKey]time.Time{},
 		sentTimes:     map[pushBudgetKey][]time.Time{},
 		backoffUntil:  map[pushBudgetKey]time.Time{},
@@ -701,7 +722,11 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 		clientID := strings.TrimSpace(request.ClientID)
 		view := s.pushView([]string{clientID})
 		notifier.recordPresence(deviceID, clientID, push, view)
-		return controlResponse{ID: request.ID, Type: "push_presence_ack", Status: "ok"}
+		response := controlResponse{ID: request.ID, Type: "push_presence_ack", Status: "ok"}
+		if push.HeartbeatSeconds > 0 {
+			response.Push = &pushControlResult{HeartbeatSeconds: int(push.presenceHeartbeat() / time.Second)}
+		}
+		return response
 	case "push_test", "push_test_targeted":
 		if !pushDeviceIDPattern.MatchString(deviceID) {
 			return fail(errPushInvalidDeviceID)
@@ -1065,6 +1090,13 @@ func (s *muxServer) pushView(clientIDs []string) pushServerView {
 	return view
 }
 
+func (r *pushControlRequest) presenceHeartbeat() time.Duration {
+	if r.HeartbeatSeconds <= 0 {
+		return pushPresenceHeartbeat
+	}
+	return min(max(time.Duration(r.HeartbeatSeconds)*time.Second, pushPresenceHeartbeat), pushMaxPresenceHeartbeat)
+}
+
 func (n *pushNotifier) recordPresence(
 	deviceID string,
 	clientID string,
@@ -1126,10 +1158,72 @@ func (n *pushNotifier) recordPresence(
 		}
 	}
 	presence.reportedAt = now
+	presence.slack = report.presenceHeartbeat() - pushPresenceHeartbeat
+	n.recordRaisedLocked(deviceID, report.Raised, now)
+}
+
+// pushReceipt is a device's report that its app raised a notification itself.
+type pushReceipt struct {
+	deviceID, event string
+}
+
+// pushEventName names an event as both the app and the helper know it: by its
+// kind and the window of an alert, or the bridge of a native chat. The JSON-RPC
+// id of a permission or input request follows (requestRaisedLocked).
+func pushEventName(kind string, windowID string, bridgeID string) string {
+	if kind == pushKindAlert {
+		return kind + ":" + windowID
+	}
+	return kind + ":" + bridgeID
+}
+
+// recordRaisedLocked takes in the events a device raised, with how many
+// milliseconds ago it did. The app may spell a request's id differently.
+func (n *pushNotifier) recordRaisedLocked(deviceID string, events map[string]int64, now time.Time) {
+	if len(events) == 0 {
+		return
+	}
+	for receipt, at := range n.raisedByApp {
+		if now.Sub(at) > pushDeferWindow {
+			delete(n.raisedByApp, receipt)
+		}
+	}
+	for event, ago := range events {
+		if parts := strings.SplitN(event, ":", 3); len(parts) == 3 {
+			event = parts[0] + ":" + parts[1] + ":" + acpRequestKey(json.RawMessage(parts[2]))
+		}
+		if len(event) <= 256 && ago <= pushDeferWindow.Milliseconds() && len(n.raisedByApp) < maxPushStatusSent {
+			n.raisedByApp[pushReceipt{deviceID, event}] = now.Add(-time.Duration(max(ago, 0)) * time.Millisecond)
+		}
+	}
+	n.deferred = slices.DeleteFunc(n.deferred, func(event pushDeferred) bool {
+		return n.wasRaisedLocked(event.deviceID, event.kind, event.windowID, event.chat.BridgeID, event.at)
+	})
+}
+
+// pushRaisedWindow is how much later than the app an event may get here: an
+// alert is held first. A repeat within that time would not be pushed either
+// (pushCoalesceWindow).
+func pushRaisedWindow() time.Duration {
+	return pushAlertHold + pushStatusWait
+}
+
+// wasRaisedLocked is whether the device's app itself raised the event that got
+// here at.
+func (n *pushNotifier) wasRaisedLocked(deviceID string, kind string, windowID string, bridgeID string, at time.Time) bool {
+	raised, ok := n.raisedByApp[pushReceipt{deviceID, pushEventName(kind, windowID, bridgeID)}]
+	return ok && at.Sub(raised) <= pushRaisedWindow()
+}
+
+// requestRaisedLocked is whether the device's app itself raised the request of
+// kind that bridgeID knows by requestID.
+func (n *pushNotifier) requestRaisedLocked(deviceID string, kind string, bridgeID string, requestID string) bool {
+	_, raised := n.raisedByApp[pushReceipt{deviceID, pushEventName(kind, "", bridgeID) + ":" + requestID}]
+	return raised && requestID != ""
 }
 
 func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView, now time.Time) bool {
-	return now.Sub(presence.reportedAt) <= pushPresenceTTL && view.attached[presence.clientID]
+	return now.Sub(presence.reportedAt) <= pushPresenceTTL+presence.slack && view.attached[presence.clientID]
 }
 
 // attendingLocked reports whether the device is looking at windowID or did so
@@ -1179,7 +1273,7 @@ func (n *pushNotifier) coveredLocallyLocked(
 ) bool {
 	presence := n.presence[deviceID]
 	if presence == nil || !presence.local ||
-		now.Sub(presence.reportedAt) > pushLocalTTL ||
+		now.Sub(presence.reportedAt) > pushLocalTTL+presence.slack ||
 		!view.attached[presence.clientID] {
 		return false
 	}
@@ -1897,6 +1991,10 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 			(kind == pushKindAlert && notifier.alertRedundantLocked(device, windowID, view, now)) {
 			continue
 		}
+		if notifier.wasRaisedLocked(device.DeviceID, kind, windowID, chat.BridgeID, now) {
+			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
+			continue
+		}
 		wanted := device.wantedAlerts(alerts)
 		if notifier.coveredLocallyLocked(allDevices, device.DeviceID, kind, chat.BridgeID, wanted, view, now) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
@@ -1940,14 +2038,13 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 // (shown in windowID) to every device that has not been sent this generation
 // of it yet. A device that is watching, covered locally, backed off or capped
 // is not marked, so the next poll tries again while the request is pending.
-// bridgeDelivered is the bridge's own delivery record, which outlives this
-// server.
+// info is the bridge's status, whose own delivery record outlives this server.
 func (s *muxServer) raisePushAttention(
 	windowID string,
 	chat pushNativeChat,
 	kind string,
 	generation uint64,
-	bridgeDelivered map[string]uint64,
+	info acpBridgeInfo,
 ) {
 	notifier := s.pushNotifier()
 	devices, allDevices, salt := notifier.store.deliverySnapshot(s.session)
@@ -1968,11 +2065,18 @@ func (s *muxServer) raisePushAttention(
 		return
 	}
 	admitted := make([]admittedDevice, 0, len(devices))
+	var raised []pushAttentionKey
 	for _, device := range pushRecipients(devices, kind, 0, now) {
 		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
-		previous := max(notifier.delivered[key], bridgeDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
+		previous := max(notifier.delivered[key], info.PushDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
 		if previous >= generation {
 			notifier.delivered[key] = previous
+			continue
+		}
+		if notifier.requestRaisedLocked(device.DeviceID, kind, chat.BridgeID, info.OldestPendingIDs[kind]) {
+			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
+			notifier.delivered[key] = generation
+			raised = append(raised, key)
 			continue
 		}
 		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) {
@@ -1991,6 +2095,9 @@ func (s *muxServer) raisePushAttention(
 	}
 	notifier.mu.Unlock()
 
+	for _, key := range raised {
+		_ = pushRecordBridgeDelivered(chat.BridgeID, key.deviceID, kind, generation)
+	}
 	for _, entry := range admitted {
 		job, err := buildPushJob(entry.record, salt, view.session, windowID, chat, view.agents[windowID], view.titles[windowID], kind, 0, false, now)
 		if err != nil {
@@ -2591,10 +2698,10 @@ func (s *muxServer) pollPushBridges() {
 		}
 		pendingPermission, pendingInput := pushPendingRequests(info)
 		if notifier.pendingHeld(target.bridgeID, pushKindPermission, pendingPermission) {
-			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.PermissionSessionRef}, pushKindPermission, pendingPermission, info.PushDelivered)
+			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.PermissionSessionRef}, pushKindPermission, pendingPermission, info)
 		}
 		if notifier.pendingHeld(target.bridgeID, pushKindInput, pendingInput) {
-			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.InputSessionRef}, pushKindInput, pendingInput, info.PushDelivered)
+			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.InputSessionRef}, pushKindInput, pendingInput, info)
 		}
 	}
 	notifier.mu.Lock()

@@ -2950,9 +2950,10 @@ void registerTmuxWindowNavigatorTests() {
                 if (listCall == 1) {
                   return [first, second];
                 }
-                if (listCall == 2) {
+                if (listCall == 2 || listCall == 4) {
                   return [first, second];
                 }
+                if (listCall == 5) return [first];
                 return [
                   first.copyWith(isActive: false),
                   second.copyWith(isActive: true),
@@ -3012,6 +3013,21 @@ void registerTmuxWindowNavigatorTests() {
           events.add(const TmuxWindowReloadEvent());
           await tester.pumpAndSettle();
           expect(activeChanges, [false, true]);
+
+          // The heartbeat of a silent control channel reports a change only
+          // when the list shows one, so an idle session costs no theme work.
+          events.add(const TmuxWindowReloadEvent());
+          await tester.pumpAndSettle();
+          activeChanges.clear();
+          events.add(const TmuxWindowReloadEvent(isRoutineCheck: true));
+          await tester.pumpAndSettle();
+          expect(listCall, 5);
+          expect(activeChanges, [false]);
+          listCall = 4;
+          activeChanges.clear();
+          events.add(const TmuxWindowReloadEvent(isRoutineCheck: true));
+          await tester.pumpAndSettle();
+          expect(activeChanges, isEmpty);
 
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pumpAndSettle();
@@ -3146,6 +3162,49 @@ void registerTmuxWindowNavigatorTests() {
             shown.id,
             buildWindowNotificationId(session.hostId, 'main', '@2'),
           );
+        });
+
+        testWidgets('a collapsed bar redraws only for titles it shows', (
+          tester,
+        ) async {
+          TmuxWindow window(int index, String title, {int? epoch}) =>
+              TmuxWindow(
+                index: index,
+                id: '@$index',
+                name: 'vim',
+                currentCommand: 'vim',
+                isActive: index == 0,
+                paneTitle: title,
+                lastActivityEpochSeconds: epoch,
+              );
+          await pumpBar(
+            tester,
+            initiallyExpanded: false,
+            initialWindows: [window(0, 'here'), window(1, 'one')],
+          );
+          final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+          Future<void> update(List<TmuxWindow> windows) async {
+            events.add(TmuxWindowListEvent(windows));
+            await tester.pumpAndSettle();
+          }
+
+          final drawn = tester.widget(handle);
+          expect(find.textContaining('here'), findsOneWidget);
+
+          await update([window(0, 'here'), window(1, 'two', epoch: 90)]);
+          expect(tester.widget(handle), same(drawn));
+
+          await update([window(0, 'there'), window(1, 'two', epoch: 90)]);
+          expect(find.textContaining('there'), findsOneWidget);
+
+          await update([window(0, 'there'), window(1, 'three', epoch: 91)]);
+          when(() => tmuxService.listWindows(session, 'main'))
+              .thenAnswer((_) => Completer<List<TmuxWindow>>().future);
+          await tester.tap(handle);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('three'), findsOneWidget);
+          await update([window(0, 'there'), window(1, 'four', epoch: 92)]);
+          expect(find.textContaining('four'), findsOneWidget);
         });
 
         testWidgets(

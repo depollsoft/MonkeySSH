@@ -1012,10 +1012,12 @@ void main() {
       await tester.tap(_barAction('Download'));
       for (var i = 0; i < 200; i++) {
         await tester.pump();
-        if (find
-            .text('Could not save the downloaded files. Try again.')
-            .evaluate()
-            .isNotEmpty) {
+        // The message shows before the staged files are gone.
+        if (temp.listSync().isEmpty &&
+            find
+                .text('Could not save the downloaded files. Try again.')
+                .evaluate()
+                .isNotEmpty) {
           break;
         }
         await Future<void>.delayed(const Duration(milliseconds: 10));

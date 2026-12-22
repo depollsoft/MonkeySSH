@@ -1,18 +1,24 @@
 package xyz.depollsoft.monkeyssh
 
+import android.app.AlarmManager
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.TrafficStats
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.BigTextStyle
@@ -20,8 +26,15 @@ import androidx.core.content.ContextCompat
 import java.util.concurrent.Executors
 
 /**
- * Shows a persistent notification and holds a wake lock while an SSH session
- * is active while the app is backgrounded.
+ * Shows a persistent notification and keeps connections alive while an SSH
+ * session is active while the app is backgrounded.
+ *
+ * The phone may sleep in between. Data from a host wakes it, and an alarm
+ * wakes it every few minutes to check the connections, which also keeps
+ * routers from forgetting them. A wake lock is held only for those checks and
+ * while a file transfer is moving: one held throughout would keep the
+ * processor from sleeping for hours.
+ *
  * startForeground must be the first thing onStartCommand does, even for stop
  * intents or revoked notification permission. Optional work follows promotion.
  */
@@ -43,6 +56,22 @@ class SshConnectionService : Service() {
         private const val ACTION_RESHOW_NOTIFICATION =
             "xyz.depollsoft.monkeyssh.action.RESHOW_NOTIFICATION"
         private const val ACTION_STOP = "xyz.depollsoft.monkeyssh.action.STOP"
+        private const val ACTION_CHECK_CONNECTIONS =
+            "xyz.depollsoft.monkeyssh.action.CHECK_CONNECTIONS"
+
+        // Android may deliver the alarm up to 75% later, and about every nine
+        // minutes in Doze.
+        private const val CONNECTION_CHECK_INTERVAL_MS = 4 * 60 * 1000L
+
+        // Room for the three ten-second probes it takes to give up a
+        // connection. An answer ends the check within a round trip.
+        private const val CONNECTION_CHECK_TIMEOUT_MS = 35 * 1000L
+        private const val WAKE_LOCK_TIMEOUT_MS = 45 * 1000L
+
+        // More than TRANSFER_MIN_BYTES within a window is a file transfer or
+        // similar; a busy terminal stays well below.
+        private const val TRANSFER_WINDOW_MS = 15 * 1000L
+        private const val TRANSFER_MIN_BYTES = 256 * 1024L
 
         private var latestStatus: ConnectionStatus? = null
         private var isAppForeground = true
@@ -167,8 +196,22 @@ class SshConnectionService : Service() {
         }
     }
 
+    private val startedAt = SystemClock.elapsedRealtime()
     private var isPresenting = false
-    private var wakeLock: PowerManager.WakeLock? = null
+    private var isKeepingAlive = false
+    private var isCheckingConnections = false
+    private var transferWindowStartBytes: Long? = null
+    private var lastCheckBytes = 0L
+    private val wakeLock by lazy {
+        (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "monkeyssh:ssh_background")
+            .apply { setReferenceCounted(false) }
+    }
+    private val connectionCheckReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = checkConnections()
+    }
+    private val connectionCheckTimeout = Runnable { finishConnectionCheck() }
+    private val transferWindowEnd = Runnable { endTransferWindow() }
 
     private lateinit var startupNotification: Notification
     private var lastPresentedStatus: ConnectionStatus? = null
@@ -315,15 +358,115 @@ class SshConnectionService : Service() {
             }
         }
 
-        // Acquire a partial wake lock to keep the CPU running for SSH keepalives.
-        if (wakeLock?.isHeld != true) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock =
-                pm
-                    .newWakeLock(
-                        PowerManager.PARTIAL_WAKE_LOCK,
-                        "monkeyssh:ssh_background",
-                    ).apply { acquire(24 * 60 * 60 * 1000L) }
+        startKeepingAlive()
+    }
+
+    private fun startKeepingAlive() {
+        if (isKeepingAlive) return
+        isKeepingAlive = true
+        ContextCompat.registerReceiver(
+            this,
+            connectionCheckReceiver,
+            IntentFilter(ACTION_CHECK_CONNECTIONS),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        scheduleConnectionCheck()
+        // A transfer may have been running when the user left the app.
+        lastCheckBytes = transferredBytes()
+        beginTransferWindow()
+    }
+
+    private fun stopKeepingAlive() {
+        if (isKeepingAlive) {
+            isKeepingAlive = false
+            unregisterReceiver(connectionCheckReceiver)
+            getSystemService(AlarmManager::class.java).cancel(connectionCheckIntent())
+        }
+        mainHandler.removeCallbacks(connectionCheckTimeout)
+        mainHandler.removeCallbacks(transferWindowEnd)
+        isCheckingConnections = false
+        transferWindowStartBytes = null
+        releaseWakeLockIfIdle()
+    }
+
+    // The receiver only exists while the service runs, so a late alarm cannot
+    // start the app.
+    private fun connectionCheckIntent(): PendingIntent = PendingIntent.getBroadcast(
+        this,
+        2,
+        Intent(ACTION_CHECK_CONNECTIONS).setPackage(packageName),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun scheduleConnectionCheck() {
+        getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + CONNECTION_CHECK_INTERVAL_MS,
+            connectionCheckIntent(),
+        )
+    }
+
+    private fun checkConnections() {
+        if (!isKeepingAlive) return
+        // The handler's clock stands still while the phone sleeps.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+            SystemClock.elapsedRealtime() - startedAt >= DATA_SYNC_STOP_DELAY_MS
+        ) {
+            stopBeforeTimeout.run()
+            return
+        }
+        scheduleConnectionCheck()
+        isCheckingConnections = true
+        holdWakeLock()
+        mainHandler.removeCallbacks(connectionCheckTimeout)
+        mainHandler.postDelayed(connectionCheckTimeout, CONNECTION_CHECK_TIMEOUT_MS)
+        SshServiceChannelHandler.checkConnections { finishConnectionCheck() }
+        // A transfer may also start or resume while the phone sleeps.
+        val bytes = transferredBytes()
+        val windows = CONNECTION_CHECK_INTERVAL_MS / TRANSFER_WINDOW_MS
+        if (transferWindowStartBytes == null &&
+            bytes - lastCheckBytes >= TRANSFER_MIN_BYTES * windows
+        ) {
+            beginTransferWindow()
+        }
+        lastCheckBytes = bytes
+    }
+
+    private fun finishConnectionCheck() {
+        mainHandler.removeCallbacks(connectionCheckTimeout)
+        isCheckingConnections = false
+        releaseWakeLockIfIdle()
+    }
+
+    /** Watches the traffic of one window; a transfer extends the wake lock. */
+    private fun beginTransferWindow() {
+        transferWindowStartBytes = transferredBytes()
+        holdWakeLock()
+        mainHandler.removeCallbacks(transferWindowEnd)
+        mainHandler.postDelayed(transferWindowEnd, TRANSFER_WINDOW_MS)
+    }
+
+    private fun endTransferWindow() {
+        val start = transferWindowStartBytes ?: return
+        transferWindowStartBytes = null
+        if (transferredBytes() - start >= TRANSFER_MIN_BYTES) {
+            beginTransferWindow()
+        } else {
+            releaseWakeLockIfIdle()
+        }
+    }
+
+    private fun transferredBytes(): Long {
+        val uid = Process.myUid()
+        return TrafficStats.getUidRxBytes(uid) + TrafficStats.getUidTxBytes(uid)
+    }
+
+    // The timeout only guards against a missed release.
+    private fun holdWakeLock() = wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
+
+    private fun releaseWakeLockIfIdle() {
+        if (!isCheckingConnections && transferWindowStartBytes == null && wakeLock.isHeld) {
+            wakeLock.release()
         }
     }
 
@@ -395,11 +538,7 @@ class SshConnectionService : Service() {
         }
         lastPresentedStatus = null
         presentationGeneration++
-
-        if (wakeLock?.isHeld == true) {
-            wakeLock?.release()
-        }
-        wakeLock = null
+        stopKeepingAlive()
     }
 
     private fun createNotificationChannel() {

@@ -260,6 +260,52 @@ Never log secrets or user content. Do not log hostnames, usernames, passwords, p
 
 For tmux control-mode logging, log the control marker category (for example `subscription_changed` or `window_add`) and counts/timing only. Do not log the full control-mode line because it can include pane titles, window names, paths, and command output.
 
+## Battery use
+
+Whatever is on screen stays as live and moves as smoothly for someone who only
+watches an agent work as for someone typing. Never slow visible output, status or
+motion to save power, however long ago the last touch was. Save only on work that
+nobody can see: covered screens, hidden terminals, the app in the background, and
+packets that change nothing on screen.
+
+`UserEngagementMonitor` (`lib/domain/services/user_engagement.dart`) says whether
+the user is `interacting` (touched in the last 3 to 6 seconds), `watching` or
+`away` (off screen).
+
+- Poll with `EngagementTimer`, not `Timer.periodic`. It keeps its interval while
+  the app is on screen, stops off screen unless given an `away` interval, and
+  ticks at moments shared with other timers, so that one radio wakeup serves them
+  all. Pass `untouched` only for a result that cannot be seen before the next
+  touch, such as the clipboard; the first touch catches up.
+- Work for a preview of a connection (`SshSession.previewed`,
+  `activeSessionsProvider` previews) runs only while a preview is on screen.
+  `previewedConnectionsProvider` counts them; a widget that shows one watches
+  `connectionPreviewProvider`. In the same way, put a list of MonkeyMux windows in
+  a `WindowTitleViewer`: the titles of windows other than the active one, which
+  agents animate, are only sent while such a list is on screen.
+- Motion that lasts as long as some work does must not make its surroundings
+  repaint or rebuild: put it in a `RepaintBoundary`. A blinking cursor uses
+  `CursorBlock`, which shares one timer through `AmbientClock` and draws only
+  when it changes. Stop motion behind a covering route or a folded section.
+- Something that changes many times a second, such as a reply that streams in or
+  an animated terminal title, must rebuild only its own part of the screen. Flutter
+  skips a widget that is the same instance as before: `WidgetMemo` returns it while
+  its inputs are equal, and `AcpMarkdownBody` keeps the finished paragraphs of a
+  growing reply. A title change does not raise `SshSession.metadataRevision`.
+- MonkeyMux batches output that nobody can see (`output-pace-v1`: `paceMs`,
+  `away` and `titlesHidden` in `client_visibility`, and `acp_stream_pace`; `attach_pace.go`,
+  `paced_screen.go`, `acp_stream_pace.go`). A visible terminal or chat has no
+  pace. Terminal queries, bells, notifications, replies and permission requests
+  are never held back. New output that a user or program waits for must keep
+  skipping the wait.
+- Text typed on the system keyboard does not reach the monitor by itself: a
+  text field calls `recordInteraction()`.
+- On Android a backgrounded connection holds a wake lock only while a transfer
+  moves and for the connection check every few minutes. Never hold one for as
+  long as a connection lasts.
+
+Tests stay at `interacting` unless they start the monitor or set its `level`.
+
 ## Firebase telemetry
 
 Firebase Analytics and Crashlytics are opt-in and gated by the `FLUTTY_FIREBASE_ENABLED` compile flag. Native Firebase config files are not committed; CI injects the flavor-specific files from secrets.

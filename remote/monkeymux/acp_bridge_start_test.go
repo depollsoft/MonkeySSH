@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"runtime"
 	"testing"
 	"time"
@@ -17,7 +18,7 @@ func setupAcpStartTest(t *testing.T) string {
 	t.Cleanup(func() { beforeAcpBridgeLifetimeRename = originalRename })
 	if runtime.GOOS == "windows" {
 		// An absolute temp path can exceed the Unix socket path limit.
-		t.Chdir(t.TempDir())
+		t.Chdir(patientTempDir(t))
 		t.Setenv("XDG_RUNTIME_DIR", ".")
 		t.Setenv("ComSpec", "cmd.exe")
 		t.Setenv("MONKEYMUX_SHELL", "cmd.exe")
@@ -26,6 +27,32 @@ func setupAcpStartTest(t *testing.T) string {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	t.Setenv("SHELL", "/bin/sh")
 	return "cat"
+}
+
+// patientTempDir is t.TempDir for a test whose child processes start in it.
+// Windows ends a closed window's console host in the background, and it keeps
+// that directory until then. t.TempDir gives up on it after a second or two.
+func patientTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "mmx-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		started := time.Now()
+		for {
+			err := os.RemoveAll(dir)
+			if err == nil {
+				return
+			}
+			if time.Since(started) > 20*time.Second {
+				t.Errorf("a process this test started still runs: %v", err)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	return dir
 }
 
 // Simulate a cold host taking longer to publish the bridge's lifetime file

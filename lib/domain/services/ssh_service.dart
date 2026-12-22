@@ -65,6 +65,7 @@ import 'terminal_iterm2_image.dart';
 import 'terminal_notification.dart';
 import 'terminal_osc_color_overrides.dart';
 import 'terminal_preview_graphics.dart';
+import 'user_engagement.dart';
 import 'wifi_network_service.dart';
 import 'windows_remote_powershell.dart';
 
@@ -1279,7 +1280,9 @@ class SshConnectionConfig {
   /// when forwarding is off. Never set on a jump host.
   final SshAgentForwarding? agentForwarding;
 
-  /// Keep-alive interval.
+  /// How long a silent connection waits before it is probed, twice as long
+  /// while the app is off screen. Each probe wakes the radio for several
+  /// seconds.
   final Duration keepAliveInterval;
 
   /// Connection timeout.
@@ -3521,6 +3524,12 @@ class SshService {
     onUserInfoRequest: onUserInfoRequest,
     identities: identities,
     keepAliveInterval: keepAliveInterval,
+    currentKeepAliveInterval: keepAliveInterval == null
+        ? null
+        : () =>
+              UserEngagementMonitor.instance.level.value == UserEngagement.away
+              ? keepAliveInterval * 2
+              : keepAliveInterval,
     pipelineChannelRequests: true,
   );
 
@@ -3542,12 +3551,14 @@ class SshService {
     return _KeepAliveSSHSocket(socket);
   }
 
-  /// Enables aggressive TCP keepalive so the OS sends probes every 15s
-  /// instead of the default ~2 hours, keeping the socket alive while
-  /// the app is briefly backgrounded.
+  /// Enables TCP keepalive so the OS probes a silent socket after two minutes
+  /// instead of the default ~2 hours, keeping it alive while the app cannot
+  /// run. While it can, SSH keepalives run more often and these stay quiet:
+  /// two sets of probes would only wake the radio twice.
   static void _enableTcpKeepAlive(Socket socket) {
     const ipprotoTcp = 6;
-    const keepAliveSeconds = 15;
+    const keepAliveIdleSeconds = 120;
+    const keepAliveRetrySeconds = 15;
 
     if (Platform.isIOS || Platform.isMacOS) {
       socket
@@ -3555,11 +3566,11 @@ class SshService {
         ..setRawOption(RawSocketOption.fromBool(0xFFFF, 0x0008, true))
         // TCP_KEEPALIVE (idle time before first probe)
         ..setRawOption(
-          RawSocketOption.fromInt(ipprotoTcp, 0x10, keepAliveSeconds),
+          RawSocketOption.fromInt(ipprotoTcp, 0x10, keepAliveIdleSeconds),
         )
         // TCP_KEEPINTVL (interval between probes)
         ..setRawOption(
-          RawSocketOption.fromInt(ipprotoTcp, 0x101, keepAliveSeconds),
+          RawSocketOption.fromInt(ipprotoTcp, 0x101, keepAliveRetrySeconds),
         )
         // TCP_KEEPCNT (number of failed probes before giving up)
         ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 0x102, 3));
@@ -3568,9 +3579,13 @@ class SshService {
         // SO_KEEPALIVE
         ..setRawOption(RawSocketOption.fromBool(1, 9, true))
         // TCP_KEEPIDLE
-        ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 4, keepAliveSeconds))
+        ..setRawOption(
+          RawSocketOption.fromInt(ipprotoTcp, 4, keepAliveIdleSeconds),
+        )
         // TCP_KEEPINTVL
-        ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 5, keepAliveSeconds))
+        ..setRawOption(
+          RawSocketOption.fromInt(ipprotoTcp, 5, keepAliveRetrySeconds),
+        )
         // TCP_KEEPCNT
         ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 6, 3));
     } else if (Platform.isWindows) {
@@ -3578,10 +3593,12 @@ class SshService {
         // SOL_SOCKET / SO_KEEPALIVE
         ..setRawOption(RawSocketOption.fromBool(0xFFFF, 0x0008, true))
         // TCP_KEEPIDLE (Windows 10 1709+)
-        ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 3, keepAliveSeconds))
+        ..setRawOption(
+          RawSocketOption.fromInt(ipprotoTcp, 3, keepAliveIdleSeconds),
+        )
         // TCP_KEEPINTVL
         ..setRawOption(
-          RawSocketOption.fromInt(ipprotoTcp, 17, keepAliveSeconds),
+          RawSocketOption.fromInt(ipprotoTcp, 17, keepAliveRetrySeconds),
         )
         // TCP_KEEPCNT
         ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 16, 3));
@@ -4408,7 +4425,6 @@ class SshSession {
            monkeyMuxClientId ?? _createMonkeyMuxClientId(connectionId),
        createdAt = DateTime.now();
 
-  static const _previewRefreshInterval = Duration(milliseconds: 150);
   static const _shellIoDiagnosticsInterval = Duration(seconds: 1);
   static const _defaultPortForwardStartTimeout = Duration(seconds: 10);
   static const _automaticPortDiscoveryTimeout = Duration(seconds: 8);
@@ -4505,10 +4521,45 @@ class SshSession {
   String? activeNativeAcpDisplayTitle;
 
   /// Bounded in-memory conversation preview for the focused native session.
-  String? activeNativeAcpPreview;
+  String? get activeNativeAcpPreview {
+    _buildPendingNativeAcpPreview();
+    return _activeNativeAcpPreview;
+  }
+
+  String? _activeNativeAcpPreview;
+  set activeNativeAcpPreview(String? preview) {
+    _buildPendingNativeAcpPreview();
+    _activeNativeAcpPreview = preview;
+  }
 
   /// Role-aware live preview for the focused native session.
-  AcpNativePreviewSnapshot? activeNativeAcpPreviewSnapshot;
+  AcpNativePreviewSnapshot? get activeNativeAcpPreviewSnapshot {
+    _buildPendingNativeAcpPreview();
+    return _activeNativeAcpPreviewSnapshot;
+  }
+
+  AcpNativePreviewSnapshot? _activeNativeAcpPreviewSnapshot;
+  set activeNativeAcpPreviewSnapshot(AcpNativePreviewSnapshot? snapshot) {
+    _buildPendingNativeAcpPreview();
+    _activeNativeAcpPreviewSnapshot = snapshot;
+  }
+
+  AcpPreviewBuilder? _pendingNativeAcpPreview;
+
+  // Building one walks the transcript, which streams many times a second, so
+  // it waits until somebody reads it.
+  void _buildPendingNativeAcpPreview() {
+    final build = _pendingNativeAcpPreview;
+    if (build == null) return;
+    _pendingNativeAcpPreview = null;
+    final (:text, :snapshot) = build();
+    _activeNativeAcpPreview = text;
+    _activeNativeAcpPreviewSnapshot = snapshot;
+  }
+
+  /// Whether a preview of this session is on screen, such as its card on Home
+  /// ([previewedConnectionsProvider]). Previews are kept up to date only then.
+  final previewed = ValueNotifier(false);
 
   /// The terminal multiplexer backend currently attached in this session.
   ///
@@ -4583,7 +4634,12 @@ class SshSession {
   /// something in the terminal's place. Kept with the session, so a
   /// multiplexer it attaches to later, or over a new control connection,
   /// learns it.
-  bool terminalViewHidden = false;
+  bool get terminalViewHidden => _terminalViewHidden;
+  bool _terminalViewHidden = false;
+  set terminalViewHidden(bool hidden) {
+    _terminalViewHidden = hidden;
+    if (!hidden) _runtime.showPacedOutput();
+  }
 
   /// Blocks OSC 52, kitty clipboard and polling while a terminal target is
   /// unverified, even if a settings update reaches this session meanwhile.
@@ -4947,7 +5003,7 @@ class SshSession {
 
   /// Whether this session has started closing and should not be reused.
   bool get isClosing => _isClosing;
-  Timer? _automaticPortForwardTimer;
+  EngagementTimer? _automaticPortForwardTimer;
   SSHSession? _automaticPortForwardWatcherSession;
   // Cancelled in _stopAutomaticPortForwardWatcher().
   // ignore: cancel_subscriptions
@@ -5298,7 +5354,7 @@ class SshSession {
         'hasTitle': sanitizedTitle != null,
       },
     );
-    _notifyMetadataChanged();
+    _notifyMetadataChanged(titleOnly: true);
   }
 
   void _handleIconNameChange(String iconName) {
@@ -5315,7 +5371,7 @@ class SshSession {
         'hasIcon': sanitizedIconName != null,
       },
     );
-    _notifyMetadataChanged();
+    _notifyMetadataChanged(titleOnly: true);
   }
 
   /// The MonkeyMux window whose replay each terminal last received
@@ -5903,7 +5959,13 @@ class SshSession {
     }
   }
 
-  void _notifyMetadataChanged() {
+  /// Counts the metadata changes other than those of the program's title and
+  /// icon name, which an agent may animate many times a second.
+  int get metadataRevision => _metadataRevision;
+  int _metadataRevision = 0;
+
+  void _notifyMetadataChanged({bool titleOnly = false}) {
+    if (!titleOnly) _metadataRevision++;
     for (final listener in _metadataListeners.toList(growable: false)) {
       listener();
     }
@@ -6172,9 +6234,11 @@ class SshSession {
         generation != _automaticPortForwardGeneration) {
       return;
     }
-    _automaticPortForwardTimer = Timer.periodic(
-      automaticPortForwardDiscoveryInterval,
-      (_) => unawaited(refreshAutomaticPortForwards()),
+    // Goes on off screen: the app that uses a forwarded port may be another.
+    _automaticPortForwardTimer = EngagementTimer(
+      interval: automaticPortForwardDiscoveryInterval,
+      away: automaticPortForwardDiscoveryInterval * 6,
+      onTick: () => unawaited(refreshAutomaticPortForwards()),
     );
   }
 
@@ -8213,6 +8277,37 @@ final terminalNotificationViewedHandlerProvider =
               .handleTerminalNotificationViewed(payload),
     );
 
+/// Counts the widgets on screen that show something about a connection, so that
+/// it is only kept up to date while somebody can see it.
+class ConnectionViewers extends ChangeNotifier {
+  final _viewers = <int, int>{};
+
+  /// Whether a widget that shows [connectionId] is on screen.
+  bool contains(int connectionId) => _viewers.containsKey(connectionId);
+
+  /// Counts one more widget until the returned callback runs.
+  VoidCallback add(int connectionId) {
+    _viewers.update(connectionId, (n) => n + 1, ifAbsent: () => 1);
+    notifyListeners();
+    var counted = true;
+    return () {
+      if (!counted) return;
+      counted = false;
+      final remaining = _viewers.remove(connectionId)! - 1;
+      if (remaining > 0) _viewers[connectionId] = remaining;
+      notifyListeners();
+    };
+  }
+}
+
+/// The previews on screen, such as the cards on Home.
+final previewedConnectionsProvider = Provider((_) => ConnectionViewers());
+
+/// The lists on screen that show the titles of a workspace's windows, such as
+/// the open window bar. Agents animate their titles, so MonkeyMux sends those
+/// of windows other than the active one only while a list shows them.
+final windowTitleViewersProvider = Provider((_) => ConnectionViewers());
+
 /// Provider for tracking active SSH sessions.
 final activeSessionsProvider =
     NotifierProvider<ActiveSessionsNotifier, Map<int, SshConnectionState>>(
@@ -8379,6 +8474,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Set<int> _automaticForwardHeldHostIds = {};
   final Map<int, _ForwardingHold> _forwardingHolds = {};
   Timer? _previewStateRefreshTimer;
+  late ConnectionViewers _previewedConnections;
   Future<void>? _resumeLivenessProbeFuture;
   final Map<int, ({int hostId, Future<void> future})>
   _resumeLivenessProbesByConnection = {};
@@ -8387,6 +8483,13 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   @override
   Map<int, SshConnectionState> build() {
     _sshService = ref.watch(sshServiceProvider);
+    final previewed = ref.watch(previewedConnectionsProvider)
+      ..addListener(_onPreviewedConnectionsChanged);
+    _previewedConnections = previewed;
+    ref.onDispose(
+      () => previewed.removeListener(_onPreviewedConnectionsChanged),
+    );
+    ref.onDispose(BackgroundSshService.setConnectionCheck(_checkConnections));
     ref.onDispose(() {
       _previewStateRefreshTimer?.cancel();
       _previewStateRefreshTimer = null;
@@ -8429,6 +8532,12 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     _connectionCancellationTokens.clear();
     return {};
   }
+
+  Future<void> _checkConnections() => Future.wait([
+    for (final session in _sshService.sessions.values)
+      if (!session._isClosing && !isAppReviewDemoSession(session))
+        session.client.checkConnectionNow(thorough: true),
+  ]);
 
   /// Connect to a host.
   ///
@@ -9463,6 +9572,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     session
       ..removePreviewListener(_schedulePreviewStateRefresh)
       ..addPreviewListener(_schedulePreviewStateRefresh);
+    _syncPreviewed(session);
     unawaited(_disconnectSubscriptions.remove(session.connectionId)?.cancel());
     unawaited(
       _connectionHealthFailureSubscriptions
@@ -9770,6 +9880,22 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     );
     _terminalNotificationQueues.remove(connectionId)?.pending.clear();
     unawaited(_portForwardChangeSubscriptions.remove(connectionId)?.cancel());
+  }
+
+  void _onPreviewedConnectionsChanged() =>
+      _sshService.allSessions.toList().forEach(_syncPreviewed);
+
+  void _syncPreviewed(SshSession session) {
+    final previewed = _previewedConnections.contains(session.connectionId);
+    if (session.previewed.value == previewed) return;
+    session.previewed.value = previewed;
+    if (!previewed) return;
+    session._runtime._refreshTerminalPreview();
+    // The card is being built, so what changed out of sight shows in the next
+    // frame.
+    scheduleMicrotask(() {
+      if (ref.mounted) state = {...state};
+    });
   }
 
   void _schedulePreviewStateRefresh() {
@@ -10188,6 +10314,23 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       ..activeMuxWindowId = nextWindowId
       ..activeMuxWindowTitle = nextWindowTitle
       ..activeMuxWindowSubtitle = nextWindowSubtitle;
+  }
+
+  /// Takes the previews of the focused native ACP session, to be built when
+  /// somebody looks. Returns false while a card shows them, which needs them
+  /// now ([updateSessionNativeAcpPreview]).
+  bool deferSessionNativeAcpPreview(
+    int connectionId,
+    AcpPreviewBuilder preview,
+  ) {
+    final session = getSession(connectionId);
+    if (session == null ||
+        session.activeNativeAcpSessionKey == null ||
+        session.previewed.value) {
+      return false;
+    }
+    session._pendingNativeAcpPreview = preview;
+    return true;
   }
 
   /// Updates the bounded preview for the focused native ACP session.

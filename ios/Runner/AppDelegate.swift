@@ -41,6 +41,7 @@ import UserNotifications
   /// Background task identifier used to request a brief grace period
   /// before iOS suspends the app after entering the background.
   private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+  private var sshConnectionCount = 0
 
   override func application(
     _ application: UIApplication,
@@ -484,6 +485,7 @@ import UserNotifications
         connectionCount,
         connectedCount
       )
+      setSshConnectionCount(connectionCount)
       if #available(iOS 16.1, *) {
         ConnectionStatusLiveActivityManager.shared.updateStatus(
           connectionCount: connectionCount,
@@ -515,6 +517,7 @@ import UserNotifications
       result(nil)
     case "stopService":
       NSLog("Received SSH background stop request.")
+      setSshConnectionCount(0)
       if #available(iOS 16.1, *) {
         ConnectionStatusLiveActivityManager.shared.stop()
       }
@@ -720,13 +723,26 @@ extension AppDelegate: FlutterSceneLifeCycleDelegate {
     // Request a brief amount of extra execution time so the Dart isolate can
     // flush any in-flight SSH keepalive traffic before iOS suspends the app.
     // The Live Activity remains a status surface only; it does not extend
-    // background execution beyond this short grace period.
-    let application = UIApplication.shared
-    backgroundTaskId = application.beginBackgroundTask(withName: "SSHKeepAlive") {
+    // background execution beyond this short grace period. Without a
+    // connection there is nothing to flush, and iOS may suspend at once.
+    guard sshConnectionCount > 0, backgroundTaskId == .invalid else { return }
+    backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "SSHKeepAlive") {
       // Expiration handler — clean up when time runs out.
-      application.endBackgroundTask(self.backgroundTaskId)
-      self.backgroundTaskId = .invalid
+      self.endSshBackgroundTask()
     }
+  }
+
+  private func setSshConnectionCount(_ count: Int) {
+    sshConnectionCount = count
+    if count == 0 {
+      endSshBackgroundTask()
+    }
+  }
+
+  private func endSshBackgroundTask() {
+    guard backgroundTaskId != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(backgroundTaskId)
+    backgroundTaskId = .invalid
   }
 
   func sceneWillEnterForeground(_ scene: UIScene) {
@@ -738,10 +754,7 @@ extension AppDelegate: FlutterSceneLifeCycleDelegate {
     }
 
     // End the background task when returning to the foreground.
-    if backgroundTaskId != .invalid {
-      UIApplication.shared.endBackgroundTask(backgroundTaskId)
-      backgroundTaskId = .invalid
-    }
+    endSshBackgroundTask()
   }
 
   private func handleTransferFiles(_ urlContexts: Set<UIOpenURLContext>) -> Bool {

@@ -313,6 +313,13 @@ void registerDomainServicesSshTransportPerfTests() {
     });
 
     group('SSHKeepAlive bounded timeout', () {
+      void followClockOf(FakeAsync async) {
+        final clock = async.getClock(DateTime.utc(2026));
+        SSHKeepAlive.now = clock.now;
+      }
+
+      tearDown(() => SSHKeepAlive.now = DateTime.now);
+
       test(
         'fires onTimeout after maxMissed consecutive unanswered pings',
         () async {
@@ -342,6 +349,178 @@ void registerDomainServicesSshTransportPerfTests() {
           expect(pingCalls, 1);
         },
       );
+
+      test('probes seldom, and closer together after a missed reply', () {
+        fakeAsync((async) {
+          followClockOf(async);
+          final probes = <Duration>[];
+          var answering = true;
+          var timedOut = false;
+          final keepAlive = SSHKeepAlive(
+            ping: () {
+              probes.add(async.elapsed);
+              return answering
+                  ? Future<void>.value()
+                  : Future<void>.delayed(const Duration(seconds: 12));
+            },
+            interval: const Duration(minutes: 1),
+            retryInterval: const Duration(seconds: 10),
+            timeout: const Duration(seconds: 10),
+            onTimeout: (_, _) => timedOut = true,
+          )..start();
+          async.elapse(const Duration(minutes: 2));
+          expect(probes, const [Duration(minutes: 1), Duration(minutes: 2)]);
+
+          answering = false;
+          async.elapse(const Duration(minutes: 2));
+          expect(timedOut, isTrue);
+          expect(probes.length, greaterThan(3));
+          expect(probes.last, lessThan(const Duration(minutes: 4)));
+          keepAlive.stop();
+        });
+      });
+
+      test('a thorough check probes until the answer or the end is known', () {
+        fakeAsync((async) {
+          var probes = 0;
+          var inbound = 0;
+          var answers = false;
+          var timedOut = false;
+          var checked = false;
+          final keepAlive = SSHKeepAlive(
+            ping: () async {
+              probes++;
+              if (!answers) await Completer<void>().future;
+            },
+            interval: const Duration(minutes: 1),
+            retryInterval: const Duration(seconds: 10),
+            timeout: const Duration(seconds: 10),
+            readInboundPacketCount: () => inbound,
+            onTimeout: (_, _) => timedOut = true,
+          )..start();
+
+          // A router needs the probe even though data came in.
+          answers = true;
+          inbound++;
+          unawaited(
+            keepAlive.checkNow(thorough: true).then((_) => checked = true),
+          );
+          async.flushMicrotasks();
+          expect((probes, checked), (1, true));
+
+          // Its own retries would stop with a phone that sleeps again.
+          answers = false;
+          checked = false;
+          unawaited(
+            keepAlive.checkNow(thorough: true).then((_) => checked = true),
+          );
+          async.elapse(const Duration(seconds: 29));
+          expect((checked, timedOut), (false, false));
+          async.elapse(const Duration(seconds: 1));
+          expect((checked, timedOut), (true, true));
+          expect(async.pendingTimers, isEmpty);
+        });
+      });
+
+      test('checkNow waits for a probe already on its way', () {
+        fakeAsync((async) {
+          final answer = Completer<void>();
+          var checked = false;
+          final keepAlive = SSHKeepAlive(
+            ping: () => answer.future,
+            interval: const Duration(minutes: 1),
+          )..start();
+          async.elapse(const Duration(minutes: 1));
+          unawaited(keepAlive.checkNow().then((_) => checked = true));
+          async.flushMicrotasks();
+          expect(checked, isFalse);
+          answer.complete();
+          async.flushMicrotasks();
+          expect(checked, isTrue);
+          keepAlive.stop();
+        });
+      });
+
+      test('follows the interval that applies now', () {
+        fakeAsync((async) {
+          followClockOf(async);
+          final probes = <Duration>[];
+          var current = const Duration(seconds: 30);
+          final keepAlive = SSHKeepAlive(
+            ping: () async => probes.add(async.elapsed),
+            interval: current,
+            currentInterval: () => current,
+          )..start();
+          async.elapse(const Duration(seconds: 45));
+          current = const Duration(minutes: 1);
+          async.elapse(const Duration(minutes: 2));
+          current = const Duration(seconds: 30);
+          async.elapse(const Duration(minutes: 1));
+          expect(probes, const [
+            Duration(seconds: 30),
+            Duration(minutes: 1),
+            Duration(minutes: 2),
+            Duration(minutes: 3),
+            Duration(minutes: 3, seconds: 30),
+          ]);
+          keepAlive.stop();
+        });
+      });
+
+      test('connections probe together', () {
+        fakeAsync((async) {
+          followClockOf(async);
+          final probes = <Duration>[];
+          SSHKeepAlive start() => SSHKeepAlive(
+            ping: () async => probes.add(async.elapsed),
+            interval: const Duration(minutes: 1),
+          )..start();
+          final first = start();
+          async.elapse(const Duration(seconds: 20));
+          final second = start();
+          async.elapse(const Duration(seconds: 35));
+          // Too close to the next shared tick to be worth a probe there.
+          final third = start();
+          async.elapse(const Duration(seconds: 75));
+          expect(probes, const [
+            Duration(minutes: 1),
+            Duration(minutes: 1),
+            Duration(minutes: 2),
+            Duration(minutes: 2),
+            Duration(minutes: 2),
+          ]);
+          first.stop();
+          second.stop();
+          third.stop();
+        });
+      });
+
+      test('checkNow probes at once and restarts the interval', () {
+        fakeAsync((async) {
+          followClockOf(async);
+          var probes = 0;
+          var checked = false;
+          final keepAlive = SSHKeepAlive(
+            ping: () async => probes++,
+            interval: const Duration(minutes: 1),
+          );
+          unawaited(keepAlive.checkNow());
+          async.flushMicrotasks();
+          expect(probes, 0, reason: 'It is not running yet.');
+
+          keepAlive.start();
+          async.elapse(const Duration(seconds: 55));
+          unawaited(keepAlive.checkNow().then((_) => checked = true));
+          async.flushMicrotasks();
+          expect((probes, checked), (1, true));
+          async.elapse(const Duration(seconds: 64));
+          expect(probes, 1);
+          async.elapse(const Duration(seconds: 1));
+          expect(probes, 2);
+          keepAlive.stop();
+          expect(async.pendingTimers, isEmpty);
+        });
+      });
 
       test('skips keepalive pings while inbound packets advance', () async {
         var pingCalls = 0;

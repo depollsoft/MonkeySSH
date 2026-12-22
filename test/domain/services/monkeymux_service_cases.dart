@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
@@ -17,6 +18,7 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
@@ -2221,6 +2223,7 @@ exit 17
         Duration retryDelay = const Duration(hours: 1),
         Duration? responseTimeout,
         bool terminalViewHidden = false,
+        ConnectionViewers? titleViewers,
       }) async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
@@ -2233,6 +2236,7 @@ exit 17
             .thenAnswer((_) async => server.connect());
         final service = MonkeyMuxService(
           installer: installer,
+          titleViewers: titleViewers,
           agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
           controlResponseTimeout: responseTimeout,
           clientVisibilityRetryDelay: retryDelay,
@@ -2349,6 +2353,105 @@ exit 17
         await pumpEventQueue();
         expect(server.requests, [(0, false), (0, true), (0, false)]);
       });
+
+      for (final supported in [false, true]) {
+        test('asks for output in batches while out of sight (output-pace-v1: '
+            '$supported)', () async {
+          final level = UserEngagementMonitor.instance.level;
+          addTearDown(() => level.value = UserEngagement.interacting);
+          final (:service, :session, :server) = await start(
+            capabilities: [
+              'client-visibility',
+              if (supported) 'output-pace-v1',
+            ],
+            connectionId: 957,
+          );
+          expect(server.paces, [null]);
+
+          Future<void> become(UserEngagement next) async {
+            level.value = next;
+            service.syncWhatIsShown();
+            await pumpEventQueue();
+          }
+
+          // On screen, watching is as live as touching.
+          await become(UserEngagement.watching);
+          expect(server.paces, [null]);
+
+          await become(UserEngagement.away);
+          await become(UserEngagement.interacting);
+          expect(server.paces, [
+            null,
+            if (supported) ...[120000, null],
+          ]);
+          expect(server.away, [
+            false,
+            if (supported) ...[true, false],
+          ]);
+
+          // Behind another screen, and behind Home with its preview.
+          service.setClientHidden(session, 'work', hidden: true);
+          await pumpEventQueue();
+          expect(server.paces.last, supported ? 1000 : isNull);
+          session.previewed.value = true;
+          await pumpEventQueue();
+          expect(server.paces.last, supported ? 150 : isNull);
+          expect(server.away.last, isFalse);
+          session.previewed.value = false;
+          await pumpEventQueue();
+          expect(server.paces.last, supported ? 1000 : isNull);
+        });
+      }
+
+      for (final supported in [false, true]) {
+        test('asks for the titles of other windows while a list shows them '
+            '(output-pace-v1: $supported)', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, :session, :server) = await start(
+            capabilities: [
+              'client-visibility',
+              if (supported) 'output-pace-v1',
+            ],
+            connectionId: 958,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          expect(server.titlesHidden, [supported]);
+
+          viewers.add(1);
+          await pumpEventQueue();
+          expect(server.titlesHidden, [supported]);
+
+          final release = viewers.add(958);
+          await pumpEventQueue();
+          expect(server.titlesHidden, [supported, if (supported) false]);
+
+          release();
+          await pumpEventQueue();
+          expect(server.titlesHidden, [
+            supported,
+            if (supported) ...[false, true],
+          ]);
+          // Hiding titles is not a reason to batch the terminal's output.
+          expect(server.paces.whereType<Object>(), isEmpty);
+          expect(server.away, everyElement(isFalse));
+
+          // Behind another page, not even the active window's title shows.
+          service.setClientHidden(session, 'work', hidden: true);
+          await pumpEventQueue();
+          expect(server.away.last, supported);
+          final list = viewers.add(958);
+          await pumpEventQueue();
+          expect(server.away.last, isFalse);
+          list();
+          await pumpEventQueue();
+          expect(server.away.last, supported);
+          session.previewed.value = true;
+          await pumpEventQueue();
+          expect(server.away.last, isFalse);
+        });
+      }
 
       test(
         'resends a failed change, and the state on every reconnection',
@@ -3984,6 +4087,7 @@ exit 17
           when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
             (_) async => _buildOutputSession(
               '{"type":"hello","status":"ok","version":"0.2.4",'
+              '"unrestoredWindowCount":2,'
               '"capabilities":["shutdown","acp-window-v1"]}\n'
               '{"type":"window_list","status":"ok","windows":['
               '{"id":"@1","index":0,"name":"Pi","active":true,'
@@ -4000,6 +4104,7 @@ exit 17
           expect(status!.version, '0.2.4');
           expect(status.hasNativeAcpWindows, isTrue);
           expect(status.nativeAcpWindowCount, 1);
+          expect(status.unrestoredWindowCount, 2);
         },
       );
     });
@@ -4669,6 +4774,65 @@ exit 17
         expect((events.last as TmuxWindowListEvent).windows.single.id, '@1');
       });
 
+      test('a helper that exits at once is retried ever less often', () async {
+        final client = MockSshClient();
+        when(() => client.isClosed).thenReturn(false);
+        final session = _buildSession(client, connectionId: 88904);
+        final installer = _MockMonkeyMuxInstaller();
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer((_) async => _fakeInstallation);
+        final ends = <Completer<void>>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final end = Completer<void>();
+              ends.add(end);
+              // The ninth connection works.
+              if (ends.length < 9) end.complete();
+              final control = _buildSilentControlSession(
+                StreamController<Uint8List>(),
+              );
+              when(() => control.done).thenAnswer((_) => end.future);
+              return control;
+            });
+
+        final backoff = {for (var i = 0; i < 5; i++) 250 << i};
+        final waits = <int>[];
+        var now = DateTime(2026);
+        await runZoned(
+          () => withClock(Clock(() => now), () async {
+            final service = MonkeyMuxService(installer: installer);
+            final sub = service
+                .watchWindowChanges(session, 'work')
+                .listen((_) {});
+            await pumpEventQueue(times: 200);
+            expect(ends, hasLength(9));
+            expect(waits, [250, 500, 1000, 2000, 4000, 4000, 4000, 4000]);
+
+            // Losing one that worked for a while is a new problem.
+            now = now.add(const Duration(minutes: 1));
+            ends.last.complete();
+            await pumpEventQueue();
+            expect(ends, hasLength(10));
+            expect(waits.last, 250);
+            await sub.cancel();
+            await service.clearCache(88904);
+          }),
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, callback) {
+              if (!backoff.contains(duration.inMilliseconds)) {
+                return parent.createTimer(zone, duration, callback);
+              }
+              waits.add(duration.inMilliseconds);
+              return parent.createTimer(zone, Duration.zero, callback);
+            },
+          ),
+        );
+      });
+
       test(
         'does not schedule a reconnect timer once the SSH client is closed',
         () async {
@@ -5068,6 +5232,9 @@ class _FakeVisibilityServer {
   final views = <String>[];
   bool failView = false;
   final paused = <bool>[];
+  final paces = <Object?>[];
+  final away = <bool>[];
+  final titlesHidden = <bool>[];
   final presence = <Object?>[];
 
   final List<String> capabilities;
@@ -5112,6 +5279,9 @@ class _FakeVisibilityServer {
           (request['type'] == 'view_acp_window' && failView);
       if (visibility) {
         paused.add(request['parsingPaused'] == true);
+        paces.add(request['paceMs']);
+        away.add(request['away'] == true);
+        titlesHidden.add(request['titlesHidden'] == true);
         requests.add((connection, request['hidden'] == true));
         if (failNextVisibility > 0) failNextVisibility--;
         if (!fails) {
