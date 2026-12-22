@@ -2623,7 +2623,8 @@ void registerTerminalScreenTests({required int partIndex}) {
                   AppLifecycleState.resumed,
                 ]);
               }
-              await tester.pump(const Duration(milliseconds: 100));
+              // Longer than a paste would wait.
+              await tester.pump(const Duration(seconds: 3));
             }
             hold.complete();
             hold = null;

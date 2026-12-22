@@ -22,7 +22,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     if (_remoteClipboardCatchUp != null) {
       // What it finds is news, but would be taken as known below.
       final generation = _clipboardSyncGeneration;
-      await _waitForRemoteClipboardCatchUp();
+      await _remoteClipboardCatchUp;
       if (!_ownsClipboardSync(session, generation)) return;
     }
     _stopSharedClipboardSync();
