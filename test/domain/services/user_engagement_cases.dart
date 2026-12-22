@@ -210,6 +210,29 @@ void registerDomainServicesUserEngagementTests() {
       }
     });
 
+    test('a touch does not start the interval over', () {
+      fakeAsync((async) {
+        monitor.start();
+        async.elapse(const Duration(minutes: 2));
+        final ticks = <Duration>[];
+        final timer = EngagementTimer(
+          interval: const Duration(minutes: 1),
+          onTick: () => ticks.add(async.elapsed),
+        );
+        async.elapse(const Duration(seconds: 59));
+        monitor.recordInteraction();
+        async.elapse(const Duration(seconds: 1));
+        expect(ticks, [const Duration(minutes: 3)]);
+        for (var i = 0; i < 60; i++) {
+          monitor.recordInteraction();
+          async.elapse(const Duration(seconds: 1));
+        }
+        expect(ticks, [const Duration(minutes: 3), const Duration(minutes: 4)]);
+        timer.cancel();
+        monitor.stop();
+      }, initialTime: DateTime.utc(2026));
+    });
+
     test('timers with one interval tick together', () {
       fakeAsync((async) {
         monitor.start();

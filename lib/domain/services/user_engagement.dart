@@ -224,34 +224,34 @@ class EngagementTimer {
     UserEngagement.away => away,
   };
 
-  void _start() {
+  void _start({Duration sinceLast = Duration.zero}) {
     final current = _current;
     _timer?.cancel();
     if (current == null) {
       _timer = null;
-    } else if (_level.value == UserEngagement.interacting) {
+    } else if (_level.value != UserEngagement.interacting) {
+      _timer = Timer(
+        untilSharedTick(current, sinceLast: sinceLast),
+        _tickAndRestart,
+      );
+    } else if (sinceLast > Duration.zero) {
+      _timer = Timer(current - sinceLast, _tickAndRestart);
+    } else {
       _timer = Timer.periodic(current, (_) {
         _lastTick = clock.now();
         onTick();
       });
-    } else {
-      final sinceLast = clock.now().difference(_lastTick);
-      _timer = Timer(
-        untilSharedTick(
-          current,
-          sinceLast: sinceLast.isNegative ? Duration.zero : sinceLast,
-        ),
-        _tickAndRestart,
-      );
     }
   }
 
   void _apply() {
     final current = _current;
-    if (current != null && clock.now().difference(_lastTick).abs() >= current) {
+    // Negative when the clock was set back.
+    final sinceLast = clock.now().difference(_lastTick).abs();
+    if (current != null && sinceLast >= current) {
       _tickAndRestart();
     } else {
-      _start();
+      _start(sinceLast: sinceLast);
     }
   }
 
