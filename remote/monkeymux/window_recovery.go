@@ -118,21 +118,31 @@ func (s *muxServer) unrestoredWindowsLocked() []recoveryWindow {
 	var kept []recoveryWindow
 	for _, saved := range s.unrestored {
 		if !slices.ContainsFunc(s.windows, func(w *muxWindow) bool {
-			if w.closed {
-				return false
-			}
-			if saved.NativeAcpBridgeID != "" {
-				return w.nativeAcpBridgeID != "" && w.nativeAcpProviderID == saved.NativeAcpProviderID &&
-					w.nativeAcpSessionID == saved.NativeAcpSessionID
-			}
-			return saved.AgentSessionID != "" && w.nativeAcpBridgeID == "" &&
-				w.agentToolLocked() == saved.AgentTool && w.agentSessionID == saved.AgentSessionID
+			return !w.closed && saved.reopenedInLocked(w)
 		}) {
 			kept = append(kept, saved)
 		}
 	}
 	s.unrestored = kept
 	return kept
+}
+
+// reopenedInLocked reports whether w shows the saved conversation, as a native
+// chat or in the agent's terminal UI.
+func (saved recoveryWindow) reopenedInLocked(w *muxWindow) bool {
+	tool, session := saved.AgentTool, saved.AgentSessionID
+	if saved.NativeAcpBridgeID != "" {
+		tool, session = saved.nativeTool(), saved.NativeAcpSessionID
+	}
+	if tool == "" || session == "" {
+		return false
+	}
+	if w.nativeAcpBridgeID == "" {
+		return w.agentToolLocked() == tool && w.agentSessionID == session
+	}
+	// Another profile's store can hold a different chat under the same id.
+	return nativeAgentToolForProvider(w.nativeAcpProviderID) == tool && w.nativeAcpSessionID == session &&
+		(w.nativeAcpDefaultStore || w.nativeAcpBridgeID == saved.NativeAcpBridgeID)
 }
 
 // keepUnrestoredWindow saves a window that Restore skipped for next time.
@@ -266,10 +276,9 @@ type nativeRecovery struct {
 	agySupport  map[string]bool
 	bridges     map[string]*acpBridge
 	windowsPath *string
-	// owned holds the bridges of the other live workspaces, listed once.
-	owned       map[string]bool
-	ownedErr    error
-	ownedListed bool
+	// ownersErr is set once a live workspace has not answered. Asking it
+	// again for every chat would use up the restore budget.
+	ownersErr error
 }
 
 // A workspace that is slow to answer must not use up the restore budget.
@@ -278,14 +287,15 @@ const recoveryOwnerTimeout = socketTimeout / 8
 // bridgesOwnedElsewhere lists the bridges shown by other live workspaces. It
 // fails when a workspace does not answer, since that one may own any of them.
 // Two concurrent restores cannot both miss each other: a workspace accepts
-// connections only after its own restore.
+// connections only after its own restore. A running one can open a chat at any
+// time, so ask again for each chat, with its session claim held.
 func (s *muxServer) bridgesOwnedElsewhere(recovery *nativeRecovery) (map[string]bool, error) {
-	if recovery.ownedListed {
-		return recovery.owned, recovery.ownedErr
+	if recovery.ownersErr != nil {
+		return nil, recovery.ownersErr
 	}
-	recovery.ownedListed = true
-	recovery.owned, recovery.ownedErr = listOwnedBridges(s.socketPath)
-	return recovery.owned, recovery.ownedErr
+	owned, err := listOwnedBridges(s.socketPath)
+	recovery.ownersErr = err
+	return owned, err
 }
 
 func listOwnedBridges(ownSocket string) (map[string]bool, error) {

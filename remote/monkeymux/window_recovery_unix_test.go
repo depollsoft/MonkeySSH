@@ -766,3 +766,67 @@ func TestWindowRecoveryReportsSkippedWindows(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowRecoveryRechecksOwnersForEachChat(t *testing.T) {
+	bridge, _ := startSurvivingChat(t)
+	other := newMuxServer("other")
+	path, err := socketPath("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go other.handleConnection(conn)
+		}
+	}()
+	server, recovery := newMuxServer("work"), &nativeRecovery{}
+	if owned, err := server.bridgesOwnedElsewhere(recovery); err != nil || owned[bridge.id] {
+		t.Fatalf("unexpected owner: %v, %v", owned, err)
+	}
+	// The other workspace opens the chat while Restore is still running.
+	other.mu.Lock()
+	other.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
+	other.mu.Unlock()
+	if owned, err := server.bridgesOwnedElsewhere(recovery); err != nil || !owned[bridge.id] {
+		t.Fatalf("missed the new owner: %v, %v", owned, err)
+	}
+}
+
+func TestWindowRecoveryRetiresOnlyTheReopenedConversation(t *testing.T) {
+	const bridgeID, otherID = "0123456789abcdef0123456789abcdef", "1123456789abcdef0123456789abcdef"
+	chat := recoveryWindow{NativeAcpBridgeID: bridgeID, NativeAcpProviderID: recoveryTestProvider, NativeAcpSessionID: "chat"}
+	cli := recoveryWindow{AgentTool: "codex", AgentSessionID: "chat"}
+	native := func(id, session string, defaultStore bool) *muxWindow {
+		return &muxWindow{nativeAcpBridgeID: id, nativeAcpProviderID: recoveryTestProvider,
+			nativeAcpSessionID: session, nativeAcpDefaultStore: defaultStore}
+	}
+	terminal := &muxWindow{agentTool: "codex", agentToolConfirmed: true, agentSessionID: "chat"}
+	for name, tc := range map[string]struct {
+		saved  recoveryWindow
+		window *muxWindow
+		want   bool
+	}{
+		"same store":             {chat, native(otherID, "chat", true), true},
+		"same bridge":            {chat, native(bridgeID, "chat", false), true},
+		"another profile":        {chat, native(otherID, "chat", false), false},
+		"another chat":           {chat, native(otherID, "next", true), false},
+		"chat opened in the CLI": {chat, terminal, true},
+		"CLI opened as a chat":   {cli, native(otherID, "chat", true), true},
+		"CLI in another profile": {cli, native(otherID, "chat", false), false},
+		"CLI in the CLI":         {cli, terminal, true},
+		"shell":                  {recoveryWindow{Name: "shell"}, &muxWindow{name: "shell"}, false},
+	} {
+		if got := tc.saved.reopenedInLocked(tc.window); got != tc.want {
+			t.Errorf("%s: reopened = %t, want %t", name, got, tc.want)
+		}
+	}
+}
