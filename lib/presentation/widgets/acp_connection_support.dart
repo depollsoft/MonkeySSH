@@ -315,11 +315,12 @@ resolveAcpRemoteProviderLaunch({
     }
   } else {
     found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
-    if (!context.mounted || stillWanted?.call() == false) return null;
+    if (!context.mounted) return null;
     final missing = provider.executableProbe.requiredExecutableNames
         .where((name) => !found.containsKey(name))
         .toList();
     if (missing.isNotEmpty) {
+      if (stillWanted?.call() == false) return null;
       await showAcpLaunchDialog<void>(
         context: context,
         builder: (context) => AlertDialog(

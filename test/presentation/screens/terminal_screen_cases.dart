@@ -21971,32 +21971,47 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(shownBridge(tester), saved.bridgeId);
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
-        testWidgets('a missing agent asks nothing once left', (tester) async {
-          await open(tester);
-          final probe = Completer<TerminalClientCommandResult>();
-          when(
-            () => mux.runClientCommand(
-              session,
-              'work',
-              any(),
-              priority: any(named: 'priority'),
-            ),
-          ).thenAnswer((_) => probe.future);
-          invalidateAcpRemoteExecutables(session);
-          await pickNewWindow(tester, nativeChat: true);
-          expect(starting, findsOneWidget);
-          await tester.tap(row(1));
-          await settle(tester);
+        for (final (label, installed) in [
+          ('an installed agent starts even once left', true),
+          ('a missing agent asks nothing once left', false),
+        ]) {
+          testWidgets(label, (tester) async {
+            await open(tester);
+            final probe = Completer<TerminalClientCommandResult>();
+            when(
+              () => mux.runClientCommand(
+                session,
+                'work',
+                any(),
+                priority: any(named: 'priority'),
+              ),
+            ).thenAnswer((_) => probe.future);
+            invalidateAcpRemoteExecutables(session);
+            await pickNewWindow(tester, nativeChat: true);
+            expect(starting, findsOneWidget);
+            await tester.tap(row(1));
+            await settle(tester);
+            expect(manager.starts, isEmpty);
 
-          probe.complete(
-            const TerminalClientCommandResult(output: '', exitCode: 0),
-          );
-          await settle(tester);
-          expect(manager.starts, isEmpty);
-          expect(find.text('Use terminal CLI'), findsNothing);
-          expect(find.textContaining('did not open'), findsOneWidget);
-          expect(terminal, findsOneWidget);
-        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+            manager.startGates.add(Completer());
+            probe.complete(
+              TerminalClientCommandResult(
+                output: installed
+                    ? 'copilot\u001f/usr/local/bin/copilot\n'
+                    : '',
+                exitCode: 0,
+              ),
+            );
+            await settle(tester);
+            expect(manager.starts, hasLength(installed ? 1 : 0));
+            expect(find.text('Use terminal CLI'), findsNothing);
+            expect(
+              find.textContaining('did not open'),
+              installed ? findsNothing : findsOneWidget,
+            );
+            expect(terminal, findsOneWidget);
+          }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+        }
 
         testWidgets('a sign-in failure asks nothing once left', (tester) async {
           await open(tester);
