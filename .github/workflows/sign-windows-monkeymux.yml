@@ -172,7 +172,8 @@ jobs:
           name: monkeymux-windows-unsigned
           path: windows-unsigned
           if-no-files-found: error
-          retention-days: 1
+          # Outlast a slow approval. GitHub allows up to 30 days for one.
+          retention-days: 30
 
   # The only job that can reach the certificate. It never runs code or
   # executables from source-ref.
