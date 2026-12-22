@@ -15,6 +15,7 @@ class BackgroundSshService {
 
   static const _channel = MethodChannel('xyz.depollsoft.monkeyssh/ssh_service');
   static final Set<VoidCallback> _explicitAppCloseListeners = {};
+  static Future<void> Function()? _connectionCheck;
   static bool _channelHandlerInstalled = false;
 
   /// Registers [listener] to be notified when the native platform reports an
@@ -22,14 +23,32 @@ class BackgroundSshService {
   /// swiping away from Recents). Returns a callback that unregisters it.
   static VoidCallback addExplicitAppCloseListener(VoidCallback listener) {
     _explicitAppCloseListeners.add(listener);
-    if (!_channelHandlerInstalled) {
-      _channelHandlerInstalled = true;
-      _channel.setMethodCallHandler(_handleIncomingMethodCall);
-    }
+    _installChannelHandler();
     return () => _explicitAppCloseListeners.remove(listener);
   }
 
+  /// Registers [check], which Android runs every few minutes while the app is
+  /// in the background. The phone stays awake until it completes, for at most
+  /// 35 seconds. Returns a callback that unregisters it.
+  static VoidCallback setConnectionCheck(Future<void> Function() check) {
+    _connectionCheck = check;
+    _installChannelHandler();
+    return () {
+      if (identical(_connectionCheck, check)) _connectionCheck = null;
+    };
+  }
+
+  static void _installChannelHandler() {
+    if (_channelHandlerInstalled) return;
+    _channelHandlerInstalled = true;
+    _channel.setMethodCallHandler(_handleIncomingMethodCall);
+  }
+
   static Future<void> _handleIncomingMethodCall(MethodCall call) async {
+    if (call.method == 'onCheckConnections') {
+      await _connectionCheck?.call();
+      return;
+    }
     if (call.method == 'onExplicitAppClose') {
       for (final listener in _explicitAppCloseListeners.toList(
         growable: false,

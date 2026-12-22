@@ -474,10 +474,24 @@ class SSHClient {
     return probe;
   }
 
+  static const _keepAliveRetryInterval = Duration(seconds: 10);
+
+  /// Finds out now whether a connection that has been silent since the last
+  /// keepalive check still works, instead of at the next [keepAliveInterval].
+  /// A connection that does not answer is closed after [keepAliveCountMax]
+  /// probes, as with any other keepalive. A [thorough] check sends a probe even
+  /// if the connection was not silent, and only completes once it was answered
+  /// or the connection was closed.
+  Future<void> checkConnectionNow({bool thorough = false}) async =>
+      _keepAlive?.checkNow(thorough: thorough);
+
   late final _keepAlive = keepAliveInterval != null
       ? SSHKeepAlive(
           ping: _sharedKeepAlivePing,
           interval: keepAliveInterval!,
+          retryInterval: keepAliveInterval! < _keepAliveRetryInterval
+              ? null
+              : _keepAliveRetryInterval,
           timeout: keepAliveTimeout,
           maxMissed: keepAliveCountMax,
           readInboundPacketCount: () => _transport.inboundPacketCount,

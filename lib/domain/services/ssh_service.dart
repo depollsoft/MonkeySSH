@@ -65,6 +65,7 @@ import 'terminal_iterm2_image.dart';
 import 'terminal_notification.dart';
 import 'terminal_osc_color_overrides.dart';
 import 'terminal_preview_graphics.dart';
+import 'user_engagement.dart';
 import 'wifi_network_service.dart';
 import 'windows_remote_powershell.dart';
 
@@ -1223,7 +1224,7 @@ class SshConnectionConfig {
     this.identityKeys,
     this.jumpHost,
     this.agentForwarding,
-    this.keepAliveInterval = const Duration(seconds: 30),
+    this.keepAliveInterval = const Duration(minutes: 1),
     this.connectionTimeout = const Duration(seconds: 30),
   });
 
@@ -1279,7 +1280,9 @@ class SshConnectionConfig {
   /// when forwarding is off. Never set on a jump host.
   final SshAgentForwarding? agentForwarding;
 
-  /// Keep-alive interval.
+  /// How long a silent connection waits before it is probed. Each probe wakes
+  /// the radio for several seconds, so the interval is long, and a probe also
+  /// runs when the user comes back to a quiet app.
   final Duration keepAliveInterval;
 
   /// Connection timeout.
@@ -3542,12 +3545,14 @@ class SshService {
     return _KeepAliveSSHSocket(socket);
   }
 
-  /// Enables aggressive TCP keepalive so the OS sends probes every 15s
-  /// instead of the default ~2 hours, keeping the socket alive while
-  /// the app is briefly backgrounded.
+  /// Enables TCP keepalive so the OS probes a silent socket after two minutes
+  /// instead of the default ~2 hours, keeping it alive while the app cannot
+  /// run. While it can, SSH keepalives run more often and these stay quiet:
+  /// two sets of probes would only wake the radio twice.
   static void _enableTcpKeepAlive(Socket socket) {
     const ipprotoTcp = 6;
-    const keepAliveSeconds = 15;
+    const keepAliveIdleSeconds = 120;
+    const keepAliveRetrySeconds = 15;
 
     if (Platform.isIOS || Platform.isMacOS) {
       socket
@@ -3555,11 +3560,11 @@ class SshService {
         ..setRawOption(RawSocketOption.fromBool(0xFFFF, 0x0008, true))
         // TCP_KEEPALIVE (idle time before first probe)
         ..setRawOption(
-          RawSocketOption.fromInt(ipprotoTcp, 0x10, keepAliveSeconds),
+          RawSocketOption.fromInt(ipprotoTcp, 0x10, keepAliveIdleSeconds),
         )
         // TCP_KEEPINTVL (interval between probes)
         ..setRawOption(
-          RawSocketOption.fromInt(ipprotoTcp, 0x101, keepAliveSeconds),
+          RawSocketOption.fromInt(ipprotoTcp, 0x101, keepAliveRetrySeconds),
         )
         // TCP_KEEPCNT (number of failed probes before giving up)
         ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 0x102, 3));
@@ -3568,9 +3573,13 @@ class SshService {
         // SO_KEEPALIVE
         ..setRawOption(RawSocketOption.fromBool(1, 9, true))
         // TCP_KEEPIDLE
-        ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 4, keepAliveSeconds))
+        ..setRawOption(
+          RawSocketOption.fromInt(ipprotoTcp, 4, keepAliveIdleSeconds),
+        )
         // TCP_KEEPINTVL
-        ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 5, keepAliveSeconds))
+        ..setRawOption(
+          RawSocketOption.fromInt(ipprotoTcp, 5, keepAliveRetrySeconds),
+        )
         // TCP_KEEPCNT
         ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 6, 3));
     } else if (Platform.isWindows) {
@@ -3578,10 +3587,12 @@ class SshService {
         // SOL_SOCKET / SO_KEEPALIVE
         ..setRawOption(RawSocketOption.fromBool(0xFFFF, 0x0008, true))
         // TCP_KEEPIDLE (Windows 10 1709+)
-        ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 3, keepAliveSeconds))
+        ..setRawOption(
+          RawSocketOption.fromInt(ipprotoTcp, 3, keepAliveIdleSeconds),
+        )
         // TCP_KEEPINTVL
         ..setRawOption(
-          RawSocketOption.fromInt(ipprotoTcp, 17, keepAliveSeconds),
+          RawSocketOption.fromInt(ipprotoTcp, 17, keepAliveRetrySeconds),
         )
         // TCP_KEEPCNT
         ..setRawOption(RawSocketOption.fromInt(ipprotoTcp, 16, 3));
@@ -4583,7 +4594,12 @@ class SshSession {
   /// something in the terminal's place. Kept with the session, so a
   /// multiplexer it attaches to later, or over a new control connection,
   /// learns it.
-  bool terminalViewHidden = false;
+  bool get terminalViewHidden => _terminalViewHidden;
+  bool _terminalViewHidden = false;
+  set terminalViewHidden(bool hidden) {
+    _terminalViewHidden = hidden;
+    if (!hidden) _runtime.showPacedOutput();
+  }
 
   /// Blocks OSC 52, kitty clipboard and polling while a terminal target is
   /// unverified, even if a settings update reaches this session meanwhile.
@@ -4718,6 +4734,10 @@ class SshSession {
   /// Callers use it as evidence that the remote actually sent something, so a
   /// repaint can be demanded only when one demonstrably never arrived.
   int get shellOutputChunkSequence => _runtime.shellOutputChunkSequence;
+
+  /// How many times the interactive shell has been written to, by the user or
+  /// by a terminal reply.
+  int get shellInputWriteCount => _runtime.shellInputWriteCount;
 
   /// A plain-text preview of the latest terminal content.
   String? get terminalPreview => _terminalPreview;
@@ -4947,7 +4967,7 @@ class SshSession {
 
   /// Whether this session has started closing and should not be reused.
   bool get isClosing => _isClosing;
-  Timer? _automaticPortForwardTimer;
+  EngagementTimer? _automaticPortForwardTimer;
   SSHSession? _automaticPortForwardWatcherSession;
   // Cancelled in _stopAutomaticPortForwardWatcher().
   // ignore: cancel_subscriptions
@@ -6172,9 +6192,13 @@ class SshSession {
         generation != _automaticPortForwardGeneration) {
       return;
     }
-    _automaticPortForwardTimer = Timer.periodic(
-      automaticPortForwardDiscoveryInterval,
-      (_) => unawaited(refreshAutomaticPortForwards()),
+    // Goes on off screen: the app that uses a forwarded port may be another.
+    _automaticPortForwardTimer = EngagementTimer(
+      interacting: automaticPortForwardDiscoveryInterval,
+      watching: automaticPortForwardDiscoveryInterval * 3,
+      idle: automaticPortForwardDiscoveryInterval * 6,
+      away: automaticPortForwardDiscoveryInterval * 6,
+      onTick: () => unawaited(refreshAutomaticPortForwards()),
     );
   }
 
@@ -8379,6 +8403,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Set<int> _automaticForwardHeldHostIds = {};
   final Map<int, _ForwardingHold> _forwardingHolds = {};
   Timer? _previewStateRefreshTimer;
+  UserEngagement _lastEngagement = UserEngagement.interacting;
   Future<void>? _resumeLivenessProbeFuture;
   final Map<int, ({int hostId, Future<void> future})>
   _resumeLivenessProbesByConnection = {};
@@ -8387,6 +8412,15 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   @override
   Map<int, SshConnectionState> build() {
     _sshService = ref.watch(sshServiceProvider);
+    final engagement = UserEngagementMonitor.instance.level
+      ..addListener(_onEngagementChanged);
+    _lastEngagement = engagement.value;
+    ref.onDispose(() => engagement.removeListener(_onEngagementChanged));
+    ref.onDispose(
+      BackgroundSshService.setConnectionCheck(
+        () => _checkConnections(thorough: true),
+      ),
+    );
     ref.onDispose(() {
       _previewStateRefreshTimer?.cancel();
       _previewStateRefreshTimer = null;
@@ -8429,6 +8463,25 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     _connectionCancellationTokens.clear();
     return {};
   }
+
+  /// Finds out whether quiet connections still work when the user returns to an
+  /// app that was left alone on screen, rather than at the next keepalive. A
+  /// return from the background is probed by [probeActiveSessionsOnResume].
+  void _onEngagementChanged() {
+    final previous = _lastEngagement;
+    final level = UserEngagementMonitor.instance.level.value;
+    _lastEngagement = level;
+    if (previous == UserEngagement.idle &&
+        level == UserEngagement.interacting) {
+      unawaited(_checkConnections());
+    }
+  }
+
+  Future<void> _checkConnections({bool thorough = false}) => Future.wait([
+    for (final session in _sshService.sessions.values)
+      if (!session._isClosing && !isAppReviewDemoSession(session))
+        session.client.checkConnectionNow(thorough: thorough),
+  ]);
 
   /// Connect to a host.
   ///

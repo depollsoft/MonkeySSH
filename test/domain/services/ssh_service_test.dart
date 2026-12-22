@@ -50,6 +50,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/terminal_command_mark_tracker.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/domain/services/wifi_network_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 import 'package:xterm/xterm.dart';
@@ -4734,6 +4735,51 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(firstLineText(terminal), 'hello world');
       expect(stdoutEvents, ['hello world']);
       expect(terminalNotifications, 1);
+    });
+
+    test('draws output in batches while nobody touches the app', () async {
+      final level = UserEngagementMonitor.instance.level;
+      addTearDown(() => level.value = UserEngagement.interacting);
+      final shell = await openShell();
+      final session = shell.session;
+      final terminal = session.terminal!;
+      var repaints = 0;
+      terminal.addListener(() => repaints += 1);
+
+      level.value = UserEngagement.idle;
+      for (var i = 0; i < 20; i++) {
+        shell.stdout.add(Uint8List.fromList(utf8.encode('\rspin $i')));
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+        session.debugFlushPendingTerminalOutput();
+      }
+      await _waitUntil(() => firstLineText(terminal) == 'spin 19');
+      expect(repaints, 1, reason: 'Output is parsed at once but drawn later.');
+
+      // The first touch shows where the program is now.
+      level.value = UserEngagement.interacting;
+      expect(repaints, 2);
+      shell.stdout.add(Uint8List.fromList(utf8.encode('\rlive   ')));
+      await _waitUntil(() => firstLineText(terminal).startsWith('live'));
+      expect(repaints, 3);
+    });
+
+    test('a hidden terminal draws in batches until it is shown', () async {
+      final shell = await openShell();
+      final session = shell.session;
+      final terminal = session.terminal!;
+      var repaints = 0;
+      terminal.addListener(() => repaints += 1);
+
+      session.terminalViewHidden = true;
+      for (var i = 0; i < 5; i++) {
+        shell.stdout.add(Uint8List.fromList(utf8.encode('\rspin $i')));
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        session.debugFlushPendingTerminalOutput();
+      }
+      await _waitUntil(() => firstLineText(terminal) == 'spin 4');
+      expect(repaints, 1);
+      session.terminalViewHidden = false;
+      expect(repaints, 2);
     });
 
     test(

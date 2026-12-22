@@ -27,6 +27,11 @@ class _SshSessionRuntime {
   void Function(String)? _runtimeTerminalOutputHandler;
   final List<int> _pendingReplacementInput = [];
   Timer? _previewRefreshTimer;
+  // A repaint held back because nobody is touching the app.
+  Timer? _pacedRepaintTimer;
+  DateTime? _lastRepaintAt;
+  static const _drainGrace = Duration(milliseconds: 100);
+  bool _followsEngagement = false;
   Timer? _shellIoDiagnosticsTimer;
   Timer? _terminalOutputFlushTimer;
   Timer? _monkeyMuxReplayCoalesceTimer;
@@ -51,6 +56,7 @@ class _SshSessionRuntime {
   int _shellStderrChunkCount = 0;
   int _shellStderrCharCount = 0;
   int _shellStdinWriteCount = 0;
+  int _shellInputWriteCount = 0;
   int _shellStdinCharCount = 0;
   TerminalWindowMetrics? _terminalWindowMetrics;
   String _terminalWindowQueryPendingInput = '';
@@ -252,6 +258,7 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void writeToShell(String data) {
+    _shellInputWriteCount += 1;
     final output = utf8.encode(_encodeForWin32InputModeIfNeeded(data));
     _recordShellIo(stdinChars: output.length);
     if (_isReplacingShell) {
@@ -667,6 +674,9 @@ if(!$__flResolved){$__flResolved='cmd'}
     );
     _previewRefreshTimer?.cancel();
     _previewRefreshTimer = null;
+    _pacedRepaintTimer?.cancel();
+    _pacedRepaintTimer = null;
+    _stopFollowingEngagement();
     if (waitForStreams) {
       await _shellStdoutSubscription?.cancel();
       await _shellStderrSubscription?.cancel();
@@ -1132,6 +1142,8 @@ if(!$__flResolved){$__flResolved='cmd'}
   /// repaint can be demanded only when one demonstrably never arrived.
   int get shellOutputChunkSequence => _shellOutputChunkSequence;
 
+  int get shellInputWriteCount => _shellInputWriteCount;
+
   void _recordShellIo({
     int stdoutChars = 0,
     int stderrChars = 0,
@@ -1585,9 +1597,16 @@ if(!$__flResolved){$__flResolved='cmd'}
     required bool drained,
   }) {
     if (_terminalParsingPaused) return;
+    final pace = terminalOutputPace(
+      UserEngagementMonitor.instance.level.value,
+      hidden: _session.terminalViewHidden,
+    );
+    if (pace > Duration.zero) {
+      _schedulePacedRepaint(terminal, pace, drained: drained);
+      return;
+    }
     if (drained) {
-      _lastTerminalParseNotifyAtMs = null;
-      terminal.notifyListeners();
+      _repaint(terminal);
       return;
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1598,6 +1617,82 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
     _lastTerminalParseNotifyAtMs = nowMs;
     terminal.notifyListeners();
+  }
+
+  void _repaint(Terminal terminal) {
+    _pacedRepaintTimer?.cancel();
+    _pacedRepaintTimer = null;
+    _lastTerminalParseNotifyAtMs = null;
+    _lastRepaintAt = DateTime.now();
+    terminal.notifyListeners();
+  }
+
+  /// Draws output at [terminalOutputPace] while nobody touches the app or the
+  /// terminal is out of sight: an agent's spinner redraws many times a second
+  /// for as long as it works. The output is parsed as it arrives, so programs
+  /// get their answers at once and the first touch shows the current screen.
+  ///
+  /// Output that is not [drained] yet waits a little for the rest, so that a
+  /// half-parsed screen does not stay up until the next repaint.
+  void _schedulePacedRepaint(
+    Terminal terminal,
+    Duration pace, {
+    required bool drained,
+  }) {
+    final last = _lastRepaintAt;
+    final wait = last == null
+        ? Duration.zero
+        : pace - DateTime.now().difference(last);
+    // A clock set back must not stretch the wait.
+    final isDue = wait <= Duration.zero || wait > pace;
+    if (isDue && drained) {
+      _repaint(terminal);
+      return;
+    }
+    if (_pacedRepaintTimer != null) return;
+    _pacedRepaintTimer = Timer(isDue ? _drainGrace : wait, () {
+      _pacedRepaintTimer = null;
+      if (identical(_terminal, terminal) && !_terminalParsingPaused) {
+        _repaint(terminal);
+      }
+    });
+    _followEngagement();
+  }
+
+  /// Draws output that still waits, now that someone looks at it.
+  void showPacedOutput() {
+    if (_pacedRepaintTimer == null) return;
+    _pacedRepaintTimer?.cancel();
+    _pacedRepaintTimer = null;
+    final terminal = _terminal;
+    if (terminal != null && !_terminalParsingPaused) _repaint(terminal);
+  }
+
+  void _followEngagement() {
+    if (_followsEngagement) return;
+    _followsEngagement = true;
+    UserEngagementMonitor.instance.level.addListener(_onEngagementChanged);
+  }
+
+  void _stopFollowingEngagement() {
+    if (!_followsEngagement) return;
+    _followsEngagement = false;
+    UserEngagementMonitor.instance.level.removeListener(_onEngagementChanged);
+  }
+
+  // Catches up the moment the user is back.
+  void _onEngagementChanged() {
+    if (UserEngagementMonitor.instance.level.value !=
+        UserEngagement.interacting) {
+      return;
+    }
+    _stopFollowingEngagement();
+    showPacedOutput();
+    if (_previewRefreshTimer?.isActive ?? false) {
+      _previewRefreshTimer?.cancel();
+      _previewRefreshTimer = null;
+      _refreshTerminalPreview();
+    }
   }
 
   void _updateSynchronizedOutputWatchdog(Terminal terminal) {
@@ -1919,10 +2014,18 @@ if(!$__flResolved){$__flResolved='cmd'}
     if (_previewRefreshTimer?.isActive ?? false) {
       return;
     }
-    _previewRefreshTimer = Timer(SshSession._previewRefreshInterval, () {
+    final engagement = UserEngagementMonitor.instance.level.value;
+    final interval = switch (engagement) {
+      UserEngagement.interacting => SshSession._previewRefreshInterval,
+      UserEngagement.watching => const Duration(seconds: 1),
+      UserEngagement.idle => const Duration(seconds: 3),
+      UserEngagement.away => const Duration(minutes: 5),
+    };
+    _previewRefreshTimer = Timer(interval, () {
       _previewRefreshTimer = null;
       _refreshTerminalPreview();
     });
+    if (engagement != UserEngagement.interacting) _followEngagement();
   }
 
   static void _completeShellStream(Completer<void>? completer) {

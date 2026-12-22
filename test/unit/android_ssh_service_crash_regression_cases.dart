@@ -121,6 +121,30 @@ void registerAndroidSshServiceCrashRegressionTests() {
       );
     });
 
+    test('the wake lock is held for checks and transfers, not for hours', () {
+      expect(service, isNot(contains('24 * 60 * 60')));
+      expect(RegExp(r'\.acquire\(').allMatches(service), hasLength(1));
+      expect(
+        service,
+        contains('holdWakeLock() = wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)'),
+      );
+      expect(
+        _body(service, 'hidePresentation'),
+        contains('stopKeepingAlive()'),
+      );
+      final stop = _body(service, 'stopKeepingAlive');
+      expect(stop, contains('cancel(connectionCheckIntent())'));
+      expect(stop, contains('unregisterReceiver(connectionCheckReceiver)'));
+      expect(stop, contains('releaseWakeLockIfIdle()'));
+      final check = _body(service, 'checkConnections');
+      expect(
+        check.indexOf('scheduleConnectionCheck()'),
+        lessThan(check.indexOf('holdWakeLock()')),
+      );
+      expect(check, contains('postDelayed(connectionCheckTimeout'));
+      expect(service, contains('ContextCompat.RECEIVER_NOT_EXPORTED'));
+    });
+
     test('320a5e10: live service stops directly before cleanup', () {
       final stop = _body(service, 'stopServiceUnlessStarting');
       expect(
