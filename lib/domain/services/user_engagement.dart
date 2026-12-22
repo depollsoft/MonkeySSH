@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show min;
 
 import 'package:clock/clock.dart';
 import 'package:flutter/gestures.dart';
@@ -157,8 +158,8 @@ class UserEngagementMonitor with WidgetsBindingObserver {
 }
 
 /// How long until the next moment that every timer with this [interval]
-/// shares, for a timer that last ticked [sinceLast] ago. Less than a tenth of
-/// the interval after that tick, the next moment is skipped.
+/// shares, for a timer that last ticked [sinceLast] ago. It is never longer
+/// than until the interval after that tick ends.
 ///
 /// A phone's radio stays powered for seconds after each exchange. Polls that
 /// go out together wake it once instead of one after the other.
@@ -167,9 +168,10 @@ Duration untilSharedTick(
   Duration sinceLast = Duration.zero,
 }) {
   final period = interval.inMilliseconds;
-  final wait = period - clock.now().millisecondsSinceEpoch % period;
-  final gap = wait + sinceLast.inMilliseconds;
-  return Duration(milliseconds: gap * 10 < period ? wait + period : wait);
+  var wait = period - clock.now().millisecondsSinceEpoch % period;
+  // The timer may just have fired for this moment, a little early.
+  if (wait * 100 < period) wait += period;
+  return Duration(milliseconds: min(wait, period - sinceLast.inMilliseconds));
 }
 
 /// A repeating timer for work that is only needed while the app is on screen.

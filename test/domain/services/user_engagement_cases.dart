@@ -125,7 +125,7 @@ void registerDomainServicesUserEngagementTests() {
         for (var i = 1; i < ticks.length; i++) {
           expect(
             ticks[i] - ticks[i - 1],
-            lessThanOrEqualTo(const Duration(milliseconds: 5500)),
+            lessThanOrEqualTo(const Duration(seconds: 5)),
           );
         }
         timer.cancel();
@@ -196,17 +196,47 @@ void registerDomainServicesUserEngagementTests() {
             ..handleAppLifecycleStateChanged(AppLifecycleState.hidden);
           async.elapse(const Duration(minutes: 5));
           for (var i = 1; i < ticks.length; i++) {
-            final gap = ticks[i] - ticks[i - 1];
-            expect(gap, lessThanOrEqualTo(const Duration(seconds: 66)));
-            expect(gap, greaterThanOrEqualTo(const Duration(seconds: 6)));
+            expect(
+              ticks[i] - ticks[i - 1],
+              lessThanOrEqualTo(const Duration(minutes: 1)),
+            );
           }
-          expect(ticks.length, greaterThanOrEqualTo(7));
+          expect(ticks.length, inInclusiveRange(7, 10));
           timer.cancel();
           binding
             ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
             ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
           monitor.stop();
         }, initialTime: DateTime.utc(2026));
+      }
+    });
+
+    test('a timer is never late when the touches end', () {
+      for (var second = 0; second < 60; second++) {
+        fakeAsync((async) {
+          monitor
+            ..start()
+            ..recordInteraction();
+          final ticks = <Duration>[];
+          final timer = EngagementTimer(
+            interval: const Duration(minutes: 1),
+            onTick: () => ticks.add(async.elapsed),
+          );
+          for (var i = 0; i < 60 + second; i++) {
+            async.elapse(const Duration(seconds: 1));
+            monitor.recordInteraction();
+          }
+          async.elapse(const Duration(minutes: 5));
+          expect(monitor.level.value, UserEngagement.watching);
+          var last = Duration.zero;
+          for (final tick in ticks) {
+            expect(tick - last, lessThanOrEqualTo(const Duration(minutes: 1)));
+            last = tick;
+          }
+          expect(ticks.length, inInclusiveRange(6, 8));
+          timer.cancel();
+          monitor.stop();
+        }, initialTime: DateTime.utc(2026, 1, 1, 0, 0, 11));
       }
     });
 
