@@ -766,7 +766,7 @@ class _RuntimeSection extends StatelessWidget {
             if (kind == AgentRuntimeKind.acpAdapter) {
               final tool = runtime.definition.tool;
               if (tool != null) {
-                return agentDescriptorFor(tool).identity.effectiveAcpLabel;
+                return agentDescriptorFor(tool).identity.label;
               }
             }
             return runtime.definition.label;

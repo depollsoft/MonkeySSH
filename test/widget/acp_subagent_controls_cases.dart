@@ -333,7 +333,7 @@ void registerWidgetAcpSubagentControlsTests() {
             AcpActivityUpdate({
               'sessionUpdate': 'subagent_update',
               'sessionId': 'claude',
-              'title': 'Claude Agent · Review PR #1141',
+              'title': 'Claude Code · Review PR #1141',
             }),
           )
           ..apply(
@@ -428,7 +428,7 @@ void registerWidgetAcpSubagentControlsTests() {
         await tester.pumpAndSettle();
 
         final claudeRect = tester.getRect(
-          find.text('Claude Agent\u00A0· Review PR #1141'),
+          find.text('Claude Code\u00A0· Review PR #1141'),
         );
         final posixRect = tester.getRect(
           find.text('Locate POSIX helper functions'),
@@ -439,7 +439,7 @@ void registerWidgetAcpSubagentControlsTests() {
           find.text('Codex\u00A0· Review PR #1141'),
         );
 
-        // Subtasks and nested child subagent sit directly beneath Claude Agent
+        // Subtasks and nested child subagent sit directly beneath Claude Code
         // and above sibling Codex, with progressive horizontal indentation.
         expect(posixRect.top, greaterThan(claudeRect.bottom));
         expect(verifierRect.top, greaterThan(posixRect.bottom));
@@ -474,7 +474,7 @@ void registerWidgetAcpSubagentControlsTests() {
         // No duplicate inline ticker and no redundant parent-name subtitle.
         expect(find.byType(AcpLiveToolTicker), findsNothing);
         expect(
-          find.textContaining('Claude Agent · Review PR #1141 · Queued'),
+          find.textContaining('Claude Code · Review PR #1141 · Queued'),
           findsNothing,
         );
         expect(
@@ -507,7 +507,7 @@ void registerWidgetAcpSubagentControlsTests() {
             AcpActivityUpdate({
               'sessionUpdate': 'subagent_update',
               'sessionId': 'claude',
-              'title': 'Claude Agent · Review PR #1141',
+              'title': 'Claude Code · Review PR #1141',
               'description': 'Audit push and tests',
             }),
           )
@@ -542,7 +542,7 @@ void registerWidgetAcpSubagentControlsTests() {
           childStates: const {
             'claude': (
               status: 'running',
-              title: 'Claude Agent · Review PR #1141',
+              title: 'Claude Code · Review PR #1141',
               description: 'Audit push and tests',
               canCancel: true,
               stopping: false,
@@ -603,7 +603,7 @@ void registerWidgetAcpSubagentControlsTests() {
 
         // Uniform stack order (title -> subtitle -> status) at both levels.
         final agentTitle = tester.getRect(
-          find.text('Claude Agent\u00A0· Review PR #1141'),
+          find.text('Claude Code\u00A0· Review PR #1141'),
         );
         final agentDesc = tester.getRect(find.text('Audit push and tests'));
         final agentStatus = tester.getRect(find.text('Working'));

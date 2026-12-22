@@ -643,7 +643,7 @@ AcpBuiltinProvider _builtinProvider({
     id: identity.acpProviderId,
     tool: tool,
     telemetryCategory: identity.acpTelemetryCategory,
-    label: identity.effectiveAcpLabel,
+    label: identity.label,
     launchCommand: launchCommand,
     executableProbe: AcpExecutableProbe(
       candidateExecutableNames: identity.acpCandidateExecutableNames,
@@ -713,7 +713,7 @@ final acpCopilotCliProvider = _builtinProvider(
   ),
 );
 
-/// Built-in Claude Agent SDK ACP provider.
+/// Built-in Claude Code ACP provider.
 final acpClaudeAgentProvider = _builtinProvider(
   tool: AgentLaunchTool.claudeCode,
   launchCommand: AcpLaunchCommand(executable: 'claude-agent-acp'),

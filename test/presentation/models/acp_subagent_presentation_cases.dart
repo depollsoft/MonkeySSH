@@ -483,7 +483,7 @@ void registerAcpSubagentPresentationTests() {
           AcpActivityUpdate({
             'sessionUpdate': 'subagent_update',
             'sessionId': 'claude',
-            'title': 'Claude Agent',
+            'title': 'Claude Code',
           }),
         )
         ..apply(
@@ -640,10 +640,10 @@ void registerAcpSubagentPresentationTests() {
       expect(tree.rootDecisions.map((i) => i.title), ['Approve deploy']);
       expect(tree.rootWork.map((i) => i.title), ['Check git status']);
 
-      // Codex has a pending permission so it is promoted ahead of Claude Agent.
+      // Codex has a pending permission so it is promoted ahead of Claude Code.
       expect(tree.agents.map((node) => node.agent.title), [
         'Codex',
-        'Claude Agent',
+        'Claude Code',
         'Legacy worker',
       ]);
       expect(tree.agents[0].needsInput, isTrue);
@@ -651,7 +651,7 @@ void registerAcpSubagentPresentationTests() {
         ('Push branch', AcpActivityPhase.needsInput),
       ]);
 
-      // Claude Agent carries its running terminal before its queued tool, plus
+      // Claude Code carries its running terminal before its queued tool, plus
       // its nested child subagent Verifier (which carries its own monitor).
       final claudeNode = tree.agents[1];
       expect(claudeNode.items.map((i) => (i.title, i.phase, i.subtitle)), [
@@ -1468,10 +1468,10 @@ void registerAcpSubagentPresentationTests() {
       expect(acpSubagentDisplayTitle('Codex', agentLabel: 'Codex'), 'Codex');
       expect(
         acpSubagentDisplayTitle(
-          'Claude Agent · Review PR #1141',
+          'Claude Code · Review PR #1141',
           agentLabel: 'Claude',
         ),
-        'Claude Agent · Review PR #1141',
+        'Claude Code · Review PR #1141',
       );
 
       expect(
