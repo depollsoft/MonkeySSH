@@ -77,16 +77,19 @@ func compatibleClaudeCLI() string {
 	if err != nil || !filepath.IsAbs(path) || strings.ContainsAny(path, "\r\n") {
 		return ""
 	}
-	if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(path), ".exe") {
-		return ""
+	if runtime.GOOS == "windows" {
+		if path = windowsClaudeExecutable(path); path == "" {
+			return ""
+		}
 	}
 	// A failed npm postinstall can leave an executable placeholder next
 	// to a current package.json. Verify unversioned launchers directly.
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return ""
+	// EvalSymlinks fails through a Windows junction, which fnm puts in front
+	// of every Node install; a broken link still fails the --version run.
+	version := ""
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		version = extractAgentVersionFromPath("claude", resolved)
 	}
-	version := extractAgentVersionFromPath("claude", resolved)
 	if version == "" {
 		version, _ = runAgentVersionProbeCommand("claude", path, "")
 	}
@@ -94,6 +97,29 @@ func compatibleClaudeCLI() string {
 		return ""
 	}
 	return path
+}
+
+// windowsClaudeExecutable returns the claude.exe that the adapter can spawn
+// for path, the `claude` found on PATH. Node can't spawn a batch file, and an
+// npm install puts only npm's claude.cmd shim on PATH. The shim runs the
+// package's bin\claude.exe from a fixed place: node_modules\ beside a global
+// shim, or ..\ from a project's node_modules\.bin\. claude-agent-acp follows
+// the shim the same way. Another batch file may set up the environment or
+// choose a different CLI, so it gives "".
+func windowsClaudeExecutable(path string) string {
+	if strings.EqualFold(filepath.Ext(path), ".exe") {
+		return path
+	}
+	if !strings.EqualFold(filepath.Base(path), "claude.cmd") {
+		return ""
+	}
+	for _, modules := range []string{"node_modules", ".."} {
+		exe := filepath.Join(filepath.Dir(path), modules, "@anthropic-ai", "claude-code", "bin", "claude.exe")
+		if info, err := os.Stat(exe); err == nil && info.Mode().IsRegular() {
+			return exe
+		}
+	}
+	return ""
 }
 
 // The Claude SDK runs in print mode, where the interactive /chrome default
