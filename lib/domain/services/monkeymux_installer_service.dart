@@ -1421,7 +1421,11 @@ Future<String> _runRawRemoteCommand(
     _monkeyMuxInstallTimeout,
   );
   final chunks = StreamIterator(
-    execSession.stdout.cast<List<int>>().transform(utf8.decoder),
+    // Windows tools write localized text and paths in the console code page.
+    // Every value read from this output is ASCII.
+    execSession.stdout.cast<List<int>>().transform(
+      const Utf8Decoder(allowMalformed: true),
+    ),
   );
   var finished = false;
   try {

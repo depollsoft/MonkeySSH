@@ -1357,7 +1357,9 @@ void main() {
                     '(WIN32: 2 ERROR_FILE_NOT_FOUND)\r\n',
               _ => null,
             };
-            if (output != null) return _execSession(output);
+            if (output != null) {
+              return _execSession(output, encoding: latin1);
+            }
           }
           return _execSession(
             _windowsOutputForCommand(
@@ -1569,9 +1571,11 @@ String _windowsOutputForCommand(
   return '';
 }
 
+// German output in a legacy code page, which is not valid UTF-8.
 const _certutilVirusInfected =
-    'CertUtil: -hashfile command FAILED: 0x800700e1 '
-    '(WIN32/HTTP: 225 ERROR_VIRUS_INFECTED)\r\n';
+    'CertUtil: -hashfile-Befehl ist fehlgeschlagen: 0x800700e1 '
+    '(WIN32/HTTP: 225 ERROR_VIRUS_INFECTED)\r\n'
+    'CertUtil: Der Vorgang konnte nicht ausgeführt werden.\r\n';
 
 String _outputForCommand(
   String command, {
@@ -1589,10 +1593,12 @@ String _outputForCommand(
 
 String _markedOutput(String output) => '$output\n__monkeymux_exec_done__:0\n';
 
-SSHSession _execSession(String stdoutText) {
+SSHSession _execSession(String stdoutText, {Encoding encoding = utf8}) {
   final session = MockSessionWithChannel();
   when(() => session.stdout).thenAnswer(
-    (_) => Stream<Uint8List>.value(Uint8List.fromList(utf8.encode(stdoutText))),
+    (_) => Stream<Uint8List>.value(
+      Uint8List.fromList(encoding.encode(stdoutText)),
+    ),
   );
   when(() => session.stderr).thenAnswer((_) => const Stream<Uint8List>.empty());
   when(session.close).thenReturn(null);

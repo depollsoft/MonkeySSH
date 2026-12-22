@@ -193,8 +193,14 @@ Windows blocked or removed the helper.
 1. Find the file and threat name in Windows Security's Protection history or
    with `Get-MpThreatDetection`.
 2. Build the same commit with `scripts/build_monkeymux_assets.sh` on Linux or
-   macOS. If the `sha256` in `manifest.json` is not the folder name of the
-   flagged helper, treat the file as tampered with and stop here.
+   macOS, unpack the Windows payload, and scan it on Windows with
+   `MpCmdRun.exe -Scan -ScanType 3 -File <path> -DisableRemediation`. If the
+   clean build is not flagged, treat the original file as suspect and stop here.
+   A match shows that our own build triggers the verdict, not that the original
+   file was intact. For that, compare the clean build's SHA-256 with a digest
+   taken from the file itself, such as the installer's check just before the
+   detection (`upload_complete` in the diagnostics log). The folder name only
+   records the expected digest. Without such a digest, leave the question open.
 3. Report the false positive to
    [Microsoft](https://www.microsoft.com/wdsi/filesubmission).
 4. Bump `monkeyMuxVersion`. The verdict covers the exact file, so the new build
