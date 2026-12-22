@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
@@ -25,6 +26,10 @@ import 'package:monkeyssh/domain/services/telemetry_service.dart';
 
 import '../../../helpers/recording_diagnostics_logger.dart';
 import '../../../helpers/telemetry_test_fakes.dart';
+
+/// The slow heartbeat waits for the next whole minute. On this clock that is
+/// exactly [pushPresenceSlowHeartbeatInterval] away.
+final _onTheMinute = Clock.fixed(DateTime.utc(2026, 12, 1, 12));
 
 const _fid = 'cTestFidThatMustNeverBeLogged';
 const _ticket = 'v1.k1.sealed-ticket-that-must-never-be-logged';
@@ -181,7 +186,7 @@ class _FakeLink implements PushHostLink {
   bool unsupported = false;
   bool presenceFails = false;
 
-  /// The heartbeat the helper accepts on push_presence (0.1.334+).
+  /// The heartbeat the helper accepts on push_presence (0.1.335+).
   int? heartbeatSeconds;
   String testResult = 'sent';
   void Function()? onTest;
@@ -550,7 +555,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       final short = <Timer>[];
       final long = <Timer>[];
       await runZoned(
-        () async {
+        () => withClock(_onTheMinute, () async {
           expect(await h.controller.enable(), isNull);
           h.controller.reportVisibility(foreground: true, viewedHostId: 2);
           await h.controller.syncNow();
@@ -566,7 +571,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           await h.controller.syncNow();
           expect(short.last.isActive, isTrue);
           expect(long.last.isActive, isFalse);
-        },
+        }),
         zoneSpecification: ZoneSpecification(
           createPeriodicTimer: (self, parent, zone, duration, callback) {
             final timer = parent.createPeriodicTimer(zone, duration, callback);
@@ -575,10 +580,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           },
           createTimer: (self, parent, zone, duration, callback) {
             final timer = parent.createTimer(zone, duration, callback);
-            if (duration >= pushPresenceSlowHeartbeatInterval ~/ 4 &&
-                duration <= pushPresenceSlowHeartbeatLimit) {
-              long.add(timer);
-            }
+            if (duration == pushPresenceSlowHeartbeatInterval) long.add(timer);
             return timer;
           },
         ),
@@ -639,12 +641,11 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         void Function()? tick;
         Timer? heartbeat;
         final failure = await runZoned(
-          h.controller.enable,
+          () => withClock(_onTheMinute, h.controller.enable),
           zoneSpecification: ZoneSpecification(
             createTimer: (self, parent, zone, duration, callback) {
               final timer = parent.createTimer(zone, duration, callback);
-              if (duration >= pushPresenceSlowHeartbeatInterval ~/ 4 &&
-                  duration <= pushPresenceSlowHeartbeatLimit) {
+              if (duration == pushPresenceSlowHeartbeatInterval) {
                 heartbeat = timer;
                 tick = () {
                   if (timer.isActive) callback();
