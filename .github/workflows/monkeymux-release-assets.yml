@@ -16,15 +16,35 @@ permissions:
   contents: read
 
 jobs:
+  sign-windows:
+    name: Sign Windows Helpers
+    if: vars.MONKEYMUX_WINDOWS_SIGNING == 'true'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/sign-windows-monkeymux.yml
+    with:
+      source-ref: ${{ github.sha }}
+
   monkeymux-assets:
     name: Build MonkeyMux Assets
+    needs: sign-windows
+    if: ${{ !cancelled() && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') }}
     runs-on: ${{ vars.MONKEYMUX_DEVELOPER_ID == 'true' && 'macos-26' || 'ubicloud-standard-4' }}
     timeout-minutes: 15
     steps:
       - name: Check signing configuration
         env:
           SIGNING: ${{ vars.MONKEYMUX_DEVELOPER_ID }}
+          WINDOWS_SIGNING: ${{ vars.MONKEYMUX_WINDOWS_SIGNING }}
         run: |
+          case "${WINDOWS_SIGNING:-}" in
+            '') echo "::warning::MonkeyMux Windows signing is not configured. See docs/monkeymux-assets.md." ;;
+            true) ;;
+            *) echo "::error::Expected MONKEYMUX_WINDOWS_SIGNING=true or unset."; exit 1 ;;
+          esac
           case "$SIGNING" in
             '') echo "::warning::MonkeyMux Developer ID signing is not configured. See docs/monkeymux-assets.md." ;;
             true)
@@ -129,6 +149,17 @@ jobs:
         with:
           path: ${{ runner.temp }}/signed-monkeymux
           key: ${{ steps.signed.outputs.cache-primary-key }}
+
+      - name: Download signed Windows helpers
+        if: needs.sign-windows.result == 'success'
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: monkeymux-windows-signed
+          path: ${{ runner.temp }}/windows-signed
+
+      - name: Package signed Windows helpers
+        if: needs.sign-windows.result == 'success'
+        run: python3 scripts/windows_monkeymux_signing.py package assets/monkeymux "$RUNNER_TEMP/windows-signed"
 
       - name: Upload assets
         uses: actions/upload-artifact@v7.0.2

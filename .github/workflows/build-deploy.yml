@@ -13,6 +13,11 @@ on:
         type: boolean
         default: false
         description: Skip building MonkeyMux assets because the caller already uploaded monkeymux-assets-artifact-name in this run
+      signed-windows-artifact-name:
+        required: false
+        type: string
+        default: ''
+        description: Artifact from sign-windows-monkeymux.yml to package. Empty ships unsigned Windows helpers.
       build-name:
         required: true
         type: string
@@ -475,9 +480,27 @@ jobs:
         if: steps.signed-preview.outputs.cache-hit == 'true'
         run: python3 scripts/sign_monkeymux_assets.py "$RUNNER_TEMP/signed-monkeymux" --reuse
 
+      - name: Download signed Windows helpers
+        if: inputs.signed-windows-artifact-name != ''
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ inputs.signed-windows-artifact-name }}
+          path: ${{ runner.temp }}/windows-signed
+
+      # A PR head from before Windows signing has no packaging script.
+      - name: Package signed Windows helpers
+        if: inputs.signed-windows-artifact-name != ''
+        run: |
+          if [ -f scripts/windows_monkeymux_signing.py ]; then
+            python3 scripts/windows_monkeymux_signing.py package assets/monkeymux "$RUNNER_TEMP/windows-signed"
+          else
+            echo "::error::This commit cannot package signed Windows helpers. Merge main into the branch."
+            exit 1
+          fi
+
       - name: Report preview without a matching signed helper
         if: github.event_name == 'pull_request' && steps.signed-preview.outputs.cache-hit != 'true'
-        run: echo "::notice::Using versioned preview helpers. No exact signed MonkeyMux cache hit from main."
+        run: echo "::notice::Using versioned preview helpers. No exact signed Mac MonkeyMux cache hit from main."
 
       - name: Upload assets
         uses: actions/upload-artifact@v7.0.2

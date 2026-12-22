@@ -25,6 +25,8 @@ on:
       - 'scripts/verify_monkeymux_assets.py'
       - 'scripts/android_signing.sh'
       - 'scripts/sign_monkeymux_assets.py'
+      - 'scripts/windows_monkeymux_signing.py'
+      - 'scripts/verify_windows_signatures.ps1'
       - 'scripts/cache_sqlite3_native_assets.sh'
       - 'scripts/fetch_pr_commits.py'
       - 'scripts/version_codename.py'
@@ -38,6 +40,7 @@ on:
       - '.github/workflows/build-deploy.yml'
       - '.github/workflows/deploy-private.yml'
       - '.github/workflows/monkeymux-release-assets.yml'
+      - '.github/workflows/sign-windows-monkeymux.yml'
       - '.github/workflows/firebase-distribution.yml'
       - '.github/workflows/preview.yml'
       - '.github/workflows/preview-ios.yml'
@@ -175,10 +178,24 @@ jobs:
             <!-- preview-build-number:${{ needs.compute-version.outputs.build-number }} -->
             <!-- preview-build-run-id:${{ github.run_id }} -->
 
+  sign-windows:
+    name: Sign Windows Helpers
+    needs: compute-version
+    if: vars.MONKEYMUX_WINDOWS_SIGNING == 'true' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/sign-windows-monkeymux.yml
+    with:
+      source-ref: ${{ github.event.pull_request.head.sha }}
+      pr-number: ${{ github.event.pull_request.number }}
+
   build-android:
     name: Build Android Preview
-    needs: compute-version
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci'
+    needs: [compute-version, sign-windows]
+    if: ${{ !cancelled() && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') && needs.compute-version.result == 'success' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci' }}
     permissions:
       actions: read
       contents: read
@@ -192,6 +209,7 @@ jobs:
       enable-diagnostics: true
       flavor: private
       source-ref: ${{ github.event.pull_request.head.sha }}
+      signed-windows-artifact-name: ${{ needs.sign-windows.result == 'success' && 'monkeymux-windows-signed' || '' }}
       deploy-ios-to: none
       deploy-android-to: none
       build-ios: false

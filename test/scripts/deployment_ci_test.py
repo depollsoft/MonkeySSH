@@ -301,6 +301,93 @@ class DeploymentContractsTest(unittest.TestCase):
         self.assertIn("github.ref == 'refs/heads/main'", save['if'])
         self.assertNotIn('assets/monkeymux/', save['with']['path'])
 
+    def authorize_windows_signing(self, roles, *, reviewers='1', author='owner', fork=False, **env):
+        """Run the real authorization step against a stub `gh`."""
+        step, = self.workflows['sign-windows-monkeymux.yml']['jobs']['authorize']['steps']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            head = 'someone/fork' if fork else 'org/repo'
+            cases = ''.join(f"*/collaborators/{user}/permission) echo {role} ;;\n" for user, role in roles.items())
+            (root / 'gh').write_text(
+                f'#!/bin/bash\ncase "$2" in\n{cases}*/pulls/7) echo "{author} {head}" ;;\n'
+                f'*/environments/windows-signing-review) echo "{reviewers}" ;;\n*) exit 1 ;;\nesac\n')
+            (root / 'gh').chmod(0o755)
+            output = root / 'output'
+            output.write_text('')
+            result = subprocess.run(['bash', '-ec', step['run']], capture_output=True, text=True, env={
+                **os.environ, 'PATH': f"{tmp}{os.pathsep}{os.environ['PATH']}", 'GITHUB_OUTPUT': str(output),
+                'GITHUB_REPOSITORY': 'org/repo', 'GITHUB_SHA': 'a' * 40, 'SOURCE_REF': 'a' * 40, 'PR_NUMBER': '',
+                'GITHUB_TRIGGERING_ACTOR': 'owner',
+                **{name: 'set' for name in step['env'] if name not in ('GH_TOKEN', 'PR_NUMBER', 'SOURCE_REF')}, **env})
+            return output.read_text().strip().removeprefix('environment=') if result.returncode == 0 else None
+
+    def test_windows_signing_is_automatic_only_for_main_and_maintainers(self):
+        roles = {'owner': 'admin', 'lead': 'maintain', 'writer': 'write'}
+        pr = {'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/7/merge',
+              'PR_NUMBER': '7', 'SOURCE_REF': 'b' * 40}
+        deploy = {**pr, 'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF': 'refs/heads/main'}
+        main = {'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/heads/main'}
+        release = {'GITHUB_EVENT_NAME': 'release', 'GITHUB_REF': 'refs/tags/v1.2.3'}
+        auto, review = 'windows-signing', 'windows-signing-review'
+        for expected, options in [
+            (auto, main), (auto, release), (auto, pr), (auto, {**pr, 'author': 'lead'}), (auto, deploy),
+            (review, {**pr, 'author': 'writer'}), (review, {**pr, 'author': 'Copilot'}),
+            # /deploy runs on main, but signs the PR author's code.
+            (review, {**deploy, 'author': 'writer'}),
+            (review, {**release, 'GITHUB_TRIGGERING_ACTOR': 'writer'}),
+            # An environment without reviewers would sign at once.
+            (None, {**pr, 'author': 'writer', 'reviewers': '0'}),
+            (None, {**pr, 'fork': True}), (None, {**pr, 'PR_NUMBER': ''}), (None, {**deploy, 'PR_NUMBER': ''}),
+            (None, {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF': 'refs/heads/branch'}),
+            (None, {**main, 'PUBLISHER': ''}),
+        ]:
+            with self.subTest(**options):
+                self.assertEqual(self.authorize_windows_signing(roles, **options), expected)
+
+    def test_only_the_windows_sign_job_can_reach_the_certificate(self):
+        name = 'sign-windows-monkeymux.yml'
+        jobs = self.workflows[name]['jobs']
+        self.assertEqual([job for job, body in jobs.items() if 'id-token' in body['permissions']], ['sign'])
+        sign = jobs['sign']
+        self.assertEqual(sign['environment'], '${{ needs.authorize.outputs.environment }}')
+        # No checkout and no shell: PR code cannot run beside the credentials.
+        self.assertFalse([s for s in sign['steps'] if 'run' in s or 'checkout' in s['uses']])
+        # Nor through a cached signing module that PR code could have written.
+        self.assertFalse([s for s in sign['steps'] if s['uses'].startswith('actions/cache')])
+        signer, = [s for s in sign['steps'] if s['uses'].startswith('azure/artifact-signing-action@')]
+        self.assertIs(signer['with']['cache-dependencies'], False)
+        steps = jobs['verify']['steps']
+        check = next(i for i, s in enumerate(steps) if 'verify_windows_signatures.ps1' in s.get('run', ''))
+        self.assertNotIn('if', steps[check])
+        save = next(i for i, s in enumerate(steps) if s.get('uses', '').startswith('actions/cache/save@'))
+        self.assertLess(check, save)
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", steps[save]['if'])
+        self.assertNotIn('workflow_dispatch', steps[save]['if'])
+
+        callers = [(filename, job, body) for filename, workflow in self.workflows.items()
+                   for job, body in workflow['jobs'].items() if body.get('uses') == './.github/workflows/' + name]
+        self.assertEqual({c[0] for c in callers},
+                         {'monkeymux-release-assets.yml', 'preview.yml', 'preview-ios.yml', 'preview-deploy.yml'})
+        for filename, job, body in callers:
+            with self.subTest(workflow=filename):
+                self.assertIn("vars.MONKEYMUX_WINDOWS_SIGNING == 'true'", body['if'])
+                self.assertEqual('pr-number' in body['with'], filename != 'monkeymux-release-assets.yml')
+                consumers = [b for b in self.workflows[filename]['jobs'].values() if job in b.get('needs', [])]
+                self.assertEqual(len(consumers), 1)
+                # Signing may be off, but a failed or rejected run stops the build.
+                for rule in ['!cancelled()', f"needs.{job}.result == 'success'", f"needs.{job}.result == 'skipped'"]:
+                    self.assertIn(rule, consumers[0]['if'])
+
+    def test_signed_windows_helpers_are_packaged_after_mac_signing_and_before_upload(self):
+        for filename in ['monkeymux-release-assets.yml', 'build-deploy.yml']:
+            with self.subTest(workflow=filename):
+                steps = self.workflows[filename]['jobs']['monkeymux-assets']['steps']
+                def index(text):
+                    return next(i for i, s in enumerate(steps) if text in s.get('run', '') + s.get('uses', ''))
+                self.assertLess(index('python3 scripts/sign_monkeymux_assets.py'),
+                                index('windows_monkeymux_signing.py package'))
+                self.assertLess(index('windows_monkeymux_signing.py package'), index('actions/upload-artifact@'))
+
     def test_preview_reuses_only_an_exact_verified_main_cache_without_credentials(self):
         jobs = self.workflows['build-deploy.yml']['jobs']
         validate = jobs['validate-build-inputs']

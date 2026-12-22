@@ -108,6 +108,12 @@ Private and production builds for both mobile platforms use the same Mac
 helper. Follow [the Developer ID setup](monkeymux-assets.md#enable-developer-id-signing)
 to add its identity to match and enable signing.
 
+### Windows helper signing
+
+The bundled Windows helpers can be signed with Azure Artifact Signing. Follow
+[the Windows signing setup](monkeymux-assets.md#enable-windows-signing) to
+create the account and enable it.
+
 ### Android Upload Keystore
 
 Generate a release keystore:
@@ -278,6 +284,8 @@ view show the latest status for each supported channel:
 | `iOS Production / App Store Metadata` | Sync Metadata |
 | `Android Private / Play Store Metadata` | Sync Metadata |
 | `Android Production / Play Store Metadata` | Sync Metadata |
+| `windows-signing` | Windows helper signing for `main`, releases and maintainers' PRs |
+| `windows-signing-review` | Windows helper signing that waits for approval |
 
 ### Build Numbers
 

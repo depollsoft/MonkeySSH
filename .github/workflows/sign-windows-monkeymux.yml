@@ -1,0 +1,293 @@
+name: Sign Windows MonkeyMux helpers
+
+# Authenticode-sign the two Windows helpers with Azure Artifact Signing and
+# upload them as `monkeymux-windows-signed`, one directory per unsigned SHA-256.
+# Callers gate this on vars.MONKEYMUX_WINDOWS_SIGNING and package the result
+# with scripts/windows_monkeymux_signing.py. See docs/monkeymux-assets.md.
+on:
+  workflow_call:
+    inputs:
+      source-ref:
+        required: true
+        type: string
+        description: Commit whose helpers are built and signed
+      pr-number:
+        required: false
+        type: string
+        default: ''
+        description: Pull request that source-ref belongs to. Empty for main and release tags.
+
+permissions: {}
+
+jobs:
+  # Decide who may sign before anything from source-ref runs. Main and a
+  # maintainer's own PR sign at once; everything else waits for a reviewer.
+  authorize:
+    name: Authorize Windows signing
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      environment: ${{ steps.authorize.outputs.environment }}
+    steps:
+      - name: Choose the signing environment
+        id: authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          SOURCE_REF: ${{ inputs.source-ref }}
+          ENDPOINT: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          PROFILE: ${{ vars.WINDOWS_SIGNING_PROFILE }}
+          PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          CLIENT_ID: ${{ vars.WINDOWS_SIGNING_CLIENT_ID }}
+          TENANT_ID: ${{ vars.WINDOWS_SIGNING_TENANT_ID }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          for name in ENDPOINT ACCOUNT PROFILE PUBLISHER CLIENT_ID TENANT_ID; do
+            [[ -n "${!name}" ]] || fail "Windows signing is enabled but WINDOWS_SIGNING_$name is not set."
+          done
+
+          # A failed lookup (bots, outside contributors, API errors) is not a maintainer.
+          is_maintainer() {
+            local role
+            role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$1/permission" --jq .role_name)" || return 1
+            [[ "$role" == admin || "$role" == maintain ]]
+          }
+
+          trusted=false
+          if [[ -n "$PR_NUMBER" ]]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || fail "Invalid pull request number."
+            pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.user.login + " " + (.head.repo.full_name // "")')"
+            [[ "${pr#* }" == "$GITHUB_REPOSITORY" ]] || fail "Refusing to sign helpers from a fork."
+            if is_maintainer "${pr%% *}"; then trusted=true; fi
+          elif [[ "$SOURCE_REF" != "$GITHUB_SHA" ]]; then
+            fail "Signing another commit requires its pull request number."
+          else
+            case "$GITHUB_EVENT_NAME/$GITHUB_REF" in
+              push/refs/heads/main|workflow_dispatch/refs/heads/main) trusted=true ;;
+              release/refs/tags/*|workflow_dispatch/refs/tags/v*)
+                if is_maintainer "$GITHUB_TRIGGERING_ACTOR"; then trusted=true; fi ;;
+              *) fail "Windows signing requires main, a release tag or a pull request." ;;
+            esac
+          fi
+
+          environment=windows-signing
+          if [[ "$trusted" != true ]]; then
+            environment=windows-signing-review
+            # GitHub creates a missing environment without protection, which
+            # would turn "wait for approval" into "sign at once".
+            reviewers="$(gh api "repos/$GITHUB_REPOSITORY/environments/$environment" \
+              --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length')" ||
+              fail "Could not read the $environment environment."
+            [[ "$reviewers" =~ ^[1-9][0-9]*$ ]] || fail "The $environment environment needs a required reviewer."
+            echo "::notice::Signing changed Windows helpers needs a maintainer's approval."
+          fi
+          echo "environment=$environment" >> "$GITHUB_OUTPUT"
+
+  # Runs source-ref's build script, so it gets no signing access.
+  # ubuntu-latest shares GitHub's cache with the Windows jobs. Ubicloud does not.
+  build:
+    name: Build unsigned Windows helpers
+    needs: authorize
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      key: ${{ steps.unpack.outputs.key }}
+      cached: ${{ steps.signed.outputs.cache-hit == 'true' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source-ref }}
+          path: source
+
+      - name: Fingerprint MonkeyMux inputs
+        id: fingerprint
+        run: |
+          value="$(bash source/scripts/build_monkeymux_assets.sh --print-fingerprint)"
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+
+      - name: Restore MonkeyMux assets
+        id: assets
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: assets/monkeymux/
+          key: monkeymux-assets-v1-Linux-${{ steps.fingerprint.outputs.value }}
+
+      - uses: actions/setup-go@v7.1.0
+        if: steps.assets.outputs.cache-hit != 'true'
+        with:
+          go-version-file: source/remote/monkeymux/go.mod
+          cache-dependency-path: source/remote/monkeymux/go.sum
+
+      # The builder checks the restored stamp and digests, and compiles only
+      # when they do not match.
+      - name: Build assets
+        env:
+          CACHE_HIT: ${{ steps.assets.outputs.cache-hit }}
+        run: |
+          if [[ "$CACHE_HIT" == true ]]; then
+            mkdir -p source/assets/monkeymux
+            cp -R assets/monkeymux/. source/assets/monkeymux/
+          fi
+          bash source/scripts/build_monkeymux_assets.sh
+
+      # The key covers the exact unsigned bytes and the identity they must be
+      # signed with, so a new publisher or profile never reuses old signatures.
+      - name: Unpack Windows helpers
+        id: unpack
+        env:
+          PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          PROFILE: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}/${{ vars.WINDOWS_SIGNING_ACCOUNT }}/${{ vars.WINDOWS_SIGNING_PROFILE }}
+        run: |
+          python3 scripts/windows_monkeymux_signing.py unpack source/assets/monkeymux windows-unsigned
+          key="$({ (cd windows-unsigned && find . -type f | LC_ALL=C sort)
+                   printf '%s\n' "$PUBLISHER" "$PROFILE"; } | sha256sum | cut -d ' ' -f 1)"
+          echo "key=monkeymux-windows-signed-v1-$key" >> "$GITHUB_OUTPUT"
+
+      - name: Look for signed copies of these helpers
+        id: signed
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: windows-signed
+          key: ${{ steps.unpack.outputs.key }}
+          enableCrossOsArchive: true
+          lookup-only: true
+
+      - name: Upload unsigned helpers
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: monkeymux-windows-unsigned
+          path: windows-unsigned
+          if-no-files-found: error
+          # Outlast a slow approval. GitHub allows up to 30 days for one.
+          retention-days: 30
+
+  # The only job that can reach the certificate. It never runs code or
+  # executables from source-ref.
+  sign:
+    name: Sign Windows helpers
+    needs: [authorize, build]
+    if: needs.build.outputs.cached != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    environment: ${{ needs.authorize.outputs.environment }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: monkeymux-windows-unsigned
+          path: windows-signed
+
+      - uses: azure/login@v3.1.0
+        with:
+          client-id: ${{ vars.WINDOWS_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.WINDOWS_SIGNING_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - uses: azure/artifact-signing-action@v2.0.0
+        with:
+          endpoint: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.WINDOWS_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\windows-signed
+          files-folder-filter: exe
+          files-folder-recurse: true
+          # The build job runs PR code that can write to the same cache scope.
+          # A cached signing module would run here with Azure credentials.
+          cache-dependencies: false
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: MonkeyMux
+          description-url: https://github.com/depollsoft/MonkeySSH
+
+      - name: Upload signed helpers for verification
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: monkeymux-windows-signed-unverified
+          path: windows-signed
+          if-no-files-found: error
+          retention-days: 1
+
+  # Check fresh and cached signatures alike, with Windows' own trust policy.
+  verify:
+    name: Verify signed Windows helpers
+    needs: [build, sign]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.sign.result == 'success' ||
+       (needs.sign.result == 'skipped' && needs.build.outputs.cached == 'true'))
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: monkeymux-windows-unsigned
+          path: windows-unsigned
+
+      - name: Restore signed helpers
+        if: needs.build.outputs.cached == 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: windows-signed
+          key: ${{ needs.build.outputs.key }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Download signed helpers
+        if: needs.build.outputs.cached != 'true'
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: monkeymux-windows-signed-unverified
+          path: windows-signed
+
+      - name: Verify signatures and contents
+        shell: pwsh
+        env:
+          PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          python scripts/windows_monkeymux_signing.py check windows-unsigned windows-signed
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/verify_windows_signatures.ps1 -Directory windows-signed -Publisher $env:PUBLISHER
+
+      # A PR's cache is visible only to that PR. A manual run on main can sign
+      # PR code (/deploy), so only a push may write the cache releases read.
+      - name: Cache signed helpers
+        if: >-
+          needs.build.outputs.cached != 'true' &&
+          (github.event_name == 'pull_request' ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: windows-signed
+          key: ${{ needs.build.outputs.key }}
+          enableCrossOsArchive: true
+
+      - name: Upload verified helpers
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: monkeymux-windows-signed
+          path: windows-signed
+          if-no-files-found: error
+          retention-days: 1
