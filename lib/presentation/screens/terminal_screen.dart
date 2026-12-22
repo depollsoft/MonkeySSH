@@ -1113,6 +1113,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   // described the helper upload; the next fresh install is not asked again.
   bool _monkeyMuxInstallPreApproved = false;
   bool _monkeyMuxAttachEstablished = false;
+  // The accepted Restore whose skipped windows are still to be reported.
+  ({int connectionId, String sessionName, MonkeyMuxInstallation installation})?
+  _pendingRestoreReport;
   Timer? _initialMonkeyMuxWindowWait;
   _DefaultMuxWindow? _defaultMuxWindow;
   _PendingMonkeyMuxServerReplacement? _pendingMonkeyMuxServerReplacement;
@@ -7107,6 +7110,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           recovery = (token: offer.token, restore: restore);
         }
       }
+      _pendingRestoreReport = (recovery?.restore ?? false)
+          ? (
+              connectionId: session.connectionId,
+              sessionName: sessionName,
+              installation: installation,
+            )
+          : null;
       return (
         installation: installation,
         updatePolicy: updatePolicy,
@@ -7169,6 +7179,39 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       return null;
     }
+  }
+
+  /// Tells the user when an accepted Restore left windows behind.
+  Future<void> _reportUnrestoredWindows(SshSession session) async {
+    final report = _pendingRestoreReport;
+    if (report == null ||
+        report.connectionId != session.connectionId ||
+        report.sessionName != _tmuxSessionName) {
+      return;
+    }
+    _pendingRestoreReport = null;
+    final status = await _monkeyMuxService.runningServerStatus(
+      session,
+      report.installation,
+      report.sessionName,
+    );
+    final count = status?.unrestoredWindowCount ?? 0;
+    if (count == 0 || !mounted || _connectionId != session.connectionId) {
+      return;
+    }
+    DiagnosticsLogService.instance.warning(
+      'monkeymux.recovery',
+      'windows_unrestored',
+      fields: {'connectionId': session.connectionId, 'count': count},
+    );
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Couldn’t restore ${count == 1 ? '1 window' : '$count windows'}. '
+          'MonkeyMux will offer to restore again after this workspace stops.',
+        ),
+      ),
+    );
   }
 
   Future<
@@ -10152,6 +10195,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
           if (windows.isNotEmpty) {
             _monkeyMuxAttachEstablished = true;
+            unawaited(_reportUnrestoredWindows(session));
             if (_tmuxOwnershipConfirmed &&
                 _unconfirmedNotificationReuseConnectionId ==
                     session.connectionId) {

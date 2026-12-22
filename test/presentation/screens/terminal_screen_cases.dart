@@ -29075,6 +29075,12 @@ void registerTerminalScreenTests({required int partIndex}) {
             }
             expect(commands, isEmpty);
 
+            // The restored server reports the windows it had to skip.
+            mux.runningStatus = const MonkeyMuxServerStatus(
+              version: '0.1.336',
+              capabilities: <String>{},
+              unrestoredWindowCount: 2,
+            );
             await tester.tap(find.text(choice));
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 300));
@@ -29086,6 +29092,10 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(command, contains('--recovery $action-$token'));
             expect(command, isNot(contains('--existing')));
             expect(find.text('Restore 6 windows?'), findsNothing);
+            expect(
+              find.textContaining('Couldn’t restore 2 windows.'),
+              choice == 'Restore' ? findsOneWidget : findsNothing,
+            );
             await tester.pumpWidget(const SizedBox.shrink());
             await tester.pump();
           },

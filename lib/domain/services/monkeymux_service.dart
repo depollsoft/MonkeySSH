@@ -277,6 +277,7 @@ class MonkeyMuxServerStatus {
     required this.capabilities,
     this.serverId,
     this.nativeAcpWindowCount = 0,
+    this.unrestoredWindowCount = 0,
     this.installation,
   });
 
@@ -304,6 +305,10 @@ class MonkeyMuxServerStatus {
 
   /// Number of live native ACP windows reported by the initial window list.
   final int nativeAcpWindowCount;
+
+  /// Number of saved windows that Restore could not bring back. The helper
+  /// keeps them for the next Restore.
+  final int unrestoredWindowCount;
 
   /// Whether replacing this server would interrupt a native agent session.
   bool get hasNativeAcpWindows => nativeAcpWindowCount > 0;
@@ -3329,6 +3334,7 @@ class MonkeyMuxService
         version: status.version,
         capabilities: status.capabilities,
         nativeAcpWindowCount: status.nativeAcpWindowCount,
+        unrestoredWindowCount: status.unrestoredWindowCount,
         installation: installation,
       );
       _stateFor(_MonkeyMuxWatchKey(session.connectionId, sessionName))
@@ -4259,6 +4265,7 @@ Future<MonkeyMuxServerStatus?> _readRunningServerStatus(
           version: response.version,
           capabilities: response.capabilities.toSet(),
           serverId: response.serverId,
+          unrestoredWindowCount: response.unrestoredWindowCount,
         );
         status = helloStatus;
         // Helpers without native ACP window support cannot own an in-process
@@ -4276,6 +4283,7 @@ Future<MonkeyMuxServerStatus?> _readRunningServerStatus(
             version: currentStatus.version,
             capabilities: currentStatus.capabilities,
             serverId: currentStatus.serverId,
+            unrestoredWindowCount: currentStatus.unrestoredWindowCount,
             nativeAcpWindowCount: response.windows
                 .where(
                   (window) => window.nativeAcpBridgeId?.isNotEmpty ?? false,
@@ -5373,6 +5381,7 @@ class _MonkeyMuxControlResponse {
     this.timedOut = false,
     this.version,
     this.capabilities = const [],
+    this.unrestoredWindowCount = 0,
     this.hasForegroundClient = false,
     this.imageIds = const [],
     this.imagesAcknowledged = false,
@@ -5422,6 +5431,10 @@ class _MonkeyMuxControlResponse {
           final List<Object?> capabilities =>
             capabilities.whereType<String>().toList(growable: false),
           _ => const <String>[],
+        },
+        unrestoredWindowCount: switch (json['unrestoredWindowCount']) {
+          final int count when count > 0 => count,
+          _ => 0,
         },
         hasForegroundClient: json['hasForegroundClient'] == true,
         imageIds: switch (json['imageIds']) {
@@ -5487,6 +5500,7 @@ class _MonkeyMuxControlResponse {
   final bool timedOut;
   final String? version;
   final List<String> capabilities;
+  final int unrestoredWindowCount;
   final bool hasForegroundClient;
   final List<String> imageIds;
   final bool imagesAcknowledged;
@@ -5527,6 +5541,7 @@ class _MonkeyMuxControlResponse {
     timedOut: timedOut,
     version: version ?? this.version,
     capabilities: capabilities,
+    unrestoredWindowCount: unrestoredWindowCount,
     hasForegroundClient: hasForegroundClient,
     imageIds: imageIds,
     imagesAcknowledged: imagesAcknowledged,
