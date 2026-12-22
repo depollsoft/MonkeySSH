@@ -2109,6 +2109,8 @@ void registerTerminalScreenTests({required int partIndex}) {
     }
 
     setUp(() {
+      // A command that an earlier test left unanswered would hold up this one.
+      resetQueuedSshExecsForTesting();
       db = AppDatabase.forTesting(NativeDatabase.memory());
       hostRepository = _MockHostRepository();
       sshClient = _MockSshClient();
@@ -2605,7 +2607,11 @@ void registerTerminalScreenTests({required int partIndex}) {
             await _settle(tester);
             await tester.pump(const Duration(seconds: 2));
             level.value = UserEngagement.watching;
-            await tester.pump(const Duration(seconds: 5));
+            // Well past the read that every minute starts with.
+            await tester.pump(
+              untilSharedTick(const Duration(minutes: 1)) +
+                  const Duration(seconds: 5),
+            );
             shellWrites.clear();
 
             hostClipboard = 'new';
