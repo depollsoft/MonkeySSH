@@ -745,10 +745,18 @@ class _NativeAcpLaunchState {
     required this.phase,
     required this.resuming,
     required this.startedAt,
+    this.bridgeId,
+    this.resumeSessionId,
   });
 
   final int generation;
   final int navigationGeneration;
+
+  /// The window being opened, or null while a new chat has none yet.
+  final String? bridgeId;
+
+  /// The saved chat a new window is being started for, if any.
+  final String? resumeSessionId;
   final String providerId;
   final String providerLabel;
   final _NativeAcpLaunchPhase phase;
@@ -764,6 +772,8 @@ class _NativeAcpLaunchState {
         phase: phase,
         resuming: resuming,
         startedAt: startedAt,
+        bridgeId: bridgeId,
+        resumeSessionId: resumeSessionId,
       );
 }
 
@@ -1155,7 +1165,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   _pendingNativeAcpOpenTarget;
   int? _unconfirmedNotificationReuseConnectionId;
   bool _retriedNotificationReconnect = false;
-  String? _nativeAcpReconnectOwnedKeyValue;
+  // One entry per reconnect in progress. A chat left while it loads keeps
+  // loading, so several can be in progress, even for the same chat.
+  final List<String> _nativeAcpReconnectOwnedKeyValues = [];
   Future<void>? _openingNativeAcpWindow;
   _NativeAcpLaunchState? _nativeAcpLaunchState;
   _NativeAcpCloseRecovery? _pendingNativeAcpCloseRecovery;
@@ -8352,7 +8364,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (window == null) {
       // The push can beat the new window's first snapshot. Keep the current
       // viewport until we know where to go, and let newer navigation win.
-      final generation = _beginNativeAcpNavigation();
+      final generation = _beginNativeAcpNavigation(session);
       bool stillCurrent() =>
           generation == _nativeAcpNavigationGeneration &&
           identical(session, _foregroundPushSession(target));
@@ -10083,6 +10095,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       onWindowLoadStalled: _recoverTmuxWindowPanel,
       onSessionEnded: _handleMuxSessionEnded,
       activeNativeAcpSessionKey: _activeNativeAcpSessionKey,
+      openingNativeChat: _openingNativeChat,
       nativeChatActions: _nativeChatActions,
       scopeWorkingDirectory: resolveTmuxAiSessionScopeWorkingDirectory(
         activeNativeWorkingDirectory: _activeNativeAcpWorkingDirectoryPath,
@@ -10091,6 +10104,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sessionWorkingDirectory: session.workingDirectory,
       ),
     );
+  }
+
+  OpeningNativeChat? get _openingNativeChat {
+    final launch = _nativeAcpLaunchState;
+    return launch == null ? null : (bridgeId: launch.bridgeId);
   }
 
   String? get _activeNativeAcpWorkingDirectoryPath {
@@ -10617,60 +10635,67 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   /// Opens the tmux window navigator bottom sheet and handles the
   /// selected action.
-  Future<void> _openTmuxNavigator() => _runExclusiveTerminalAction(
-    _TerminalExclusiveAction.tmuxNavigator,
-    () async {
-      final connectionId = _connectionId;
-      if (connectionId == null || _tmuxSessionName == null) return;
+  Future<void> _openTmuxNavigator() async {
+    ({SshSession session, TmuxNavigatorAction action})? chosen;
+    await _runExclusiveTerminalAction(
+      _TerminalExclusiveAction.tmuxNavigator,
+      () async {
+        final connectionId = _connectionId;
+        if (connectionId == null || _tmuxSessionName == null) return;
 
-      final session = _sessionsNotifier?.getSession(connectionId);
-      if (session == null) return;
+        final session = _sessionsNotifier?.getSession(connectionId);
+        if (session == null) return;
 
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
-      final isProUser = monetizationState.allowsFeature(
-        MonetizationFeature.agentLaunchPresets,
-      );
-      final agentWindowModePreference = await ref
-          .read(agentWindowModePreferenceNotifierProvider.notifier)
-          .initializedValue();
-      if (!mounted) return;
-      final currentWindowCount = _currentTmuxWindowsSnapshot?.length ?? 0;
-      unawaited(
-        ref
-            .read(telemetryServiceProvider)
-            .logMuxNavigatorOpened(
-              backend: _telemetryMuxBackendName(_activeMuxBackend),
-              windowCount: currentWindowCount,
-            ),
-      );
+        final monetizationState =
+            ref.read(monetizationStateProvider).asData?.value ??
+            ref.read(monetizationServiceProvider).currentState;
+        final isProUser = monetizationState.allowsFeature(
+          MonetizationFeature.agentLaunchPresets,
+        );
+        final agentWindowModePreference = await ref
+            .read(agentWindowModePreferenceNotifierProvider.notifier)
+            .initializedValue();
+        if (!mounted) return;
+        final currentWindowCount = _currentTmuxWindowsSnapshot?.length ?? 0;
+        unawaited(
+          ref
+              .read(telemetryServiceProvider)
+              .logMuxNavigatorOpened(
+                backend: _telemetryMuxBackendName(_activeMuxBackend),
+                windowCount: currentWindowCount,
+              ),
+        );
 
-      final action = await showTmuxNavigator(
-        context: context,
-        session: session,
-        tmuxSessionName: _tmuxSessionName!,
-        remoteMuxBackend: _activeMuxBackend,
-        remoteMultiplexerService: _activeRemoteMultiplexerService,
-        tmuxExtraFlags: _activeTmuxExtraFlags,
-        isProUser: isProUser,
-        startClisInYoloMode: _startClisInYoloMode,
-        agentWindowModePreference: agentWindowModePreference,
-        scopeWorkingDirectory: resolveTmuxAiSessionScopeWorkingDirectory(
-          activeNativeWorkingDirectory: _activeNativeAcpWorkingDirectoryPath,
-          liveTerminalWorkingDirectory: _liveWorkingDirectoryPath,
-          tmuxWorkingDirectory: _tmuxWorkingDirectory,
-          sessionWorkingDirectory: session.workingDirectory,
-        ),
-        activeNativeAcpSessionKey: _activeNativeAcpSessionKey,
-        initialWindows: _currentTmuxWindowsSnapshot?.toList(growable: false),
-      );
+        final action = await showTmuxNavigator(
+          context: context,
+          session: session,
+          tmuxSessionName: _tmuxSessionName!,
+          remoteMuxBackend: _activeMuxBackend,
+          remoteMultiplexerService: _activeRemoteMultiplexerService,
+          tmuxExtraFlags: _activeTmuxExtraFlags,
+          isProUser: isProUser,
+          startClisInYoloMode: _startClisInYoloMode,
+          agentWindowModePreference: agentWindowModePreference,
+          scopeWorkingDirectory: resolveTmuxAiSessionScopeWorkingDirectory(
+            activeNativeWorkingDirectory: _activeNativeAcpWorkingDirectoryPath,
+            liveTerminalWorkingDirectory: _liveWorkingDirectoryPath,
+            tmuxWorkingDirectory: _tmuxWorkingDirectory,
+            sessionWorkingDirectory: session.workingDirectory,
+          ),
+          activeNativeAcpSessionKey: _activeNativeAcpSessionKey,
+          openingNativeChat: _openingNativeChat,
+          initialWindows: _currentTmuxWindowsSnapshot?.toList(growable: false),
+        );
 
-      if (!mounted || action == null) return;
-
+        if (action != null) chosen = (session: session, action: action);
+      },
+    );
+    // Outside the exclusive action: a chat opened from here can load for a
+    // while, and the navigator is the way to another window meanwhile.
+    if (chosen case (:final session, :final action) when mounted) {
       await _performTmuxNavigatorAction(session, action);
-    },
-  );
+    }
+  }
 
   Future<void> _performTmuxNavigatorAction(
     SshSession session,
@@ -10695,7 +10720,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ).toString(),
           );
         case TmuxSwitchWindowAction(:final windowIndex, :final windowId):
-          final navigationGeneration = _beginNativeAcpNavigation();
+          final navigationGeneration = _beginNativeAcpNavigation(session);
           pendingNavigationGeneration = navigationGeneration;
           await _switchTmuxWindow(session, windowIndex, windowId: windowId);
           if (!mounted ||
@@ -10715,7 +10740,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           :final windowName,
           :final agentTool,
         ):
-          final navigationGeneration = _beginNativeAcpNavigation();
+          final navigationGeneration = _beginNativeAcpNavigation(session);
           pendingNavigationGeneration = navigationGeneration;
           var launchCommand = command;
           var launchWindowName = windowName;
@@ -10852,7 +10877,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           :final workingDirectory,
           :final agentTool,
         ):
-          final navigationGeneration = _beginNativeAcpNavigation();
+          final navigationGeneration = _beginNativeAcpNavigation(session);
           pendingNavigationGeneration = navigationGeneration;
           await _createTmuxWindow(
             session,
@@ -11024,9 +11049,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  int _beginNativeAcpNavigation() {
+  /// Starts a move to another window.
+  ///
+  /// A native chat that is still opening can no longer take the screen, so
+  /// its starting view stops covering it now rather than when its agent
+  /// answers. The agent itself keeps loading.
+  int _beginNativeAcpNavigation(SshSession session) {
     final generation = ++_nativeAcpNavigationGeneration;
     _nativeAcpPendingNavigationGenerations.add(generation);
+    _cancelNativeAcpWindowOpen(abandon: true);
+    final launch = _nativeAcpLaunchState;
+    if (launch != null) _finishNativeAcpLaunch(session, launch.generation);
     return generation;
   }
 
@@ -11160,10 +11193,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         unarchiveFirst: unarchiveFirst,
       );
     }
-    if (_nativeAcpLaunchState != null) return;
-    final navigationGeneration = ++_nativeAcpNavigationGeneration;
     if (providerId == null) {
-      _nativeAcpPendingNavigationGenerations.add(navigationGeneration);
+      final navigationGeneration = _beginNativeAcpNavigation(session);
       try {
         await _performNativeAcpSessionStart(
           session,
@@ -11179,6 +11210,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       return;
     }
+    // A repeated tap on a saved chat must not resume it twice. Any other
+    // launch takes the screen from the one before it, which finishes in the
+    // window bar.
+    final launching = _nativeAcpLaunchState;
+    if (resumeSessionId != null &&
+        launching?.resumeSessionId == resumeSessionId &&
+        launching?.providerId == providerId) {
+      return;
+    }
+    final navigationGeneration = ++_nativeAcpNavigationGeneration;
+    _cancelNativeAcpWindowOpen(abandon: true);
     final providerLabel = _acpProviderLabel(providerId);
     final generation = ++_nativeAcpLaunchGeneration;
     _beginNativeAcpLaunch(
@@ -11191,6 +11233,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         phase: _NativeAcpLaunchPhase.resolvingAdapter,
         resuming: resumeSessionId != null,
         startedAt: DateTime.now(),
+        resumeSessionId: resumeSessionId,
       ),
     );
     try {
@@ -11246,6 +11289,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
 
+    final navigationGeneration = _nativeAcpNavigationGeneration;
     final adapterLaunch = await _resolveNativeAdapterLaunch(
       session,
       providerId,
@@ -11442,7 +11486,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _host?.terminalFontFamily ?? ref.read(fontFamilyNotifierProvider);
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
-          _openNativeAcpSession(key);
+          // A user who moved on stays there; the window bar has the chat.
+          if (navigationGeneration == _nativeAcpNavigationGeneration) {
+            _openNativeAcpSession(key);
+          }
         case AcpSessionLaunchFailed(
           terminalAuthentication: final terminalSignIn?,
         ):
@@ -11685,25 +11732,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? workingDirectory,
     String? requestedSessionId,
     String? requestedSessionRef,
-    int? requestGeneration,
     ShareReconnect? share,
     bool showLiveChatImmediately = false,
     bool restoringViewport = false,
     _DefaultMuxWindow? defaultWindow,
     int? navigationGeneration,
   }) {
-    // A queued open re-enters here once the previous one settles, possibly
-    // after this screen was disposed or switched to another session. Nothing
-    // below may pause parsing or call setState for a session it doesn't own.
+    // Nothing below may pause parsing or call setState for a session this
+    // screen doesn't own.
     if (!mounted ||
         share?.isCurrent() == false ||
         !identical(sshSession, _activeSession()) ||
         !_isTmuxActive ||
         _activeMuxBackend != RemoteMuxBackend.monkeyMux ||
         (navigationGeneration != null &&
-            navigationGeneration != _nativeAcpNavigationGeneration) ||
-        (requestGeneration != null &&
-            requestGeneration != _nativeAcpWindowRequestGeneration)) {
+            navigationGeneration != _nativeAcpNavigationGeneration)) {
       return Future<void>.value();
     }
 
@@ -11756,11 +11799,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     final requestedNavigationGeneration =
         navigationGeneration ?? _nativeAcpNavigationGeneration;
-    if (opening != null && requestGeneration == null) {
-      _cancelNativeAcpWindowOpen();
-    }
-    final requestedGeneration =
-        requestGeneration ?? ++_nativeAcpWindowRequestGeneration;
+    // Opening another window leaves this one's agent loading. Waiting for it
+    // would keep the chosen window off screen for as long as that takes.
+    if (opening != null) _cancelNativeAcpWindowOpen(abandon: true);
+    final requestedGeneration = ++_nativeAcpWindowRequestGeneration;
     _pendingNativeAcpOpenTarget = (
       bridgeId: bridgeId,
       providerId: providerId,
@@ -11769,50 +11811,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       requestGeneration: requestedGeneration,
       navigationGeneration: requestedNavigationGeneration,
     );
-    if (opening != null) {
-      final settledOpening = opening.then<void>(
-        (_) {},
-        onError: (Object _, StackTrace _) {},
-      );
-      final tracksNavigation = requestGeneration == null;
-      if (tracksNavigation) {
-        _nativeAcpPendingNavigationGenerations.add(
-          requestedNavigationGeneration,
-        );
-      }
-      return settledOpening.then((_) async {
-        try {
-          await _openServerOwnedNativeAcpWindow(
-            sshSession,
-            windowIndex: windowIndex,
-            windowId: windowId,
-            bridgeId: bridgeId,
-            providerId: providerId,
-            workingDirectory: workingDirectory,
-            requestedSessionId: requestedSessionId,
-            requestedSessionRef: requestedSessionRef,
-            requestGeneration: requestedGeneration,
-            share: share,
-            showLiveChatImmediately: showLiveChatImmediately,
-            restoringViewport: restoringViewport,
-            defaultWindow: defaultWindow,
-            navigationGeneration: requestedNavigationGeneration,
-          );
-        } finally {
-          if (_pendingNativeAcpOpenTarget?.requestGeneration ==
-              requestedGeneration) {
-            _pendingNativeAcpOpenTarget = null;
-          }
-          if (tracksNavigation) {
-            _nativeAcpPendingNavigationGenerations.remove(
-              requestedNavigationGeneration,
-            );
-            await _retryPendingNativeAcpCloseRecovery();
-          }
-        }
-      });
-    }
-
     final completer = Completer<void>();
     final cancellation = Completer<void>();
     _openingNativeAcpBridgeId = bridgeId;
@@ -11835,6 +11833,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           phase: _NativeAcpLaunchPhase.startingSession,
           resuming: true,
           startedAt: DateTime.now(),
+          bridgeId: bridgeId,
         ),
       );
     }
@@ -12211,7 +12210,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     final previousKey = _activeNativeAcpSessionKey;
-    _nativeAcpReconnectOwnedKeyValue = provisionalKey.value;
+    _nativeAcpReconnectOwnedKeyValues.add(provisionalKey.value);
     _openNativeAcpSession(provisionalKey, preserveNavigationGeneration: true);
     DiagnosticsLogService.instance.info(
       'acp.window',
@@ -12337,9 +12336,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           restoreAfterFailedHandoff();
       }
     } finally {
-      if (_nativeAcpReconnectOwnedKeyValue == provisionalKey.value) {
-        _nativeAcpReconnectOwnedKeyValue = null;
-      }
+      _nativeAcpReconnectOwnedKeyValues.remove(provisionalKey.value);
     }
   }
 
@@ -12527,8 +12524,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         pending.requestGeneration == _nativeAcpWindowRequestGeneration &&
         pending.navigationGeneration == _nativeAcpNavigationGeneration &&
         state.closedBridgeIds.contains(pending.bridgeId)) {
-      // A queued target still shows the original lookup's overlay. Retire
-      // both without waiting for that lookup or affecting another launch.
+      // Retire its starting view too, without waiting for the lookup or
+      // affecting another launch.
       final openingGeneration = _openingNativeAcpNavigationGeneration;
       _nativeAcpWindowRequestGeneration++;
       _nativeAcpPendingNavigationGenerations.remove(
@@ -12885,7 +12882,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // A new session still being set up belongs to its launch.
       connectOnMount:
           !initialContinue &&
-          _nativeAcpReconnectOwnedKeyValue != key.value &&
+          !_nativeAcpReconnectOwnedKeyValues.contains(key.value) &&
           key.acpSessionId.isNotEmpty,
       composerFocusController: _nativeComposerFocusController,
       chatActions: _nativeChatActions,
@@ -12949,7 +12946,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     final launchGeneration = ++_nativeAcpLaunchGeneration;
-    final navigationGeneration = _beginNativeAcpNavigation();
+    final navigationGeneration = _beginNativeAcpNavigation(session);
     final launchLabel =
         _nativeProfileDisplayLabel(providerId, adapterLaunch.profile) ??
         tool.label;

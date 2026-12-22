@@ -362,6 +362,7 @@ Future<TmuxNavigatorAction?> showTmuxNavigator({
   String? tmuxExtraFlags,
   String? scopeWorkingDirectory,
   AcpSessionKey? activeNativeAcpSessionKey,
+  OpeningNativeChat? openingNativeChat,
   List<TmuxWindow>? initialWindows,
   bool initialArranging = false,
 }) {
@@ -382,6 +383,7 @@ Future<TmuxNavigatorAction?> showTmuxNavigator({
       scopeWorkingDirectory: scopeWorkingDirectory,
       focusActiveWindow: focusActiveWindow,
       activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+      openingNativeChat: openingNativeChat,
       initialWindows: initialWindows,
       initialArranging: initialArranging,
     ),
@@ -1095,6 +1097,7 @@ class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
     this.scopeWorkingDirectory,
     this.focusActiveWindow = false,
     this.activeNativeAcpSessionKey,
+    this.openingNativeChat,
     this.initialWindows,
     this.initialArranging = false,
   });
@@ -1114,6 +1117,9 @@ class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
 
   /// The native session that fills the viewport, if any.
   final AcpSessionKey? activeNativeAcpSessionKey;
+
+  /// The native chat still opening over the viewport, if any.
+  final OpeningNativeChat? openingNativeChat;
 
   /// The window list the terminal already shows. The sheet renders it on its
   /// first frame and refreshes behind it instead of opening on a spinner.
@@ -1909,11 +1915,14 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     arranging: _arranging,
     autofocus:
         widget.focusActiveWindow &&
+        widget.openingNativeChat == null &&
         session.key == widget.activeNativeAcpSessionKey,
     presentation: MuxWindowPresentation.session(
       session,
       index: _projection.nativeIndices[session.key]!,
-      isActive: widget.activeNativeAcpSessionKey == session.key,
+      isActive:
+          widget.openingNativeChat == null &&
+          widget.activeNativeAcpSessionKey == session.key,
       folder: _projection.folderLabels[session.key],
     ),
     onClose: () => unawaited(
@@ -1995,6 +2004,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     final isActive = isMuxWindowSelectedHere(
       window,
       widget.activeNativeAcpSessionKey,
+      opening: widget.openingNativeChat,
     );
     final nativeSession = _projection.sessionForWindow(window);
     final presentation = MuxWindowPresentation.window(
@@ -2579,12 +2589,27 @@ Future<Map<(String, String), String>> loadRecentNativeWindowTitles(
   }
 }
 
+/// A native chat whose starting view covers the window shown before it.
+/// [bridgeId] is null until a new chat has a window of its own.
+typedef OpeningNativeChat = ({String? bridgeId});
+
 /// A native chat is selected by this device. Only terminal selection follows
 /// the server, and only while the terminal is on screen.
-bool isMuxWindowSelectedHere(TmuxWindow window, AcpSessionKey? chat) =>
-    window.isNativeAcp
-    ? window.nativeAcpBridgeId == chat?.bridgeId
-    : chat == null && window.isActive;
+///
+/// While a chat is [opening], only its own window counts: the one it covers
+/// is no longer on screen, so choosing it has to go back to it.
+bool isMuxWindowSelectedHere(
+  TmuxWindow window,
+  AcpSessionKey? chat, {
+  OpeningNativeChat? opening,
+}) {
+  if (opening != null) {
+    return window.isNativeAcp && window.nativeAcpBridgeId == opening.bridgeId;
+  }
+  return window.isNativeAcp
+      ? window.nativeAcpBridgeId == chat?.bridgeId
+      : chat == null && window.isActive;
+}
 
 // The badge already names routine ready, running and waiting states. Keep
 // distinctive details such as read-only, scheduled work and cancellation.
