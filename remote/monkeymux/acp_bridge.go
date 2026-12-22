@@ -213,7 +213,7 @@ type acpBridgeInfo struct {
 	OldestPendingPermission uint64 `json:"oldestPendingPermission,omitempty"`
 	OldestPendingInput      uint64 `json:"oldestPendingInput,omitempty"`
 	// OldestPendingRequests identifies those two requests, by push kind.
-	// Bridges before 0.1.336 leave it out.
+	// Bridges before 0.1.337 leave it out.
 	OldestPendingRequests map[string]acpPendingRequest `json:"oldestPendingRequests,omitempty"`
 	CompletedSessionRef   string                       `json:"completedSessionRef,omitempty"`
 	CompletedSessionSince uint64                       `json:"completedSessionSince,omitempty"`

@@ -588,7 +588,7 @@ connection's attach client id, and one of three states.
 
 The heartbeat is 20 seconds. Because each report wakes the phone's radio, a
 report also allows for a longer one (`heartbeatSeconds: 75`), and a helper from
-0.1.336 on names what it accepts (up to 90 seconds) in its acknowledgement. The
+0.1.337 on names what it accepts (up to 90 seconds) in its acknowledgement. The
 app reports about once a minute once every connection it reports to agreed. The
 limits below are for the 20-second heartbeat; the helper adds the extra time a
 longer one needs.
@@ -635,7 +635,7 @@ nothing covers it any more.
 A permission or input request is matched exactly: by its JSON-RPC id, and only
 if the app raised it after the bridge received it, because an agent may use an
 id again. A notification names every request that was waiting. The request is
-then recorded in its bridge like a pushed one. A bridge from before 0.1.336
+then recorded in its bridge like a pushed one. A bridge from before 0.1.337
 does not say which request is waiting, so its requests may be pushed as well.
 
 - `permission`, `input` and `finished` skip the devices that attend the window
@@ -735,7 +735,7 @@ The ACP bridge reports monotonic counters of permission requests, input
 requests and completed prompt turns, plus how many permission and input
 requests are pending right now. From 0.1.245 it also reports the generation of
 the oldest pending request of each kind (`oldestPendingPermission`,
-`oldestPendingInput`), and from 0.1.336 its JSON-RPC id and when it arrived
+`oldestPendingInput`), and from 0.1.337 its JSON-RPC id and when it arrived
 (`oldestPendingRequests`). While at least one device is registered for
 its workspace, each server polls the bridges behind its native agent windows
 every 2 seconds.
