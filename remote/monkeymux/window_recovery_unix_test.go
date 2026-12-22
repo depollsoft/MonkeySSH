@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -858,5 +859,42 @@ func TestWindowRecoveryKeepsLayoutAroundSkippedWindows(t *testing.T) {
 		if strings.Join(got, " ") != want {
 			t.Errorf("layout = %v, want %s", got, want)
 		}
+	}
+}
+
+func TestWindowRecoveryRefusesWhileAnotherWorkspaceHasNoSocket(t *testing.T) {
+	bridge, saved := startSurvivingChat(t)
+	// A live server whose socket was unlinked and is not back yet.
+	owner := exec.Command("/bin/sh")
+	owner.Args = []string{"/opt/monkeymux", "-c", "read wait"}
+	stdin, err := owner.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	stop := func() {
+		if !stopped {
+			stopped = true
+			_ = stdin.Close()
+			_ = owner.Wait()
+		}
+	}
+	defer stop()
+	if err := writeSessionPIDFile("other", owner.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	server := newMuxServer("work")
+	defer server.close()
+	state := saved.restore().Windows[0]
+	if server.reattachable(t.Context(), state, &nativeRecovery{}) {
+		t.Fatal("ignored a live workspace without a socket")
+	}
+	// The record of a stopped server owns nothing.
+	stop()
+	if !server.reattachable(t.Context(), state, &nativeRecovery{}) {
+		t.Fatalf("a stale process record blocked chat %s", bridge.id)
 	}
 }

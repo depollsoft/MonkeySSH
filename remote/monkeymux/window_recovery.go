@@ -328,31 +328,37 @@ func listOwnedBridges(ownSocket string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A live workspace can lose its socket for a moment before it binds a new
+	// one, so look for the process records beside the sockets too.
+	sockets := make(map[string]bool)
+	for _, entry := range entries {
+		name := entry.Name()
+		if stem, ok := strings.CutSuffix(name, ".pid"); ok {
+			name = stem + ".sock"
+		}
+		if path := filepath.Join(runDir, name); isWorkspaceSocketName(name) && path != ownSocket {
+			sockets[path] = true
+		}
+	}
 	type answer struct {
 		info runningSessionInfo
 		err  error
 	}
 	answers := make(chan answer)
-	pending := 0
-	for _, entry := range entries {
-		path := filepath.Join(runDir, entry.Name())
-		if entry.IsDir() || !isWorkspaceSocketName(entry.Name()) || path == ownSocket {
-			continue
-		}
-		pending++
+	for path := range sockets {
 		go func() {
 			info, err := querySessionAtSocketWithin(path, recoveryOwnerTimeout)
+			if (isStaleUnixSocketError(err) || errors.Is(err, os.ErrNotExist)) && workspaceProcessGone(path) {
+				err = nil
+			}
 			answers <- answer{info, err}
 		}()
 	}
 	owned := make(map[string]bool)
-	for ; pending > 0; pending-- {
+	for range sockets {
 		got := <-answers
 		if got.err != nil {
-			if !isStaleUnixSocketError(got.err) && !errors.Is(got.err, os.ErrNotExist) {
-				err = got.err
-			}
-			continue
+			err = got.err
 		}
 		for _, w := range got.info.windows {
 			if w.NativeAcpBridgeID != "" {
@@ -361,6 +367,16 @@ func listOwnedBridges(ownSocket string) (map[string]bool, error) {
 		}
 	}
 	return owned, err
+}
+
+// workspaceProcessGone reports whether no server is left behind a workspace
+// socket that has no listener.
+func workspaceProcessGone(socket string) bool {
+	record, err := readPIDRecord(strings.TrimSuffix(socket, ".sock") + ".pid")
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return pidRecordOwnership(record, "") == pidOwnershipGone
 }
 
 // reattachable reports whether the saved bridge still runs the saved session
