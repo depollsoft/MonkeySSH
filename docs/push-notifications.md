@@ -588,7 +588,7 @@ connection's attach client id, and one of three states.
 
 The heartbeat is 20 seconds. Because each report wakes the phone's radio, a
 report also allows for a longer one (`heartbeatSeconds: 75`), and a helper from
-0.1.334 on names what it accepts (up to 90 seconds) in its acknowledgement. The
+0.1.335 on names what it accepts (up to 90 seconds) in its acknowledgement. The
 app reports about once a minute once every connection it reports to agreed. The
 limits below are for the 20-second heartbeat; the helper adds the extra time a
 longer one needs.

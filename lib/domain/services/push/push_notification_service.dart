@@ -51,7 +51,7 @@ const _legacyPushAgentUpdatesChannelId = 'agent-updates';
 const pushPresenceHeartbeatInterval = Duration(seconds: 20);
 
 /// The heartbeat once every host accepts a longer one, because each report
-/// wakes the radio. MonkeyMux 0.1.334 and later stretches its limits to match.
+/// wakes the radio. MonkeyMux 0.1.335 and later stretches its limits to match.
 const pushPresenceSlowHeartbeatInterval = Duration(minutes: 1);
 
 /// The longest the slow heartbeat takes, which is what MonkeyMux is told. A
