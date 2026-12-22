@@ -16,6 +16,7 @@ import '../models/acp_json.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_timeline.dart';
 import '../models/acp_writer_lease.dart';
+import '../models/agent_catalog.dart';
 import '../models/command_names.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import '../models/terminal_chat_bridge.dart';
@@ -4895,7 +4896,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     pendingInputCount: reportsKinds ? pendingInputs : null,
     permissionSessionRef: _readSessionRef(map['permissionSessionRef']),
     inputSessionRef: _readSessionRef(map['inputSessionRef']),
-    provider: provider,
+    provider: currentAgentLabel(provider, acpProviderId: providerId),
     commandHash: commandHash,
     state: _parseProviderState(stateValue),
     clientCount: clientCount,

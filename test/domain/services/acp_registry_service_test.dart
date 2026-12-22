@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_registry.dart';
 import 'package:monkeyssh/domain/services/acp_registry_service.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -552,6 +553,7 @@ void main() {
     test('searches across name, id, description, and authors and detects configured agents', () {
       final catalog = AcpRegistryCatalog.fromJson(_sampleRegistryJson());
       expect(catalog.search('anthropic').map((a) => a.id), ['claude-acp']);
+      expect(catalog.search('claude').single.name, 'Claude Code');
       expect(catalog.search('pair programmer').map((a) => a.id), [
         'github-copilot-cli',
       ]);
@@ -572,6 +574,23 @@ void main() {
         isAcpRegistryAgentConfigured(catalog.agents[1], [configuredDef]),
         isFalse,
       );
+
+      // Custom agents match by name in any case, old or current.
+      for (final label in ['Claude Agent', 'CLAUDE AGENT', 'claude code']) {
+        expect(
+          isAcpRegistryAgentConfigured(catalog.search('claude').single, [
+            AcpCustomProviderDefinition.create(
+              id: 'my-claude',
+              label: label,
+              launchCommand: AcpLaunchCommand(
+                executable: '/usr/local/bin/claude-agent-acp',
+              ),
+            ),
+          ]),
+          isTrue,
+          reason: label,
+        );
+      }
     });
   });
 

@@ -272,7 +272,7 @@ class _FakeAcpServer implements AcpTransport {
                 steeringAgentInfo ??
                 const {
                   'name': '@agentclientprotocol/claude-agent-acp',
-                  'title': 'Claude Agent',
+                  'title': 'Claude Code',
                   'version': '0.115.0',
                 },
             if (advertiseSteering)

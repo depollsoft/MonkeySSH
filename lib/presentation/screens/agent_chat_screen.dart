@@ -3031,6 +3031,21 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     )
                                   : const SizedBox.shrink(),
                             ),
+                            // Above the running box, so the box stays on the
+                            // composer whether or not prompts are offered.
+                            if (composerVisible && session.remoteWriter == null)
+                              AcpPromptSuggestionsBar(
+                                key: const ValueKey(
+                                  'acp-chat-suggestions-slot',
+                                ),
+                                suggestions: session.promptSuggestions,
+                                composer: _composer,
+                                gutter: gutter + kAcpMessageThreadPadding.left,
+                                onSelected: (_) =>
+                                    (widget.composerFocusController ??
+                                            _ownComposerFocusController)
+                                        .requestFocus(),
+                              ),
                             if (!_search.isOpen &&
                                 composerVisible &&
                                 !hasVisiblePendingCard &&
@@ -3064,19 +3079,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                 ),
                               ),
                             if (composerVisible) _sharedDraft(context, gutter),
-                            if (composerVisible && session.remoteWriter == null)
-                              AcpPromptSuggestionsBar(
-                                key: const ValueKey(
-                                  'acp-chat-suggestions-slot',
-                                ),
-                                suggestions: session.promptSuggestions,
-                                composer: _composer,
-                                gutter: gutter + kAcpMessageThreadPadding.left,
-                                onSelected: (_) =>
-                                    (widget.composerFocusController ??
-                                            _ownComposerFocusController)
-                                        .requestFocus(),
-                              ),
                             Flexible(
                               child: Visibility(
                                 key: const ValueKey('acp-chat-composer-slot'),

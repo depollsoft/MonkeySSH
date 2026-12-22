@@ -52,7 +52,7 @@ void registerAcpNativeStartingViewTests() {
         const MaterialApp(
           home: Scaffold(
             body: AcpNativeStartingView(
-              providerLabel: 'Claude Agent',
+              providerLabel: 'Claude Code',
               detail: 'opening persistent agent session…',
               resuming: true,
               tool: AgentLaunchTool.claudeCode,
@@ -61,7 +61,7 @@ void registerAcpNativeStartingViewTests() {
         ),
       );
 
-      expect(find.text('resuming Claude Agent'), findsOneWidget);
+      expect(find.text('resuming Claude Code'), findsOneWidget);
       expect(find.text('opening persistent agent session…'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });

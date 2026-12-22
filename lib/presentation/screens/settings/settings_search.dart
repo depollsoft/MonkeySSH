@@ -70,8 +70,8 @@ final List<String> _agentWindowModeKeywords = List<String>.unmodifiable({
   'chat',
   for (final descriptor in agentCatalog) ...[
     descriptor.identity.label.toLowerCase(),
-    if (descriptor.identity.acpLabel case final acpLabel?)
-      acpLabel.toLowerCase(),
+    for (final legacyLabel in descriptor.identity.legacyLabels)
+      legacyLabel.toLowerCase(),
     descriptor.identity.commandName.toLowerCase(),
     for (final candidate in descriptor.identity.candidateCommandNames)
       candidate.toLowerCase(),

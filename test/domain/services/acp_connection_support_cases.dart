@@ -389,7 +389,7 @@ void registerAcpConnectionSupportTests() {
           acpClaudeAgentProvider,
           'acp:claude',
           'claude-agent-acp',
-          'Install the Claude Agent adapter?',
+          'Install the Claude Code adapter?',
           'npm install -g @agentclientprotocol/claude-agent-acp@latest',
         ),
         (

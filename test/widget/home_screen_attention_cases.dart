@@ -2004,7 +2004,7 @@ void registerWidgetHomeScreenAttentionTests() {
         const activeChat = TmuxWindow(
           index: 1,
           id: '@1',
-          name: 'Claude Agent',
+          name: 'Claude Code',
           isActive: true,
           nativeAcpBridgeId: 'bridge-a',
           nativeAcpProviderId: 'builtin:claude-code',
@@ -2046,7 +2046,7 @@ void registerWidgetHomeScreenAttentionTests() {
         const chatWindow = TmuxWindow(
           index: 1,
           id: '@1',
-          name: 'Claude Agent',
+          name: 'Claude Code',
           isActive: true,
           nativeAcpBridgeId: 'bridge-a',
           nativeAcpProviderId: 'builtin:claude-code',

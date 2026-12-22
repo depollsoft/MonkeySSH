@@ -5450,6 +5450,10 @@ TmuxWindow? _windowFromJson(Object? value) {
   final agentSessionId = unsupportedTool
       ? null
       : trimmedOrNull(value['agentSessionId'] as String?);
+  final nativeAcpProviderId = trimmedOrNull(
+    value['nativeAcpProviderId'] as String?,
+  );
+  final paneTitle = trimmedOrNull(value['paneTitle'] as String?);
   // The MonkeyMux server only raises the `#` alert flag when a background
   // window emits a terminal bell (agents ring the bell when they need input),
   // and clears it as soon as the window is selected. Parsing it restores the
@@ -5458,7 +5462,10 @@ TmuxWindow? _windowFromJson(Object? value) {
   return TmuxWindow(
     index: index is int ? index : 0,
     id: value['id'] as String?,
-    name: value['name'] as String? ?? 'shell',
+    name: currentAgentLabel(
+      value['name'] as String? ?? 'shell',
+      acpProviderId: nativeAcpProviderId,
+    ),
     isActive: active is bool && active,
     isPinned: value['pinned'] == true,
     currentCommand: trimmedOrNull(value['currentCommand'] as String?),
@@ -5466,7 +5473,9 @@ TmuxWindow? _windowFromJson(Object? value) {
     panePid: value['panePid'] as int?,
     flags: trimmedOrNull(value['flags'] as String?),
     bellSequence: value['bellSeq'] is int ? value['bellSeq'] as int? : null,
-    paneTitle: trimmedOrNull(value['paneTitle'] as String?),
+    paneTitle: paneTitle == null
+        ? null
+        : currentAgentLabel(paneTitle, acpProviderId: nativeAcpProviderId),
     agentTool: agentTool,
     hasUnsupportedAgentTool: unsupportedTool,
     activeAgentSessionId: agentSessionId,
@@ -5494,7 +5503,7 @@ TmuxWindow? _windowFromJson(Object? value) {
       ],
       _ => const [],
     },
-    nativeAcpProviderId: trimmedOrNull(value['nativeAcpProviderId'] as String?),
+    nativeAcpProviderId: nativeAcpProviderId,
     nativeAcpSessionId: trimmedOrNull(value['nativeAcpSessionId'] as String?),
     terminalReportsMouseWheel: terminalReportsMouseWheel,
     terminalMouseReportSgr: terminalMouseReportSgr,
