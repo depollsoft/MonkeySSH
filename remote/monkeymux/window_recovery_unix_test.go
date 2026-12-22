@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -526,6 +527,242 @@ func TestWindowRecoveryMuseOverridePrecedesPath(t *testing.T) {
 		}
 		if err != nil || got != want {
 			t.Fatalf("got %q, %v; want %q", got, err, want)
+		}
+	}
+}
+
+const recoveryTestProvider = "builtin:codex-acp"
+
+// startSurvivingChat runs a chat's bridge outside any workspace server, as an
+// older helper does after an upgrade, and returns a checkpoint that shows it.
+func startSurvivingChat(t *testing.T) (*acpBridge, windowRecovery) {
+	t.Helper()
+	isolateTestRuntime(t)
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("SHELL", "/bin/sh")
+	originalLaunch, originalArgs := orchestratorAcpLaunchOverride, nativeAcpWindowArguments
+	t.Cleanup(func() { orchestratorAcpLaunchOverride, nativeAcpWindowArguments = originalLaunch, originalArgs })
+	orchestratorAcpLaunchOverride = func(string, bool, []string, map[string]string) (string, string, string, bool, error) {
+		return recoveryTestProvider, "Codex", "exec sleep 60", true, nil
+	}
+	nativeAcpWindowArguments = func(string) ([]string, error) { return []string{"/bin/sleep", "60"}, nil }
+	cwd := t.TempDir()
+	bridge, err := startAcpBridgeInProcess(t.Context(), recoveryTestProvider, "Codex", "exec sleep 60", cwd, acpBridgeForChat("chat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		bridge.stop()
+		<-bridge.servedDone
+	})
+	return bridge, windowRecovery{Version: 2, Session: "work", ServerID: "prior", Windows: []recoveryWindow{{
+		ID: "@4", Name: "Codex", Cwd: cwd, Active: true, NativeAcpBridgeID: bridge.id,
+		NativeAcpProviderID: recoveryTestProvider, NativeAcpSessionID: "chat",
+	}}}
+}
+
+func liveBridgeIDs(t *testing.T) []string {
+	t.Helper()
+	ids, err := listAcpBridgeIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func TestWindowRecoveryReattachesRunningChat(t *testing.T) {
+	bridge, saved := startSurvivingChat(t)
+	// A running chat does not need its adapter to be installed any more.
+	orchestratorAcpLaunchOverride = func(string, bool, []string, map[string]string) (string, string, string, bool, error) {
+		return "", "", "", true, os.ErrNotExist
+	}
+	server := newMuxServer("work")
+	defer server.close()
+	// The same chat twice in one checkpoint must not open two windows.
+	copied := saved.Windows[0]
+	copied.ID, copied.Active = "@5", false
+	saved.Windows = append(saved.Windows, copied)
+	if err := server.restoreOrCreateInitialWindow(saved.restore(), createWindowOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	server.mu.Lock()
+	windows := server.snapshotsLocked()
+	next := server.recoveryWindowsLocked()
+	server.mu.Unlock()
+	if len(windows) != 1 || windows[0].ID != "@4" || windows[0].NativeAcpBridgeID != bridge.id ||
+		windows[0].NativeAcpSessionID != "chat" || len(windows[0].NativeAcpPreviousBridgeIDs) != 0 {
+		t.Fatalf("running chat not reattached: %+v", windows)
+	}
+	if len(next) != 1 || next[0].Unrestored || next[0].NativeAcpBridgeID != bridge.id {
+		t.Fatalf("unexpected checkpoint: %+v", next)
+	}
+	if ids := liveBridgeIDs(t); !slices.Equal(ids, []string{bridge.id}) {
+		t.Fatalf("started a second bridge: %v", ids)
+	}
+	release, err := acquireAcpSessionStart(t.Context(), recoveryTestProvider, "chat", false)
+	if err != nil {
+		t.Fatalf("claim still held after reattaching: %v", err)
+	}
+	release()
+}
+
+func TestWindowRecoveryLeavesRunningChatWhenWindowFails(t *testing.T) {
+	bridge, saved := startSurvivingChat(t)
+	nativeAcpWindowArguments = func(string) ([]string, error) { return nil, os.ErrNotExist }
+	server := newMuxServer("work")
+	defer server.close()
+	if err := server.restoreOrCreateInitialWindow(saved.restore(), createWindowOptions{args: []string{"/bin/sleep", "60"}}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := acpBridgeStatus(bridge.id); err != nil || info.State != "running" {
+		t.Fatalf("stopped a chat it did not start: %+v, %v", info, err)
+	}
+}
+
+func TestWindowRecoveryRefusesChatOfAnotherWorkspace(t *testing.T) {
+	for _, answers := range []bool{true, false} {
+		name := "live owner"
+		if !answers {
+			name = "workspace does not answer"
+		}
+		t.Run(name, func(t *testing.T) {
+			bridge, saved := startSurvivingChat(t)
+			other := newMuxServer("other")
+			other.windows = []*muxWindow{{id: "@1", name: "Codex", nativeAcpBridgeID: bridge.id, nativeAcpProviderID: recoveryTestProvider}}
+			path, err := socketPath("other")
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			if answers {
+				go func() {
+					for {
+						conn, err := listener.Accept()
+						if err != nil {
+							return
+						}
+						go other.handleConnection(conn)
+					}
+				}()
+			}
+			server := newMuxServer("work")
+			defer server.close()
+			if err := server.restoreOrCreateInitialWindow(saved.restore(), createWindowOptions{args: []string{"/bin/sleep", "60"}}); err != nil {
+				t.Fatal(err)
+			}
+			windows := server.snapshots()
+			if len(windows) != 1 || windows[0].NativeAcpBridgeID != "" {
+				t.Fatalf("took a chat from another workspace: %+v", windows)
+			}
+			if ids := liveBridgeIDs(t); !slices.Equal(ids, []string{bridge.id}) {
+				t.Fatalf("started a second bridge: %v", ids)
+			}
+		})
+	}
+}
+
+func TestWindowRecoveryKeepsSkippedWindows(t *testing.T) {
+	_, saved := startSurvivingChat(t)
+	// Another start holds the session, so Restore skips the only window.
+	release, err := lockAcpSessionStart(t.Context(), recoveryTestProvider, "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := writeSessionPIDFile("work", os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := saved.save(recoveryDirectory()); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := func() []recoveryWindow {
+		r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename("work"))
+		if r == nil {
+			return nil
+		}
+		return r.Windows
+	}
+	start := func(restore *serverRestore, adopt bool) *muxServer {
+		t.Helper()
+		s := newMuxServer("work")
+		t.Cleanup(s.close)
+		if adopt {
+			s.adoptUnrestoredWindows()
+		}
+		if err := s.restoreOrCreateInitialWindow(restore, createWindowOptions{args: []string{"/bin/sleep", "60"}}); err != nil {
+			t.Fatal(err)
+		}
+		s.startRecoveryWriter()
+		waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+			windows := checkpoint()
+			return len(windows) == 2 && windows[0].NativeAcpBridgeID == ""
+		}, func() { t.Fatalf("skipped chat left the checkpoint: %+v", checkpoint()) })
+		return s
+	}
+	server := start(saved.restore(), false)
+	kept := checkpoint()[1]
+	if !kept.Unrestored || kept.ID != "@4" || kept.Active || kept.NativeAcpBridgeID != saved.Windows[0].NativeAcpBridgeID ||
+		kept.NativeAcpSessionID != "chat" || kept.Cwd != saved.Windows[0].Cwd {
+		t.Fatalf("lost the skipped chat's identity: %+v", kept)
+	}
+	// Clients learn about it from the greeting.
+	client, conn := net.Pipe()
+	go server.handleConnection(conn)
+	if err := json.NewEncoder(client).Encode(controlMessage{Role: "control"}); err != nil {
+		t.Fatal(err)
+	}
+	var hello controlResponse
+	if err := json.NewDecoder(client).Decode(&hello); err != nil || hello.UnrestoredWindows != 1 {
+		t.Fatalf("skipped chat not reported: %+v, %v", hello, err)
+	}
+	_ = client.Close()
+
+	// A live upgrade snapshots open windows only, but keeps the entry.
+	restore := restoreFromWindowSnapshots(server.snapshots())
+	server.handleControlRequest(&controlClient{}, controlMessage{Type: "shutdown", KeepRecovery: true})
+	server.close()
+	upgraded := start(restore, true)
+
+	// The last window's exit does not discard a chat that never came back.
+	upgraded.markWindowClosed(upgraded.snapshots()[0].ID)
+	upgraded.close()
+	if windows := checkpoint(); len(windows) != 1 || !windows[0].Unrestored {
+		t.Fatalf("closing the fallback shell lost the chat: %+v", windows)
+	}
+
+	// Opening the chat another way replaces its entry for good.
+	reopened := start(saved.restore(), false)
+	reopened.mu.Lock()
+	reopened.windows = append(reopened.windows, &muxWindow{id: "@9", nativeAcpBridgeID: "0123456789abcdef0123456789abcdef",
+		nativeAcpProviderID: recoveryTestProvider, nativeAcpSessionID: "chat", nativeAcpDefaultStore: true})
+	windows := reopened.recoveryWindowsLocked()
+	reopened.windows = reopened.windows[:1]
+	left := len(reopened.unrestoredWindowsLocked())
+	reopened.mu.Unlock()
+	if len(windows) != 2 || windows[1].ID != "@9" || left != 0 {
+		t.Fatalf("reopened chat saved twice: %+v, %d left", windows, left)
+	}
+
+	// Stopping the workspace on purpose discards everything.
+	reopened.close()
+	killed := start(saved.restore(), false)
+	killed.handleControlRequest(&controlClient{}, controlMessage{Type: "shutdown"})
+	killed.close()
+	if windows := checkpoint(); windows != nil {
+		t.Fatalf("kill-workspace kept %+v", windows)
+	}
+}
+
+func TestWindowRecoveryReportsSkippedWindows(t *testing.T) {
+	for count, want := range map[int]string{1: "restore 1 window.", 3: "restore 3 windows."} {
+		var out strings.Builder
+		reportUnrestoredWindows(strings.NewReader("\n"), &out, count, count == 1)
+		if !strings.Contains(out.String(), want) || strings.Contains(out.String(), "Press Enter") != (count == 1) {
+			t.Fatalf("unexpected report: %q", out.String())
 		}
 	}
 }

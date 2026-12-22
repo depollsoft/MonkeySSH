@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.335"
+	monkeyMuxVersion                  = "0.1.336"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -797,6 +797,7 @@ type controlResponse struct {
 	TimedOut           bool                   `json:"timedOut,omitempty"`
 	HasAttach          bool                   `json:"hasForegroundClient,omitempty"`
 	AttachCount        int                    `json:"foregroundClientCount,omitempty"`
+	UnrestoredWindows  int                    `json:"unrestoredWindowCount,omitempty"`
 	ImageIDs           []string               `json:"imageIds,omitempty"`
 	ImagesAcknowledged bool                   `json:"imagesAcknowledged,omitempty"`
 	FocusChanged       bool                   `json:"focusChanged,omitempty"`
@@ -954,8 +955,10 @@ type restoreWindowState struct {
 }
 
 type muxServer struct {
-	recovery             *recoveryWriter
-	discardRecovery      bool
+	recovery        *recoveryWriter
+	discardRecovery bool
+	// unrestored holds the saved windows Restore could not bring back.
+	unrestored           []recoveryWindow
 	agentSessionBindings agentSessionBindingState
 
 	session         string
@@ -1836,6 +1839,11 @@ func attachCommand(args []string) {
 	); err != nil {
 		fatal(err)
 	}
+	if strings.HasPrefix(*recovery, "restore-") {
+		if status, err := queryRunningServerStatus(session); err == nil && status.unrestored > 0 {
+			reportUnrestoredWindows(os.Stdin, os.Stderr, status.unrestored, interactiveRecovery)
+		}
+	}
 
 	// Reading ahead of the terminal needs a server that waits for delivery
 	// before it times a reply; an older one gets the plain copy it expects.
@@ -2236,8 +2244,7 @@ func listRunningSessions() ([]runningSessionInfo, error) {
 	sessions := make([]runningSessionInfo, 0)
 	for _, entry := range entries {
 		if entry.IsDir() ||
-			!strings.HasPrefix(entry.Name(), "monkeymux-") ||
-			!strings.HasSuffix(entry.Name(), ".sock") {
+			!isWorkspaceSocketName(entry.Name()) {
 			continue
 		}
 		session, err := querySessionAtSocket(filepath.Join(runDir, entry.Name()))
@@ -2249,13 +2256,24 @@ func listRunningSessions() ([]runningSessionInfo, error) {
 	return sessions, nil
 }
 
+// isWorkspaceSocketName tells workspace sockets from the native chat bridges
+// beside them, which do not answer workspace requests.
+func isWorkspaceSocketName(name string) bool {
+	return strings.HasPrefix(name, "monkeymux-") && !strings.HasPrefix(name, "monkeymux-acp-") &&
+		strings.HasSuffix(name, ".sock")
+}
+
 func querySessionAtSocket(path string) (runningSessionInfo, error) {
+	return querySessionAtSocketWithin(path, socketTimeout)
+}
+
+func querySessionAtSocketWithin(path string, timeout time.Duration) (runningSessionInfo, error) {
 	conn, err := net.DialTimeout("unix", path, 150*time.Millisecond)
 	if err != nil {
 		return runningSessionInfo{}, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(socketTimeout))
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 	if err := json.NewEncoder(conn).Encode(controlMessage{Role: "control"}); err != nil {
 		return runningSessionInfo{}, err
 	}
@@ -5166,6 +5184,9 @@ func serveSession(
 		// agents launched later from that shell.
 		initialWindow.orchestratorMcp = nil
 	}
+	if replacing {
+		server.adoptUnrestoredWindows()
+	}
 	if err := server.restoreOrCreateInitialWindow(restore, initialWindow); err != nil {
 		return err
 	}
@@ -5510,17 +5531,24 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	for i, state := range restore.Windows {
 		var recovered *recoveredNativeChat
 		if restore.Recovery && state.NativeAcpProviderID != "" {
-			bridge, err := s.recoverNativeChat(recoveryCtx, state, &native)
+			chat, err := s.recoverNativeChat(recoveryCtx, state, &native)
 			if err != nil {
+				s.keepUnrestoredWindow(state)
 				continue
 			}
-			recovered = bridge
-			state.NativeAcpBridgeID = bridge.id
+			recovered = chat
+			if chat.acpBridge != nil {
+				// Only the new bridge will own this window. The old id lets a
+				// reconnecting device recognize its detached conversation.
+				state.NativeAcpPreviousBridgeIDs = previousNativeAcpBridgeIDs(state.NativeAcpPreviousBridgeIDs, state.NativeAcpBridgeID, "")
+				state.NativeAcpBridgeID = chat.id
+			}
 		}
 		options := createWindowOptionsForRestore(state, restore.StartInYoloMode)
 		options.windowID = reservedIDs[i]
 		if recovered != nil && len(options.args) == 0 {
-			s.abortRecoveredChat(recovered.acpBridge, recovered.release)
+			s.abandonRecoveredChat(recovered)
+			s.keepUnrestoredWindow(state)
 			continue
 		}
 		window, err := s.createWindow(options)
@@ -5534,11 +5562,16 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		}
 		if err != nil {
 			if recovered != nil {
-				s.abortRecoveredChat(recovered.acpBridge, recovered.release)
+				s.abandonRecoveredChat(recovered)
+			}
+			if restore.Recovery {
+				s.keepUnrestoredWindow(state)
 			}
 			continue
 		}
-		if recovered != nil {
+		// A reattached bridge already knows its workspace and window. Like
+		// one kept by an upgrade, it reports session changes in its status.
+		if recovered != nil && recovered.acpBridge != nil {
 			recovered.setOrchestratorContext(s.session, s.socketPath, window.id)
 			if current := recovered.setOnSessionChange(func(id string) {
 				s.updateNativeAcpSessionID(window.id, recovered.id, id)
@@ -9731,6 +9764,7 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 	}
 	s.controls[client] = struct{}{}
 	attachCount := len(s.attachClients)
+	unrestored := len(s.unrestoredWindowsLocked())
 	serverID := s.serverIDLocked()
 	orderRevision := s.orderRevisionLocked()
 	stateRevision := s.stateRevisionLocked()
@@ -9748,6 +9782,8 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 		OrderRevision: orderRevision,
 		StateRevision: stateRevision,
 		AttachCount:   attachCount,
+
+		UnrestoredWindows: unrestored,
 	})
 	client.send(controlResponse{
 		Type:          "window_list",
@@ -20797,6 +20833,7 @@ func (s *muxServer) republishSocketIfMissing() bool {
 type runningServerStatus struct {
 	version      string
 	capabilities []string
+	unrestored   int
 }
 
 func (s runningServerStatus) displayVersion() string {
@@ -20891,6 +20928,7 @@ func queryRunningServerStatus(session string) (runningServerStatus, error) {
 	return runningServerStatus{
 		version:      hello.Version,
 		capabilities: hello.Capabilities,
+		unrestored:   hello.UnrestoredWindows,
 	}, nil
 }
 
