@@ -3860,7 +3860,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(lastPresence(link), isNot(contains('raised')));
         raise('alert:@2');
         await pumpEventQueue();
-        expect(lastPresence(link)['raised'], ['alert:@2']);
+        expect(lastPresence(link)['raised'], {'alert:@2': 0});
         expect(lastPresence(other), isNot(contains('raised')));
         await h.controller.syncNow();
         expect(lastPresence(link), isNot(contains('raised')));
@@ -3868,11 +3868,16 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         link.presenceFails = true;
         raise('alert:@3');
         await pumpEventQueue();
+        h.now = h.now.add(const Duration(seconds: 2));
         raise('alert:@4');
         await pumpEventQueue();
+        h.now = h.now.add(const Duration(seconds: 3));
         link.presenceFails = false;
         await h.controller.syncNow();
-        expect(lastPresence(link)['raised'], ['alert:@3', 'alert:@4']);
+        expect(lastPresence(link)['raised'], {
+          'alert:@3': 5000,
+          'alert:@4': 3000,
+        }, reason: 'A retry tells when each was raised, not when it is sent.');
         await h.controller.syncNow();
         expect(lastPresence(link), isNot(contains('raised')));
 
@@ -3885,7 +3890,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(lastPresence(link)['local'], isFalse);
         link.presenceFails = false;
         await h.controller.syncNow();
-        expect(lastPresence(link)['raised'], ['alert:@5']);
+        expect(lastPresence(link)['raised'], {'alert:@5': 0});
         link.commands.clear();
         await h.controller.syncNow();
         expect(link.commands, isEmpty);

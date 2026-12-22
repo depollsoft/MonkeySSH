@@ -97,7 +97,7 @@ func TestPushIsNotRepeatedForWhatTheAppRaised(t *testing.T) {
 	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
 	h.presenceReport(t, phone, "phone-client", pushControlRequest{
 		Local: true, Alerts: true, Bridges: bridges,
-		Raised: []string{"alert:@2", "finished:" + pushTestBridgeID, "permission:" + pushTestBridgeID, "alert:@5"},
+		Raised: map[string]int64{"alert:@2": 0, "finished:" + pushTestBridgeID: 0, "permission:" + pushTestBridgeID: 0, "alert:@5": 0},
 	})
 	// The app raised these before they got this far.
 	h.raise("@5", pushKindAlert)
@@ -116,7 +116,7 @@ func TestPushIsNotRepeatedForWhatTheAppRaised(t *testing.T) {
 	// The app may only get to report it once it is back on screen.
 	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true})
 	h.raise("@6", pushKindAlert)
-	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: []string{"alert:@6"}})
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{"alert:@6": 0}})
 	h.server.flushPushDeferred()
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "alert" {
@@ -146,9 +146,7 @@ func TestPushReceiptCountsWithoutLocalCoverage(t *testing.T) {
 		return nil
 	}
 	// The app raised these, then showed another host before it could say so.
-	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: []string{
-		"alert:@2", "finished:" + pushTestBridgeID, "permission:" + pushTestBridgeID,
-	}})
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{"alert:@2": 0, "finished:" + pushTestBridgeID: 0, "permission:" + pushTestBridgeID: 0}})
 	h.raise("@2", pushKindAlert)
 	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
 	h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 3, nil)
@@ -164,36 +162,66 @@ func TestPushReceiptCountsWithoutLocalCoverage(t *testing.T) {
 	}
 }
 
+// pollRequest has a poll find generation pending, and reports it when due.
+func (h *pushTestHarness) pollRequest(generation uint64) {
+	if h.notifier.pendingHeld(pushTestBridgeID, pushKindPermission, generation) {
+		h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, generation, nil)
+		h.notifier.inflight.Wait()
+	}
+}
+
 func TestPushReceiptDoesNotCoverANewerRequest(t *testing.T) {
+	for _, late := range []time.Duration{0, 20 * time.Second} {
+		t.Run(late.String(), func(t *testing.T) {
+			h := newPushTestHarness(t)
+			phone := newPushTestDevice(t, 1)
+			h.register(t, phone)
+			registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
+			raised := h.clock.Now()
+			report := func() {
+				h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{
+					"permission:" + pushTestBridgeID: h.clock.Now().Sub(raised).Milliseconds(),
+				}})
+			}
+			if late == 0 {
+				report()
+			}
+			h.clock.Advance(500 * time.Millisecond)
+			h.pollRequest(1)
+			h.clock.Advance(pushBridgePollInterval)
+			// It was answered, and another one waits.
+			h.pollRequest(2)
+			h.clock.Advance(max(late, pushAttentionHold))
+			if late > 0 {
+				report()
+			}
+			h.pollRequest(2)
+			if got := h.kinds(); got != "permission" {
+				t.Fatalf("pushes = %q, want the newer request", got)
+			}
+		})
+	}
+}
+
+func TestPushLateReceiptCoversItsOwnEvent(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-	poll := func(generation uint64) {
-		if h.notifier.pendingHeld(pushTestBridgeID, pushKindPermission, generation) {
-			h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, generation, nil)
-			h.notifier.inflight.Wait()
-		}
-	}
-	// The app reports the first request just before a poll sees it.
-	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: []string{"permission:" + pushTestBridgeID}})
-	h.clock.Advance(500 * time.Millisecond)
-	poll(1)
-	h.clock.Advance(pushBridgePollInterval)
-	// It was answered, and another one waits.
-	poll(2)
-	h.clock.Advance(pushAttentionHold - pushBridgePollInterval)
-	poll(2)
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true})
+	h.raise("@2", pushKindAlert)
+	h.pollRequest(1)
+	// The first report did not get through, and the claim lapsed.
+	h.clock.Advance(pushLocalTTL + time.Second)
+	ago := (pushLocalTTL + time.Second).Milliseconds()
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: map[string]int64{
+		"alert:@2": ago, "permission:" + pushTestBridgeID: ago,
+	}})
+	h.server.flushPushDeferred()
+	h.pollRequest(1)
+	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "" {
-		t.Fatalf("pushes = %q before the hold ended", got)
-	}
-	h.clock.Advance(pushBridgePollInterval)
-	if now := h.clock.Now(); !h.notifier.wasRaisedLocked(phone.id, pushKindPermission, "", pushTestBridgeID, now) {
-		t.Fatal("the report expired before the newer request was due")
-	}
-	poll(2)
-	if got := h.kinds(); got != "permission" {
-		t.Fatalf("pushes = %q, want the newer request", got)
+		t.Fatalf("pushes = %q, want none of what the app raised", got)
 	}
 }
 

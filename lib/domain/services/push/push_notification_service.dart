@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show max;
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:drift/drift.dart' show Value;
@@ -54,9 +55,8 @@ const pushPresenceHeartbeatInterval = Duration(seconds: 20);
 /// wakes the radio. MonkeyMux 0.1.336 and later stretches its limits to match.
 const pushPresenceSlowHeartbeatInterval = Duration(minutes: 1);
 
-/// The longest the slow heartbeat takes, which is what MonkeyMux is told. A
-/// shared tick can come a tenth of the interval late ([untilSharedTick]); the
-/// rest is for a slow connection.
+/// The longest the slow heartbeat takes, which is what MonkeyMux is told. It
+/// leaves time for a slow connection.
 const pushPresenceSlowHeartbeatLimit = Duration(seconds: 75);
 
 /// Tickets older than this are renewed. The Firebase Function refuses
@@ -511,7 +511,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   bool _slowHeartbeat = false;
   // The events the app raised a notification for that their host has not
   // acknowledged yet.
-  final _raisedEvents = <_LinkKey, Set<String>>{};
+  final _raisedEvents = <_LinkKey, Map<String, DateTime>>{};
   StreamSubscription<String>? _registrations;
   bool _disposed = false;
   DateTime? _retryFcmCheckAt;
@@ -1463,7 +1463,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           key.hostId == raised.hostId &&
           key.connectionId == (raised.connectionId ?? key.connectionId) &&
           key.sessionName == (raised.sessionName ?? key.sessionName)) {
-        (_raisedEvents[key] ??= {}).add(raised.event);
+        (_raisedEvents[key] ??= {})[raised.event] = _now();
         reports = true;
       }
     }
@@ -2332,7 +2332,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           if (presence == _Presence.local) 'alerts': localAlerts,
           if (presence == _Presence.local) 'notices': localNotices,
           if (presence == _Presence.local) 'bridges': localBridges,
-          if (raised != null) 'raised': raised.toList(),
+          // How long ago, so that a retry does not pass for a newer event.
+          if (raised != null)
+            'raised': {
+              for (final MapEntry(key: event, value: at) in raised.entries)
+                event: max(0, _now().difference(at).inMilliseconds),
+            },
         },
       }, lowPriority: true);
       if (!result.ok) return;
@@ -2347,7 +2352,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       // Presence is advisory; the next heartbeat retries.
     } finally {
       if (!accepted && raised != null) {
-        (_raisedEvents[key] ??= {}).addAll(raised);
+        _raisedEvents[key] = {...raised, ...?_raisedEvents[key]};
       }
     }
   }

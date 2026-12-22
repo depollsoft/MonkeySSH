@@ -305,10 +305,10 @@ type pushControlRequest struct {
 	Alerts  bool     `json:"alerts,omitempty"`
 	Notices *bool    `json:"notices,omitempty"`
 	Bridges []string `json:"bridges,omitempty"`
-	// Raised names the events (pushEventName) the app just raised a
-	// notification for itself. They need no push any more, even if its claim
-	// lapses because the phone went back to sleep.
-	Raised []string `json:"raised,omitempty"`
+	// Raised names the events (pushEventName) the app raised a notification for
+	// itself, and how many milliseconds ago. They need no push any more, even
+	// if its claim lapses because the phone went back to sleep.
+	Raised map[string]int64 `json:"raised,omitempty"`
 	// HeartbeatSeconds is how often the app would like to repeat this report.
 	// The acknowledgement names the heartbeat that is actually allowed.
 	HeartbeatSeconds int `json:"heartbeatSeconds,omitempty"`
@@ -553,8 +553,7 @@ type pushNotifier struct {
 	// pushAttentionHold.
 	pending  map[pushPendingKey]pushPendingSighting
 	deferred []pushDeferred
-	// raisedByApp records when each device last reported that it raised an
-	// event itself.
+	// raisedByApp records when each device last raised an event itself.
 	raisedByApp map[pushReceipt]time.Time
 	// held are window alerts waiting out pushAlertHold.
 	held []pushHeldAlert
@@ -1177,49 +1176,48 @@ func pushEventName(kind string, windowID string, bridgeID string) string {
 	return kind + ":" + bridgeID
 }
 
-func (n *pushNotifier) recordRaisedLocked(deviceID string, events []string, now time.Time) {
+// recordRaisedLocked takes in the events a device raised, with how many
+// milliseconds ago it did.
+func (n *pushNotifier) recordRaisedLocked(deviceID string, events map[string]int64, now time.Time) {
 	if len(events) == 0 {
 		return
 	}
 	for receipt, at := range n.raisedByApp {
-		if now.Sub(at) > pushRaisedWindow() {
+		if now.Sub(at) > pushDeferWindow {
 			delete(n.raisedByApp, receipt)
 		}
 	}
-	for _, event := range events[:min(len(events), pushEventQueueSize)] {
-		if len(event) <= 128 {
-			n.raisedByApp[pushReceipt{deviceID, event}] = now
+	for event, ago := range events {
+		if len(event) <= 128 && ago <= pushDeferWindow.Milliseconds() && len(n.raisedByApp) < maxPushStatusSent {
+			n.raisedByApp[pushReceipt{deviceID, event}] = now.Add(-time.Duration(max(ago, 0)) * time.Millisecond)
 		}
 	}
 	n.deferred = slices.DeleteFunc(n.deferred, func(event pushDeferred) bool {
-		return n.wasRaisedLocked(event.deviceID, event.kind, event.windowID, event.chat.BridgeID, now)
+		return n.wasRaisedLocked(event.deviceID, event.kind, event.windowID, event.chat.BridgeID, event.at)
 	})
 }
 
-// pushRaisedWindow is how long a report covers an event that is still on its
-// way here: the app may raise an alert while it is held, or a request before
-// the next poll sees it. A repeat within that time would not be pushed either
+// pushRaisedWindow is how much later than the app an event may get here: an
+// alert is held first. A repeat within that time would not be pushed either
 // (pushCoalesceWindow).
 func pushRaisedWindow() time.Duration {
 	return pushAlertHold + pushStatusWait
 }
 
-// wasRaisedLocked is whether the device's app just raised the event itself.
-func (n *pushNotifier) wasRaisedLocked(deviceID string, kind string, windowID string, bridgeID string, now time.Time) bool {
-	at, ok := n.raisedByApp[pushReceipt{deviceID, pushEventName(kind, windowID, bridgeID)}]
-	return ok && now.Sub(at) <= pushRaisedWindow()
+// wasRaisedLocked is whether the device's app itself raised the event that got
+// here at.
+func (n *pushNotifier) wasRaisedLocked(deviceID string, kind string, windowID string, bridgeID string, at time.Time) bool {
+	raised, ok := n.raisedByApp[pushReceipt{deviceID, pushEventName(kind, windowID, bridgeID)}]
+	return ok && at.Sub(raised) <= pushRaisedWindow()
 }
 
-// requestRaisedLocked is whether the device's app just raised the request that
-// is pending now. Its report can be up to a poll older than the first sight of
-// that request here. An older report is about a request before it.
-func (n *pushNotifier) requestRaisedLocked(key pushAttentionKey, now time.Time) bool {
-	if !n.wasRaisedLocked(key.deviceID, key.kind, "", key.bridgeID, now) {
-		return false
-	}
-	reported := n.raisedByApp[pushReceipt{key.deviceID, pushEventName(key.kind, "", key.bridgeID)}]
+// requestRaisedLocked is whether the device's app itself raised the request
+// that is pending now. It may do so up to a poll before that request is first
+// seen here. What it raised earlier was a request before it.
+func (n *pushNotifier) requestRaisedLocked(key pushAttentionKey) bool {
+	raised, ok := n.raisedByApp[pushReceipt{key.deviceID, pushEventName(key.kind, "", key.bridgeID)}]
 	seen := n.pending[pushPendingKey{bridgeID: key.bridgeID, kind: key.kind}].since
-	return !reported.Before(seen.Add(-pushBridgePollInterval))
+	return ok && !raised.Before(seen.Add(-pushBridgePollInterval))
 }
 
 func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView, now time.Time) bool {
@@ -2074,7 +2072,7 @@ func (s *muxServer) raisePushAttention(
 			notifier.delivered[key] = previous
 			continue
 		}
-		if notifier.requestRaisedLocked(key, now) {
+		if notifier.requestRaisedLocked(key) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			notifier.delivered[key] = generation
 			raised = append(raised, key)
