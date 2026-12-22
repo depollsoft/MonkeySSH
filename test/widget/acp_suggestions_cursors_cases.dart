@@ -24,6 +24,7 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
+import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
@@ -173,6 +174,48 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       expect(
         tester.getBottomLeft(_chip('Run the test suite')).dy,
         lessThanOrEqualTo(tester.getTopLeft(find.byType(AcpComposer)).dy),
+      );
+    });
+
+    testWidgets('sit above the running box, which stays on the composer', (
+      tester,
+    ) async {
+      final session = fakeAcpSession();
+      await _pumpChat(
+        tester,
+        session.copyWith(
+          promptSuggestions: [_suggestion('Run the test suite')],
+          liveTools: {
+            'run-1': AcpLiveTool(
+              sessionId: session.key.acpSessionId,
+              status: 'pending',
+              title: 'Wait for checks',
+            ),
+          },
+        ),
+      );
+      final chip = _chip('Run the test suite');
+      final running = find.byType(AcpOngoingActivityBar);
+      final box = tester.getRect(running);
+      expect(tester.getRect(chip).bottom, lessThanOrEqualTo(box.top));
+      expect(
+        box.bottom,
+        lessThanOrEqualTo(tester.getTopLeft(find.byType(AcpComposer)).dy),
+      );
+
+      // Hiding the chips leaves the box where it was.
+      await tester.tap(_field);
+      await tester.pumpAndSettle();
+      final gap =
+          tester.getTopLeft(find.byType(AcpComposer)).dy -
+          tester.getBottomLeft(running).dy;
+      await tester.enterText(_field, 'Something else');
+      await tester.pumpAndSettle();
+      expect(chip, findsNothing);
+      expect(
+        tester.getTopLeft(find.byType(AcpComposer)).dy -
+            tester.getBottomLeft(running).dy,
+        gap,
       );
     });
 
