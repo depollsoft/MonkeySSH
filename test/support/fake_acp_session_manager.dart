@@ -350,6 +350,14 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpSessionError(kind: AcpSessionErrorKind.unknown, message: 'No resume.'),
   );
 
+  /// Answers [reconnectSession] for a bridge, by bridge id, once completed.
+  /// Until then that bridge's chat is still loading.
+  final Map<String, Completer<AcpSessionLaunchResult>> reconnectOutcomes = {};
+
+  /// FIFO gates, one per [startNewSession] call, each holding that start
+  /// before it publishes a session.
+  final List<Completer<void>> startGates = [];
+
   /// Optional manager state installed immediately before a successful resume
   /// result is returned.
   AcpSessionState? reconnectSessionState;
@@ -802,6 +810,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     startStillWanted.add(stillWanted);
     startChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
+    if (startGates.isNotEmpty) await startGates.removeAt(0).future;
     final setup = startSetupState;
     if (setup != null) {
       // The bridge exists: the session is tracked while the agent sets it up.
@@ -883,6 +892,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
       acpSessionId: acpSessionId,
       cwd: cwd,
     ));
+    if (reconnectOutcomes[bridgeId] case final outcome?) return outcome.future;
     final result = reconnectSessionResults.isNotEmpty
         ? reconnectSessionResults.removeAt(0)
         : reconnectSessionResult;

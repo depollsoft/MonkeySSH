@@ -90,6 +90,7 @@ Widget buildTmuxExpandableBarTestHost({
   TmuxBarPlacement placement = TmuxBarPlacement.bottomOverlay,
   bool pinnedOpen = false,
   AcpSessionKey? activeNativeAcpSessionKey,
+  OpeningNativeChat? openingNativeChat,
   AcpChatActionsController? nativeChatActions,
   RemoteMuxBackend activeMuxBackend = RemoteMuxBackend.tmux,
   bool initiallyExpanded = true,
@@ -118,6 +119,7 @@ Widget buildTmuxExpandableBarTestHost({
   remoteMultiplexerService: remoteMultiplexerService,
   activeMuxBackend: activeMuxBackend,
   activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+  openingNativeChat: openingNativeChat,
   nativeChatActions: nativeChatActions,
   onAction: onAction ?? (_) async {},
   onExpandedChanged: (expanded, {required userInitiated}) {
@@ -173,6 +175,7 @@ class _TmuxExpandableBar extends StatefulWidget {
     this.hostLabel,
     this.scopeWorkingDirectory,
     this.activeNativeAcpSessionKey,
+    this.openingNativeChat,
     this.nativeChatActions,
     this.onWindowsChanged,
     this.onWindowStateChanged,
@@ -290,6 +293,9 @@ class _TmuxExpandableBar extends StatefulWidget {
 
   /// Native ACP session currently replacing the terminal viewport.
   final AcpSessionKey? activeNativeAcpSessionKey;
+
+  /// Native chat still opening, whose starting view covers the viewport.
+  final OpeningNativeChat? openingNativeChat;
 
   /// Controller carrying the active native chat's ongoing-activity chip.
   final AcpChatActionsController? nativeChatActions;
@@ -530,8 +536,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _watchHostNotificationPrefs();
       unawaited(_loadRecentNativeWindowTitles());
     }
+    final opening = widget.openingNativeChat;
     if (oldWidget.activeNativeAcpSessionKey !=
-        widget.activeNativeAcpSessionKey) {
+            widget.activeNativeAcpSessionKey ||
+        (opening != null && opening != oldWidget.openingNativeChat)) {
       _dropPendingSelectionReplacedByNativeSession();
     }
     final sessionChanged =
@@ -706,6 +714,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         agentWindowModePreference: pref,
         scopeWorkingDirectory: _resolveRecentSessionScopeWorkingDirectory(),
         activeNativeAcpSessionKey: widget.activeNativeAcpSessionKey,
+        openingNativeChat: widget.openingNativeChat,
         initialWindows: _windows?.toList(growable: false),
         initialArranging: true,
       );
@@ -1393,21 +1402,28 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       return;
     }
     _showingNewWindowPicker = true;
+    final TmuxNavigatorAction? action;
     try {
-      await _showNewWindowPickerUnguarded(anchorContext: anchorContext);
+      action = await _pickNewWindowAction(anchorContext);
     } finally {
       _showingNewWindowPicker = false;
     }
-  }
-
-  Future<void> _showNewWindowPickerUnguarded({
-    BuildContext? anchorContext,
-  }) async {
-    final agentWindowModePreference = await _loadAgentWindowModePreference();
-    if (!mounted || (anchorContext != null && !anchorContext.mounted)) {
+    if (!mounted || action == null) {
       return;
     }
-    final action = await pickTmuxNewWindowAction(
+    // Only picking is guarded: a new chat can take a while to start, and the
+    // user can create another window meanwhile.
+    await widget.onAction(action);
+  }
+
+  Future<TmuxNavigatorAction?> _pickNewWindowAction(
+    BuildContext? anchorContext,
+  ) async {
+    final agentWindowModePreference = await _loadAgentWindowModePreference();
+    if (!mounted || (anchorContext != null && !anchorContext.mounted)) {
+      return null;
+    }
+    return pickTmuxNewWindowAction(
       context: context,
       ref: widget.ref,
       session: widget.session,
@@ -1420,10 +1436,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       useTerminalOnlyContextMenu:
           _isSidebar && widget.activeMuxBackend != RemoteMuxBackend.monkeyMux,
     );
-    if (!mounted || action == null) {
-      return;
-    }
-    await widget.onAction(action);
   }
 
   void _sendAlertNotification(
@@ -1864,41 +1876,54 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
           (window: null, session: session),
       ];
 
+  /// Whether [window] is what this device shows.
+  bool _isWindowShown(TmuxWindow window) => isMuxWindowSelectedHere(
+    window,
+    widget.activeNativeAcpSessionKey,
+    opening: widget.openingNativeChat,
+  );
+
+  /// Whether the chat [key], which has no server window, is on screen.
+  bool _isSessionShown(AcpSessionKey? key) =>
+      widget.openingNativeChat == null &&
+      key == widget.activeNativeAcpSessionKey;
+
   bool _isKeyboardTargetActive(
     ({TmuxWindow? window, AcpSessionState? session}) target,
   ) {
     final window = target.window;
-    final activeNativeKey = widget.activeNativeAcpSessionKey;
     if (window == null) {
-      return target.session?.key == activeNativeKey;
+      return _isSessionShown(target.session?.key);
     }
     final pending = _pendingSelectedWindowKey;
     if (pending != null) {
       return window.stableKey == pending;
     }
-    return isMuxWindowSelectedHere(window, activeNativeKey);
+    return _isWindowShown(window);
   }
 
   ({TmuxWindow? window, AcpSessionState? session})? get _activeKeyboardTarget =>
       _keyboardTargets.where(_isKeyboardTargetActive).firstOrNull;
 
-  /// A native session that now fills the viewport, opened from anywhere (a
-  /// row, the navigator, a notification), replaces a pending switch to a
-  /// server window other than its own. The pending window would otherwise
-  /// still count as active, and ⌘W would close it instead of the chat on
-  /// screen.
+  /// A native session that now fills the viewport, or is opening over it,
+  /// chosen anywhere (a row, the navigator, a notification), replaces a
+  /// pending switch to a server window other than its own. The pending window
+  /// would otherwise still count as active, and ⌘W would close it instead of
+  /// the chat on screen.
   void _dropPendingSelectionReplacedByNativeSession() {
-    final key = widget.activeNativeAcpSessionKey;
+    final chat = widget.activeNativeAcpSessionKey;
+    final opening = widget.openingNativeChat;
     final pending = _pendingSelectedWindowKey;
-    if (key == null || pending == null) {
+    if ((chat == null && opening == null) || pending == null) {
       return;
     }
+    final bridgeId = opening == null ? chat?.bridgeId : opening.bridgeId;
     final window = _windows
         ?.where((candidate) => candidate.stableKey == pending)
         .firstOrNull;
     if (window != null &&
         window.isNativeAcp &&
-        window.nativeAcpBridgeId == key.bridgeId) {
+        window.nativeAcpBridgeId == bridgeId) {
       // The local viewport confirms a native choice. No active-window
       // broadcast will follow it.
       _clearPendingSelectedWindow(notify: false);
@@ -1932,15 +1957,21 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       return;
     }
     _keyboardSwitchInFlight = true;
+    Future<void>? opening;
     try {
       TmuxWindow? next = window;
       while (next != null) {
         _queuedKeyboardWindow = null;
-        await widget.onAction(
-          next.isNativeAcp
-              ? _openNativeWindowAction(next)
-              : TmuxSwitchWindowAction(next.index, windowId: next.id),
-        );
+        if (next.isNativeAcp) {
+          // This lasts as long as the chat takes to load, and choosing
+          // another window replaces it, so no switch waits for it.
+          opening = widget.onAction(_openNativeWindowAction(next));
+        } else {
+          opening = null;
+          await widget.onAction(
+            TmuxSwitchWindowAction(next.index, windowId: next.id),
+          );
+        }
         if (!mounted) {
           return;
         }
@@ -1955,6 +1986,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _keyboardSwitchInFlight = false;
       _queuedKeyboardWindow = null;
     }
+    // The caller gives the chat the focus once it is there to take it.
+    await opening;
   }
 
   /// Switches [delta] rows from the active window, wrapping at the ends.
@@ -2786,8 +2819,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     ThemeData theme,
     TmuxWindow window,
   ) {
-    final activeNativeKey = widget.activeNativeAcpSessionKey;
-    final isActive = isMuxWindowSelectedHere(window, activeNativeKey);
+    final isActive = _isWindowShown(window);
     final windowTool = window.displayAgentTool;
     final presentation = _windowPresentation(window);
     final progress = presentation.progress;
@@ -3161,7 +3193,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final key = entry.key;
     final windowIndex = _nativeAcpWindowIndex(entry);
     final agentTool = agentToolForBuiltinAcpProviderId(key.providerId);
-    final isActive = widget.activeNativeAcpSessionKey == key;
+    final isActive = _isSessionShown(key);
     final activity = acpSessionActivityDisplay(entry);
     final scheme = theme.colorScheme;
     final fill = _railTileFill(scheme, isActive);
@@ -3243,7 +3275,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
           session,
           index: _nativeAcpWindowIndex(session),
           folder: _projection.folderLabels[session.key],
-          isActive: widget.activeNativeAcpSessionKey == session.key,
+          isActive: _isSessionShown(session.key),
         ),
         onClose: () => unawaited(
           _confirmCloseNativeAcpSession(
@@ -3280,10 +3312,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       folder: _redactStoreScreenshotIdentities
           ? null
           : _projection.folderLabels[session?.key],
-      isActive: isMuxWindowSelectedHere(
-        window,
-        widget.activeNativeAcpSessionKey,
-      ),
+      isActive: _isWindowShown(window),
       showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
       displayTitle: _redactStoreScreenshotIdentities
           ? storeScreenshotWindowTitle(window)
@@ -3342,8 +3371,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     bool canMoveEarlier = false,
     bool canMoveLater = false,
   }) {
-    final activeNativeKey = widget.activeNativeAcpSessionKey;
-    final isActive = isMuxWindowSelectedHere(window, activeNativeKey);
+    final isActive = _isWindowShown(window);
     final hasWindowId = window.id != null && window.id!.trim().isNotEmpty;
     final canEdit = _canEditLayout && hasWindowId;
     final nativeSession = _sessionForNativeWindow(window);
