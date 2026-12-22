@@ -8,6 +8,7 @@ import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart'
     show
         TargetPlatform,
@@ -765,12 +766,17 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
   int _touchScrollDispatchGeneration = 0;
   int _touchScrollBacklogFrames = 0;
   late final Ticker _touchScrollInertiaTicker;
-  late final Ticker _graphicsAnimationTicker;
+  // Fires when the next image frame is due. A ticker would draw at the full
+  // refresh rate for a GIF that changes a few times a second.
+  Timer? _graphicsAnimationTimer;
+  DateTime? _graphicsAnimationDueAt;
+  DateTime? _graphicsAnimationAdvancedAt;
   Simulation? _touchScrollInertiaSimulation;
   double _lastTouchScrollInertiaOffset = 0;
-  Duration _lastGraphicsAnimationElapsed = Duration.zero;
   bool _graphicsAnimationsEnabled = true;
+  bool _graphicsAnimationsMuted = false;
   bool _graphicsAnimationSyncScheduled = false;
+  bool _advancingGraphics = false;
   bool? _lastLoggedGraphicsAnimationActive;
   int _graphicsAnimationFrameLogAtMs = 0;
   int _lastTerminalViewWidth = 0;
@@ -801,9 +807,9 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
   /// or null if it is not attached. Exposed for window-switch diagnostics.
   int? get terminalChangeCount => _renderTerminalOrNull?.terminalChangeCount;
 
-  /// Whether the Kitty graphics frame ticker is currently running.
+  /// Whether Kitty graphics animations are currently advancing.
   @visibleForTesting
-  bool get graphicsAnimationTickerActive => _graphicsAnimationTicker.isActive;
+  bool get graphicsAnimationTickerActive => _graphicsAnimationTimer != null;
 
   /// Current local viewport dimensions in terminal cells.
   ({int columns, int rows})? get viewportCellSize {
@@ -853,12 +859,12 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _touchScrollInertiaTicker = createTicker(_onTouchScrollInertiaTick);
-    _graphicsAnimationTicker = createTicker(_onGraphicsAnimationTick);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _graphicsAnimationsMuted = !TickerMode.valuesOf(context).enabled;
     // Terminal images are user-requested media, not UI transitions. Android
     // reports disableAnimations when developer/emulator animation scales are
     // zero, which must not freeze GIFs in the terminal. iOS exposes its actual
@@ -992,7 +998,6 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
     _resetTouchScrollDispatch();
     _touchScrollInertiaTicker.dispose();
     _stopGraphicsAnimationTicker();
-    _graphicsAnimationTicker.dispose();
     _scrollController.removeListener(_handleViewportScrolled);
     if (widget.focusNode == null) {
       _focusNode.dispose();
@@ -1064,9 +1069,9 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
       }
     }
 
-    _syncGraphicsAnimationTicker();
+    if (!_advancingGraphics) _syncGraphicsAnimationTicker();
     if (widget.terminal.graphics.hasActiveAnimations ||
-        _graphicsAnimationTicker.isActive) {
+        _graphicsAnimationTimer != null) {
       _scheduleGraphicsAnimationSync();
     }
     final currentViewWidth = widget.terminal.viewWidth;
@@ -1103,36 +1108,60 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
         (visibleImageIds == null
             ? graphics.hasActiveAnimations
             : graphics.hasActiveAnimationsFor(visibleImageIds));
+    // The first paint tells which images are in view.
+    if (visibleImageIds == null && shouldAnimate) {
+      _scheduleGraphicsAnimationSync();
+    }
     _maybeLogGraphicsAnimationState(shouldAnimate, graphics, visibleImageIds);
-    if (shouldAnimate) {
-      if (!_graphicsAnimationTicker.isActive) {
-        _lastGraphicsAnimationElapsed = Duration.zero;
-        _graphicsAnimationTicker.start();
-      }
+    final untilNextFrame = shouldAnimate && !_graphicsAnimationsMuted
+        ? graphics.timeUntilNextAnimationFrame(imageIds: visibleImageIds)
+        : null;
+    if (untilNextFrame == null) {
+      _stopGraphicsAnimationTicker();
       return;
     }
-    _stopGraphicsAnimationTicker();
+    final now = clock.now();
+    final dueAt = (_graphicsAnimationAdvancedAt ??= now).add(untilNextFrame);
+    if (_graphicsAnimationTimer != null && _graphicsAnimationDueAt == dueAt) {
+      return;
+    }
+    _graphicsAnimationDueAt = dueAt;
+    _graphicsAnimationTimer?.cancel();
+    final wait = dueAt.difference(now);
+    _graphicsAnimationTimer = Timer(
+      wait.isNegative ? Duration.zero : wait,
+      _onGraphicsAnimationDue,
+    );
   }
 
   void _stopGraphicsAnimationTicker() {
-    if (_graphicsAnimationTicker.isActive) {
-      _graphicsAnimationTicker.stop();
-    }
-    _lastGraphicsAnimationElapsed = Duration.zero;
+    _graphicsAnimationTimer?.cancel();
+    _graphicsAnimationTimer = null;
+    _graphicsAnimationDueAt = null;
+    _graphicsAnimationAdvancedAt = null;
   }
 
-  void _onGraphicsAnimationTick(Duration elapsed) {
-    final delta = elapsed - _lastGraphicsAnimationElapsed;
-    _lastGraphicsAnimationElapsed = elapsed;
+  void _onGraphicsAnimationDue() {
+    final now = clock.now();
+    final delta = now.difference(_graphicsAnimationAdvancedAt ?? now);
+    _graphicsAnimationAdvancedAt = now;
+    _graphicsAnimationDueAt = null;
     if (!delta.isNegative) {
       final visibleImageIds =
           _renderTerminalOrNull?._paintedVisibleGraphicsImageIds;
+      // Advancing notifies the terminal's listeners, this view among them.
+      _advancingGraphics = true;
       final changed = widget.terminal.graphics.advanceAnimations(
         delta,
         imageIds: visibleImageIds,
       );
+      _advancingGraphics = false;
       if (changed) {
         _maybeLogGraphicsAnimationFrame(visibleImageIds?.length);
+        // The next frame is timed from when this one is drawn, so nothing
+        // advances while the app draws nothing.
+        _scheduleGraphicsAnimationSync();
+        return;
       }
     }
     _syncGraphicsAnimationTicker();
@@ -1158,7 +1187,7 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
       fields: {
         'state': active ? 'running' : 'stopped',
         'reducedMotion': !_graphicsAnimationsEnabled,
-        'tickerMuted': _graphicsAnimationTicker.muted,
+        'tickerMuted': _graphicsAnimationsMuted,
         'animatedImages': graphics.animationImageCount,
         'visibleImages': visibleImageIds?.length ?? -1,
       },
@@ -1180,7 +1209,7 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
       'animation_frame',
       fields: {
         'visibleImages': visibleImageCount ?? -1,
-        'tickerMuted': _graphicsAnimationTicker.muted,
+        'tickerMuted': _graphicsAnimationsMuted,
       },
     );
   }

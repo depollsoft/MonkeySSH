@@ -34,6 +34,7 @@ import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_exec_queue.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/user_engagement.dart';
 import '../models/acp_request_focus.dart';
 import '../widgets/acp_session_presentation.dart';
 import 'agent_usage_rings_provider.dart';
@@ -44,7 +45,8 @@ import 'host_row_providers.dart';
 ///
 /// A permission request on a detached or untracked native session reaches
 /// the "waiting on you" list within one interval. Attached sessions update
-/// immediately from their own state.
+/// immediately from their own state. Polling slows down while nobody touches
+/// the app, and catches up on the next touch.
 const connectionAttentionPollInterval = Duration(seconds: 5);
 
 /// Lists safe bridge metadata over one SSH connection.
@@ -233,7 +235,7 @@ const _maxFailureBackoffIntervals = 12;
 
 /// Refreshes [HostBridgeMetadata] every [connectionAttentionPollInterval].
 class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
-  Timer? _timer;
+  EngagementTimer? _timer;
   Timer? _pause;
   Timer? _release;
   AppLifecycleListener? _lifecycle;
@@ -314,9 +316,11 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
 
   void _startTimer() {
     _timer?.cancel();
-    _timer = Timer.periodic(
-      connectionAttentionPollInterval,
-      (_) => unawaited(poll()),
+    _timer = EngagementTimer(
+      interacting: connectionAttentionPollInterval,
+      watching: connectionAttentionPollInterval * 3,
+      idle: const Duration(minutes: 1),
+      onTick: () => unawaited(poll()),
     );
   }
 

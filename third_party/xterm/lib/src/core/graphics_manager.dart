@@ -254,6 +254,13 @@ class TerminalImage {
       _timedFrameCount > 0 &&
       _frames[_currentFrameIndex].duration != null;
 
+  /// How long until the next frame is due, or null when none is.
+  Duration? get _timeUntilNextFrame {
+    if (!_needsAnimationTick) return null;
+    final remaining = _frames[_currentFrameIndex].duration! - _frameElapsed;
+    return remaining.isNegative ? Duration.zero : remaining;
+  }
+
   bool _advance(Duration elapsed) {
     if (!_needsAnimationTick || elapsed.isNegative) {
       return false;
@@ -2376,10 +2383,27 @@ class GraphicsManager {
     return false;
   }
 
+  /// How long after the last [advanceAnimations] the next displayed animation
+  /// frame is due, or null when nothing is animating.
+  ///
+  /// Lets the host sleep until then instead of ticking on every display
+  /// refresh. [imageIds] is as for [hasActiveAnimationsFor].
+  Duration? timeUntilNextAnimationFrame({Set<int>? imageIds}) {
+    Duration? next;
+    bool Function(int)? isDisplayed = imageIds?.contains;
+    for (final entry in _images.entries) {
+      final due = entry.value._timeUntilNextFrame;
+      if (due == null || (next != null && due >= next)) continue;
+      isDisplayed ??= _displayedImageTest();
+      if (isDisplayed(entry.key)) next = due;
+    }
+    return next;
+  }
+
   /// Advances displayed animations by [elapsed].
   ///
   /// Returns true when at least one current frame changed. The host renderer
-  /// calls this from its ticker and repaints through [onChanged].
+  /// calls this when a frame is due and repaints through [onChanged].
   bool advanceAnimations(Duration elapsed, {Set<int>? imageIds}) {
     var changed = false;
     bool Function(int)? isDisplayed = imageIds?.contains;

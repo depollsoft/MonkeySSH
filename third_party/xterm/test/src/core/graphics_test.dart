@@ -811,6 +811,8 @@ void main() {
         waited += 20;
       }
       final image = terminal.graphics.imageById(61)!;
+      final due = terminal.graphics.timeUntilNextAnimationFrame()!;
+      expect(due, image.frameDuration(1));
 
       expect(
         terminal.graphics.advanceAnimations(
@@ -819,6 +821,15 @@ void main() {
         isTrue,
       );
       expect(image.currentFrame, 2);
+      expect(
+        terminal.graphics.timeUntilNextAnimationFrame(),
+        lessThan(image.frameDuration(2)!),
+        reason: 'The overshoot counts towards the next frame.',
+      );
+      expect(
+        terminal.graphics.timeUntilNextAnimationFrame(imageIds: const {}),
+        isNull,
+      );
       expect(
         terminal.graphics.advanceAnimations(
           const Duration(milliseconds: 120),

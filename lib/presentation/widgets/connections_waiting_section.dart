@@ -16,6 +16,7 @@ import '../../domain/models/connection_attention.dart';
 import '../../domain/services/local_notification_service.dart';
 import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/user_engagement.dart';
 import '../models/acp_request_focus.dart';
 import '../providers/connection_attention_provider.dart';
 import 'acp_session_presentation.dart';
@@ -109,7 +110,7 @@ class _Conversation {
 
 class _ConnectionsWaitingSectionState
     extends ConsumerState<ConnectionsWaitingSection> {
-  Timer? _ageTicker;
+  EngagementTimer? _ageTicker;
   WaitingOnYouSnapshot _snapshot = WaitingOnYouSnapshot.empty;
   Object? _opening;
   final _conversations = <Object, _Conversation>{};
@@ -191,9 +192,14 @@ class _ConnectionsWaitingSectionState
       _ageTicker = null;
       return;
     }
-    _ageTicker ??= Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) setState(() {});
-    });
+    _ageTicker ??= EngagementTimer(
+      interacting: const Duration(seconds: 30),
+      watching: const Duration(seconds: 30),
+      idle: const Duration(minutes: 1),
+      onTick: () {
+        if (mounted) setState(() {});
+      },
+    );
   }
 
   // Preserve positions across metadata updates. Give each host its first

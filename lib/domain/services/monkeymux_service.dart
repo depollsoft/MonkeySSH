@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -26,6 +27,7 @@ import 'remote_multiplexer_service.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'tmux_service.dart';
+import 'user_engagement.dart';
 import 'windows_remote_powershell.dart';
 
 part 'monkeymux_service_acp_stream.dart';
@@ -142,10 +144,15 @@ String _nextControlRequestId() =>
     '${DateTime.now().microsecondsSinceEpoch}-${_controlRequestSequence++}';
 
 /// MonkeyMux-backed implementation of [RemoteMultiplexerService].
-final monkeyMuxServiceProvider = Provider<MonkeyMuxService>(
-  (ref) =>
-      MonkeyMuxService(installer: ref.watch(monkeyMuxInstallerServiceProvider)),
-);
+final monkeyMuxServiceProvider = Provider<MonkeyMuxService>((ref) {
+  final service = MonkeyMuxService(
+    installer: ref.watch(monkeyMuxInstallerServiceProvider),
+  );
+  final engagement = UserEngagementMonitor.instance.level
+    ..addListener(service.syncClientEngagement);
+  ref.onDispose(() => engagement.removeListener(service.syncClientEngagement));
+  return service;
+});
 
 /// Emits window lifecycle updates observed on connected MonkeyMux sessions so
 /// delivered notifications and foreground banners for closed windows are
@@ -232,6 +239,7 @@ class MonkeyMuxPushControlResult {
     this.result,
     this.events,
     this.testTarget,
+    this.heartbeatSeconds,
   });
 
   /// Whether the helper accepted the operation.
@@ -249,6 +257,10 @@ class MonkeyMuxPushControlResult {
 
   /// Digest of the exact registration checked, absent on legacy helpers.
   final String? testTarget;
+
+  /// On `push_presence`, the heartbeat the helper now expects. Null from a
+  /// helper that needs a report at least every 45 seconds.
+  final int? heartbeatSeconds;
 }
 
 /// Version metadata for an already-running MonkeyMux server.
@@ -302,6 +314,11 @@ class MonkeyMuxServerStatus {
   /// visibility reports (DEC private mode 2033).
   bool get supportsClientVisibility =>
       capabilities.contains('client-visibility');
+
+  /// Whether the server sends output in batches: `client_visibility` takes how
+  /// long terminal output may wait (`paceMs`), and `acp_stream_pace` the same
+  /// for native chats.
+  bool get supportsOutputPace => capabilities.contains('output-pace-v1');
 
   /// Whether chat views and push attendance are independent of the terminal.
   bool get supportsChatViews => capabilities.contains('view-acp-window');
@@ -1903,11 +1920,21 @@ class MonkeyMuxService
     }
     final hidden = session.terminalViewHidden;
     final paused = hidden && session.terminalParsingPaused;
+    // Output behind a native chat is dropped, so it needs no pace of its own.
+    final pace = (state.serverStatus?.supportsOutputPace ?? false)
+        ? terminalOutputPace(
+            paused
+                ? UserEngagement.away
+                : UserEngagementMonitor.instance.level.value,
+            hidden: hidden,
+          )
+        : Duration.zero;
     final latest = state.clientVisibilityLatest;
     if (latest != null &&
         identical(latest.connection, connection) &&
         latest.hidden == hidden &&
         latest.paused == paused &&
+        latest.pace == pace &&
         !state.clientVisibilityLatestFailed) {
       return;
     }
@@ -1915,6 +1942,7 @@ class MonkeyMuxService
       connection: connection,
       hidden: hidden,
       paused: paused,
+      pace: pace,
       serial: ++state.clientVisibilitySerial,
     );
     state
@@ -1930,6 +1958,7 @@ class MonkeyMuxService
             'clientId': session.monkeyMuxClientId,
             if (hidden) 'hidden': true,
             if (paused) 'parsingPaused': true,
+            if (pace > Duration.zero) 'paceMs': pace.inMilliseconds,
           }, priority: SshExecPriority.low)
           .then<void>(
             (_) {
@@ -1970,6 +1999,17 @@ class MonkeyMuxService
   }
 
   static const _clientVisibilityMaxRetries = 3;
+
+  /// Tells every connected server how closely the user follows the app now.
+  void syncClientEngagement() {
+    for (final MapEntry(:key, value: state) in _states.entries.toList()) {
+      final session = state.observer?.session;
+      if (session != null) {
+        _syncClientVisibility(session, key.sessionName, state);
+      }
+      state.observer?.syncAcpStreamPace();
+    }
+  }
 
   /// Makes this app terminal the active MonkeyMux client and applies its size.
   Future<bool> focusClient(
@@ -2263,7 +2303,10 @@ class MonkeyMuxService
       status = await observer.ensureConnectionStatus();
       if (!(status?.supportsAcpStreams ?? false)) return null;
     }
-    return observer.openAcpStream(bridgeId);
+    return observer.openAcpStream(
+      bridgeId,
+      paced: status?.supportsOutputPace ?? false,
+    );
   }
 
   /// Whether [session]'s workspace server supports `run_command` options
@@ -3097,6 +3140,7 @@ class MonkeyMuxService
       ok: true,
       result: response.pushResult,
       events: response.pushEvents,
+      heartbeatSeconds: response.pushHeartbeatSeconds,
       testTarget: switch ((command['type'], response.type, response.status)) {
         ('push_register', 'push_registered', 'ok') ||
         (
@@ -3789,7 +3833,7 @@ class _MonkeyMuxSessionState {
 
   /// The latest client_visibility send, whether it is still in flight or
   /// acknowledged, and whether it failed (leaving the server's state unknown).
-  ({Object connection, bool hidden, bool paused, int serial})?
+  ({Object connection, bool hidden, bool paused, Duration pace, int serial})?
   clientVisibilityLatest;
   bool clientVisibilityLatestFailed = false;
   int clientVisibilitySerial = 0;
@@ -4457,6 +4501,8 @@ class _MonkeyMuxWindowChangeObserver {
   // out. Keep only request IDs until the replies arrive or the channel ends.
   final _unansweredWindowOps = <String>{};
   final _acpStreams = <String, _MonkeyMuxAcpControlStream>{};
+  var _pacesAcpStreams = false;
+  ({SSHSession connection, Duration pace})? _acpStreamPace;
   var _nextAcpStreamId = 0;
   // The current control connection's own hello. The service-wide status can
   // come from another connection that reached a different server.
@@ -4478,6 +4524,11 @@ class _MonkeyMuxWindowChangeObserver {
   MonkeyMuxInstallation? _installation;
   bool _disposed = false;
   int _reconnectAttempts = 0;
+  DateTime? _controlOpenedAt;
+
+  /// How long a control session must last before its loss is a new problem. A
+  /// helper that starts and exits at once keeps backing off.
+  static const _stableControlSession = Duration(seconds: 10);
   int _startGeneration = 0;
   DateTime? _lastLineAt;
 
@@ -4672,7 +4723,7 @@ class _MonkeyMuxWindowChangeObserver {
         (_) => _handleClosed(),
         onError: _handleError,
       );
-      _reconnectAttempts = 0;
+      _controlOpenedAt = clock.now();
       _drainCommands();
       DiagnosticsLogService.instance.info(
         'monkeymux.watch',
@@ -4696,7 +4747,11 @@ class _MonkeyMuxWindowChangeObserver {
   }
 
   /// Opens a relayed bridge stream on the current control connection.
-  Future<MonkeyMuxAcpStream> openAcpStream(String bridgeId) async {
+  Future<MonkeyMuxAcpStream> openAcpStream(
+    String bridgeId, {
+    bool paced = false,
+  }) async {
+    _pacesAcpStreams = paced;
     // Registered before the request goes out: output can follow the reply in
     // the same read.
     final stream = _MonkeyMuxAcpControlStream(this, 'a${++_nextAcpStreamId}');
@@ -4719,7 +4774,37 @@ class _MonkeyMuxWindowChangeObserver {
       );
     }
     stream._bind(controlSession);
+    syncAcpStreamPace();
     return stream;
+  }
+
+  /// Tells the server how long chat updates may wait, when that changed for
+  /// this control connection.
+  void syncAcpStreamPace() {
+    final controlSession = _controlSession;
+    if (_disposed ||
+        !_pacesAcpStreams ||
+        _acpStreams.isEmpty ||
+        controlSession == null) {
+      return;
+    }
+    final pace = chatOutputPace(UserEngagementMonitor.instance.level.value);
+    final latest = _acpStreamPace;
+    if (identical(latest?.connection, controlSession)
+        ? latest?.pace == pace
+        : pace == Duration.zero) {
+      return;
+    }
+    _acpStreamPace = (connection: controlSession, pace: pace);
+    try {
+      controlSession.write(
+        utf8.encode(
+          '${jsonEncode({'type': 'acp_stream_pace', if (pace > Duration.zero) 'paceMs': pace.inMilliseconds})}\n',
+        ),
+      );
+    } on Object {
+      // A failed write ends the control channel, and its streams with it.
+    }
   }
 
   void _removeAcpStream(_MonkeyMuxAcpControlStream stream) {
@@ -5096,6 +5181,12 @@ class _MonkeyMuxWindowChangeObserver {
         _reconnectTimer != null) {
       return;
     }
+    final openedAt = _controlOpenedAt;
+    _controlOpenedAt = null;
+    if (openedAt != null &&
+        clock.now().difference(openedAt) >= _stableControlSession) {
+      _reconnectAttempts = 0;
+    }
     final delay = _nextReconnectDelay();
     _reconnectAttempts += 1;
     _reconnectTimer = Timer(delay, () {
@@ -5110,9 +5201,10 @@ class _MonkeyMuxWindowChangeObserver {
     });
   }
 
-  /// Exponential backoff: 250ms doubling per attempt, capped at 4s.
+  /// Exponential backoff: 250ms doubling per attempt, capped at 16s. A command
+  /// that needs the channel opens it without waiting.
   Duration _nextReconnectDelay() => Duration(
-    milliseconds: 250 << (_reconnectAttempts < 4 ? _reconnectAttempts : 4),
+    milliseconds: 250 << (_reconnectAttempts < 6 ? _reconnectAttempts : 6),
   );
 
   Future<void> dispose() => _disposeFuture ??= _dispose();
@@ -5247,6 +5339,7 @@ class _MonkeyMuxControlResponse {
     this.pushResult,
     this.pushTestTarget,
     this.pushEvents,
+    this.pushHeartbeatSeconds,
     this.stream,
     this.bytes,
     this.agentTool,
@@ -5312,6 +5405,10 @@ class _MonkeyMuxControlResponse {
             events.whereType<String>().toList(growable: false),
           _ => null,
         },
+        pushHeartbeatSeconds: switch (json['push']) {
+          {'heartbeatSeconds': final int seconds} => seconds,
+          _ => null,
+        },
         stream: json['stream'] as String?,
         bytes: json['bytes'] as int?,
         agentTool: trimmedOrNull(json['agentTool'] as String?),
@@ -5356,6 +5453,7 @@ class _MonkeyMuxControlResponse {
   final String? pushResult;
   final String? pushTestTarget;
   final List<String>? pushEvents;
+  final int? pushHeartbeatSeconds;
   final String? stream;
   final int? bytes;
   final String? agentTool;
@@ -5395,6 +5493,7 @@ class _MonkeyMuxControlResponse {
     pushResult: pushResult,
     pushTestTarget: pushTestTarget,
     pushEvents: pushEvents,
+    pushHeartbeatSeconds: pushHeartbeatSeconds,
     stream: stream,
     bytes: bytes,
     agentTool: agentTool,

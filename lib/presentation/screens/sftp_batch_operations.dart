@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
@@ -172,11 +173,21 @@ class SftpBatchProgress extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Records bytes moved for the current item.
+  /// Records bytes moved for the current item. Chunks can land far faster than
+  /// a progress bar needs to move, so listeners hear at most ten times a second.
   void updateBytes(int bytes) {
     _currentBytes = bytes;
+    final now = clock.now();
+    if (_lastBytesNotice case final last?
+        when bytes != _currentTotalBytes &&
+            now.difference(last) < const Duration(milliseconds: 100)) {
+      return;
+    }
+    _lastBytesNotice = now;
     notifyListeners();
   }
+
+  DateTime? _lastBytesNotice;
 
   /// Requests cancellation and runs registered cancel callbacks.
   void cancel() {

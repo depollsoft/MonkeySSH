@@ -79,6 +79,7 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
+import 'package:monkeyssh/presentation/widgets/ambient_progress_bar.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 import 'package:monkeyssh/presentation/widgets/image_viewer_screen.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_edge_fade.dart';
@@ -5805,6 +5806,7 @@ void main() {
       isEmpty,
       reason: 'embedded status progress belongs to terminal chrome only',
     );
+    expect(find.byType(AmbientProgressBar), findsNothing);
   });
 
   testWidgets('a turn the agent starts on its own shows the running cursor', (

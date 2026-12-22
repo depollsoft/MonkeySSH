@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
@@ -17,6 +18,7 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
@@ -2350,6 +2352,41 @@ exit 17
         expect(server.requests, [(0, false), (0, true), (0, false)]);
       });
 
+      for (final supported in [false, true]) {
+        test('asks for output in batches while untouched (output-pace-v1: '
+            '$supported)', () async {
+          final level = UserEngagementMonitor.instance.level;
+          addTearDown(() => level.value = UserEngagement.interacting);
+          final (:service, :session, :server) = await start(
+            capabilities: [
+              'client-visibility',
+              if (supported) 'output-pace-v1',
+            ],
+            connectionId: 957,
+          );
+          expect(server.paces, [null]);
+
+          for (final next in [
+            UserEngagement.watching,
+            UserEngagement.idle,
+            UserEngagement.interacting,
+          ]) {
+            level.value = next;
+            service.syncClientEngagement();
+            await pumpEventQueue();
+          }
+          expect(server.paces, [
+            null,
+            if (supported) ...[200, 1000, null],
+          ]);
+
+          // Behind Home, output still comes, but in batches.
+          service.setClientHidden(session, 'work', hidden: true);
+          await pumpEventQueue();
+          expect(server.paces.last, supported ? 300 : isNull);
+        });
+      }
+
       test(
         'resends a failed change, and the state on every reconnection',
         () async {
@@ -4669,6 +4706,65 @@ exit 17
         expect((events.last as TmuxWindowListEvent).windows.single.id, '@1');
       });
 
+      test('a helper that exits at once is retried ever less often', () async {
+        final client = MockSshClient();
+        when(() => client.isClosed).thenReturn(false);
+        final session = _buildSession(client, connectionId: 88904);
+        final installer = _MockMonkeyMuxInstaller();
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer((_) async => _fakeInstallation);
+        final ends = <Completer<void>>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              final end = Completer<void>();
+              ends.add(end);
+              // The ninth connection works.
+              if (ends.length < 9) end.complete();
+              final control = _buildSilentControlSession(
+                StreamController<Uint8List>(),
+              );
+              when(() => control.done).thenAnswer((_) => end.future);
+              return control;
+            });
+
+        final backoff = {for (var i = 0; i < 7; i++) 250 << i};
+        final waits = <int>[];
+        var now = DateTime(2026);
+        await runZoned(
+          () => withClock(Clock(() => now), () async {
+            final service = MonkeyMuxService(installer: installer);
+            final sub = service
+                .watchWindowChanges(session, 'work')
+                .listen((_) {});
+            await pumpEventQueue(times: 200);
+            expect(ends, hasLength(9));
+            expect(waits, [250, 500, 1000, 2000, 4000, 8000, 16000, 16000]);
+
+            // Losing one that worked for a while is a new problem.
+            now = now.add(const Duration(minutes: 1));
+            ends.last.complete();
+            await pumpEventQueue();
+            expect(ends, hasLength(10));
+            expect(waits.last, 250);
+            await sub.cancel();
+            await service.clearCache(88904);
+          }),
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, callback) {
+              if (!backoff.contains(duration.inMilliseconds)) {
+                return parent.createTimer(zone, duration, callback);
+              }
+              waits.add(duration.inMilliseconds);
+              return parent.createTimer(zone, Duration.zero, callback);
+            },
+          ),
+        );
+      });
+
       test(
         'does not schedule a reconnect timer once the SSH client is closed',
         () async {
@@ -5068,6 +5164,7 @@ class _FakeVisibilityServer {
   final views = <String>[];
   bool failView = false;
   final paused = <bool>[];
+  final paces = <Object?>[];
   final presence = <Object?>[];
 
   final List<String> capabilities;
@@ -5112,6 +5209,7 @@ class _FakeVisibilityServer {
           (request['type'] == 'view_acp_window' && failView);
       if (visibility) {
         paused.add(request['parsingPaused'] == true);
+        paces.add(request['paceMs']);
         requests.add((connection, request['hidden'] == true));
         if (failNextVisibility > 0) failNextVisibility--;
         if (!fails) {

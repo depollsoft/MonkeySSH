@@ -67,6 +67,7 @@ import 'monkeymux_service.dart';
 import 'serial_task_queue.dart';
 import 'ssh_service.dart';
 import 'telemetry_service.dart';
+import 'user_engagement.dart';
 
 /// Completes a Continue handoff. Until called, queued input stays on hold.
 typedef AcpResumeDecision = Future<void> Function({required bool committed});
@@ -7899,7 +7900,7 @@ class _SessionController {
   var _detachedTurnObservedIdle = false;
   var _detachedTurnRefreshesSetup = true;
   Completer<void>? _detachedTurnIdleCompleter;
-  Timer? _detachedTurnStatusTimer;
+  EngagementTimer? _detachedTurnStatusTimer;
   Timer? _recentPersistTimer;
   var _detachedTurnMonitorGeneration = 0;
   var _lastAcknowledgedBridgeSequence = 0;
@@ -15644,9 +15645,18 @@ class _SessionController {
         !_state.attached) {
       return;
     }
-    _detachedTurnStatusTimer = Timer(
-      _detachedTurnPollInterval,
-      () => unawaited(_pollDetachedTurnStatus(generation)),
+    _detachedTurnStatusTimer?.cancel();
+    _detachedTurnStatusTimer = EngagementTimer(
+      interacting: _detachedTurnPollInterval,
+      watching: _detachedTurnPollInterval * 2,
+      idle: _detachedTurnPollInterval * 5,
+      away: _detachedTurnPollInterval * 5,
+      onTick: () {
+        // The next poll waits for this one's answer.
+        _detachedTurnStatusTimer?.cancel();
+        _detachedTurnStatusTimer = null;
+        unawaited(_pollDetachedTurnStatus(generation));
+      },
     );
   }
 

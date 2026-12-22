@@ -64,6 +64,7 @@ import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/user_engagement.dart';
 import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/acp_composer_controller.dart';
 import '../controllers/acp_composer_draft_persistence.dart';
@@ -130,6 +131,7 @@ import '../widgets/acp_usage_reset_banner.dart';
 import '../widgets/acp_writer_lease_banner.dart';
 import '../widgets/agent_outdated_restart_banner.dart';
 import '../widgets/ai_session_picker.dart';
+import '../widgets/ambient_progress_bar.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
@@ -512,9 +514,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   String? _dismissedOutdatedOfferKey;
   StreamSubscription<({int connectionId, Map<String, String?> versions})>?
   _installedVersionsSub;
-  Timer? _outdatedVersionRefreshTimer;
-
-  static const _outdatedVersionRefreshInterval = Duration(minutes: 3);
+  EngagementTimer? _outdatedVersionRefreshTimer;
 
   @override
   void initState() {
@@ -5691,20 +5691,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   void _scheduleOutdatedVersionRefresh() {
-    if (_outdatedVersionRefreshTimer != null) return;
-    _outdatedVersionRefreshTimer = Timer(_outdatedVersionRefreshInterval, () {
-      _outdatedVersionRefreshTimer = null;
-      if (!mounted) return;
-      if (!(ModalRoute.of(context)?.isCurrent ?? true)) {
-        _scheduleOutdatedVersionRefresh();
-        return;
-      }
-      final session = ref
-          .read(acpSessionManagerProvider)
-          .state
-          .byKeyValue(_key.value);
-      _syncInstalledAgentVersion(session, forceProbe: true);
-    });
+    _outdatedVersionRefreshTimer ??= EngagementTimer(
+      interacting: const Duration(minutes: 3),
+      watching: const Duration(minutes: 5),
+      idle: const Duration(minutes: 10),
+      onTick: () {
+        if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+        final session = ref
+            .read(acpSessionManagerProvider)
+            .state
+            .byKeyValue(_key.value);
+        _syncInstalledAgentVersion(session, forceProbe: true);
+      },
+    );
   }
 
   /// Offers `/resume` and `/restart` once the agent supports loading stored
@@ -6755,12 +6754,19 @@ class _SessionStatusBanner extends StatelessWidget {
               ),
               if (progressFraction != null || indeterminateProgress) ...[
                 const SizedBox(height: FluttyTheme.spacingXs),
-                LinearProgressIndicator(
-                  value: indeterminateProgress ? null : progressFraction,
-                  minHeight: 2,
-                  color: statusColor,
-                  backgroundColor: scheme.outlineVariant,
-                ),
+                if (indeterminateProgress)
+                  AmbientProgressBar(
+                    minHeight: 2,
+                    color: statusColor,
+                    backgroundColor: scheme.outlineVariant,
+                  )
+                else
+                  LinearProgressIndicator(
+                    value: progressFraction,
+                    minHeight: 2,
+                    color: statusColor,
+                    backgroundColor: scheme.outlineVariant,
+                  ),
               ],
             ],
           ),

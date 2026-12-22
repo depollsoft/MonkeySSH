@@ -371,6 +371,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   bool _keyboardSwitchInFlight = false;
   TmuxWindow? _queuedKeyboardWindow;
 
+  /// Whether the list being refetched was asked for without a known change, so
+  /// the terminal hears of one only if the list shows it.
+  bool _routineCheckPending = false;
+
   late final _windowLoader = TmuxWindowLoader(
     fetch: () => _mux.listWindows(
       widget.session,
@@ -1030,7 +1034,11 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         },
       );
       _windowLoader.load();
-      _notifyWindowStateChanged(activeWindowChanged: false);
+      if (event.isRoutineCheck) {
+        _routineCheckPending = true;
+      } else {
+        _notifyWindowStateChanged(activeWindowChanged: false);
+      }
       return;
     }
     if (event is TmuxWindowListEvent) {
@@ -1367,9 +1375,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
             windows,
             backend: widget.activeMuxBackend,
           );
+      final missedChange =
+          _routineCheckPending &&
+          currentWindows != null &&
+          shouldRefreshTmuxThemeAfterWindowChange(currentWindows, windows);
+      _routineCheckPending = false;
       _applyWindows(windows);
-      if (activeWindowChanged) {
-        _notifyWindowStateChanged(activeWindowChanged: true);
+      if (activeWindowChanged || missedChange) {
+        _notifyWindowStateChanged(activeWindowChanged: activeWindowChanged);
       }
       if (windows.isEmpty && _emptyWindowListEndsSession) {
         _notifySessionEnded();

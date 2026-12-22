@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_device_label.dart';
+import '../../domain/services/user_engagement.dart';
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
 
@@ -86,7 +87,7 @@ class AcpWriterLeaseBanner extends StatefulWidget {
 class _AcpWriterLeaseBannerState extends State<AcpWriterLeaseBanner>
     with WidgetsBindingObserver {
   // Keeps "active N min ago" current while the banner stays on screen.
-  Timer? _ticker;
+  EngagementTimer? _ticker;
   var _ticks = 0;
   var _refreshing = false;
   // Whether the route showing the banner is current; set during build.
@@ -100,12 +101,17 @@ class _AcpWriterLeaseBannerState extends State<AcpWriterLeaseBanner>
     super.initState();
     _lifecycle = WidgetsBinding.instance.lifecycleState;
     WidgetsBinding.instance.addObserver(this);
-    _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (!mounted) return;
-      setState(() {});
-      _ticks += 1;
-      if (_ticks.isEven) unawaited(_refresh());
-    });
+    _ticker = EngagementTimer(
+      interacting: const Duration(seconds: 30),
+      watching: const Duration(seconds: 30),
+      idle: const Duration(minutes: 1),
+      onTick: () {
+        if (!mounted) return;
+        setState(() {});
+        _ticks += 1;
+        if (_ticks.isEven) unawaited(_refresh());
+      },
+    );
   }
 
   @override

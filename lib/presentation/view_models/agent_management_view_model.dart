@@ -11,6 +11,7 @@ import '../../domain/models/agent_usage.dart';
 import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/user_engagement.dart';
 
 class _SessionRuntimeSyncState {
   int revision = 0;
@@ -75,7 +76,7 @@ class AgentManagementViewModel extends ChangeNotifier {
   int _refreshGeneration = 0;
   int? _activeRefreshSessionRevision;
   Map<String, AgentUsage> usage = {};
-  Timer? _usageClock;
+  EngagementTimer? _usageClock;
   StreamSubscription<List<AgentRuntimeInfo>>? _discoveryProgressSubscription;
   bool updatingAll = false;
   String? refreshError;
@@ -145,9 +146,14 @@ class AgentManagementViewModel extends ChangeNotifier {
       unawaited(_hydrateDiskCacheIfNeeded());
     }
     _subscribeDiscoveryProgress();
-    _usageClock = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (mounted && usage.isNotEmpty) notifyListeners();
-    });
+    _usageClock = EngagementTimer(
+      interacting: const Duration(minutes: 1),
+      watching: const Duration(minutes: 1),
+      idle: const Duration(minutes: 1),
+      onTick: () {
+        if (mounted && usage.isNotEmpty) notifyListeners();
+      },
+    );
     unawaited(refresh(automatic: true));
   }
 

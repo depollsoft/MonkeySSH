@@ -42,14 +42,21 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
     if (_remoteClipboardUnsupported) return;
     if (_canPollLocalClipboard(session)) {
-      _localClipboardSyncTimer = Timer.periodic(
-        _TerminalScreenState._localClipboardSyncInterval,
-        (_) => unawaited(_syncLocalClipboardToRemote(session)),
+      // The clipboard changes on this device only while it is being used.
+      _localClipboardSyncTimer = EngagementTimer(
+        interacting: _TerminalScreenState._localClipboardSyncInterval,
+        watching: const Duration(seconds: 10),
+        idle: const Duration(minutes: 1),
+        onTick: () => unawaited(_syncLocalClipboardToRemote(session)),
       );
     }
-    _remoteClipboardSyncTimer = Timer.periodic(
-      _TerminalScreenState._remoteClipboardSyncInterval,
-      (_) => unawaited(_syncRemoteClipboardToLocal(session)),
+    // Each read runs a command on the host. The first touch reads again, so a
+    // paste still finds what was copied there meanwhile.
+    _remoteClipboardSyncTimer = EngagementTimer(
+      interacting: _TerminalScreenState._remoteClipboardSyncInterval,
+      watching: const Duration(seconds: 5),
+      idle: const Duration(minutes: 1),
+      onTick: () => unawaited(_syncRemoteClipboardToLocal(session)),
     );
   }
 

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -30,6 +31,7 @@ import 'monkeymux_service.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
+import 'user_engagement.dart';
 import 'windows_remote_powershell.dart';
 
 export '../models/monkeymux_acp_bridge.dart' show isValidMonkeyMuxAcpBridgeId;
@@ -2223,7 +2225,7 @@ final class MonkeyMuxAcpTransport
   // another device deliberately took meanwhile.
   bool _takeOverRequested;
   bool _heldWriterLease;
-  Timer? _heartbeatTimer;
+  EngagementTimer? _heartbeatTimer;
   // Both input views share one single-subscription buffer. Outputs received
   // before subscription must remain available to whichever view is chosen.
   final _incoming = StreamController<AcpDecodedFrame>(sync: true);
@@ -4194,9 +4196,16 @@ final class MonkeyMuxAcpTransport
     _stopHeartbeat();
     // The bridge counts a silent writer as gone and lets another device take
     // its lease, so a live writer keeps proving it is here.
-    _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) {
-      if (_connected && _channel != null) _sendAck(_lastDeliveredSequence);
-    });
+    // Well inside the 90 seconds after which the bridge gives up on it.
+    _heartbeatTimer = EngagementTimer(
+      interacting: _heartbeatInterval,
+      watching: _heartbeatInterval * 2,
+      idle: _heartbeatInterval * 2,
+      away: _heartbeatInterval * 2,
+      onTick: () {
+        if (_connected && _channel != null) _sendAck(_lastDeliveredSequence);
+      },
+    );
   }
 
   void _stopHeartbeat() {
@@ -4313,10 +4322,29 @@ final class MonkeyMuxAcpTransport
   }
 
   int? _pendingAckSequence;
+  int _lastAckSequence = 0;
+  DateTime? _lastAckAt;
+
+  /// How often a streaming reply is acknowledged while nobody touches the app.
+  static const _restingAckInterval = Duration(seconds: 10);
+
+  /// Acknowledged at once however recent the last ack: the bridge keeps what
+  /// it has not heard arrived.
+  static const _restingAckEvents = 512;
 
   void _flushPendingAck() {
     final seq = _pendingAckSequence;
     if (seq == null || _closed || _terminalFailure || !_connected) {
+      return;
+    }
+    // An ack only lets the bridge trim its replay, so it need not answer every
+    // batch. The heartbeat acknowledges the last ones.
+    if (UserEngagementMonitor.instance.level.value !=
+            UserEngagement.interacting &&
+        seq > _lastAckSequence &&
+        seq - _lastAckSequence < _restingAckEvents &&
+        _lastAckAt != null &&
+        clock.now().difference(_lastAckAt!) < _restingAckInterval) {
       return;
     }
     _pendingAckSequence = null;
@@ -4324,6 +4352,11 @@ final class MonkeyMuxAcpTransport
   }
 
   void _sendAck(int sequence) {
+    _lastAckSequence = sequence;
+    _lastAckAt = clock.now();
+    if (_pendingAckSequence case final pending? when pending <= sequence) {
+      _pendingAckSequence = null;
+    }
     try {
       _sendWire({
         'version': monkeyMuxAcpBridgeProtocolVersion,

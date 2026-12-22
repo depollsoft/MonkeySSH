@@ -106,6 +106,7 @@ import '../../domain/services/terminal_notification.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/terminal_wake_lock_service.dart';
 import '../../domain/services/tmux_service.dart';
+import '../../domain/services/user_engagement.dart';
 import '../controllers/acp_chat_actions_controller.dart';
 import '../controllers/acp_open_chats.dart';
 import '../controllers/native_acp_window_preloader.dart';
@@ -140,6 +141,7 @@ import '../widgets/agent_tool_icon.dart';
 import '../widgets/agent_usage_rings.dart';
 import '../widgets/agent_usage_rings_menu_item.dart';
 import '../widgets/agent_worktree_removal.dart';
+import '../widgets/ambient_progress_bar.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/cursor_block.dart';
@@ -1202,7 +1204,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   int _tmuxDetectionGeneration = 0;
   int _tmuxBarRecoveryGeneration = 0;
   int _tmuxForegroundVerificationGeneration = 0;
-  Timer? _tmuxForegroundVerificationTimer;
+  EngagementTimer? _tmuxForegroundVerificationTimer;
+  // The terminal's traffic when the workspace was last seen in it.
+  ({DateTime at, int output, int input})? _tmuxForegroundConfirmed;
   bool _tmuxForegroundVerificationInFlight = false;
   late final _pathVerifier = TerminalPathVerifier(
     currentScope: () =>
@@ -1316,8 +1320,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   late final ProviderSubscription<bool> _muxSidebarExpandedSubscription;
   late final ProviderSubscription<bool> _showKeyboardToolbarSubscription;
   late final ProviderSubscription<Object?> _acpHandoffSubscription;
-  Timer? _localClipboardSyncTimer;
-  Timer? _remoteClipboardSyncTimer;
+  EngagementTimer? _localClipboardSyncTimer;
+  EngagementTimer? _remoteClipboardSyncTimer;
   Timer? _promptOutputImeResetTimer;
   Timer? _shellCompletionDebounceTimer;
   bool _isPollingRemoteClipboard = false;
@@ -2822,6 +2826,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required int generation,
     String? extraFlags,
   }) async {
+    // The roots only tell automatic forwarding which listeners are the
+    // user's, and window titles and activity change far more often than panes.
+    if (!(_host?.autoForwardPorts ?? false)) return;
     try {
       final panePids = await _tmuxService.listPanePids(
         session,
@@ -8512,12 +8519,32 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxForegroundVerificationInFlight = false;
     _monkeyMuxForegroundFalseProbeCount = 0;
     final generation = ++_tmuxForegroundVerificationGeneration;
-    _tmuxForegroundVerificationTimer = Timer.periodic(
-      _tmuxForegroundVerificationInterval,
-      (_) => unawaited(
-        _verifyTmuxForegroundSession(session, sessionName, generation),
-      ),
+    _tmuxForegroundConfirmed = null;
+    _tmuxForegroundVerificationTimer = EngagementTimer(
+      interacting: _tmuxForegroundVerificationInterval,
+      watching: _tmuxForegroundVerificationInterval * 3,
+      idle: const Duration(minutes: 1),
+      onTick: () {
+        if (_tmuxForegroundMayHaveChanged(session)) {
+          unawaited(
+            _verifyTmuxForegroundSession(session, sessionName, generation),
+          );
+        }
+      },
     );
+  }
+
+  /// Whether the workspace could have left the terminal since it was last
+  /// seen there. Leaving prints something, so a silent terminal needs no
+  /// check; and it takes input, so without any a minute between checks is
+  /// enough for the rare cases that do not, such as a detach from elsewhere.
+  bool _tmuxForegroundMayHaveChanged(SshSession session) {
+    final confirmed = _tmuxForegroundConfirmed;
+    if (confirmed == null) return true;
+    if (session.shellOutputChunkSequence == confirmed.output) return false;
+    return session.shellInputWriteCount != confirmed.input ||
+        DateTime.now().difference(confirmed.at).abs() >=
+            const Duration(minutes: 1);
   }
 
   void _stopTmuxForegroundVerification() {
@@ -8601,6 +8628,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     _tmuxForegroundVerificationInFlight = true;
+    // Read before the probe: what arrives while it runs is not covered by it.
+    final checked = (
+      at: DateTime.now(),
+      output: session.shellOutputChunkSequence,
+      input: session.shellInputWriteCount,
+    );
+    _tmuxForegroundConfirmed = null;
     try {
       final mux = _activeRemoteMultiplexerService;
       if (mux.isExecChannelCoolingDown(session)) {
@@ -8634,6 +8668,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       if (foregroundMatches) {
+        _tmuxForegroundConfirmed = checked;
         _monkeyMuxForegroundFalseProbeCount = 0;
         if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
           _completePendingOrchestratorAttach(
@@ -19188,7 +19223,7 @@ class _TerminalKeyboardDeck extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(width: 6),
-                            const CursorBlock(size: 14),
+                            const CursorBlock.decorative(size: 14),
                           ],
                         ),
                       ],
@@ -19536,6 +19571,8 @@ class _TerminalJumpHostIndicator extends StatelessWidget {
 class _TerminalProgressBar extends StatelessWidget {
   const _TerminalProgressBar({required this.progress});
 
+  static const _barKey = ValueKey<String>('terminal-osc-progress');
+
   final TerminalProgress progress;
 
   String get _label => switch (progress.state) {
@@ -19558,12 +19595,7 @@ class _TerminalProgressBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final percentage = progress.percentage;
-    final disableAnimations =
-        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final hasPercentage = percentage != null;
-    final indicatorValue = hasPercentage
-        ? progress.fraction
-        : (disableAnimations ? 0.5 : null);
 
     return Semantics(
       label: _label,
@@ -19574,13 +19606,19 @@ class _TerminalProgressBar extends StatelessWidget {
           ? SemanticsRole.progressBar
           : SemanticsRole.loadingSpinner,
       child: ExcludeSemantics(
-        child: LinearProgressIndicator(
-          key: const ValueKey<String>('terminal-osc-progress'),
-          value: indicatorValue,
-          minHeight: 3,
-          color: _color(colorScheme),
-          backgroundColor: colorScheme.surfaceContainerHighest,
-        ),
+        child: hasPercentage
+            ? LinearProgressIndicator(
+                key: _barKey,
+                value: progress.fraction,
+                minHeight: 3,
+                color: _color(colorScheme),
+                backgroundColor: colorScheme.surfaceContainerHighest,
+              )
+            : AmbientProgressBar(
+                key: _barKey,
+                color: _color(colorScheme),
+                backgroundColor: colorScheme.surfaceContainerHighest,
+              ),
       ),
     );
   }
