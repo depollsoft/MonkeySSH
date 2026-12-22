@@ -227,9 +227,15 @@ Azure subscription and is open to individuals in the US and Canada and to
 
 1. In the Azure portal, register the `Microsoft.CodeSigning` provider and create
    an Artifact Signing account. Billing starts when the account is created.
-   Complete a **Public** identity validation, which Microsoft says takes 1 to 30
-   business days for organizations, then create a **Public Trust** certificate
-   profile. Keep the profile: its replacement would be a new signing identity.
+   Give yourself the **Artifact Signing Identity Verifier** role on it; an
+   Owner cannot submit a validation without that role. Then complete a
+   **Public** identity validation, which Microsoft says takes 1 to 30 business
+   days for organizations. An individual's name and address come from the
+   billing account's **Sold-to** details and must match a government ID. A
+   submitted request cannot be edited, so correct them first under **Cost
+   Management + Billing > Properties**. Then create a **Public Trust**
+   certificate profile. Keep the profile: its replacement would be a new
+   signing identity.
 2. Create an Entra app registration with a service principal and no secret. On
    the signing account, give it only the **Artifact Signing Certificate Profile
    Signer** role. Add two federated credentials with issuer
