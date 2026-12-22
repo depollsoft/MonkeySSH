@@ -2478,24 +2478,21 @@ class _ConnectionRow extends ConsumerWidget {
                     state == SshConnectionState.connected)
                   _RestsWhileCovered(
                     key: ValueKey('tmux-badge-$connectionId'),
-                    child: WindowTitleViewer(
+                    child: _TmuxConnectionBadge(
+                      initiallyExpanded: showWindows,
+                      secondaryAttachments: secondaryAttachments,
                       connectionId: connectionId,
-                      child: _TmuxConnectionBadge(
-                        initiallyExpanded: showWindows,
-                        secondaryAttachments: secondaryAttachments,
-                        connectionId: connectionId,
-                        preferredSessionName:
-                            connection.remoteMuxSessionName ??
-                            preferredTmuxSessionName,
-                        configuredMuxBackend:
-                            connection.remoteMuxBackend ??
-                            RemoteMuxBackendPresentation.fromStorageValue(
-                              host?.remoteMuxBackend,
-                            ) ??
-                            RemoteMuxBackend.tmux,
-                        tmuxExtraFlags: host?.tmuxExtraFlags,
-                        onTap: openConnection,
-                      ),
+                      preferredSessionName:
+                          connection.remoteMuxSessionName ??
+                          preferredTmuxSessionName,
+                      configuredMuxBackend:
+                          connection.remoteMuxBackend ??
+                          RemoteMuxBackendPresentation.fromStorageValue(
+                            host?.remoteMuxBackend,
+                          ) ??
+                          RemoteMuxBackend.tmux,
+                      tmuxExtraFlags: host?.tmuxExtraFlags,
+                      onTap: openConnection,
                     ),
                   ),
               ],
@@ -3969,29 +3966,32 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           // Expanded window list.
           if (_expanded) ...[
             const SizedBox(height: 4),
-            _attention.holdOrderWhileTouched(
-              child: Material(
-                type: MaterialType.transparency,
-                child: Column(
-                  children: [
-                    for (final (i, entry) in entries.indexed) ...[
-                      if (i > 0 &&
-                          entries[i - 1].window?.isPinned == true &&
-                          entry.window != null &&
-                          !entry.window!.isPinned)
-                        buildMuxPartitionDivider(theme),
-                      _buildWindowRow(
-                        entry,
-                        folders[entry.session?.key],
-                        selected: entry.session != null
-                            ? entry.session!.key == selectedChat
-                            : isMuxWindowSelectedHere(
-                                entry.window!,
-                                selectedChat,
-                              ),
-                      ),
+            WindowTitleViewer(
+              connectionId: widget.connectionId,
+              child: _attention.holdOrderWhileTouched(
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: Column(
+                    children: [
+                      for (final (i, entry) in entries.indexed) ...[
+                        if (i > 0 &&
+                            entries[i - 1].window?.isPinned == true &&
+                            entry.window != null &&
+                            !entry.window!.isPinned)
+                          buildMuxPartitionDivider(theme),
+                        _buildWindowRow(
+                          entry,
+                          folders[entry.session?.key],
+                          selected: entry.session != null
+                              ? entry.session!.key == selectedChat
+                              : isMuxWindowSelectedHere(
+                                  entry.window!,
+                                  selectedChat,
+                                ),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),

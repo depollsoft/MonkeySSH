@@ -434,6 +434,22 @@ void registerWidgetHomeScreenAttentionTests() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('a badge asks for window titles only while it lists them', (
+      tester,
+    ) async {
+      await pumpHome(tester);
+      final summary = find.text('side · 2 windows');
+      final viewers = ProviderScope.containerOf(tester.element(summary))
+          .read(windowTitleViewersProvider);
+      final listed = viewers.contains(9);
+      await tester.tap(summary);
+      await tester.pump();
+      expect(viewers.contains(9), !listed);
+      await tester.tap(summary);
+      await tester.pump();
+      expect(viewers.contains(9), listed);
+    });
+
     testWidgets('separate workspaces on one host each keep their windows', (
       tester,
     ) async {
