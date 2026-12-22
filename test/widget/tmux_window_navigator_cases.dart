@@ -60,6 +60,7 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart'
     show AcpCardMetrics;
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
+import 'package:monkeyssh/presentation/widgets/ambient_progress_bar.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_status_badge.dart';
 import 'package:monkeyssh/presentation/widgets/panel_header.dart';
@@ -447,8 +448,7 @@ void registerTmuxWindowNavigatorTests() {
       );
       expect(tester.getSize(title).height, greaterThan(24));
       expect(find.byIcon(Icons.play_arrow), findsOneWidget);
-      final bar = find.byType(LinearProgressIndicator);
-      expect(tester.widget<LinearProgressIndicator>(bar).value, isNull);
+      final bar = find.byType(AmbientProgressBar);
       expect(
         tester.getTopLeft(bar).dy,
         greaterThan(tester.getBottomLeft(title).dy),
@@ -1212,14 +1212,7 @@ void registerTmuxWindowNavigatorTests() {
                 ),
               ),
             );
-            expect(
-              tester
-                  .widget<LinearProgressIndicator>(
-                    find.byType(LinearProgressIndicator),
-                  )
-                  .value,
-              0.5,
-            );
+            expect(find.byType(AmbientProgressBar), findsOneWidget);
             expect(find.text('native'), findsOneWidget);
           },
         );
@@ -2950,9 +2943,10 @@ void registerTmuxWindowNavigatorTests() {
                 if (listCall == 1) {
                   return [first, second];
                 }
-                if (listCall == 2) {
+                if (listCall == 2 || listCall == 4) {
                   return [first, second];
                 }
+                if (listCall == 5) return [first];
                 return [
                   first.copyWith(isActive: false),
                   second.copyWith(isActive: true),
@@ -3012,6 +3006,21 @@ void registerTmuxWindowNavigatorTests() {
           events.add(const TmuxWindowReloadEvent());
           await tester.pumpAndSettle();
           expect(activeChanges, [false, true]);
+
+          // The heartbeat of a silent control channel reports a change only
+          // when the list shows one, so an idle session costs no theme work.
+          events.add(const TmuxWindowReloadEvent());
+          await tester.pumpAndSettle();
+          activeChanges.clear();
+          events.add(const TmuxWindowReloadEvent(isRoutineCheck: true));
+          await tester.pumpAndSettle();
+          expect(listCall, 5);
+          expect(activeChanges, [false]);
+          listCall = 4;
+          activeChanges.clear();
+          events.add(const TmuxWindowReloadEvent(isRoutineCheck: true));
+          await tester.pumpAndSettle();
+          expect(activeChanges, isEmpty);
 
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pumpAndSettle();
@@ -5854,12 +5863,9 @@ void registerTmuxWindowNavigatorTests() {
           );
           final progress = find.descendant(
             of: find.byKey(const ValueKey('native-acp-window-progress-3')),
-            matching: find.byType(LinearProgressIndicator),
+            matching: find.byType(AmbientProgressBar),
           );
-          expect(
-            tester.widget<LinearProgressIndicator>(progress).value,
-            isNull,
-          );
+          expect(progress, findsOneWidget);
 
           await tester.tap(find.text('Synchronized panel title'));
           await tester.pumpAndSettle();

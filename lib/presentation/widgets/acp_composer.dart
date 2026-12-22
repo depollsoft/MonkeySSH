@@ -15,6 +15,7 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/user_engagement.dart';
 import '../controllers/acp_composer_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import 'acp_attachment_strip.dart';
@@ -661,6 +662,8 @@ class _AcpComposerState extends State<AcpComposer>
     if (_syncing) {
       return;
     }
+    // Touches on the system keyboard never reach the app.
+    UserEngagementMonitor.instance.recordInteraction();
     final previous = _controller.text;
     final next = _text.text;
     final selection = _text.selection;

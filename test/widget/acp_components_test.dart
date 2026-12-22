@@ -24,6 +24,7 @@ import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
+import 'package:monkeyssh/presentation/widgets/ambient_clock.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 
 import '../helpers/test_png.dart';
@@ -760,15 +761,15 @@ void main() {}
         Future<void> expectStaticLabel() async {
           await tester.pumpAndSettle();
           final before = await pixels();
-          await tester.pump(const Duration(milliseconds: 500));
+          await tester.pump(AmbientClock.beat);
           expect(await pixels(), orderedEquals(before));
         }
 
         await show();
         final before = await pixels();
-        await tester.pump(const Duration(milliseconds: 450));
+        await tester.pump(AmbientClock.beat);
         final firstPass = await pixels();
-        await tester.pump(const Duration(milliseconds: 900));
+        await tester.pump(AmbientClock.beat);
         expect(firstPass, isNot(orderedEquals(before)));
         expect(await pixels(), isNot(orderedEquals(firstPass)));
 

@@ -7,6 +7,7 @@ import '../../domain/models/terminal_theme.dart'
     show contrastRatio, legibleColor;
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart' show legibleDiffColor;
+import 'ambient_clock.dart';
 import 'cursor_block.dart';
 
 /// Resolved tonal ladder for ACP tool cards and their expanded detail bodies.
@@ -294,7 +295,8 @@ class AcpToolElapsedLabel extends StatefulWidget {
 }
 
 class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
-  Timer? _timer;
+  bool _ticking = false;
+  String? _shown;
 
   DateTime _currentTime() => (widget.now ?? DateTime.now)();
 
@@ -316,7 +318,7 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
 
   @override
   void dispose() {
-    _timer?.cancel();
+    if (_ticking) AmbientClock.instance.removeListener(_tick);
     super.dispose();
   }
 
@@ -328,15 +330,23 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
         widget.completedAt == null &&
         !reduceMotion &&
         tickersEnabled;
-    if (!shouldTick) {
-      _timer?.cancel();
-      _timer = null;
-      return;
+    if (shouldTick == _ticking) return;
+    _ticking = shouldTick;
+    if (shouldTick) {
+      AmbientClock.instance.addListener(_tick);
+    } else {
+      AmbientClock.instance.removeListener(_tick);
     }
-    _timer ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
-      if (mounted) setState(() {});
-    });
   }
+
+  void _tick() {
+    if (_label(_currentTime().difference(widget.startedAt)) != _shown) {
+      setState(() {});
+    }
+  }
+
+  static String _label(Duration elapsed) =>
+      formatAcpToolDuration(elapsed.isNegative ? Duration.zero : elapsed);
 
   @override
   Widget build(BuildContext context) {
@@ -345,7 +355,7 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
     if (elapsed.isNegative && widget.completedAt != null) {
       return const SizedBox.shrink();
     }
-    final clamped = elapsed.isNegative ? Duration.zero : elapsed;
+    final label = _shown = _label(elapsed);
     final mono = AcpChatTypography.monoStyleOf(context);
     final scheme = Theme.of(context).colorScheme;
     final surfaces = AcpToolSurfaces.of(context);
@@ -354,7 +364,7 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
       background: surfaces.header,
     );
     return Text(
-      formatAcpToolDuration(clamped),
+      label,
       style:
           widget.style ??
           mono.copyWith(

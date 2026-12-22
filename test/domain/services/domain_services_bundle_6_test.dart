@@ -16,6 +16,7 @@ import 'shell_completion_service_cases.dart';
 import 'socks_forward_route_cases.dart';
 import 'ssh_dynamic_forward_cases.dart';
 import 'synchronized_output_hold_cases.dart';
+import 'user_engagement_cases.dart';
 
 void main() {
   registerDomainServicesAcpAttachmentServiceTests();
@@ -34,4 +35,5 @@ void main() {
   registerDomainServicesSocksForwardRouteTests();
   registerDomainServicesSshDynamicForwardTests();
   registerDomainServicesSynchronizedOutputHoldTests();
+  registerDomainServicesUserEngagementTests();
 }

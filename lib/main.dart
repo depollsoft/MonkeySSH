@@ -11,6 +11,7 @@ import 'app/app.dart';
 import 'app/app_metadata.dart';
 import 'app/host_key_prompt.dart';
 import 'app/interactive_auth_prompt.dart';
+import 'app/paced_widgets_binding.dart';
 import 'data/database/database.dart';
 import 'data/repositories/snippet_repository.dart';
 import 'domain/services/diagnostics_log_service.dart';
@@ -22,13 +23,17 @@ import 'domain/services/push/push_background_message.dart';
 import 'domain/services/settings_service.dart';
 import 'domain/services/ssh_error_policy.dart';
 import 'domain/services/telemetry_service.dart';
+import 'domain/services/user_engagement.dart';
 import 'presentation/widgets/terminal_scrollback_export.dart';
 
 /// Entry point for the MonkeySSH client.
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+  PacedWidgetsBinding.ensureInitialized();
   _installBundledLicenses();
   _installPerformanceDiagnostics();
+  // Before the first widget, so that everything else that follows the app's
+  // lifecycle already sees the new level.
+  UserEngagementMonitor.instance.start();
   final database = AppDatabase();
   final settingsService = SettingsService(database);
   // Preload non-draft settings in a single SQLite query in parallel with

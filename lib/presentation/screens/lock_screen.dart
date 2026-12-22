@@ -178,7 +178,10 @@ class _LockScreenState extends ConsumerState<LockScreen> {
               baseline: TextBaseline.alphabetic,
               child: Padding(
                 padding: const EdgeInsets.only(left: 6),
-                child: CursorBlock(size: 24, color: colorScheme.primary),
+                child: CursorBlock.decorative(
+                  size: 24,
+                  color: colorScheme.primary,
+                ),
               ),
             ),
           ],

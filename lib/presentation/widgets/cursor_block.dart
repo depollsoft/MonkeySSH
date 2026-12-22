@@ -1,6 +1,6 @@
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
+
+import 'ambient_clock.dart';
 
 /// The MonkeySSH brand mark: a terminal cursor block (`▮`) that can blink.
 ///
@@ -9,12 +9,20 @@ import 'package:material_ui/material_ui.dart';
 /// terminal cursor, and honors the platform "reduce motion" setting by rendering
 /// static when animations are disabled.
 ///
-/// The blink is driven by a [Timer] (a hard on/off toggle, like a real terminal
-/// cursor) rather than a repeating animation, so it never blocks
-/// `WidgetTester.pumpAndSettle` in tests.
+/// The blink follows the shared [AmbientClock] (a hard on/off toggle, like a
+/// real terminal cursor) rather than a repeating animation, so any number of
+/// cursors cost one frame per blink, and `WidgetTester.pumpAndSettle` settles.
 class CursorBlock extends StatefulWidget {
   /// Creates a [CursorBlock].
-  const CursorBlock({super.key, this.color, this.size, this.blink = true});
+  const CursorBlock({super.key, this.color, this.size, this.blink = true})
+    : _blinks = null;
+
+  /// Creates a [CursorBlock] that decorates a title or an empty state. It
+  /// blinks a few times when it appears and then rests: nothing is running, so
+  /// nothing should keep the display and the CPU awake.
+  const CursorBlock.decorative({super.key, this.color, this.size})
+    : blink = true,
+      _blinks = 6;
 
   /// Block color. Defaults to the theme's primary (Signal Teal).
   final Color? color;
@@ -26,13 +34,17 @@ class CursorBlock extends StatefulWidget {
   /// Whether the block blinks. A block marking an active item stays still.
   final bool blink;
 
+  /// How often to blink before resting; null to blink for as long as shown.
+  final int? _blinks;
+
   @override
   State<CursorBlock> createState() => _CursorBlockState();
 }
 
 class _CursorBlockState extends State<CursorBlock> {
-  Timer? _timer;
+  bool _blinking = false;
   bool _on = true;
+  int _toggles = 0;
 
   @override
   void didChangeDependencies() {
@@ -43,30 +55,49 @@ class _CursorBlockState extends State<CursorBlock> {
   @override
   void didUpdateWidget(covariant CursorBlock oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.blink != widget.blink) {
+    if (oldWidget.blink != widget.blink ||
+        oldWidget._blinks != widget._blinks) {
       _syncTimer();
     }
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    if (_blinking) AmbientClock.instance.removeListener(_toggle);
     super.dispose();
   }
 
   void _syncTimer() {
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final tickersEnabled = TickerMode.valuesOf(context).enabled;
-    if (widget.blink && !reduceMotion && tickersEnabled) {
-      _timer ??= Timer.periodic(const Duration(milliseconds: 530), (_) {
-        if (mounted) {
-          setState(() => _on = !_on);
-        }
-      });
+    final blinks = widget._blinks;
+    _setBlinking(
+      widget.blink &&
+          !reduceMotion &&
+          tickersEnabled &&
+          (blinks == null || _toggles < blinks * 2),
+    );
+  }
+
+  void _setBlinking(bool blinking) {
+    if (!blinking) _on = true;
+    if (blinking == _blinking) return;
+    _blinking = blinking;
+    if (blinking) {
+      AmbientClock.instance.addListener(_toggle);
     } else {
-      _timer?.cancel();
-      _timer = null;
-      _on = true;
+      AmbientClock.instance.removeListener(_toggle);
+    }
+  }
+
+  // Follows the clock's beat rather than flipping, so cursors that appeared at
+  // different times blink together.
+  void _toggle() {
+    final on = AmbientClock.instance.beats.isEven;
+    _toggles++;
+    if (on != _on) setState(() => _on = on);
+    if (widget._blinks case final blinks? when on && _toggles >= blinks * 2) {
+      _setBlinking(false);
     }
   }
 
@@ -194,6 +225,10 @@ class _RenderCursorBox extends RenderBox {
       markNeedsPaint();
     }
   }
+
+  // A blink then repaints the block alone, not the surface it sits on.
+  @override
+  bool get isRepaintBoundary => true;
 
   Size get _boxSize => Size(_boxWidth, _boxHeight);
 

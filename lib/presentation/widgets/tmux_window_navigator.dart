@@ -42,6 +42,7 @@ import 'acp_native_badge.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
+import 'ambient_progress_bar.dart';
 import 'keyboard_list_navigation.dart';
 import 'mux_window_label.dart';
 import 'mux_window_layout_controls.dart';
@@ -3292,11 +3293,6 @@ class MuxWindowProgressIndicator extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     final percentage = progress.percentage;
     final hasPercentage = percentage != null;
-    final disableAnimations =
-        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    final indicatorValue = hasPercentage
-        ? progress.fraction
-        : (disableAnimations ? 0.5 : null);
 
     // The expanded bar sits on surfaceContainerHighest itself. A translucent
     // track stays distinct there as well as over the selected window.
@@ -3306,19 +3302,27 @@ class MuxWindowProgressIndicator extends StatelessWidget {
       fill,
     );
     final color = legibleColor(_color(colorScheme), background: fill);
+    final trackColor = legibleColor(
+      track,
+      background: color,
+      minimumContrast: 3,
+    );
+    final minHeight = compact ? 2.0 : 3.0;
     final indicator = ExcludeSemantics(
       child: ClipRRect(
         borderRadius: BorderRadius.circular(999),
-        child: LinearProgressIndicator(
-          value: indicatorValue,
-          minHeight: compact ? 2 : 3,
-          color: color,
-          backgroundColor: legibleColor(
-            track,
-            background: color,
-            minimumContrast: 3,
-          ),
-        ),
+        child: hasPercentage
+            ? LinearProgressIndicator(
+                value: progress.fraction,
+                minHeight: minHeight,
+                color: color,
+                backgroundColor: trackColor,
+              )
+            : AmbientProgressBar(
+                minHeight: minHeight,
+                color: color,
+                backgroundColor: trackColor,
+              ),
       ),
     );
     final windowLabel = semanticsWindowLabel;
@@ -3955,7 +3959,14 @@ class _MuxRecentSessionsSectionState
           }
         }, expanded: _expanded),
         if (_initialized)
-          Offstage(offstage: !_expanded, child: _buildExpandedContent(theme)),
+          Offstage(
+            offstage: !_expanded,
+            // A folded list's loading spinner must not draw frames unseen.
+            child: TickerMode(
+              enabled: _expanded,
+              child: _buildExpandedContent(theme),
+            ),
+          ),
       ],
     );
   }

@@ -1626,6 +1626,36 @@ class _RouteVisibleValueState<T> extends ConsumerState<_RouteVisibleValue<T>> {
   }
 }
 
+/// Stops animations in [child] while another route covers this one: the
+/// terminal's route stays see-through for predictive back, so Home keeps
+/// running under it.
+class _RestsWhileCovered extends StatelessWidget {
+  const _RestsWhileCovered({required this.child, super.key});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => TickerMode(
+    enabled: ModalRoute.isCurrentOf(context) ?? true,
+    child: child,
+  );
+}
+
+/// Hides [child] and stops its animations, such as a loading spinner, which
+/// would otherwise draw frames that nobody sees.
+class _Folded extends StatelessWidget {
+  const _Folded({required this.folded, required this.child});
+
+  final bool folded;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Offstage(
+    offstage: folded,
+    child: TickerMode(enabled: !folded, child: child),
+  );
+}
+
 /// Keep the port with the hostname and read the endpoint as a single value.
 class _HomeEndpoint extends StatelessWidget {
   const _HomeEndpoint({
@@ -2438,22 +2468,24 @@ class _ConnectionRow extends ConsumerWidget {
                 ),
                 if (!secondaryAttachments.contains(connectionId) &&
                     state == SshConnectionState.connected)
-                  _TmuxConnectionBadge(
+                  _RestsWhileCovered(
                     key: ValueKey('tmux-badge-$connectionId'),
-                    initiallyExpanded: showWindows,
-                    secondaryAttachments: secondaryAttachments,
-                    connectionId: connectionId,
-                    preferredSessionName:
-                        connection.remoteMuxSessionName ??
-                        preferredTmuxSessionName,
-                    configuredMuxBackend:
-                        connection.remoteMuxBackend ??
-                        RemoteMuxBackendPresentation.fromStorageValue(
-                          host?.remoteMuxBackend,
-                        ) ??
-                        RemoteMuxBackend.tmux,
-                    tmuxExtraFlags: host?.tmuxExtraFlags,
-                    onTap: openConnection,
+                    child: _TmuxConnectionBadge(
+                      initiallyExpanded: showWindows,
+                      secondaryAttachments: secondaryAttachments,
+                      connectionId: connectionId,
+                      preferredSessionName:
+                          connection.remoteMuxSessionName ??
+                          preferredTmuxSessionName,
+                      configuredMuxBackend:
+                          connection.remoteMuxBackend ??
+                          RemoteMuxBackendPresentation.fromStorageValue(
+                            host?.remoteMuxBackend,
+                          ) ??
+                          RemoteMuxBackend.tmux,
+                      tmuxExtraFlags: host?.tmuxExtraFlags,
+                      onTap: openConnection,
+                    ),
                   ),
               ],
             ),
@@ -3375,7 +3407,6 @@ class _TmuxConnectionBadge extends ConsumerStatefulWidget {
     required this.onTap,
     this.preferredSessionName,
     this.tmuxExtraFlags,
-    super.key,
   });
 
   final Set<int> secondaryAttachments;
@@ -3467,12 +3498,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     sessionEndHolds: ref.read(muxSessionEndHoldsProvider),
   )..addListener(_badgeChanged);
 
+  // While another screen covers Home, a busy workspace changes the badge every
+  // few seconds. The badge is built again when it shows again.
   void _badgeChanged() {
-    if (!mounted) {
+    if (!mounted || !_onstage) {
       return;
     }
     setState(() {});
   }
+
+  bool _onstage = true;
 
   late final _attention = ConnectionAttentionInputs(onResort: _badgeChanged);
 
@@ -3490,6 +3525,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _onstage = TickerMode.valuesOf(context).enabled;
     if (_restoredUiState) return;
     _restoredUiState = true;
 
@@ -3999,8 +4035,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 ),
               ),
               if (_hasInitializedSessionProviders)
-                Offstage(
-                  offstage: !_showSessions,
+                _Folded(
+                  folded: !_showSessions,
                   child: Consumer(
                     builder: (context, ref, _) {
                       final session = ref

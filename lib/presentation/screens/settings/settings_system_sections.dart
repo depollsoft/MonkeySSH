@@ -452,7 +452,7 @@ class AboutSettingsBody extends ConsumerWidget {
                         alignment: PlaceholderAlignment.middle,
                         child: Padding(
                           padding: const EdgeInsets.only(left: 6),
-                          child: CursorBlock(
+                          child: CursorBlock.decorative(
                             size: 18,
                             color: colorScheme.primary,
                           ),

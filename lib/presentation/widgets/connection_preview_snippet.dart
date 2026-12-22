@@ -12,6 +12,8 @@ import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/terminal_osc_color_overrides.dart';
+import 'ambient_progress_bar.dart';
+import 'cursor_block.dart';
 import 'monkey_terminal_view.dart';
 
 /// Called once per styled-preview fitting search for measurement tests.
@@ -753,13 +755,10 @@ class _NativeAcpConnectionPreview extends StatelessWidget {
                           ),
                           if (line.active)
                             Padding(
-                              padding: const EdgeInsets.only(left: 4, top: 3),
-                              child: SizedBox.square(
-                                dimension: 7,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.2,
-                                  color: scheme.primary,
-                                ),
+                              padding: const EdgeInsets.only(left: 4, top: 2),
+                              child: CursorBlock(
+                                size: 9,
+                                color: scheme.primary,
                               ),
                             ),
                         ],
@@ -772,11 +771,18 @@ class _NativeAcpConnectionPreview extends StatelessWidget {
         ),
         if (snapshot.indeterminate || snapshot.progressFraction != null) ...[
           const SizedBox(height: 4),
-          LinearProgressIndicator(
-            value: snapshot.indeterminate ? null : snapshot.progressFraction,
-            minHeight: 2,
-            borderRadius: BorderRadius.circular(2),
-          ),
+          if (snapshot.indeterminate)
+            AmbientProgressBar(
+              color: scheme.primary,
+              backgroundColor: scheme.secondaryContainer,
+              minHeight: 2,
+            )
+          else
+            LinearProgressIndicator(
+              value: snapshot.progressFraction,
+              minHeight: 2,
+              borderRadius: BorderRadius.circular(2),
+            ),
         ],
       ],
     );

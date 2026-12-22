@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_osc_color_overrides.dart';
+import 'package:monkeyssh/presentation/widgets/ambient_progress_bar.dart';
 import 'package:monkeyssh/presentation/widgets/connection_preview_snippet.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
@@ -239,7 +240,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
       expect(find.text('Fix the failing test'), findsOneWidget);
       expect(find.text('Running Flutter tests'), findsOneWidget);
       expect(find.text('The targeted tests now pass.'), findsOneWidget);
-      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(find.byType(AmbientProgressBar), findsOneWidget);
     });
 
     testWidgets('renders native content in compact connection metadata', (
