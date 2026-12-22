@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -82,5 +83,44 @@ func TestPacedClientHearsLessOfASpinner(t *testing.T) {
 	output("\a")
 	if got := readWithin(t, reads, 100*time.Millisecond); !strings.HasSuffix(got, "\a") {
 		t.Fatalf("bell = %q", got)
+	}
+}
+
+func TestPacingNeverDelaysAnImage(t *testing.T) {
+	const image = "\x1b_Ga=t,i=7,f=100;aGVsbG8=\x1b\\"
+	for split := range len(image) {
+		t.Run(strconv.Itoa(split), func(t *testing.T) {
+			t.Parallel()
+			server := newMuxServer("test")
+			t.Cleanup(server.close)
+			window := &muxWindow{id: "@1", name: "agent", screenWidth: 60, screenHeight: 12}
+			server.windows = []*muxWindow{window}
+			server.activeID = window.id
+			client, reads := pacedPeer(t, time.Minute)
+			server.attachClients = map[net.Conn]*attachClient{client.conn: client}
+			server.attachConn = client.conn
+			output := func(data string) { server.handleWindowOutput(window.id, []byte(data)) }
+
+			output("lead")
+			readWithin(t, reads, time.Second)
+			output("held" + image[:split])
+			// The parts can be further apart than what follows a release may be.
+			time.Sleep(attachPaceUrgentTail + 50*time.Millisecond)
+			output(image[split:])
+			for got := ""; got != "held"+image; {
+				got += readWithin(t, reads, time.Second)
+			}
+			output("later")
+			time.Sleep(attachPaceUrgentTail + 50*time.Millisecond)
+			readAll(reads)
+			output("held again")
+			expectQuiet(t, reads, 100*time.Millisecond)
+		})
+	}
+}
+
+func readAll(reads chan string) {
+	for len(reads) > 0 {
+		<-reads
 	}
 }

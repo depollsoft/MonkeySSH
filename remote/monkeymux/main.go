@@ -6926,7 +6926,9 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		s.keyboardModesUsed = true
 	}
 	queryKeys := s.observeAgentIdentityMetadataLocked(window, chunk)
+	stateBeforeChunk := window.terminalOutputState
 	terminalBell, completedOscs := window.observeTerminalOutputStateLocked(chunk)
+	graphics := containsGraphics(stateBeforeChunk, chunk, window.terminalOutputState)
 	window.programStatusStepping = false
 	pushAlert := pushAlertOutputCategories(terminalBell, completedOscs)
 	if len(queryKeys) > 0 && len(s.themeHint) > 0 {
@@ -7173,7 +7175,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		s.notePacedOutputLocked(window, pushAlert != 0 || len(clipboardDelivery.packets) > 0 ||
 			containsClipboardOsc(completedOscs) ||
 			// An image changes no text, and its sender may wait for an answer.
-			bytes.Contains(forwarded, []byte("\x1b_G")))
+			graphics)
 	}
 	s.mu.Unlock()
 	if pushAlert != 0 {

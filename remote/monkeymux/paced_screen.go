@@ -81,6 +81,20 @@ func (s *muxServer) notePacedOutputLocked(window *muxWindow, alert bool) {
 	}
 }
 
+// containsGraphics reports whether chunk holds any part of a Kitty graphics
+// command. A large image takes many reads, so the parser state before and after
+// the chunk counts too. It does not tell a graphics command from other control
+// strings, which are rarely split.
+func containsGraphics(before terminalOutputParserState, chunk []byte, after terminalOutputParserState) bool {
+	return before.inString() || after.inString() ||
+		bytes.Contains(chunk, []byte("\x1b_G")) ||
+		(before == terminalOutputParserEscape && bytes.HasPrefix(chunk, []byte("_G")))
+}
+
+func (s terminalOutputParserState) inString() bool {
+	return s == terminalOutputParserString || s == terminalOutputParserStringEscape
+}
+
 // containsClipboardOsc reports whether a program copied something, which the
 // user may be about to paste elsewhere.
 func containsClipboardOsc(oscs [][]byte) bool {
