@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.333"
+	monkeyMuxVersion                  = "0.1.334"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -107,15 +107,17 @@ const (
 	terminalResponseMaxOutstanding    = 64
 	// terminalResponseMaxUndelivered bounds the replies owed to queries a
 	// reporting client has read but its terminal has not been written yet.
-	terminalResponseMaxUndelivered    = 4096
-	attachWriteChunkBytes             = 32 * 1024
-	terminalResponseFocusGrace        = 2 * time.Second
-	focusInputCarryDelay              = 75 * time.Millisecond
-	bracketedPasteStartCarryDelay     = 20 * time.Millisecond
-	foregroundRedrawResizeDelay       = 40 * time.Millisecond
-	foregroundRedrawForwardingPause   = foregroundRedrawResizeDelay + 80*time.Millisecond
-	foregroundRedrawBufferLimitBytes  = 512 * 1024
-	windowUpdateMinInterval           = 750 * time.Millisecond
+	terminalResponseMaxUndelivered   = 4096
+	attachWriteChunkBytes            = 32 * 1024
+	terminalResponseFocusGrace       = 2 * time.Second
+	focusInputCarryDelay             = 75 * time.Millisecond
+	bracketedPasteStartCarryDelay    = 20 * time.Millisecond
+	foregroundRedrawResizeDelay      = 40 * time.Millisecond
+	foregroundRedrawForwardingPause  = foregroundRedrawResizeDelay + 80*time.Millisecond
+	foregroundRedrawBufferLimitBytes = 512 * 1024
+	// windowActivityUpdateInterval paces updates that only refresh a window's
+	// activity time. The app calls a window idle after 15 seconds.
+	windowActivityUpdateInterval      = 5 * time.Second
 	windowHistoryLimitBytes           = 128 * 1024
 	windowFullReplayHistoryLimitBytes = 512 * 1024
 	windowReplayLimitBytes            = 32 * 1024
@@ -388,6 +390,7 @@ var capabilities = []string{
 	"native-acp-upgrade-handoff-v1",
 	"push-v1",
 	"client-visibility",
+	attachPaceCapability,
 	"active-window-replay",
 	attachOutputDeliveryCapability,
 	acpControlStreamCapability,
@@ -708,6 +711,10 @@ type controlMessage struct {
 	Hidden bool `json:"hidden,omitempty"`
 	// A chat pauses parsing. Unlike a background terminal, it cannot reply.
 	ParsingPaused bool `json:"parsingPaused,omitempty"`
+	// PaceMs lets the client's output wait up to this long: terminal output in
+	// client_visibility (attach_pace.go), chat updates in acp_stream_pace
+	// (acp_stream_pace.go). Zero, or an older app, streams it live.
+	PaceMs int `json:"paceMs,omitempty"`
 	// AttachToken names one attach connection, in its hello and in the
 	// attach_delivered reports its client sends over a control connection of
 	// its own; Delivered is how many bytes of that attach's output the
@@ -1098,6 +1105,9 @@ type muxServer struct {
 	// with the control connection that said so (terminal_visibility.go).
 	// Guarded by mu.
 	hiddenClientIDs map[string]hiddenClientState
+	// clientPaces holds the output pace set for attach clients by id
+	// (attach_pace.go). Guarded by mu.
+	clientPaces map[string]clientPaceState
 }
 
 type muxWindow struct {
@@ -1215,6 +1225,7 @@ type muxWindow struct {
 	lastProcessMetadataRefresh time.Time
 	metadataRefreshInFlight    bool
 	lastBroadcast              time.Time
+	titleUpdatePending         bool
 	cursorVisible              bool
 	cursorVisibilityKnown      bool
 	// kittyKeyboard holds the kitty keyboard state of the main [0] and
@@ -1457,6 +1468,15 @@ type controlClient struct {
 	acpStreamsMu     sync.Mutex
 	acpStreams       map[string]*acpControlStream
 	acpStreamsClosed bool
+	acpStreamPace    time.Duration
+
+	// Updates that only refresh a window are held back for a client that
+	// nobody is touching (activityHeld) and withheld from one in the background
+	// (activityQuiet); see attach_pace.go. Guarded by the server's mu.
+	activityHeld      bool
+	activityQuiet     bool
+	activityScheduled bool
+	skippedActivity   map[string]struct{}
 }
 
 // controlFrame is one encoded control message. windowID marks a replaceable
@@ -1618,6 +1638,7 @@ type attachClient struct {
 	queueMu     sync.Mutex
 	queuedBytes int
 	queueClosed bool
+	pace        attachPace
 }
 
 func main() {
@@ -6820,6 +6841,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	var refreshPendingFocus bool
 	var refreshPendingResize bool
 	var shouldBroadcastUpdate bool
+	var titleOnly, activityOnly bool
 	var maxAttachSequence uint64
 	var outputGeneration uint64
 	now := time.Now()
@@ -7006,12 +7028,26 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 			after.programStatus,
 		)
 	}
-	if before != after ||
+	sinceBroadcast := now.Sub(window.lastBroadcast)
+	switch {
+	case before.withoutTitles() != after.withoutTitles() ||
+		isWorkingTitle(before) != isWorkingTitle(after) ||
 		(terminalBell && window.alert) ||
 		window.notificationOscSeq != wasNotificationOscSeq ||
-		window.lastBroadcast.IsZero() ||
-		now.Sub(window.lastBroadcast) >= windowUpdateMinInterval {
+		window.lastBroadcast.IsZero():
 		shouldBroadcastUpdate = true
+		window.lastBroadcast = now
+	case before != after:
+		if sinceBroadcast < windowTitleUpdateMinInterval {
+			s.scheduleTitleUpdateLocked(window, windowTitleUpdateMinInterval-sinceBroadcast)
+			break
+		}
+		shouldBroadcastUpdate = true
+		titleOnly = true
+		window.lastBroadcast = now
+	case sinceBroadcast >= windowActivityUpdateInterval:
+		shouldBroadcastUpdate = true
+		activityOnly = true
 		window.lastBroadcast = now
 	}
 	if shouldWrite {
@@ -7135,6 +7171,12 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	if len(capabilityHintData) > 0 {
 		s.queueWindowReply(window, capabilityHintData)
 	}
+	if shouldWrite && len(forwarded) > 0 {
+		s.notePacedOutputLocked(window, pushAlert != 0 || len(clipboardDelivery.packets) > 0 ||
+			containsClipboardOsc(completedOscs) ||
+			// An image changes no text, and its sender may wait for an answer.
+			bytes.Contains(forwarded, []byte("\x1b_G")))
+	}
 	s.mu.Unlock()
 	if pushAlert != 0 {
 		s.notePushAlert(windowID, pushAlert)
@@ -7175,19 +7217,13 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 				s.pendingResizeHeight > 0 &&
 				terminalViewportTransitionSafe(window)
 		if shouldBroadcastUpdate && !s.closed {
-			snap := s.snapshotLocked(window)
-			serverID := s.serverIDLocked()
-			orderRevision := s.orderRevisionLocked()
-			stateRevision := s.bumpStateRevisionLocked()
 			window.lastBroadcast = time.Now()
-			s.broadcastLocked(controlResponse{
-				Type:          "window_updated",
-				Session:       s.session,
-				ServerID:      serverID,
-				OrderRevision: orderRevision,
-				StateRevision: stateRevision,
-				Window:        &snap,
-			})
+			window.titleUpdatePending = false
+			if titleOnly || activityOnly {
+				s.broadcastWindowRefreshLocked(window, activityOnly)
+			} else {
+				s.broadcastLocked(s.windowUpdatedLocked(window))
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -7570,6 +7606,7 @@ func newAttachClient(conn net.Conn, hello controlMessage) *attachClient {
 		capabilityHint:  hintDataFromString(hello.CapabilityHint, capabilityHintLimitBytes),
 		deliveryToken:   strings.TrimSpace(hello.AttachToken),
 		queueReady:      make(chan struct{}, 1),
+		pace:            attachPace{wake: make(chan struct{}, 1)},
 		inputQueueReady: make(chan struct{}, 1),
 		done:            make(chan struct{}),
 	}
@@ -7615,6 +7652,7 @@ func (c *attachClient) writeLoop() {
 		}
 		err := writeAttachConnection(c.conn, write.data)
 		_ = c.conn.SetWriteDeadline(time.Time{})
+		c.noteWritten(time.Now())
 		c.finishQueuedWrite(write, err)
 		if err != nil {
 			c.close()
@@ -7628,7 +7666,15 @@ func (c *attachClient) nextQueuedWrite() (attachWrite, bool) {
 	for {
 		c.queueMu.Lock()
 		if len(c.queue) > 0 {
+			if wait := c.pace.waitLocked(c.queuedBytes, time.Now()); wait > 0 && !c.queueClosed {
+				c.queueMu.Unlock()
+				if !c.waitForPacedOutput(wait) {
+					return attachWrite{}, false
+				}
+				continue
+			}
 			write := c.queue[0]
+			c.pace.noteDequeuedLocked(write, len(c.queue))
 			if len(c.queue) == 1 {
 				c.queue = nil
 			} else {
@@ -7691,8 +7737,13 @@ func (c *attachClient) enqueueInputActions(actions []attachInputAction) bool {
 		return true
 	}
 	addedBytes := 0
+	userInput := false
 	for _, action := range actions {
 		addedBytes += len(action.data)
+		userInput = userInput || action.userInput
+	}
+	if userInput {
+		c.noteUserInput()
 	}
 	c.inputQueueMu.Lock()
 	if c.inputQueueClosed ||
@@ -7846,14 +7897,22 @@ func (c *attachClient) enqueueWrite(
 			len(last.data)+len(write.data) <= attachWriteChunkBytes {
 			last.data = append(last.data, write.data...)
 			last.reservedBytes += write.reservedBytes
+			wake := c.pace.noteQueuedLocked(write, c.queuedBytes, time.Now())
 			c.queueMu.Unlock()
+			if wake {
+				c.wakePacedWriter()
+			}
 			return nil, true
 		}
 	}
 	// Counted before the writer can take it, so its release cannot come first.
 	c.trackQueryWrite(write, 1)
 	c.queue = append(c.queue, write)
+	wake := c.pace.noteQueuedLocked(write, c.queuedBytes, time.Now())
 	c.queueMu.Unlock()
+	if wake {
+		c.wakePacedWriter()
+	}
 	if queueWasEmpty {
 		select {
 		case c.queueReady <- struct{}{}:
@@ -7925,7 +7984,11 @@ func (c *attachClient) enqueueMutuallyExclusiveWrites(
 	queueWasEmpty := len(c.queue) == 0
 	c.trackQueryWrite(failoverWrite, 1)
 	c.queue = append(c.queue, failoverWrite, secondaryWrite)
+	now := time.Now()
+	c.pace.noteQueuedLocked(failoverWrite, c.queuedBytes, now)
+	c.pace.noteQueuedLocked(secondaryWrite, c.queuedBytes, now)
 	c.queueMu.Unlock()
+	c.wakePacedWriter()
 	if queueWasEmpty {
 		select {
 		case c.queueReady <- struct{}{}:
@@ -7957,10 +8020,13 @@ func (c *attachClient) closeAfterQueuedWrites(deadline time.Time) {
 	c.queueMu.Lock()
 	queued := !c.queueClosed
 	if queued {
-		c.queue = append(c.queue, attachWrite{complete: flushed})
+		last := attachWrite{complete: flushed}
+		c.queue = append(c.queue, last)
+		c.pace.noteQueuedLocked(last, c.queuedBytes, time.Now())
 	}
 	c.queueMu.Unlock()
 	if queued {
+		c.wakePacedWriter()
 		select {
 		case c.queueReady <- struct{}{}:
 		default:
@@ -9574,6 +9640,9 @@ func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello cont
 	s.nextFocusSequence++
 	client.focusSequence.Store(s.nextFocusSequence)
 	s.attachClients[conn] = client
+	if state, ok := s.clientPaces[client.id]; ok {
+		client.setPace(state.interval)
+	}
 	s.attachConn = s.terminalOwnerLocked(client).conn
 	s.applyCellPixelSizeLocked()
 	s.refreshWindowVisibilityLocked()
@@ -10231,6 +10300,8 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		client.writeAcpControlStream(request)
 	case "acp_stream_ack":
 		client.ackAcpControlStream(request)
+	case "acp_stream_pace":
+		client.paceAcpControlStreams(request)
 	case "acp_stream_close":
 		client.closeAcpControlStream(request)
 	case "inject_input":
@@ -10283,6 +10354,9 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, errors.New("missing client id"))
 			return
 		}
+		s.mu.Lock()
+		s.setClientPaceLocked(request.ClientID, paceFromRequest(request.PaceMs), client)
+		s.mu.Unlock()
 		s.setClientVisibility(request, client)
 		client.send(controlResponse{ID: request.ID, Type: "client_visibility", Status: "ok"})
 	case "focus_changed":
@@ -10336,6 +10410,7 @@ func (s *muxServer) removeControl(client *controlClient) {
 	defer s.mu.Unlock()
 	delete(s.controls, client)
 	s.releaseClientVisibilityLocked(client)
+	s.releaseClientPacesLocked(client)
 }
 
 func (s *muxServer) hasAttachClientByID(clientID string) bool {
@@ -18789,7 +18864,7 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 		name:                      w.name,
 		cwd:                       w.cwd,
 		command:                   w.currentCommandLocked(),
-		paneTitle:                 w.paneTitle,
+		paneTitle:                 steadyTitle(w.paneTitle),
 		agentTool:                 w.agentToolLocked(),
 		agentToolConfirmed:        w.agentToolConfirmedLocked(),
 		agentModelProvider:        w.agentModelProvider,
@@ -18797,7 +18872,7 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 		agentSessionDir:           w.agentSessionDir,
 		agentSessionPath:          w.agentSessionPath,
 		agentSessionIdentityExact: w.agentSessionIdentityExact,
-		agentSessionTitle:         w.agentSessionTitle,
+		agentSessionTitle:         steadyTitle(w.agentSessionTitle),
 		agentVersion:              w.agentVersion,
 		agentResumable:            w.agentResumableLocked(),
 		nativeAcpBridgeID:         w.nativeAcpBridgeID,

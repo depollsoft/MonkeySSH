@@ -485,6 +485,22 @@ pipes on every platform—never a POSIX PTY or Windows ConPTY.
 (elicitation) requests and completed prompt turns, plus how many permission and
 input requests are pending right now. Push notifications use them; see below.
 
+### Output for a phone nobody is touching
+
+An agent's spinner redraws many times a second, and each redraw wakes the
+radio, processor and display of a phone that shows it. A server that reports
+the `output-pace-v1` capability sends output in batches to a client that asks:
+
+- `{"type":"client_visibility", "clientId":..., "paceMs":200}` lets terminal
+  output for that attach client wait up to 200 ms (at most five minutes).
+  Screen changes that are only a spinner, a counter or a color wait twelve times
+  as long. Input from the client, bells, notifications, clipboard writes and
+  queries a program sends its terminal end the wait at once. Without `paceMs`
+  output is sent as it arrives.
+- `{"type":"acp_stream_pace", "paceMs":200}` does the same for the text and
+  tool updates of the native chats on a control connection. Replies, permission
+  requests and all other messages go out at once, after the updates before them.
+
 ### Agent handoff
 
 An agent in one native chat can give a task to another agent on the same
