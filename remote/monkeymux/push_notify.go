@@ -305,10 +305,10 @@ type pushControlRequest struct {
 	Alerts  bool     `json:"alerts,omitempty"`
 	Notices *bool    `json:"notices,omitempty"`
 	Bridges []string `json:"bridges,omitempty"`
-	// Raised reports that the app just raised a notification itself. What was
-	// deferred for it needs no push any more, even if its claim lapses because
-	// the phone went back to sleep.
-	Raised bool `json:"raised,omitempty"`
+	// Raised names the events (pushEventName) the app just raised a
+	// notification for itself. They need no push any more, even if its claim
+	// lapses because the phone went back to sleep.
+	Raised []string `json:"raised,omitempty"`
 	// HeartbeatSeconds is how often the app would like to repeat this report.
 	// The acknowledgement names the heartbeat that is actually allowed.
 	HeartbeatSeconds int `json:"heartbeatSeconds,omitempty"`
@@ -553,6 +553,9 @@ type pushNotifier struct {
 	// pushAttentionHold.
 	pending  map[pushPendingKey]pushPendingSighting
 	deferred []pushDeferred
+	// raisedByApp records when each device last reported that it raised an
+	// event itself.
+	raisedByApp map[pushReceipt]time.Time
 	// held are window alerts waiting out pushAlertHold.
 	held []pushHeldAlert
 	// statusSent records, per device and window, the last program status
@@ -592,6 +595,7 @@ func newPushNotifier() *pushNotifier {
 		alerts:        make(chan pushAlertEvent, pushEventQueueSize),
 		closedNotify:  make(chan struct{}, 1),
 		presence:      map[string]*pushPresence{},
+		raisedByApp:   map[pushReceipt]time.Time{},
 		lastSent:      map[pushCoalesceKey]time.Time{},
 		sentTimes:     map[pushBudgetKey][]time.Time{},
 		backoffUntil:  map[pushBudgetKey]time.Time{},
@@ -1156,11 +1160,56 @@ func (n *pushNotifier) recordPresence(
 	}
 	presence.reportedAt = now
 	presence.slack = report.presenceHeartbeat() - pushPresenceHeartbeat
-	if presence.local && report.Raised {
-		n.deferred = slices.DeleteFunc(n.deferred, func(event pushDeferred) bool {
-			return event.deviceID == deviceID
-		})
+	if presence.local {
+		n.recordRaisedLocked(deviceID, report.Raised, now)
 	}
+}
+
+// pushReceipt is a device's report that its app raised a notification itself.
+type pushReceipt struct {
+	deviceID, event string
+}
+
+// pushEventName names an event as both the app and the helper know it: by its
+// kind and the window of an alert, or the bridge of a native chat.
+func pushEventName(kind string, windowID string, bridgeID string) string {
+	if kind == pushKindAlert {
+		return kind + ":" + windowID
+	}
+	return kind + ":" + bridgeID
+}
+
+func (n *pushNotifier) recordRaisedLocked(deviceID string, events []string, now time.Time) {
+	if len(events) == 0 {
+		return
+	}
+	for receipt, at := range n.raisedByApp {
+		if now.Sub(at) > pushRaisedWindow() {
+			delete(n.raisedByApp, receipt)
+		}
+	}
+	for _, event := range events[:min(len(events), pushEventQueueSize)] {
+		if len(event) <= 128 {
+			n.raisedByApp[pushReceipt{deviceID, event}] = now
+		}
+	}
+	n.deferred = slices.DeleteFunc(n.deferred, func(event pushDeferred) bool {
+		return n.wasRaisedLocked(event.deviceID, event.kind, event.windowID, event.chat.BridgeID, now)
+	})
+}
+
+// pushRaisedWindow is how long a report covers an event that is still on its
+// way here: the app may raise an alert while it is held, or a request before
+// the next poll sees it. A repeat within that time would not be pushed either
+// (pushCoalesceWindow).
+func pushRaisedWindow() time.Duration {
+	return pushAlertHold + pushStatusWait
+}
+
+// wasRaisedLocked is whether the device's app just raised the event itself.
+func (n *pushNotifier) wasRaisedLocked(deviceID string, kind string, windowID string, bridgeID string, now time.Time) bool {
+	at, ok := n.raisedByApp[pushReceipt{deviceID, pushEventName(kind, windowID, bridgeID)}]
+	return ok && now.Sub(at) <= pushRaisedWindow()
 }
 
 func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView, now time.Time) bool {
@@ -2015,6 +2064,9 @@ func (s *muxServer) raisePushAttention(
 		}
 		if notifier.coveredLocallyLocked(allDevices, device.DeviceID, kind, chat.BridgeID, 0, view, now) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
+			if notifier.wasRaisedLocked(device.DeviceID, kind, windowID, chat.BridgeID, now) {
+				notifier.delivered[key] = generation
+			}
 			continue
 		}
 		coalesceKey := pushCoalesceKey{deviceID: device.DeviceID, windowID: windowID, kind: kind}
@@ -2729,6 +2781,9 @@ func pushPendingRequests(info acpBridgeInfo) (permission uint64, input uint64) {
 }
 
 func (n *pushNotifier) deferLocked(event pushDeferred, devices []pushDeviceRecord) {
+	if n.wasRaisedLocked(event.deviceID, event.kind, event.windowID, event.chat.BridgeID, event.at) {
+		return
+	}
 	event.eligible = pushEligibleAt(devices, event.deviceID, event.kind, event.alerts, event.at)
 	for index, existing := range n.deferred {
 		if existing.deviceID == event.deviceID && existing.windowID == event.windowID &&

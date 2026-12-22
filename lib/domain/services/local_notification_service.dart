@@ -892,6 +892,15 @@ String buildAcpNotificationLocation(AcpNotificationPayload payload) =>
       tmuxWindowId: payload.tmuxWindowId,
     );
 
+/// A notification the app raised itself, and the [event] of the host it is
+/// about, named as MonkeyMux names it (docs/push-notifications.md).
+typedef RaisedNotification = ({
+  int hostId,
+  int? connectionId,
+  String? sessionName,
+  String event,
+});
+
 /// Service for showing local notifications inside the app.
 class LocalNotificationService {
   /// Creates a new [LocalNotificationService].
@@ -1099,6 +1108,12 @@ class LocalNotificationService {
       title: title,
       body: body,
       payload: payload.encode(),
+      event: _windowAlert(
+        hostId: payload.hostId,
+        connectionId: payload.connectionId,
+        sessionName: payload.tmuxSessionName,
+        windowId: payload.windowId,
+      ),
       allowSound: sound == TerminalNotificationSound.system,
       details: details,
     );
@@ -1123,6 +1138,12 @@ class LocalNotificationService {
     title: title,
     body: body,
     payload: payload.encode(),
+    event: _windowAlert(
+      hostId: payload.hostId,
+      connectionId: payload.connectionId,
+      sessionName: payload.tmuxSessionName,
+      windowId: payload.tmuxWindowId,
+    ),
     allowSound: sound == TerminalNotificationSound.system,
     details: buildTerminalNotificationDetails(
       urgency: urgency,
@@ -1339,8 +1360,33 @@ class LocalNotificationService {
     title: title,
     body: body,
     payload: payload.encode(),
+    event: (
+      hostId: payload.hostId,
+      connectionId: null,
+      sessionName: payload.tmuxSessionName,
+      event: switch (payload.kind) {
+        AcpNotificationKind.completion => 'finished:${payload.bridgeId}',
+        AcpNotificationKind.permission ||
+        AcpNotificationKind.writeApproval => 'permission:${payload.bridgeId}',
+        AcpNotificationKind.input => 'input:${payload.bridgeId}',
+      },
+    ),
     details: _alertDetails(_acpNotificationChannel, subtitle: subtitle),
   );
+
+  static RaisedNotification? _windowAlert({
+    required int hostId,
+    required int connectionId,
+    required String? sessionName,
+    required String? windowId,
+  }) => windowId == null
+      ? null
+      : (
+          hostId: hostId,
+          connectionId: connectionId,
+          sessionName: sessionName,
+          event: 'alert:$windowId',
+        );
 
   NotificationDetails _alertDetails(
     AndroidNotificationChannel channel, {
@@ -1368,8 +1414,10 @@ class LocalNotificationService {
     );
   }
 
-  /// How many notifications the app has raised itself since it started.
-  static final raisedCount = ValueNotifier(0);
+  /// The notifications about a host's events that the app raises itself.
+  static final raised = StreamController<RaisedNotification>.broadcast(
+    sync: true,
+  );
 
   Future<bool> _showNotification({
     required int notificationId,
@@ -1377,6 +1425,7 @@ class LocalNotificationService {
     required String body,
     required String payload,
     required NotificationDetails details,
+    RaisedNotification? event,
     bool allowSound = false,
   }) => _enqueueNotification(notificationId, () async {
     if (!await initialize()) return false;
@@ -1391,7 +1440,7 @@ class LocalNotificationService {
         notificationDetails: details,
         payload: payload,
       );
-      raisedCount.value++;
+      if (event != null) raised.add(event);
       return true;
     } on MissingPluginException {
       // Widget and unit tests don't register platform notification plugins.

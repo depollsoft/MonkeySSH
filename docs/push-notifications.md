@@ -624,8 +624,11 @@ is kept for 2 minutes and sent if the coverage lapses first; a deferred alert
 remembers its categories, so it is sent when the claim for any of them lapses.
 Between checks an Android phone may sleep through several heartbeats, which also
 lapses a claim. The app therefore reports at once when it raised a notification
-itself (`raised: true` in a local report), and the helper drops what it kept for
-that device.
+itself, and names the event in its local report to that host:
+`raised: ["alert:<window id>", "permission:<bridge id>"]` (also `input` and
+`finished`), repeated until the host acknowledges it. The helper drops what it
+kept for that device and event, and takes the same event as delivered if it only
+gets that far in the next few seconds.
 
 - `permission`, `input` and `finished` skip the devices that attend the window
   or are covered locally. For native agent events, attendance requires the

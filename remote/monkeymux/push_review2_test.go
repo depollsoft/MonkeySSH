@@ -89,15 +89,34 @@ func TestPushIsNotRepeatedForWhatTheAppRaised(t *testing.T) {
 	h.register(t, phone)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
 	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true})
+	bridges := []string{pushTestBridgeID}
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true, Bridges: bridges})
 	h.raise("@2", pushKindAlert)
-	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true, Raised: true})
 	h.raise("@3", pushKindAlert)
+	h.server.raisePushEvent("@4", pushKindFinished, pushTestBridgeID)
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{
+		Local: true, Alerts: true, Bridges: bridges,
+		Raised: []string{"alert:@2", "finished:" + pushTestBridgeID, "permission:" + pushTestBridgeID, "alert:@5"},
+	})
+	// The app raised these before they got this far.
+	h.raise("@5", pushKindAlert)
+	ask := func() {
+		h.server.raisePushAttention("@4", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+	}
+	ask()
 	// The phone sleeps, and the claim lapses.
 	h.clock.Advance(pushLocalTTL + time.Second)
 	h.server.flushPushDeferred()
+	ask()
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "alert" {
-		t.Fatalf("pushes = %q, want only the alert after the app's report", got)
+		t.Fatalf("pushes = %q, want only the alert the app did not report", got)
+	}
+	// A report covers no later event.
+	h.raise("@5", pushKindAlert)
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "alert,alert" {
+		t.Fatalf("pushes = %q, want the later alert too", got)
 	}
 }
 

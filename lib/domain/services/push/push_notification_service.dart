@@ -509,9 +509,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   // idle, when nothing is reported.
   final _slowHeartbeatLinks = <_LinkKey>{};
   bool _slowHeartbeat = false;
-  // Whether the app raised a notification since the last reports.
-  bool _raised = false;
-  bool _reportRaised = false;
+  // The events the app raised a notification for that their host has not
+  // acknowledged yet.
+  final _raisedEvents = <_LinkKey, Set<String>>{};
   StreamSubscription<String>? _registrations;
   bool _disposed = false;
   DateTime? _retryFcmCheckAt;
@@ -562,11 +562,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     _hasAlertListener = ref.watch(pushLocalAlertListenerProvider);
     _localBridges = ref.watch(pushLocalBridgesProvider);
     _disposed = false;
-    final raised = LocalNotificationService.raisedCount
-      ..addListener(_onNotificationRaised);
+    final raised = LocalNotificationService.raised.stream.listen(
+      _onNotificationRaised,
+    );
     ref.onDispose(() {
       _disposed = true;
-      raised.removeListener(_onNotificationRaised);
+      unawaited(raised.cancel());
       _heartbeat?.cancel();
       unawaited(_registrations?.cancel());
       unawaited(_hostChanges?.cancel());
@@ -1452,13 +1453,21 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     if (_heartbeat != null) _restartHeartbeat();
   }
 
-  /// Tells the hosts that this app raised a notification itself. In the
+  /// Tells the host of an event that this app raised its notification. In the
   /// background the phone may go back to sleep at once, which ends the app's
-  /// claim to raise them, and the hosts would push the same event again.
-  void _onNotificationRaised() {
-    if (!_lastPresence.values.contains(_Presence.local)) return;
-    _raised = true;
-    scheduleSync();
+  /// claim to raise them, and the host would push the same event again.
+  void _onNotificationRaised(RaisedNotification raised) {
+    var reports = false;
+    for (final MapEntry(:key, :value) in _lastPresence.entries) {
+      if (value == _Presence.local &&
+          key.hostId == raised.hostId &&
+          key.connectionId == (raised.connectionId ?? key.connectionId) &&
+          key.sessionName == (raised.sessionName ?? key.sessionName)) {
+        (_raisedEvents[key] ??= {}).add(raised.event);
+        reports = true;
+      }
+    }
+    if (reports) scheduleSync();
   }
 
   void _restartHeartbeat() {
@@ -1810,11 +1819,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     if (state.enabled && !setEquals(linked, state.linkedHostIds)) {
       state = state.copyWith(linkedHostIds: Set.unmodifiable(linked));
     }
-    _reportRaised = _raised;
-    _raised = false;
     final liveKeys = {for (final link in links) _keyOf(link)};
     _registered.removeWhere((key, _) => !liveKeys.contains(key));
     _lastPresence.removeWhere((key, _) => !liveKeys.contains(key));
+    _raisedEvents.removeWhere((key, _) => !liveKeys.contains(key));
     _slowHeartbeatLinks.removeWhere((key) => !liveKeys.contains(key));
     final now = _now();
     _unsupported.removeWhere(
@@ -2295,9 +2303,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         : (localAlerts || localNotices || localBridges.isNotEmpty)
         ? _Presence.local
         : _Presence.idle;
+    // Another one may be raised while this report is on its way.
+    final raised = _raisedEvents.remove(key);
     if (presence == _Presence.idle && _lastPresence[key] == _Presence.idle) {
       return;
     }
+    var accepted = false;
     try {
       final result = await link.send(<String, Object?>{
         'type': 'push_presence',
@@ -2319,10 +2330,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           if (presence == _Presence.local) 'alerts': localAlerts,
           if (presence == _Presence.local) 'notices': localNotices,
           if (presence == _Presence.local) 'bridges': localBridges,
-          if (presence == _Presence.local && _reportRaised) 'raised': true,
+          if (presence == _Presence.local && raised != null)
+            'raised': raised.toList(),
         },
       }, lowPriority: true);
       if (!result.ok) return;
+      accepted = true;
       _lastPresence[key] = presence;
       if (result.heartbeatSeconds == pushPresenceSlowHeartbeatLimit.inSeconds) {
         _slowHeartbeatLinks.add(key);
@@ -2331,6 +2344,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
     } on Object {
       // Presence is advisory; the next heartbeat retries.
+    } finally {
+      if (!accepted && raised != null) {
+        (_raisedEvents[key] ??= {}).addAll(raised);
+      }
     }
   }
 

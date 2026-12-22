@@ -179,6 +179,7 @@ class _FakeLink implements PushHostLink {
   final commands = <Map<String, Object?>>[];
   List<bool>? presenceReports;
   bool unsupported = false;
+  bool presenceFails = false;
 
   /// The heartbeat the helper accepts on push_presence (0.1.334+).
   int? heartbeatSeconds;
@@ -217,6 +218,7 @@ class _FakeLink implements PushHostLink {
     commands.add(command);
     if (command['type'] == 'push_presence') {
       presenceReports?.add((command['push']! as Map)['foreground'] as bool);
+      if (presenceFails) return const MonkeyMuxPushControlResult(ok: false);
     }
     if (unsupported) {
       // As runPushControl: an unregister an older helper refused only fails.
@@ -3831,25 +3833,45 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(mounted.commands, isEmpty);
       });
 
-      test('a notification the app raised is reported once', () async {
+      test('a notification the app raised is reported to its host until '
+          'acknowledged', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);
-        h.links.add(link);
-        h.alertListeners.add(10);
+        final other = _FakeLink(connectionId: 11, hostId: 2);
+        h.links.addAll([link, other]);
+        h.alertListeners.addAll([10, 11]);
+        void raise(String event) => LocalNotificationService.raised.add((
+          hostId: 1,
+          connectionId: 10,
+          sessionName: link.sessionName,
+          event: event,
+        ));
         await h.start();
         await h.controller.enable();
         h.controller.reportVisibility(foreground: true, viewedHostId: 1);
         await h.controller.syncNow();
         link.commands.clear();
-        LocalNotificationService.raisedCount.value++;
+        raise('alert:@1');
         await pumpEventQueue();
         expect(link.commands, isEmpty, reason: 'The host defers nothing.');
 
         h.controller.reportVisibility(foreground: false);
         await h.controller.syncNow();
         expect(lastPresence(link), isNot(contains('raised')));
-        LocalNotificationService.raisedCount.value++;
+        raise('alert:@2');
         await pumpEventQueue();
-        expect(lastPresence(link)['raised'], isTrue);
+        expect(lastPresence(link)['raised'], ['alert:@2']);
+        expect(lastPresence(other), isNot(contains('raised')));
+        await h.controller.syncNow();
+        expect(lastPresence(link), isNot(contains('raised')));
+
+        link.presenceFails = true;
+        raise('alert:@3');
+        await pumpEventQueue();
+        raise('alert:@4');
+        await pumpEventQueue();
+        link.presenceFails = false;
+        await h.controller.syncNow();
+        expect(lastPresence(link)['raised'], ['alert:@3', 'alert:@4']);
         await h.controller.syncNow();
         expect(lastPresence(link), isNot(contains('raised')));
       });
