@@ -606,7 +606,13 @@ void registerDomainServicesAcpLifecycleServiceTests() {
             sessions: [
               initial.copyWith(
                 pendingPermissions: [
-                  for (final key in ['n:7#12', 's:7#13', 's:a#"b#14', 'odd'])
+                  for (final key in [
+                    'n:7#12',
+                    's:7#13',
+                    's:a#"b#14',
+                    's:#15',
+                    'odd',
+                  ])
                     AcpPendingPermission(
                       requestKey: key,
                       sessionId: initial.key.acpSessionId,
@@ -621,8 +627,12 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         );
         await _pump();
 
-        // As the host's bridge writes them, so it can match the notification.
-        expect(notifications.calls.single.requestIds, ['7', '"7"', r'"a#\"b"']);
+        expect(notifications.calls.single.requestIds, [
+          '7',
+          '"7"',
+          r'"a#\"b"',
+          '""',
+        ]);
       },
     );
 

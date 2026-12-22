@@ -194,6 +194,16 @@ func TestPushReceiptCoversTheRequestItNames(t *testing.T) {
 			{after: instant, answer: `7`, ask: `7`},
 			{after: 10 * time.Second, want: "permission"},
 		},
+		"an id that JSON can spell in more than one way": {
+			{ask: `"<1>&\u00e9"`},
+			{after: instant, raise: []string{`"<1>&é"`}, reports: true},
+			{after: 10 * time.Second},
+		},
+		"an empty id": {
+			{ask: `""`},
+			{after: instant, raise: []string{`""`}, reports: true},
+			{after: 10 * time.Second},
+		},
 		"a report that only a retry got through": {
 			{ask: `"a"`},
 			{after: instant, raise: []string{`"a"`}, covers: true},

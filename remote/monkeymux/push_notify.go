@@ -1178,7 +1178,7 @@ func pushEventName(kind string, windowID string, bridgeID string) string {
 }
 
 // recordRaisedLocked takes in the events a device raised, with how many
-// milliseconds ago it did.
+// milliseconds ago it did. The app may spell a request's id differently.
 func (n *pushNotifier) recordRaisedLocked(deviceID string, events map[string]int64, now time.Time) {
 	if len(events) == 0 {
 		return
@@ -1189,6 +1189,9 @@ func (n *pushNotifier) recordRaisedLocked(deviceID string, events map[string]int
 		}
 	}
 	for event, ago := range events {
+		if parts := strings.SplitN(event, ":", 3); len(parts) == 3 {
+			event = parts[0] + ":" + parts[1] + ":" + acpRequestKey(json.RawMessage(parts[2]))
+		}
 		if len(event) <= 256 && ago <= pushDeferWindow.Milliseconds() && len(n.raisedByApp) < maxPushStatusSent {
 			n.raisedByApp[pushReceipt{deviceID, event}] = now.Add(-time.Duration(max(ago, 0)) * time.Millisecond)
 		}
