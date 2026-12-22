@@ -12,12 +12,19 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
   bool _ownsClipboardSync(SshSession session, int generation) =>
       mounted &&
-      generation == _clipboardSyncGeneration &&
+      (generation == _clipboardSyncGeneration ||
+          generation == _departingClipboardGeneration) &&
       session.clipboardSharingEnabled &&
       identical(_activeSession(), session) &&
       _sessionController.isObservingSession(session);
 
   Future<void> _startSharedClipboardSync(SshSession session) async {
+    if (_remoteClipboardCatchUp != null) {
+      // What it finds is news, but would be taken as known below.
+      final generation = _clipboardSyncGeneration;
+      await _waitForRemoteClipboardCatchUp();
+      if (!_ownsClipboardSync(session, generation)) return;
+    }
     _stopSharedClipboardSync();
     final generation = _clipboardSyncGeneration;
     _remoteClipboardUnsupported = false;
@@ -51,15 +58,41 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     }
     // Each read runs a command on the host. The first touch reads again, and
     // so does leaving the app, so a paste still finds what was copied there
-    // meanwhile.
+    // meanwhile (_waitForRemoteClipboardCatchUp).
+    const interval = _TerminalScreenState._remoteClipboardSyncInterval;
+    var lastRead = clock.now();
     _remoteClipboardSyncTimer = EngagementTimer(
-      interval: _TerminalScreenState._remoteClipboardSyncInterval,
+      interval: interval,
       untouched: const Duration(minutes: 1),
-      onTick: () => unawaited(_syncRemoteClipboardToLocal(session)),
+      onTick: () {
+        final now = clock.now();
+        final isCatchUp = now.difference(lastRead).abs() >= interval * 2;
+        lastRead = now;
+        final read = _syncRemoteClipboardToLocal(session);
+        if (!isCatchUp) return;
+        late final Future<void> catchUp;
+        catchUp = read.whenComplete(() {
+          if (identical(_remoteClipboardCatchUp, catchUp)) {
+            _remoteClipboardCatchUp = null;
+          }
+        });
+        _remoteClipboardCatchUp = catchUp;
+      },
     );
   }
 
-  void _stopSharedClipboardSync() {
+  /// Lets a paste find what was copied on the host while nobody touched the
+  /// app. A slow host does not hold it up for long.
+  Future<void> _waitForRemoteClipboardCatchUp() async => _remoteClipboardCatchUp
+      ?.timeout(const Duration(seconds: 1), onTimeout: () {});
+
+  void _stopSharedClipboardSync({bool leavingApp = false}) {
+    if (leavingApp && _remoteClipboardCatchUp != null) {
+      _departingClipboardGeneration ??= _clipboardSyncGeneration;
+    } else {
+      _departingClipboardGeneration = null;
+      _remoteClipboardCatchUp = null;
+    }
     _clipboardSyncGeneration++;
     _localClipboardSyncTimer?.cancel();
     _localClipboardSyncTimer = null;
@@ -488,6 +521,10 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     // Whatever path the paste takes, it goes only where it was asked for.
     final inputTarget = _terminalInputTarget;
     try {
+      if (promptText == null && _remoteClipboardCatchUp != null) {
+        await _waitForRemoteClipboardCatchUp();
+        if (!mounted) return;
+      }
       if (promptText == null && _mayPasteAsKittyPasteEvent()) {
         final usualPathGeneration = await _pasteClipboardAsKittyPasteEvent(
           inputGeneration,
@@ -1724,6 +1761,9 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
   Future<void> _pasteClipboardIntoNativeComposer() async {
     try {
+      if (_remoteClipboardCatchUp != null) {
+        await _waitForRemoteClipboardCatchUp();
+      }
       final imageBytes = await Pasteboard.image;
       if (imageBytes != null && imageBytes.isNotEmpty) {
         if (!mounted) return;

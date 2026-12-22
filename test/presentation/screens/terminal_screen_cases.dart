@@ -90,6 +90,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
@@ -2538,6 +2539,107 @@ void registerTerminalScreenTests({required int partIndex}) {
             variant: TargetPlatformVariant.only(TargetPlatform.iOS),
           );
         }
+      }
+
+      for (final next in ['paste', 'leave', 'leave and return']) {
+        testWidgets(
+          'what the host copied while nobody touched the app is there to $next',
+          (tester) async {
+            var hostClipboard = 'old';
+            var clipboard = 'mine';
+            Completer<void>? hold;
+            when(() => sshClient.execute(any(that: contains('pbpaste'))))
+                .thenAnswer((_) async {
+                  await hold?.future;
+                  final channel = _MockShellChannel();
+                  when(() => channel.stdout).thenAnswer(
+                    (_) => Stream.value(
+                      utf8.encode(base64Encode(utf8.encode(hostClipboard))),
+                    ),
+                  );
+                  when(() => channel.stderr)
+                      .thenAnswer((_) => const Stream<Uint8List>.empty());
+                  when(() => channel.done).thenAnswer((_) async {});
+                  return channel;
+                });
+            final messenger = tester.binding.defaultBinaryMessenger;
+            const pasteboard = MethodChannel('pasteboard');
+            messenger
+              ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+                switch (call.method) {
+                  case 'Clipboard.setData':
+                    clipboard = (call.arguments as Map)['text'] as String;
+                  case 'Clipboard.getData':
+                    return {'text': clipboard};
+                  case 'Clipboard.hasStrings':
+                    return {'value': true};
+                }
+                return null;
+              })
+              ..setMockMethodCallHandler(
+                pasteboard,
+                (call) async => call.method == 'files' ? <String>[] : null,
+              );
+            final level = UserEngagementMonitor.instance.level;
+            void enter(List<AppLifecycleState> states) =>
+                states.forEach(tester.binding.handleAppLifecycleStateChanged);
+            addTearDown(() {
+              messenger
+                ..setMockMethodCallHandler(SystemChannels.platform, null)
+                ..setMockMethodCallHandler(pasteboard, null);
+              level.value = UserEngagement.interacting;
+              enter([
+                AppLifecycleState.hidden,
+                AppLifecycleState.inactive,
+                AppLifecycleState.resumed,
+              ]);
+            });
+            await pumpScreen(tester, sharedClipboard: true);
+            await _settle(tester);
+            await tester.pump(const Duration(seconds: 2));
+            level.value = UserEngagement.watching;
+            await tester.pump(const Duration(seconds: 5));
+            shellWrites.clear();
+
+            hostClipboard = 'new';
+            hold = Completer<void>();
+            // The first touch, or the start of leaving the app.
+            level.value = UserEngagement.interacting;
+            if (next == 'paste') {
+              await tester.ensureVisible(findTooltip('Paste'));
+              await tester.tap(findTooltip('Paste'));
+              await tester.pump(const Duration(milliseconds: 100));
+              expect(shellWrites, isEmpty);
+            } else {
+              enter([
+                AppLifecycleState.inactive,
+                AppLifecycleState.hidden,
+                AppLifecycleState.paused,
+              ]);
+              if (next == 'leave and return') {
+                enter([
+                  AppLifecycleState.hidden,
+                  AppLifecycleState.inactive,
+                  AppLifecycleState.resumed,
+                ]);
+              }
+              await tester.pump(const Duration(milliseconds: 100));
+            }
+            hold.complete();
+            hold = null;
+            await _settle(tester);
+            expect(clipboard, 'new');
+            if (next == 'paste') {
+              expect(
+                utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
+                contains('new'),
+              );
+            }
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
       }
 
       for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {

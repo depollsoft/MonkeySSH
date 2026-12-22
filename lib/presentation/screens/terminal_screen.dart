@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui' show SemanticsRole;
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' as drift;
 import 'package:file_picker/file_picker.dart';
@@ -1326,6 +1327,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Timer? _shellCompletionDebounceTimer;
   bool _isPollingRemoteClipboard = false;
   int _clipboardSyncGeneration = 0;
+
+  /// The read of the host's clipboard that a touch started after a while with
+  /// hardly any, while it runs.
+  Future<void>? _remoteClipboardCatchUp;
+
+  /// The [_clipboardSyncGeneration] of a [_remoteClipboardCatchUp] that
+  /// finishes though the app is being left.
+  int? _departingClipboardGeneration;
   bool _isPushingLocalClipboard = false;
   bool _remoteClipboardUnsupported = false;
   String? _lastObservedLocalClipboardText;
@@ -14865,7 +14874,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _wasBackgrounded = true;
       _monkeyMuxResizeRedrawFollowUpTimer?.cancel();
       _monkeyMuxResizeRedrawFollowUpTimer = null;
-      _stopSharedClipboardSync();
+      _stopSharedClipboardSync(leavingApp: true);
       _syncTerminalWakeLock();
     } else if (state == AppLifecycleState.resumed && _wasBackgrounded) {
       _nativeAcpWindowPreloader?.resume();
