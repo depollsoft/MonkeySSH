@@ -39,7 +39,14 @@ const (
 
 	defaultPushEndpoint = "https://us-central1-monkeyssh.cloudfunctions.net/pushNotify"
 	pushEndpointEnv     = "MONKEYMUX_PUSH_ENDPOINT"
-	pushPresenceTTL     = 45 * time.Second
+	// pushPresenceHeartbeat is how often an app reports its presence unless it
+	// says otherwise. The limits below allow for it; an app that reports less
+	// often, to spare its radio, extends them by the difference, but never so
+	// far that a deferred event expires (pushDeferWindow) before the claim that
+	// deferred it.
+	pushPresenceHeartbeat    = 20 * time.Second
+	pushMaxPresenceHeartbeat = 90 * time.Second
+	pushPresenceTTL          = 45 * time.Second
 	// A background ("local") report lapses after one app heartbeat plus slack:
 	// iOS suspends a backgrounded app within about 30 seconds and Android can
 	// kill it, and a stale claim must not swallow events.
@@ -298,6 +305,13 @@ type pushControlRequest struct {
 	Alerts  bool     `json:"alerts,omitempty"`
 	Notices *bool    `json:"notices,omitempty"`
 	Bridges []string `json:"bridges,omitempty"`
+	// Raised reports that the app just raised a notification itself. What was
+	// deferred for it needs no push any more, even if its claim lapses because
+	// the phone went back to sleep.
+	Raised bool `json:"raised,omitempty"`
+	// HeartbeatSeconds is how often the app would like to repeat this report.
+	// The acknowledgement names the heartbeat that is actually allowed.
+	HeartbeatSeconds int `json:"heartbeatSeconds,omitempty"`
 	// Kind, Message, and Force are used by push_orchestrator_notify.
 	Kind    string `json:"kind,omitempty"`
 	Message string `json:"message,omitempty"`
@@ -319,6 +333,7 @@ type pushControlResult struct {
 	SkippedAttending  int       `json:"skippedAttending,omitempty"`
 	SkippedPreference int       `json:"skippedPreference,omitempty"`
 	RateLimited       int       `json:"rateLimited,omitempty"`
+	HeartbeatSeconds  int       `json:"heartbeatSeconds,omitempty"`
 }
 
 // pushPresence is what one device last told this server about itself.
@@ -334,6 +349,9 @@ type pushPresence struct {
 	// localBridges are the bridges the backgrounded app raises events for.
 	localBridges map[string]bool
 	reportedAt   time.Time
+	// slack extends how long a report stays valid for an app with a long
+	// heartbeat.
+	slack time.Duration
 	// viewed records when a report last saw the device viewing each window.
 	viewed map[pushViewedTarget]time.Time
 	chat   pushNativeChat
@@ -701,7 +719,11 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 		clientID := strings.TrimSpace(request.ClientID)
 		view := s.pushView([]string{clientID})
 		notifier.recordPresence(deviceID, clientID, push, view)
-		return controlResponse{ID: request.ID, Type: "push_presence_ack", Status: "ok"}
+		response := controlResponse{ID: request.ID, Type: "push_presence_ack", Status: "ok"}
+		if push.HeartbeatSeconds > 0 {
+			response.Push = &pushControlResult{HeartbeatSeconds: int(push.presenceHeartbeat() / time.Second)}
+		}
+		return response
 	case "push_test", "push_test_targeted":
 		if !pushDeviceIDPattern.MatchString(deviceID) {
 			return fail(errPushInvalidDeviceID)
@@ -1065,6 +1087,13 @@ func (s *muxServer) pushView(clientIDs []string) pushServerView {
 	return view
 }
 
+func (r *pushControlRequest) presenceHeartbeat() time.Duration {
+	if r.HeartbeatSeconds <= 0 {
+		return pushPresenceHeartbeat
+	}
+	return min(max(time.Duration(r.HeartbeatSeconds)*time.Second, pushPresenceHeartbeat), pushMaxPresenceHeartbeat)
+}
+
 func (n *pushNotifier) recordPresence(
 	deviceID string,
 	clientID string,
@@ -1126,10 +1155,16 @@ func (n *pushNotifier) recordPresence(
 		}
 	}
 	presence.reportedAt = now
+	presence.slack = report.presenceHeartbeat() - pushPresenceHeartbeat
+	if presence.local && report.Raised {
+		n.deferred = slices.DeleteFunc(n.deferred, func(event pushDeferred) bool {
+			return event.deviceID == deviceID
+		})
+	}
 }
 
 func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView, now time.Time) bool {
-	return now.Sub(presence.reportedAt) <= pushPresenceTTL && view.attached[presence.clientID]
+	return now.Sub(presence.reportedAt) <= pushPresenceTTL+presence.slack && view.attached[presence.clientID]
 }
 
 // attendingLocked reports whether the device is looking at windowID or did so
@@ -1179,7 +1214,7 @@ func (n *pushNotifier) coveredLocallyLocked(
 ) bool {
 	presence := n.presence[deviceID]
 	if presence == nil || !presence.local ||
-		now.Sub(presence.reportedAt) > pushLocalTTL ||
+		now.Sub(presence.reportedAt) > pushLocalTTL+presence.slack ||
 		!view.attached[presence.clientID] {
 		return false
 	}

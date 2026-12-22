@@ -1368,6 +1368,9 @@ class LocalNotificationService {
     );
   }
 
+  /// How many notifications the app has raised itself since it started.
+  static final raisedCount = ValueNotifier(0);
+
   Future<bool> _showNotification({
     required int notificationId,
     required String title,
@@ -1388,6 +1391,7 @@ class LocalNotificationService {
         notificationDetails: details,
         payload: payload,
       );
+      raisedCount.value++;
       return true;
     } on MissingPluginException {
       // Widget and unit tests don't register platform notification plugins.

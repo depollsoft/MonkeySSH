@@ -11,6 +11,7 @@ import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/push/push_crypto.dart';
 import 'package:monkeyssh/domain/services/push/push_device_store.dart';
@@ -178,6 +179,9 @@ class _FakeLink implements PushHostLink {
   final commands = <Map<String, Object?>>[];
   List<bool>? presenceReports;
   bool unsupported = false;
+
+  /// The heartbeat the helper accepts on push_presence (0.1.334+).
+  int? heartbeatSeconds;
   String testResult = 'sent';
   void Function()? onTest;
   Completer<void>? testGate;
@@ -262,6 +266,9 @@ class _FakeLink implements PushHostLink {
     }
     return MonkeyMuxPushControlResult(
       ok: true,
+      heartbeatSeconds: command['type'] == 'push_presence'
+          ? heartbeatSeconds
+          : null,
       testTarget: command['type'] == 'push_test_targeted' ? replyTarget : null,
       result: command['type'] == 'push_test_targeted'
           ? (testResults.isEmpty ? testResult : testResults.removeAt(0))
@@ -533,6 +540,50 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       },
     );
 
+    test('the heartbeat slows once every reporting host accepts it', () async {
+      final link = _FakeLink(connectionId: 10, hostId: 2)
+        ..heartbeatSeconds = pushPresenceSlowHeartbeatLimit.inSeconds;
+      h.links.add(link);
+      await h.start();
+      final short = <Timer>[];
+      final long = <Timer>[];
+      await runZoned(
+        () async {
+          expect(await h.controller.enable(), isNull);
+          h.controller.reportVisibility(foreground: true, viewedHostId: 2);
+          await h.controller.syncNow();
+          expect(short.where((timer) => timer.isActive), isEmpty);
+          expect(long.last.isActive, isTrue);
+          expect(
+            (link.commands.last['push']! as Map)['heartbeatSeconds'],
+            pushPresenceSlowHeartbeatLimit.inSeconds,
+          );
+
+          // A host that still counts 45 seconds as stale needs the short one.
+          link.heartbeatSeconds = null;
+          await h.controller.syncNow();
+          expect(short.last.isActive, isTrue);
+          expect(long.last.isActive, isFalse);
+        },
+        zoneSpecification: ZoneSpecification(
+          createPeriodicTimer: (self, parent, zone, duration, callback) {
+            final timer = parent.createPeriodicTimer(zone, duration, callback);
+            if (duration == pushPresenceHeartbeatInterval) short.add(timer);
+            return timer;
+          },
+          createTimer: (self, parent, zone, duration, callback) {
+            final timer = parent.createTimer(zone, duration, callback);
+            if (duration >= pushPresenceSlowHeartbeatInterval ~/ 4 &&
+                duration <= pushPresenceSlowHeartbeatLimit) {
+              long.add(timer);
+            }
+            return timer;
+          },
+        ),
+      );
+      h.controller.reportVisibility(foreground: false);
+    });
+
     test(
       'declined permission leaves no FCM registration, key or ticket',
       () async {
@@ -588,16 +639,13 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         final failure = await runZoned(
           h.controller.enable,
           zoneSpecification: ZoneSpecification(
-            createPeriodicTimer: (self, parent, zone, duration, callback) {
-              final timer = parent.createPeriodicTimer(
-                zone,
-                duration,
-                callback,
-              );
-              if (duration == pushPresenceHeartbeatInterval) {
+            createTimer: (self, parent, zone, duration, callback) {
+              final timer = parent.createTimer(zone, duration, callback);
+              if (duration >= pushPresenceSlowHeartbeatInterval ~/ 4 &&
+                  duration <= pushPresenceSlowHeartbeatLimit) {
                 heartbeat = timer;
                 tick = () {
-                  if (timer.isActive) callback(timer);
+                  if (timer.isActive) callback();
                 };
               }
               return timer;
@@ -3781,6 +3829,29 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         mounted.commands.clear();
         await h.controller.syncNow();
         expect(mounted.commands, isEmpty);
+      });
+
+      test('a notification the app raised is reported once', () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        h.alertListeners.add(10);
+        await h.start();
+        await h.controller.enable();
+        h.controller.reportVisibility(foreground: true, viewedHostId: 1);
+        await h.controller.syncNow();
+        link.commands.clear();
+        LocalNotificationService.raisedCount.value++;
+        await pumpEventQueue();
+        expect(link.commands, isEmpty, reason: 'The host defers nothing.');
+
+        h.controller.reportVisibility(foreground: false);
+        await h.controller.syncNow();
+        expect(lastPresence(link), isNot(contains('raised')));
+        LocalNotificationService.raisedCount.value++;
+        await pumpEventQueue();
+        expect(lastPresence(link)['raised'], isTrue);
+        await h.controller.syncNow();
+        expect(lastPresence(link), isNot(contains('raised')));
       });
 
       test('a backgrounded iOS app reports idle', () async {

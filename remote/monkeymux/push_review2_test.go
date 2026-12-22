@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +41,63 @@ func TestPushLocalCoverageIsPerDeviceBridgeAndAlertListener(t *testing.T) {
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "alert,finished,permission" {
 		t.Fatalf("events nobody raises locally = %q", got)
+	}
+}
+
+func TestPushPresenceLastsForTheHeartbeatTheAppAskedFor(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	h.register(t, phone)
+	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
+	report := func(seconds int) int {
+		t.Helper()
+		response := h.control(t, controlMessage{Type: "push_presence", ClientID: "phone-client", Push: &pushControlRequest{
+			DeviceID: phone.id, Local: true, Alerts: true, HeartbeatSeconds: seconds,
+		}})
+		if response.Push == nil {
+			return 0
+		}
+		return response.Push.HeartbeatSeconds
+	}
+	// The slack grows with the heartbeat, and only by as much.
+	if got := report(60); got != 60 {
+		t.Fatalf("accepted heartbeat = %d, want 60", got)
+	}
+	h.clock.Advance(pushLocalTTL + 40*time.Second)
+	h.raise("@2", pushKindAlert)
+	if got := h.kinds(); got != "" {
+		t.Fatalf("covered alert sent: %q", got)
+	}
+	h.clock.Advance(time.Second)
+	h.raise("@3", pushKindAlert)
+	if got := h.kinds(); !strings.HasPrefix(got, "alert") {
+		t.Fatalf("alert after the claim lapsed = %q", got)
+	}
+	// Bounded, so that a claim cannot swallow alerts for long.
+	if got := report(86_400); got != int(pushMaxPresenceHeartbeat/time.Second) {
+		t.Fatalf("accepted heartbeat = %d", got)
+	}
+	// An older app states none and expects no answer.
+	if got := report(0); got != 0 {
+		t.Fatalf("heartbeat for an older app = %d", got)
+	}
+}
+
+func TestPushIsNotRepeatedForWhatTheAppRaised(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	h.register(t, phone)
+	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true})
+	h.raise("@2", pushKindAlert)
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true, Raised: true})
+	h.raise("@3", pushKindAlert)
+	// The phone sleeps, and the claim lapses.
+	h.clock.Advance(pushLocalTTL + time.Second)
+	h.server.flushPushDeferred()
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "alert" {
+		t.Fatalf("pushes = %q, want only the alert after the app's report", got)
 	}
 }
 

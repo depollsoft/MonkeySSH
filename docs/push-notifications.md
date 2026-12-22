@@ -566,7 +566,7 @@ connection's attach client id, and one of three states.
 
 - **Viewing** (`foreground: true`): the app is in the foreground with this
   connection's terminal on screen. A visible native chat also reports its
-  `bridgeId` and `acpSessionRef`. Repeated every 20 seconds.
+  `bridgeId` and `acpSessionRef`. Repeated with each heartbeat.
 - **Local** (`local: true`): the app is alive in the background with this
   attach under Android's background service, and raises some notifications
   itself. `alerts` says this connection's window bar is mounted, so the app
@@ -582,9 +582,16 @@ connection's attach client id, and one of three states.
   when the helper forwards a bell to a background window or to a device
   viewing a chat over the active terminal. A desktop notice alone leaves
   the sequence unchanged.
-  Repeated every 20 seconds. iOS suspends a backgrounded app, so iOS reports
-  idle instead.
+  Repeated with each heartbeat. iOS suspends a backgrounded app, so iOS
+  reports idle instead.
 - **Idle**: neither. Sent once.
+
+The heartbeat is 20 seconds. Because each report wakes the phone's radio, a
+report also allows for a longer one (`heartbeatSeconds: 75`), and a helper from
+0.1.334 on names what it accepts (up to 90 seconds) in its acknowledgement. The
+app reports about once a minute once every connection it reports to agreed. The
+limits below are for the 20-second heartbeat; the helper adds the extra time a
+longer one needs.
 
 A report counts while it is under 45 seconds old and the attach client is still
 attached. A device **attends** the shared active terminal when it shows the
@@ -615,6 +622,10 @@ slack), so a suspended or killed app stops covering anything within that time.
 A one-off event (`finished`, `alert`) skipped only because of local coverage
 is kept for 2 minutes and sent if the coverage lapses first; a deferred alert
 remembers its categories, so it is sent when the claim for any of them lapses.
+Between checks an Android phone may sleep through several heartbeats, which also
+lapses a claim. The app therefore reports at once when it raised a notification
+itself (`raised: true` in a local report), and the helper drops what it kept for
+that device.
 
 - `permission`, `input` and `finished` skip the devices that attend the window
   or are covered locally. For native agent events, attendance requires the
