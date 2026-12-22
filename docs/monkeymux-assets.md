@@ -180,6 +180,28 @@ points and leaves locked or running executables for a later connection.
 All platforms record reuse in `.last-used` files. Only managed executables,
 their markers and empty directories are removed.
 
+## Windows antivirus false positives
+
+The Windows helpers are not Authenticode-signed, so Microsoft Defender can
+flag a new build with a machine-learning verdict such as
+`Trojan:Win32/Bearfoos.B!ml`. The verdict can arrive seconds after the helper
+starts, so a clean upload or scan does not rule it out. 0.1.334 was installed
+and running before Defender quarantined it and stopped its workspace server.
+Later uploads of the same bytes are blocked at once, and MonkeySSH reports that
+Windows blocked or removed the helper.
+
+1. Find the file and threat name in Windows Security's Protection history or
+   with `Get-MpThreatDetection`.
+2. Build the same commit with `scripts/build_monkeymux_assets.sh` on Linux or
+   macOS. If the `sha256` in `manifest.json` is not the folder name of the
+   flagged helper, treat the file as tampered with and stop here.
+3. Report the false positive to
+   [Microsoft](https://www.microsoft.com/wdsi/filesubmission).
+4. Bump `monkeyMuxVersion`. The verdict covers the exact file, so the new build
+   is judged afresh. Run it on Windows for several minutes before release.
+
+Do not turn off Defender or ask users to add an exclusion.
+
 ## One-time Git history cleanup
 
 Removing the generated files in an ordinary commit stops future repository
