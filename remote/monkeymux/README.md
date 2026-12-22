@@ -215,7 +215,9 @@ as running a chat's session. A start that names no session
 starts a new agent, as before.
 
 Native chat uses the host's Claude Code when it supports the adapter's
-startup protocol (2.1.327 or later). An explicit `CLAUDE_CODE_EXECUTABLE`
+startup protocol (2.1.327 or later). On Windows, an npm install puts only the
+`claude.cmd` shim on PATH, so MonkeyMux passes the `claude.exe` it runs.
+An explicit `CLAUDE_CODE_EXECUTABLE`
 takes priority. If MonkeyMux cannot find a compatible CLI, it leaves the
 adapter to choose its bundled version. Copilot starts with `--acp` and uses
 its usual update policy. For SSH sign-in, Codex defaults to `NO_BROWSER=1`

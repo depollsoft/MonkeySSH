@@ -27,6 +27,51 @@ func testClaudeLaunch(t *testing.T, provider string) claudeAcpLaunch {
 	return claudeAcpLaunch(dir)
 }
 
+// npm puts only claude.cmd on PATH. A global install keeps the package in
+// node_modules\ beside the shim, a project install in the node_modules\ that
+// holds .bin\.
+func TestWindowsClaudeExecutableFollowsNpmShim(t *testing.T) {
+	root := t.TempDir()
+	global := filepath.Join(root, "prefix")
+	projectBin := filepath.Join(root, "project", "node_modules", ".bin")
+	packageExe := func(modules string) string {
+		return filepath.Join(modules, "@anthropic-ai", "claude-code", "bin", "claude.exe")
+	}
+	globalExe := packageExe(filepath.Join(global, "node_modules"))
+	projectExe := packageExe(filepath.Join(root, "project", "node_modules"))
+	for _, exe := range []string{globalExe, projectExe} {
+		if err := os.MkdirAll(filepath.Dir(exe), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exe, []byte("MZ"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A package directory where the binary should be is no CLI.
+	broken := filepath.Join(root, "broken")
+	if err := os.MkdirAll(packageExe(filepath.Join(broken, "node_modules")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	native := filepath.Join(root, "native", "claude.exe")
+	for _, tc := range []struct{ name, path, want string }{
+		{"native", native, native},
+		{"native any case", filepath.Join(root, "native", "CLAUDE.EXE"), filepath.Join(root, "native", "CLAUDE.EXE")},
+		{"global shim", filepath.Join(global, "claude.cmd"), globalExe},
+		{"shim any case", filepath.Join(global, "Claude.CMD"), globalExe},
+		{"project shim", filepath.Join(projectBin, "claude.cmd"), projectExe},
+		{"shim without package", filepath.Join(root, "empty", "claude.cmd"), ""},
+		{"shim with directory", filepath.Join(broken, "claude.cmd"), ""},
+		{"other batch file", filepath.Join(global, "claude.bat"), ""},
+		{"powershell shim", filepath.Join(global, "claude.ps1"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := windowsClaudeExecutable(tc.path); got != tc.want {
+				t.Fatalf("windowsClaudeExecutable(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClaudeChromeNativeSetup(t *testing.T) {
 	home := t.TempDir()
 	setTestHomeDir(t, home)
