@@ -3984,6 +3984,7 @@ exit 17
           when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
             (_) async => _buildOutputSession(
               '{"type":"hello","status":"ok","version":"0.2.4",'
+              '"unrestoredWindowCount":2,'
               '"capabilities":["shutdown","acp-window-v1"]}\n'
               '{"type":"window_list","status":"ok","windows":['
               '{"id":"@1","index":0,"name":"Pi","active":true,'
@@ -4000,6 +4001,7 @@ exit 17
           expect(status!.version, '0.2.4');
           expect(status.hasNativeAcpWindows, isTrue);
           expect(status.nativeAcpWindowCount, 1);
+          expect(status.unrestoredWindowCount, 2);
         },
       );
     });
