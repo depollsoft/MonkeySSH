@@ -136,7 +136,8 @@ bool acpFillComposerWithSuggestion(
   return true;
 }
 
-/// The agent's suggested next prompts, as a row of chips above the composer.
+/// The agent's suggested next prompts, as a row of chips above the composer
+/// and the running-work box that sits on it.
 ///
 /// Shown only while the composer is empty and idle: typing or sending hides
 /// them, and they come back if the draft is cleared before the agent replaces
@@ -189,7 +190,7 @@ class AcpPromptSuggestionsBar extends StatelessWidget {
         }
       }
 
-      // The chips float over the transcript with the composer below them, so
+      // The chips float over the transcript like the composer below them, so
       // they take its fill and hairline, and its shadow on a light theme.
       final scheme = Theme.of(context).colorScheme;
       final chipBackground = resolveAcpFloatingSurfaceColor(scheme);
