@@ -7158,7 +7158,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('MonkeyMux is unavailable.')),
+          SnackBar(
+            content: Text(
+              error is MonkeyMuxHelperBlockedException
+                  ? error.message
+                  : 'MonkeyMux is unavailable.',
+            ),
+          ),
         );
       }
       return null;

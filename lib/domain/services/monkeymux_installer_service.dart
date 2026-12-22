@@ -252,6 +252,17 @@ class MonkeyMuxInstallDeclinedException extends MonkeyMuxInstallException {
     : super('MonkeyMux install was canceled.');
 }
 
+/// Error thrown when Windows refuses to read a helper that was just uploaded,
+/// or the file has already disappeared.
+class MonkeyMuxHelperBlockedException extends MonkeyMuxInstallException {
+  /// Creates a blocked-helper install error.
+  const MonkeyMuxHelperBlockedException()
+    : super(
+        'Windows blocked or removed the MonkeyMux helper. Antivirus software '
+        'may have flagged it. Check Protection history in Windows Security.',
+      );
+}
+
 /// Publishes a verified helper without deleting a concurrently installed one.
 @visibleForTesting
 String windowsHelperPublishScript(
@@ -622,17 +633,14 @@ class MonkeyMuxInstallerService {
           checkApproval();
           if (isWindows) {
             installStage = 'verify_upload';
-            if (!await _remoteShaMatches(
+            await _verifyWindowsUpload(
               session,
               temporaryCommandPath,
               entry.sha256,
-              isWindows: true,
               priority: priority,
-            )) {
-              throw const MonkeyMuxInstallException(
-                'Uploaded MonkeyMux checksum verification failed.',
-              );
-            }
+              mismatchMessage:
+                  'Uploaded MonkeyMux checksum verification failed.',
+            );
             checkApproval();
             if (approved != null) {
               // The destination may have changed during verification. A
@@ -715,16 +723,14 @@ class MonkeyMuxInstallerService {
           );
           Error.throwWithStackTrace(error, stackTrace);
         }
-        if (isWindows &&
-            !await _remoteShaMatches(
-              session,
-              executablePath,
-              entry.sha256,
-              isWindows: true,
-              priority: priority,
-            )) {
-          throw const MonkeyMuxInstallException(
-            'Installed MonkeyMux checksum verification failed.',
+        if (isWindows) {
+          await _verifyWindowsUpload(
+            session,
+            executablePath,
+            entry.sha256,
+            priority: priority,
+            mismatchMessage:
+                'Installed MonkeyMux checksum verification failed.',
           );
         }
         DiagnosticsLogService.instance.info(
@@ -1218,13 +1224,12 @@ class MonkeyMuxInstallerService {
   }) async {
     try {
       if (isWindows) {
-        final output = await _runRawRemoteCommand(
+        final output = await _runCertutilSha(
           session,
-          'certutil -hashfile "$executablePath" SHA256',
+          executablePath,
           priority: priority,
         );
-        final digest = _extractCertutilSha(output);
-        return digest != null && digest == expectedSha.toLowerCase();
+        return _extractCertutilSha(output) == expectedSha.toLowerCase();
       }
       final path = shellEscapePosixArg(executablePath);
       final output = await _runRemoteCommand(
@@ -1239,6 +1244,47 @@ class MonkeyMuxInstallerService {
       return false;
     }
   }
+
+  Future<String> _runCertutilSha(
+    SshSession session,
+    String path, {
+    required SshExecPriority priority,
+  }) => _runRawRemoteCommand(
+    session,
+    'certutil -hashfile "$path" SHA256',
+    priority: priority,
+  );
+
+  /// Throws unless the file just uploaded to [path] still has [expectedSha].
+  Future<void> _verifyWindowsUpload(
+    SshSession session,
+    String path,
+    String expectedSha, {
+    required SshExecPriority priority,
+    required String mismatchMessage,
+  }) async {
+    var output = '';
+    try {
+      output = await _runCertutilSha(session, path, priority: priority);
+    } on Exception {
+      // Reported as a mismatch below.
+    }
+    if (_extractCertutilSha(output) == expectedSha.toLowerCase()) {
+      return;
+    }
+    if (_certutilBlockedFile.hasMatch(output)) {
+      throw const MonkeyMuxHelperBlockedException();
+    }
+    throw MonkeyMuxInstallException(mismatchMessage);
+  }
+
+  /// ERROR_VIRUS_INFECTED and ERROR_VIRUS_DELETED while antivirus software
+  /// holds the file, then ERROR_FILE_NOT_FOUND once it is quarantined. Matches
+  /// the codes because certutil translates its messages.
+  static final _certutilBlockedFile = RegExp(
+    '0x(800700e1|800700e2|80070002)',
+    caseSensitive: false,
+  );
 
   Future<void> _removeRemoteTemporaryFile(
     SshSession session,
@@ -1375,7 +1421,11 @@ Future<String> _runRawRemoteCommand(
     _monkeyMuxInstallTimeout,
   );
   final chunks = StreamIterator(
-    execSession.stdout.cast<List<int>>().transform(utf8.decoder),
+    // Windows tools write localized text and paths in the console code page.
+    // Every value read from this output is ASCII.
+    execSession.stdout.cast<List<int>>().transform(
+      const Utf8Decoder(allowMalformed: true),
+    ),
   );
   var finished = false;
   try {

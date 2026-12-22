@@ -5921,6 +5921,12 @@ class AcpSessionManager {
         message: 'MonkeyMux installation was canceled.',
       );
     }
+    if (error is MonkeyMuxHelperBlockedException) {
+      return AcpSessionError(
+        kind: AcpSessionErrorKind.bridgeUnavailable,
+        message: error.message,
+      );
+    }
     if (error is MonkeyMuxInstallException) {
       return const AcpSessionError(
         kind: AcpSessionErrorKind.bridgeUnavailable,

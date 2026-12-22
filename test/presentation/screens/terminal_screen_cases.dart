@@ -29345,81 +29345,90 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
-      testWidgets(
-        'does not fall back to tmux when MonkeyMux startup preparation fails',
-        (tester) async {
-          final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
-          final monkeyMuxService = _MockMonkeyMuxService();
-          final tmuxService = _MockTmuxService();
-          const sessionName = 'work';
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          final executedCommands = <String>[];
-          when(() => sshClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((invocation) async {
-                executedCommands.add(
-                  invocation.positionalArguments.single as String,
-                );
-                return shellChannel;
-              });
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              session,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenThrow(Exception('install failed'));
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
+      for (final (error, message) in <(Exception, String)>[
+        (Exception('install failed'), 'MonkeyMux is unavailable.'),
+        (
+          const MonkeyMuxHelperBlockedException(),
+          const MonkeyMuxHelperBlockedException().message,
+        ),
+      ]) {
+        testWidgets(
+          'does not fall back to tmux when MonkeyMux startup preparation fails '
+          'with ${error.runtimeType}',
+          (tester) async {
+            final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
+            final monkeyMuxService = _MockMonkeyMuxService();
+            final tmuxService = _MockTmuxService();
+            const sessionName = 'work';
+            session = SshSession(
+              connectionId: 7,
+              hostId: host.id,
+              client: sshClient,
+              config: const SshConnectionConfig(
+                hostname: 'terminal.example.com',
+                port: 22,
+                username: 'root',
+              ),
+            );
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: sessionName,
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            final executedCommands = <String>[];
+            when(() => sshClient.execute(any(), pty: _interactivePty()))
+                .thenAnswer((invocation) async {
+                  executedCommands.add(
+                    invocation.positionalArguments.single as String,
+                  );
+                  return shellChannel;
+                });
+            when(
+              () => monkeyMuxInstallerService.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+                confirmInstall: any(named: 'confirmInstall'),
+                reuseInstallation: any(named: 'reuseInstallation'),
+              ),
+            ).thenThrow(error);
+            when(() => tmuxService.prefetchInstalledAgentTools(session))
+                .thenAnswer((_) async {});
 
-          await tester.pumpWidget(
-            buildScreen(
-              overrides: [
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
-                  monkeyMuxInstallerService,
-                ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-              ],
-            ),
-          );
+            await tester.pumpWidget(
+              buildScreen(
+                overrides: [
+                  monkeyMuxInstallerServiceProvider.overrideWithValue(
+                    monkeyMuxInstallerService,
+                  ),
+                  tmuxServiceProvider.overrideWithValue(tmuxService),
+                  monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+                ],
+              ),
+            );
 
-          await tester.pump();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
+            await tester.pump();
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 100));
 
-          expect(executedCommands, <String>[
-            _trueColorLoginShellCommand(session.config),
-          ]);
-          expect(shellWrites.map(utf8.decode).join(), isEmpty);
-          expect(find.text('MonkeyMux is unavailable.'), findsOneWidget);
-          verify(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              session,
-              priority: SshExecPriority.normal,
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).called(1);
-          await tester.pumpWidget(const SizedBox.shrink());
-          await tester.pump();
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-      );
+            expect(executedCommands, <String>[
+              _trueColorLoginShellCommand(session.config),
+            ]);
+            expect(shellWrites.map(utf8.decode).join(), isEmpty);
+            expect(find.text(message), findsOneWidget);
+            verify(
+              () => monkeyMuxInstallerService.ensureInstalled(
+                session,
+                priority: SshExecPriority.normal,
+                confirmInstall: any(named: 'confirmInstall'),
+                reuseInstallation: any(named: 'reuseInstallation'),
+              ),
+            ).called(1);
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
+      }
 
       for (final isPresetPath in [false, true]) {
         testWidgets(
