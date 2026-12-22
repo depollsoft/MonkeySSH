@@ -72,6 +72,14 @@ now passes, so an emulation fix deletes its tests from that list. Locally, in
 `third_party/xterm`: `test/esctest/fetch_esctest.sh DIR`, then
 `ESCTEST_DIR=DIR flutter test test/esctest` (`ESCTEST_UPDATE=1` rewrites the list).
 
+## Pull request evidence
+
+Use [`/pr-artifacts`](.agents/skills/pr-artifacts/SKILL.md) for matched UI
+screenshots, short behavior recordings and regression results. Prepare locally.
+Publish only on request, updating the same named artifact for the tested head.
+Identify simulated and live checks, list relevant gaps and review every file for
+private data. Keep raw logs and builds in Actions. This needs no CI label.
+
 ## Workflow lockfile
 
 Every workflow is onboarded to `.github/workflows/actions.lock`
