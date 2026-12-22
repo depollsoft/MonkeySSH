@@ -183,7 +183,14 @@ bool _isSameNode(md.Node a, md.Node b) {
   return a is md.Text && b is md.Text && a.text == b.text;
 }
 
+/// Whether [nodes] show nothing. [MarkdownBuilder] adds an empty text to an
+/// empty table cell or list item.
+bool _isBlank(List<md.Node>? nodes) =>
+    nodes == null ||
+    nodes.every((node) => node is md.Text && node.text.isEmpty);
+
 bool _areSameNodes(List<md.Node>? a, List<md.Node>? b) {
+  if (_isBlank(a) && _isBlank(b)) return true;
   if (a == null || b == null || a.length != b.length) return a == b;
   for (var i = 0; i < a.length; i++) {
     if (!_isSameNode(a[i], b[i])) return false;

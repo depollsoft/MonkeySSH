@@ -210,6 +210,20 @@ void registerWidgetAcpMarkdownBodyTests() {
       expect(find.text('Three'), findsOneWidget);
     });
 
+    testWidgets('keeps finished blocks with nothing in a cell or item', (
+      tester,
+    ) async {
+      const table = '| Name | |\n|---|---|\n| a | |\n\n-\n- item\n\nBelow it.';
+      await tester.pumpWidget(_app(const _Harness(data: '$table\n\nTwo')));
+      final cell = tester.widget(find.text('a'));
+      final below = tester.widget(find.text('Below it.'));
+
+      await tester.pumpWidget(_app(const _Harness(data: '$table\n\nTwo wo')));
+
+      expect(tester.widget(find.text('a')), same(cell));
+      expect(tester.widget(find.text('Below it.')), same(below));
+    });
+
     testWidgets('builds every block again for a new style', (tester) async {
       double? sizeOf(String text) => tester
           .widget<SelectableText>(
