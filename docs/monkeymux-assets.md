@@ -180,10 +180,96 @@ points and leaves locked or running executables for a later connection.
 All platforms record reuse in `.last-used` files. Only managed executables,
 their markers and empty directories are removed.
 
+## Windows helper signing
+
+With `MONKEYMUX_WINDOWS_SIGNING` set, `sign-windows-monkeymux.yml` signs
+`windows-amd64` and `windows-arm64` with Azure Artifact Signing before the
+manifest records their size and SHA-256. A signature does not guarantee that
+Defender never flags a build. It gives every version the same publisher, so
+reputation can carry over.
+
+| Build | Signing |
+|-------|---------|
+| `main` | Automatic |
+| Release tag, started by a maintainer | Automatic |
+| PR preview or `/deploy`, PR opened by a maintainer | Automatic |
+| Anything else in this repository, including bot PRs | Waits for approval |
+| Fork PR | No preview, never signed |
+
+A maintainer has the admin or maintain role. GitHub decides this from the PR's
+author, not from who pushed the last commit or added `ready-for-ci`. Android and
+iOS previews are separate runs, so a helper change can need two approvals. A
+rejected or failed signing run stops the build instead of shipping unsigned
+helpers.
+
+The jobs are split so that PR code never runs next to the certificate. One job
+picks the environment, one builds, one signs without a checkout, and one
+verifies on Windows. Verification runs on every build, cached or not. It
+requires a valid Windows trust chain, the expected publisher, a timestamp, and
+contents identical to the unsigned build apart from the signature.
+
+Signed files are cached by the unsigned bytes and the signing identity, so an
+unchanged helper keeps its signature and SHA-256. Previews can read the copies
+from `main`. Only pushes to `main` write that cache, and a PR's own cache is
+visible only to that PR.
+
+The approval rule lives in the workflow files, so it does not hold against
+someone with write access who edits them on a branch. They can already reach
+the other repository secrets the same way. Before giving write access to
+someone who should not sign, restrict the Azure credential to a workflow on `main`.
+
+### Enable Windows signing
+
+[Artifact Signing](https://azure.microsoft.com/en-us/pricing/details/artifact-signing/)
+Basic cost $9.99 a month for 5,000 signatures in December 2026. It needs a paid
+Azure subscription and is open to individuals in the US and Canada and to
+[organizations in more countries](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart).
+
+1. In the Azure portal, register the `Microsoft.CodeSigning` provider and create
+   an Artifact Signing account. Billing starts when the account is created.
+   Complete a **Public** identity validation, which Microsoft says takes 1 to 30
+   business days for organizations, then create a **Public Trust** certificate
+   profile. Keep the profile: its replacement would be a new signing identity.
+2. Create an Entra app registration with a service principal and no secret. On
+   the signing account, give it only the **Artifact Signing Certificate Profile
+   Signer** role. Add two federated credentials with issuer
+   `https://token.actions.githubusercontent.com`, audience
+   `api://AzureADTokenExchange` and these subjects:
+   - `repo:depollsoft/MonkeySSH:environment:windows-signing`
+   - `repo:depollsoft/MonkeySSH:environment:windows-signing-review`
+3. Create both environments under **Settings > Environments**. Add yourself as a
+   required reviewer on `windows-signing-review`, and leave **Prevent
+   self-review** off if you are the only reviewer. Leave `windows-signing`
+   without reviewers. Signing fails if the review environment has no reviewer.
+4. Set these Actions repository variables. None of them is a secret.
+
+   | Variable | Value |
+   |----------|-------|
+   | `WINDOWS_SIGNING_ENDPOINT` | Regional endpoint, such as `https://eus.codesigning.azure.net` |
+   | `WINDOWS_SIGNING_ACCOUNT` | Signing account name |
+   | `WINDOWS_SIGNING_PROFILE` | Certificate profile name |
+   | `WINDOWS_SIGNING_PUBLISHER` | Common name (CN) on the certificate, exactly |
+   | `WINDOWS_SIGNING_CLIENT_ID` | App registration's client ID |
+   | `WINDOWS_SIGNING_TENANT_ID` | Entra tenant ID |
+
+5. Set `MONKEYMUX_WINDOWS_SIGNING` to `true`. While it is unset, builds warn and
+   ship unsigned helpers. Once it is set, any signing or verification failure
+   stops distribution.
+6. On Windows with Defender on, install a signed build, start a workspace and
+   leave it running for several minutes. The 0.1.334 verdict arrived about seven
+   seconds after install, so a clean scan is not enough. Check the installed file:
+
+   ```powershell
+   Get-ChildItem "$HOME\.monkeyssh\bin\monkeymux" -Recurse -Filter monkeymux.exe |
+     Get-AuthenticodeSignature | Format-List Path, Status, SignerCertificate, TimeStamperCertificate
+   ```
+
 ## Windows antivirus false positives
 
-The Windows helpers are not Authenticode-signed, so Microsoft Defender can
-flag a new build with a machine-learning verdict such as
+Local builds and any build made before [signing](#windows-helper-signing) is
+enabled have no Authenticode signature, and a signature lowers the risk without
+removing it. Microsoft Defender can flag a new build with a machine-learning
+verdict such as
 `Trojan:Win32/Bearfoos.B!ml`. The verdict can arrive seconds after the helper
 starts, so a clean upload or scan does not rule it out. 0.1.334 was installed
 and running before Defender quarantined it and stopped its workspace server.
@@ -194,13 +280,16 @@ Windows blocked or removed the helper.
    with `Get-MpThreatDetection`.
 2. Build the same commit with `scripts/build_monkeymux_assets.sh` on Linux or
    macOS, unpack the Windows payload, and scan it on Windows with
-   `MpCmdRun.exe -Scan -ScanType 3 -File <path> -DisableRemediation`. If the
+   `MpCmdRun.exe -Scan -ScanType 3 -File <path> -DisableRemediation`. A local
+   build is unsigned, so its SHA-256 differs from a signed release. If the
    clean build is not flagged, treat the original file as suspect and stop here.
    A match shows that our own build triggers the verdict, not that the original
    file was intact. For that, compare the clean build's SHA-256 with a digest
    taken from the file itself, such as the installer's check just before the
-   detection (`upload_complete` in the diagnostics log). The folder name only
-   records the expected digest. Without such a digest, leave the question open.
+   detection (`upload_complete` in the diagnostics log). The folder name only records the
+   expected digest. Without such a digest, leave the question open. If the
+   original file is signed and you still have it, `Get-AuthenticodeSignature`
+   reporting `Valid` with our publisher shows that it is intact.
 3. Report the false positive to
    [Microsoft](https://www.microsoft.com/wdsi/filesubmission).
 4. Bump `monkeyMuxVersion`. The verdict covers the exact file, so the new build

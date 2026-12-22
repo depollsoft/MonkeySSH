@@ -428,9 +428,28 @@ jobs:
             await upsertStatusComment({github, owner, repo, issueNumber, comments, body,
               requestKey: request.requestKey});
 
+  sign-windows:
+    name: Sign Windows Helpers
+    needs: validate-pr
+    if: vars.MONKEYMUX_WINDOWS_SIGNING == 'true' && needs.validate-pr.result == 'success'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/sign-windows-monkeymux.yml
+    with:
+      source-ref: ${{ needs.validate-pr.outputs.deploy-sha }}
+      pr-number: ${{ inputs.pr-number }}
+
   deploy:
     name: Deploy to TestFlight & Play Internal
-    needs: [validate-pr, finalize-version, resolve-preview-artifacts]
+    needs: [validate-pr, finalize-version, resolve-preview-artifacts, sign-windows]
+    if: >-
+      !cancelled() &&
+      (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') &&
+      needs.validate-pr.result == 'success' && needs.finalize-version.result == 'success' &&
+      needs.resolve-preview-artifacts.result == 'success'
     permissions:
       actions: read
       contents: read
@@ -447,6 +466,7 @@ jobs:
       enable-diagnostics: true
       flavor: private
       source-ref: ${{ needs.validate-pr.outputs.deploy-sha }}
+      signed-windows-artifact-name: ${{ needs.sign-windows.result == 'success' && 'monkeymux-windows-signed' || '' }}
       deploy-ios-to: testflight
       deploy-android-to: internal
       android-runner: ubicloud-standard-8
@@ -474,6 +494,8 @@ jobs:
   verify-pr-source:
     name: Verify PR source ref
     needs: [validate-pr, deploy]
+    # A skipped sign-windows would fail the implicit success() check.
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

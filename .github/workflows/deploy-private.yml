@@ -26,6 +26,8 @@ on:
       - 'scripts/verify_monkeymux_assets.py'
       - 'scripts/android_signing.sh'
       - 'scripts/sign_monkeymux_assets.py'
+      - 'scripts/windows_monkeymux_signing.py'
+      - 'scripts/verify_windows_signatures.ps1'
       - 'scripts/cache_sqlite3_native_assets.sh'
       - 'scripts/fetch_pr_commits.py'
       - 'scripts/version_codename.py'
@@ -39,6 +41,7 @@ on:
       - '.github/workflows/build-deploy.yml'
       - '.github/workflows/deploy-private.yml'
       - '.github/workflows/monkeymux-release-assets.yml'
+      - '.github/workflows/sign-windows-monkeymux.yml'
       - '.github/workflows/firebase-distribution.yml'
       - '.github/workflows/preview.yml'
       - '.github/workflows/preview-ios.yml'
@@ -103,6 +106,12 @@ jobs:
             core.setOutput('pr-title', pull?.title ?? '');
 
   monkeymux-assets:
+    # id-token reaches only the Windows signing job.
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      id-token: write
     uses: ./.github/workflows/monkeymux-release-assets.yml
     secrets:
       MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
