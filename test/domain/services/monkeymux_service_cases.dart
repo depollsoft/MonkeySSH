@@ -649,6 +649,23 @@ exit 17
         expect(window!.foregroundAgentTool, AgentLaunchTool.cursorAgent);
       });
 
+      test('renames native windows that kept the old Claude label', () {
+        TmuxWindow? parse(String providerId) =>
+            parseMonkeyMuxWindowSnapshotForTesting({
+              'id': '@7',
+              'index': 6,
+              'name': 'Claude Agent · Work',
+              'paneTitle': 'Claude Agent',
+              'nativeAcpBridgeId': '0123456789abcdef0123456789abcdef',
+              'nativeAcpProviderId': providerId,
+            });
+
+        final window = parse('builtin:claude-agent-acp')!;
+        expect(window.name, 'Claude Code · Work');
+        expect(window.paneTitle, 'Claude Code');
+        expect(parse('custom:mine')!.name, 'Claude Agent · Work');
+      });
+
       test('maps server-owned native ACP identity onto real windows', () {
         final window = parseMonkeyMuxWindowSnapshotForTesting({
           'id': '@7',

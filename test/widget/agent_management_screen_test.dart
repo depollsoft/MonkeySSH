@@ -961,7 +961,7 @@ void main() {
     );
     // The section already says ACP, so the preview drops the suffix.
     expect(
-      find.descendant(of: acpToggle, matching: find.text('Claude Agent')),
+      find.descendant(of: acpToggle, matching: find.text('Claude Code')),
       findsOneWidget,
     );
     expect(
@@ -969,7 +969,7 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.bySemanticsLabel('1 ACP adapter not installed: Claude Agent'),
+      find.bySemanticsLabel('1 ACP adapter not installed: Claude Code'),
       findsOneWidget,
     );
     expect(toggleExpanded(cliToggle), isFalse);
@@ -1758,7 +1758,7 @@ void main() {
         await pumpFrames(tester);
 
         expect(find.byType(AlertDialog), findsOneWidget);
-        expect(find.text('Claude Agent ACP failed'), findsOneWidget);
+        expect(find.text('Claude Code ACP failed'), findsOneWidget);
         expect(
           find.textContaining('Could not check this agent.'),
           findsOneWidget,

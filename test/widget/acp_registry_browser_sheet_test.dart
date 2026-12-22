@@ -170,7 +170,7 @@ void main() {
 
       expect(find.text('acp registry'), findsOneWidget);
       expect(find.text('fast-agent'), findsOneWidget);
-      expect(find.text('Claude Agent'), findsAtLeastNWidgets(1));
+      expect(find.text('Claude Code'), findsAtLeastNWidgets(1));
       expect(find.text('uvx'), findsOneWidget);
       expect(find.text('npx'), findsOneWidget);
       expect(find.text('Binary'), findsOneWidget);

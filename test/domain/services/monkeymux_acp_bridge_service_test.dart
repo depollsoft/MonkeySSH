@@ -1463,7 +1463,7 @@ void main() {
         ),
         (
           providerId: 'builtin:claude-agent-acp',
-          label: 'Claude Agent',
+          label: 'Claude Code',
           argv: [
             'npx',
             '--yes',
@@ -2621,6 +2621,8 @@ touch "$HOME/installed"
                   },
                   {
                     ..._metadata(id: 'abcdef0123456789abcdef0123456789'),
+                    'providerId': 'builtin:claude-agent-acp',
+                    'provider': 'Claude Agent',
                     'sessionTitle': '   ',
                   },
                   {
@@ -2643,6 +2645,8 @@ touch "$HOME/installed"
     expect(bridges[0].reportsSession('session-1'), isTrue);
     expect(bridges[0].reportsSession('unrelated'), isFalse);
     expect(bridges[1].sessionTitle, isNull);
+    // A bridge started by an earlier app version keeps its old label.
+    expect(bridges[1].provider, 'Claude Code');
     expect(bridges[2].sessionTitle, emojiTitle);
   });
 

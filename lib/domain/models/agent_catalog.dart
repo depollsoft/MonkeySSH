@@ -11,7 +11,7 @@ abstract final class AcpBuiltinProviderIds {
   /// GitHub Copilot CLI.
   static const copilotCli = '${kAgentBuiltinAcpProviderIdPrefix}copilot-cli';
 
-  /// Claude Agent SDK ACP adapter.
+  /// Claude Code ACP adapter.
   static const claudeAgent =
       '${kAgentBuiltinAcpProviderIdPrefix}claude-agent-acp';
 
@@ -256,7 +256,7 @@ final class AgentIdentitySpec {
     required this.acpCandidateExecutableNames,
     required this.titleAliases,
     required this.stateDirectorySubpaths,
-    this.acpLabel,
+    this.legacyLabels = const <String>[],
     this.launchArguments = const <String>[],
     this.acpAdapterCommandNames = const <String>[],
     this.binaryNamePattern,
@@ -291,8 +291,9 @@ final class AgentIdentitySpec {
   /// Push notification display label (must match iOS NotificationServiceExtension).
   final String pushLabel;
 
-  /// Optional ACP provider picker label override (e.g. `'Claude Agent'`).
-  final String? acpLabel;
+  /// Display labels earlier app versions used for this agent (e.g.
+  /// `'Claude Agent'`), which hosts may still report. Never shown.
+  final List<String> legacyLabels;
 
   /// Coarse snake_case telemetry category for built-in ACP sessions.
   final String acpTelemetryCategory;
@@ -358,9 +359,6 @@ final class AgentIdentitySpec {
   /// Whether this tool is deprecated and hidden from new-setup pickers unless
   /// already installed or selected.
   bool get isDeprecated => deprecatedReplacement != null;
-
-  /// Display label used for this agent's built-in ACP provider.
-  String get effectiveAcpLabel => acpLabel ?? label;
 
   /// Whether this tool requires host executable resolution before rendering
   /// launch or resume commands (multiple candidate command names, a preferred
@@ -726,7 +724,7 @@ final _claudeDescriptor = AgentDescriptor(
     acpProviderId: AcpBuiltinProviderIds.claudeAgent,
     label: 'Claude Code',
     pushLabel: 'Claude Code',
-    acpLabel: 'Claude Agent',
+    legacyLabels: ['Claude Agent'],
     acpTelemetryCategory: 'claude_agent',
     commandName: 'claude',
     candidateCommandNames: ['claude', 'claude-code'],
@@ -1178,7 +1176,8 @@ final Map<String, AgentDescriptor> _descriptorsByAcpProviderId =
 final Map<String, AgentDescriptor> _descriptorsByLabel = Map.unmodifiable({
   for (final descriptor in agentCatalog) ...{
     descriptor.identity.label: descriptor,
-    ?descriptor.identity.acpLabel: descriptor,
+    for (final legacyLabel in descriptor.identity.legacyLabels)
+      legacyLabel: descriptor,
   },
 });
 
@@ -1251,11 +1250,27 @@ AgentDescriptor? agentDescriptorForAcpProviderId(String? providerId) {
   return _descriptorsByAcpProviderId[normalized];
 }
 
-/// Resolves an [AgentDescriptor] from its display label (or ACP label).
+/// Resolves an [AgentDescriptor] from its current or legacy display label.
 AgentDescriptor? agentDescriptorForLabel(String? label) {
   final normalized = label?.trim();
   if (normalized == null || normalized.isEmpty) return null;
   return _descriptorsByLabel[normalized];
+}
+
+/// Replaces a legacy label of the built-in agent [acpProviderId] in [value]
+/// with its current one, keeping any launch profile suffix (` · Work`).
+///
+/// Bridges and windows started by an earlier app version keep the label they
+/// were created with. Values of custom providers are returned unchanged.
+String currentAgentLabel(String value, {required String? acpProviderId}) {
+  final identity = agentDescriptorForAcpProviderId(acpProviderId)?.identity;
+  if (identity == null) return value;
+  for (final legacyLabel in identity.legacyLabels) {
+    if (value == legacyLabel || value.startsWith('$legacyLabel · ')) {
+      return '${identity.label}${value.substring(legacyLabel.length)}';
+    }
+  }
+  return value;
 }
 
 final _grokExecutableSuffixPattern = RegExp(r'\.(?:exe|cmd|bat)$');

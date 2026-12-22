@@ -319,7 +319,7 @@ AgentRuntimeDefinition _sharedAcpRuntime(AgentLaunchTool tool) {
   final cli = _cliRuntimeByTool[tool]!;
   return AgentRuntimeDefinition(
     id: 'acp:${identity.usageId}',
-    label: '${identity.effectiveAcpLabel} ACP',
+    label: '${identity.label} ACP',
     kind: AgentRuntimeKind.acpAdapter,
     tool: tool,
     executableNames: cli.executableNames,
@@ -346,7 +346,7 @@ AgentRuntimeDefinition _standaloneAcpRuntime(
   final identity = agentDescriptorFor(tool).identity;
   return AgentRuntimeDefinition(
     id: 'acp:${identity.usageId}',
-    label: '${identity.effectiveAcpLabel} ACP',
+    label: '${identity.label} ACP',
     kind: AgentRuntimeKind.acpAdapter,
     tool: tool,
     executableNames: identity.acpCandidateExecutableNames,

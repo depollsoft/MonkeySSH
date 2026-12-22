@@ -96,7 +96,7 @@ void registerTmuxToolPickerSheetTests() {
         tester,
       ) async {
         await tester.pumpWidget(
-          _wrap(const AgentToolIcon(toolName: 'Claude Agent')),
+          _wrap(const AgentToolIcon(toolName: 'Claude Code')),
         );
 
         expect(find.byType(SvgPicture), findsOneWidget);

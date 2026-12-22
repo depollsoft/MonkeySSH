@@ -20219,7 +20219,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 )
                 ..reconnectSessionState = fakeAcpSession(
                   key: replacementKey,
-                  providerLabel: 'Claude Agent',
+                  providerLabel: 'Claude Code',
                 );
           addTearDown(acpManager.dispose);
 
@@ -20228,7 +20228,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             TmuxWindow(
               index: 2,
               id: '@3',
-              name: 'Claude Agent',
+              name: 'Claude Code',
               isActive: false,
               currentPath: '/home/dev/project',
               nativeAcpBridgeId: staleBridgeId,
@@ -20450,7 +20450,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                     providerId: failedKey.providerId,
                     sessionId: failedKey.acpSessionId,
                     cwd: '/home/dev/project',
-                    provider: 'Claude Agent',
+                    provider: 'Claude Code',
                     commandHash: 'hash',
                     state: MonkeyMuxAcpProviderState.running,
                     clientCount: 0,
@@ -20475,7 +20475,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             TmuxWindow(
               index: 2,
               id: '@3',
-              name: 'Claude Agent',
+              name: 'Claude Code',
               isActive: false,
               nativeAcpBridgeId: '0123456789abcdef0123456789abcdef',
               nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
@@ -20568,7 +20568,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             TmuxWindow(
               index: 2,
               id: '@3',
-              name: 'Claude Agent',
+              name: 'Claude Code',
               isActive: false,
               nativeAcpBridgeId: '0123456789abcdef0123456789abcdef',
               nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,

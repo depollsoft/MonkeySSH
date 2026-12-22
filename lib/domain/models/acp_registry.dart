@@ -2,6 +2,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
 import 'acp_provider.dart';
+import 'agent_catalog.dart';
 
 /// Default HTTPS endpoint for the Official ACP Registry catalog.
 final Uri defaultAcpRegistryUri = Uri.https(
@@ -583,7 +584,10 @@ final class AcpRegistryAgent {
     }
     final id = validateAcpRegistryId(rawId);
 
-    final name = _expectSafeNonEmptyString(map['name'], fieldName: 'name');
+    // The registry lists Claude Code as "Claude Agent".
+    final name = _currentRegistryLabel(
+      _expectSafeNonEmptyString(map['name'], fieldName: 'name'),
+    );
 
     final rawVersion = map['version'];
     if (rawVersion is! String) {
@@ -936,6 +940,10 @@ final class AcpRegistryCatalog {
       'skippedCount: $skippedAgentCount)';
 }
 
+/// The app's own name for a built-in agent listed as [label].
+String _currentRegistryLabel(String label) =>
+    agentDescriptorForLabel(label)?.identity.label ?? label.trim();
+
 /// Returns whether [agent] is already represented in [existingProviders].
 bool isAcpRegistryAgentConfigured(
   AcpRegistryAgent agent,
@@ -943,7 +951,7 @@ bool isAcpRegistryAgentConfigured(
 ) {
   final expectedRegistryId = suggestAcpRegistryCustomProviderId(agent.id);
   final normalizedId = agent.id.toLowerCase();
-  final normalizedName = agent.name.trim().toLowerCase();
+  final normalizedName = _currentRegistryLabel(agent.name).toLowerCase();
   final installMarker = '/$acpRegistryBinaryInstallRoot/${agent.id}/';
 
   AcpLaunchCommand? npxCommand;
@@ -966,7 +974,7 @@ bool isAcpRegistryAgentConfigured(
     if (providerId == expectedRegistryId || providerId == normalizedId) {
       return true;
     }
-    if (provider.label.trim().toLowerCase() == normalizedName) {
+    if (_currentRegistryLabel(provider.label).toLowerCase() == normalizedName) {
       return true;
     }
     if (npxCommand != null && provider.launchCommand == npxCommand) {

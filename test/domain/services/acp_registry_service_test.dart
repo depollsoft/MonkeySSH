@@ -552,6 +552,7 @@ void main() {
     test('searches across name, id, description, and authors and detects configured agents', () {
       final catalog = AcpRegistryCatalog.fromJson(_sampleRegistryJson());
       expect(catalog.search('anthropic').map((a) => a.id), ['claude-acp']);
+      expect(catalog.search('claude').single.name, 'Claude Code');
       expect(catalog.search('pair programmer').map((a) => a.id), [
         'github-copilot-cli',
       ]);

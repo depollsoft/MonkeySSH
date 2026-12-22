@@ -122,7 +122,7 @@ void registerDomainModelsAgentCatalogTests() {
         final provider = builtinProvidersById[acpProviderId];
         expect(provider, isNotNull, reason: 'missing provider $acpProviderId');
         expect(provider!.tool, identity.tool);
-        expect(provider.label, identity.effectiveAcpLabel);
+        expect(provider.label, identity.label);
         final arguments = (entry['acpArguments']! as List<Object?>)
             .cast<String>();
         expect(provider.launchCommand.arguments, arguments, reason: wireId);
@@ -176,6 +176,26 @@ void registerDomainModelsAgentCatalogTests() {
           reason: 'missing push vector for ${descriptor.identity.wireId}',
         );
       }
+    });
+
+    test('names Claude Code the same everywhere', () {
+      final claude = agentDescriptorFor(AgentLaunchTool.claudeCode).identity;
+      expect(acpClaudeAgentProvider.label, 'Claude Code');
+      expect(claude.label, 'Claude Code');
+      expect(agentDescriptorForLabel('Claude Agent')?.identity, same(claude));
+
+      String current(String value, [String? providerId]) => currentAgentLabel(
+        value,
+        acpProviderId: providerId ?? claude.acpProviderId,
+      );
+      expect(current('Claude Agent'), 'Claude Code');
+      expect(current('Claude Agent · Work'), 'Claude Code · Work');
+      expect(current('Claude Agents'), 'Claude Agents');
+      expect(current('Claude Agent', 'custom:mine'), 'Claude Agent');
+      expect(
+        currentAgentLabel('Claude Agent', acpProviderId: null),
+        'Claude Agent',
+      );
     });
 
     test('keeps Cursor bare agent alias ACP-only and rejects Gemini', () {
