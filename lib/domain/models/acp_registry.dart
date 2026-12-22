@@ -940,9 +940,20 @@ final class AcpRegistryCatalog {
       'skippedCount: $skippedAgentCount)';
 }
 
-/// The app's own name for a built-in agent listed as [label].
-String _currentRegistryLabel(String label) =>
-    agentDescriptorForLabel(label)?.identity.label ?? label.trim();
+/// The app's own name for a built-in agent listed as [label], ignoring case.
+String _currentRegistryLabel(String label) {
+  final trimmed = label.trim();
+  final normalized = trimmed.toLowerCase();
+  for (final AgentDescriptor(:identity) in agentCatalog) {
+    if (identity.label.toLowerCase() == normalized ||
+        identity.legacyLabels.any(
+          (legacyLabel) => legacyLabel.toLowerCase() == normalized,
+        )) {
+      return identity.label;
+    }
+  }
+  return trimmed;
+}
 
 /// Returns whether [agent] is already represented in [existingProviders].
 bool isAcpRegistryAgentConfigured(
