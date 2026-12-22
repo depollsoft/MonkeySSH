@@ -260,6 +260,40 @@ Never log secrets or user content. Do not log hostnames, usernames, passwords, p
 
 For tmux control-mode logging, log the control marker category (for example `subscription_changed` or `window_add`) and counts/timing only. Do not log the full control-mode line because it can include pane titles, window names, paths, and command output.
 
+## Battery use
+
+An agent works for minutes at a time while the phone lies on a desk, so nothing
+may run at full speed just because something is in progress.
+`UserEngagementMonitor` (`lib/domain/services/user_engagement.dart`) says how
+closely the user follows the app: `interacting` (touched in the last 3 to 6
+seconds), `watching`, `idle` (untouched for over a minute) or `away` (off
+screen). Work that nobody asked for follows it:
+
+- Poll with `EngagementTimer`, not `Timer.periodic`. It slows down with the
+  user, stops off screen unless given an `away` interval, catches up on the
+  first touch, and ticks at moments shared with other timers, so that one radio
+  wakeup serves them all.
+- Motion that lasts as long as some work does (progress, spinners, cursors,
+  running-time labels) follows `AmbientClock`, which costs two frames a second
+  however many widgets use it. Use `AmbientProgressBar`, `CursorBlock` or, for
+  other motion, `AmbientStepBuilder`. `CircularProgressIndicator` and an
+  indeterminate `LinearProgressIndicator` draw every frame, up to 120 a second
+  while the user interacts; keep them for waits of a few seconds.
+  `PacedWidgetsBinding` limits such endless animations to about 30 frames a
+  second while the user only watches and 10 when idle.
+- MonkeyMux batches output for a client that nobody touches (`output-pace-v1`:
+  `paceMs` in `client_visibility` and `acp_stream_pace`; `attach_pace.go`,
+  `paced_screen.go`, `acp_stream_pace.go`). Terminal queries, bells,
+  notifications, replies and permission requests are never held back. New
+  output that a user or program waits for must keep skipping the wait.
+- Text typed on the system keyboard does not reach the monitor by itself: a
+  text field that needs live output calls `recordInteraction()`.
+- On Android a backgrounded connection holds a wake lock only while a transfer
+  moves and for the connection check every few minutes. Never hold one for as
+  long as a connection lasts.
+
+Tests stay at `interacting` unless they start the monitor or set its `level`.
+
 ## Firebase telemetry
 
 Firebase Analytics and Crashlytics are opt-in and gated by the `FLUTTY_FIREBASE_ENABLED` compile flag. Native Firebase config files are not committed; CI injects the flavor-specific files from secrets.
