@@ -84,11 +84,12 @@ func compatibleClaudeCLI() string {
 	}
 	// A failed npm postinstall can leave an executable placeholder next
 	// to a current package.json. Verify unversioned launchers directly.
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return ""
+	// EvalSymlinks fails through a Windows junction, which fnm puts in front
+	// of every Node install; a broken link still fails the --version run.
+	version := ""
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		version = extractAgentVersionFromPath("claude", resolved)
 	}
-	version := extractAgentVersionFromPath("claude", resolved)
 	if version == "" {
 		version, _ = runAgentVersionProbeCommand("claude", path, "")
 	}
