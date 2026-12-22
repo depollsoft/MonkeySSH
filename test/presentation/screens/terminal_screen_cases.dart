@@ -266,6 +266,30 @@ class _HeldLookupAcpSessionManager extends FakeAcpSessionManager {
     return remoteBridges;
   }
 
+  /// Windows turned into chats, which stay loading.
+  final promotions = <String>[];
+
+  @override
+  Future<AcpSessionLaunchResult> promoteTerminalWindowToSession({
+    required int hostId,
+    required String windowId,
+    required String providerId,
+    required String cwd,
+    int? connectionId,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    AcpSessionWorkspaceOptions? workspace,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) {
+    promotions.add(windowId);
+    return Completer<AcpSessionLaunchResult>().future;
+  }
+
   @override
   Future<AcpSessionLaunchResult> resumeProviderSession({
     required int hostId,
@@ -21478,6 +21502,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           WidgetTester tester, {
           bool appShortcuts = false,
           bool savedChats = false,
+          bool agentInLogs = false,
         }) async {
           await tester.binding.setSurfaceSize(const Size(1100, 800));
           addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -21513,10 +21538,22 @@ void registerTerminalScreenTests({required int partIndex}) {
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'work';
           tmux = _MockTmuxService();
-          mux = _MockMonkeyMuxService();
+          mux = _MockMonkeyMuxService()
+            ..supportsWindowPromoteDemoteValue = agentInLogs;
           final windows = [
             const TmuxWindow(index: 0, id: '@0', name: 'build', isActive: true),
-            const TmuxWindow(index: 1, id: '@1', name: 'logs', isActive: false),
+            TmuxWindow(
+              index: 1,
+              id: '@1',
+              name: 'logs',
+              isActive: false,
+              currentCommand: agentInLogs ? 'copilot' : null,
+              agentTool: agentInLogs ? AgentLaunchTool.copilotCli : null,
+              activeAgentSessionId: agentInLogs ? 'in-terminal' : null,
+              activeAgentSessionConfidence: agentInLogs
+                  ? AgentSessionConfidence.high
+                  : null,
+            ),
             for (final (index, key) in [slow, other, live].indexed)
               TmuxWindow(
                 index: index + 2,
@@ -22013,46 +22050,114 @@ void registerTerminalScreenTests({required int partIndex}) {
           }, variant: TargetPlatformVariant.only(TargetPlatform.android));
         }
 
-        testWidgets('a sign-in failure asks nothing once left', (tester) async {
-          await open(tester);
-          final chat = fakeAcpKey(
-            hostId: host.id,
-            bridgeId: 'd' * 32,
-            acpSessionId: 'signed-out',
-          );
-          final setup = Completer<void>();
-          manager
-            ..startSetupState = fakeAcpSession(key: chat)
-            ..startSetupGate = setup
-            ..startNewSessionResult = AcpSessionLaunchFailed(
-              chat,
-              const AcpSessionError(
-                kind: AcpSessionErrorKind.authenticationRequired,
-                message: 'Sign in first.',
+        for (final leaves in [false, true]) {
+          testWidgets('turning a terminal into a chat '
+              '${leaves ? 'stays off screen once left' : 'takes the screen'}', (
+            tester,
+          ) async {
+            await open(tester, agentInLogs: true);
+            await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+            await settle(tester);
+            final probe = Completer<TerminalClientCommandResult>();
+            when(
+              () => mux.runClientCommand(
+                session,
+                'work',
+                any(),
+                priority: any(named: 'priority'),
               ),
-              terminalAuthentication: AcpTerminalAuthLaunch.forMethod(
-                hostId: host.id,
-                providerId: chat.providerId,
-                providerLabel: 'Copilot CLI',
-                method: const AcpAuthMethod(
-                  id: 'login',
-                  name: 'Log in',
-                  type: AcpAuthMethod.terminalType,
-                ),
-                launchArgv: const ['/usr/local/bin/copilot', '--acp'],
-                workingDirectory: '/work',
+            ).thenAnswer((_) => probe.future);
+            invalidateAcpRemoteExecutables(session);
+            await tester.longPress(row(1));
+            await settle(tester);
+            await tester.tap(find.text('Open in Native Chat'));
+            await settle(tester);
+            if (leaves) {
+              await tester.tap(row(4));
+              await settle(tester);
+              expect(shownBridge(tester), live.bridgeId);
+            }
+
+            probe.complete(
+              const TerminalClientCommandResult(
+                output: 'copilot\u001f/usr/local/bin/copilot\n',
+                exitCode: 0,
               ),
             );
-          await pickNewWindow(tester, nativeChat: true);
-          expect(shownBridge(tester), chat.bridgeId);
-          await tester.tap(row(1));
-          await settle(tester);
+            await settle(tester);
+            expect(manager.promotions, ['@1']);
+            expect(starting, leaves ? findsNothing : findsOneWidget);
+            expect(shownBridge(tester), leaves ? live.bridgeId : null);
+          }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+        }
 
-          setup.complete();
-          await settle(tester);
-          expect(find.byType(AcpSignInTerminalScreen), findsNothing);
-          expect(terminal, findsOneWidget);
-        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+        for (final toSibling in [false, true]) {
+          testWidgets('a sign-in failure asks nothing once left'
+              '${toSibling ? ' for a chat of the same agent' : ''}', (
+            tester,
+          ) async {
+            await open(tester);
+            final chat = fakeAcpKey(
+              hostId: host.id,
+              bridgeId: 'd' * 32,
+              acpSessionId: 'signed-out',
+            );
+            final setup = Completer<void>();
+            manager
+              ..startSetupState = fakeAcpSession(key: chat)
+              ..startSetupGate = setup
+              ..startNewSessionResult = AcpSessionLaunchFailed(
+                chat,
+                const AcpSessionError(
+                  kind: AcpSessionErrorKind.authenticationRequired,
+                  message: 'Sign in first.',
+                ),
+                terminalAuthentication: AcpTerminalAuthLaunch.forMethod(
+                  hostId: host.id,
+                  providerId: chat.providerId,
+                  providerLabel: 'Copilot CLI',
+                  method: const AcpAuthMethod(
+                    id: 'login',
+                    name: 'Log in',
+                    type: AcpAuthMethod.terminalType,
+                  ),
+                  launchArgv: const ['/usr/local/bin/copilot', '--acp'],
+                  workingDirectory: '/work',
+                ),
+              );
+            await pickNewWindow(tester, nativeChat: true);
+            expect(shownBridge(tester), chat.bridgeId);
+            final sibling = fakeAcpKey(
+              hostId: host.id,
+              bridgeId: chat.bridgeId,
+              acpSessionId: 'sibling',
+            );
+            if (toSibling) {
+              manager.emit(
+                AcpSessionManagerState(
+                  sessions: [
+                    ...manager.state.sessions,
+                    fakeAcpSession(key: sibling),
+                  ],
+                ),
+              );
+              tester
+                  .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                  .onSessionChanged!(sibling);
+            } else {
+              await tester.tap(row(1));
+            }
+            await settle(tester);
+
+            setup.complete();
+            await settle(tester);
+            expect(find.byType(AcpSignInTerminalScreen), findsNothing);
+            expect(
+              session.activeNativeAcpSessionKey,
+              toSibling ? sibling : isNull,
+            );
+          }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+        }
 
         testWidgets('a chat that cannot start asks nothing once left', (
           tester,

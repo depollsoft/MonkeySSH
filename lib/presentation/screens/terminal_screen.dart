@@ -11192,8 +11192,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) return false;
     final launch = _nativeAcpLaunchState;
     if (published != null) {
-      return launch == null &&
-          _activeNativeAcpSessionKey?.bridgeId == published.bridgeId;
+      return launch == null && _activeNativeAcpSessionKey == published;
     }
     if (navigationGeneration == _nativeAcpNavigationGeneration) return true;
     return launch != null &&
@@ -13061,32 +13060,37 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
 
     final requestedGeneration = _nativeAcpNavigationGeneration;
+    bool stillHere() => _isOnNativeAcpLaunch(null, requestedGeneration);
     final adapterLaunch = await _resolveNativeAdapterLaunch(
       session,
       providerId,
-      userIsHere: () => _isOnNativeAcpLaunch(null, requestedGeneration),
+      userIsHere: stillHere,
     );
     if (!mounted || adapterLaunch == null || adapterLaunch.terminal) {
       return;
     }
 
     final launchGeneration = ++_nativeAcpLaunchGeneration;
-    final navigationGeneration = _beginNativeAcpNavigation(session);
-    final launchLabel =
-        _nativeProfileDisplayLabel(providerId, adapterLaunch.profile) ??
-        tool.label;
-    _beginNativeAcpLaunch(
-      session,
-      _NativeAcpLaunchState(
-        generation: launchGeneration,
-        navigationGeneration: navigationGeneration,
-        providerId: providerId,
-        providerLabel: launchLabel,
-        phase: _NativeAcpLaunchPhase.startingSession,
-        resuming: true,
-        startedAt: DateTime.now(),
-      ),
-    );
+    var navigationGeneration = requestedGeneration;
+    // A user who moved on while the host was probed stays there, and the
+    // window turns into a chat in the background.
+    if (stillHere()) {
+      navigationGeneration = _beginNativeAcpNavigation(session);
+      _beginNativeAcpLaunch(
+        session,
+        _NativeAcpLaunchState(
+          generation: launchGeneration,
+          navigationGeneration: navigationGeneration,
+          providerId: providerId,
+          providerLabel:
+              _nativeProfileDisplayLabel(providerId, adapterLaunch.profile) ??
+              tool.label,
+          phase: _NativeAcpLaunchPhase.startingSession,
+          resuming: true,
+          startedAt: DateTime.now(),
+        ),
+      );
+    }
     AcpSessionKey? publishedKey;
     bool userIsHere() => _isOnNativeAcpLaunch(
       launchGeneration,
@@ -13207,7 +13211,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _showNativeAcpLaunchBlocked(providerLabel);
       }
     } finally {
-      _nativeAcpPendingNavigationGenerations.remove(navigationGeneration);
+      // One that never took the screen has no move of its own to end.
+      if (navigationGeneration != requestedGeneration) {
+        _nativeAcpPendingNavigationGenerations.remove(navigationGeneration);
+      }
       _finishNativeAcpLaunch(session, launchGeneration);
       await _retryPendingNativeAcpCloseRecovery();
     }
