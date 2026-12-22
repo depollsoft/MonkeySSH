@@ -246,12 +246,49 @@ class _HeldLookupAcpSessionManager extends FakeAcpSessionManager {
 
   final lookups = <Completer<void>>[];
 
+  /// Saved chats being resumed, each held until the test ends it.
+  final resumes =
+      <
+        ({
+          String sessionId,
+          ValueChanged<AcpSessionKey>? publish,
+          Completer<AcpSessionLaunchResult> outcome,
+        })
+      >[];
+
   @override
   Future<List<MonkeyMuxAcpBridgeMetadata>> listRemoteBridges(int hostId) async {
     final lookup = Completer<void>();
     lookups.add(lookup);
     await lookup.future;
     return remoteBridges;
+  }
+
+  @override
+  Future<AcpSessionLaunchResult> resumeProviderSession({
+    required int hostId,
+    required String providerId,
+    required String acpSessionId,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    List<AcpSessionKey> replace = const <AcpSessionKey>[],
+    AcpSessionWorkspaceOptions? workspace,
+    bool unarchiveFirst = false,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
+  }) {
+    final outcome = Completer<AcpSessionLaunchResult>();
+    resumes.add((
+      sessionId: acpSessionId,
+      publish: onSessionPublished,
+      outcome: outcome,
+    ));
+    return outcome.future;
   }
 }
 
@@ -21414,14 +21451,18 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         // A chat that is loading animates until it is ready, so nothing
         // settles by itself here.
-        Future<void> settle(WidgetTester tester) async {
-          for (var i = 0; i < 12; i++) {
+        Future<void> settle(WidgetTester tester, {int frames = 12}) async {
+          for (var i = 0; i < frames; i++) {
             await tester.pump(const Duration(milliseconds: 50));
           }
         }
 
-        Finder row(int index) =>
-            find.byKey(ValueKey('tmux-sidebar-window-$index'));
+        // Its key depends on whether the docked list is expanded.
+        Finder row(int index) => find.byWidgetPredicate(
+          (widget) =>
+              widget.key == ValueKey('tmux-sidebar-window-$index') ||
+              widget.key == ValueKey('monkeymux-window-$index'),
+        );
 
         String? shownBridge(WidgetTester tester) => tester
             .widgetList<AgentChatScreen>(find.byType(AgentChatScreen))
@@ -21434,6 +21475,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         Future<void> open(
           WidgetTester tester, {
           bool appShortcuts = false,
+          bool savedChats = false,
         }) async {
           await tester.binding.setSurfaceSize(const Size(1100, 800));
           addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -21535,6 +21577,31 @@ void registerTerminalScreenTests({required int partIndex}) {
               extraFlags: any(named: 'extraFlags'),
             ),
           ).thenAnswer((_) async => null);
+          final discovery = _MockAgentSessionDiscoveryService();
+          when(
+            () => discovery.discoverSessionsStream(
+              session,
+              workingDirectory: any(named: 'workingDirectory'),
+              maxPerTool: any(named: 'maxPerTool'),
+              toolName: any(named: 'toolName'),
+              tools: any(named: 'tools'),
+            ),
+          ).thenAnswer((invocation) {
+            final toolName = invocation.namedArguments[#toolName] as String?;
+            return Stream.value(
+              DiscoveredSessionsResult(
+                sessions: const [
+                  ToolSessionInfo(
+                    toolName: 'Copilot CLI',
+                    sessionId: 'saved',
+                    workingDirectory: '/work',
+                    summary: 'Saved chat',
+                  ),
+                ],
+                attemptedTools: [?toolName],
+              ),
+            );
+          });
           final router = GoRouter(
             initialLocation: '/terminal',
             routes: [
@@ -21555,9 +21622,15 @@ void registerTerminalScreenTests({required int partIndex}) {
             acpSessionManager: manager,
             goRouter: router,
             appShortcuts: appShortcuts,
+            overrides: [
+              agentSessionDiscoveryServiceProvider.overrideWithValue(discovery),
+            ],
             // Free accounts attach no other chat in the background, so every
-            // lookup here belongs to a chat the test opened.
-            monetizationState: _freeMonetizationState,
+            // lookup belongs to a chat the test opened. They have no list of
+            // saved chats.
+            monetizationState: savedChats
+                ? _proMonetizationState
+                : _freeMonetizationState,
           );
           await settle(tester);
         }
@@ -21607,6 +21680,31 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           await settle(tester);
           await tester.tap(find.text('Native chat'));
+          await settle(tester);
+        }
+
+        Future<void> showSavedChats(WidgetTester tester) async {
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await settle(tester);
+          await tester.tap(find.text('AI Sessions'));
+          await settle(tester);
+        }
+
+        Future<void> pickSavedChat(WidgetTester tester) async {
+          for (final step in ['Copilot CLI', 'Saved chat', 'Native chat']) {
+            // The agent's own row is below any window named after it.
+            await tester.tap(find.text(step).last);
+            await settle(tester, frames: 6);
+          }
+        }
+
+        Future<void> press(
+          WidgetTester tester,
+          LogicalKeyboardKey digit,
+        ) async {
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+          await tester.sendKeyEvent(digit);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
           await settle(tester);
         }
 
@@ -21793,22 +21891,104 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         testWidgets('the keyboard keeps switching windows', (tester) async {
           await open(tester, appShortcuts: true);
-          Future<void> press(LogicalKeyboardKey digit) async {
-            await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
-            await tester.sendKeyEvent(digit);
-            await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
-            await settle(tester);
-          }
 
-          await press(LogicalKeyboardKey.digit2);
+          await press(tester, LogicalKeyboardKey.digit2);
           manager.lookups.single.complete();
           await settle(tester);
           expect(shownBridge(tester), slow.bridgeId);
 
-          await press(LogicalKeyboardKey.digit1);
+          await press(tester, LogicalKeyboardKey.digit1);
           verifySelected(1);
           expect(terminal, findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+        testWidgets('the keyboard goes back to a chat it opened', (
+          tester,
+        ) async {
+          await open(tester, appShortcuts: true, savedChats: true);
+          await showSavedChats(tester);
+          await press(tester, LogicalKeyboardKey.digit2);
+          expect(starting, findsOneWidget);
+          // Soon enough that the bar still waits for the first choice.
+          await pickSavedChat(tester);
+          expect(manager.resumes, hasLength(1));
+
+          await press(tester, LogicalKeyboardKey.digit2);
+          for (final lookup in manager.lookups) {
+            lookup.complete();
+          }
+          await settle(tester);
+          expect(shownBridge(tester), slow.bridgeId);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+        testWidgets('a saved chat is resumed once', (tester) async {
+          await open(tester, savedChats: true);
+          await showSavedChats(tester);
+          await pickSavedChat(tester);
+          expect(manager.resumes.single.sessionId, 'saved');
+          expect(starting, findsOneWidget);
+          await tester.tap(row(1));
+          await settle(tester);
+          expect(starting, findsNothing);
+
+          // Choosing it again goes back to the resume in progress.
+          await pickSavedChat(tester);
+          expect(manager.resumes, hasLength(1));
+          expect(starting, findsOneWidget);
+
+          final saved = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: 'e' * 32,
+            acpSessionId: 'saved',
+          );
+          manager
+            ..emit(
+              AcpSessionManagerState(
+                sessions: [
+                  ...manager.state.sessions,
+                  fakeAcpSession(key: saved),
+                ],
+              ),
+            )
+            ..resumes.single.publish!(saved);
+          await settle(tester);
+          expect(shownBridge(tester), saved.bridgeId);
+
+          // Its history is still loading, so it is not resumed again either.
+          await tester.tap(row(1));
+          await settle(tester);
+          expect(terminal, findsOneWidget);
+          await pickSavedChat(tester);
+          expect(manager.resumes, hasLength(1));
+          expect(shownBridge(tester), saved.bridgeId);
+
+          manager.resumes.single.outcome.complete(
+            AcpSessionLaunchStarted(saved),
+          );
+          await settle(tester);
+          expect(shownBridge(tester), saved.bridgeId);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('a chat that cannot start asks nothing once left', (
+          tester,
+        ) async {
+          await open(tester);
+          final gate = Completer<void>();
+          manager
+            ..startGates.add(gate)
+            ..startNewSessionResult = AcpSessionLaunchBlocked(
+              AcpConcurrencyRequiresChoice(blockingSessionKeys: [live.value]),
+            );
+          await pickNewWindow(tester, nativeChat: true);
+          await tester.tap(row(1));
+          await settle(tester);
+
+          gate.complete();
+          await settle(tester);
+          expect(find.text('one native chat on free'), findsNothing);
+          expect(find.textContaining('did not open'), findsOneWidget);
+          expect(terminal, findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
       });
     }
 

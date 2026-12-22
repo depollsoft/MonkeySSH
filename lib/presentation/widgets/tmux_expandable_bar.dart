@@ -536,8 +536,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _watchHostNotificationPrefs();
       unawaited(_loadRecentNativeWindowTitles());
     }
+    final opening = widget.openingNativeChat;
     if (oldWidget.activeNativeAcpSessionKey !=
-        widget.activeNativeAcpSessionKey) {
+            widget.activeNativeAcpSessionKey ||
+        (opening != null && opening != oldWidget.openingNativeChat)) {
       _dropPendingSelectionReplacedByNativeSession();
     }
     final sessionChanged =
@@ -1903,23 +1905,25 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   ({TmuxWindow? window, AcpSessionState? session})? get _activeKeyboardTarget =>
       _keyboardTargets.where(_isKeyboardTargetActive).firstOrNull;
 
-  /// A native session that now fills the viewport, opened from anywhere (a
-  /// row, the navigator, a notification), replaces a pending switch to a
-  /// server window other than its own. The pending window would otherwise
-  /// still count as active, and ⌘W would close it instead of the chat on
-  /// screen.
+  /// A native session that now fills the viewport, or is opening over it,
+  /// chosen anywhere (a row, the navigator, a notification), replaces a
+  /// pending switch to a server window other than its own. The pending window
+  /// would otherwise still count as active, and ⌘W would close it instead of
+  /// the chat on screen.
   void _dropPendingSelectionReplacedByNativeSession() {
-    final key = widget.activeNativeAcpSessionKey;
+    final chat = widget.activeNativeAcpSessionKey;
+    final opening = widget.openingNativeChat;
     final pending = _pendingSelectedWindowKey;
-    if (key == null || pending == null) {
+    if ((chat == null && opening == null) || pending == null) {
       return;
     }
+    final bridgeId = opening == null ? chat?.bridgeId : opening.bridgeId;
     final window = _windows
         ?.where((candidate) => candidate.stableKey == pending)
         .firstOrNull;
     if (window != null &&
         window.isNativeAcp &&
-        window.nativeAcpBridgeId == key.bridgeId) {
+        window.nativeAcpBridgeId == bridgeId) {
       // The local viewport confirms a native choice. No active-window
       // broadcast will follow it.
       _clearPendingSelectedWindow(notify: false);
