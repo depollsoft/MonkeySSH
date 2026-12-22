@@ -65,6 +65,8 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       interval: interval,
       untouched: const Duration(minutes: 1),
       onTick: () {
+        // A paste keeps waiting for the read that is still on its way.
+        if (_isPollingRemoteClipboard) return;
         final now = clock.now();
         final isCatchUp = now.difference(lastRead).abs() >= interval * 2;
         lastRead = now;

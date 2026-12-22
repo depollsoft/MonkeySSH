@@ -2541,15 +2541,22 @@ void registerTerminalScreenTests({required int partIndex}) {
         }
       }
 
-      for (final next in ['paste', 'leave', 'leave and return']) {
+      for (final next in [
+        'paste',
+        'leave',
+        'leave and return',
+        'leave during a slow read',
+      ]) {
         testWidgets(
           'what the host copied while nobody touched the app is there to $next',
           (tester) async {
             var hostClipboard = 'old';
             var clipboard = 'mine';
             Completer<void>? hold;
+            var reads = 0;
             when(() => sshClient.execute(any(that: contains('pbpaste'))))
                 .thenAnswer((_) async {
+                  reads++;
                   await hold?.future;
                   final channel = _MockShellChannel();
                   when(() => channel.stdout).thenAnswer(
@@ -2603,8 +2610,20 @@ void registerTerminalScreenTests({required int partIndex}) {
 
             hostClipboard = 'new';
             hold = Completer<void>();
+            if (next == 'leave during a slow read') {
+              // The read of the minute is still on its way.
+              final before = reads;
+              for (var i = 0; i < 60 && reads == before; i++) {
+                await tester.pump(const Duration(seconds: 1));
+              }
+              expect(reads, before + 1);
+              await tester.pump(const Duration(seconds: 3));
+            }
             // The first touch, or the start of leaving the app.
             level.value = UserEngagement.interacting;
+            if (next == 'leave during a slow read') {
+              await tester.pump(const Duration(milliseconds: 100));
+            }
             if (next == 'paste') {
               await tester.ensureVisible(findTooltip('Paste'));
               await tester.tap(findTooltip('Paste'));
