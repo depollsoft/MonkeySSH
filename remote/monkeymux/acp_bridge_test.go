@@ -252,6 +252,24 @@ func TestRequestAcpBridgeStopJudgesUnreachableBridgesByLifetime(t *testing.T) {
 
 // A lifetime file that cannot be checked proves nothing either way, so stop
 // retries for the window, then fails and leaves the socket and the file.
+// A bridge that is just stopping can still accept a connection and close it
+// unanswered.
+func TestRequestAcpBridgeStopTriesAgainAfterAHangup(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	for _, hangup := range []error{io.EOF, io.ErrUnexpectedEOF, syscall.EPIPE, syscall.ECONNRESET} {
+		asked := 0
+		_, running, err := requestAcpBridgeStopIfRunningWith(strings.Repeat("a", 32), func(id string) error {
+			if asked++; asked == 1 {
+				return fmt.Errorf("read: %w", hangup)
+			}
+			return requestAcpBridgeStopUnattached(id)
+		})
+		if err != nil || running || asked != 2 {
+			t.Errorf("stop after %v = running %v, %v, asked %d times; want it stopped at the second", hangup, running, err, asked)
+		}
+	}
+}
+
 func TestRequestAcpBridgeStopFailsWhenLifetimeCannotBeChecked(t *testing.T) {
 	runtimeRoot := shortUnixSocketDir(t)
 	t.Setenv("XDG_RUNTIME_DIR", runtimeRoot)

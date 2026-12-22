@@ -937,7 +937,7 @@ func requestAcpBridgeStopWithAck(id string) error {
 	}
 	answer, err := readAcpWireFrame(bufio.NewReader(conn))
 	if err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isAcpConnectionResetError(err) {
+		if isAcpHangup(err) {
 			return errAcpBridgeStopNoAck
 		}
 		return &acpStopProtocolError{err: err}
@@ -1077,6 +1077,12 @@ var (
 	acpStopUnattachedRetry = 100 * time.Millisecond
 )
 
+// isAcpHangup reports whether err is a bridge closing the connection before it
+// answered, as one that is stopping can.
+func isAcpHangup(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isAcpConnectionResetError(err)
+}
+
 func isAcpConnectionResetError(err error) bool {
 	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
 		return true
@@ -1097,9 +1103,9 @@ func isAcpConnectionResetError(err error) bool {
 // retrying for acpStopRetryWindow (it may be draining a full accept queue or
 // finishing its own shutdown) and then fails. A bridge without a lifetime
 // file, which predates them, counts as exited when its socket is missing or
-// kept refusing for the whole window. Transient failures, and a lifetime
-// file that cannot be checked, are retried in the same window; every other
-// failure is returned.
+// kept refusing for the whole window. Transient failures, a bridge that hangs
+// up because it is just stopping, and a lifetime file that cannot be checked
+// are retried in the same window; every other failure is returned.
 //
 // The socket is looked up in this process's runtime directory. A bridge
 // listening in another one (XDG_RUNTIME_DIR changed after it started) looks
@@ -1142,7 +1148,7 @@ func requestAcpBridgeStopIfRunningWith(id string, request func(string) error) (s
 				// Windows until a probe closes it, so retry like a held lock.
 				err = errAcpBridgeLivenessUnknown
 			}
-		} else if !isTransientAcpStatusError(err) {
+		} else if !isTransientAcpStatusError(err) && !isAcpHangup(err) {
 			return socket, false, err
 		}
 		if !time.Now().Before(deadline) {
@@ -1219,9 +1225,7 @@ func waitForAcpBridgeStop(ctx context.Context, socket string, id string) error {
 					// not confirmed exit yet; keep waiting until it releases.
 					refusedSince = time.Time{}
 				}
-			} else if errors.Is(err, io.EOF) ||
-				errors.Is(err, io.ErrUnexpectedEOF) ||
-				isAcpConnectionResetError(err) {
+			} else if isAcpHangup(err) {
 				// A stopping bridge can accept a connection and close or reset
 				// it before answering. That is stop in progress, not a
 				// failure: keep waiting for socket removal and lock release.
