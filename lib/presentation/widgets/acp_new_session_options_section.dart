@@ -34,28 +34,46 @@ enum AcpNewSessionOptionsStatus {
 class AcpNewSessionOptionsController extends ChangeNotifier {
   /// Creates a controller that reads the options through [load].
   ///
-  /// [load] answers `null` when no running agent can be asked.
-  AcpNewSessionOptionsController(this._load);
+  /// [load] answers `null` when no running agent can be asked. When
+  /// [loadSaved] is provided, remembered picks for the host and provider are
+  /// pre-selected for options that still offer them.
+  AcpNewSessionOptionsController(
+    this._load, {
+    Future<Map<String, Object>> Function()? loadSaved,
+  }) : _loadSaved = loadSaved;
 
   final Future<AcpSessionOptions?> Function() _load;
+  final Future<Map<String, Object>> Function()? _loadSaved;
   var _status = AcpNewSessionOptionsStatus.loading;
   var _listed = const <AcpSessionConfigOption>[];
-  final _picks = <String, Object>{};
+  final _savedPicks = <String, Object>{};
+  final _userPicks = <String, Object>{};
   var _started = false;
   var _disposed = false;
 
   /// Where the read stands.
   AcpNewSessionOptionsStatus get status => _status;
 
-  /// The options as the agent listed them, with the user's picks applied.
+  /// The options as the agent listed them, with remembered and user picks
+  /// applied.
   List<AcpSessionConfigOption> get options => [
     for (final option in _listed) _withPick(option),
   ];
 
-  /// The picks that differ from the agent's defaults, in the agent's order,
-  /// to send as `configOptions` on `session/new`.
+  /// The explicit picks made in this sheet that differ from the agent's
+  /// defaults, in the agent's order, to send as `configOptions` on
+  /// `session/new`.
   Map<String, Object> get initialConfigOptions =>
-      acpInitialConfigOptionPicks(_listed, _picks);
+      acpInitialConfigOptionPicks(_listed, _userPicks);
+
+  /// Every explicit pick made in this sheet (including values matching the
+  /// agent's default, so reverting a remembered option updates storage).
+  Map<String, Object> get userPicks =>
+      Map<String, Object>.unmodifiable(_userPicks);
+
+  /// Option ids in the order the agent listed them.
+  List<String> get listedOptionOrder =>
+      List<String>.unmodifiable([for (final option in _listed) option.id]);
 
   /// Asks the agent, the first time only.
   void start() {
@@ -75,18 +93,42 @@ class AcpNewSessionOptionsController extends ChangeNotifier {
     }
     if (_disposed) return;
     _listed = options?.configOptions ?? const <AcpSessionConfigOption>[];
+    if (status == AcpNewSessionOptionsStatus.loaded &&
+        _listed.isNotEmpty &&
+        _loadSaved != null) {
+      var saved = const <String, Object>{};
+      try {
+        saved = await _loadSaved();
+      } on Object {
+        saved = const <String, Object>{};
+      }
+      if (_disposed) return;
+      _savedPicks.clear();
+      for (final option in _listed) {
+        final value = saved[option.id];
+        if (value == null) continue;
+        final valid = switch (option) {
+          AcpSelectConfigOption() => value is String && option.offers(value),
+          AcpBooleanConfigOption() => value is bool,
+          AcpUnknownConfigOption() => false,
+        };
+        if (valid) {
+          _savedPicks[option.id] = value;
+        }
+      }
+    }
     _status = status;
     notifyListeners();
   }
 
   /// Records [value] for option [configId].
   void pick(String configId, Object value) {
-    _picks[configId] = value;
+    _userPicks[configId] = value;
     notifyListeners();
   }
 
   AcpSessionConfigOption _withPick(AcpSessionConfigOption option) {
-    final pick = _picks[option.id];
+    final pick = _userPicks[option.id] ?? _savedPicks[option.id];
     return switch ((option, pick)) {
       (final AcpSelectConfigOption select, final String value) =>
         AcpSelectConfigOption(

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -421,6 +423,34 @@ class HostRepository {
         await (_db.delete(
           _db.settings,
         )..where((setting) => settingKeyStartsWith(setting.key, prefix))).go();
+      }
+      final savedAgentConfig =
+          await (_db.select(_db.settings)
+                ..where((s) => s.key.equals(SettingKeys.acpAgentConfig)))
+              .getSingleOrNull();
+      if (savedAgentConfig != null) {
+        try {
+          final decoded = jsonDecode(savedAgentConfig.value);
+          if (decoded is Map<String, dynamic> &&
+              decoded.remove(id.toString()) != null) {
+            if (decoded.isEmpty) {
+              await (_db.delete(
+                _db.settings,
+              )..where((s) => s.key.equals(SettingKeys.acpAgentConfig))).go();
+            } else {
+              await _db
+                  .into(_db.settings)
+                  .insertOnConflictUpdate(
+                    SettingsCompanion.insert(
+                      key: SettingKeys.acpAgentConfig,
+                      value: jsonEncode(decoded),
+                    ),
+                  );
+            }
+          }
+        } on FormatException {
+          // Leave corrupted JSON untouched.
+        }
       }
       return (_db.delete(_db.hosts)..where((h) => h.id.equals(id))).go();
     });

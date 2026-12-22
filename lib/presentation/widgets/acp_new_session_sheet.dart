@@ -36,6 +36,7 @@ import '../../domain/models/acp_session_workspace.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
+import '../../domain/services/acp_agent_config_store.dart';
 import '../../domain/services/acp_custom_provider_host_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_provider_service.dart';
@@ -372,12 +373,15 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     : null) ??
                 (typed.isEmpty ? '~' : typed);
       final manager = ref.read(acpSessionManagerProvider);
+      final configStore = ref.read(acpAgentConfigStoreProvider);
       return AcpNewSessionOptionsController(
         () => manager.newSessionOptions(
           hostId: hostId,
           providerId: providerId,
           cwd: cwd,
         ),
+        loadSaved: () async =>
+            (await configStore.read(hostId, providerId)).configOptions,
       )..start();
     });
   }
@@ -1045,6 +1049,22 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         workspace: _workspace.options,
         onSessionPublished: onSessionPublished,
       );
+    }
+    final optionsController = _sessionOptions[(hostId, providerId)];
+    final userPicks = optionsController?.userPicks;
+    if (userPicks != null && userPicks.isNotEmpty) {
+      try {
+        await ref
+            .read(acpAgentConfigStoreProvider)
+            .saveConfigOptions(
+              hostId,
+              providerId,
+              userPicks,
+              optionOrder: optionsController!.listedOptionOrder,
+            );
+      } on Object {
+        // Best-effort persistence never blocks launching a new session.
+      }
     }
     return manager.startNewSession(
       stillWanted: _stillWanted,

@@ -15,6 +15,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
@@ -92,8 +93,9 @@ class _ConnectedSessions extends ActiveSessionsNotifier {
 /// Opens the new-session sheet for host 1 with Claude selected.
 Future<void> _openNewSessionSheet(
   WidgetTester tester,
-  FakeAcpSessionManager manager,
-) async {
+  FakeAcpSessionManager manager, {
+  SettingsService? settings,
+}) async {
   final ssh = MockSshService();
   final presets = MockAgentLaunchPresetService();
   final launchPreferences = MockHostCliLaunchPreferencesService();
@@ -107,7 +109,9 @@ Future<void> _openNewSessionSheet(
     ProviderScope(
       overrides: [
         acpSessionManagerProvider.overrideWithValue(manager),
-        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+        settingsServiceProvider.overrideWithValue(
+          settings ?? MemorySettingsService(),
+        ),
         activeSessionsProvider.overrideWith(_ConnectedSessions.new),
         sshServiceProvider.overrideWithValue(ssh),
         agentLaunchPresetServiceProvider.overrideWithValue(presets),
@@ -565,6 +569,49 @@ void registerWidgetAcpSessionMetaTests() {
           manager.newSessionOptionsQueries.map((query) => query.providerId),
           [AcpBuiltinProviderIds.claudeAgent, AcpBuiltinProviderIds.codex],
         );
+      });
+
+      testWidgets('pre-populates remembered settings and saves explicit '
+          'overrides on start', (tester) async {
+        final settings = MemorySettingsService();
+        final store = AcpAgentConfigStore(settings);
+        await store.saveConfigOption(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          configId: 'model',
+          value: 'opus',
+        );
+        final manager = FakeAcpSessionManager()
+          ..newSessionOptionsResult = _options
+          ..startNewSessionResult = AcpSessionLaunchStarted(_claudeKey);
+        addTearDown(manager.dispose);
+        await _openNewSessionSheet(tester, manager, settings: settings);
+
+        // Remembered model is shown immediately in the summary.
+        expect(find.text(' · Opus'), findsOneWidget);
+
+        // Switching back to the agent default (Sonnet) updates saved config on
+        // start so the old remembered Opus does not win.
+        final toggle = find.byKey(
+          const ValueKey('acp-new-session-options-toggle'),
+        );
+        await tester.ensureVisible(toggle);
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        final model = find.widgetWithText(ListTile, 'Model');
+        await tester.ensureVisible(model);
+        await tester.tap(model);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Sonnet'));
+        await tester.pumpAndSettle();
+
+        final start = find.widgetWithText(FilledButton, 'Start session');
+        await tester.ensureVisible(start);
+        await tester.tap(start);
+        await tester.pumpAndSettle();
+
+        final saved = await store.read(1, AcpBuiltinProviderIds.claudeAgent);
+        expect(saved.configOptions['model'], 'sonnet');
       });
 
       testWidgets('nothing shows without a running agent, and a failure says '

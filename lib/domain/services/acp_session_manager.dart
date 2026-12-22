@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/acp_active_model.dart';
+import '../models/acp_agent_config_preferences.dart';
 import '../models/acp_authentication.dart';
 import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
@@ -38,6 +39,7 @@ import '../models/acp_writer_lease.dart';
 import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_agent_config_store.dart';
 import 'acp_auth_browser_service.dart';
 import 'acp_auth_status_tracker.dart';
 import 'acp_background_work_tracker.dart';
@@ -252,6 +254,7 @@ class AcpSessionManager {
     AcpMcpServerService? mcpServerService,
     AcpCustomProviderLookup? customProviders,
     AcpModelProviderStore? modelProviders,
+    AcpAgentConfigStore? agentConfig,
     AcpAuthBrowserSessionFactory? authBrowserSessionFactory,
     AcpConcurrencyPolicy concurrencyPolicy = const AcpConcurrencyPolicy(),
     DiagnosticsLogger? diagnostics,
@@ -269,6 +272,7 @@ class AcpSessionManager {
        _mcpServerService = mcpServerService,
        _customProviders = customProviders,
        _modelProviders = modelProviders,
+       _agentConfig = agentConfig,
        _authBrowserSessionFactory =
            authBrowserSessionFactory ?? ((_) => AcpAuthBrowserSession()),
        _policy = concurrencyPolicy,
@@ -288,6 +292,7 @@ class AcpSessionManager {
   final AcpMcpServerService? _mcpServerService;
   final AcpCustomProviderLookup? _customProviders;
   final AcpModelProviderStore? _modelProviders;
+  final AcpAgentConfigStore? _agentConfig;
   final AcpAuthBrowserSessionFactory _authBrowserSessionFactory;
 
   AcpAuthBrowserSession _createAuthBrowserSession(int hostId) =>
@@ -7763,6 +7768,7 @@ class _SessionController {
   var _hadPromptSubmission = false;
   var _hadCompletedTurn = false;
   var _fellBackToFreshSession = false;
+  AcpAgentConfigPreferences? _savedConfigForNewSession;
 
   /// Whether this controller still needs `session/unarchive` before
   /// establishing its stored session.
@@ -9482,9 +9488,6 @@ class _SessionController {
         unawaited(earlySubscription?.cancel());
         if (holdHistoryReplay) _finishHistoryReplayPublication();
       }
-      _setupStatus = null;
-      _freshBridge = false;
-      _fallbackToFreshSessionOnMissing = false;
       if (_fellBackToFreshSession &&
           existingSessionId != null &&
           resolvedSessionId != existingSessionId) {
@@ -9504,6 +9507,31 @@ class _SessionController {
               (!await background!.confirm() || _manager._appLocked))) {
         throw _LaunchException(_key, acpBackgroundReconnectCancelled);
       }
+
+      // A brand-new session's id was unknown until session/new returned, so its
+      // update subscription is established here. When a missing-session restart
+      // fell back to session/new, replay any early updates for the new id and
+      // release the setup routing hold before applying remembered config so
+      // early notifications cannot overwrite it and follow-up updates arrive.
+      if (existingSessionId == null || _fellBackToFreshSession) {
+        for (final (event, receivedRequests) in earlyUpdates) {
+          if (_ownsSession(event.sessionId)) {
+            _onSessionUpdate(event, receivedRequests: receivedRequests);
+          }
+        }
+        if (existingSessionId == null) {
+          _subscribeSessionStreams();
+        }
+        attachment.client.finishSessionRoutingSetup();
+        _flushPendingSessionUpdates();
+        await _applySavedSessionConfig(init: init, cancelled: cancelled);
+        if (cancelled?.call() == true || _disposed || !_holdsAttachment) {
+          throw _LaunchException(_key, acpBackgroundReconnectCancelled);
+        }
+      }
+      _setupStatus = null;
+      _freshBridge = false;
+      _fallbackToFreshSessionOnMissing = false;
       if (reattachingActiveTurn) _activeTurnToken++;
       _update(
         (s) => s.copyWith(
@@ -9523,22 +9551,6 @@ class _SessionController {
         ),
         key: _key,
       );
-
-      // A brand-new session's id was unknown until session/new returned, so its
-      // update subscription is established here. When a missing-session restart
-      // fell back to session/new, replay any early updates for the new id and
-      // release the setup routing hold.
-      if (existingSessionId == null || _fellBackToFreshSession) {
-        for (final (event, receivedRequests) in earlyUpdates) {
-          if (_ownsSession(event.sessionId)) {
-            _onSessionUpdate(event, receivedRequests: receivedRequests);
-          }
-        }
-        if (existingSessionId == null) {
-          _subscribeSessionStreams();
-        }
-        attachment.client.finishSessionRoutingSetup();
-      }
     } finally {
       _setupStatus = null;
     }
@@ -10258,6 +10270,15 @@ class _SessionController {
       if (existingSessionId == null) {
         final sessionNew = Stopwatch()..start();
         final picks = _workspace.initialConfigOptions;
+        final savedConfig = await _readSavedAgentConfig();
+        _checkSetupAuthorization(cancelled);
+        _savedConfigForNewSession = savedConfig;
+        final initialForNew = caps.session.options
+            ? mergeAcpInitialConfigOptions(
+                saved: savedConfig.configOptions,
+                explicit: picks,
+              )
+            : const <String, Object>{};
         final trimmedInstructions = _workspace.instructions?.trim();
         final antigravityExtraMeta =
             !caps.session.systemPrompt &&
@@ -10278,9 +10299,7 @@ class _SessionController {
           instructions: workspace.instructions,
           systemPromptMode: workspace.systemPromptMode,
           additionalDirectories: workspace.additionalDirectories,
-          initialConfigOptions: caps.session.options
-              ? picks
-              : const <String, Object>{},
+          initialConfigOptions: initialForNew,
           extraMeta: antigravityExtraMeta,
         );
         _applySetupResult(result);
@@ -12062,6 +12081,19 @@ class _SessionController {
       }
     } finally {
       _coalescingSessionUpdateNotifications = coalescing;
+    }
+  }
+
+  /// Applies any queued updates and snapshots the timeline so callers that
+  /// drain outside [_pumpSessionUpdates] do not leave timeline entries
+  /// unpublished.
+  void _flushPendingSessionUpdates() {
+    if (_pendingSessionUpdates.isEmpty && _pendingBridgeSessionSetups.isEmpty) {
+      return;
+    }
+    _applyReceivedSessionUpdates();
+    if (!_historyReplayPublicationHeld && !_disposed) {
+      _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
     }
   }
 
@@ -14747,20 +14779,338 @@ class _SessionController {
       configId: configId,
       value: value,
     );
-    if (options.isEmpty) return;
-    _noteConfigChoice(
-      configId,
-      value,
-      options,
-      duringTurn: _state.promptStatus != AcpPromptStatus.idle,
+    if (options.isNotEmpty) {
+      _noteConfigChoice(
+        configId,
+        value,
+        options,
+        duringTurn: _state.promptStatus != AcpPromptStatus.idle,
+      );
+      _update(
+        (s) => s.copyWith(
+          activeModel: s.activeModel ?? preChangeActiveModel,
+          configOptions: _withDeferredConfigValues(options),
+          deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+        ),
+      );
+    }
+    if (_shouldRememberConfigOption(configId, value, options)) {
+      await _rememberConfigOption(
+        configId: configId,
+        value: value,
+        options: options.isNotEmpty ? options : _state.configOptions,
+      );
+    }
+  }
+
+  bool _shouldRememberConfigOption(
+    String configId,
+    Object value,
+    List<AcpSessionConfigOption> options,
+  ) {
+    if (options.isEmpty || _deferredConfigValues.containsKey(configId)) {
+      return true;
+    }
+    final answered = options.where((o) => o.id == configId).firstOrNull;
+    if (answered == null) return true;
+    return switch (answered) {
+      AcpSelectConfigOption(:final currentValue) => currentValue == value,
+      AcpBooleanConfigOption(:final currentValue) => currentValue == value,
+      AcpUnknownConfigOption() => false,
+    };
+  }
+
+  Future<AcpAgentConfigPreferences> _readSavedAgentConfig() async {
+    final store = _manager._agentConfig;
+    if (store == null) return AcpAgentConfigPreferences.empty;
+    try {
+      return await store.read(_key.hostId, _key.providerId);
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.agent_config',
+        'saved_config_read_failed',
+        fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+      );
+      return AcpAgentConfigPreferences.empty;
+    }
+  }
+
+  Future<void> _rememberConfigOption({
+    required String configId,
+    required Object value,
+    required List<AcpSessionConfigOption> options,
+  }) async {
+    final store = _manager._agentConfig;
+    if (store == null) return;
+    try {
+      await store.saveConfigOption(
+        _key.hostId,
+        _key.providerId,
+        configId: configId,
+        value: value,
+        optionOrder: [
+          for (final option in orderAcpConfigOptionsForApply(options))
+            option.id,
+        ],
+      );
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.agent_config',
+        'save_config_option_failed',
+        fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+      );
+    }
+  }
+
+  Future<void> _rememberLegacyModel(String modelId) async {
+    final store = _manager._agentConfig;
+    if (store == null) return;
+    try {
+      await store.saveLegacyModel(_key.hostId, _key.providerId, modelId);
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.agent_config',
+        'save_legacy_model_failed',
+        fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+      );
+    }
+  }
+
+  Future<void> _rememberLegacyMode(String modeId) async {
+    final store = _manager._agentConfig;
+    if (store == null) return;
+    try {
+      await store.saveLegacyMode(_key.hostId, _key.providerId, modeId);
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.agent_config',
+        'save_legacy_mode_failed',
+        fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+      );
+    }
+  }
+
+  /// Restores remembered per-host, per-agent config on a freshly created
+  /// session before it becomes ready. Failures are logged and skipped so
+  /// stale preferences never block launching a native window.
+  Future<void> _applySavedSessionConfig({
+    required AcpInitializeResult init,
+    required bool Function()? cancelled,
+  }) async {
+    final saved = _savedConfigForNewSession;
+    _savedConfigForNewSession = null;
+    if (saved == null || saved.isEmpty || _key.acpSessionId.isEmpty) {
+      return;
+    }
+    const applyTimeout = Duration(seconds: 15);
+    var applied = 0;
+    var failed = 0;
+
+    if (!init.agentCapabilities.session.options &&
+        saved.configOptions.isNotEmpty) {
+      final attempted = <String>{};
+      while (!_disposed && _holdsAttachment && cancelled?.call() != true) {
+        final ordered = orderAcpConfigOptionsForApply(_state.configOptions);
+        AcpSessionConfigOption? nextOption;
+        Object? nextValue;
+        for (final option in ordered) {
+          if (attempted.contains(option.id)) continue;
+          final desired = saved.configOptions[option.id];
+          if (desired == null) continue;
+          final shouldApply = switch (option) {
+            AcpSelectConfigOption(:final currentValue) =>
+              desired is String &&
+                  desired != currentValue &&
+                  option.offers(desired),
+            AcpBooleanConfigOption(:final currentValue) =>
+              desired is bool && desired != currentValue,
+            AcpUnknownConfigOption() => false,
+          };
+          if (shouldApply) {
+            attempted.add(option.id);
+            nextOption = option;
+            nextValue = desired;
+            break;
+          }
+        }
+        if (nextOption == null || nextValue == null) break;
+        try {
+          final updated = await attachment.client.setConfigOption(
+            sessionId: _key.acpSessionId,
+            configId: nextOption.id,
+            value: nextValue,
+            timeout: applyTimeout,
+          );
+          applied++;
+          if (_disposed || !_holdsAttachment) return;
+          if (updated.isNotEmpty) {
+            _update(
+              (s) => s.copyWith(
+                configOptions: _withDeferredConfigValues(
+                  _bounded(updated, _maxSessionListEntries),
+                ),
+                deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+              ),
+            );
+          } else {
+            _flushPendingSessionUpdates();
+          }
+        } on AcpConnectionClosedException {
+          rethrow;
+        } on Object catch (error) {
+          failed++;
+          _diagnostics.warning(
+            'acp.agent_config',
+            'saved_config_option_apply_failed',
+            fields: {
+              'hostId': _key.hostId,
+              'errorType': error.runtimeType,
+              if (error is AcpRemoteException) 'errorCode': error.code,
+            },
+          );
+        }
+      }
+    }
+
+    final savedModelId = saved.legacyModelId;
+    final hasGenericModel = _state.configOptions.any(isAcpModelConfigOption);
+    final modelState = _state.modelState;
+    if (!_disposed &&
+        _holdsAttachment &&
+        cancelled?.call() != true &&
+        savedModelId != null &&
+        !hasGenericModel &&
+        modelState != null &&
+        modelState.currentModelId != savedModelId &&
+        modelState.availableModels.any((m) => m.id == savedModelId)) {
+      try {
+        await attachment.client.setModel(
+          sessionId: _key.acpSessionId,
+          modelId: savedModelId,
+          timeout: applyTimeout,
+        );
+        applied++;
+        if (_disposed || !_holdsAttachment) return;
+        _flushPendingSessionUpdates();
+        final latestModels = _state.modelState;
+        if (latestModels != null &&
+            latestModels.currentModelId != savedModelId) {
+          _update(
+            (s) => s.copyWith(
+              modelState: AcpModelState(
+                currentModelId: savedModelId,
+                availableModels: latestModels.availableModels,
+                meta: latestModels.meta,
+                extensions: latestModels.extensions,
+              ),
+            ),
+          );
+        }
+      } on AcpConnectionClosedException {
+        rethrow;
+      } on Object catch (error) {
+        failed++;
+        _diagnostics.warning(
+          'acp.agent_config',
+          'saved_legacy_model_apply_failed',
+          fields: {
+            'hostId': _key.hostId,
+            'errorType': error.runtimeType,
+            if (error is AcpRemoteException) 'errorCode': error.code,
+          },
+        );
+      }
+    }
+
+    final savedModeId = saved.legacyModeId;
+    final modeState = _state.modeState;
+    final hasGenericMode = _state.configOptions.any(
+      (option) => (option.category ?? '').trim().toLowerCase() == 'mode',
     );
-    _update(
-      (s) => s.copyWith(
-        activeModel: s.activeModel ?? preChangeActiveModel,
-        configOptions: _withDeferredConfigValues(options),
-        deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
-      ),
-    );
+    final legacyModeCoveredByGeneric =
+        hasGenericMode &&
+        (modeState == null || !_isLegacyModeEffort(modeState));
+    if (!_disposed &&
+        _holdsAttachment &&
+        cancelled?.call() != true &&
+        savedModeId != null &&
+        !legacyModeCoveredByGeneric &&
+        modeState != null &&
+        modeState.currentModeId != savedModeId &&
+        modeState.availableModes.any((m) => m.id == savedModeId)) {
+      try {
+        await attachment.client.setMode(
+          sessionId: _key.acpSessionId,
+          modeId: savedModeId,
+          timeout: applyTimeout,
+        );
+        applied++;
+        if (_disposed || !_holdsAttachment) return;
+        _flushPendingSessionUpdates();
+        final latestModes = _state.modeState;
+        if (latestModes != null && latestModes.currentModeId != savedModeId) {
+          _update(
+            (s) => s.copyWith(
+              modeState: AcpSessionModeState(
+                currentModeId: savedModeId,
+                availableModes: latestModes.availableModes,
+                meta: latestModes.meta,
+                extensions: latestModes.extensions,
+              ),
+            ),
+          );
+        }
+      } on AcpConnectionClosedException {
+        rethrow;
+      } on Object catch (error) {
+        failed++;
+        _diagnostics.warning(
+          'acp.agent_config',
+          'saved_legacy_mode_apply_failed',
+          fields: {
+            'hostId': _key.hostId,
+            'errorType': error.runtimeType,
+            if (error is AcpRemoteException) 'errorCode': error.code,
+          },
+        );
+      }
+    }
+
+    if (applied > 0 || failed > 0) {
+      _diagnostics.info(
+        'acp.agent_config',
+        'saved_config_applied',
+        fields: {'hostId': _key.hostId, 'applied': applied, 'failed': failed},
+      );
+    }
+  }
+
+  static bool _isLegacyModeEffort(AcpSessionModeState state) {
+    const strengths = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'};
+    const levels = {
+      'off',
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'auto',
+      'default',
+    };
+    String norm(String value) =>
+        value.trim().toLowerCase().replaceAll(RegExp(r'[\s_-]+'), '');
+    return state.availableModes.any(
+          (mode) =>
+              strengths.contains(norm(mode.id)) ||
+              strengths.contains(norm(mode.name)),
+        ) &&
+        state.availableModes.every(
+          (mode) =>
+              levels.contains(norm(mode.id)) ||
+              levels.contains(norm(mode.name)),
+        );
   }
 
   /// Records that [value] was chosen for [configId], and that the agent
@@ -14930,6 +15280,7 @@ class _SessionController {
         ),
       );
     }
+    await _rememberLegacyMode(modeId);
   }
 
   Future<void> setModel(String modelId) async {
@@ -14946,6 +15297,7 @@ class _SessionController {
       sessionId: _key.acpSessionId,
       modelId: modelId,
     );
+    await _rememberLegacyModel(modelId);
   }
 
   Future<void> closeRemoteSession() async {
@@ -16568,6 +16920,7 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
     mcpServerService: ref.watch(acpMcpServerServiceProvider),
     customProviders: ref.watch(acpCustomProviderServiceProvider),
     modelProviders: ref.watch(acpModelProviderStoreProvider),
+    agentConfig: ref.watch(acpAgentConfigStoreProvider),
     authBrowserSessionFactory: (hostId) => AcpAuthBrowserSession(
       sshSession: sshService.getSessionsForHost(hostId).firstOrNull,
     ),
