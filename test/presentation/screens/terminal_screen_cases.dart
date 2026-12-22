@@ -21941,6 +21941,80 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(terminal, findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
+        testWidgets('the keyboard gives a chat it opened the focus', (
+          tester,
+        ) async {
+          await open(tester, appShortcuts: true);
+          await press(tester, LogicalKeyboardKey.digit2);
+          manager.lookups.single.complete();
+          await settle(tester);
+          expect(shownBridge(tester), slow.bridgeId);
+
+          manager
+            ..emit(
+              AcpSessionManagerState(
+                sessions: [
+                  ...manager.state.sessions,
+                  fakeAcpSession(key: slow),
+                ],
+              ),
+            )
+            ..reconnectOutcomes[slow.bridgeId]!.complete(
+              AcpSessionLaunchStarted(slow),
+            );
+          await settle(tester);
+          final composer = find.descendant(
+            of: find.byType(AcpComposer),
+            matching: find.byType(TextField),
+          );
+          expect(
+            tester.widget<TextField>(composer).focusNode!.hasFocus,
+            isTrue,
+          );
+        }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+        testWidgets('a terminal agent asks for no profile once left', (
+          tester,
+        ) async {
+          await open(tester);
+          when(() => tmux.detectInstalledAgentTools(session))
+              .thenAnswer((_) async => {AgentLaunchTool.hermes});
+          final profiles = Completer<TerminalClientCommandResult>();
+          when(
+            () => mux.runClientCommand(
+              session,
+              'work',
+              any(),
+              priority: any(named: 'priority'),
+            ),
+          ).thenAnswer((_) => profiles.future);
+          await tester.tap(
+            find.byKey(const ValueKey('tmux-sidebar-new-window')),
+          );
+          await settle(tester);
+          await tester.tap(
+            find.byKey(const ValueKey('agent-window-mode-options-hermes')),
+          );
+          await settle(tester);
+          await tester.tap(find.text('Terminal'));
+          await settle(tester);
+          await tester.tap(row(4));
+          await settle(tester);
+          expect(shownBridge(tester), live.bridgeId);
+
+          profiles.complete(
+            const TerminalClientCommandResult(
+              output:
+                  '__MONKEYSSH_ACP_PROFILE__\u001fdefault\u001f0\n'
+                  '__MONKEYSSH_ACP_PROFILE__\u001fpersonal\u001f1\n',
+              exitCode: 0,
+            ),
+          );
+          await settle(tester);
+          expect(find.text('personal'), findsNothing);
+          expect(shownBridge(tester), live.bridgeId);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
         testWidgets('the keyboard goes back to a chat it opened', (
           tester,
         ) async {

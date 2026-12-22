@@ -10766,6 +10766,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 context: context,
                 session: session,
                 provider: provider,
+                stillWanted: () =>
+                    navigationGeneration == _nativeAcpNavigationGeneration,
               );
               if (!mounted ||
                   profile == null ||

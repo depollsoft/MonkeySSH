@@ -1957,15 +1957,17 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       return;
     }
     _keyboardSwitchInFlight = true;
+    Future<void>? opening;
     try {
       TmuxWindow? next = window;
       while (next != null) {
         _queuedKeyboardWindow = null;
         if (next.isNativeAcp) {
-          // This future lasts as long as the chat takes to load, and choosing
-          // another window replaces it, so nothing waits for it.
-          unawaited(widget.onAction(_openNativeWindowAction(next)));
+          // This lasts as long as the chat takes to load, and choosing
+          // another window replaces it, so no switch waits for it.
+          opening = widget.onAction(_openNativeWindowAction(next));
         } else {
+          opening = null;
           await widget.onAction(
             TmuxSwitchWindowAction(next.index, windowId: next.id),
           );
@@ -1984,6 +1986,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _keyboardSwitchInFlight = false;
       _queuedKeyboardWindow = null;
     }
+    // The caller gives the chat the focus once it is there to take it.
+    await opening;
   }
 
   /// Switches [delta] rows from the active window, wrapping at the ends.
