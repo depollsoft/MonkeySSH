@@ -186,7 +186,7 @@ class _FakeLink implements PushHostLink {
   bool unsupported = false;
   bool presenceFails = false;
 
-  /// The heartbeat the helper accepts on push_presence (0.1.335+).
+  /// The heartbeat the helper accepts on push_presence (0.1.336+).
   int? heartbeatSeconds;
   String testResult = 'sent';
   void Function()? onTest;
