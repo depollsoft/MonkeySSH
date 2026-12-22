@@ -57,7 +57,6 @@ class _SshSessionRuntime {
   int _shellStderrChunkCount = 0;
   int _shellStderrCharCount = 0;
   int _shellStdinWriteCount = 0;
-  int _shellInputWriteCount = 0;
   int _shellStdinCharCount = 0;
   TerminalWindowMetrics? _terminalWindowMetrics;
   String _terminalWindowQueryPendingInput = '';
@@ -259,7 +258,6 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void writeToShell(String data) {
-    _shellInputWriteCount += 1;
     final output = utf8.encode(_encodeForWin32InputModeIfNeeded(data));
     _recordShellIo(stdinChars: output.length);
     if (_isReplacingShell) {
@@ -1142,8 +1140,6 @@ if(!$__flResolved){$__flResolved='cmd'}
   /// Callers use it as evidence that the remote actually sent something, so a
   /// repaint can be demanded only when one demonstrably never arrived.
   int get shellOutputChunkSequence => _shellOutputChunkSequence;
-
-  int get shellInputWriteCount => _shellInputWriteCount;
 
   void _recordShellIo({
     int stdoutChars = 0,

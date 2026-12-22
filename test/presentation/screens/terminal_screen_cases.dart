@@ -11775,6 +11775,48 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
+        'a tmux detach from elsewhere clears the bar as soon as one typed here',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          const tmuxSessionName = 'work';
+          host = _buildHost(id: host.id, tmuxSessionName: tmuxSessionName);
+          String? foreground = tmuxSessionName;
+          var checks = 0;
+          when(() => tmuxService.foregroundSessionNameOrThrow(session))
+              .thenAnswer((_) async {
+                checks++;
+                return foreground;
+              });
+          stubTmuxWindows(tmuxService, tmuxSessionName, const [
+            TmuxWindow(index: 0, name: 'shell', isActive: true),
+          ]);
+          await tester.pumpWidget(
+            buildScreen(
+              overrides: [tmuxServiceProvider.overrideWithValue(tmuxService)],
+            ),
+          );
+          await tester.pump();
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 10));
+          final confirmed = checks;
+          expect(confirmed, greaterThan(1));
+
+          // Nothing leaves a terminal without a word, so silence costs nothing.
+          await tester.pump(const Duration(seconds: 20));
+          expect(checks, confirmed);
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+
+          foreground = null;
+          shellStdoutController.add(utf8.encode('[detached (from work)]'));
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pump();
+          expect(checks, confirmed + 1);
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsNothing);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
         'initial tmux target selects stable window ID and can start expanded',
         (tester) async {
           final tmuxService = _MockTmuxService();

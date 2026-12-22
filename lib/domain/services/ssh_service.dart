@@ -4775,10 +4775,6 @@ class SshSession {
   /// repaint can be demanded only when one demonstrably never arrived.
   int get shellOutputChunkSequence => _runtime.shellOutputChunkSequence;
 
-  /// How many times the interactive shell has been written to, by the user or
-  /// by a terminal reply.
-  int get shellInputWriteCount => _runtime.shellInputWriteCount;
-
   /// A plain-text preview of the latest terminal content.
   String? get terminalPreview => _terminalPreview;
 

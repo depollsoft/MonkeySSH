@@ -1209,8 +1209,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   int _tmuxBarRecoveryGeneration = 0;
   int _tmuxForegroundVerificationGeneration = 0;
   EngagementTimer? _tmuxForegroundVerificationTimer;
-  // The terminal's traffic when the workspace was last seen in it.
-  ({DateTime at, int output, int input})? _tmuxForegroundConfirmed;
+  // The shell output count when the workspace was last seen in the terminal.
+  int? _tmuxForegroundConfirmed;
   bool _tmuxForegroundVerificationInFlight = false;
   late final _pathVerifier = TerminalPathVerifier(
     currentScope: () =>
@@ -8609,26 +8609,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxForegroundVerificationTimer = EngagementTimer(
       interval: _tmuxForegroundVerificationInterval,
       onTick: () {
-        if (_tmuxForegroundMayHaveChanged(session)) {
+        // Leaving the workspace, here or from elsewhere, prints something, so
+        // a silent terminal needs no check.
+        if (session.shellOutputChunkSequence != _tmuxForegroundConfirmed) {
           unawaited(
             _verifyTmuxForegroundSession(session, sessionName, generation),
           );
         }
       },
     );
-  }
-
-  /// Whether the workspace could have left the terminal since it was last
-  /// seen there. Leaving prints something, so a silent terminal needs no
-  /// check; and it takes input, so without any a minute between checks is
-  /// enough for the rare cases that do not, such as a detach from elsewhere.
-  bool _tmuxForegroundMayHaveChanged(SshSession session) {
-    final confirmed = _tmuxForegroundConfirmed;
-    if (confirmed == null) return true;
-    if (session.shellOutputChunkSequence == confirmed.output) return false;
-    return session.shellInputWriteCount != confirmed.input ||
-        DateTime.now().difference(confirmed.at).abs() >=
-            const Duration(minutes: 1);
   }
 
   void _stopTmuxForegroundVerification() {
@@ -8713,11 +8702,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     _tmuxForegroundVerificationInFlight = true;
     // Read before the probe: what arrives while it runs is not covered by it.
-    final checked = (
-      at: DateTime.now(),
-      output: session.shellOutputChunkSequence,
-      input: session.shellInputWriteCount,
-    );
+    final checked = session.shellOutputChunkSequence;
     _tmuxForegroundConfirmed = null;
     try {
       final mux = _activeRemoteMultiplexerService;
