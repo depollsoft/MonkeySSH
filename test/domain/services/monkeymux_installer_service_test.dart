@@ -1299,9 +1299,12 @@ void main() {
   for (final failure in [
     null,
     'checksum',
+    'blocked',
+    'quarantined',
     'remove',
     'rename',
     'final-checksum',
+    'final-blocked',
   ]) {
     test(
       'Windows installation preserves replacement semantics: $failure',
@@ -1338,24 +1341,32 @@ void main() {
             invocation.positionalArguments[1] as String,
           ));
         });
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((invocation) async {
-              final command = invocation.positionalArguments.single as String;
-              commands.add(command);
-              if (command.contains('certutil') &&
-                  remoteFileService.uploaded &&
-                  (failure == 'checksum' ||
-                      (failure == 'final-checksum' && renames.isNotEmpty))) {
-                return _execSession('bad checksum');
-              }
-              return _execSession(
-                _windowsOutputForCommand(
-                  command,
-                  expectedSha: expectedSha,
-                  remoteFileService: remoteFileService,
-                ),
-              );
-            });
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          final command = invocation.positionalArguments.single as String;
+          commands.add(command);
+          if (command.contains('certutil') && remoteFileService.uploaded) {
+            final output = switch (failure) {
+              'checksum' => 'bad checksum',
+              'final-checksum' when renames.isNotEmpty => 'bad checksum',
+              'blocked' => _certutilVirusInfected,
+              'final-blocked' when renames.isNotEmpty => _certutilVirusInfected,
+              'quarantined' =>
+                'CertUtil: -hashfile command FAILED: 0x80070002 '
+                    '(WIN32: 2 ERROR_FILE_NOT_FOUND)\r\n',
+              _ => null,
+            };
+            if (output != null) return _execSession(output);
+          }
+          return _execSession(
+            _windowsOutputForCommand(
+              command,
+              expectedSha: expectedSha,
+              remoteFileService: remoteFileService,
+            ),
+          );
+        });
         final install = installer.ensureInstalled(
           session,
           confirmInstall: (_) async => true,
@@ -1364,15 +1375,21 @@ void main() {
         if (failure != null) {
           await expectLater(
             install,
-            throwsA(
-              failure == 'remove' || failure == 'rename'
-                  ? isA<SftpStatusError>()
-                  : isA<MonkeyMuxInstallException>(),
-            ),
+            throwsA(switch (failure) {
+              'remove' || 'rename' => isA<SftpStatusError>(),
+              'blocked' ||
+              'quarantined' ||
+              'final-blocked' => isA<MonkeyMuxHelperBlockedException>(),
+              _ => allOf(
+                isA<MonkeyMuxInstallException>(),
+                isNot(isA<MonkeyMuxHelperBlockedException>()),
+              ),
+            }),
           );
           expect(remoteFileService.uploadedBytes, assetBytes);
-          expect(renames, hasLength(failure == 'final-checksum' ? 1 : 0));
-          if (failure != 'final-checksum') {
+          final published = failure.startsWith('final-');
+          expect(renames, hasLength(published ? 1 : 0));
+          if (!published) {
             verify(() => sftp.remove(remoteFileService.uploadedPath!))
                 .called(1);
           }
@@ -1551,6 +1568,10 @@ String _windowsOutputForCommand(
   }
   return '';
 }
+
+const _certutilVirusInfected =
+    'CertUtil: -hashfile command FAILED: 0x800700e1 '
+    '(WIN32/HTTP: 225 ERROR_VIRUS_INFECTED)\r\n';
 
 String _outputForCommand(
   String command, {
