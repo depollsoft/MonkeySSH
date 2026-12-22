@@ -240,6 +240,10 @@ class TerminalImage {
   var _maxLoops = 0;
   var _currentLoop = 0;
   var _frameElapsed = Duration.zero;
+
+  /// When [_frameElapsed] was last brought up to date, or null while the
+  /// animation does not play on screen.
+  DateTime? _frameElapsedAt;
   var _waitingForFrames = false;
   var _timedFrameCount = 0;
   var _protocolAnimationModified = false;
@@ -309,13 +313,18 @@ class TerminalImage {
     return true;
   }
 
+  void _restartFrame() {
+    _frameElapsed = Duration.zero;
+    _frameElapsedAt = null;
+  }
+
   bool _setCurrentFrame(int frameNumber) {
     final index = frameNumber - 1;
     if (index < 0 || index >= _frames.length || index == _currentFrameIndex) {
       return false;
     }
     _currentFrameIndex = index;
-    _frameElapsed = Duration.zero;
+    _restartFrame();
     _waitingForFrames = false;
     _protocolAnimationModified = true;
     return true;
@@ -326,10 +335,10 @@ class TerminalImage {
     _animationState = state;
     _currentLoop = 0;
     if (state == TerminalAnimationState.stopped) {
-      _frameElapsed = Duration.zero;
+      _restartFrame();
       _waitingForFrames = false;
     } else if (previous == TerminalAnimationState.stopped) {
-      _frameElapsed = Duration.zero;
+      _restartFrame();
       _waitingForFrames = false;
     } else if (state != previous) {
       _waitingForFrames = false;
@@ -362,7 +371,7 @@ class TerminalImage {
     }
     _frames[index] = TerminalImageFrame(previous.image, duration: duration);
     if (index == _currentFrameIndex) {
-      _frameElapsed = Duration.zero;
+      _restartFrame();
       _waitingForFrames = false;
     }
     _protocolAnimationModified = true;
@@ -2383,33 +2392,56 @@ class GraphicsManager {
     return false;
   }
 
-  /// How long after the last [advanceAnimations] the next displayed animation
-  /// frame is due, or null when nothing is animating.
+  /// When the next displayed animation frame is due, or null when nothing is
+  /// animating.
   ///
   /// Lets the host sleep until then instead of ticking on every display
-  /// refresh. [imageIds] is as for [hasActiveAnimationsFor].
-  Duration? timeUntilNextAnimationFrame({Set<int>? imageIds}) {
-    Duration? next;
+  /// refresh. Call it again when an animation or what is displayed may have
+  /// changed: an animation's time counts from the call that first finds it
+  /// playing, and stops while it is not displayed. [imageIds] is as for
+  /// [hasActiveAnimationsFor].
+  DateTime? nextAnimationFrameAt(DateTime now, {Set<int>? imageIds}) {
+    DateTime? next;
     bool Function(int)? isDisplayed = imageIds?.contains;
-    for (final entry in _images.entries) {
-      final due = entry.value._timeUntilNextFrame;
-      if (due == null || (next != null && due >= next)) continue;
-      isDisplayed ??= _displayedImageTest();
-      if (isDisplayed(entry.key)) next = due;
+    for (final MapEntry(key: id, value: image) in _images.entries) {
+      final wait = image._timeUntilNextFrame;
+      if (wait == null || !(isDisplayed ??= _displayedImageTest())(id)) {
+        image._frameElapsedAt = null;
+        continue;
+      }
+      final due = (image._frameElapsedAt ??= now).add(wait);
+      if (next == null || due.isBefore(next)) next = due;
     }
     return next;
   }
 
+  /// Advances the animations that [nextAnimationFrameAt] found playing to
+  /// [now]. Otherwise like [advanceAnimations].
+  bool advanceAnimationsTo(DateTime now, {Set<int>? imageIds}) =>
+      _advanceEach(imageIds, (image) {
+        final since = image._frameElapsedAt;
+        if (since == null) return Duration.zero;
+        image._frameElapsedAt = now;
+        return now.difference(since);
+      });
+
   /// Advances displayed animations by [elapsed].
   ///
-  /// Returns true when at least one current frame changed. The host renderer
-  /// calls this when a frame is due and repaints through [onChanged].
-  bool advanceAnimations(Duration elapsed, {Set<int>? imageIds}) {
+  /// Returns true when at least one current frame changed, and repaints
+  /// through [onChanged].
+  bool advanceAnimations(Duration elapsed, {Set<int>? imageIds}) =>
+      _advanceEach(imageIds, (_) => elapsed);
+
+  bool _advanceEach(
+    Set<int>? imageIds,
+    Duration Function(TerminalImage image) elapsed,
+  ) {
     var changed = false;
     bool Function(int)? isDisplayed = imageIds?.contains;
     for (final entry in _images.entries) {
       isDisplayed ??= _displayedImageTest();
-      if (isDisplayed(entry.key) && entry.value._advance(elapsed)) {
+      if (isDisplayed(entry.key) &&
+          entry.value._advance(elapsed(entry.value))) {
         entry.value._lastAccess = ++_accessClock;
         changed = true;
       }

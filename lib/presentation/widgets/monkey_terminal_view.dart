@@ -770,7 +770,6 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
   // refresh rate for a GIF that changes a few times a second.
   Timer? _graphicsAnimationTimer;
   DateTime? _graphicsAnimationDueAt;
-  DateTime? _graphicsAnimationAdvancedAt;
   Simulation? _touchScrollInertiaSimulation;
   double _lastTouchScrollInertiaOffset = 0;
   bool _graphicsAnimationsEnabled = true;
@@ -906,7 +905,7 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
     if (oldWidget.terminal != widget.terminal) {
       _cancelDirectTouchScrollDrag();
       oldWidget.terminal.removeListener(_handleTerminalMetricsChanged);
-      _stopGraphicsAnimationTicker();
+      _stopGraphicsAnimationTicker(oldWidget.terminal);
       _lastTerminalViewWidth = widget.terminal.viewWidth;
       _lastTerminalBufferRevision = widget.terminal.bufferRevision;
       widget.terminal.addListener(_handleTerminalMetricsChanged);
@@ -1113,56 +1112,54 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
       _scheduleGraphicsAnimationSync();
     }
     _maybeLogGraphicsAnimationState(shouldAnimate, graphics, visibleImageIds);
-    final untilNextFrame = shouldAnimate && !_graphicsAnimationsMuted
-        ? graphics.timeUntilNextAnimationFrame(imageIds: visibleImageIds)
+    final dueAt = shouldAnimate && !_graphicsAnimationsMuted
+        ? graphics.nextAnimationFrameAt(clock.now(), imageIds: visibleImageIds)
         : null;
-    if (untilNextFrame == null) {
+    if (dueAt == null) {
       _stopGraphicsAnimationTicker();
       return;
     }
-    final now = clock.now();
-    final dueAt = (_graphicsAnimationAdvancedAt ??= now).add(untilNextFrame);
     if (_graphicsAnimationTimer != null && _graphicsAnimationDueAt == dueAt) {
       return;
     }
     _graphicsAnimationDueAt = dueAt;
     _graphicsAnimationTimer?.cancel();
-    final wait = dueAt.difference(now);
+    final wait = dueAt.difference(clock.now());
     _graphicsAnimationTimer = Timer(
       wait.isNegative ? Duration.zero : wait,
       _onGraphicsAnimationDue,
     );
   }
 
-  void _stopGraphicsAnimationTicker() {
+  void _stopGraphicsAnimationTicker([Terminal? terminal]) {
+    if (_graphicsAnimationTimer == null) return;
     _graphicsAnimationTimer?.cancel();
     _graphicsAnimationTimer = null;
     _graphicsAnimationDueAt = null;
-    _graphicsAnimationAdvancedAt = null;
+    // None counts the time until it plays again.
+    (terminal ?? widget.terminal).graphics.nextAnimationFrameAt(
+      clock.now(),
+      imageIds: const {},
+    );
   }
 
   void _onGraphicsAnimationDue() {
-    final now = clock.now();
-    final delta = now.difference(_graphicsAnimationAdvancedAt ?? now);
-    _graphicsAnimationAdvancedAt = now;
     _graphicsAnimationDueAt = null;
-    if (!delta.isNegative) {
-      final visibleImageIds =
-          _renderTerminalOrNull?._paintedVisibleGraphicsImageIds;
-      // Advancing notifies the terminal's listeners, this view among them.
-      _advancingGraphics = true;
-      final changed = widget.terminal.graphics.advanceAnimations(
-        delta,
-        imageIds: visibleImageIds,
-      );
-      _advancingGraphics = false;
-      if (changed) {
-        _maybeLogGraphicsAnimationFrame(visibleImageIds?.length);
-        // The next frame is timed from when this one is drawn, so nothing
-        // advances while the app draws nothing.
-        _scheduleGraphicsAnimationSync();
-        return;
-      }
+    final visibleImageIds =
+        _renderTerminalOrNull?._paintedVisibleGraphicsImageIds;
+    // Advancing notifies the terminal's listeners, this view among them.
+    _advancingGraphics = true;
+    final changed = widget.terminal.graphics.advanceAnimationsTo(
+      clock.now(),
+      imageIds: visibleImageIds,
+    );
+    _advancingGraphics = false;
+    if (changed) {
+      _maybeLogGraphicsAnimationFrame(visibleImageIds?.length);
+      // The next frame is timed from when this one is drawn, so nothing
+      // advances while the app draws nothing.
+      _scheduleGraphicsAnimationSync();
+      return;
     }
     _syncGraphicsAnimationTicker();
   }
