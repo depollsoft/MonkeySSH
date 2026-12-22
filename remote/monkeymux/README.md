@@ -498,6 +498,30 @@ pipes on every platform—never a POSIX PTY or Windows ConPTY.
 (elicitation) requests and completed prompt turns, plus how many permission and
 input requests are pending right now. Push notifications use them; see below.
 
+### Output that nobody can see
+
+An agent's spinner redraws many times a second, and each redraw wakes the
+radio and processor of a phone, also while another screen covers the terminal
+or the app is in the background. A server that reports the `output-pace-v1`
+capability sends output in batches to a client that asks:
+
+- `{"type":"client_visibility", "clientId":..., "paceMs":1000}` lets terminal
+  output for that attach client wait up to a second (at most five minutes).
+  With a pace of a second or more, screen changes that are only a spinner, a
+  counter or a color wait twelve times as long. Input from the client, bells,
+  notifications, clipboard writes and queries a program sends its terminal end
+  the wait at once. Without `paceMs` output is sent as it arrives, which is what
+  the app asks for whenever the terminal is on screen.
+- `"away":true` in the same message says that nothing on screen shows the
+  workspace: another page covers it, or the app is in the background.
+  The control connection then skips window updates that only change a title or
+  the time of the last activity, and sends the latest ones when the app returns.
+  `"titlesHidden":true` does the same for every window but the active one, while
+  no list of windows is on screen.
+- `{"type":"acp_stream_pace", "paceMs":10000}` lets the text and tool updates
+  of the native chats on a control connection wait. Replies, permission
+  requests and all other messages go out at once, after the updates before them.
+
 ### Agent handoff
 
 An agent in one native chat can give a task to another agent on the same

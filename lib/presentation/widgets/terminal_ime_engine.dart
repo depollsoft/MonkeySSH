@@ -11,6 +11,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../domain/models/auto_connect_command.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/user_engagement.dart';
 import 'terminal_key_input.dart';
 import 'terminal_prompt_tail.dart';
 
@@ -3165,6 +3166,8 @@ class TerminalImeEngine {
     if (!_active || options.readOnly) {
       return;
     }
+    // Touches on the system keyboard never reach the app.
+    UserEngagementMonitor.instance.recordInteraction();
 
     final completionFollowUp = _shellCompletionEnterFollowUp;
     final value = _normalizeShellCompletionEcho(incomingValue);
@@ -3823,6 +3826,7 @@ class TerminalImeEngine {
 
   void performAction(TextInputAction action) {
     if (!_active || options.readOnly) return;
+    UserEngagementMonitor.instance.recordInteraction();
 
     if (action == TextInputAction.newline || action == TextInputAction.done) {
       if (_pendingEnterActionSuppressions > 0) {

@@ -71,7 +71,10 @@ final class ConnectionStatusLiveActivityManager {
     }
 
     if let activity = Activity<ConnectionStatusAttributes>.activities.first {
-      await activity.update(using: status)
+      // Every update wakes the system's widget renderer.
+      if activity.contentState != status {
+        await activity.update(using: status)
+      }
       return
     }
 

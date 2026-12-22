@@ -371,6 +371,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   bool _keyboardSwitchInFlight = false;
   TmuxWindow? _queuedKeyboardWindow;
 
+  /// Whether the list being refetched was asked for without a known change, so
+  /// the terminal hears of one only if the list shows it.
+  bool _routineCheckPending = false;
+
   late final _windowLoader = TmuxWindowLoader(
     fetch: () => _mux.listWindows(
       widget.session,
@@ -1030,7 +1034,11 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         },
       );
       _windowLoader.load();
-      _notifyWindowStateChanged(activeWindowChanged: false);
+      if (event.isRoutineCheck) {
+        _routineCheckPending = true;
+      } else {
+        _notifyWindowStateChanged(activeWindowChanged: false);
+      }
       return;
     }
     if (event is TmuxWindowListEvent) {
@@ -1101,6 +1109,29 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       widget.tmuxSessionName,
       activeWindowChanged: activeWindowChanged,
     );
+  }
+
+  /// Whether [windows] differ from [_windows] in anything the bar shows.
+  /// Collapsed, it shows only the title of the active window or native chat.
+  /// The other programs' titles may change many times a second.
+  bool _showsChange(List<TmuxWindow> windows) {
+    final shown = _windows;
+    if (_isSidebar || _showsExpandedSidebarContent) return true;
+    if (shown == null || shown.length != windows.length) return true;
+    for (final (index, window) in windows.indexed) {
+      final before = shown[index];
+      if (window != before &&
+          (window.isActive ||
+              window.isNativeAcp ||
+              before.copyWith(
+                    paneTitle: window.paneTitle,
+                    lastActivityEpochSeconds: window.lastActivityEpochSeconds,
+                  ) !=
+                  window)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void _applyWindows(List<TmuxWindow> windows) {
@@ -1192,14 +1223,20 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _reorderCoordinator.reset();
     }
 
-    setState(() {
+    if (_showsChange(windows) ||
+        _isLoading ||
+        _pendingSelectedWindowKey != null) {
+      setState(() {
+        _windows = windows;
+        _isLoading = false;
+        _pendingSelectedWindowKey = nextPendingSelectedWindowKey;
+        if (exitingArrange) {
+          _arranging = false;
+        }
+      });
+    } else {
       _windows = windows;
-      _isLoading = false;
-      _pendingSelectedWindowKey = nextPendingSelectedWindowKey;
-      if (exitingArrange) {
-        _arranging = false;
-      }
-    });
+    }
     if (exitingArrange) {
       widget.onArrangingChanged?.call(false);
     }
@@ -1367,9 +1404,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
             windows,
             backend: widget.activeMuxBackend,
           );
+      final missedChange =
+          _routineCheckPending &&
+          currentWindows != null &&
+          shouldRefreshTmuxThemeAfterWindowChange(currentWindows, windows);
+      _routineCheckPending = false;
       _applyWindows(windows);
-      if (activeWindowChanged) {
-        _notifyWindowStateChanged(activeWindowChanged: true);
+      if (activeWindowChanged || missedChange) {
+        _notifyWindowStateChanged(activeWindowChanged: activeWindowChanged);
       }
       if (windows.isEmpty && _emptyWindowListEndsSession) {
         _notifySessionEnded();
@@ -2111,7 +2153,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       selectedChat: widget.activeNativeAcpSessionKey,
     );
     if (_isSidebar) {
-      return _buildSidebar(context);
+      return WindowTitleViewer(
+        connectionId: widget.session.connectionId,
+        child: _buildSidebar(context),
+      );
     }
 
     final theme = Theme.of(context);
@@ -2186,9 +2231,12 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                       // in a list kept from before the windows arrived.
                       child: TickerMode(
                         enabled: contentHeight > 0,
-                        child: _windowListFor(
-                          theme,
-                          hidden: contentHeight <= 0,
+                        child: WindowTitleViewer(
+                          connectionId: widget.session.connectionId,
+                          child: _windowListFor(
+                            theme,
+                            hidden: contentHeight <= 0,
+                          ),
                         ),
                       ),
                     ),

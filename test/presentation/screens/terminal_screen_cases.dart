@@ -90,6 +90,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
@@ -2108,6 +2109,8 @@ void registerTerminalScreenTests({required int partIndex}) {
     }
 
     setUp(() {
+      // A command that an earlier test left unanswered would hold up this one.
+      resetQueuedSshExecsForTesting();
       db = AppDatabase.forTesting(NativeDatabase.memory());
       hostRepository = _MockHostRepository();
       sshClient = _MockSshClient();
@@ -2538,6 +2541,131 @@ void registerTerminalScreenTests({required int partIndex}) {
             variant: TargetPlatformVariant.only(TargetPlatform.iOS),
           );
         }
+      }
+
+      for (final next in [
+        'paste',
+        'leave',
+        'leave and return',
+        'leave during a slow read',
+      ]) {
+        testWidgets(
+          'what the host copied while nobody touched the app is there to $next',
+          (tester) async {
+            var hostClipboard = 'old';
+            var clipboard = 'mine';
+            Completer<void>? hold;
+            var reads = 0;
+            when(() => sshClient.execute(any(that: contains('pbpaste'))))
+                .thenAnswer((_) async {
+                  reads++;
+                  await hold?.future;
+                  final channel = _MockShellChannel();
+                  when(() => channel.stdout).thenAnswer(
+                    (_) => Stream.value(
+                      utf8.encode(base64Encode(utf8.encode(hostClipboard))),
+                    ),
+                  );
+                  when(() => channel.stderr)
+                      .thenAnswer((_) => const Stream<Uint8List>.empty());
+                  when(() => channel.done).thenAnswer((_) async {});
+                  return channel;
+                });
+            final messenger = tester.binding.defaultBinaryMessenger;
+            const pasteboard = MethodChannel('pasteboard');
+            messenger
+              ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+                switch (call.method) {
+                  case 'Clipboard.setData':
+                    clipboard = (call.arguments as Map)['text'] as String;
+                  case 'Clipboard.getData':
+                    return {'text': clipboard};
+                  case 'Clipboard.hasStrings':
+                    return {'value': true};
+                }
+                return null;
+              })
+              ..setMockMethodCallHandler(
+                pasteboard,
+                (call) async => call.method == 'files' ? <String>[] : null,
+              );
+            final level = UserEngagementMonitor.instance.level;
+            void enter(List<AppLifecycleState> states) =>
+                states.forEach(tester.binding.handleAppLifecycleStateChanged);
+            addTearDown(() {
+              messenger
+                ..setMockMethodCallHandler(SystemChannels.platform, null)
+                ..setMockMethodCallHandler(pasteboard, null);
+              level.value = UserEngagement.interacting;
+              enter([
+                AppLifecycleState.hidden,
+                AppLifecycleState.inactive,
+                AppLifecycleState.resumed,
+              ]);
+            });
+            await pumpScreen(tester, sharedClipboard: true);
+            await _settle(tester);
+            await tester.pump(const Duration(seconds: 2));
+            level.value = UserEngagement.watching;
+            // Well past the read that every minute starts with.
+            await tester.pump(
+              untilSharedTick(const Duration(minutes: 1)) +
+                  const Duration(seconds: 5),
+            );
+            shellWrites.clear();
+
+            hostClipboard = 'new';
+            hold = Completer<void>();
+            if (next == 'leave during a slow read') {
+              // The read of the minute is still on its way.
+              final before = reads;
+              for (var i = 0; i < 60 && reads == before; i++) {
+                await tester.pump(const Duration(seconds: 1));
+              }
+              expect(reads, before + 1);
+              await tester.pump(const Duration(seconds: 3));
+            }
+            // The first touch, or the start of leaving the app.
+            level.value = UserEngagement.interacting;
+            if (next == 'leave during a slow read') {
+              await tester.pump(const Duration(milliseconds: 100));
+            }
+            if (next == 'paste') {
+              await tester.ensureVisible(findTooltip('Paste'));
+              await tester.tap(findTooltip('Paste'));
+              await tester.pump(const Duration(milliseconds: 100));
+              expect(shellWrites, isEmpty);
+            } else {
+              enter([
+                AppLifecycleState.inactive,
+                AppLifecycleState.hidden,
+                AppLifecycleState.paused,
+              ]);
+              if (next == 'leave and return') {
+                enter([
+                  AppLifecycleState.hidden,
+                  AppLifecycleState.inactive,
+                  AppLifecycleState.resumed,
+                ]);
+              }
+              // Longer than a paste would wait.
+              await tester.pump(const Duration(seconds: 3));
+            }
+            hold.complete();
+            hold = null;
+            await _settle(tester);
+            expect(clipboard, 'new');
+            if (next == 'paste') {
+              expect(
+                utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
+                contains('new'),
+              );
+            }
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
       }
 
       for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
@@ -3369,6 +3497,30 @@ void registerTerminalScreenTests({required int partIndex}) {
       void enablePlainTuiSignals() {
         session.terminal!.write('\x1b[?1004h');
       }
+
+      testWidgets('an animated title redraws only the title', (tester) async {
+        await pumpScreen(tester);
+        session.terminal!.write('\x1b]2;Working 1\x07');
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.textContaining('Working 1'), findsOneWidget);
+        final view = tester.widget(find.byType(MonkeyTerminalView));
+
+        session.terminal!.write('\x1b]2;Working 2\x07');
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.textContaining('Working 1'), findsNothing);
+        expect(find.textContaining('Working 2'), findsOneWidget);
+        expect(tester.widget(find.byType(MonkeyTerminalView)), same(view));
+
+        // Other metadata still redraws the screen.
+        session.terminal!.write('\x1b]7;file:///srv/app\x07');
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          tester.widget(find.byType(MonkeyTerminalView)),
+          isNot(same(view)),
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      });
 
       testWidgets('shows and clears OSC 9;4 progress under the app bar', (
         tester,
@@ -11620,6 +11772,48 @@ void registerTerminalScreenTests({required int partIndex}) {
           TargetPlatform.android,
           TargetPlatform.iOS,
         }),
+      );
+
+      testWidgets(
+        'a tmux detach from elsewhere clears the bar as soon as one typed here',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          const tmuxSessionName = 'work';
+          host = _buildHost(id: host.id, tmuxSessionName: tmuxSessionName);
+          String? foreground = tmuxSessionName;
+          var checks = 0;
+          when(() => tmuxService.foregroundSessionNameOrThrow(session))
+              .thenAnswer((_) async {
+                checks++;
+                return foreground;
+              });
+          stubTmuxWindows(tmuxService, tmuxSessionName, const [
+            TmuxWindow(index: 0, name: 'shell', isActive: true),
+          ]);
+          await tester.pumpWidget(
+            buildScreen(
+              overrides: [tmuxServiceProvider.overrideWithValue(tmuxService)],
+            ),
+          );
+          await tester.pump();
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 10));
+          final confirmed = checks;
+          expect(confirmed, greaterThan(1));
+
+          // Nothing leaves a terminal without a word, so silence costs nothing.
+          await tester.pump(const Duration(seconds: 20));
+          expect(checks, confirmed);
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+
+          foreground = null;
+          shellStdoutController.add(utf8.encode('[detached (from work)]'));
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pump();
+          expect(checks, confirmed + 1);
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsNothing);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
       testWidgets(

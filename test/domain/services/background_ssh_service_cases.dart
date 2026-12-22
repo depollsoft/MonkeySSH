@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
@@ -79,6 +81,36 @@ void registerDomainServicesBackgroundSshServiceTests() {
           }
         },
       );
+
+      test('Android hears back once the connections are checked', () async {
+        final checking = Completer<void>();
+        final remove = BackgroundSshService.setConnectionCheck(
+          () => checking.future,
+        );
+        var answered = false;
+        Future<void> alarm() => TestDefaultBinaryMessengerBinding
+            .instance
+            .defaultBinaryMessenger
+            .handlePlatformMessage(
+              _backgroundSshChannel.name,
+              const StandardMethodCodec().encodeMethodCall(
+                const MethodCall('onCheckConnections'),
+              ),
+              (_) => answered = true,
+            );
+
+        unawaited(alarm());
+        await pumpEventQueue();
+        expect(answered, isFalse, reason: 'The phone must stay awake.');
+        checking.complete();
+        await pumpEventQueue();
+        expect(answered, isTrue);
+
+        remove();
+        answered = false;
+        await alarm();
+        expect(answered, isTrue);
+      });
 
       test('isBatteryOptimizationIgnored queries the native channel', () async {
         batteryOptimizationIgnored = true;

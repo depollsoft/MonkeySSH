@@ -566,7 +566,7 @@ connection's attach client id, and one of three states.
 
 - **Viewing** (`foreground: true`): the app is in the foreground with this
   connection's terminal on screen. A visible native chat also reports its
-  `bridgeId` and `acpSessionRef`. Repeated every 20 seconds.
+  `bridgeId` and `acpSessionRef`. Repeated with each heartbeat.
 - **Local** (`local: true`): the app is alive in the background with this
   attach under Android's background service, and raises some notifications
   itself. `alerts` says this connection's window bar is mounted, so the app
@@ -582,9 +582,16 @@ connection's attach client id, and one of three states.
   when the helper forwards a bell to a background window or to a device
   viewing a chat over the active terminal. A desktop notice alone leaves
   the sequence unchanged.
-  Repeated every 20 seconds. iOS suspends a backgrounded app, so iOS reports
-  idle instead.
+  Repeated with each heartbeat. iOS suspends a backgrounded app, so iOS
+  reports idle instead.
 - **Idle**: neither. Sent once.
+
+The heartbeat is 20 seconds. Because each report wakes the phone's radio, a
+report also allows for a longer one (`heartbeatSeconds: 75`), and a helper from
+0.1.337 on names what it accepts (up to 90 seconds) in its acknowledgement. The
+app reports about once a minute once every connection it reports to agreed. The
+limits below are for the 20-second heartbeat; the helper adds the extra time a
+longer one needs.
 
 A report counts while it is under 45 seconds old and the attach client is still
 attached. A device **attends** the shared active terminal when it shows the
@@ -615,6 +622,22 @@ slack), so a suspended or killed app stops covering anything within that time.
 A one-off event (`finished`, `alert`) skipped only because of local coverage
 is kept for 2 minutes and sent if the coverage lapses first; a deferred alert
 remembers its categories, so it is sent when the claim for any of them lapses.
+Between checks an Android phone may sleep through several heartbeats, which also
+lapses a claim. The app therefore reports at once when it raised a notification
+itself, and names the event in its report to that host with how many
+milliseconds ago that was, repeated until the host acknowledges it:
+`raised: {"alert:<window id>": 0, "finished:<bridge id>": 0,
+"permission:<bridge id>:<request id>": 350}` (`input` like `permission`). The
+helper drops what it kept for that device and event, and takes the same event
+as delivered if it only gets that far in the next few seconds, also when
+nothing covers it any more.
+
+A permission or input request is matched exactly, by its JSON-RPC id. A
+notification names every request that was waiting. The request is then recorded
+in its bridge like a pushed one. The bridge leaves out an id that an earlier
+request had too, because a report about that one may still be on its way, and a
+bridge from before 0.1.337 leaves out all of them. Those requests may be pushed
+as well as raised.
 
 - `permission`, `input` and `finished` skip the devices that attend the window
   or are covered locally. For native agent events, attendance requires the
@@ -713,7 +736,8 @@ The ACP bridge reports monotonic counters of permission requests, input
 requests and completed prompt turns, plus how many permission and input
 requests are pending right now. From 0.1.245 it also reports the generation of
 the oldest pending request of each kind (`oldestPendingPermission`,
-`oldestPendingInput`). While at least one device is registered for
+`oldestPendingInput`), and from 0.1.337 its JSON-RPC id (`oldestPendingIds`).
+While at least one device is registered for
 its workspace, each server polls the bridges behind its native agent windows
 every 2 seconds.
 

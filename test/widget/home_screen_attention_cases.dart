@@ -166,6 +166,36 @@ MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>
     );
 
 /// Registers tests from home_screen_attention_test.dart.
+class _SeeThroughPage extends Page<void> {
+  const _SeeThroughPage(this.child);
+
+  final Widget child;
+
+  @override
+  Route<void> createRoute(BuildContext context) => _SeeThroughRoute(this);
+}
+
+class _SeeThroughRoute extends PageRoute<void>
+    with MaterialRouteTransitionMixin<void> {
+  _SeeThroughRoute(_SeeThroughPage page) : super(settings: page);
+
+  @override
+  bool get opaque => false;
+
+  @override
+  bool get maintainState => true;
+
+  @override
+  Duration get transitionDuration => Duration.zero;
+
+  @override
+  Duration get reverseTransitionDuration => Duration.zero;
+
+  @override
+  Widget buildContent(BuildContext context) =>
+      (settings as _SeeThroughPage).child;
+}
+
 void registerWidgetHomeScreenAttentionTests() {
   group('home_screen_attention', () {
     late AppDatabase db;
@@ -229,14 +259,7 @@ void registerWidgetHomeScreenAttentionTests() {
           // tickers underneath it.
           GoRoute(
             path: '/terminal/:hostId',
-            pageBuilder: (context, state) => CustomTransitionPage<void>(
-              opaque: false,
-              transitionDuration: Duration.zero,
-              reverseTransitionDuration: Duration.zero,
-              transitionsBuilder: (context, animation, secondary, child) =>
-                  child,
-              child: record(state),
-            ),
+            pageBuilder: (context, state) => _SeeThroughPage(record(state)),
           ),
           GoRoute(
             path: '/agents/chat',
@@ -375,6 +398,57 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(under(8), findsOneWidget);
       },
     );
+
+    testWidgets('badges rest only while a page covers Home', (tester) async {
+      await pumpHome(tester);
+      final badge = find.byKey(
+        const ValueKey('tmux-badge-9'),
+        skipOffstage: false,
+      );
+      bool moves() => TickerMode.valuesOf(
+        tester.element(find.text('side · 2 windows', skipOffstage: false)),
+      ).enabled;
+      expect(moves(), isTrue);
+
+      final home = tester.element(badge);
+      unawaited(
+        showDialog<void>(context: home, builder: (_) => const AlertDialog()),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(moves(), isTrue);
+      Navigator.of(home, rootNavigator: true).pop();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      await tester.tap(find.text('Beta').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(opened, isNotEmpty);
+      expect(moves(), isFalse);
+      Navigator.of(home).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(moves(), isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('a badge asks for window titles only while it lists them', (
+      tester,
+    ) async {
+      await pumpHome(tester);
+      final summary = find.text('side · 2 windows');
+      final viewers = ProviderScope.containerOf(tester.element(summary))
+          .read(windowTitleViewersProvider);
+      final listed = viewers.contains(9);
+      await tester.tap(summary);
+      await tester.pump();
+      expect(viewers.contains(9), !listed);
+      await tester.tap(summary);
+      await tester.pump();
+      expect(viewers.contains(9), listed);
+    });
 
     testWidgets('separate workspaces on one host each keep their windows', (
       tester,

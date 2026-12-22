@@ -34,6 +34,7 @@ import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_exec_queue.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/user_engagement.dart';
 import '../models/acp_request_focus.dart';
 import '../widgets/acp_session_presentation.dart';
 import 'agent_usage_rings_provider.dart';
@@ -233,7 +234,7 @@ const _maxFailureBackoffIntervals = 12;
 
 /// Refreshes [HostBridgeMetadata] every [connectionAttentionPollInterval].
 class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
-  Timer? _timer;
+  EngagementTimer? _timer;
   Timer? _pause;
   Timer? _release;
   AppLifecycleListener? _lifecycle;
@@ -314,9 +315,9 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
 
   void _startTimer() {
     _timer?.cancel();
-    _timer = Timer.periodic(
-      connectionAttentionPollInterval,
-      (_) => unawaited(poll()),
+    _timer = EngagementTimer(
+      interval: connectionAttentionPollInterval,
+      onTick: () => unawaited(poll()),
     );
   }
 

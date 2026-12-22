@@ -20,6 +20,7 @@ const (
 	acpPushKindPermission            = "permission"
 	acpPushKindInput                 = "input"
 	acpMaxObservedMessageSessions    = 64
+	acpMaxAskedID                    = 128
 	acpMaxObservedMessagesPerSession = 64
 )
 
@@ -38,6 +39,8 @@ type acpBridgePushSignals struct {
 	// kind and generation. Entries whose request is no longer pending are
 	// pruned when counted.
 	attention map[string]acpAttentionRequest
+	// askedIDs holds the ids of all such requests, pending or not.
+	askedIDs map[string]struct{}
 	// prompts maps in-flight client session/prompt request ids to their
 	// session, submission order/sequence, and settlement state.
 	prompts         map[string]acpPendingPrompt
@@ -198,6 +201,10 @@ func (p *acpBridgePushSignals) oldestUnsettledPromptLocked(sessionID string, eve
 
 // acpAttentionRequest is a provider request that waits on the user.
 type acpAttentionRequest struct {
+	// id is the request's JSON-RPC id, or empty when an earlier request had it
+	// too. The app names what it raised by this id, and such a report can
+	// still be on its way when the id comes back.
+	id     string
 	method string
 	// generation is the request's number among requests of its kind: the
 	// kind's counter just after the request.
@@ -210,6 +217,21 @@ type acpAttentionRequest struct {
 type acpPendingAttention struct {
 	permission, input             int
 	oldestPermission, oldestInput acpAttentionRequest
+}
+
+// oldestIDs has the JSON-RPC id of the oldest pending request of each kind,
+// unless the id names more than one request.
+func (a acpPendingAttention) oldestIDs() map[string]string {
+	ids := map[string]string{}
+	for kind, request := range map[string]acpAttentionRequest{
+		acpPushKindPermission: a.oldestPermission,
+		acpPushKindInput:      a.oldestInput,
+	} {
+		if request.id != "" {
+			ids[kind] = request.id
+		}
+	}
+	return ids
 }
 
 func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id string, params json.RawMessage) {
@@ -237,7 +259,16 @@ func (p *acpBridgePushSignals) observeProviderRequestLocked(method string, id st
 			sessionRef = acpPushSessionIDRef(p.prompts[acpRequestKey(scope.RequestID)].sessionID)
 		}
 	}
-	p.attention[id] = acpAttentionRequest{method: method, generation: generation, sessionRef: sessionRef}
+	unique := id
+	if _, used := p.askedIDs[id]; used || len(id) > acpMaxAskedID {
+		unique = ""
+	} else {
+		if p.askedIDs == nil {
+			p.askedIDs = map[string]struct{}{}
+		}
+		p.askedIDs[id] = struct{}{}
+	}
+	p.attention[id] = acpAttentionRequest{id: unique, method: method, generation: generation, sessionRef: sessionRef}
 }
 
 // observeProviderResponseLocked ends the prompt turn id. busy, when set,

@@ -19,6 +19,7 @@ import 'port_forward_runtime_service.dart';
 import 'settings_service.dart';
 import 'ssh_service.dart';
 import 'sync_snapshot.dart';
+import 'user_engagement.dart';
 
 /// Platforms with local network discovery and a pairing flow.
 bool get supportsNearbySync =>
@@ -61,7 +62,7 @@ class NearbySyncController extends ChangeNotifier {
   NearbyNetwork? _reader;
   String? _enrollment;
   Timer? _debounce;
-  Timer? _retry;
+  EngagementTimer? _retry;
   bool _allowed = false;
   Future<void>? _starting;
   bool _disposed = false;
@@ -299,14 +300,17 @@ class NearbySyncController extends ChangeNotifier {
     final starting = _starting;
     if (starting != null) return starting;
     if (_network != null) return Future.value();
-    _retry ??= Timer.periodic(const Duration(minutes: 1), (_) {
-      final network = _network;
-      if (network == null) {
-        unawaited(_start());
-      } else if (_starting == null) {
-        unawaited(network.sync());
-      }
-    });
+    _retry ??= EngagementTimer(
+      interval: const Duration(minutes: 1),
+      onTick: () {
+        final network = _network;
+        if (network == null) {
+          unawaited(_start());
+        } else if (_starting == null) {
+          unawaited(network.sync());
+        }
+      },
+    );
     return _starting = _open(value, _generation);
   }
 

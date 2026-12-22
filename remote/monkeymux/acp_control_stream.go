@@ -46,6 +46,10 @@ type acpControlStream struct {
 	unacked    int
 	input      [][]byte
 	inputBytes int
+	pace       acpStreamPace
+
+	// sendMu is held while output is taken and sent; see flushOutput.
+	sendMu sync.Mutex
 }
 
 func validAcpControlStreamID(id string) bool {
@@ -73,6 +77,7 @@ func (c *controlClient) openAcpControlStream(request controlMessage) {
 	stream := &acpControlStream{id: request.Stream, client: c}
 	stream.cond = sync.NewCond(&stream.mu)
 	c.acpStreamsMu.Lock()
+	stream.pace.interval = c.acpStreamPace
 	switch {
 	case c.acpStreamsClosed:
 		c.acpStreamsMu.Unlock()
@@ -248,15 +253,7 @@ func (s *acpControlStream) readLoop(conn net.Conn) {
 			cut = utf8CompletePrefix(buffer[:total])
 		}
 		if cut > 0 {
-			s.mu.Lock()
-			s.unacked += cut
-			s.mu.Unlock()
-			s.client.send(controlResponse{
-				Type:   "acp_stream_data",
-				Stream: s.id,
-				Data:   string(buffer[:cut]),
-				Bytes:  cut,
-			})
+			s.relayOutput(buffer[:cut])
 		}
 		carried = copy(buffer, buffer[cut:total])
 		if err != nil {
@@ -270,6 +267,7 @@ func (s *acpControlStream) readLoop(conn net.Conn) {
 // relay loops can fail at once, and either may close the stream first, so the
 // one call that removes it is the one that reports it.
 func (s *acpControlStream) fail(err error) {
+	s.flushOutput()
 	removed := s.client.removeAcpControlStream(s)
 	s.close()
 	if !removed {
@@ -293,6 +291,8 @@ func (s *acpControlStream) close() bool {
 	conn := s.conn
 	s.input = nil
 	s.inputBytes = 0
+	s.pace.stopTimerLocked()
+	s.pace.pending = nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	if conn != nil {

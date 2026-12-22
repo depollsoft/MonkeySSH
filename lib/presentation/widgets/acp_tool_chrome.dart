@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart'
     show contrastRatio, legibleColor;
+import '../../domain/services/user_engagement.dart';
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart' show legibleDiffColor;
 import 'cursor_block.dart';
@@ -294,7 +295,8 @@ class AcpToolElapsedLabel extends StatefulWidget {
 }
 
 class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
-  Timer? _timer;
+  EngagementTimer? _timer;
+  String? _shown;
 
   DateTime _currentTime() => (widget.now ?? DateTime.now)();
 
@@ -333,10 +335,21 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
       _timer = null;
       return;
     }
-    _timer ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
-      if (mounted) setState(() {});
-    });
+    _timer ??= EngagementTimer(
+      interval: const Duration(milliseconds: 250),
+      onTick: _tick,
+    );
   }
+
+  // After ten seconds the label changes only once a second.
+  void _tick() {
+    if (_label(_currentTime().difference(widget.startedAt)) != _shown) {
+      setState(() {});
+    }
+  }
+
+  static String _label(Duration elapsed) =>
+      formatAcpToolDuration(elapsed.isNegative ? Duration.zero : elapsed);
 
   @override
   Widget build(BuildContext context) {
@@ -345,7 +358,7 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
     if (elapsed.isNegative && widget.completedAt != null) {
       return const SizedBox.shrink();
     }
-    final clamped = elapsed.isNegative ? Duration.zero : elapsed;
+    final label = _shown = _label(elapsed);
     final mono = AcpChatTypography.monoStyleOf(context);
     final scheme = Theme.of(context).colorScheme;
     final surfaces = AcpToolSurfaces.of(context);
@@ -354,7 +367,7 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
       background: surfaces.header,
     );
     return Text(
-      formatAcpToolDuration(clamped),
+      label,
       style:
           widget.style ??
           mono.copyWith(

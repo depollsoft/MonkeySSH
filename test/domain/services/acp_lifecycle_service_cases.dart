@@ -41,6 +41,7 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
           String? subtitle,
           String body,
           AcpNotificationPayload payload,
+          List<String> requestIds,
         })
       >[];
 
@@ -51,6 +52,7 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
     required String body,
     required AcpNotificationPayload payload,
     String? subtitle,
+    List<String> requestIds = const [],
   }) async {
     calls.add((
       id: notificationId,
@@ -58,6 +60,7 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
       subtitle: subtitle,
       body: body,
       payload: payload,
+      requestIds: requestIds,
     ));
   }
 }
@@ -578,6 +581,58 @@ void registerDomainServicesAcpLifecycleServiceTests() {
             AcpNotificationKind.completion,
           ]);
         });
+      },
+    );
+
+    test(
+      'an approval names every pending request by its JSON-RPC id',
+      () async {
+        final initial = fakeAcpSession();
+        final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+        addTearDown(fakeManager.dispose);
+        final notifications = _RecordingAcpNotificationService();
+        addTearDown(notifications.dispose);
+        final testLifecycle = AcpLifecycleService(
+          sessionManager: fakeManager,
+          hasActiveSshSession: (_) => true,
+          notificationService: notifications,
+          diagnostics: const NoopDiagnosticsLogger(),
+        )..start();
+        addTearDown(testLifecycle.dispose);
+        await _pump();
+        await testLifecycle.handleBackground();
+        fakeManager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initial.copyWith(
+                pendingPermissions: [
+                  for (final key in [
+                    'n:7#12',
+                    's:7#13',
+                    's:a#"b#14',
+                    's:#15',
+                    'odd',
+                  ])
+                    AcpPendingPermission(
+                      requestKey: key,
+                      sessionId: initial.key.acpSessionId,
+                      toolCallId: key,
+                      options: const [],
+                      requestedAt: DateTime(2026),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        );
+        await _pump();
+
+        expect(notifications.calls.single.requestIds, [
+          '7',
+          '"7"',
+          r'"a#\"b"',
+          '""',
+        ]);
       },
     );
 

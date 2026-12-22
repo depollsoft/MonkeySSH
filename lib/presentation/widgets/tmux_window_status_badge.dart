@@ -124,22 +124,21 @@ class _TmuxWindowStatusBadgeState extends State<TmuxWindowStatusBadge> {
     super.dispose();
   }
 
+  // The status changes once, when the window has been quiet for long enough,
+  // so one timer for that moment replaces checking every second.
   void _updateIdleRefreshTimer() {
-    final tickersEnabled = TickerMode.valuesOf(context).enabled;
+    _idleRefreshTimer?.cancel();
+    _idleRefreshTimer = null;
+    final untilIdle = widget.window.timeUntilLocallyIdle;
     if (_usesInferredActivity ||
-        !widget.window.needsLocalIdleRefresh ||
-        !tickersEnabled) {
-      _idleRefreshTimer?.cancel();
-      _idleRefreshTimer = null;
+        untilIdle == null ||
+        !TickerMode.valuesOf(context).enabled) {
       return;
     }
-    _idleRefreshTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+    _idleRefreshTimer = Timer(untilIdle, () {
       if (!mounted) return;
-      if (!widget.window.needsLocalIdleRefresh) {
-        _idleRefreshTimer?.cancel();
-        _idleRefreshTimer = null;
-      }
       setState(() {});
+      _updateIdleRefreshTimer();
     });
   }
 

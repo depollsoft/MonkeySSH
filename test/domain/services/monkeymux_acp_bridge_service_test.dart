@@ -33,6 +33,7 @@ import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
@@ -5300,7 +5301,10 @@ touch "$HOME/installed"
             'type': 'hello',
             'status': 'ok',
             'version': server.version,
-            'capabilities': [if (server.relay) monkeyMuxAcpStreamCapability],
+            'capabilities': [
+              if (server.relay) monkeyMuxAcpStreamCapability,
+              'output-pace-v1',
+            ],
           }),
         );
         return control.session;
@@ -5421,6 +5425,89 @@ touch "$HOME/installed"
           timeout: const Duration(seconds: 10),
         );
         await _waitUntil(() => acknowledged() == sent);
+      },
+    );
+
+    test(
+      'an untouched chat stays live and costs almost no upstream traffic',
+      () async {
+        final level = UserEngagementMonitor.instance.level;
+        addTearDown(() => level.value = UserEngagement.interacting);
+        final h = harness(connectionId: 1815);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        addTearDown(transport.close);
+        var received = 0;
+        final frames = transport.incomingFrames.listen((_) => received += 1);
+        addTearDown(frames.cancel);
+        await _waitUntil(() => transport.isConnected);
+        final stream = framesOfType(
+          h.streamFrames,
+          'acp_stream_open',
+        ).single['stream'];
+        expect(framesOfType(h.streamFrames, 'acp_stream_pace'), isEmpty);
+
+        level.value = UserEngagement.watching;
+        h.mux.syncWhatIsShown();
+        await pumpEventQueue();
+        expect(framesOfType(h.streamFrames, 'acp_stream_pace'), isEmpty);
+
+        Future<void> receive(int sequence, {int padding = 100}) async {
+          final output = _historyOutput(sequence, {
+            'jsonrpc': '2.0',
+            'method': 'tail',
+            'params': {'pad': 'p' * padding},
+          });
+          h.controls.single.addText(
+            _frame({
+              'type': 'acp_stream_data',
+              'stream': stream,
+              'data': output,
+              'bytes': utf8.encode(output).length,
+            }),
+          );
+          await _waitUntil(() => received == sequence);
+          await pumpEventQueue();
+        }
+
+        await receive(1);
+        h.streamFrames.clear();
+        for (var sequence = 2; sequence <= 40; sequence++) {
+          await receive(sequence);
+        }
+        expect(h.streamFrames, isEmpty);
+
+        // The server never runs out of credit.
+        await receive(41, padding: 80 * 1024);
+        expect(
+          framesOfType(h.streamFrames, 'acp_stream_ack').single['bytes'],
+          greaterThan(80 * 1024),
+        );
+
+        level.value = UserEngagement.away;
+        h.mux.syncWhatIsShown();
+        h.mux.syncWhatIsShown();
+        await pumpEventQueue();
+        expect(framesOfType(h.streamFrames, 'acp_stream_pace'), [
+          containsPair('paceMs', 10000),
+        ]);
+        h.streamFrames.clear();
+
+        level.value = UserEngagement.interacting;
+        h.mux.syncWhatIsShown();
+        await pumpEventQueue();
+        expect(
+          framesOfType(h.streamFrames, 'acp_stream_pace').single,
+          isNot(contains('paceMs')),
+        );
+        await receive(42);
+        final acks = framesOfType(h.streamFrames, 'acp_stream_write').map(
+          (frame) => _decodeFrame(utf8.encode(frame['data']! as String))['ack'],
+        );
+        expect(acks.last, 42);
       },
     );
 

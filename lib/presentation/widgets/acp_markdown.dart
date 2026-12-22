@@ -12,6 +12,7 @@ import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_code_block.dart';
 import 'acp_inline_image.dart';
+import 'acp_markdown_body.dart';
 import 'acp_markdown_data_images.dart';
 import 'acp_markdown_paths.dart';
 
@@ -91,6 +92,7 @@ class AcpMarkdown extends StatefulWidget {
 class _AcpMarkdownState extends State<AcpMarkdown> {
   late String _normalizedData;
   late Widget _body;
+  final _pathSyntax = AcpMarkdownPathSyntax();
   ({
     ThemeData theme,
     TextStyle monoStyle,
@@ -118,7 +120,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
     if (oldWidget.data != widget.data) {
       _normalizedData = normalizeAcpMarkdownDataImages(widget.data);
     }
-    // `MarkdownBody` captures its builders and image widgets at parse time, so
+    // `AcpMarkdownBody` captures its builders and image widgets, so
     // callbacks are read through this State when invoked and only their
     // presence (which decides path detection and image wiring) re-parses.
     if (oldWidget.data != widget.data ||
@@ -231,10 +233,15 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
   Widget _buildMarkdownBody(BuildContext context) {
     final styleSheet = _resolveStyleSheet(context);
 
-    return MarkdownBody(
+    return AcpMarkdownBody(
       data: _normalizedData,
       selectable: true,
       styleSheet: styleSheet,
+      blockInputs: (
+        widget.onTapLink == null,
+        widget.imageResolver == null,
+        widget.onTapImage == null,
+      ),
       softLineBreak: true,
       // CommonMark makes a paragraph followed by `---` a setext heading, so
       // agent prose that closes a section with a divider rendered as a large
@@ -242,7 +249,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       // the stock ones, so the rule ends the paragraph before the setext rule
       // sees the line. `===` headings are unchanged.
       blockSyntaxes: const [md.HorizontalRuleSyntax()],
-      inlineSyntaxes: [if (widget.onTapLink != null) AcpMarkdownPathSyntax()],
+      inlineSyntaxes: [if (widget.onTapLink != null) _pathSyntax],
       onTapLink: _onTapLink,
       imageBuilder: _buildImage,
       builders: {

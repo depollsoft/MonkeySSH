@@ -804,6 +804,11 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         !mounted) {
       return;
     }
+    // With underlines off and none left to clear, output needs no extra frame.
+    if (_visibleTerminalPathUnderlines.isEmpty &&
+        !_showsTerminalPathUnderlines) {
+      return;
+    }
 
     _isTerminalPathUnderlineRefreshQueued = true;
     WidgetsBinding.instance
@@ -816,6 +821,10 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         _refreshVisibleTerminalPathUnderlines();
       });
   }
+
+  bool get _showsTerminalPathUnderlines =>
+      ref.read(terminalPathLinksNotifierProvider) &&
+      ref.read(terminalPathLinkUnderlinesNotifierProvider);
 
   void _refreshVisibleTerminalPathUnderlines() {
     final diagnostics = DiagnosticsLogService.instance;
@@ -846,10 +855,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
 
   void _refreshVisibleTerminalPathUnderlinesImpl() {
     final terminalViewState = _terminalViewKey.currentState;
-    final showsUnderlines =
-        ref.read(terminalPathLinksNotifierProvider) &&
-        ref.read(terminalPathLinkUnderlinesNotifierProvider);
-    if (!_isMobilePlatform || !showsUnderlines || terminalViewState == null) {
+    if (!_isMobilePlatform ||
+        !_showsTerminalPathUnderlines ||
+        terminalViewState == null) {
       if (_visibleTerminalPathUnderlines.isNotEmpty) {
         _visibleTerminalPathUnderlines =
             const <

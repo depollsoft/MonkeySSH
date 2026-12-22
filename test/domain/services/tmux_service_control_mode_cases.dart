@@ -1299,6 +1299,64 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         );
       });
 
+      test('agents that went silent are not probed until they print', () async {
+        final client = _MockSshClient();
+        final session = _buildSession(client, connectionId: 39);
+        var now = DateTime.utc(2026);
+        final service = TmuxService(
+          now: () => now,
+          agentSessionMetadataRefreshDebounce: const Duration(milliseconds: 1),
+          agentSessionMetadataPeriodicRefreshInterval: const Duration(
+            milliseconds: 20,
+          ),
+        );
+        addTearDown(() => service.clearCache(session.connectionId));
+        String windowLine(int activity) =>
+            _tmuxWindowLine(id: '@42', panePid: 42, activity: activity);
+        final control = StreamController<Uint8List>();
+        addTearDown(control.close);
+        String? subscription;
+        final controlSession = _buildInteractiveExecSession(
+          stdoutController: control,
+          onWrite: (value) =>
+              subscription ??= RegExp(r"flutty-[^:'\s]+")
+                  .firstMatch(value)
+                  ?.group(0),
+        );
+        var probes = 0;
+        _stubExec(client, (command) async {
+          if (_isCopilotMetadataCommand(command)) probes++;
+          if (command.contains('list-windows')) {
+            return _buildOpenExecSession(
+              stdout: '${windowLine(1000)}\n${_doneMarker()}',
+            );
+          }
+          return command.contains('attach-session')
+              ? controlSession
+              : _buildOpenExecSession(stdout: _doneMarker());
+        });
+        await service.listWindows(session, 'main');
+        final changes = service
+            .watchWindowChanges(session, 'main')
+            .listen((_) {});
+        addTearDown(changes.cancel);
+        await _waitUntil(() => subscription != null && probes >= 3);
+
+        now = now.add(const Duration(minutes: 3));
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        final whenSilent = probes;
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        expect(probes, whenSilent);
+
+        control.add(
+          _utf8Bytes(
+            '%subscription-changed $subscription \$1 @42 0 %42 : '
+            '${windowLine(1001)}\n',
+          ),
+        );
+        await _waitUntil(() => probes > whenSilent);
+      });
+
       test('Copilot metadata refreshes wait for exec channel backoff', () async {
         final client = _MockSshClient();
         final session = _buildSession(client, connectionId: 35);
@@ -3615,6 +3673,7 @@ String _tmuxWindowLine({
   required String id,
   required int panePid,
   String title = 'Title',
+  int activity = 100,
 }) => [
   '0',
   'copilot',
@@ -3623,12 +3682,20 @@ String _tmuxWindowLine({
   '/tmp/project',
   '*',
   title,
-  '100',
+  '$activity',
   'copilot',
   '',
   id,
   '$panePid',
 ].join(tmuxWindowFieldSeparator);
+
+Future<void> _waitUntil(bool Function() condition) async {
+  for (var attempt = 0; attempt < 200; attempt++) {
+    if (condition()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+  fail('Timed out waiting for condition');
+}
 
 bool _isCopilotMetadataCommand(String command) =>
     command.contains('ps -eo pid=,ppid=,comm=,args=');

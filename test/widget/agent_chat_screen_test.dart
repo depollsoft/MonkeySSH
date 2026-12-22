@@ -2390,6 +2390,65 @@ void main() {
     expect(find.text('Current updated'), findsOneWidget);
   });
 
+  testWidgets('a reply that streams in leaves the composer as it is', (
+    tester,
+  ) async {
+    final session =
+        fakeAcpSession(
+          timeline: fakeAcpTimeline('Started'),
+          modelState: const AcpModelState(
+            currentModelId: 'model-one',
+            availableModels: [
+              AcpModelInfo(id: 'model-one', name: 'First'),
+              AcpModelInfo(id: 'model-two', name: 'Second'),
+            ],
+          ),
+        ).copyWith(
+          activeModel: const AcpActiveModel(id: 'model-one', label: 'First'),
+        );
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+    final composer = find.byType(AcpComposer);
+    final before = tester.widget(composer);
+
+    for (final reply in ['Started now', 'Started now, still going']) {
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            session.copyWith(
+              timeline: fakeAcpTimeline(reply),
+              lastActivityAt: DateTime(2026, 12, 22, 0, 0, reply.length),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(reply), findsOneWidget);
+      expect(tester.widget(composer), same(before));
+    }
+
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          session.copyWith(
+            modelState: AcpModelState(
+              currentModelId: 'model-two',
+              availableModels: session.modelState!.availableModels,
+            ),
+            activeModel: const AcpActiveModel(id: 'model-two', label: 'Second'),
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.widget(composer), isNot(same(before)));
+    expect(
+      find.descendant(of: composer, matching: find.textContaining('Second')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('renders the live timeline and composer on mobile', (
     tester,
   ) async {

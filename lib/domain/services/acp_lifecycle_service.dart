@@ -4,6 +4,7 @@ import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/repositories/host_repository.dart';
+import '../models/acp_client_capabilities.dart' show acpHostRequestId;
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_session_activity.dart';
@@ -473,6 +474,18 @@ class AcpLifecycleService {
         ], title: title),
         body: body,
         payload: payload,
+        requestIds: [
+          for (final key in switch (kind) {
+            AcpNotificationKind.permission => session.pendingPermissions.map(
+              (request) => request.requestKey,
+            ),
+            AcpNotificationKind.input => session.pendingElicitations.map(
+              (request) => request.requestKey,
+            ),
+            _ => const <String>[],
+          })
+            ?acpHostRequestId(key),
+        ],
       );
     } finally {
       if (!pending.deferred) _pendingNotifications.remove(pending);

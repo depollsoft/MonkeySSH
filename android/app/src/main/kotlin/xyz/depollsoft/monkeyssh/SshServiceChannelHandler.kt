@@ -61,6 +61,22 @@ object SshServiceChannelHandler {
         }
     }
 
+    /** Asks Dart to check its connections; [onDone] runs once they answered. */
+    fun checkConnections(onDone: () -> Unit) {
+        val channel = methodChannel ?: return onDone()
+        channel.invokeMethod(
+            "onCheckConnections",
+            null,
+            object : MethodChannel.Result {
+                override fun success(result: Any?) = onDone()
+
+                override fun error(code: String, message: String?, details: Any?) = onDone()
+
+                override fun notImplemented() = onDone()
+            },
+        )
+    }
+
     private fun handleMethodCall(
         call: MethodCall,
         result: MethodChannel.Result,

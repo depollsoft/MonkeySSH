@@ -1,6 +1,6 @@
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
+
+import 'ambient_clock.dart';
 
 /// The MonkeySSH brand mark: a terminal cursor block (`▮`) that can blink.
 ///
@@ -9,9 +9,9 @@ import 'package:material_ui/material_ui.dart';
 /// terminal cursor, and honors the platform "reduce motion" setting by rendering
 /// static when animations are disabled.
 ///
-/// The blink is driven by a [Timer] (a hard on/off toggle, like a real terminal
-/// cursor) rather than a repeating animation, so it never blocks
-/// `WidgetTester.pumpAndSettle` in tests.
+/// The blink follows the shared [AmbientClock] (a hard on/off toggle, like a
+/// real terminal cursor) rather than a repeating animation, so any number of
+/// cursors cost one frame per blink, and `WidgetTester.pumpAndSettle` settles.
 class CursorBlock extends StatefulWidget {
   /// Creates a [CursorBlock].
   const CursorBlock({super.key, this.color, this.size, this.blink = true});
@@ -31,7 +31,7 @@ class CursorBlock extends StatefulWidget {
 }
 
 class _CursorBlockState extends State<CursorBlock> {
-  Timer? _timer;
+  bool _blinking = false;
   bool _on = true;
 
   @override
@@ -50,24 +50,29 @@ class _CursorBlockState extends State<CursorBlock> {
 
   @override
   void dispose() {
-    _timer?.cancel();
+    if (_blinking) AmbientClock.instance.removeListener(_toggle);
     super.dispose();
   }
 
   void _syncTimer() {
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final tickersEnabled = TickerMode.valuesOf(context).enabled;
-    if (widget.blink && !reduceMotion && tickersEnabled) {
-      _timer ??= Timer.periodic(const Duration(milliseconds: 530), (_) {
-        if (mounted) {
-          setState(() => _on = !_on);
-        }
-      });
+    final blinking = widget.blink && !reduceMotion && tickersEnabled;
+    if (!blinking) _on = true;
+    if (blinking == _blinking) return;
+    _blinking = blinking;
+    if (blinking) {
+      AmbientClock.instance.addListener(_toggle);
     } else {
-      _timer?.cancel();
-      _timer = null;
-      _on = true;
+      AmbientClock.instance.removeListener(_toggle);
     }
+  }
+
+  // Follows the clock's beat rather than flipping, so cursors that appeared at
+  // different times blink together.
+  void _toggle() {
+    final on = AmbientClock.instance.beats.isEven;
+    if (on != _on) setState(() => _on = on);
   }
 
   @override
@@ -194,6 +199,10 @@ class _RenderCursorBox extends RenderBox {
       markNeedsPaint();
     }
   }
+
+  // A blink then repaints the block alone, not the surface it sits on.
+  @override
+  bool get isRepaintBoundary => true;
 
   Size get _boxSize => Size(_boxWidth, _boxHeight);
 

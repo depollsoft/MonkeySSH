@@ -24,6 +24,7 @@ import 'remote_shell_awk_helpers.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
+import 'user_engagement.dart';
 import 'windows_remote_powershell.dart';
 
 /// Whether the app is in the foreground, so periodic remote polling may run.
@@ -855,38 +856,49 @@ class TmuxService implements RemoteMultiplexerService {
     }
     final connectionId = session.connectionId;
     final state = _stateFor(connectionId)..metadataPeriodicSession = session;
-    if (state.metadataPeriodicTimer != null) {
-      return;
-    }
-    state.metadataPeriodicTimer = Timer(
-      _agentSessionMetadataPeriodicRefreshInterval,
-      () {
+    state.metadataPeriodicTimer ??= EngagementTimer(
+      interval: _agentSessionMetadataPeriodicRefreshInterval,
+      onTick: () {
         if (!_ownsState(connectionId, state)) return;
-        state.metadataPeriodicTimer = null;
         final queuedSession = state.metadataPeriodicSession;
-        if (queuedSession == null) {
+        final panePids = _hasWindowObserverForConnection(connectionId)
+            ? _cachedAgentPanePidsForConnection(connectionId)
+            : const <int>{};
+        if (queuedSession == null || panePids.isEmpty) {
+          _cancelAgentSessionMetadataPeriodicRefresh(connectionId);
           return;
         }
-        if (!_hasWindowObserverForConnection(connectionId)) {
-          state.metadataPeriodicSession = null;
-          return;
-        }
-        final panePids = _cachedAgentPanePidsForConnection(connectionId);
-        if (panePids.isEmpty) {
-          state.metadataPeriodicSession = null;
-          return;
-        }
-        // Backgrounded: keep the timer alive but skip the remote probe.
-        if (_isAppForeground()) {
+        if (_isAppForeground() && _agentsWereActive(state)) {
           _scheduleAgentSessionMetadataRefreshForPanePids(
             queuedSession,
             panePids,
             force: true,
           );
         }
-        _ensureAgentSessionMetadataPeriodicRefresh(queuedSession);
       },
     );
+  }
+
+  /// Whether an agent's window printed something in the last two minutes, or
+  /// may have. A silent agent has no new session or title to report, and each
+  /// probe wakes the phone's radio and runs ps and lsof on the host.
+  bool _agentsWereActive(_TmuxConnectionState state) {
+    final activity = {
+      for (final windows in state.windowSnapshotCache.values)
+        for (final window in windows)
+          if (window.foregroundAgentTool != null)
+            (window.panePid, window.lastActivityEpochSeconds),
+    };
+    final now = _now();
+    final since = state.agentActivityAt;
+    if (since == null || !setEquals(activity, state.agentActivity)) {
+      state
+        ..agentActivity = activity
+        ..agentActivityAt = now;
+      return true;
+    }
+    return activity.any((window) => window.$2 == null) ||
+        now.difference(since).abs() <= const Duration(minutes: 2);
   }
 
   void _cancelAgentSessionMetadataPeriodicRefresh(int connectionId) {
@@ -3155,7 +3167,11 @@ class _TmuxConnectionState {
   Map<int, _ActiveAgentSessionMetadata>? metadataCache;
   Future<void>? metadataRequest;
   Set<int>? metadataRequestPanePids;
-  Timer? metadataPeriodicTimer;
+  EngagementTimer? metadataPeriodicTimer;
+  // The agents' last output times, and when they last changed on this
+  // device's clock.
+  Set<(int?, int?)> agentActivity = const {};
+  DateTime? agentActivityAt;
   SshSession? metadataPeriodicSession;
   DateTime? metadataRefreshedAt;
   _TmuxExecChannelBackoff? execChannelBackoff;
@@ -4184,7 +4200,7 @@ class _TmuxWindowChangeObserver {
   StreamSubscription<void>? _doneSubscription;
   Timer? _debounceTimer;
   Timer? _restartTimer;
-  Timer? _heartbeatTimer;
+  EngagementTimer? _heartbeatTimer;
   SSHSession? _controlSession;
   Future<void>? _startFuture;
   Future<void>? _disposeFuture;
@@ -4194,8 +4210,18 @@ class _TmuxWindowChangeObserver {
   bool _inForeignControlBlock = false;
   String? _foreignControlBlockId;
   bool _preserveScheduledReloadThroughSnapshots = false;
+  bool _scheduledReloadIsRoutine = true;
   int _restartAttempts = 0;
+  DateTime? _controlStartedAt;
+
+  /// How long a control session must last before its loss is a new problem. A
+  /// host that accepts the channel and drops it at once keeps backing off.
+  static const _stableControlSession = Duration(seconds: 10);
   DateTime? _lastControlActivity;
+
+  /// Whether this control session delivers window changes as they happen.
+  /// Older versions of tmux do not.
+  bool _subscriptionReports = false;
 
   String get _subscriptionName =>
       'flutty-${session.connectionId}-${sessionName.hashCode.abs()}';
@@ -4353,8 +4379,9 @@ class _TmuxWindowChangeObserver {
         onError: _handleControlFailure,
       );
       _configureControlSession();
-      _restartAttempts = 0;
-      _lastControlActivity = service._now();
+      _controlStartedAt = service._now();
+      _lastControlActivity = _controlStartedAt;
+      _subscriptionReports = false;
       _startHeartbeat();
       DiagnosticsLogService.instance.info(
         'tmux.watch',
@@ -4412,6 +4439,10 @@ class _TmuxWindowChangeObserver {
     final notification = _classifyTmuxControlLine(trimmed, _subscriptionName);
     final event = _parseTmuxWindowChangeEvent(trimmed, notification);
     if (event is TmuxWindowSnapshotEvent) {
+      if (!_subscriptionReports) {
+        _subscriptionReports = true;
+        _startHeartbeat();
+      }
       if (!_preserveScheduledReloadThroughSnapshots) {
         _cancelScheduledReload();
       }
@@ -4580,23 +4611,30 @@ class _TmuxWindowChangeObserver {
     _debounceTimer?.cancel();
     _debounceTimer = null;
     _preserveScheduledReloadThroughSnapshots = false;
+    _scheduledReloadIsRoutine = true;
   }
 
-  void _scheduleReloadEvent({bool preserveThroughSnapshots = false}) {
+  void _scheduleReloadEvent({
+    bool preserveThroughSnapshots = false,
+    bool isRoutineCheck = false,
+  }) {
     if (_disposed) return;
     _debounceTimer?.cancel();
+    _scheduledReloadIsRoutine = _scheduledReloadIsRoutine && isRoutineCheck;
     _preserveScheduledReloadThroughSnapshots =
         _preserveScheduledReloadThroughSnapshots || preserveThroughSnapshots;
     _debounceTimer = Timer(_eventDebounce, () {
+      final isRoutineCheck = _scheduledReloadIsRoutine;
       _debounceTimer = null;
       _preserveScheduledReloadThroughSnapshots = false;
+      _scheduledReloadIsRoutine = true;
       if (!_disposed && !_controller.isClosed) {
         DiagnosticsLogService.instance.debug(
           'tmux.watch',
           'emit_scheduled_reload',
           fields: {'connectionId': session.connectionId},
         );
-        _controller.add(const TmuxWindowReloadEvent());
+        _controller.add(TmuxWindowReloadEvent(isRoutineCheck: isRoutineCheck));
       }
     });
   }
@@ -4648,6 +4686,12 @@ class _TmuxWindowChangeObserver {
         !_controller.hasListener) {
       return;
     }
+    final startedAt = _controlStartedAt;
+    _controlStartedAt = null;
+    if (startedAt != null &&
+        service._now().difference(startedAt) >= _stableControlSession) {
+      _restartAttempts = 0;
+    }
     final delay = resolveTmuxControlRestartDelay(
       _restartAttempts,
       channelOpenFailure: channelOpenFailure,
@@ -4668,7 +4712,13 @@ class _TmuxWindowChangeObserver {
 
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) => _onHeartbeat());
+    _heartbeatTimer = EngagementTimer(
+      interval: _heartbeatInterval,
+      // A tmux that reports every change over the subscription leaves nothing
+      // to find in between.
+      untouched: _subscriptionReports ? const Duration(minutes: 1) : null,
+      onTick: _onHeartbeat,
+    );
   }
 
   void _stopHeartbeat() {
@@ -4709,7 +4759,7 @@ class _TmuxWindowChangeObserver {
             'silenceMs': service._now().difference(lastActivity).inMilliseconds,
           },
         );
-        _scheduleReloadEvent();
+        _scheduleReloadEvent(isRoutineCheck: true);
         return;
     }
   }
