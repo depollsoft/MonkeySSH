@@ -141,7 +141,6 @@ import '../widgets/agent_tool_icon.dart';
 import '../widgets/agent_usage_rings.dart';
 import '../widgets/agent_usage_rings_menu_item.dart';
 import '../widgets/agent_worktree_removal.dart';
-import '../widgets/ambient_progress_bar.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/cursor_block.dart';
@@ -177,6 +176,7 @@ import '../widgets/terminal_text_style.dart';
 import '../widgets/terminal_theme_picker.dart';
 import '../widgets/tmux_alert_tracker.dart';
 import '../widgets/tmux_window_navigator.dart';
+import '../widgets/window_title_viewer.dart';
 import '../widgets/working_tree_changes_sheet.dart';
 import 'agent_chat_screen.dart';
 import 'agent_management_screen.dart';
@@ -2661,7 +2661,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         );
     final sensitiveKeyboardPromptChanged =
         detectedSensitiveKeyboardPrompt != _detectedSensitiveKeyboardPrompt;
-    if (!scrollPolicyChanged && !sensitiveKeyboardPromptChanged) {
+    if (!scrollPolicyChanged &&
+        !sensitiveKeyboardPromptChanged &&
+        _terminalModeChips == _builtTerminalModeChips) {
       return;
     }
 
@@ -2675,6 +2677,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
     });
   }
+
+  /// The terminal modes that [_buildTerminalStatusChips] shows.
+  (MouseMode, MouseReportMode, bool, bool) get _terminalModeChips => (
+    _terminal.mouseMode,
+    _terminal.mouseReportMode,
+    _terminal.reportFocusMode,
+    _terminal.bracketedPasteMode,
+  );
+
+  /// The [_terminalModeChips] that the last build showed.
+  (MouseMode, MouseReportMode, bool, bool)? _builtTerminalModeChips;
 
   void _observeSessionMetadata(SshSession session) {
     if (_sessionController.isObservingSession(session)) {
@@ -2695,8 +2708,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     _captureConnectionOpenedWorkingDirectory();
     _pathVerifier.syncVerifiedTerminalPathCacheScope();
-    setState(() {});
+    if (_metadataKey == _builtMetadataKey) {
+      _titleChanges.notify();
+    } else {
+      setState(() {});
+    }
   }
+
+  /// Identifies the session metadata shown outside the title.
+  (SshSession?, int?) get _metadataKey =>
+      (_observedSession, _observedSession?.metadataRevision);
+
+  /// The [_metadataKey] that the last build showed.
+  (SshSession?, int?)? _builtMetadataKey;
+
+  /// Redraws the title alone. An agent that animates its title changes it many
+  /// times a second, and everything else on this screen stays the same.
+  final _titleChanges = _TitleChanges();
 
   void _captureConnectionOpenedWorkingDirectory() {
     if (_connectionOpenedWorkingDirectory != null) {
@@ -8521,9 +8549,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final generation = ++_tmuxForegroundVerificationGeneration;
     _tmuxForegroundConfirmed = null;
     _tmuxForegroundVerificationTimer = EngagementTimer(
-      interacting: _tmuxForegroundVerificationInterval,
-      watching: _tmuxForegroundVerificationInterval * 3,
-      idle: const Duration(minutes: 1),
+      interval: _tmuxForegroundVerificationInterval,
       onTick: () {
         if (_tmuxForegroundMayHaveChanged(session)) {
           unawaited(
@@ -12946,6 +12972,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .updateSessionNativeAcpPreview(connectionId, preview);
   }
 
+  bool _deferNativeAcpPreview(
+    AcpSessionKey sessionKey,
+    AcpPreviewBuilder preview,
+  ) {
+    final connectionId = _connectionId;
+    return connectionId != null &&
+        _activeNativeAcpSessionKey?.value == sessionKey.value &&
+        ref
+            .read(activeSessionsProvider.notifier)
+            .deferSessionNativeAcpPreview(connectionId, preview);
+  }
+
   void _updateNativeAcpPreviewSnapshot(
     AcpSessionKey sessionKey,
     AcpNativePreviewSnapshot? preview,
@@ -13058,6 +13096,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       onSessionRekeyed: _adoptNativeAcpSessionKey,
       onPreviewChanged: _updateNativeAcpPreview,
       onNativePreviewChanged: _updateNativeAcpPreviewSnapshot,
+      deferPreview: _deferNativeAcpPreview,
       initialScrollState: _nativeAcpScrollStates[key.value],
       onScrollChanged: _updateNativeAcpScroll,
     );
@@ -14806,6 +14845,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ..dispose();
     _deviceDebugController?.removeListener(_handleDeviceDebugStateChanged);
     _nativeChatActions.dispose();
+    _titleChanges.dispose();
     _toolbarController.dispose();
     super.dispose();
   }
@@ -15052,7 +15092,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required SshConnectionState connectionState,
     required bool isConnectedThroughJumpHost,
     required SshSession? activeSession,
-    required String titleSubtitle,
+    required String Function() titleSubtitle,
   }) => Row(
     children: [
       _TerminalConnectionStatusIcon(
@@ -15073,7 +15113,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             child: InkWell(
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
               onTap: () => unawaited(
-                _showConnectionDetails(connectionLabel, titleSubtitle),
+                _showConnectionDetails(connectionLabel, titleSubtitle()),
               ),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
@@ -15104,16 +15144,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                         ),
                       ],
                     ),
-                    if (titleSubtitle.isNotEmpty)
-                      Text(
-                        titleSubtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FluttyTheme.monoStyle.copyWith(
-                          fontSize: 12,
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
+                    ListenableBuilder(
+                      listenable: _titleChanges,
+                      builder: (context, _) {
+                        final subtitle = titleSubtitle();
+                        if (subtitle.isEmpty) return const SizedBox.shrink();
+                        return Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FluttyTheme.monoStyle.copyWith(
+                            fontSize: 12,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        );
+                      },
+                    ),
                   ],
                 ),
               ),
@@ -15584,11 +15630,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       port: _redactStoreScreenshotIdentities ? null : _host?.port,
       connectionId: _connectionId,
     );
-    final titleSubtitle = formatTerminalTitleSubtitle(
+    String titleSubtitle() => formatTerminalTitleSubtitle(
       connectionIdentity: connectionIdentity,
       iconName: showsNativeAgent ? null : _iconName,
       windowTitle: showsNativeAgent ? null : _windowTitle,
     );
+    _builtMetadataKey = _metadataKey;
+    _builtTerminalModeChips = _terminalModeChips;
     final statusChips = _buildTerminalStatusChips(theme);
     final activeNativeKey = _activeNativeAcpSessionKey;
     final nativeActivitySnapshot = activeNativeKey == null
@@ -15782,21 +15830,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       required Color background,
       double statusWidth = 20,
       double statusGap = 8,
-    }) => _TerminalIdentityLine(
-      title: _host?.label ?? 'Terminal',
-      subtitle: titleSubtitle,
-      statusLabel: isConnectedThroughJumpHost
-          ? 'Connected through jump host'
-          : connectionLabel,
-      statusWidth: statusWidth,
-      statusGap: statusGap,
-      status: _TerminalConnectionStatusIcon(
-        label: connectionLabel,
-        state: connectionState,
-        isConnecting: _isConnecting,
-        connectedThroughJumpHost: isConnectedThroughJumpHost,
-        size: 16,
-        background: background,
+    }) => ListenableBuilder(
+      listenable: _titleChanges,
+      builder: (context, _) => _TerminalIdentityLine(
+        title: _host?.label ?? 'Terminal',
+        subtitle: titleSubtitle(),
+        statusLabel: isConnectedThroughJumpHost
+            ? 'Connected through jump host'
+            : connectionLabel,
+        statusWidth: statusWidth,
+        statusGap: statusGap,
+        status: _TerminalConnectionStatusIcon(
+          label: connectionLabel,
+          state: connectionState,
+          isConnecting: _isConnecting,
+          connectedThroughJumpHost: isConnectedThroughJumpHost,
+          size: 16,
+          background: background,
+        ),
       ),
     );
     // The controls left out of the keys, in the order the keys stand.
@@ -18533,7 +18584,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     _terminalMuxWindows = windows;
     final active = activeTmuxWindow(windows);
-    final activeChanged = _activeTerminalMuxWindow != active;
+    final previous = _activeTerminalMuxWindow;
+    // This screen shows the title of the attached terminal, not of the window.
+    // Agents animate it, so a change of nothing else must not redraw it all.
+    final activeChanged =
+        previous != active &&
+        (previous == null ||
+            previous.copyWith(paneTitle: active?.paneTitle) != active ||
+            previous.foregroundAgentTool != active?.foregroundAgentTool);
     _activeTerminalMuxWindow = active;
     _terminalBaselineTracker.syncWindows(
       windows,
@@ -19223,7 +19281,7 @@ class _TerminalKeyboardDeck extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(width: 6),
-                            const CursorBlock.decorative(size: 14),
+                            const CursorBlock(size: 14),
                           ],
                         ),
                       ],
@@ -19441,6 +19499,11 @@ class _TerminalConnectionStatusIcon extends StatelessWidget {
   }
 }
 
+/// Tells the widgets that show the program's title that it changed.
+class _TitleChanges extends ChangeNotifier {
+  void notify() => notifyListeners();
+}
+
 /// The host a terminal is connected to, the connection's state and its
 /// identity, on one line. It stands in for the title bar when the system
 /// vertical bar takes the bar's controls.
@@ -19571,8 +19634,6 @@ class _TerminalJumpHostIndicator extends StatelessWidget {
 class _TerminalProgressBar extends StatelessWidget {
   const _TerminalProgressBar({required this.progress});
 
-  static const _barKey = ValueKey<String>('terminal-osc-progress');
-
   final TerminalProgress progress;
 
   String get _label => switch (progress.state) {
@@ -19595,7 +19656,12 @@ class _TerminalProgressBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final percentage = progress.percentage;
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final hasPercentage = percentage != null;
+    final indicatorValue = hasPercentage
+        ? progress.fraction
+        : (disableAnimations ? 0.5 : null);
 
     return Semantics(
       label: _label,
@@ -19606,19 +19672,16 @@ class _TerminalProgressBar extends StatelessWidget {
           ? SemanticsRole.progressBar
           : SemanticsRole.loadingSpinner,
       child: ExcludeSemantics(
-        child: hasPercentage
-            ? LinearProgressIndicator(
-                key: _barKey,
-                value: progress.fraction,
-                minHeight: 3,
-                color: _color(colorScheme),
-                backgroundColor: colorScheme.surfaceContainerHighest,
-              )
-            : AmbientProgressBar(
-                key: _barKey,
-                color: _color(colorScheme),
-                backgroundColor: colorScheme.surfaceContainerHighest,
-              ),
+        // Moving, it repaints itself alone.
+        child: RepaintBoundary(
+          child: LinearProgressIndicator(
+            key: const ValueKey<String>('terminal-osc-progress'),
+            value: indicatorValue,
+            minHeight: 3,
+            color: _color(colorScheme),
+            backgroundColor: colorScheme.surfaceContainerHighest,
+          ),
+        ),
       ),
     );
   }

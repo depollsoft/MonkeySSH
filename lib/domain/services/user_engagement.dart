@@ -5,57 +5,60 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-/// How closely the user is following the app, from which the app decides how
-/// often work that nobody asked for may run.
+/// Whether the user is using the app, looking at it, or neither.
+///
+/// [interacting] and [watching] must look the same: whatever is on screen
+/// stays as live and moves as smoothly for someone who only watches an agent
+/// work as for someone typing. The difference is for work whose result cannot
+/// be seen before the next touch.
 enum UserEngagement {
-  /// Touching, typing or scrolling now: everything runs live.
+  /// Touching, typing or scrolling now, or a moment ago.
   interacting,
 
-  /// Looking at the app without touching it, such as reading along while an
-  /// agent works.
+  /// The app is on screen and nobody is touching it.
   watching,
-
-  /// The app is on screen but has not been touched for a while.
-  idle,
 
   /// The app is not on screen.
   away,
 }
 
-/// How long terminal output may wait at [engagement] before it is delivered
-/// and drawn, so that it arrives in batches.
+/// How long terminal output may wait before it is delivered and drawn, so
+/// that it arrives in batches. A terminal on screen never waits, touched or
+/// not.
 ///
-/// [hidden] is whether the terminal itself is out of sight, for example behind
-/// Home. Nothing that a program or the user waits for is ever held back: the
-/// first input ends the wait, and MonkeyMux releases terminal queries at once.
-Duration terminalOutputPace(UserEngagement engagement, {bool hidden = false}) =>
-    switch (engagement) {
-      UserEngagement.interacting =>
-        hidden ? const Duration(milliseconds: 300) : Duration.zero,
-      UserEngagement.watching =>
-        hidden ? const Duration(seconds: 1) : const Duration(milliseconds: 200),
-      UserEngagement.idle =>
-        hidden ? const Duration(seconds: 3) : const Duration(seconds: 1),
-      // Bounded so that a long absence is not replayed in one go.
-      UserEngagement.away => const Duration(minutes: 2),
-    };
+/// [hidden] is whether something covers the terminal, and [previewed] whether
+/// a preview of it is on screen, such as its card on Home. A preview is drawn
+/// at most every [terminalPreviewInterval], and needs output no more often.
+///
+/// Nothing that a program or the user waits for is ever held back: showing the
+/// terminal or typing ends the wait, and MonkeyMux releases terminal queries
+/// at once.
+Duration terminalOutputPace(
+  UserEngagement engagement, {
+  required bool hidden,
+  required bool previewed,
+}) {
+  // Bounded so that a long absence is not replayed in one go.
+  if (engagement == UserEngagement.away) return const Duration(minutes: 2);
+  if (!hidden) return Duration.zero;
+  return previewed ? terminalPreviewInterval : const Duration(seconds: 1);
+}
+
+/// How often a preview of a busy terminal is drawn.
+const terminalPreviewInterval = Duration(milliseconds: 150);
 
 /// How long updates that only add to a chat's transcript may wait at
 /// [engagement]. Replies, permission requests and the end of a turn never
 /// wait, so alerts stay prompt while the app is in the background.
-Duration chatOutputPace(UserEngagement engagement) => switch (engagement) {
-  UserEngagement.interacting => Duration.zero,
-  UserEngagement.watching => const Duration(milliseconds: 200),
-  UserEngagement.idle => const Duration(seconds: 1),
-  UserEngagement.away => const Duration(seconds: 10),
-};
+Duration chatOutputPace(UserEngagement engagement) =>
+    engagement == UserEngagement.away
+    ? const Duration(seconds: 10)
+    : Duration.zero;
 
 /// Tracks [UserEngagement] for the whole app.
 ///
-/// Output, animations and polling follow [level] so that a phone lying on a
-/// desk with an agent working on it wakes its radio, CPU and display a few
-/// times a minute instead of thousands. The first touch or key brings back
-/// live updates at once.
+/// Work that nobody can see follows [level], so that it does not keep the
+/// phone's radio and CPU awake.
 ///
 /// The level stays at [UserEngagement.interacting] until [start] is called, so
 /// code that never starts it, such as most tests, always runs live.
@@ -68,10 +71,6 @@ class UserEngagementMonitor with WidgetsBindingObserver {
   /// How long after the last interaction the user still counts as
   /// interacting. The end is noticed up to one more window later.
   static const interactionWindow = Duration(seconds: 3);
-
-  /// How long the user counts as watching before the app settles into
-  /// [UserEngagement.idle].
-  static const watchingWindow = Duration(minutes: 1);
 
   final _level = ValueNotifier(UserEngagement.interacting);
 
@@ -124,11 +123,11 @@ class UserEngagementMonitor with WidgetsBindingObserver {
 
   void _apply(AppLifecycleState state) {
     switch (state) {
-      case AppLifecycleState.resumed:
+      // Leaving the app begins with inactive, and so do system sheets and
+      // split view. What the user takes along, such as the clipboard, catches
+      // up then.
+      case AppLifecycleState.resumed || AppLifecycleState.inactive:
         _beginInteraction();
-      case AppLifecycleState.inactive:
-        // Still on screen under a system sheet or in split view.
-        if (_level.value == UserEngagement.away) _beginInteraction();
       case AppLifecycleState.hidden ||
           AppLifecycleState.paused ||
           AppLifecycleState.detached:
@@ -152,17 +151,14 @@ class UserEngagementMonitor with WidgetsBindingObserver {
       _beginInteraction();
       return;
     }
-    _timer = Timer(watchingWindow, () {
-      _timer = null;
-      _level.value = UserEngagement.idle;
-    });
+    _timer = null;
     _level.value = UserEngagement.watching;
   }
 }
 
 /// How long until the next moment that every timer with this [interval]
-/// shares. The tick that follows one [sinceLast] ago comes after between a
-/// quarter more and three quarters less than the interval.
+/// shares, for a timer that last ticked [sinceLast] ago. Less than a tenth of
+/// the interval after that tick, the next moment is skipped.
 ///
 /// A phone's radio stays powered for seconds after each exchange. Polls that
 /// go out together wake it once instead of one after the other.
@@ -173,39 +169,38 @@ Duration untilSharedTick(
   final period = interval.inMilliseconds;
   final wait = period - clock.now().millisecondsSinceEpoch % period;
   final gap = wait + sinceLast.inMilliseconds;
-  return Duration(milliseconds: gap * 4 < period ? wait + period : wait);
+  return Duration(milliseconds: gap * 10 < period ? wait + period : wait);
 }
 
-/// A repeating timer that slows down as the user turns away and, unless given
-/// an [away] interval, stops while the app is off screen.
+/// A repeating timer for work that is only needed while the app is on screen.
+/// Unless given an [away] interval, it stops while the app is not.
 ///
-/// Becoming more engaged ticks at once when the shorter interval has already
-/// passed, so what the user comes back to is current. While nobody interacts,
-/// ticks fall on [untilSharedTick], together with those of other timers.
+/// It ticks every [interval], touched or not, so what the user sees is always
+/// as current as while they interact. Only work whose result cannot be seen
+/// before the next touch may set a longer [untouched] interval.
+///
+/// The touch or return that shortens the interval ticks at once when the
+/// shorter one has already passed. While nobody interacts, ticks fall on
+/// [untilSharedTick], together with those of other timers.
 class EngagementTimer {
   /// Starts a timer that calls [onTick] at the interval for the current level.
   EngagementTimer({
-    required this.interacting,
-    required this.watching,
-    required this.idle,
+    required this.interval,
     required this.onTick,
+    Duration? untouched,
     this.away,
-  }) {
+  }) : untouched = untouched ?? interval {
     _level.addListener(_apply);
     _start();
   }
 
   /// The interval while the user interacts.
-  final Duration interacting;
+  final Duration interval;
 
-  /// The interval while the user watches.
-  final Duration watching;
+  /// The interval while nobody touches the app.
+  final Duration untouched;
 
-  /// The interval once the app was left alone.
-  final Duration idle;
-
-  /// The interval while the app is off screen. Null stops the timer then, for
-  /// polling whose result only matters on screen.
+  /// The interval while the app is off screen, or null to stop then.
   final Duration? away;
 
   /// Called on each tick.
@@ -223,20 +218,19 @@ class EngagementTimer {
     _timer = null;
   }
 
-  Duration? get _interval => switch (_level.value) {
-    UserEngagement.interacting => interacting,
-    UserEngagement.watching => watching,
-    UserEngagement.idle => idle,
+  Duration? get _current => switch (_level.value) {
+    UserEngagement.interacting => interval,
+    UserEngagement.watching => untouched,
     UserEngagement.away => away,
   };
 
   void _start() {
-    final interval = _interval;
+    final current = _current;
     _timer?.cancel();
-    if (interval == null) {
+    if (current == null) {
       _timer = null;
     } else if (_level.value == UserEngagement.interacting) {
-      _timer = Timer.periodic(interval, (_) {
+      _timer = Timer.periodic(current, (_) {
         _lastTick = clock.now();
         onTick();
       });
@@ -244,7 +238,7 @@ class EngagementTimer {
       final sinceLast = clock.now().difference(_lastTick);
       _timer = Timer(
         untilSharedTick(
-          interval,
+          current,
           sinceLast: sinceLast.isNegative ? Duration.zero : sinceLast,
         ),
         _tickAndRestart,
@@ -253,9 +247,8 @@ class EngagementTimer {
   }
 
   void _apply() {
-    final interval = _interval;
-    if (interval != null &&
-        clock.now().difference(_lastTick).abs() >= interval) {
+    final current = _current;
+    if (current != null && clock.now().difference(_lastTick).abs() >= current) {
       _tickAndRestart();
     } else {
       _start();

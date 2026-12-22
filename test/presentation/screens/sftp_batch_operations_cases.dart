@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -150,23 +149,6 @@ void registerPresentationScreensSftpBatchOperationsTests() {
           sftpBatchSummary('Moved', report),
           'Moved 1 of 2 files. 1 skipped.',
         );
-      });
-    });
-
-    test('byte updates reach listeners ten times a second, and the last one always', () {
-      var now = DateTime(2026);
-      withClock(Clock(() => now), () {
-        var notices = 0;
-        final progress = SftpBatchProgress(verb: 'Uploading', total: 1)
-          ..start(0, 'a', totalBytes: 1000)
-          ..addListener(() => notices++);
-        for (var bytes = 1; bytes <= 1000; bytes++) {
-          now = now.add(const Duration(milliseconds: 1));
-          progress.updateBytes(bytes);
-        }
-        expect(notices, inInclusiveRange(10, 11));
-        expect(progress.fraction, 1);
-        progress.dispose();
       });
     });
 

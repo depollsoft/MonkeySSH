@@ -5,11 +5,12 @@ import 'package:meta/meta.dart';
 /// A wrapper around [Timer] that calls [ping] every [interval] while the
 /// connection is silent, and can be started or stopped idempotently.
 ///
-/// Every probe wakes a phone's radio, so [interval] can be long: after an
-/// unanswered probe the next ones follow every [retryInterval], and
+/// Every probe wakes a phone's radio, so [interval] can be long, and longer
+/// still while nobody would notice a lost connection ([currentInterval]):
+/// after an unanswered probe the next ones follow every [retryInterval], and
 /// [checkNow] probes at once when it matters that the connection works. From
-/// [sharedTickInterval] on, probes fall on multiples of [interval] on the wall
-/// clock, so those of several connections wake the radio once.
+/// [sharedTickInterval] on, probes fall on multiples of the interval on the
+/// wall clock, so those of several connections wake the radio once.
 ///
 /// When [timeout] is set, each keepalive probe must either complete or see
 /// inbound transport activity within [timeout]. Reaching [maxMissed]
@@ -22,6 +23,10 @@ class SSHKeepAlive {
   Timer? _timer;
 
   final Duration interval;
+
+  /// The interval to use now, read before each probe is scheduled. Defaults to
+  /// [interval].
+  final Duration Function()? currentInterval;
 
   /// The interval after a missed probe. Defaults to [interval].
   final Duration? retryInterval;
@@ -59,6 +64,7 @@ class SSHKeepAlive {
   SSHKeepAlive({
     required this.ping,
     this.interval = const Duration(seconds: 10),
+    this.currentInterval,
     this.retryInterval,
     this.timeout,
     this.maxMissed = 3,
@@ -74,12 +80,13 @@ class SSHKeepAlive {
     _schedule(_untilNextProbe());
   }
 
-  /// Between a quarter and one and a quarter of [interval] when it is shared.
+  /// At most a tenth more than the interval when it is shared.
   Duration _untilNextProbe() {
+    final interval = currentInterval?.call() ?? this.interval;
     if (interval < sharedTickInterval) return interval;
     final period = interval.inMilliseconds;
     final wait = period - now().millisecondsSinceEpoch % period;
-    return Duration(milliseconds: wait * 4 < period ? wait + period : wait);
+    return Duration(milliseconds: wait * 10 < period ? wait + period : wait);
   }
 
   /// Checks the connection now instead of waiting for the next interval.

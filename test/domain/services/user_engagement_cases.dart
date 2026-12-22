@@ -23,9 +23,9 @@ void registerDomainServicesUserEngagementTests() {
         async.elapse(UserEngagementMonitor.interactionWindow);
         expect(monitor.level.value, UserEngagement.watching);
 
-        async.elapse(UserEngagementMonitor.watchingWindow);
-        expect(monitor.level.value, UserEngagement.idle);
         expect(async.pendingTimers, isEmpty);
+        async.elapse(const Duration(hours: 1));
+        expect(monitor.level.value, UserEngagement.watching);
 
         monitor.recordInteraction();
         expect(monitor.level.value, UserEngagement.interacting);
@@ -71,19 +71,75 @@ void registerDomainServicesUserEngagementTests() {
       fakeAsync((async) {
         async.elapse(const Duration(hours: 1));
         expect(monitor.level.value, UserEngagement.interacting);
-        expect(terminalOutputPace(monitor.level.value), Duration.zero);
-        expect(chatOutputPace(monitor.level.value), Duration.zero);
       });
     });
 
-    test('a timer slows with the user, stops while away and catches up', () {
+    test('nothing on screen waits, touched or not', () {
+      for (final level in [
+        UserEngagement.interacting,
+        UserEngagement.watching,
+      ]) {
+        Duration pace({required bool hidden, required bool previewed}) =>
+            terminalOutputPace(level, hidden: hidden, previewed: previewed);
+        expect(chatOutputPace(level), Duration.zero);
+        expect(pace(hidden: false, previewed: false), Duration.zero);
+        expect(pace(hidden: false, previewed: true), Duration.zero);
+        expect(pace(hidden: true, previewed: true), terminalPreviewInterval);
+        expect(
+          pace(hidden: true, previewed: false),
+          greaterThan(terminalPreviewInterval),
+        );
+      }
+    });
+
+    test('leaving the app catches up what the user takes along', () {
+      fakeAsync((async) {
+        monitor.start();
+        async.elapse(const Duration(minutes: 5));
+        expect(monitor.level.value, UserEngagement.watching);
+        var ticks = 0;
+        final timer = EngagementTimer(
+          interval: const Duration(seconds: 1),
+          untouched: const Duration(minutes: 1),
+          onTick: () => ticks++,
+        );
+        async.elapse(const Duration(seconds: 5));
+        ticks = 0;
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        expect(ticks, 1);
+        timer.cancel();
+        monitor.stop();
+      }, initialTime: DateTime.utc(2026));
+    });
+
+    test('a timer keeps its interval while the app is only watched', () {
+      fakeAsync((async) {
+        monitor.start();
+        final ticks = <Duration>[];
+        final timer = EngagementTimer(
+          interval: const Duration(seconds: 5),
+          onTick: () => ticks.add(async.elapsed),
+        );
+        async.elapse(const Duration(minutes: 10));
+        expect(ticks.length, greaterThanOrEqualTo(119));
+        for (var i = 1; i < ticks.length; i++) {
+          expect(
+            ticks[i] - ticks[i - 1],
+            lessThanOrEqualTo(const Duration(milliseconds: 5500)),
+          );
+        }
+        timer.cancel();
+        monitor.stop();
+      }, initialTime: DateTime.utc(2026, 1, 1, 0, 0, 1));
+    });
+
+    test('unseen work slows down, stops while away and catches up', () {
       fakeAsync((async) {
         monitor.start();
         var ticks = 0;
         final timer = EngagementTimer(
-          interacting: const Duration(seconds: 1),
-          watching: const Duration(seconds: 10),
-          idle: const Duration(minutes: 1),
+          interval: const Duration(seconds: 1),
+          untouched: const Duration(minutes: 1),
           onTick: () => ticks++,
         );
         int ticksIn(Duration time) {
@@ -95,9 +151,7 @@ void registerDomainServicesUserEngagementTests() {
         expect(ticksIn(const Duration(milliseconds: 2900)), 2);
         async.elapse(const Duration(seconds: 1));
         expect(monitor.level.value, UserEngagement.watching);
-        expect(ticksIn(const Duration(seconds: 50)), 5);
-        async.elapse(const Duration(seconds: 20));
-        expect(monitor.level.value, UserEngagement.idle);
+        async.elapse(const Duration(minutes: 1));
         expect(ticksIn(const Duration(minutes: 10)), 10);
 
         // The first touch ticks at once rather than a second later.
@@ -131,9 +185,8 @@ void registerDomainServicesUserEngagementTests() {
           async.elapse(const Duration(minutes: 2));
           final ticks = <Duration>[];
           final timer = EngagementTimer(
-            interacting: const Duration(seconds: 30),
-            watching: const Duration(minutes: 1),
-            idle: const Duration(minutes: 1),
+            interval: const Duration(seconds: 30),
+            untouched: const Duration(minutes: 1),
             away: const Duration(minutes: 1),
             onTick: () => ticks.add(async.elapsed),
           );
@@ -144,8 +197,8 @@ void registerDomainServicesUserEngagementTests() {
           async.elapse(const Duration(minutes: 5));
           for (var i = 1; i < ticks.length; i++) {
             final gap = ticks[i] - ticks[i - 1];
-            expect(gap, lessThanOrEqualTo(const Duration(seconds: 75)));
-            expect(gap, greaterThanOrEqualTo(const Duration(seconds: 15)));
+            expect(gap, lessThanOrEqualTo(const Duration(seconds: 66)));
+            expect(gap, greaterThanOrEqualTo(const Duration(seconds: 6)));
           }
           expect(ticks.length, greaterThanOrEqualTo(7));
           timer.cancel();
@@ -164,9 +217,7 @@ void registerDomainServicesUserEngagementTests() {
         final ticks = <(String, Duration)>[];
         final started = async.elapsed;
         EngagementTimer start(String name) => EngagementTimer(
-          interacting: const Duration(seconds: 1),
-          watching: const Duration(seconds: 1),
-          idle: const Duration(minutes: 1),
+          interval: const Duration(minutes: 1),
           onTick: () => ticks.add((name, async.elapsed - started)),
         );
 

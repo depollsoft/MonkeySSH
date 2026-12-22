@@ -44,18 +44,17 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     if (_canPollLocalClipboard(session)) {
       // The clipboard changes on this device only while it is being used.
       _localClipboardSyncTimer = EngagementTimer(
-        interacting: _TerminalScreenState._localClipboardSyncInterval,
-        watching: const Duration(seconds: 10),
-        idle: const Duration(minutes: 1),
+        interval: _TerminalScreenState._localClipboardSyncInterval,
+        untouched: const Duration(minutes: 1),
         onTick: () => unawaited(_syncLocalClipboardToRemote(session)),
       );
     }
-    // Each read runs a command on the host. The first touch reads again, so a
-    // paste still finds what was copied there meanwhile.
+    // Each read runs a command on the host. The first touch reads again, and
+    // so does leaving the app, so a paste still finds what was copied there
+    // meanwhile.
     _remoteClipboardSyncTimer = EngagementTimer(
-      interacting: _TerminalScreenState._remoteClipboardSyncInterval,
-      watching: const Duration(seconds: 5),
-      idle: const Duration(minutes: 1),
+      interval: _TerminalScreenState._remoteClipboardSyncInterval,
+      untouched: const Duration(minutes: 1),
       onTick: () => unawaited(_syncRemoteClipboardToLocal(session)),
     );
   }
@@ -151,8 +150,12 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         _isPollingRemoteClipboard) {
       return;
     }
+    // Leaving for another app starts with inactive; what was copied on the
+    // host has to come along.
     final lifecycleState = WidgetsBinding.instance.lifecycleState;
-    if (lifecycleState != null && lifecycleState != AppLifecycleState.resumed) {
+    if (lifecycleState != null &&
+        lifecycleState != AppLifecycleState.resumed &&
+        lifecycleState != AppLifecycleState.inactive) {
       return;
     }
 

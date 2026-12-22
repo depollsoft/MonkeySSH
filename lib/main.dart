@@ -11,7 +11,6 @@ import 'app/app.dart';
 import 'app/app_metadata.dart';
 import 'app/host_key_prompt.dart';
 import 'app/interactive_auth_prompt.dart';
-import 'app/paced_widgets_binding.dart';
 import 'data/database/database.dart';
 import 'data/repositories/snippet_repository.dart';
 import 'domain/services/diagnostics_log_service.dart';
@@ -28,7 +27,7 @@ import 'presentation/widgets/terminal_scrollback_export.dart';
 
 /// Entry point for the MonkeySSH client.
 Future<void> main() async {
-  PacedWidgetsBinding.ensureInitialized();
+  WidgetsFlutterBinding.ensureInitialized();
   _installBundledLicenses();
   _installPerformanceDiagnostics();
   // Before the first widget, so that everything else that follows the app's

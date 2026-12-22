@@ -60,7 +60,7 @@ func TestPacedClientHearsLessOfASpinner(t *testing.T) {
 	window := &muxWindow{id: "@1", name: "agent", screenWidth: 60, screenHeight: 12}
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
-	client, reads := pacedPeer(t, 100*time.Millisecond)
+	client, reads := pacedPeer(t, attachPaceAnimationMin)
 	server.attachClients = map[net.Conn]*attachClient{client.conn: client}
 	server.attachConn = client.conn
 	output := func(data string) { server.handleWindowOutput(window.id, []byte(data)) }
@@ -69,7 +69,7 @@ func TestPacedClientHearsLessOfASpinner(t *testing.T) {
 	readWithin(t, reads, time.Second)
 	output("\x1b[H✽ Thinking… (2s)")
 	output("\x1b[H✶ Thinking… (3s)")
-	expectQuiet(t, reads, 400*time.Millisecond)
+	expectQuiet(t, reads, attachPaceAnimationMin+200*time.Millisecond)
 
 	// News goes out at the normal pace and takes the held redraws along.
 	output("\x1b[2;1HFound it")

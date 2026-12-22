@@ -15,7 +15,6 @@ import 'acp_tool_chrome.dart'
         AcpCardMetrics,
         AcpToolExpandTransition,
         AcpToolSurfaces;
-import 'ambient_step_builder.dart';
 
 const int _streamingSentenceSplitThreshold = 60;
 const int _minStreamingSentenceLength = 8;
@@ -528,22 +527,23 @@ class _ThoughtShimmer extends StatelessWidget {
     // Fit the sweep to the label, not the empty space after a short "Thinking…".
     return Align(
       alignment: AlignmentDirectional.centerStart,
-      child: AmbientStepBuilder(
-        steps: 5,
-        // The last step rests: the highlight has left the label.
-        builder: (context, step, child) => ShaderMask(
-          blendMode: BlendMode.srcIn,
-          shaderCallback: (bounds) {
-            final band = (bounds.width * 0.45).clamp(36.0, 100.0);
-            final phase = (step + 1) / 5;
-            final travel = (bounds.width + band) * (rtl ? 1 - phase : phase);
-            return gradient.createShader(
-              Rect.fromLTWH(travel - band, 0, band, bounds.height),
-            );
-          },
+      child: RepaintBoundary(
+        child: RepeatingAnimationBuilder<double>(
+          animatable: Tween(begin: 0, end: 1),
+          duration: const Duration(milliseconds: 1800),
+          builder: (context, phase, child) => ShaderMask(
+            blendMode: BlendMode.srcIn,
+            shaderCallback: (bounds) {
+              final band = (bounds.width * 0.45).clamp(36.0, 100.0);
+              final travel = (bounds.width + band) * (rtl ? 1 - phase : phase);
+              return gradient.createShader(
+                Rect.fromLTWH(travel - band, 0, band, bounds.height),
+              );
+            },
+            child: child,
+          ),
           child: child,
         ),
-        child: child,
       ),
     );
   }

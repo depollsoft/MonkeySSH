@@ -1,16 +1,14 @@
 package main
 
-import (
-	"time"
-	"unicode/utf8"
-)
+import "time"
 
-// Attach pacing lets a client that nobody is touching receive its terminal in
+// Attach pacing lets a client whose terminal nobody can see receive it in
 // batches. A coding agent redraws its spinner 10 to 30 times a second for as
-// long as it works, and each redraw would otherwise wake a phone's radio, CPU
-// and display. The client says how long output may wait with paceMs in
-// client_visibility: nothing while the user interacts, a fraction of a second
-// while they only watch, minutes while the app is in the background.
+// long as it works, and each redraw would otherwise wake a phone's radio and
+// CPU for nothing. The client says how long output may wait with paceMs in
+// client_visibility: nothing while the terminal is on screen, touched or not,
+// a second while another screen covers it, minutes while the app is in the
+// background.
 //
 // Most of that output is no news at all: the spinner turned and its counter
 // advanced. Such redraws wait twelve times longer than anything new to read, which
@@ -41,23 +39,15 @@ const (
 	// middle of a frame, whose rest must not wait for the next batch.
 	attachPaceUrgentTail = 100 * time.Millisecond
 	// attachPaceAnimationFactor stretches the wait of output that only
-	// animates what is already on the client's screen.
+	// animates what is already on the client's screen, for a pace of at least
+	// attachPaceAnimationMin. A shorter one is for output that is on screen at a
+	// reduced size, where animations must keep moving.
 	attachPaceAnimationFactor = 12
-	// controlActivitySlowPace is the pace from which a client's control
-	// connection gets updates that only refresh a window's activity time
-	// together, every controlActivitySlowInterval. The app shows a window as
-	// running for 15 seconds after its last activity.
-	controlActivitySlowPace     = time.Second
-	controlActivitySlowInterval = 12 * time.Second
-	// controlActivityQuietPace is the pace from which it gets none until the
-	// user returns.
-	controlActivityQuietPace = 5 * time.Second
+	attachPaceAnimationMin    = time.Second
 	// sharedTickInterval is the wait from which batches go out on ticks that
 	// all of a phone's connections share. Its radio stays powered for seconds
 	// after each one, so together they cost as much as one of them.
 	sharedTickInterval = 10 * time.Second
-	// windowTitleUpdateMinInterval limits updates that only retitle a window.
-	windowTitleUpdateMinInterval = 2 * time.Second
 )
 
 // attachPace is an attach client's pacing state, guarded by queueMu.
@@ -176,7 +166,7 @@ func (p *attachPace) waitLocked(queuedBytes int, now time.Time) time.Duration {
 		return 0
 	}
 	wait := p.lastWriteAt.Add(p.interval).Sub(now)
-	if p.screen.animates {
+	if p.screen.animates && p.interval >= attachPaceAnimationMin {
 		interval := min(p.interval*attachPaceAnimationFactor, attachPaceMax)
 		wait = p.lastWriteAt.Add(interval).Sub(now)
 		if interval >= sharedTickInterval {
@@ -248,35 +238,24 @@ func (s *muxServer) setClientPaceLocked(id string, interval time.Duration, owner
 			client.setPace(interval)
 		}
 	}
-	if owner == nil {
-		return
-	}
-	owner.activityHeld = interval >= controlActivitySlowPace
-	owner.activityQuiet = interval >= controlActivityQuietPace
-	if !owner.activityHeld {
-		s.sendSkippedActivityLocked(owner)
-	} else if len(owner.skippedActivity) > 0 {
-		s.scheduleSkippedActivityLocked(owner)
-	}
 }
 
-// scheduleSkippedActivityLocked sends client's held activity at the next
-// shared tick, unless it waits for the user's return.
-func (s *muxServer) scheduleSkippedActivityLocked(client *controlClient) {
-	if client.activityQuiet || client.activityScheduled {
+// setClientRefreshesLocked says which updates that only refresh a window the
+// client's app shows: none while it is away, and with titlesHidden only those
+// of the active window. Callers hold s.mu.
+func (s *muxServer) setClientRefreshesLocked(client *controlClient, away, titlesHidden bool) {
+	if client == nil {
 		return
 	}
-	client.activityScheduled = true
-	now := time.Now()
-	due := now.Truncate(controlActivitySlowInterval).Add(controlActivitySlowInterval)
-	time.AfterFunc(due.Sub(now), func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		client.activityScheduled = false
-		if _, connected := s.controls[client]; connected && !client.activityQuiet && !s.closed {
-			s.sendSkippedActivityLocked(client)
-		}
-	})
+	client.away = away
+	client.titlesHidden = titlesHidden
+	s.sendSkippedRefreshesLocked(client)
+}
+
+// skipsRefreshLocked is whether the client's app would not show a refresh of
+// the window with id.
+func (s *muxServer) skipsRefreshLocked(client *controlClient, id string) bool {
+	return client.away || client.titlesHidden && id != s.activeID
 }
 
 // releaseClientPacesLocked restores live output for the clients control paced.
@@ -289,25 +268,19 @@ func (s *muxServer) releaseClientPacesLocked(control *controlClient) {
 }
 
 // broadcastWindowRefreshLocked sends a window_updated that carries nothing but
-// a new title or, with activityOnly, newer activity. A client that nobody is
-// touching gets the latest activity of all windows together now and then,
-// instead of one update for each window every few seconds. A client in the
-// background gets both when the user returns.
-func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow, activityOnly bool) {
-	held := func(client *controlClient) bool {
-		return client.activityQuiet || activityOnly && client.activityHeld
-	}
+// a new title or newer activity. A client whose app does not show the window
+// gets the latest one when it does.
+func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow) {
 	recipients := false
 	for client := range s.controls {
 		if client.conn == nil || client.deliveryOnly.Load() {
 			continue
 		}
-		if held(client) {
-			if client.skippedActivity == nil {
-				client.skippedActivity = map[string]struct{}{}
+		if s.skipsRefreshLocked(client, window.id) {
+			if client.skippedRefreshes == nil {
+				client.skippedRefreshes = map[string]struct{}{}
 			}
-			client.skippedActivity[window.id] = struct{}{}
-			s.scheduleSkippedActivityLocked(client)
+			client.skippedRefreshes[window.id] = struct{}{}
 			continue
 		}
 		recipients = true
@@ -320,16 +293,18 @@ func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow, activityOnly
 		return
 	}
 	for client := range s.controls {
-		if client.conn != nil && !client.deliveryOnly.Load() && !held(client) {
+		if client.conn != nil && !client.deliveryOnly.Load() && !s.skipsRefreshLocked(client, window.id) {
 			client.enqueue(frame)
 		}
 	}
 }
 
-func (s *muxServer) sendSkippedActivityLocked(client *controlClient) {
-	skipped := client.skippedActivity
-	client.skippedActivity = nil
-	for id := range skipped {
+func (s *muxServer) sendSkippedRefreshesLocked(client *controlClient) {
+	for id := range client.skippedRefreshes {
+		if s.skipsRefreshLocked(client, id) {
+			continue
+		}
+		delete(client.skippedRefreshes, id)
 		window := s.windowByIDLocked(id)
 		if window == nil || window.closed {
 			continue
@@ -352,55 +327,31 @@ func (s *muxServer) windowUpdatedLocked(window *muxWindow) controlResponse {
 	}
 }
 
-// scheduleTitleUpdateLocked sends window's new title once wait has passed,
-// unless another update carries it first.
-func (s *muxServer) scheduleTitleUpdateLocked(window *muxWindow, wait time.Duration) {
-	if window.titleUpdatePending {
+// scheduleActivityUpdateLocked sends window's latest activity once wait has
+// passed, unless another update carries it first.
+func (s *muxServer) scheduleActivityUpdateLocked(window *muxWindow, wait time.Duration) {
+	window.activityUnsent = true
+	if window.activityUpdateScheduled {
 		return
 	}
-	window.titleUpdatePending = true
+	window.activityUpdateScheduled = true
 	time.AfterFunc(wait, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		pending := window.titleUpdatePending
-		window.titleUpdatePending = false
-		if !pending || s.closed || window.closed || s.windowByIDLocked(window.id) != window {
+		window.activityUpdateScheduled = false
+		if !window.activityUnsent || s.closed || window.closed || s.windowByIDLocked(window.id) != window {
 			return
 		}
-		window.lastBroadcast = time.Now()
-		s.broadcastWindowRefreshLocked(window, false)
+		// Another update went out meanwhile, and output followed it.
+		now := time.Now()
+		if wait := windowActivityUpdateInterval - now.Sub(window.lastBroadcast); wait > 0 {
+			s.scheduleActivityUpdateLocked(window, wait)
+			return
+		}
+		window.activityUnsent = false
+		window.lastBroadcast = now
+		s.broadcastWindowRefreshLocked(window)
 	})
-}
-
-// steadyTitle replaces a leading spinner glyph with one fixed glyph. Agents
-// animate their title several times a second while they work; only the change
-// between working and not working is news.
-func steadyTitle(title string) string {
-	glyph, size := utf8.DecodeRuneInString(title)
-	if isTitleSpinnerGlyph(glyph) {
-		return "⠋" + title[size:]
-	}
-	return title
-}
-
-func isTitleSpinnerGlyph(glyph rune) bool {
-	switch {
-	case glyph >= 0x2800 && glyph <= 0x28ff: // Braille dots, blank included
-		return true
-	case glyph >= 0x25d0 && glyph <= 0x25d7: // ◐◑◒◓ and half circles
-		return true
-	case glyph >= 0x25dc && glyph <= 0x25e1, // ◜◝◞◟◠◡
-		glyph >= 0x25f0 && glyph <= 0x25f7: // ◴◵◶◷ and quadrant squares
-		return true
-	default:
-		return false
-	}
-}
-
-// isWorkingTitle reports whether the window's title shows a spinner.
-func isWorkingTitle(identity windowBroadcastIdentity) bool {
-	glyph, _ := utf8.DecodeRuneInString(identity.paneTitle)
-	return isTitleSpinnerGlyph(glyph)
 }
 
 // withoutTitles is the identity apart from the window's titles.

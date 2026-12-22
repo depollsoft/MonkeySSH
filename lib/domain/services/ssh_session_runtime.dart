@@ -27,7 +27,8 @@ class _SshSessionRuntime {
   void Function(String)? _runtimeTerminalOutputHandler;
   final List<int> _pendingReplacementInput = [];
   Timer? _previewRefreshTimer;
-  // A repaint held back because nobody is touching the app.
+  DateTime? _lastPreviewRefreshAt;
+  // A repaint held back because nobody can see the terminal.
   Timer? _pacedRepaintTimer;
   DateTime? _lastRepaintAt;
   static const _drainGrace = Duration(milliseconds: 100);
@@ -1600,6 +1601,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     final pace = terminalOutputPace(
       UserEngagementMonitor.instance.level.value,
       hidden: _session.terminalViewHidden,
+      previewed: _session.previewed.value,
     );
     if (pace > Duration.zero) {
       _schedulePacedRepaint(terminal, pace, drained: drained);
@@ -1627,10 +1629,10 @@ if(!$__flResolved){$__flResolved='cmd'}
     terminal.notifyListeners();
   }
 
-  /// Draws output at [terminalOutputPace] while nobody touches the app or the
-  /// terminal is out of sight: an agent's spinner redraws many times a second
-  /// for as long as it works. The output is parsed as it arrives, so programs
-  /// get their answers at once and the first touch shows the current screen.
+  /// Announces output at [terminalOutputPace] while the terminal is out of
+  /// sight: an agent's spinner redraws many times a second for as long as it
+  /// works. The output is parsed as it arrives, so programs get their answers
+  /// at once and the terminal is current when it is shown again.
   ///
   /// Output that is not [drained] yet waits a little for the rest, so that a
   /// half-parsed screen does not stay up until the next repaint.
@@ -1680,19 +1682,13 @@ if(!$__flResolved){$__flResolved='cmd'}
     UserEngagementMonitor.instance.level.removeListener(_onEngagementChanged);
   }
 
-  // Catches up the moment the user is back.
+  // Catches up the moment the app is back on screen.
   void _onEngagementChanged() {
-    if (UserEngagementMonitor.instance.level.value !=
-        UserEngagement.interacting) {
+    if (UserEngagementMonitor.instance.level.value == UserEngagement.away) {
       return;
     }
     _stopFollowingEngagement();
     showPacedOutput();
-    if (_previewRefreshTimer?.isActive ?? false) {
-      _previewRefreshTimer?.cancel();
-      _previewRefreshTimer = null;
-      _refreshTerminalPreview();
-    }
   }
 
   void _updateSynchronizedOutputWatchdog(Terminal terminal) {
@@ -2010,22 +2006,24 @@ if(!$__flResolved){$__flResolved='cmd'}
     _ => null,
   };
 
+  /// Refreshes the preview if one is on screen. MonkeyMux already held the
+  /// output back for up to [terminalPreviewInterval], so the first output after
+  /// that long shows at once.
   void _scheduleTerminalPreviewRefresh() {
-    if (_previewRefreshTimer?.isActive ?? false) {
+    if (!_session.previewed.value ||
+        (_previewRefreshTimer?.isActive ?? false)) {
       return;
     }
-    final engagement = UserEngagementMonitor.instance.level.value;
-    final interval = switch (engagement) {
-      UserEngagement.interacting => SshSession._previewRefreshInterval,
-      UserEngagement.watching => const Duration(seconds: 1),
-      UserEngagement.idle => const Duration(seconds: 3),
-      UserEngagement.away => const Duration(minutes: 5),
-    };
-    _previewRefreshTimer = Timer(interval, () {
+    final last = _lastPreviewRefreshAt;
+    final wait = last == null
+        ? Duration.zero
+        : terminalPreviewInterval - DateTime.now().difference(last);
+    // A clock set back must not stretch the wait.
+    final isDue = wait <= Duration.zero || wait > terminalPreviewInterval;
+    _previewRefreshTimer = Timer(isDue ? Duration.zero : wait, () {
       _previewRefreshTimer = null;
       _refreshTerminalPreview();
     });
-    if (engagement != UserEngagement.interacting) _followEngagement();
   }
 
   static void _completeShellStream(Completer<void>? completer) {
@@ -2091,6 +2089,7 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void _refreshTerminalPreview() {
+    _lastPreviewRefreshAt = DateTime.now();
     final terminal = _terminal;
     if (terminal != null &&
         identical(terminal, _lastPreviewTerminal) &&

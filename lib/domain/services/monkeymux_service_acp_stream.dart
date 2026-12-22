@@ -269,7 +269,7 @@ final class _MonkeyMuxAcpControlStream
   /// While nobody touches the app, credit below this is kept until more is
   /// due, so a streaming reply does not send a packet for every batch it
   /// receives. The server lets a stream run 512 KiB ahead, so holding back an
-  /// eighth never stalls it.
+  /// eighth never delays what is on screen.
   static const _restingCreditBytes = 64 * 1024;
 
   void _returnCredit() {

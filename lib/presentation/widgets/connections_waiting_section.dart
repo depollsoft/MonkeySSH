@@ -193,9 +193,7 @@ class _ConnectionsWaitingSectionState
       return;
     }
     _ageTicker ??= EngagementTimer(
-      interacting: const Duration(seconds: 30),
-      watching: const Duration(seconds: 30),
-      idle: const Duration(minutes: 1),
+      interval: const Duration(seconds: 30),
       onTick: () {
         if (mounted) setState(() {});
       },

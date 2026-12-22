@@ -6,9 +6,9 @@ import (
 )
 
 // A chat reply arrives as one small update for every few words. Like terminal
-// output (attach_pace.go), these updates are sent to a client that nobody is
-// touching in batches, so that a long reply does not keep the phone's radio
-// and CPU awake. The client sets the pace of its streams with acp_stream_pace.
+// output (attach_pace.go), these updates are sent in batches while the app is
+// in the background, so that a long reply does not keep the phone's radio and
+// CPU awake. The client sets the pace of its streams with acp_stream_pace.
 //
 // Only updates that add to a transcript wait. Replies, permission requests and
 // every other message go out at once, behind the updates that came first.

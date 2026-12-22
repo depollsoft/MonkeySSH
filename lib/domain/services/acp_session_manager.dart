@@ -15647,9 +15647,7 @@ class _SessionController {
     }
     _detachedTurnStatusTimer?.cancel();
     _detachedTurnStatusTimer = EngagementTimer(
-      interacting: _detachedTurnPollInterval,
-      watching: _detachedTurnPollInterval * 2,
-      idle: _detachedTurnPollInterval * 5,
+      interval: _detachedTurnPollInterval,
       away: _detachedTurnPollInterval * 5,
       onTick: () {
         // The next poll waits for this one's answer.

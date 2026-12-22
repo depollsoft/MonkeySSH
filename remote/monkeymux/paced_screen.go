@@ -127,11 +127,25 @@ func animatesInPlace(r rune) bool {
 	if r < 0x80 {
 		return r >= '0' && r <= '9' || bytes.IndexByte([]byte("|/-\\.,:%*+"), byte(r)) >= 0
 	}
-	return isTitleSpinnerGlyph(r) ||
+	return isSpinnerGlyph(r) ||
 		r >= 0x2190 && r <= 0x21ff || // arrows, as in ↑ 1.2k ↓ 300
 		r >= 0x2722 && r <= 0x274b || // ✢✳✶✻✽ and other asterisks
 		r >= 0x25a0 && r <= 0x25ff || // ■▪●○◆ and other shapes
 		r >= 0x2b1d && r <= 0x2b2b || // ⬝⬞⬥⬩ and other small shapes
 		r == '·' || r == '•' || r == '…' || r == '∗' || r == '⋅' ||
 		unicode.IsDigit(r)
+}
+
+func isSpinnerGlyph(glyph rune) bool {
+	switch {
+	case glyph >= 0x2800 && glyph <= 0x28ff: // Braille dots, blank included
+		return true
+	case glyph >= 0x25d0 && glyph <= 0x25d7: // ◐◑◒◓ and half circles
+		return true
+	case glyph >= 0x25dc && glyph <= 0x25e1, // ◜◝◞◟◠◡
+		glyph >= 0x25f0 && glyph <= 0x25f7: // ◴◵◶◷ and quadrant squares
+		return true
+	default:
+		return false
+	}
 }

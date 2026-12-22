@@ -5429,7 +5429,7 @@ touch "$HOME/installed"
     );
 
     test(
-      'a streaming reply costs almost no upstream traffic unwatched',
+      'an untouched chat stays live and costs almost no upstream traffic',
       () async {
         final level = UserEngagementMonitor.instance.level;
         addTearDown(() => level.value = UserEngagement.interacting);
@@ -5451,12 +5451,9 @@ touch "$HOME/installed"
         expect(framesOfType(h.streamFrames, 'acp_stream_pace'), isEmpty);
 
         level.value = UserEngagement.watching;
-        h.mux.syncClientEngagement();
-        h.mux.syncClientEngagement();
+        h.mux.syncWhatIsShown();
         await pumpEventQueue();
-        expect(framesOfType(h.streamFrames, 'acp_stream_pace'), [
-          containsPair('paceMs', 200),
-        ]);
+        expect(framesOfType(h.streamFrames, 'acp_stream_pace'), isEmpty);
 
         Future<void> receive(int sequence, {int padding = 100}) async {
           final output = _historyOutput(sequence, {
@@ -5490,8 +5487,17 @@ touch "$HOME/installed"
           greaterThan(80 * 1024),
         );
 
+        level.value = UserEngagement.away;
+        h.mux.syncWhatIsShown();
+        h.mux.syncWhatIsShown();
+        await pumpEventQueue();
+        expect(framesOfType(h.streamFrames, 'acp_stream_pace'), [
+          containsPair('paceMs', 10000),
+        ]);
+        h.streamFrames.clear();
+
         level.value = UserEngagement.interacting;
-        h.mux.syncClientEngagement();
+        h.mux.syncWhatIsShown();
         await pumpEventQueue();
         expect(
           framesOfType(h.streamFrames, 'acp_stream_pace').single,

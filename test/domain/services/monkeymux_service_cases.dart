@@ -2223,6 +2223,7 @@ exit 17
         Duration retryDelay = const Duration(hours: 1),
         Duration? responseTimeout,
         bool terminalViewHidden = false,
+        ConnectionViewers? titleViewers,
       }) async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
@@ -2235,6 +2236,7 @@ exit 17
             .thenAnswer((_) async => server.connect());
         final service = MonkeyMuxService(
           installer: installer,
+          titleViewers: titleViewers,
           agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
           controlResponseTimeout: responseTimeout,
           clientVisibilityRetryDelay: retryDelay,
@@ -2353,7 +2355,7 @@ exit 17
       });
 
       for (final supported in [false, true]) {
-        test('asks for output in batches while untouched (output-pace-v1: '
+        test('asks for output in batches while out of sight (output-pace-v1: '
             '$supported)', () async {
           final level = UserEngagementMonitor.instance.level;
           addTearDown(() => level.value = UserEngagement.interacting);
@@ -2366,24 +2368,88 @@ exit 17
           );
           expect(server.paces, [null]);
 
-          for (final next in [
-            UserEngagement.watching,
-            UserEngagement.idle,
-            UserEngagement.interacting,
-          ]) {
+          Future<void> become(UserEngagement next) async {
             level.value = next;
-            service.syncClientEngagement();
+            service.syncWhatIsShown();
             await pumpEventQueue();
           }
+
+          // On screen, watching is as live as touching.
+          await become(UserEngagement.watching);
+          expect(server.paces, [null]);
+
+          await become(UserEngagement.away);
+          await become(UserEngagement.interacting);
           expect(server.paces, [
             null,
-            if (supported) ...[200, 1000, null],
+            if (supported) ...[120000, null],
+          ]);
+          expect(server.away, [
+            false,
+            if (supported) ...[true, false],
           ]);
 
-          // Behind Home, output still comes, but in batches.
+          // Behind another screen, and behind Home with its preview.
           service.setClientHidden(session, 'work', hidden: true);
           await pumpEventQueue();
-          expect(server.paces.last, supported ? 300 : isNull);
+          expect(server.paces.last, supported ? 1000 : isNull);
+          session.previewed.value = true;
+          await pumpEventQueue();
+          expect(server.paces.last, supported ? 150 : isNull);
+          expect(server.away.last, isFalse);
+          session.previewed.value = false;
+          await pumpEventQueue();
+          expect(server.paces.last, supported ? 1000 : isNull);
+        });
+      }
+
+      for (final supported in [false, true]) {
+        test('asks for the titles of other windows while a list shows them '
+            '(output-pace-v1: $supported)', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, :session, :server) = await start(
+            capabilities: [
+              'client-visibility',
+              if (supported) 'output-pace-v1',
+            ],
+            connectionId: 958,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          expect(server.titlesHidden, [supported]);
+
+          viewers.add(1);
+          await pumpEventQueue();
+          expect(server.titlesHidden, [supported]);
+
+          final release = viewers.add(958);
+          await pumpEventQueue();
+          expect(server.titlesHidden, [supported, if (supported) false]);
+
+          release();
+          await pumpEventQueue();
+          expect(server.titlesHidden, [
+            supported,
+            if (supported) ...[false, true],
+          ]);
+          // Hiding titles is not a reason to batch the terminal's output.
+          expect(server.paces.whereType<Object>(), isEmpty);
+          expect(server.away, everyElement(isFalse));
+
+          // Behind another page, not even the active window's title shows.
+          service.setClientHidden(session, 'work', hidden: true);
+          await pumpEventQueue();
+          expect(server.away.last, supported);
+          final list = viewers.add(958);
+          await pumpEventQueue();
+          expect(server.away.last, isFalse);
+          list();
+          await pumpEventQueue();
+          expect(server.away.last, supported);
+          session.previewed.value = true;
+          await pumpEventQueue();
+          expect(server.away.last, isFalse);
         });
       }
 
@@ -4731,7 +4797,7 @@ exit 17
               return control;
             });
 
-        final backoff = {for (var i = 0; i < 7; i++) 250 << i};
+        final backoff = {for (var i = 0; i < 5; i++) 250 << i};
         final waits = <int>[];
         var now = DateTime(2026);
         await runZoned(
@@ -4742,7 +4808,7 @@ exit 17
                 .listen((_) {});
             await pumpEventQueue(times: 200);
             expect(ends, hasLength(9));
-            expect(waits, [250, 500, 1000, 2000, 4000, 8000, 16000, 16000]);
+            expect(waits, [250, 500, 1000, 2000, 4000, 4000, 4000, 4000]);
 
             // Losing one that worked for a while is a new problem.
             now = now.add(const Duration(minutes: 1));
@@ -5165,6 +5231,8 @@ class _FakeVisibilityServer {
   bool failView = false;
   final paused = <bool>[];
   final paces = <Object?>[];
+  final away = <bool>[];
+  final titlesHidden = <bool>[];
   final presence = <Object?>[];
 
   final List<String> capabilities;
@@ -5210,6 +5278,8 @@ class _FakeVisibilityServer {
       if (visibility) {
         paused.add(request['parsingPaused'] == true);
         paces.add(request['paceMs']);
+        away.add(request['away'] == true);
+        titlesHidden.add(request['titlesHidden'] == true);
         requests.add((connection, request['hidden'] == true));
         if (failNextVisibility > 0) failNextVisibility--;
         if (!fails) {

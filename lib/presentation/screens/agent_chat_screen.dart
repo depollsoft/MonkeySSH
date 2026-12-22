@@ -131,7 +131,6 @@ import '../widgets/acp_usage_reset_banner.dart';
 import '../widgets/acp_writer_lease_banner.dart';
 import '../widgets/agent_outdated_restart_banner.dart';
 import '../widgets/ai_session_picker.dart';
-import '../widgets/ambient_progress_bar.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
@@ -147,6 +146,7 @@ import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
 import '../widgets/tmux_window_navigator.dart'
     show builtinNativeAcpProvidersByTool;
+import '../widgets/widget_memo.dart';
 import '../widgets/working_tree_changes_sheet.dart';
 import 'acp_quick_selectors.dart';
 import 'sftp_screen.dart';
@@ -307,6 +307,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.onSessionRekeyed,
     this.onPreviewChanged,
     this.onNativePreviewChanged,
+    this.deferPreview,
     this.initialScrollState,
     this.initialRequest,
     this.onScrollChanged,
@@ -386,6 +387,12 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Publishes a bounded role-aware preview for connection cards.
   final AcpChatNativePreviewChanged? onNativePreviewChanged;
+
+  /// Takes previews to build only when somebody looks. Returns false when a
+  /// card shows them now, so [onPreviewChanged] and [onNativePreviewChanged]
+  /// must be called.
+  final bool Function(AcpSessionKey sessionKey, AcpPreviewBuilder preview)?
+  deferPreview;
 
   /// Retained transcript position for an embedded session remount.
   final AcpChatScrollState? initialScrollState;
@@ -720,9 +727,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// What the user has seen counts as seen; the next visit compares with it.
   void _markChatSeen() => _unread.end(_key, _seenSnapshot());
 
+  /// Keeps the composer as it is while a reply streams in.
+  final _composerMemo = WidgetMemo();
+
+  /// The session as the composer last showed it. One that has only a newer
+  /// transcript doesn't replace it.
+  AcpSessionState? _composerSession;
+
+  /// Counts what may change the composer other than [_composerSession].
+  int _composerRevision = 0;
+
+  @override
+  void setState(VoidCallback fn) {
+    _composerRevision++;
+    super.setState(fn);
+  }
+
   @override
   void didUpdateWidget(covariant AgentChatScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _composerRevision++;
     if (!identical(oldWidget.chatActions, widget.chatActions)) {
       oldWidget.chatActions?.detach(this);
       _attachChatActions(widget.chatActions);
@@ -779,6 +803,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _composerRevision++;
     _route = ModalRoute.of(context);
     _usageTickerEnabled = TickerMode.valuesOf(context).enabled;
     // A covered chat must forget the failed turn. Its own confirmation is
@@ -1306,6 +1331,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   ) {
     if (widget.onPreviewChanged == null &&
         widget.onNativePreviewChanged == null) {
+      return;
+    }
+    final deferPreview = widget.deferPreview;
+    if (deferPreview != null &&
+        deferPreview(
+          _key,
+          () => (
+            text: _timelineMapperCache.preview(session),
+            snapshot: _buildNativePreview(entries, activity),
+          ),
+        )) {
+      _previewPublishTimer?.cancel();
+      _previewPublishTimer = null;
+      _previewTarget = null;
       return;
     }
     // Keep only immutable references during high-frequency tool streaming.
@@ -2758,6 +2797,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
     _lastSession = session;
     final baseEntries = _lastBaseEntries = _timelineMapperCache.map(session);
+    final composerSession = _composerSession = switch (_composerSession) {
+      final previous?
+          when previous.copyWith(
+                timeline: session.timeline,
+                lastActivityAt: session.lastActivityAt,
+              ) ==
+              session =>
+        previous,
+      _ => session,
+    };
     final inlineTerminals = _inlineTerminals.sessionsFor(_key);
     final entries = _lastEntries = _mergeEntriesWithInlineTerminals(
       baseEntries,
@@ -3080,50 +3129,60 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                               ),
                             if (composerVisible) _sharedDraft(context, gutter),
                             Flexible(
-                              child: Visibility(
-                                key: const ValueKey('acp-chat-composer-slot'),
-                                visible: composerVisible,
-                                maintainState: true,
-                                maintainFocusability: true,
-                                child: Focus(
-                                  canRequestFocus: false,
-                                  skipTraversal: true,
-                                  onFocusChange: (focused) {
-                                    if (focused != _composerFocused) {
-                                      setState(
-                                        () => _composerFocused = focused,
-                                      );
-                                    }
-                                  },
-                                  child: Padding(
-                                    padding: EdgeInsets.symmetric(
-                                      horizontal: gutter,
-                                    ),
-                                    child: AcpComposer(
-                                      controller: _composer,
-                                      attachmentActions: _attachmentActions(
-                                        session,
+                              child: _composerMemo(
+                                (
+                                  _composerRevision,
+                                  composerSession,
+                                  _currentConnectionId(),
+                                  _enterSends,
+                                  composerVisible,
+                                  gutter,
+                                ),
+                                () => Visibility(
+                                  key: const ValueKey('acp-chat-composer-slot'),
+                                  visible: composerVisible,
+                                  maintainState: true,
+                                  maintainFocusability: true,
+                                  child: Focus(
+                                    canRequestFocus: false,
+                                    skipTraversal: true,
+                                    onFocusChange: (focused) {
+                                      if (focused != _composerFocused) {
+                                        setState(
+                                          () => _composerFocused = focused,
+                                        );
+                                      }
+                                    },
+                                    child: Padding(
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: gutter,
                                       ),
-                                      focusController:
-                                          widget.composerFocusController ??
-                                          _ownComposerFocusController,
-                                      controls: _buildQuickConfigControls(
-                                        session,
-                                      ),
-                                      enterSends: _enterSends,
-                                      onSteerQueuedPrompt:
-                                          (key, id, {expectedTurnToken}) =>
-                                              unawaited(
-                                                _steerQueuedPrompt(
-                                                  key,
-                                                  id,
-                                                  expectedTurnToken:
-                                                      expectedTurnToken,
+                                      child: AcpComposer(
+                                        controller: _composer,
+                                        attachmentActions: _attachmentActions(
+                                          composerSession,
+                                        ),
+                                        focusController:
+                                            widget.composerFocusController ??
+                                            _ownComposerFocusController,
+                                        controls: _buildQuickConfigControls(
+                                          composerSession,
+                                        ),
+                                        enterSends: _enterSends,
+                                        onSteerQueuedPrompt:
+                                            (key, id, {expectedTurnToken}) =>
+                                                unawaited(
+                                                  _steerQueuedPrompt(
+                                                    key,
+                                                    id,
+                                                    expectedTurnToken:
+                                                        expectedTurnToken,
+                                                  ),
                                                 ),
-                                              ),
-                                      onSteerFallbackToQueue:
-                                          _notifySteerFallbackIfQueued,
-                                      useBottomSafeArea: false,
+                                        onSteerFallbackToQueue:
+                                            _notifySteerFallbackIfQueued,
+                                        useBottomSafeArea: false,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -5692,9 +5751,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   void _scheduleOutdatedVersionRefresh() {
     _outdatedVersionRefreshTimer ??= EngagementTimer(
-      interacting: const Duration(minutes: 3),
-      watching: const Duration(minutes: 5),
-      idle: const Duration(minutes: 10),
+      interval: const Duration(minutes: 3),
       onTick: () {
         if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
         final session = ref
@@ -6754,19 +6811,15 @@ class _SessionStatusBanner extends StatelessWidget {
               ),
               if (progressFraction != null || indeterminateProgress) ...[
                 const SizedBox(height: FluttyTheme.spacingXs),
-                if (indeterminateProgress)
-                  AmbientProgressBar(
-                    minHeight: 2,
-                    color: statusColor,
-                    backgroundColor: scheme.outlineVariant,
-                  )
-                else
-                  LinearProgressIndicator(
-                    value: progressFraction,
+                // Moving, it repaints itself alone.
+                RepaintBoundary(
+                  child: LinearProgressIndicator(
+                    value: indeterminateProgress ? null : progressFraction,
                     minHeight: 2,
                     color: statusColor,
                     backgroundColor: scheme.outlineVariant,
                   ),
+                ),
               ],
             ],
           ),

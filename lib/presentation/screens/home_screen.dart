@@ -94,6 +94,7 @@ import '../widgets/tmux_window_policy.dart'
         liveMonkeyMuxResumableAgentTools,
         mergeLiveMonkeyMuxAgentSessions,
         resolveResumableInstalledAgentTools;
+import '../widgets/window_title_viewer.dart';
 import 'snippet_edit_screen.dart';
 import 'transfer_screen.dart';
 
@@ -1626,19 +1627,26 @@ class _RouteVisibleValueState<T> extends ConsumerState<_RouteVisibleValue<T>> {
   }
 }
 
-/// Stops animations in [child] while another route covers this one: the
+/// Stops animations in [child] while another page covers this one: the
 /// terminal's route stays see-through for predictive back, so Home keeps
-/// running under it.
+/// running under it. They go on under a dialog or menu, and as soon as a
+/// back gesture reveals them.
 class _RestsWhileCovered extends StatelessWidget {
   const _RestsWhileCovered({required this.child, super.key});
 
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => TickerMode(
-    enabled: ModalRoute.isCurrentOf(context) ?? true,
-    child: child,
-  );
+  Widget build(BuildContext context) {
+    final cover = ModalRoute.of(context)?.secondaryAnimation;
+    if (cover == null) return child;
+    return AnimatedBuilder(
+      animation: cover,
+      builder: (_, child) =>
+          TickerMode(enabled: !cover.isCompleted, child: child!),
+      child: child,
+    );
+  }
 }
 
 /// Hides [child] and stops its animations, such as a loading spinner, which
@@ -2470,21 +2478,24 @@ class _ConnectionRow extends ConsumerWidget {
                     state == SshConnectionState.connected)
                   _RestsWhileCovered(
                     key: ValueKey('tmux-badge-$connectionId'),
-                    child: _TmuxConnectionBadge(
-                      initiallyExpanded: showWindows,
-                      secondaryAttachments: secondaryAttachments,
+                    child: WindowTitleViewer(
                       connectionId: connectionId,
-                      preferredSessionName:
-                          connection.remoteMuxSessionName ??
-                          preferredTmuxSessionName,
-                      configuredMuxBackend:
-                          connection.remoteMuxBackend ??
-                          RemoteMuxBackendPresentation.fromStorageValue(
-                            host?.remoteMuxBackend,
-                          ) ??
-                          RemoteMuxBackend.tmux,
-                      tmuxExtraFlags: host?.tmuxExtraFlags,
-                      onTap: openConnection,
+                      child: _TmuxConnectionBadge(
+                        initiallyExpanded: showWindows,
+                        secondaryAttachments: secondaryAttachments,
+                        connectionId: connectionId,
+                        preferredSessionName:
+                            connection.remoteMuxSessionName ??
+                            preferredTmuxSessionName,
+                        configuredMuxBackend:
+                            connection.remoteMuxBackend ??
+                            RemoteMuxBackendPresentation.fromStorageValue(
+                              host?.remoteMuxBackend,
+                            ) ??
+                            RemoteMuxBackend.tmux,
+                        tmuxExtraFlags: host?.tmuxExtraFlags,
+                        onTap: openConnection,
+                      ),
                     ),
                   ),
               ],

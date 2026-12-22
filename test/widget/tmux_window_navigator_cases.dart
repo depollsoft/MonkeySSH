@@ -60,7 +60,6 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart'
     show AcpCardMetrics;
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
-import 'package:monkeyssh/presentation/widgets/ambient_progress_bar.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_status_badge.dart';
 import 'package:monkeyssh/presentation/widgets/panel_header.dart';
@@ -448,7 +447,8 @@ void registerTmuxWindowNavigatorTests() {
       );
       expect(tester.getSize(title).height, greaterThan(24));
       expect(find.byIcon(Icons.play_arrow), findsOneWidget);
-      final bar = find.byType(AmbientProgressBar);
+      final bar = find.byType(LinearProgressIndicator);
+      expect(tester.widget<LinearProgressIndicator>(bar).value, isNull);
       expect(
         tester.getTopLeft(bar).dy,
         greaterThan(tester.getBottomLeft(title).dy),
@@ -1212,7 +1212,14 @@ void registerTmuxWindowNavigatorTests() {
                 ),
               ),
             );
-            expect(find.byType(AmbientProgressBar), findsOneWidget);
+            expect(
+              tester
+                  .widget<LinearProgressIndicator>(
+                    find.byType(LinearProgressIndicator),
+                  )
+                  .value,
+              0.5,
+            );
             expect(find.text('native'), findsOneWidget);
           },
         );
@@ -3155,6 +3162,49 @@ void registerTmuxWindowNavigatorTests() {
             shown.id,
             buildWindowNotificationId(session.hostId, 'main', '@2'),
           );
+        });
+
+        testWidgets('a collapsed bar redraws only for titles it shows', (
+          tester,
+        ) async {
+          TmuxWindow window(int index, String title, {int? epoch}) =>
+              TmuxWindow(
+                index: index,
+                id: '@$index',
+                name: 'vim',
+                currentCommand: 'vim',
+                isActive: index == 0,
+                paneTitle: title,
+                lastActivityEpochSeconds: epoch,
+              );
+          await pumpBar(
+            tester,
+            initiallyExpanded: false,
+            initialWindows: [window(0, 'here'), window(1, 'one')],
+          );
+          final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+          Future<void> update(List<TmuxWindow> windows) async {
+            events.add(TmuxWindowListEvent(windows));
+            await tester.pumpAndSettle();
+          }
+
+          final drawn = tester.widget(handle);
+          expect(find.textContaining('here'), findsOneWidget);
+
+          await update([window(0, 'here'), window(1, 'two', epoch: 90)]);
+          expect(tester.widget(handle), same(drawn));
+
+          await update([window(0, 'there'), window(1, 'two', epoch: 90)]);
+          expect(find.textContaining('there'), findsOneWidget);
+
+          await update([window(0, 'there'), window(1, 'three', epoch: 91)]);
+          when(() => tmuxService.listWindows(session, 'main'))
+              .thenAnswer((_) => Completer<List<TmuxWindow>>().future);
+          await tester.tap(handle);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('three'), findsOneWidget);
+          await update([window(0, 'there'), window(1, 'four', epoch: 92)]);
+          expect(find.textContaining('four'), findsOneWidget);
         });
 
         testWidgets(
@@ -5863,9 +5913,12 @@ void registerTmuxWindowNavigatorTests() {
           );
           final progress = find.descendant(
             of: find.byKey(const ValueKey('native-acp-window-progress-3')),
-            matching: find.byType(AmbientProgressBar),
+            matching: find.byType(LinearProgressIndicator),
           );
-          expect(progress, findsOneWidget);
+          expect(
+            tester.widget<LinearProgressIndicator>(progress).value,
+            isNull,
+          );
 
           await tester.tap(find.text('Synchronized panel title'));
           await tester.pumpAndSettle();

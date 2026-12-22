@@ -9295,22 +9295,13 @@ func TestWindowTitleUpdatesStillBroadcast(t *testing.T) {
 
 	server.handleWindowOutput("@1", []byte("\x1b]2;Search two\x07"))
 
-	// Titles that follow each other quickly share one trailing update.
-	server.handleWindowOutput("@1", []byte("\x1b]2;Search three\x07"))
-	if got := strings.Count(control.String(), `"type":"window_updated"`); got != 1 {
-		t.Fatalf("title update broadcasts = %d right away, want 1", got)
-	}
-	for deadline := time.Now().Add(2 * windowTitleUpdateMinInterval); time.Now().Before(deadline) &&
-		!strings.Contains(control.String(), "Search three"); {
-		time.Sleep(10 * time.Millisecond)
-	}
 	if got := strings.Count(control.String(), `"type":"window_updated"`); got != 2 {
 		t.Fatalf("title update broadcasts = %d, want 2", got)
 	}
 	if window.name != "Copilot CLI" {
 		t.Fatalf("name = %q, want stable window name", window.name)
 	}
-	if window.paneTitle != "Search three" {
+	if window.paneTitle != "Search two" {
 		t.Fatalf("pane title = %q, want latest OSC title", window.paneTitle)
 	}
 }

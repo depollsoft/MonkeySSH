@@ -147,9 +147,7 @@ class AgentManagementViewModel extends ChangeNotifier {
     }
     _subscribeDiscoveryProgress();
     _usageClock = EngagementTimer(
-      interacting: const Duration(minutes: 1),
-      watching: const Duration(minutes: 1),
-      idle: const Duration(minutes: 1),
+      interval: const Duration(minutes: 1),
       onTick: () {
         if (mounted && usage.isNotEmpty) notifyListeners();
       },

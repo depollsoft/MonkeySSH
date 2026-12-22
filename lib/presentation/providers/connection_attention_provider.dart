@@ -45,8 +45,7 @@ import 'host_row_providers.dart';
 ///
 /// A permission request on a detached or untracked native session reaches
 /// the "waiting on you" list within one interval. Attached sessions update
-/// immediately from their own state. Polling slows down while nobody touches
-/// the app, and catches up on the next touch.
+/// immediately from their own state.
 const connectionAttentionPollInterval = Duration(seconds: 5);
 
 /// Lists safe bridge metadata over one SSH connection.
@@ -317,9 +316,7 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
   void _startTimer() {
     _timer?.cancel();
     _timer = EngagementTimer(
-      interacting: connectionAttentionPollInterval,
-      watching: connectionAttentionPollInterval * 3,
-      idle: const Duration(minutes: 1),
+      interval: connectionAttentionPollInterval,
       onTick: () => unawaited(poll()),
     );
   }

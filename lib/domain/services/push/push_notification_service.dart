@@ -54,8 +54,9 @@ const pushPresenceHeartbeatInterval = Duration(seconds: 20);
 /// wakes the radio. MonkeyMux 0.1.334 and later stretches its limits to match.
 const pushPresenceSlowHeartbeatInterval = Duration(minutes: 1);
 
-/// The longest the slow heartbeat takes, which is what MonkeyMux is told: a
-/// shared tick can be a quarter of the interval late ([untilSharedTick]).
+/// The longest the slow heartbeat takes, which is what MonkeyMux is told. A
+/// shared tick can come a tenth of the interval late ([untilSharedTick]); the
+/// rest is for a slow connection.
 const pushPresenceSlowHeartbeatLimit = Duration(seconds: 75);
 
 /// Tickets older than this are renewed. The Firebase Function refuses

@@ -73,7 +73,7 @@ class MessageOfTheDay extends StatelessWidget {
               baseline: TextBaseline.alphabetic,
               child: Padding(
                 padding: const EdgeInsets.only(left: 4),
-                child: CursorBlock.decorative(
+                child: CursorBlock(
                   size: 13,
                   color: colorScheme.onSurface.withAlpha(140),
                 ),

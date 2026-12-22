@@ -106,7 +106,6 @@ import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
-import 'package:monkeyssh/presentation/widgets/ambient_progress_bar.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart'
     show displayFoldContentGutter;
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
@@ -3371,6 +3370,30 @@ void registerTerminalScreenTests({required int partIndex}) {
         session.terminal!.write('\x1b[?1004h');
       }
 
+      testWidgets('an animated title redraws only the title', (tester) async {
+        await pumpScreen(tester);
+        session.terminal!.write('\x1b]2;Working 1\x07');
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.textContaining('Working 1'), findsOneWidget);
+        final view = tester.widget(find.byType(MonkeyTerminalView));
+
+        session.terminal!.write('\x1b]2;Working 2\x07');
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.textContaining('Working 1'), findsNothing);
+        expect(find.textContaining('Working 2'), findsOneWidget);
+        expect(tester.widget(find.byType(MonkeyTerminalView)), same(view));
+
+        // Other metadata still redraws the screen.
+        session.terminal!.write('\x1b]7;file:///srv/app\x07');
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          tester.widget(find.byType(MonkeyTerminalView)),
+          isNot(same(view)),
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      });
+
       testWidgets('shows and clears OSC 9;4 progress under the app bar', (
         tester,
       ) async {
@@ -3410,9 +3433,10 @@ void registerTerminalScreenTests({required int partIndex}) {
         session.terminal!.write('\x1b]9;4;4\x07');
         await tester.pump(const Duration(milliseconds: 100));
 
-        final pausedProgress = tester.widget<AmbientProgressBar>(
+        final pausedProgress = tester.widget<LinearProgressIndicator>(
           progressFinder,
         );
+        expect(pausedProgress.value, isNull);
         expect(
           pausedProgress.color,
           Theme.of(tester.element(progressFinder)).colorScheme.tertiary,
@@ -3428,7 +3452,10 @@ void registerTerminalScreenTests({required int partIndex}) {
         session.terminal!.write('\x1b]9;4;3\x07');
         await tester.pump(const Duration(milliseconds: 100));
 
-        expect(tester.widget(progressFinder), isA<AmbientProgressBar>());
+        expect(
+          tester.widget<LinearProgressIndicator>(progressFinder).value,
+          isNull,
+        );
         final indeterminateSemantics = tester.getSemantics(progressFinder);
         expect(
           indeterminateSemantics.label,
@@ -3458,7 +3485,10 @@ void registerTerminalScreenTests({required int partIndex}) {
           final progressFinder = find.byKey(
             const ValueKey<String>('terminal-osc-progress'),
           );
-          expect(tester.widget(progressFinder), isA<AmbientProgressBar>());
+          expect(
+            tester.widget<LinearProgressIndicator>(progressFinder).value,
+            0.5,
+          );
           final semantics = tester.getSemantics(progressFinder);
           expect(semantics.label, 'Terminal task progress, indeterminate');
           expect(semantics.value, isEmpty);
@@ -19993,11 +20023,15 @@ void registerTerminalScreenTests({required int partIndex}) {
           // Without a plan the same running job switches to indeterminate
           // progress. The bar clears only once work has stopped.
           expect(
-            find.descendant(
-              of: expanded,
-              matching: find.byType(AmbientProgressBar),
-            ),
-            findsOneWidget,
+            tester
+                .widget<LinearProgressIndicator>(
+                  find.descendant(
+                    of: expanded,
+                    matching: find.byType(LinearProgressIndicator),
+                  ),
+                )
+                .value,
+            isNull,
           );
           expectRunningInBackground();
 
@@ -21096,11 +21130,15 @@ void registerTerminalScreenTests({required int partIndex}) {
             const ValueKey('monkeymux-sidebar-progress-1'),
           );
           expect(
-            find.descendant(
-              of: progress,
-              matching: find.byType(AmbientProgressBar),
-            ),
-            findsOneWidget,
+            tester
+                .widget<LinearProgressIndicator>(
+                  find.descendant(
+                    of: progress,
+                    matching: find.byType(LinearProgressIndicator),
+                  ),
+                )
+                .value,
+            0.5,
           );
           final semantics = tester.getSemantics(progress);
           expect(

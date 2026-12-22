@@ -856,12 +856,8 @@ class TmuxService implements RemoteMultiplexerService {
     }
     final connectionId = session.connectionId;
     final state = _stateFor(connectionId)..metadataPeriodicSession = session;
-    final interval = _agentSessionMetadataPeriodicRefreshInterval;
-    // Each probe wakes the phone's radio and runs ps and lsof on the host.
     state.metadataPeriodicTimer ??= EngagementTimer(
-      interacting: interval,
-      watching: interval * 2,
-      idle: interval * 6,
+      interval: _agentSessionMetadataPeriodicRefreshInterval,
       onTick: () {
         if (!_ownsState(connectionId, state)) return;
         final queuedSession = state.metadataPeriodicSession;
@@ -872,7 +868,7 @@ class TmuxService implements RemoteMultiplexerService {
           _cancelAgentSessionMetadataPeriodicRefresh(connectionId);
           return;
         }
-        if (_isAppForeground()) {
+        if (_isAppForeground() && _agentsWereActive(state)) {
           _scheduleAgentSessionMetadataRefreshForPanePids(
             queuedSession,
             panePids,
@@ -881,6 +877,28 @@ class TmuxService implements RemoteMultiplexerService {
         }
       },
     );
+  }
+
+  /// Whether an agent's window printed something in the last two minutes, or
+  /// may have. A silent agent has no new session or title to report, and each
+  /// probe wakes the phone's radio and runs ps and lsof on the host.
+  bool _agentsWereActive(_TmuxConnectionState state) {
+    final activity = {
+      for (final windows in state.windowSnapshotCache.values)
+        for (final window in windows)
+          if (window.foregroundAgentTool != null)
+            (window.panePid, window.lastActivityEpochSeconds),
+    };
+    final now = _now();
+    final since = state.agentActivityAt;
+    if (since == null || !setEquals(activity, state.agentActivity)) {
+      state
+        ..agentActivity = activity
+        ..agentActivityAt = now;
+      return true;
+    }
+    return activity.any((window) => window.$2 == null) ||
+        now.difference(since).abs() <= const Duration(minutes: 2);
   }
 
   void _cancelAgentSessionMetadataPeriodicRefresh(int connectionId) {
@@ -3150,6 +3168,10 @@ class _TmuxConnectionState {
   Future<void>? metadataRequest;
   Set<int>? metadataRequestPanePids;
   EngagementTimer? metadataPeriodicTimer;
+  // The agents' last output times, and when they last changed on this
+  // device's clock.
+  Set<(int?, int?)> agentActivity = const {};
+  DateTime? agentActivityAt;
   SshSession? metadataPeriodicSession;
   DateTime? metadataRefreshedAt;
   _TmuxExecChannelBackoff? execChannelBackoff;
@@ -4197,6 +4219,10 @@ class _TmuxWindowChangeObserver {
   static const _stableControlSession = Duration(seconds: 10);
   DateTime? _lastControlActivity;
 
+  /// Whether this control session delivers window changes as they happen.
+  /// Older versions of tmux do not.
+  bool _subscriptionReports = false;
+
   String get _subscriptionName =>
       'flutty-${session.connectionId}-${sessionName.hashCode.abs()}';
 
@@ -4355,6 +4381,7 @@ class _TmuxWindowChangeObserver {
       _configureControlSession();
       _controlStartedAt = service._now();
       _lastControlActivity = _controlStartedAt;
+      _subscriptionReports = false;
       _startHeartbeat();
       DiagnosticsLogService.instance.info(
         'tmux.watch',
@@ -4412,6 +4439,10 @@ class _TmuxWindowChangeObserver {
     final notification = _classifyTmuxControlLine(trimmed, _subscriptionName);
     final event = _parseTmuxWindowChangeEvent(trimmed, notification);
     if (event is TmuxWindowSnapshotEvent) {
+      if (!_subscriptionReports) {
+        _subscriptionReports = true;
+        _startHeartbeat();
+      }
       if (!_preserveScheduledReloadThroughSnapshots) {
         _cancelScheduledReload();
       }
@@ -4682,9 +4713,10 @@ class _TmuxWindowChangeObserver {
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = EngagementTimer(
-      interacting: _heartbeatInterval,
-      watching: _heartbeatInterval * 3,
-      idle: const Duration(minutes: 1),
+      interval: _heartbeatInterval,
+      // A tmux that reports every change over the subscription leaves nothing
+      // to find in between.
+      untouched: _subscriptionReports ? const Duration(minutes: 1) : null,
       onTick: _onHeartbeat,
     );
   }

@@ -2102,6 +2102,10 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
+      final previewed = ProviderScope.containerOf(
+        tester.element(find.byType(HomeScreen)),
+      ).read(previewedConnectionsProvider);
+      expect(previewed.contains(7), isTrue);
 
       await tester.tap(
         find
@@ -2114,6 +2118,14 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(openedRoutes, ['/terminal/1?connectionId=7']);
+
+      // Nobody sees the preview behind another screen.
+      expect(previewed.contains(7), isFalse);
+      router.pop();
+      await tester.pumpAndSettle();
+      expect(previewed.contains(7), isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(previewed.contains(7), isFalse);
     });
 
     testWidgets('arrows and Return open a connection from the keyboard', (

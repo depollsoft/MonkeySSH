@@ -1111,6 +1111,29 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     );
   }
 
+  /// Whether [windows] differ from [_windows] in anything the bar shows.
+  /// Collapsed, it shows only the title of the active window or native chat.
+  /// The other programs' titles may change many times a second.
+  bool _showsChange(List<TmuxWindow> windows) {
+    final shown = _windows;
+    if (_isSidebar || _showsExpandedSidebarContent) return true;
+    if (shown == null || shown.length != windows.length) return true;
+    for (final (index, window) in windows.indexed) {
+      final before = shown[index];
+      if (window != before &&
+          (window.isActive ||
+              window.isNativeAcp ||
+              before.copyWith(
+                    paneTitle: window.paneTitle,
+                    lastActivityEpochSeconds: window.lastActivityEpochSeconds,
+                  ) !=
+                  window)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void _applyWindows(List<TmuxWindow> windows) {
     if (identical(windows, _windows)) {
       // Unchanged reload (same list instance): nothing to track or redraw.
@@ -1200,14 +1223,20 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       _reorderCoordinator.reset();
     }
 
-    setState(() {
+    if (_showsChange(windows) ||
+        _isLoading ||
+        _pendingSelectedWindowKey != null) {
+      setState(() {
+        _windows = windows;
+        _isLoading = false;
+        _pendingSelectedWindowKey = nextPendingSelectedWindowKey;
+        if (exitingArrange) {
+          _arranging = false;
+        }
+      });
+    } else {
       _windows = windows;
-      _isLoading = false;
-      _pendingSelectedWindowKey = nextPendingSelectedWindowKey;
-      if (exitingArrange) {
-        _arranging = false;
-      }
-    });
+    }
     if (exitingArrange) {
       widget.onArrangingChanged?.call(false);
     }
@@ -2124,7 +2153,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       selectedChat: widget.activeNativeAcpSessionKey,
     );
     if (_isSidebar) {
-      return _buildSidebar(context);
+      return WindowTitleViewer(
+        connectionId: widget.session.connectionId,
+        child: _buildSidebar(context),
+      );
     }
 
     final theme = Theme.of(context);
@@ -2199,9 +2231,12 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                       // in a list kept from before the windows arrived.
                       child: TickerMode(
                         enabled: contentHeight > 0,
-                        child: _windowListFor(
-                          theme,
-                          hidden: contentHeight <= 0,
+                        child: WindowTitleViewer(
+                          connectionId: widget.session.connectionId,
+                          child: _windowListFor(
+                            theme,
+                            hidden: contentHeight <= 0,
+                          ),
                         ),
                       ),
                     ),

@@ -102,9 +102,7 @@ class _AcpWriterLeaseBannerState extends State<AcpWriterLeaseBanner>
     _lifecycle = WidgetsBinding.instance.lifecycleState;
     WidgetsBinding.instance.addObserver(this);
     _ticker = EngagementTimer(
-      interacting: const Duration(seconds: 30),
-      watching: const Duration(seconds: 30),
-      idle: const Duration(minutes: 1),
+      interval: const Duration(seconds: 30),
       onTick: () {
         if (!mounted) return;
         setState(() {});

@@ -81,6 +81,10 @@ abstract interface class RemoteMultiplexerService {
   });
 
   /// Watches remote window state changes for [sessionName].
+  ///
+  /// A widget that shows the titles of these windows belongs in a
+  /// `WindowTitleViewer`: without one, MonkeyMux may only keep the active
+  /// window's title current.
   Stream<TmuxWindowChangeEvent> watchWindowChanges(
     SshSession session,
     String sessionName, {

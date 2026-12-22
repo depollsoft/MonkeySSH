@@ -159,25 +159,9 @@ func TestPacingNeverDelaysWhatSomeoneWaitsFor(t *testing.T) {
 	}
 }
 
-func TestSteadyTitleIgnoresSpinnerFrames(t *testing.T) {
-	for _, pair := range [][2]string{
-		{"⠋ Run tests", "⠙ Run tests"}, {"◐ Sleep 30", "◑ Sleep 30"},
-	} {
-		if steadyTitle(pair[0]) != steadyTitle(pair[1]) {
-			t.Errorf("%q and %q should match", pair[0], pair[1])
-		}
-	}
-	for _, pair := range [][2]string{
-		{"◐ Sleep 30", "✳ Sleep 30"}, {"⠋ one", "⠋ two"}, {"plain", "⠋ plain"},
-	} {
-		if steadyTitle(pair[0]) == steadyTitle(pair[1]) {
-			t.Errorf("%q and %q should differ", pair[0], pair[1])
-		}
-	}
-}
-
-func TestRefreshesOfAWindowWaitForAClientNobodyTouches(t *testing.T) {
-	server, _, _, _ := newVisibilityTestServer(t)
+// refreshReader returns the control updates server sends to an app.
+func refreshReader(t *testing.T, server *muxServer) (*controlClient, chan string) {
+	t.Helper()
 	near, far := net.Pipe()
 	control := newControlClient(near)
 	t.Cleanup(func() {
@@ -194,39 +178,107 @@ func TestRefreshesOfAWindowWaitForAClientNobodyTouches(t *testing.T) {
 	server.mu.Lock()
 	server.controls[control] = struct{}{}
 	server.mu.Unlock()
-	pace := func(interval time.Duration) {
-		server.mu.Lock()
-		server.setClientPaceLocked("phone", interval, control)
-		server.mu.Unlock()
-	}
-	refresh := func(activityOnly bool) {
-		server.mu.Lock()
-		server.broadcastWindowRefreshLocked(server.windows[1], activityOnly)
-		server.mu.Unlock()
-	}
-	refresh(true)
-	readWithin(t, reads, time.Second)
+	return control, reads
+}
 
-	// Left alone: titles still arrive, activity waits for the next tick.
-	pace(controlActivitySlowPace)
-	refresh(false)
-	readWithin(t, reads, time.Second)
-	refresh(true)
+func TestWindowRefreshesWaitUntilTheAppShowsTheWindow(t *testing.T) {
+	server, _, _, _ := newVisibilityTestServer(t)
+	control, reads := refreshReader(t, server)
+	report := func(away, titlesHidden bool) {
+		server.mu.Lock()
+		server.setClientRefreshesLocked(control, away, titlesHidden)
+		server.mu.Unlock()
+	}
+	refresh := func(index int) {
+		server.mu.Lock()
+		server.broadcastWindowRefreshLocked(server.windows[index])
+		server.mu.Unlock()
+	}
+	expectUpdate := func(id string) {
+		t.Helper()
+		got := readWithin(t, reads, time.Second)
+		if !strings.Contains(got, `"window_updated"`) || !strings.Contains(got, `"`+id+`"`) {
+			t.Fatalf("update = %q, want one of %s", got, id)
+		}
+	}
 	server.mu.Lock()
-	scheduled := control.activityScheduled
+	active, other := server.windows[0].id, server.windows[1].id
+	server.activeID = active
 	server.mu.Unlock()
-	if !scheduled {
-		t.Fatal("held activity was not scheduled")
-	}
+	refresh(1)
+	expectUpdate(other)
 
-	// In the background nothing arrives, not even what was due.
-	pace(controlActivityQuietPace)
-	refresh(true)
-	refresh(false)
+	// Only the active window's title is on screen.
+	report(false, true)
+	refresh(0)
+	expectUpdate(active)
+	refresh(1)
+	refresh(1)
 	expectQuiet(t, reads, 100*time.Millisecond)
-	pace(0)
-	if got := readWithin(t, reads, time.Second); !strings.Contains(got, `"window_updated"`) || !strings.Contains(got, `"@2"`) {
-		t.Fatalf("update on return = %q", got)
+
+	// Off screen, neither is, and coming back shows the active one first.
+	report(true, true)
+	refresh(0)
+	expectQuiet(t, reads, 100*time.Millisecond)
+	report(false, true)
+	expectUpdate(active)
+	expectQuiet(t, reads, 100*time.Millisecond)
+
+	// Opening the list of windows shows the rest.
+	report(false, false)
+	expectUpdate(other)
+	expectQuiet(t, reads, 100*time.Millisecond)
+	refresh(1)
+	expectUpdate(other)
+}
+
+func TestLatestActivityOfABusySpellIsSent(t *testing.T) {
+	server, _, _, _ := newVisibilityTestServer(t)
+	_, reads := refreshReader(t, server)
+	server.mu.Lock()
+	window := server.windows[1]
+	server.scheduleActivityUpdateLocked(window, 50*time.Millisecond)
+	server.scheduleActivityUpdateLocked(window, 50*time.Millisecond)
+	server.mu.Unlock()
+	readWithin(t, reads, time.Second)
+	expectQuiet(t, reads, 150*time.Millisecond)
+
+	// Another update that carries it makes the scheduled one unnecessary.
+	server.mu.Lock()
+	server.scheduleActivityUpdateLocked(window, 50*time.Millisecond)
+	window.activityUnsent = false
+	server.mu.Unlock()
+	expectQuiet(t, reads, 150*time.Millisecond)
+}
+
+// Agents retitle their window many times a second. Each title goes out once,
+// and leaves nothing behind that is sent again later.
+func TestTitleUpdatesAreNotRepeated(t *testing.T) {
+	server, _, _, _ := newVisibilityTestServer(t)
+	_, reads := refreshReader(t, server)
+	server.mu.Lock()
+	window := server.windows[1]
+	for range 20 {
+		server.scheduleActivityUpdateLocked(window, 20*time.Millisecond)
+		window.activityUnsent = false
+		window.lastBroadcast = time.Now()
 	}
-	expectQuiet(t, reads, 100*time.Millisecond)
+	// The spinner's next frame, before the first of those was due.
+	server.scheduleActivityUpdateLocked(window, 20*time.Millisecond)
+	server.mu.Unlock()
+	expectQuiet(t, reads, 150*time.Millisecond)
+}
+
+func TestShortPaceKeepsAnimationsMoving(t *testing.T) {
+	now := time.Now()
+	for pace, stretched := range map[time.Duration]bool{
+		150 * time.Millisecond: false,
+		attachPaceAnimationMin: true,
+	} {
+		p := attachPace{interval: pace, lastWriteAt: now, lastEnqueueAt: now}
+		p.screen.animates = true
+		if got := p.waitLocked(1, now) > pace; got != stretched {
+			t.Errorf("animation at a pace of %v waits longer = %v, want %v", pace, got, stretched)
+		}
+	}
 }

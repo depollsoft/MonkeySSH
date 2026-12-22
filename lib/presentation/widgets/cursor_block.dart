@@ -14,15 +14,7 @@ import 'ambient_clock.dart';
 /// cursors cost one frame per blink, and `WidgetTester.pumpAndSettle` settles.
 class CursorBlock extends StatefulWidget {
   /// Creates a [CursorBlock].
-  const CursorBlock({super.key, this.color, this.size, this.blink = true})
-    : _blinks = null;
-
-  /// Creates a [CursorBlock] that decorates a title or an empty state. It
-  /// blinks a few times when it appears and then rests: nothing is running, so
-  /// nothing should keep the display and the CPU awake.
-  const CursorBlock.decorative({super.key, this.color, this.size})
-    : blink = true,
-      _blinks = 6;
+  const CursorBlock({super.key, this.color, this.size, this.blink = true});
 
   /// Block color. Defaults to the theme's primary (Signal Teal).
   final Color? color;
@@ -34,9 +26,6 @@ class CursorBlock extends StatefulWidget {
   /// Whether the block blinks. A block marking an active item stays still.
   final bool blink;
 
-  /// How often to blink before resting; null to blink for as long as shown.
-  final int? _blinks;
-
   @override
   State<CursorBlock> createState() => _CursorBlockState();
 }
@@ -44,7 +33,6 @@ class CursorBlock extends StatefulWidget {
 class _CursorBlockState extends State<CursorBlock> {
   bool _blinking = false;
   bool _on = true;
-  int _toggles = 0;
 
   @override
   void didChangeDependencies() {
@@ -55,8 +43,7 @@ class _CursorBlockState extends State<CursorBlock> {
   @override
   void didUpdateWidget(covariant CursorBlock oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.blink != widget.blink ||
-        oldWidget._blinks != widget._blinks) {
+    if (oldWidget.blink != widget.blink) {
       _syncTimer();
     }
   }
@@ -70,16 +57,7 @@ class _CursorBlockState extends State<CursorBlock> {
   void _syncTimer() {
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final tickersEnabled = TickerMode.valuesOf(context).enabled;
-    final blinks = widget._blinks;
-    _setBlinking(
-      widget.blink &&
-          !reduceMotion &&
-          tickersEnabled &&
-          (blinks == null || _toggles < blinks * 2),
-    );
-  }
-
-  void _setBlinking(bool blinking) {
+    final blinking = widget.blink && !reduceMotion && tickersEnabled;
     if (!blinking) _on = true;
     if (blinking == _blinking) return;
     _blinking = blinking;
@@ -94,11 +72,7 @@ class _CursorBlockState extends State<CursorBlock> {
   // different times blink together.
   void _toggle() {
     final on = AmbientClock.instance.beats.isEven;
-    _toggles++;
     if (on != _on) setState(() => _on = on);
-    if (widget._blinks case final blinks? when on && _toggles >= blinks * 2) {
-      _setBlinking(false);
-    }
   }
 
   @override

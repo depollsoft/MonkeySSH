@@ -301,9 +301,7 @@ class NearbySyncController extends ChangeNotifier {
     if (starting != null) return starting;
     if (_network != null) return Future.value();
     _retry ??= EngagementTimer(
-      interacting: const Duration(minutes: 1),
-      watching: const Duration(minutes: 2),
-      idle: const Duration(minutes: 5),
+      interval: const Duration(minutes: 1),
       onTick: () {
         final network = _network;
         if (network == null) {

@@ -116,7 +116,8 @@ const (
 	foregroundRedrawForwardingPause  = foregroundRedrawResizeDelay + 80*time.Millisecond
 	foregroundRedrawBufferLimitBytes = 512 * 1024
 	// windowActivityUpdateInterval paces updates that only refresh a window's
-	// activity time. The app calls a window idle after 15 seconds.
+	// activity time. The app shows a window as running until 15 seconds after
+	// it, so the last one of a busy spell is always sent.
 	windowActivityUpdateInterval      = 5 * time.Second
 	windowHistoryLimitBytes           = 128 * 1024
 	windowFullReplayHistoryLimitBytes = 512 * 1024
@@ -715,6 +716,10 @@ type controlMessage struct {
 	// client_visibility (attach_pace.go), chat updates in acp_stream_pace
 	// (acp_stream_pace.go). Zero, or an older app, streams it live.
 	PaceMs int `json:"paceMs,omitempty"`
+	// Away, in client_visibility, tells that the whole app is off screen, and
+	// TitlesHidden that it shows no window's title but the active one's.
+	Away         bool `json:"away,omitempty"`
+	TitlesHidden bool `json:"titlesHidden,omitempty"`
 	// AttachToken names one attach connection, in its hello and in the
 	// attach_delivered reports its client sends over a control connection of
 	// its own; Delivered is how many bytes of that attach's output the
@@ -1225,7 +1230,8 @@ type muxWindow struct {
 	lastProcessMetadataRefresh time.Time
 	metadataRefreshInFlight    bool
 	lastBroadcast              time.Time
-	titleUpdatePending         bool
+	activityUnsent             bool
+	activityUpdateScheduled    bool
 	cursorVisible              bool
 	cursorVisibilityKnown      bool
 	// kittyKeyboard holds the kitty keyboard state of the main [0] and
@@ -1470,13 +1476,11 @@ type controlClient struct {
 	acpStreamsClosed bool
 	acpStreamPace    time.Duration
 
-	// Updates that only refresh a window are held back for a client that
-	// nobody is touching (activityHeld) and withheld from one in the background
-	// (activityQuiet); see attach_pace.go. Guarded by the server's mu.
-	activityHeld      bool
-	activityQuiet     bool
-	activityScheduled bool
-	skippedActivity   map[string]struct{}
+	// Updates that only refresh a window are withheld while the client's app
+	// does not show it; see attach_pace.go. Guarded by the server's mu.
+	away             bool
+	titlesHidden     bool
+	skippedRefreshes map[string]struct{}
 }
 
 // controlFrame is one encoded control message. windowID marks a replaceable
@@ -6841,7 +6845,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	var refreshPendingFocus bool
 	var refreshPendingResize bool
 	var shouldBroadcastUpdate bool
-	var titleOnly, activityOnly bool
+	var refreshOnly bool
 	var maxAttachSequence uint64
 	var outputGeneration uint64
 	now := time.Now()
@@ -7030,25 +7034,19 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	}
 	sinceBroadcast := now.Sub(window.lastBroadcast)
 	switch {
-	case before.withoutTitles() != after.withoutTitles() ||
-		isWorkingTitle(before) != isWorkingTitle(after) ||
+	case before != after ||
 		(terminalBell && window.alert) ||
 		window.notificationOscSeq != wasNotificationOscSeq ||
-		window.lastBroadcast.IsZero():
+		window.lastBroadcast.IsZero() ||
+		sinceBroadcast >= windowActivityUpdateInterval:
 		shouldBroadcastUpdate = true
+		refreshOnly = before.withoutTitles() == after.withoutTitles() &&
+			!(terminalBell && window.alert) &&
+			window.notificationOscSeq == wasNotificationOscSeq &&
+			!window.lastBroadcast.IsZero()
 		window.lastBroadcast = now
-	case before != after:
-		if sinceBroadcast < windowTitleUpdateMinInterval {
-			s.scheduleTitleUpdateLocked(window, windowTitleUpdateMinInterval-sinceBroadcast)
-			break
-		}
-		shouldBroadcastUpdate = true
-		titleOnly = true
-		window.lastBroadcast = now
-	case sinceBroadcast >= windowActivityUpdateInterval:
-		shouldBroadcastUpdate = true
-		activityOnly = true
-		window.lastBroadcast = now
+	default:
+		s.scheduleActivityUpdateLocked(window, windowActivityUpdateInterval-sinceBroadcast)
 	}
 	if shouldWrite {
 		if owner != nil {
@@ -7218,9 +7216,9 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 				terminalViewportTransitionSafe(window)
 		if shouldBroadcastUpdate && !s.closed {
 			window.lastBroadcast = time.Now()
-			window.titleUpdatePending = false
-			if titleOnly || activityOnly {
-				s.broadcastWindowRefreshLocked(window, activityOnly)
+			window.activityUnsent = false
+			if refreshOnly {
+				s.broadcastWindowRefreshLocked(window)
 			} else {
 				s.broadcastLocked(s.windowUpdatedLocked(window))
 			}
@@ -10356,6 +10354,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		}
 		s.mu.Lock()
 		s.setClientPaceLocked(request.ClientID, paceFromRequest(request.PaceMs), client)
+		s.setClientRefreshesLocked(client, request.Away, request.TitlesHidden)
 		s.mu.Unlock()
 		s.setClientVisibility(request, client)
 		client.send(controlResponse{ID: request.ID, Type: "client_visibility", Status: "ok"})
@@ -18864,7 +18863,7 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 		name:                      w.name,
 		cwd:                       w.cwd,
 		command:                   w.currentCommandLocked(),
-		paneTitle:                 steadyTitle(w.paneTitle),
+		paneTitle:                 w.paneTitle,
 		agentTool:                 w.agentToolLocked(),
 		agentToolConfirmed:        w.agentToolConfirmedLocked(),
 		agentModelProvider:        w.agentModelProvider,
@@ -18872,7 +18871,7 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 		agentSessionDir:           w.agentSessionDir,
 		agentSessionPath:          w.agentSessionPath,
 		agentSessionIdentityExact: w.agentSessionIdentityExact,
-		agentSessionTitle:         steadyTitle(w.agentSessionTitle),
+		agentSessionTitle:         w.agentSessionTitle,
 		agentVersion:              w.agentVersion,
 		agentResumable:            w.agentResumableLocked(),
 		nativeAcpBridgeID:         w.nativeAcpBridgeID,

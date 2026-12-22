@@ -5,9 +5,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart'
     show contrastRatio, legibleColor;
+import '../../domain/services/user_engagement.dart';
 import 'acp_chat_typography.dart';
 import 'acp_diff.dart' show legibleDiffColor;
-import 'ambient_clock.dart';
 import 'cursor_block.dart';
 
 /// Resolved tonal ladder for ACP tool cards and their expanded detail bodies.
@@ -295,7 +295,7 @@ class AcpToolElapsedLabel extends StatefulWidget {
 }
 
 class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
-  bool _ticking = false;
+  EngagementTimer? _timer;
   String? _shown;
 
   DateTime _currentTime() => (widget.now ?? DateTime.now)();
@@ -318,7 +318,7 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
 
   @override
   void dispose() {
-    if (_ticking) AmbientClock.instance.removeListener(_tick);
+    _timer?.cancel();
     super.dispose();
   }
 
@@ -330,15 +330,18 @@ class _AcpToolElapsedLabelState extends State<AcpToolElapsedLabel> {
         widget.completedAt == null &&
         !reduceMotion &&
         tickersEnabled;
-    if (shouldTick == _ticking) return;
-    _ticking = shouldTick;
-    if (shouldTick) {
-      AmbientClock.instance.addListener(_tick);
-    } else {
-      AmbientClock.instance.removeListener(_tick);
+    if (!shouldTick) {
+      _timer?.cancel();
+      _timer = null;
+      return;
     }
+    _timer ??= EngagementTimer(
+      interval: const Duration(milliseconds: 250),
+      onTick: _tick,
+    );
   }
 
+  // After ten seconds the label changes only once a second.
   void _tick() {
     if (_label(_currentTime().difference(widget.startedAt)) != _shown) {
       setState(() {});

@@ -4198,9 +4198,8 @@ final class MonkeyMuxAcpTransport
     // its lease, so a live writer keeps proving it is here.
     // Well inside the 90 seconds after which the bridge gives up on it.
     _heartbeatTimer = EngagementTimer(
-      interacting: _heartbeatInterval,
-      watching: _heartbeatInterval * 2,
-      idle: _heartbeatInterval * 2,
+      interval: _heartbeatInterval,
+      untouched: _heartbeatInterval * 2,
       away: _heartbeatInterval * 2,
       onTick: () {
         if (_connected && _channel != null) _sendAck(_lastDeliveredSequence);

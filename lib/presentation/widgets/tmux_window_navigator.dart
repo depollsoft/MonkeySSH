@@ -42,7 +42,6 @@ import 'acp_native_badge.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
-import 'ambient_progress_bar.dart';
 import 'keyboard_list_navigation.dart';
 import 'mux_window_label.dart';
 import 'mux_window_layout_controls.dart';
@@ -51,6 +50,7 @@ import 'premium_badge.dart';
 import 'terminal_overlay_focus.dart';
 import 'tmux_window_policy.dart';
 import 'tmux_window_status_badge.dart';
+import 'window_title_viewer.dart';
 
 export 'mux_window_layout_controls.dart' show muxWindowRowKey;
 export 'tmux_window_policy.dart';
@@ -1705,178 +1705,184 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
         key: _keyboardListKey,
         onEscape: _arranging ? _exitArrangeMode : null,
         child: SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: maxSheetHeight),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Fixed header: sheet resize/dismiss starts here, not in the
-                // reorderable list.
-                PanelHeader(
-                  title: 'windows',
-                  actions: [
-                    if (showShortcutButton)
-                      MergeSemantics(
-                        child: Semantics(
-                          expanded: _showShortcuts,
-                          child: IconButton(
-                            key: const ValueKey('mux-shortcuts-toggle'),
-                            tooltip: 'Keyboard shortcuts',
-                            icon: const Icon(Icons.keyboard_alt_outlined),
-                            onPressed: () => setState(
-                              () => _showShortcuts = !_showShortcuts,
+          child: WindowTitleViewer(
+            connectionId: widget.session.connectionId,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxSheetHeight),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // Fixed header: sheet resize/dismiss starts here, not in the
+                  // reorderable list.
+                  PanelHeader(
+                    title: 'windows',
+                    actions: [
+                      if (showShortcutButton)
+                        MergeSemantics(
+                          child: Semantics(
+                            expanded: _showShortcuts,
+                            child: IconButton(
+                              key: const ValueKey('mux-shortcuts-toggle'),
+                              tooltip: 'Keyboard shortcuts',
+                              icon: const Icon(Icons.keyboard_alt_outlined),
+                              onPressed: () => setState(
+                                () => _showShortcuts = !_showShortcuts,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    if (showArrangeAction)
-                      buildMuxArrangeHeaderButton(
-                        theme,
-                        arranging: _arranging,
-                        onPressed: _toggleArrangeMode,
-                        buttonKey: const ValueKey(
-                          'mux-navigator-arrange-button',
-                        ),
-                      ),
-                    IconButton(
-                      icon: const Icon(Icons.close, size: 20),
-                      tooltip: 'Close window navigator',
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                  ],
-                ),
-
-                if (_layoutError != null)
-                  buildMuxLayoutErrorBanner(theme, _layoutError!),
-
-                const SizedBox(height: 4),
-
-                // Single bounded vertical scrollable hosting partitioned
-                // SliverReorderableLists in Arrange mode.
-                Flexible(
-                  child: Material(
-                    type: MaterialType.transparency,
-                    clipBehavior: Clip.hardEdge,
-                    child: CustomScrollView(
-                      shrinkWrap: true,
-                      slivers: [
-                        if (showShortcutButton && _showShortcuts)
-                          SliverToBoxAdapter(
-                            child: _buildMonkeyMuxShortcutHint(theme),
+                      if (showArrangeAction)
+                        buildMuxArrangeHeaderButton(
+                          theme,
+                          arranging: _arranging,
+                          onPressed: _toggleArrangeMode,
+                          buttonKey: const ValueKey(
+                            'mux-navigator-arrange-button',
                           ),
-                        if (_isLoadingWindows)
-                          const SliverToBoxAdapter(
-                            child: Padding(
-                              padding: EdgeInsets.all(24),
-                              child: Center(
-                                child: CircularProgressIndicator.adaptive(),
-                              ),
+                        ),
+                      IconButton(
+                        icon: const Icon(Icons.close, size: 20),
+                        tooltip: 'Close window navigator',
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+
+                  if (_layoutError != null)
+                    buildMuxLayoutErrorBanner(theme, _layoutError!),
+
+                  const SizedBox(height: 4),
+
+                  // Single bounded vertical scrollable hosting partitioned
+                  // SliverReorderableLists in Arrange mode.
+                  Flexible(
+                    child: Material(
+                      type: MaterialType.transparency,
+                      clipBehavior: Clip.hardEdge,
+                      child: CustomScrollView(
+                        shrinkWrap: true,
+                        slivers: [
+                          if (showShortcutButton && _showShortcuts)
+                            SliverToBoxAdapter(
+                              child: _buildMonkeyMuxShortcutHint(theme),
                             ),
-                          )
-                        else if (_error != null)
-                          SliverToBoxAdapter(
-                            child: Padding(
-                              padding: const EdgeInsets.all(
-                                FluttyTheme.spacingMd,
+                          if (_isLoadingWindows)
+                            const SliverToBoxAdapter(
+                              child: Padding(
+                                padding: EdgeInsets.all(24),
+                                child: Center(
+                                  child: CircularProgressIndicator.adaptive(),
+                                ),
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Could not load $_muxLabel windows.',
-                                    style: TextStyle(
-                                      color: theme.colorScheme.error,
+                            )
+                          else if (_error != null)
+                            SliverToBoxAdapter(
+                              child: Padding(
+                                padding: const EdgeInsets.all(
+                                  FluttyTheme.spacingMd,
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'Could not load $_muxLabel windows.',
+                                      style: TextStyle(
+                                        color: theme.colorScheme.error,
+                                      ),
+                                    ),
+                                    const SizedBox(
+                                      height: FluttyTheme.spacingSm,
+                                    ),
+                                    OutlinedButton.icon(
+                                      onPressed: () =>
+                                          unawaited(_windowLoader.load()),
+                                      icon: const Icon(Icons.refresh, size: 18),
+                                      label: const Text('Retry'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          else if (windows.isNotEmpty) ...[
+                            if (_seedRefreshFailed)
+                              SliverToBoxAdapter(
+                                child: _buildStaleWindowsNotice(theme),
+                              ),
+                            ...buildMuxServerWindowSlivers(
+                              theme: theme,
+                              windows: windows,
+                              arranging: _arranging,
+                              rowBuilder: _buildWindowTile,
+                              onReorderStart:
+                                  _reorderCoordinator.onReorderStart,
+                              onReorder:
+                                  (
+                                    partition, {
+                                    required isPinned,
+                                    required oldIndex,
+                                    required newIndex,
+                                  }) => unawaited(
+                                    _handlePartitionReorder(
+                                      partition,
+                                      isPinned: isPinned,
+                                      oldIndex: oldIndex,
+                                      newIndex: newIndex,
                                     ),
                                   ),
-                                  const SizedBox(height: FluttyTheme.spacingSm),
-                                  OutlinedButton.icon(
-                                    onPressed: () =>
-                                        unawaited(_windowLoader.load()),
-                                    icon: const Icon(Icons.refresh, size: 18),
-                                    label: const Text('Retry'),
+                            ),
+                          ],
+                          if (widget.remoteMuxBackend ==
+                              RemoteMuxBackend.monkeyMux)
+                            SliverToBoxAdapter(
+                              key: const ValueKey('mux-navigator-native-rows'),
+                              child: _buildNativeAcpSessionSection(theme),
+                            ),
+                          SliverToBoxAdapter(
+                            key: const ValueKey('mux-navigator-footer'),
+                            child: buildMuxWindowFooter(
+                              theme: theme,
+                              windows: windows,
+                              arranging: _arranging,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Divider(height: 1),
+                                  ListTile(
+                                    visualDensity:
+                                        _tmuxNavigatorDenseVisualDensity,
+                                    minTileHeight: muxNavigatorMinTouchTarget(
+                                      theme.platform,
+                                    ),
+                                    contentPadding: _tmuxNavigatorTilePadding,
+                                    horizontalTitleGap: 12,
+                                    minLeadingWidth: 20,
+                                    leading: Icon(
+                                      Icons.add_circle_outline,
+                                      color: theme.colorScheme.primary,
+                                      size: 18,
+                                    ),
+                                    title: const Text('New window'),
+                                    dense: true,
+                                    onTap: () =>
+                                        unawaited(_showNewWindowPicker()),
                                   ),
+                                  const Divider(height: 1),
+                                  if (widget.isProUser)
+                                    _buildRecentSessionsSection(theme)
+                                  else
+                                    _buildRecentSessionsUpgrade(theme),
                                 ],
                               ),
                             ),
-                          )
-                        else if (windows.isNotEmpty) ...[
-                          if (_seedRefreshFailed)
-                            SliverToBoxAdapter(
-                              child: _buildStaleWindowsNotice(theme),
-                            ),
-                          ...buildMuxServerWindowSlivers(
-                            theme: theme,
-                            windows: windows,
-                            arranging: _arranging,
-                            rowBuilder: _buildWindowTile,
-                            onReorderStart: _reorderCoordinator.onReorderStart,
-                            onReorder:
-                                (
-                                  partition, {
-                                  required isPinned,
-                                  required oldIndex,
-                                  required newIndex,
-                                }) => unawaited(
-                                  _handlePartitionReorder(
-                                    partition,
-                                    isPinned: isPinned,
-                                    oldIndex: oldIndex,
-                                    newIndex: newIndex,
-                                  ),
-                                ),
                           ),
+                          const SliverToBoxAdapter(child: SizedBox(height: 8)),
                         ],
-                        if (widget.remoteMuxBackend ==
-                            RemoteMuxBackend.monkeyMux)
-                          SliverToBoxAdapter(
-                            key: const ValueKey('mux-navigator-native-rows'),
-                            child: _buildNativeAcpSessionSection(theme),
-                          ),
-                        SliverToBoxAdapter(
-                          key: const ValueKey('mux-navigator-footer'),
-                          child: buildMuxWindowFooter(
-                            theme: theme,
-                            windows: windows,
-                            arranging: _arranging,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Divider(height: 1),
-                                ListTile(
-                                  visualDensity:
-                                      _tmuxNavigatorDenseVisualDensity,
-                                  minTileHeight: muxNavigatorMinTouchTarget(
-                                    theme.platform,
-                                  ),
-                                  contentPadding: _tmuxNavigatorTilePadding,
-                                  horizontalTitleGap: 12,
-                                  minLeadingWidth: 20,
-                                  leading: Icon(
-                                    Icons.add_circle_outline,
-                                    color: theme.colorScheme.primary,
-                                    size: 18,
-                                  ),
-                                  title: const Text('New window'),
-                                  dense: true,
-                                  onTap: () =>
-                                      unawaited(_showNewWindowPicker()),
-                                ),
-                                const Divider(height: 1),
-                                if (widget.isProUser)
-                                  _buildRecentSessionsSection(theme)
-                                else
-                                  _buildRecentSessionsUpgrade(theme),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SliverToBoxAdapter(child: SizedBox(height: 8)),
-                      ],
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -3293,6 +3299,11 @@ class MuxWindowProgressIndicator extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     final percentage = progress.percentage;
     final hasPercentage = percentage != null;
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final indicatorValue = hasPercentage
+        ? progress.fraction
+        : (disableAnimations ? 0.5 : null);
 
     // The expanded bar sits on surfaceContainerHighest itself. A translucent
     // track stays distinct there as well as over the selected window.
@@ -3302,27 +3313,22 @@ class MuxWindowProgressIndicator extends StatelessWidget {
       fill,
     );
     final color = legibleColor(_color(colorScheme), background: fill);
-    final trackColor = legibleColor(
-      track,
-      background: color,
-      minimumContrast: 3,
-    );
-    final minHeight = compact ? 2.0 : 3.0;
     final indicator = ExcludeSemantics(
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(999),
-        child: hasPercentage
-            ? LinearProgressIndicator(
-                value: progress.fraction,
-                minHeight: minHeight,
-                color: color,
-                backgroundColor: trackColor,
-              )
-            : AmbientProgressBar(
-                minHeight: minHeight,
-                color: color,
-                backgroundColor: trackColor,
-              ),
+      // Moving, it repaints itself alone.
+      child: RepaintBoundary(
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(999),
+          child: LinearProgressIndicator(
+            value: indicatorValue,
+            minHeight: compact ? 2 : 3,
+            color: color,
+            backgroundColor: legibleColor(
+              track,
+              background: color,
+              minimumContrast: 3,
+            ),
+          ),
+        ),
       ),
     );
     final windowLabel = semanticsWindowLabel;

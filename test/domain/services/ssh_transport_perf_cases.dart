@@ -441,6 +441,32 @@ void registerDomainServicesSshTransportPerfTests() {
         });
       });
 
+      test('follows the interval that applies now', () {
+        fakeAsync((async) {
+          followClockOf(async);
+          final probes = <Duration>[];
+          var current = const Duration(seconds: 30);
+          final keepAlive = SSHKeepAlive(
+            ping: () async => probes.add(async.elapsed),
+            interval: current,
+            currentInterval: () => current,
+          )..start();
+          async.elapse(const Duration(seconds: 45));
+          current = const Duration(minutes: 1);
+          async.elapse(const Duration(minutes: 2));
+          current = const Duration(seconds: 30);
+          async.elapse(const Duration(minutes: 1));
+          expect(probes, const [
+            Duration(seconds: 30),
+            Duration(minutes: 1),
+            Duration(minutes: 2),
+            Duration(minutes: 3),
+            Duration(minutes: 3, seconds: 30),
+          ]);
+          keepAlive.stop();
+        });
+      });
+
       test('connections probe together', () {
         fakeAsync((async) {
           followClockOf(async);
@@ -452,10 +478,10 @@ void registerDomainServicesSshTransportPerfTests() {
           final first = start();
           async.elapse(const Duration(seconds: 20));
           final second = start();
-          async.elapse(const Duration(seconds: 30));
+          async.elapse(const Duration(seconds: 35));
           // Too close to the next shared tick to be worth a probe there.
           final third = start();
-          async.elapse(const Duration(seconds: 80));
+          async.elapse(const Duration(seconds: 75));
           expect(probes, const [
             Duration(minutes: 1),
             Duration(minutes: 1),
@@ -483,11 +509,11 @@ void registerDomainServicesSshTransportPerfTests() {
           expect(probes, 0, reason: 'It is not running yet.');
 
           keepAlive.start();
-          async.elapse(const Duration(seconds: 50));
+          async.elapse(const Duration(seconds: 55));
           unawaited(keepAlive.checkNow().then((_) => checked = true));
           async.flushMicrotasks();
           expect((probes, checked), (1, true));
-          async.elapse(const Duration(seconds: 69));
+          async.elapse(const Duration(seconds: 64));
           expect(probes, 1);
           async.elapse(const Duration(seconds: 1));
           expect(probes, 2);

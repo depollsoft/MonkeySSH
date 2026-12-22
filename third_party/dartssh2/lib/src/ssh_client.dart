@@ -261,6 +261,10 @@ class SSHClient {
   /// method. Set this to null to disable automatic keep-alive messages.
   final Duration? keepAliveInterval;
 
+  /// The keepalive interval to use now, read before each probe is scheduled.
+  /// Defaults to [keepAliveInterval], which must be set for keepalives at all.
+  final Duration Function()? currentKeepAliveInterval;
+
   /// Maximum time to wait for a keep-alive reply (or any inbound SSH packet)
   /// before counting the probe as missed. Set to null to disable reply
   /// timeouts.
@@ -339,6 +343,7 @@ class SSHClient {
     this.onX11Forward,
     this.agentHandler,
     this.keepAliveInterval = const Duration(seconds: 10),
+    this.currentKeepAliveInterval,
     this.keepAliveTimeout = const Duration(seconds: 10),
     this.keepAliveCountMax = 3,
     this.handshakeTimeout,
@@ -489,6 +494,7 @@ class SSHClient {
       ? SSHKeepAlive(
           ping: _sharedKeepAlivePing,
           interval: keepAliveInterval!,
+          currentInterval: currentKeepAliveInterval,
           retryInterval: keepAliveInterval! < _keepAliveRetryInterval
               ? null
               : _keepAliveRetryInterval,

@@ -46,6 +46,11 @@ class AcpNativePreviewLine {
   int get hashCode => Object.hash(kind, text, active);
 }
 
+/// Builds a chat's previews for connection cards: its latest text, and its
+/// latest lines by role.
+typedef AcpPreviewBuilder =
+    ({String? text, AcpNativePreviewSnapshot snapshot}) Function();
+
 /// Bounded in-memory snapshot of the visible native-agent conversation.
 @immutable
 class AcpNativePreviewSnapshot {

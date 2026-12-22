@@ -4,28 +4,19 @@ import 'package:flutter/foundation.dart';
 
 import '../../domain/services/user_engagement.dart';
 
-/// The one slow beat behind everything that moves on its own: blinking
-/// cursors, indeterminate progress and running-time labels.
-///
-/// Sharing the beat means any number of these cost one frame per beat, and
-/// none at all while the app is off screen. A repeating animation would
-/// instead draw at the display's full refresh rate, up to 120 frames a second,
-/// for as long as an agent works.
+/// The beat that all blinking cursors share, so that any number of them cost
+/// one frame per blink, and none at all while the app is off screen.
 class AmbientClock {
   AmbientClock._();
 
   /// The process-wide clock.
   static final instance = AmbientClock._();
 
-  /// The time between beats, that of a terminal cursor's blink.
+  /// The time between beats.
   static const beat = Duration(milliseconds: 530);
-
-  /// The time between beats once the app has been left alone for a while.
-  static const restingBeat = Duration(milliseconds: 1590);
 
   final _listeners = ObserverList<VoidCallback>();
   Timer? _timer;
-  Duration? _interval;
   int _beats = 0;
 
   /// Beats since the clock last started.
@@ -49,17 +40,12 @@ class AmbientClock {
   }
 
   void _sync() {
-    final interval = _listeners.isEmpty
-        ? null
-        : switch (UserEngagementMonitor.instance.level.value) {
-            UserEngagement.interacting || UserEngagement.watching => beat,
-            UserEngagement.idle => restingBeat,
-            UserEngagement.away => null,
-          };
-    if (interval == _interval) return;
-    _interval = interval;
+    final runs =
+        _listeners.isNotEmpty &&
+        UserEngagementMonitor.instance.level.value != UserEngagement.away;
+    if (runs == (_timer != null)) return;
     _timer?.cancel();
-    _timer = interval == null ? null : Timer.periodic(interval, (_) => _tick());
+    _timer = runs ? Timer.periodic(beat, (_) => _tick()) : null;
   }
 
   void _tick() {

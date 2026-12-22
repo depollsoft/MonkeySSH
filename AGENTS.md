@@ -262,32 +262,44 @@ For tmux control-mode logging, log the control marker category (for example `sub
 
 ## Battery use
 
-An agent works for minutes at a time while the phone lies on a desk, so nothing
-may run at full speed just because something is in progress.
-`UserEngagementMonitor` (`lib/domain/services/user_engagement.dart`) says how
-closely the user follows the app: `interacting` (touched in the last 3 to 6
-seconds), `watching`, `idle` (untouched for over a minute) or `away` (off
-screen). Work that nobody asked for follows it:
+Whatever is on screen stays as live and moves as smoothly for someone who only
+watches an agent work as for someone typing. Never slow visible output, status or
+motion to save power, however long ago the last touch was. Save only on work that
+nobody can see: covered screens, hidden terminals, the app in the background, and
+packets that change nothing on screen.
 
-- Poll with `EngagementTimer`, not `Timer.periodic`. It slows down with the
-  user, stops off screen unless given an `away` interval, catches up on the
-  first touch, and ticks at moments shared with other timers, so that one radio
-  wakeup serves them all.
-- Motion that lasts as long as some work does (progress, spinners, cursors,
-  running-time labels) follows `AmbientClock`, which costs two frames a second
-  however many widgets use it. Use `AmbientProgressBar`, `CursorBlock` or, for
-  other motion, `AmbientStepBuilder`. `CircularProgressIndicator` and an
-  indeterminate `LinearProgressIndicator` draw every frame, up to 120 a second
-  while the user interacts; keep them for waits of a few seconds.
-  `PacedWidgetsBinding` limits such endless animations to about 30 frames a
-  second while the user only watches and 10 when idle.
-- MonkeyMux batches output for a client that nobody touches (`output-pace-v1`:
-  `paceMs` in `client_visibility` and `acp_stream_pace`; `attach_pace.go`,
-  `paced_screen.go`, `acp_stream_pace.go`). Terminal queries, bells,
-  notifications, replies and permission requests are never held back. New
-  output that a user or program waits for must keep skipping the wait.
+`UserEngagementMonitor` (`lib/domain/services/user_engagement.dart`) says whether
+the user is `interacting` (touched in the last 3 to 6 seconds), `watching` or
+`away` (off screen).
+
+- Poll with `EngagementTimer`, not `Timer.periodic`. It keeps its interval while
+  the app is on screen, stops off screen unless given an `away` interval, and
+  ticks at moments shared with other timers, so that one radio wakeup serves them
+  all. Pass `untouched` only for a result that cannot be seen before the next
+  touch, such as the clipboard; the first touch catches up.
+- Work for a preview of a connection (`SshSession.previewed`,
+  `activeSessionsProvider` previews) runs only while a preview is on screen.
+  `previewedConnectionsProvider` counts them; a widget that shows one watches
+  `connectionPreviewProvider`. In the same way, put a list of MonkeyMux windows in
+  a `WindowTitleViewer`: the titles of windows other than the active one, which
+  agents animate, are only sent while such a list is on screen.
+- Motion that lasts as long as some work does must not make its surroundings
+  repaint or rebuild: put it in a `RepaintBoundary`. A blinking cursor uses
+  `CursorBlock`, which shares one timer through `AmbientClock` and draws only
+  when it changes. Stop motion behind a covering route or a folded section.
+- Something that changes many times a second, such as a reply that streams in or
+  an animated terminal title, must rebuild only its own part of the screen. Flutter
+  skips a widget that is the same instance as before: `WidgetMemo` returns it while
+  its inputs are equal, and `AcpMarkdownBody` keeps the finished paragraphs of a
+  growing reply. A title change does not raise `SshSession.metadataRevision`.
+- MonkeyMux batches output that nobody can see (`output-pace-v1`: `paceMs`,
+  `away` and `titlesHidden` in `client_visibility`, and `acp_stream_pace`; `attach_pace.go`,
+  `paced_screen.go`, `acp_stream_pace.go`). A visible terminal or chat has no
+  pace. Terminal queries, bells, notifications, replies and permission requests
+  are never held back. New output that a user or program waits for must keep
+  skipping the wait.
 - Text typed on the system keyboard does not reach the monitor by itself: a
-  text field that needs live output calls `recordInteraction()`.
+  text field calls `recordInteraction()`.
 - On Android a backgrounded connection holds a wake lock only while a transfer
   moves and for the connection check every few minutes. Never hold one for as
   long as a connection lasts.
