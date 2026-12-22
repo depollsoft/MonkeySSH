@@ -11079,7 +11079,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<
     ({AcpLaunchCommand? override, bool terminal, AcpLaunchProfile? profile})?
   >
-  _resolveNativeAdapterLaunch(SshSession session, String providerId) async {
+  _resolveNativeAdapterLaunch(
+    SshSession session,
+    String providerId, {
+    required bool Function() userIsHere,
+  }) async {
     final provider = acpBuiltinProviders
         .where((candidate) => candidate.id == providerId)
         .firstOrNull;
@@ -11100,8 +11104,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ),
       startInYoloMode: _startClisInYoloMode,
       onProfileSelected: (profile) => selectedProfile = profile,
+      stillWanted: userIsHere,
     );
-    if (launch == null) return null;
+    if (launch == null) {
+      // It needed an answer the user was no longer there to give.
+      if (mounted && !userIsHere()) {
+        _showNativeAcpLaunchLeft(
+          provider.label,
+          'Open it again to finish setting it up.',
+        );
+      }
+      return null;
+    }
     return (
       override: launch.override,
       terminal: launch.terminal,
@@ -11164,28 +11178,41 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   /// Whether the user is still with the launch [generation], which began at
-  /// [navigationGeneration]: they went nowhere since, or came back to its
-  /// starting view. Only then may it open its chat or ask them anything.
-  bool _isOnNativeAcpLaunch(int? generation, int navigationGeneration) {
+  /// [navigationGeneration]. Only then may it open its chat or put a prompt
+  /// on screen.
+  ///
+  /// Until the chat has a window, they are if they went nowhere since, or
+  /// came back to its starting view. Once it is [published], they are if they
+  /// see it.
+  bool _isOnNativeAcpLaunch(
+    int? generation,
+    int navigationGeneration, {
+    AcpSessionKey? published,
+  }) {
     if (!mounted) return false;
-    if (navigationGeneration == _nativeAcpNavigationGeneration) return true;
     final launch = _nativeAcpLaunchState;
+    if (published != null) {
+      return launch == null &&
+          _activeNativeAcpSessionKey?.bridgeId == published.bridgeId;
+    }
+    if (navigationGeneration == _nativeAcpNavigationGeneration) return true;
     return launch != null &&
         launch.generation == generation &&
         launch.navigationGeneration == _nativeAcpNavigationGeneration;
   }
 
   /// Says why a chat the user has left never got a window.
-  void _showNativeAcpLaunchBlocked(String providerLabel) {
+  void _showNativeAcpLaunchLeft(String providerLabel, String reason) {
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '$providerLabel did not open. Free includes one connected native '
-          'chat at a time.',
-        ),
-      ),
+      SnackBar(content: Text('$providerLabel did not open. $reason')),
     );
   }
+
+  void _showNativeAcpLaunchBlocked(String providerLabel) =>
+      _showNativeAcpLaunchLeft(
+        providerLabel,
+        'Free includes one connected native chat at a time.',
+      );
 
   /// Goes back to [resume], a saved chat that is still being resumed.
   /// Returns whether there is something to go back to.
@@ -11374,11 +11401,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     final navigationGeneration = _nativeAcpNavigationGeneration;
-    bool userIsHere() =>
-        _isOnNativeAcpLaunch(launchGeneration, navigationGeneration);
+    AcpSessionKey? publishedKey;
+    bool userIsHere() => _isOnNativeAcpLaunch(
+      launchGeneration,
+      navigationGeneration,
+      published: publishedKey,
+    );
     final adapterLaunch = await _resolveNativeAdapterLaunch(
       session,
       providerId,
+      userIsHere: userIsHere,
     );
     if (!mounted || adapterLaunch == null) return;
     if (launchGeneration != null) {
@@ -11425,7 +11457,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // the MonkeyMux window, exists. The agent then initializes behind a
     // usable composer while this launch finishes in the background, so the
     // navigator and the window bar stay free to switch windows.
-    AcpSessionKey? publishedKey;
     final handedOff = Completer<void>();
     void handOff(AcpSessionKey key) {
       publishedKey = key;
@@ -11442,6 +11473,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'this agent';
     var providerCommandRequested = false;
 
+    Future<bool> confirmInstall(MonkeyMuxInstallRequest request) async =>
+        userIsHere() && await confirmAcpMonkeyMuxInstall(context, request);
+
     Future<AcpSessionLaunchResult> launch({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
     }) {
@@ -11456,8 +11490,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               hostId: session.hostId,
               providerId: providerId,
               cwd: cwd,
-              confirmInstall: (request) =>
-                  confirmAcpMonkeyMuxInstall(context, request),
+              confirmInstall: confirmInstall,
               chooseAuthentication: chooseAuth,
               launchCommandOverride: adapterLaunch.override,
               providerLabelOverride: _nativeProfileDisplayLabel(
@@ -11473,8 +11506,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               providerId: providerId,
               acpSessionId: resumeSessionId,
               cwd: cwd,
-              confirmInstall: (request) =>
-                  confirmAcpMonkeyMuxInstall(context, request),
+              confirmInstall: confirmInstall,
               chooseAuthentication: chooseAuth,
               launchCommandOverride: adapterLaunch.override,
               providerLabelOverride: _nativeProfileDisplayLabel(
@@ -11506,7 +11538,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // Once its chat opened, the chat shows a failed setup and can start it
       // again; this only follows the session or points at its chat.
       if (publishedKey case final published?) {
-        if (mounted && result is AcpSessionLaunchFailed) {
+        if (mounted && userIsHere() && result is AcpSessionLaunchFailed) {
           final terminalSignIn = result.terminalAuthentication;
           final signInFontSize = resolveTerminalFontSize(
             globalFontSize: ref.read(fontSizeNotifierProvider),
@@ -13028,9 +13060,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ? window.currentPath!.trim()
         : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
 
+    final requestedGeneration = _nativeAcpNavigationGeneration;
     final adapterLaunch = await _resolveNativeAdapterLaunch(
       session,
       providerId,
+      userIsHere: () => _isOnNativeAcpLaunch(null, requestedGeneration),
     );
     if (!mounted || adapterLaunch == null || adapterLaunch.terminal) {
       return;
@@ -13053,8 +13087,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         startedAt: DateTime.now(),
       ),
     );
-    bool userIsHere() =>
-        _isOnNativeAcpLaunch(launchGeneration, navigationGeneration);
+    AcpSessionKey? publishedKey;
+    bool userIsHere() => _isOnNativeAcpLaunch(
+      launchGeneration,
+      navigationGeneration,
+      published: publishedKey,
+    );
     final manager = ref.read(acpSessionManagerProvider);
     final stopwatch = Stopwatch()..start();
     DiagnosticsLogService.instance.info(
@@ -13063,7 +13101,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       fields: {'connectionId': session.connectionId, 'tool': tool.name},
     );
 
-    AcpSessionKey? publishedKey;
     final handedOff = Completer<void>();
     void handOff(AcpSessionKey key) {
       publishedKey = key;
@@ -13094,8 +13131,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         windowId: windowId,
         providerId: providerId,
         cwd: cwd,
-        confirmInstall: (request) =>
-            confirmAcpMonkeyMuxInstall(context, request),
+        confirmInstall: (request) async =>
+            userIsHere() && await confirmAcpMonkeyMuxInstall(context, request),
         chooseAuthentication: chooseAuth,
         launchCommandOverride: adapterLaunch.override,
         providerLabelOverride: _nativeProfileDisplayLabel(

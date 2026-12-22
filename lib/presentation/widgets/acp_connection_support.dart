@@ -278,6 +278,9 @@ Future<void> prewarmAcpRemoteExecutables(
 /// Installing a missing agent or adapter is Agent Management's install, so it
 /// is gated the same way: [requireAgentManagementAccess] runs first and
 /// offers Pro to a user without it.
+///
+/// Probing the host can take a while. Once [stillWanted] says no, this asks
+/// nothing and returns `null` where it would have asked.
 Future<({AcpLaunchCommand? override, bool terminal})?>
 resolveAcpRemoteProviderLaunch({
   required BuildContext context,
@@ -288,6 +291,7 @@ resolveAcpRemoteProviderLaunch({
   MonkeyMuxService? monkeyMux,
   bool startInYoloMode = false,
   ValueChanged<AcpLaunchProfile>? onProfileSelected,
+  bool Function()? stillWanted,
 }) async {
   String? unavailableReason;
   // A probe that failed says nothing about what the host is missing.
@@ -311,7 +315,7 @@ resolveAcpRemoteProviderLaunch({
     }
   } else {
     found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
-    if (!context.mounted) return null;
+    if (!context.mounted || stillWanted?.call() == false) return null;
     final missing = provider.executableProbe.requiredExecutableNames
         .where((name) => !found.containsKey(name))
         .toList();
@@ -353,6 +357,7 @@ resolveAcpRemoteProviderLaunch({
     if (status == AcpSupportStatus.missing &&
         supportCheck is AcpPythonExtraSupportCheck) {
       if (!context.mounted ||
+          stillWanted?.call() == false ||
           !await _confirmAcpSupportInstall(context, provider) ||
           !context.mounted ||
           !await _runAcpInstall(
@@ -383,6 +388,7 @@ resolveAcpRemoteProviderLaunch({
       provider: provider,
       resolvedCommand: resolved,
       onProfileSelected: onProfileSelected,
+      stillWanted: stillWanted,
     );
     if (profiled == null) return null;
     return (
@@ -440,7 +446,7 @@ resolveAcpRemoteProviderLaunch({
         provider.deprecationNotice ??
         '${provider.label} is deprecated and not installed on this host.';
   }
-  if (!context.mounted) return null;
+  if (!context.mounted || stillWanted?.call() == false) return null;
   final choice = await showAcpLaunchDialog<_AcpUnavailableChoice>(
     context: context,
     builder: (context) => _AcpUnavailableDialog(
@@ -484,6 +490,7 @@ resolveAcpRemoteProviderLaunch({
           requireAgentManagementAccess: requireAgentManagementAccess,
           startInYoloMode: startInYoloMode,
           onProfileSelected: onProfileSelected,
+          stillWanted: stillWanted,
         );
       }
       if (!context.mounted ||
@@ -537,6 +544,7 @@ resolveAcpRemoteProviderLaunch({
         requireAgentManagementAccess: requireAgentManagementAccess,
         startInYoloMode: startInYoloMode,
         onProfileSelected: onProfileSelected,
+        stillWanted: stillWanted,
       );
     case _AcpUnavailableChoice.cancel:
     case null:
@@ -857,12 +865,14 @@ Future<bool> _runAcpInstall(
 ///
 /// The returned profile is shared by terminal and native launches. Discovery
 /// failures and a single profile preserve one-tap launch; `null` means the user
-/// explicitly cancelled a picker containing multiple profiles.
+/// explicitly cancelled a picker containing multiple profiles, or that
+/// [stillWanted] ruled the picker out.
 Future<AcpLaunchProfile?> selectAcpLaunchProfile({
   required BuildContext context,
   required SshSession session,
   required AcpBuiltinProvider provider,
   MonkeyMuxService? monkeyMux,
+  bool Function()? stillWanted,
 }) async {
   final support = provider.launchProfileSupport;
   if (support == null) {
@@ -887,7 +897,7 @@ Future<AcpLaunchProfile?> selectAcpLaunchProfile({
   }
 
   if (profiles.length <= 1) return profiles.single;
-  if (!context.mounted) return null;
+  if (!context.mounted || stillWanted?.call() == false) return null;
   final selected = await showAcpLaunchProfilePicker(
     context: context,
     providerLabel: provider.label,
@@ -910,6 +920,7 @@ Future<AcpLaunchCommand?> resolveAcpLaunchProfile({
   required AcpLaunchCommand resolvedCommand,
   MonkeyMuxService? monkeyMux,
   ValueChanged<AcpLaunchProfile>? onProfileSelected,
+  bool Function()? stillWanted,
 }) async {
   final support = provider.launchProfileSupport;
   if (support == null) return resolvedCommand;
@@ -918,6 +929,7 @@ Future<AcpLaunchCommand?> resolveAcpLaunchProfile({
     context: context,
     session: session,
     provider: provider,
+    stillWanted: stillWanted,
   );
   if (selected == null) return null;
   onProfileSelected?.call(selected);

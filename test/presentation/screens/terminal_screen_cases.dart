@@ -55,6 +55,7 @@ import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart' as monkey_themes;
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
+import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
@@ -100,6 +101,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_starting_view.dart';
+import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
@@ -21967,6 +21969,74 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           await settle(tester);
           expect(shownBridge(tester), saved.bridgeId);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('a missing agent asks nothing once left', (tester) async {
+          await open(tester);
+          final probe = Completer<TerminalClientCommandResult>();
+          when(
+            () => mux.runClientCommand(
+              session,
+              'work',
+              any(),
+              priority: any(named: 'priority'),
+            ),
+          ).thenAnswer((_) => probe.future);
+          invalidateAcpRemoteExecutables(session);
+          await pickNewWindow(tester, nativeChat: true);
+          expect(starting, findsOneWidget);
+          await tester.tap(row(1));
+          await settle(tester);
+
+          probe.complete(
+            const TerminalClientCommandResult(output: '', exitCode: 0),
+          );
+          await settle(tester);
+          expect(manager.starts, isEmpty);
+          expect(find.text('Use terminal CLI'), findsNothing);
+          expect(find.textContaining('did not open'), findsOneWidget);
+          expect(terminal, findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('a sign-in failure asks nothing once left', (tester) async {
+          await open(tester);
+          final chat = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: 'd' * 32,
+            acpSessionId: 'signed-out',
+          );
+          final setup = Completer<void>();
+          manager
+            ..startSetupState = fakeAcpSession(key: chat)
+            ..startSetupGate = setup
+            ..startNewSessionResult = AcpSessionLaunchFailed(
+              chat,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.authenticationRequired,
+                message: 'Sign in first.',
+              ),
+              terminalAuthentication: AcpTerminalAuthLaunch.forMethod(
+                hostId: host.id,
+                providerId: chat.providerId,
+                providerLabel: 'Copilot CLI',
+                method: const AcpAuthMethod(
+                  id: 'login',
+                  name: 'Log in',
+                  type: AcpAuthMethod.terminalType,
+                ),
+                launchArgv: const ['/usr/local/bin/copilot', '--acp'],
+                workingDirectory: '/work',
+              ),
+            );
+          await pickNewWindow(tester, nativeChat: true);
+          expect(shownBridge(tester), chat.bridgeId);
+          await tester.tap(row(1));
+          await settle(tester);
+
+          setup.complete();
+          await settle(tester);
+          expect(find.byType(AcpSignInTerminalScreen), findsNothing);
+          expect(terminal, findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
         testWidgets('a chat that cannot start asks nothing once left', (

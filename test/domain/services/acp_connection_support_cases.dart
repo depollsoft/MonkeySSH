@@ -540,6 +540,61 @@ void registerAcpConnectionSupportTests() {
       },
     );
 
+    testWidgets('the profile picker stays away once the chat is left', (
+      tester,
+    ) async {
+      final reply = Completer<void>();
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            await reply.future;
+            final channel = MockSSHSession();
+            when(() => channel.stdout).thenAnswer(
+              (_) => Stream.value(
+                Uint8List.fromList(
+                  utf8.encode(
+                    '__MONKEYSSH_ACP_PROFILE__\u001fdefault\u001f0\n'
+                    '__MONKEYSSH_ACP_PROFILE__\u001fwork\u001f1\n',
+                  ),
+                ),
+              ),
+            );
+            when(() => channel.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.done).thenAnswer((_) async {});
+            when(() => channel.exitCode).thenReturn(0);
+            when(channel.close).thenReturn(null);
+            return channel;
+          });
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: SizedBox())),
+      );
+      var here = true;
+      final profile = selectAcpLaunchProfile(
+        context: tester.element(find.byType(Scaffold)),
+        session: SshSession(
+          connectionId: 98,
+          hostId: 3,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        ),
+        provider: acpHermesProvider,
+        stillWanted: () => here,
+      );
+      await tester.pump();
+
+      here = false;
+      reply.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('work'), findsNothing);
+      expect(await profile, isNull);
+    });
+
     testWidgets('a probe that did not finish offers no install', (
       tester,
     ) async {
