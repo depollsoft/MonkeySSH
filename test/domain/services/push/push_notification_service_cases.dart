@@ -3874,6 +3874,20 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(lastPresence(link)['raised'], ['alert:@3', 'alert:@4']);
         await h.controller.syncNow();
         expect(lastPresence(link), isNot(contains('raised')));
+
+        // Also once the app shows something else than this host.
+        link.presenceFails = true;
+        raise('alert:@5');
+        await pumpEventQueue();
+        h.controller.reportVisibility(foreground: true);
+        await h.controller.syncNow();
+        expect(lastPresence(link)['local'], isFalse);
+        link.presenceFails = false;
+        await h.controller.syncNow();
+        expect(lastPresence(link)['raised'], ['alert:@5']);
+        link.commands.clear();
+        await h.controller.syncNow();
+        expect(link.commands, isEmpty);
       });
 
       test('a backgrounded iOS app reports idle', () async {

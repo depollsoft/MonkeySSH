@@ -1160,9 +1160,7 @@ func (n *pushNotifier) recordPresence(
 	}
 	presence.reportedAt = now
 	presence.slack = report.presenceHeartbeat() - pushPresenceHeartbeat
-	if presence.local {
-		n.recordRaisedLocked(deviceID, report.Raised, now)
-	}
+	n.recordRaisedLocked(deviceID, report.Raised, now)
 }
 
 // pushReceipt is a device's report that its app raised a notification itself.

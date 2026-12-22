@@ -2305,7 +2305,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         : _Presence.idle;
     // Another one may be raised while this report is on its way.
     final raised = _raisedEvents.remove(key);
-    if (presence == _Presence.idle && _lastPresence[key] == _Presence.idle) {
+    if (presence == _Presence.idle &&
+        _lastPresence[key] == _Presence.idle &&
+        raised == null) {
       return;
     }
     var accepted = false;
@@ -2330,8 +2332,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           if (presence == _Presence.local) 'alerts': localAlerts,
           if (presence == _Presence.local) 'notices': localNotices,
           if (presence == _Presence.local) 'bridges': localBridges,
-          if (presence == _Presence.local && raised != null)
-            'raised': raised.toList(),
+          if (raised != null) 'raised': raised.toList(),
         },
       }, lowPriority: true);
       if (!result.ok) return;

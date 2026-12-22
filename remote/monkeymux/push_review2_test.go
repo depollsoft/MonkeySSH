@@ -112,6 +112,15 @@ func TestPushIsNotRepeatedForWhatTheAppRaised(t *testing.T) {
 	if got := h.kinds(); got != "alert" {
 		t.Fatalf("pushes = %q, want only the alert the app did not report", got)
 	}
+	// The app may only get to report it once it is back on screen.
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true})
+	h.raise("@6", pushKindAlert)
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Raised: []string{"alert:@6"}})
+	h.server.flushPushDeferred()
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "alert" {
+		t.Fatalf("pushes = %q after a report from the screen", got)
+	}
 	// A report covers no later event.
 	h.raise("@5", pushKindAlert)
 	h.notifier.inflight.Wait()
