@@ -26,8 +26,8 @@ class AcpPromptRail extends StatefulWidget {
     required this.labelAt,
     required this.onSelected,
     required this.onActiveChanged,
-    required this.visible,
-    this.dragOnly = false,
+    required this.prominent,
+    this.overContent = false,
     this.dotInset,
     this.labelOnRight = false,
     super.key,
@@ -49,13 +49,15 @@ class AcpPromptRail extends StatefulWidget {
   /// Called with whether the strip is in use, so its owner keeps it shown.
   final ValueChanged<bool> onActiveChanged;
 
-  /// Whether the strip shows. It fades between the two.
-  final bool visible;
+  /// Whether the strip shows in full, as while the chat scrolls. At rest it is
+  /// faded but still in reach, or gone if it stands [overContent].
+  final bool prominent;
 
-  /// Whether a finger moves the strip only by dragging, leaving taps on the
-  /// dots to what is below them. For a strip that reaches over the page's
-  /// content. The line still takes a tap, and a mouse still clicks.
-  final bool dragOnly;
+  /// Whether the strip reaches over the page's content instead of standing in
+  /// room of its own. A finger then moves it only by dragging, leaving taps on
+  /// the dots to what is below them. The line still takes a tap, and a mouse
+  /// still clicks.
+  final bool overContent;
 
   /// The dots' distance from the right edge. They are centred without it.
   final double? dotInset;
@@ -68,6 +70,9 @@ class AcpPromptRail extends StatefulWidget {
 
   /// The least room the strip is worth showing in: three dots and the line.
   static const double minHeight = _topPadding + 3 * _pitch + _endExtent;
+
+  /// How strongly a strip in room of its own shows at rest.
+  static const double _restingOpacity = 0.5;
 
   static const double _pitch = 8;
   static const double _topPadding = 10;
@@ -235,7 +240,8 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
     final current = widget.current;
     final hasNext = current < widget.count;
     final hasPrevious = current > 0;
-    final shown = widget.visible || _active;
+    final prominent = widget.prominent || _active;
+    final hidden = widget.overContent && !prominent;
     return Semantics(
       container: true,
       label: 'Your messages',
@@ -250,13 +256,17 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
           onFocusChange: (focused) => _update(() => _focused = focused),
           child: AnimatedOpacity(
             key: const ValueKey('acp-user-prompt-navigation'),
-            opacity: shown ? 1 : 0,
+            opacity: prominent
+                ? 1
+                : hidden
+                ? 0
+                : AcpPromptRail._restingOpacity,
             duration: reduceMotion
                 ? Duration.zero
                 : const Duration(milliseconds: 160),
             curve: Curves.easeOutCubic,
             child: IgnorePointer(
-              ignoring: !shown,
+              ignoring: hidden,
               child: LayoutBuilder(
                 builder: (context, constraints) => _buildStrip(
                   context,
@@ -323,7 +333,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
         ),
       ),
     );
-    if (widget.dragOnly) {
+    if (widget.overContent) {
       strip = Stack(
         children: [
           strip,
@@ -341,7 +351,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
         ],
       );
     }
-    final behavior = widget.dragOnly
+    final behavior = widget.overContent
         ? HitTestBehavior.translucent
         : HitTestBehavior.opaque;
     strip = Listener(
@@ -361,7 +371,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
         child: strip,
       ),
     );
-    if (widget.dragOnly) {
+    if (widget.overContent) {
       strip = GestureDetector(
         behavior: behavior,
         supportedDevices: const {PointerDeviceKind.mouse},
@@ -373,7 +383,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
     }
     strip = MouseRegion(
       cursor: SystemMouseCursors.click,
-      opaque: !widget.dragOnly,
+      opaque: !widget.overContent,
       hitTestBehavior: behavior,
       onHover: (event) {
         final y = event.localPosition.dy;

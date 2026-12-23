@@ -495,7 +495,9 @@ void registerAgentChatTranscriptToolsTests() {
           await tester.pumpAndSettle();
           final thread = find.byType(AcpMessageThread);
           expect(
-            tester.widget<AcpPromptRail>(find.byType(AcpPromptRail)).dragOnly,
+            tester
+                .widget<AcpPromptRail>(find.byType(AcpPromptRail))
+                .overContent,
             layout == 'margin',
           );
           final position = tester
@@ -518,6 +520,40 @@ void registerAgentChatTranscriptToolsTests() {
         });
       }
     }
+
+    testWidgets('the prompt rail stays in reach in a gutter', (tester) async {
+      const size = Size(2400, 800);
+      tester.view
+        ..physicalSize = size
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _chat(
+          FakeAcpSessionManager(sessions: [_longSession()]),
+          media: const MediaQueryData(size: size),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // Before the chat has ever scrolled.
+      expect(promptRailRests(tester), isTrue);
+
+      final thread = find.byType(AcpMessageThread);
+      await tester.drag(thread, const Offset(0, 300));
+      await tester.pumpAndSettle();
+      expect(promptRailShows(tester), isTrue);
+
+      // It fades again even away from the latest, and still leads there.
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(chatOffersLatest(tester), isTrue);
+      expect(promptRailRests(tester), isTrue);
+      await tester.tapAt(latestLine(tester));
+      await tester.pumpAndSettle();
+      expect(chatOffersLatest(tester), isFalse);
+      expect(promptRailShows(tester), isTrue);
+      await tester.pump(const Duration(seconds: 4));
+      expect(promptRailRests(tester), isTrue);
+    });
 
     testWidgets('the prompt rail makes way for search', (tester) async {
       await tester.pumpWidget(

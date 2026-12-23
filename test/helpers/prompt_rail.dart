@@ -6,9 +6,15 @@ import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
 /// The chat's strip of message dots, whether it shows or has faded out.
 final promptRail = find.byKey(const ValueKey('acp-user-prompt-navigation'));
 
-/// Whether the strip of message dots shows.
-bool promptRailShows(WidgetTester tester) =>
-    tester.widget<AnimatedOpacity>(promptRail).opacity == 1;
+double _promptRailOpacity(WidgetTester tester) =>
+    tester.widget<AnimatedOpacity>(promptRail).opacity;
+
+/// Whether the strip of message dots shows in full.
+bool promptRailShows(WidgetTester tester) => _promptRailOpacity(tester) == 1;
+
+/// Whether the strip of message dots rests in its own room: faded, not gone.
+bool promptRailRests(WidgetTester tester) =>
+    _promptRailOpacity(tester) > 0 && _promptRailOpacity(tester) < 1;
 
 /// How many messages the strip stands for, and the one it marks as being read,
 /// which is [count] at the newest end of the chat.

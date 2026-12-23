@@ -21,8 +21,8 @@ void main() {
     WidgetTester tester, {
     required int count,
     int current = 0,
-    bool visible = true,
-    bool dragOnly = false,
+    bool prominent = true,
+    bool overContent = false,
     double room = 120,
   }) async {
     var reading = current;
@@ -54,8 +54,8 @@ void main() {
                       reading = index;
                     }),
                     onActiveChanged: (value) => active = value,
-                    visible: visible || active,
-                    dragOnly: dragOnly,
+                    prominent: prominent || active,
+                    overContent: overContent,
                   ),
                 ),
               ],
@@ -149,10 +149,10 @@ void main() {
     expect(selected, [200, 0]);
   });
 
-  for (final dragOnly in [false, true]) {
+  for (final overContent in [false, true]) {
     testWidgets('a touch the system takes away jumps nowhere '
-        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
-      await pumpRail(tester, count: 6, dragOnly: dragOnly);
+        '(${overContent ? 'over the text' : 'in a gutter'})', (tester) async {
+      await pumpRail(tester, count: 6, overContent: overContent);
       final gesture = await tester.startGesture(dot(tester, 0));
       await gesture.moveBy(const Offset(0, 24));
       await gesture.moveBy(const Offset(0, 8));
@@ -165,8 +165,8 @@ void main() {
     });
 
     testWidgets('a tap on the line jumps to the latest '
-        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
-      await pumpRail(tester, count: 6, dragOnly: dragOnly);
+        '(${overContent ? 'over the text' : 'in a gutter'})', (tester) async {
+      await pumpRail(tester, count: 6, overContent: overContent);
       await tester.tapAt(latestLine(tester));
       await tester.pump();
       expect(selected, [6]);
@@ -174,9 +174,9 @@ void main() {
     });
 
     testWidgets('a mouse clicks to the message it was shown '
-        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
+        '(${overContent ? 'over the text' : 'in a gutter'})', (tester) async {
       // More messages than dots, so pointing must not move the window.
-      await pumpRail(tester, count: 20, dragOnly: dragOnly);
+      await pumpRail(tester, count: 20, overContent: overContent);
       final last = dot(tester, 8);
       expect(last.dy, lessThan(latestLine(tester).dy));
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -210,7 +210,7 @@ void main() {
   }
 
   testWidgets('over the text only a drag moves it', (tester) async {
-    await pumpRail(tester, count: 6, dragOnly: true);
+    await pumpRail(tester, count: 6, overContent: true);
     await tester.tapAt(dot(tester, 3));
     await tester.pump();
     expect(behindTaps, 1);
@@ -221,16 +221,38 @@ void main() {
     expect(behindTaps, 1);
   });
 
-  testWidgets('leaves the page alone while hidden', (tester) async {
-    await pumpRail(tester, count: 6, visible: false);
-    await tester.tapAt(tester.getCenter(promptRail));
+  testWidgets('over the text it rests out of the way', (tester) async {
+    await pumpRail(tester, count: 6, prominent: false, overContent: true);
+    expect(promptRailShows(tester), isFalse);
+    expect(promptRailRests(tester), isFalse);
+    await tester.tapAt(latestLine(tester));
     await tester.pump();
     expect(behindTaps, 1);
     expect(selected, isEmpty);
   });
 
+  testWidgets('in a gutter it rests faded and in reach', (tester) async {
+    await pumpRail(tester, count: 6, prominent: false);
+    expect(promptRailRests(tester), isTrue);
+
+    // It comes back in full under the finger.
+    final gesture = await tester.startGesture(dot(tester, 2));
+    await tester.pumpAndSettle();
+    expect(promptRailShows(tester), isTrue);
+    expect(find.text('message text 2'), findsOneWidget);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(selected, [2]);
+    expect(promptRailRests(tester), isTrue);
+
+    await tester.tapAt(latestLine(tester));
+    await tester.pump();
+    expect(selected, [2, 6]);
+    expect(behindTaps, 0);
+  });
+
   testWidgets('the arrow keys step while it has focus', (tester) async {
-    await pumpRail(tester, count: 3, current: 1, visible: false);
+    await pumpRail(tester, count: 3, current: 1, prominent: false);
     Focus.of(tester.element(promptRail)).requestFocus();
     await tester.pumpAndSettle();
     expect(promptRailShows(tester), isTrue);
@@ -246,8 +268,8 @@ void main() {
 
   testWidgets('a screen reader steps through the messages', (tester) async {
     final semantics = tester.ensureSemantics();
-    // Reachable even while the strip has faded out.
-    await pumpRail(tester, count: 3, visible: false);
+    // Reachable even while the strip has gone from over the text.
+    await pumpRail(tester, count: 3, prominent: false, overContent: true);
     final node = find.semantics.byLabel('Your messages');
     expect(
       node,
