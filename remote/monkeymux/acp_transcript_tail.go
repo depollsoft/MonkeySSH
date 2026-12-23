@@ -53,6 +53,9 @@ type acpTranscriptState struct {
 	prompts map[string]*acpTranscriptPrompt
 	// echoes holds, per session, the prompts whose echo may still arrive.
 	echoes map[string]*acpSessionEchoes
+	// cursors holds where each announced session cursor sits, oldest first,
+	// for a rewind that names one.
+	cursors []acpTranscriptCursor
 	// sessions interns session IDs so entries share one copy of each.
 	sessions map[string]string
 }
@@ -288,6 +291,14 @@ func (b *acpBridge) removeTranscriptEntriesLocked(remove func(int, *acpTranscrip
 
 // appendTranscriptLocked records a display notification the provider sent.
 func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint64, data json.RawMessage) {
+	switch kind {
+	case "cursor_update":
+		b.recordTranscriptCursorLocked(sessionID, data)
+		return
+	case "session_rewound":
+		b.rewindTranscriptLocked(sessionID, data)
+		return
+	}
 	inLoad := b.childInLoadLocked(sessionID)
 	if !inLoad {
 		switch kind {

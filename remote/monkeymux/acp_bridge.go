@@ -1997,6 +1997,9 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 		"plan", "plan_update", "plan_removed", "compaction_update", "compaction_summary_chunk",
 		"session_message", "session_message_chunk":
 		return nil, association.Update.Kind, association.Parent
+	case "cursor_update", "session_rewound":
+		// Not kept: they say what a rewind removes from the transcript.
+		return nil, association.Update.Kind, association.Parent
 	case "available_commands_update", "current_mode_update", "current_model_update",
 		"config_option_update", "session_info_update", "usage_update":
 		// Session state: the transcript keeps only the latest of each.
