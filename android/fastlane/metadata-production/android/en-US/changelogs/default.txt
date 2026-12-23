@@ -1,12 +1,13 @@
 What's new
 
-- Resume your last terminal or native chat from the host list.
-- See questions and approvals across connected hosts in Connections.
-- Choose a different chat on each device.
-- Use !git status to share the result with the agent or !!git status to keep it in chat.
-- Edit text files up to 10 MB over SFTP and save downloads directly to Files.
+- Share a screenshot, file, link or text into an agent's draft.
+- Edit a message you already sent to Claude Code or Codex.
+- Drag the strip of dots to find any message you sent.
+- Sync hosts and keys between your devices on one network (Pro).
+- Pick alerts per host, or mute a chatty one.
+- Play SFTP videos full screen.
 
 What's fixed
 
-- Tapping a terminal window opens it instead of returning to chat.
-- Chats stay visible while reconnecting.
+- Long chats keep everything after a reconnect.
+- Reconnecting reopens your last window.

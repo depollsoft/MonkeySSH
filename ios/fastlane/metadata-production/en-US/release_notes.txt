@@ -1,14 +1,21 @@
 What's new
 
-- Tap “Continue where you left off” above your saved hosts to reopen your last terminal or native chat.
-- Open Connections to see which agents are waiting for an answer or approval across your connected hosts. Tap a request to go to its conversation.
-- Switch native chats on your phone while keeping a different chat open on your iPad or desktop.
-- Run !git status in chat to share the result with the agent, or use !!git status to keep it in that chat only. Reopening the window on this device restores recent results without running the commands again.
-- Edit text files up to 10 MB over SFTP. On wide screens, keep the file list beside the editor or preview.
-- In Agent Management (Pro), hide agents you don't use on a host to leave them out of the picker and bulk updates.
+- Share a screenshot, file, link or text from another app into an agent's draft. In the share sheet, tap Save on this device, then open MonkeySSH. Nothing goes out until you tap Send.
+- Take back a message. In Claude Code and Codex chats, tap the time under something you sent, then the pencil. The files it already changed stay changed, so be quick.
+- Find your place in a long chat. A strip of dots stands for the messages you sent. Drag along it to read them and jump.
+- Sync hosts, keys, passwords, snippets and forwarding rules between your own devices with Nearby sync (Pro). Open the app on both, on the same local network. No account and no cloud storage.
+- Choose which alerts each host may send, or mute a chatty one for up to 24 hours.
+- New chats start with the model, effort and mode you last picked for that agent on that host.
+- If the app closes unexpectedly, the hosts you had open reconnect when you start it again.
+- Play videos full screen in SFTP.
+- Watching an agent work uses less battery. The screen stays just as lively.
 
 What's fixed
 
-- Tapping a terminal window opens it instead of returning to chat.
-- Reconnecting to a native chat keeps the conversation visible while its history loads.
-- On iPhone Duo, the MonkeyMux sidebar stays open as you switch windows. The extra keys now line up with the keyboard on the outer display.
+- Long chats keep the whole conversation after a reconnect, and no longer get stuck reconnecting.
+- Reconnecting takes you back to the chat or terminal you had open, not to the first window.
+- You can switch windows and open new ones while a chat is still loading.
+- When your machine restarts, Restore brings native chats back as chats instead of shells.
+- If a host's key changes, you get to check it instead of a failed connection.
+- On iPhone Duo, third-party keyboards no longer leave a blank band above the keys, and sheets line up beside the vertical bar.
+- The monkey on the app icon shows up on dark Home Screens. It was there the whole time.
