@@ -23,6 +23,16 @@ import '../../helpers/acp_test_fakes.dart';
 
 Future<void> _pump() => pumpAcpEventLoop();
 
+/// Waits for [condition], for a while at most, and then a little longer for
+/// anything that should not follow it.
+Future<void> _settle(bool Function() condition) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 2));
+  }
+  await Future<void>.delayed(const Duration(milliseconds: 40));
+}
+
 const _a = 'monkeyssh-user-q-a';
 const _b = 'monkeyssh-user-q-b';
 
@@ -64,16 +74,24 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
     var turnsInFlight = 0;
     // What a bridge says with its hello, to a chat that opens later.
     void Function(FakeAcpTransport wire)? primed;
+    // Runs as the bridge is asked for its status.
+    void Function()? duringStatus;
 
     setUp(() {
       database = AppDatabase.forTesting(NativeDatabase.memory());
       turnsInFlight = 0;
       primed = null;
+      duringStatus = null;
       promptIds = <Object>[];
       promptTexts = <String>[];
       connector = FakeAcpBridgeConnector(
-        metadataBuilder: (bridgeId) =>
-            fakeAcpBridgeMetadata(bridgeId, inFlightTurnCount: turnsInFlight),
+        metadataBuilder: (bridgeId) {
+          duringStatus?.call();
+          return fakeAcpBridgeMetadata(
+            bridgeId,
+            inFlightTurnCount: turnsInFlight,
+          );
+        },
         transportFactory: (_, _, _, {required takeOver}) {
           final wire = FakeAcpTransport(
             onRequest: (wire, id, method, params) {
@@ -339,6 +357,114 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       turnDone(key, waiting.id, result: const {'stopReason': 'max_tokens'});
       expect((await waiting.second).stopReason, AcpStopReason.maxTokens);
       expect(stateOf(key).lastStopReason, AcpStopReason.maxTokens);
+    });
+
+    test('history the bridge no longer had is loaded after a turn the bridge '
+        'started', () async {
+      final key = await start();
+      final waiting = await queueBehindTurn(key);
+      wireOf(key).reply(promptIds.single, const {'stopReason': 'end_turn'});
+      await waiting.first;
+      turnsInFlight = 1;
+      bridgeSends(key, waiting.id, 'two');
+      queueIs(key, const []);
+      await _pump();
+      connector.errorControllers.last.add(
+        const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+          'overflow',
+        ),
+      );
+      await _pump();
+      expect(wireOf(key).methods, isNot(contains('session/load')));
+
+      // The bridge reports the end before the status shows it.
+      turnDone(key, waiting.id, result: const {'stopReason': 'end_turn'});
+      turnsInFlight = 0;
+      await waiting.second;
+      await _settle(
+        () =>
+            wireOf(key).methods.contains('session/load') &&
+            stateOf(key).promptStatus == AcpPromptStatus.idle,
+      );
+      expect(
+        wireOf(key).methods.where((method) => method == 'session/load'),
+        hasLength(1),
+      );
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    void losesHistory() => connector.errorControllers.last.add(
+      const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+        'overflow',
+      ),
+    );
+
+    Iterable<String> loadsAndPrompts(AcpSessionKey key) => wireOf(key).methods
+        .where(
+          (method) => method == 'session/load' || method == 'session/prompt',
+        );
+
+    test('a prompt written right after a gap was found waits here for the '
+        'history', () async {
+      final key = await start();
+      losesHistory();
+      await Future<void>.delayed(Duration.zero);
+      manager.prompt(key, const [AcpTextContent('one')]).ignore();
+      await _settle(() => promptTexts.isNotEmpty);
+
+      expect(ops(key), isEmpty);
+      expect(loadsAndPrompts(key), ['session/load', 'session/prompt']);
+      expect(promptTexts, ['one']);
+    });
+
+    test('a gap found while the bridge is asked for its status holds the '
+        'next prompt', () async {
+      final key = await start();
+      await anotherDevicesTurn(key);
+      duringStatus = () {
+        turnsInFlight = 0;
+        losesHistory();
+        duringStatus = () {
+          duringStatus = null;
+          manager.prompt(key, const [AcpTextContent('late')]).ignore();
+        };
+      };
+      await _settle(() => promptTexts.isNotEmpty);
+
+      expect(ops(key), isEmpty);
+      expect(loadsAndPrompts(key), ['session/load', 'session/prompt']);
+      expect(promptTexts, ['late']);
+    });
+
+    test('a prompt written as the history is about to load waits here for '
+        'it', () async {
+      final key = await start();
+      await anotherDevicesTurn(key);
+      losesHistory();
+      await _pump();
+      // While a turn runs the bridge takes prompts as ever, and sends them
+      // even when this device goes away.
+      manager.prompt(key, const [AcpTextContent('early')]).ignore();
+      await _pump();
+      final add = ops(key).single;
+      expect(add['op'], 'add');
+      answer(key, add);
+      // It sends that one, whose turn ends.
+      bridgeSends(key, add['id']! as String, 'early');
+      queueIs(key, const []);
+      await _pump();
+
+      duringStatus = () {
+        duringStatus = null;
+        turnsInFlight = 0;
+        manager.prompt(key, const [AcpTextContent('late')]).ignore();
+      };
+      await _settle(() => promptTexts.isNotEmpty);
+      expect(ops(key), [add]);
+      expect(loadsAndPrompts(key), ['session/load', 'session/prompt']);
+      expect(promptTexts, ['late']);
     });
 
     test("a steer that still runs keeps the chat busy after the bridge's "

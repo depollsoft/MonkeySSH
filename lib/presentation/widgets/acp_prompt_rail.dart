@@ -6,7 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
-import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/models/terminal_theme.dart'
+    show contrastRatio, legibleColor;
 
 /// The user's messages in a chat as a strip of dots, one per message, over a
 /// short line for the newest end of the chat.
@@ -26,8 +27,8 @@ class AcpPromptRail extends StatefulWidget {
     required this.labelAt,
     required this.onSelected,
     required this.onActiveChanged,
-    required this.visible,
-    this.dragOnly = false,
+    required this.prominent,
+    this.overContent = false,
     this.dotInset,
     this.labelOnRight = false,
     super.key,
@@ -49,13 +50,15 @@ class AcpPromptRail extends StatefulWidget {
   /// Called with whether the strip is in use, so its owner keeps it shown.
   final ValueChanged<bool> onActiveChanged;
 
-  /// Whether the strip shows. It fades between the two.
-  final bool visible;
+  /// Whether the strip shows in full, as while the chat scrolls. At rest it is
+  /// faded but still in reach, or gone if it stands [overContent].
+  final bool prominent;
 
-  /// Whether a finger moves the strip only by dragging, leaving taps on the
-  /// dots to what is below them. For a strip that reaches over the page's
-  /// content. The line still takes a tap, and a mouse still clicks.
-  final bool dragOnly;
+  /// Whether the strip reaches over the page's content instead of standing in
+  /// room of its own. A finger then moves it only by dragging, leaving taps on
+  /// the dots to what is below them. The line still takes a tap, and a mouse
+  /// still clicks.
+  final bool overContent;
 
   /// The dots' distance from the right edge. They are centred without it.
   final double? dotInset;
@@ -235,7 +238,8 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
     final current = widget.current;
     final hasNext = current < widget.count;
     final hasPrevious = current > 0;
-    final shown = widget.visible || _active;
+    final prominent = widget.prominent || _active;
+    final hidden = widget.overContent && !prominent;
     return Semantics(
       container: true,
       label: 'Your messages',
@@ -250,17 +254,18 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
           onFocusChange: (focused) => _update(() => _focused = focused),
           child: AnimatedOpacity(
             key: const ValueKey('acp-user-prompt-navigation'),
-            opacity: shown ? 1 : 0,
+            opacity: hidden ? 0 : 1,
             duration: reduceMotion
                 ? Duration.zero
                 : const Duration(milliseconds: 160),
             curve: Curves.easeOutCubic,
             child: IgnorePointer(
-              ignoring: !shown,
+              ignoring: hidden,
               child: LayoutBuilder(
                 builder: (context, constraints) => _buildStrip(
                   context,
                   constraints.biggest,
+                  prominent: prominent,
                   reduceMotion: reduceMotion,
                 ),
               ),
@@ -274,9 +279,21 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
   Widget _buildStrip(
     BuildContext context,
     Size size, {
+    required bool prominent,
     required bool reduceMotion,
   }) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final background = theme.scaffoldBackgroundColor;
+    Color legible(Color color) => legibleColor(
+      color,
+      background: background,
+      minimumContrast: _minimumContrast,
+    );
+    final color = legible(scheme.onSurfaceVariant);
+    final pointedColor = legible(scheme.primary);
+    final restingColor = _faded(color, background);
+    final restingPointedColor = _faded(pointedColor, background);
     final capacity = AcpPromptRail._capacityFor(size.height);
     final visible = math.min(widget.count, capacity);
     // Pointing with a mouse leaves the window where it is.
@@ -297,7 +314,12 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
 
     Widget strip = TweenAnimationBuilder<_RailFrame>(
       tween: _RailFrameTween(
-        end: (start: _windowStart.toDouble(), pointed: pointed.toDouble()),
+        end: (
+          start: _windowStart.toDouble(),
+          pointed: pointed.toDouble(),
+          // A strip on its way out of sight keeps its colors.
+          strength: prominent || widget.overContent ? 1 : 0,
+        ),
       ),
       duration: reduceMotion
           ? Duration.zero
@@ -310,20 +332,16 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
           count: widget.count,
           visible: visible,
           centerX: size.width - (widget.dotInset ?? size.width / 2),
-          color: legibleColor(
-            scheme.onSurfaceVariant,
-            background: scheme.surface,
-            minimumContrast: 3,
-          ),
-          pointedColor: legibleColor(
-            scheme.primary,
-            background: scheme.surface,
-            minimumContrast: 3,
-          ),
+          color: Color.lerp(restingColor, color, frame.strength)!,
+          pointedColor: Color.lerp(
+            restingPointedColor,
+            pointedColor,
+            frame.strength,
+          )!,
         ),
       ),
     );
-    if (widget.dragOnly) {
+    if (widget.overContent) {
       strip = Stack(
         children: [
           strip,
@@ -341,7 +359,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
         ],
       );
     }
-    final behavior = widget.dragOnly
+    final behavior = widget.overContent
         ? HitTestBehavior.translucent
         : HitTestBehavior.opaque;
     strip = Listener(
@@ -361,7 +379,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
         child: strip,
       ),
     );
-    if (widget.dragOnly) {
+    if (widget.overContent) {
       strip = GestureDetector(
         behavior: behavior,
         supportedDevices: const {PointerDeviceKind.mouse},
@@ -373,7 +391,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
     }
     strip = MouseRegion(
       cursor: SystemMouseCursors.click,
-      opaque: !widget.dragOnly,
+      opaque: !widget.overContent,
       hitTestBehavior: behavior,
       onHover: (event) {
         final y = event.localPosition.dy;
@@ -472,9 +490,21 @@ class _RailLabel extends StatelessWidget {
   }
 }
 
+/// The least contrast a control keeps, at rest too, since it still works.
+const double _minimumContrast = 3;
+
+/// [color] faded halfway into [background], or as far as it stays legible.
+Color _faded(Color color, Color background) {
+  for (var share = 10; share < 20; share += 1) {
+    final faded = Color.lerp(background, color, share / 20)!;
+    if (contrastRatio(faded, background) >= _minimumContrast) return faded;
+  }
+  return color;
+}
+
 /// The first message in the window and the one pointed at, which fall between
-/// two while the strip animates.
-typedef _RailFrame = ({double start, double pointed});
+/// two while the strip animates, and how far the strip is from rest.
+typedef _RailFrame = ({double start, double pointed, double strength});
 
 class _RailFrameTween extends Tween<_RailFrame> {
   _RailFrameTween({super.end});
@@ -486,6 +516,7 @@ class _RailFrameTween extends Tween<_RailFrame> {
     return (
       start: begin.start + (end.start - begin.start) * t,
       pointed: begin.pointed + (end.pointed - begin.pointed) * t,
+      strength: begin.strength + (end.strength - begin.strength) * t,
     );
   }
 }

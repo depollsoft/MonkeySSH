@@ -1,8 +1,11 @@
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
 
 import '../helpers/prompt_rail.dart';
@@ -21,15 +24,16 @@ void main() {
     WidgetTester tester, {
     required int count,
     int current = 0,
-    bool visible = true,
-    bool dragOnly = false,
+    bool prominent = true,
+    bool overContent = false,
     double room = 120,
+    ThemeData? theme,
   }) async {
     var reading = current;
     var active = false;
     await tester.pumpWidget(
       MaterialApp(
-        theme: FluttyTheme.dark,
+        theme: theme ?? FluttyTheme.dark,
         home: Scaffold(
           body: StatefulBuilder(
             builder: (context, setState) => Stack(
@@ -53,9 +57,11 @@ void main() {
                       selected.add(index);
                       reading = index;
                     }),
-                    onActiveChanged: (value) => active = value,
-                    visible: visible || active,
-                    dragOnly: dragOnly,
+                    onActiveChanged: (value) {
+                      if (context.mounted) setState(() => active = value);
+                    },
+                    prominent: prominent || active,
+                    overContent: overContent,
                   ),
                 ),
               ],
@@ -149,10 +155,10 @@ void main() {
     expect(selected, [200, 0]);
   });
 
-  for (final dragOnly in [false, true]) {
+  for (final overContent in [false, true]) {
     testWidgets('a touch the system takes away jumps nowhere '
-        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
-      await pumpRail(tester, count: 6, dragOnly: dragOnly);
+        '(${overContent ? 'over the text' : 'in a gutter'})', (tester) async {
+      await pumpRail(tester, count: 6, overContent: overContent);
       final gesture = await tester.startGesture(dot(tester, 0));
       await gesture.moveBy(const Offset(0, 24));
       await gesture.moveBy(const Offset(0, 8));
@@ -165,8 +171,8 @@ void main() {
     });
 
     testWidgets('a tap on the line jumps to the latest '
-        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
-      await pumpRail(tester, count: 6, dragOnly: dragOnly);
+        '(${overContent ? 'over the text' : 'in a gutter'})', (tester) async {
+      await pumpRail(tester, count: 6, overContent: overContent);
       await tester.tapAt(latestLine(tester));
       await tester.pump();
       expect(selected, [6]);
@@ -174,9 +180,9 @@ void main() {
     });
 
     testWidgets('a mouse clicks to the message it was shown '
-        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
+        '(${overContent ? 'over the text' : 'in a gutter'})', (tester) async {
       // More messages than dots, so pointing must not move the window.
-      await pumpRail(tester, count: 20, dragOnly: dragOnly);
+      await pumpRail(tester, count: 20, overContent: overContent);
       final last = dot(tester, 8);
       expect(last.dy, lessThan(latestLine(tester).dy));
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -210,7 +216,7 @@ void main() {
   }
 
   testWidgets('over the text only a drag moves it', (tester) async {
-    await pumpRail(tester, count: 6, dragOnly: true);
+    await pumpRail(tester, count: 6, overContent: true);
     await tester.tapAt(dot(tester, 3));
     await tester.pump();
     expect(behindTaps, 1);
@@ -221,16 +227,84 @@ void main() {
     expect(behindTaps, 1);
   });
 
-  testWidgets('leaves the page alone while hidden', (tester) async {
-    await pumpRail(tester, count: 6, visible: false);
-    await tester.tapAt(tester.getCenter(promptRail));
+  testWidgets('over the text it rests out of the way', (tester) async {
+    await pumpRail(tester, count: 6, prominent: false, overContent: true);
+    expect(promptRailShows(tester), isFalse);
+    expect(promptRailRests(tester), isFalse);
+    await tester.tapAt(latestLine(tester));
     await tester.pump();
     expect(behindTaps, 1);
     expect(selected, isEmpty);
   });
 
+  testWidgets('in a gutter it rests faded and in reach', (tester) async {
+    await pumpRail(tester, count: 6, prominent: false);
+    expect(promptRailRests(tester), isTrue);
+
+    // It comes back in full under the finger.
+    final gesture = await tester.startGesture(dot(tester, 2));
+    await tester.pumpAndSettle();
+    expect(promptRailShows(tester), isTrue);
+    expect(find.text('message text 2'), findsOneWidget);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(selected, [2]);
+    expect(promptRailRests(tester), isTrue);
+
+    await tester.tapAt(latestLine(tester));
+    await tester.pump();
+    expect(selected, [2, 6]);
+    expect(behindTaps, 0);
+  });
+
+  for (final (name, theme) in [
+    ('dark', FluttyTheme.dark),
+    ('light', FluttyTheme.light),
+  ]) {
+    testWidgets('fades at rest but stays legible in the $name theme', (
+      tester,
+    ) async {
+      // The contrast of the least visible of the other dots and the line, and
+      // of the dot for the message being read.
+      ({double others, double current}) contrast() {
+        final colors = <Color>[];
+        expect(
+          find.descendant(of: promptRail, matching: find.byType(CustomPaint)),
+          paints..everything((method, arguments) {
+            if (method == #drawCircle || method == #drawRRect) {
+              colors.add((arguments.last as Paint).color);
+            }
+            return true;
+          }),
+        );
+        expect(colors, hasLength(7));
+        final contrasts = [
+          for (final color in colors)
+            contrastRatio(color, theme.scaffoldBackgroundColor),
+        ];
+        final current = contrasts.removeAt(2);
+        return (others: contrasts.reduce(math.min), current: current);
+      }
+
+      await pumpRail(tester, count: 6, current: 2, theme: theme);
+      await tester.pumpAndSettle();
+      final full = contrast();
+      await pumpRail(
+        tester,
+        count: 6,
+        current: 2,
+        prominent: false,
+        theme: theme,
+      );
+      await tester.pumpAndSettle();
+      final resting = contrast();
+      expect(resting.others, inInclusiveRange(3, full.others * 0.7));
+      expect(resting.current, inInclusiveRange(3, full.current));
+    });
+  }
+
   testWidgets('the arrow keys step while it has focus', (tester) async {
-    await pumpRail(tester, count: 3, current: 1, visible: false);
+    await pumpRail(tester, count: 3, current: 1, prominent: false);
     Focus.of(tester.element(promptRail)).requestFocus();
     await tester.pumpAndSettle();
     expect(promptRailShows(tester), isTrue);
@@ -246,8 +320,8 @@ void main() {
 
   testWidgets('a screen reader steps through the messages', (tester) async {
     final semantics = tester.ensureSemantics();
-    // Reachable even while the strip has faded out.
-    await pumpRail(tester, count: 3, visible: false);
+    // Reachable even while the strip has gone from over the text.
+    await pumpRail(tester, count: 3, prominent: false, overContent: true);
     final node = find.semantics.byLabel('Your messages');
     expect(
       node,

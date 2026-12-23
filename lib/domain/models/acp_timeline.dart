@@ -35,7 +35,7 @@ const int kAcpToolStreamedOutputMaxChars = 64 * 1024;
 final class AcpTimelineLimits {
   /// Creates timeline limits.
   const AcpTimelineLimits({
-    this.maxEntries = 500,
+    this.maxEntries = 2000,
     this.maxEntryBytes = 1024 * 1024,
     this.maxRetainedImageBytes = kAcpAttachmentImageDisplayMaxBytes,
     this.maxRetainedAudioBytes = kAcpAttachmentAudioMaxBytes,
@@ -46,6 +46,10 @@ final class AcpTimelineLimits {
        assert(maxRetainedMcpUiBytes >= 0);
 
   /// Maximum retained timeline entries. Oldest entries are dropped first.
+  ///
+  /// Every tool call is an entry, so a long chat holds many more than it has
+  /// prompts. Each update walks all entries to draw the chat, which keeps this
+  /// from being much higher; [maxTotalBytes] bounds the memory.
   final int maxEntries;
 
   /// Maximum approximate bytes retained for a single entry's content.

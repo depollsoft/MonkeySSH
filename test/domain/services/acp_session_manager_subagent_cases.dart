@@ -494,7 +494,8 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
             'description': 'Explore',
             'state': {'state': 'running'},
           });
-          for (var i = 0; i < 510; i++) {
+          const trimmed = AcpTimelineLimits();
+          for (var i = 0; i < trimmed.maxEntries + 10; i++) {
             transport.notify('session/update', {
               'sessionId': 'root',
               'update': {

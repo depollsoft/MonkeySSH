@@ -355,6 +355,10 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   final List<StreamController<MonkeyMuxAcpTransportState>> stateControllers =
       <StreamController<MonkeyMuxAcpTransportState>>[];
 
+  /// Transport error controllers created across [connect] calls in order.
+  final List<StreamController<MonkeyMuxAcpBridgeException>> errorControllers =
+      <StreamController<MonkeyMuxAcpBridgeException>>[];
+
   /// `takeOver` flags passed to [connect] in order.
   final List<bool> takeOvers = <bool>[];
 
@@ -477,6 +481,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     transports[bridgeId] = transport;
     transportList.add(transport);
     stateControllers.add(states);
+    errorControllers.add(errors);
     final client = AcpClient(AcpJsonRpcConnection(transport: transport));
     return AcpBridgeSession(
       client: client,

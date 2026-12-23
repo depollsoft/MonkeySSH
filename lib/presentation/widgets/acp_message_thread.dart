@@ -385,8 +385,9 @@ class AcpMessageThread extends StatefulWidget {
   /// such as search, steers the scroll position.
   final bool showsPromptRail;
 
-  /// Whether the reader has left the newest messages. The prompt rail stays up
-  /// meanwhile, since its line is the way back.
+  /// Whether the reader has left the newest messages. A prompt rail over the
+  /// text stays up meanwhile, since its line is the way back. One in a gutter
+  /// never goes away.
   final bool awayFromLatest;
 
   /// Called as the thread scrolls back to the newest messages, so its owner
@@ -503,6 +504,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// The entry whose corner shows its actions; at most one at a time.
   String? _expandedCorner;
   int? _firstVisibleEntryIndex;
+  final _userScroll = AcpTranscriptScrollTracker();
   Timer? _promptNavigationHideTimer;
   bool _promptNavigationVisible = false;
   bool _scrolls = false;
@@ -2013,9 +2015,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       setState(() => _promptNavigationVisible = true);
     }
     _promptNavigationHideTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted && _promptNavigationVisible) {
-        setState(() => _promptNavigationVisible = false);
+      if (!mounted || !_promptNavigationVisible) return;
+      if (_userScroll.isUserScrolling &&
+          _controller.hasClients &&
+          _controller.position.isScrollingNotifier.value) {
+        // A held drag or a long fling. Its end starts the wait again.
+        _showPromptNavigation();
+        return;
       }
+      setState(() => _promptNavigationVisible = false);
     });
   }
 
@@ -2048,6 +2056,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         });
       }
       _setTargetAtViewportTop(false);
+      _showPromptNavigation();
+    }
+    final wasUserScrolling = _userScroll.isUserScrolling;
+    _userScroll.followTailAfter(notification);
+    if (wasUserScrolling && !_userScroll.isUserScrolling) {
       _showPromptNavigation();
     }
     return false;
@@ -3248,17 +3261,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _builtEarlierSemanticCount = earlierSemanticCount;
     final semanticChildCount = earlierSemanticCount + _forwardChildren.length;
     final direction = Directionality.of(context);
-    final railVisible = _promptNavigationVisible || widget.awayFromLatest;
+    bool railProminent(bool overContent) =>
+        _promptNavigationVisible || (overContent && widget.awayFromLatest);
     final currentStop = _currentPromptStop();
     String? stopLabel(int stop) =>
         stop < 0 || stop >= _promptStops.length ? null : _promptStopLabel(stop);
     Widget promptRail({
-      bool dragOnly = false,
+      bool overContent = false,
       double? dotInset,
       bool labelOnRight = false,
     }) => _promptRailMemo(
       (
-        railVisible,
+        railProminent(overContent),
         currentStop,
         _promptStops.length,
         // What a screen reader is told, which a message still arriving changes.
@@ -3268,18 +3282,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         // Trimmed history can put other messages at the same stops.
         widget.entries[_promptStops.first].id,
         widget.entries[_promptStops.last].id,
-        dragOnly,
+        overContent,
         dotInset,
         labelOnRight,
       ),
       () => AcpPromptRail(
-        visible: railVisible,
+        prominent: railProminent(overContent),
         count: _promptStops.length,
         current: currentStop,
         labelAt: _promptStopLabel,
         onSelected: _selectPromptStop,
         onActiveChanged: _handlePromptRailActive,
-        dragOnly: dragOnly,
+        overContent: overContent,
         dotInset: dotInset,
         labelOnRight: labelOnRight,
       ),
@@ -3486,7 +3500,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                             ),
                             child: railInMargin
                                 ? promptRail(
-                                    dragOnly: true,
+                                    overContent: true,
                                     // Midway between the text and the edge or
                                     // the scrollbar.
                                     dotInset:
