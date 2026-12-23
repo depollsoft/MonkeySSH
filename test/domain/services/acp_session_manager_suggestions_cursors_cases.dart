@@ -11,9 +11,11 @@ import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -21,6 +23,14 @@ import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
+
+const _rewound = (error: null, mayHaveRemoved: true);
+
+/// The rewind failed, and the history is known to be as it was.
+final _notRewound = isA<AcpRewindResult>()
+    .having((result) => result.error, 'error', isNotNull)
+    .having((result) => result.mayHaveRemoved, 'mayHaveRemoved', isFalse);
 
 /// A small ACP agent: answers setup, records `session/fork` params, and
 /// pushes session updates on demand or while it answers `session/load`.
@@ -31,21 +41,50 @@ class _Agent implements AcpDecodedTransport {
     this.replayOnLoad = const <Map<String, Object?>>[],
     this.afterLoad = const <Map<String, Object?>>[],
     this.onInitialize = const <(String, Map<String, Object?>)>[],
+    this.v2 = false,
   });
+
+  /// Speaks ACP v2: a prompt is inserted as a user message with the agent's
+  /// id, and `state_update` reports the turn.
+  final bool v2;
 
   /// Live updates, by session, sent while answering `initialize`.
   final List<(String, Map<String, Object?>)> onInitialize;
 
-  final List<Map<String, Object?>> replayOnLoad;
+  List<Map<String, Object?>> replayOnLoad;
 
-  /// Live updates sent right after the `session/load` response.
-  final List<Map<String, Object?>> afterLoad;
+  /// When set, `session/load` fails with this JSON-RPC code after its replay.
+  int? loadErrorCode;
+  int loads = 0;
+
+  /// Live updates sent right after the `session/load` response or error.
+  List<Map<String, Object?>> afterLoad;
+
+  /// Live updates of a subagent, by its session, sent after [afterLoad].
+  List<(String, Map<String, Object?>)> childrenAfterLoad = const [];
+
+  /// Holds the answer to `session/load` when set.
+  Completer<void>? loadGate;
   final _frames = StreamController<AcpDecodedFrame>();
   Map<String, Object?>? initializeParams;
   final forkParams = <Map<String, Object?>>[];
 
   /// When set, `session/fork` with a cursor fails with this JSON-RPC code.
   int? forkCursorErrorCode;
+  final rewindParams = <Map<String, Object?>>[];
+
+  /// Holds the answer to `session/rewind`, after its updates, when set.
+  Completer<void>? rewindGate;
+
+  /// When set, `session/rewind` fails with this JSON-RPC code.
+  int? rewindErrorCode;
+
+  /// Whether a `session/rewind` that fails removed the history first.
+  bool rewindsBeforeError = false;
+
+  /// Takes a `session/rewind` and says nothing about it.
+  bool dropsRewind = false;
+  final prompts = <String>[];
   var _sessions = 0;
   bool closed = false;
 
@@ -69,6 +108,14 @@ class _Agent implements AcpDecodedTransport {
         for (final (session, update) in onInitialize) {
           push(session, update);
         }
+        if (v2) {
+          _reply(id, {
+            'protocolVersion': 2,
+            'info': {'name': 'agent', 'version': '1'},
+            'capabilities': {'session': <String, Object?>{}},
+          });
+          return;
+        }
         _reply(id, {
           'protocolVersion': 1,
           'agentCapabilities': {
@@ -91,13 +138,85 @@ class _Agent implements AcpDecodedTransport {
           _reply(id, {'sessionId': 'fork-${++_sessions}'});
         }
       case 'session/load':
+        loads++;
         for (final update in replayOnLoad) {
           push(params['sessionId']! as String, update);
         }
-        _reply(id, <String, Object?>{});
+        await loadGate?.future;
+        if (loadErrorCode case final code?) {
+          _push({
+            'jsonrpc': '2.0',
+            'id': id,
+            'error': {'code': code, 'message': 'No'},
+          });
+        } else {
+          _reply(id, <String, Object?>{});
+        }
         for (final update in afterLoad) {
           push(params['sessionId']! as String, update);
         }
+        for (final (child, update) in childrenAfterLoad) {
+          push(child, update);
+        }
+      case 'session/rewind':
+        rewindParams.add(params);
+        if (dropsRewind) return;
+        final rewound = {
+          'sessionUpdate': 'session_rewound',
+          'cursorId': params['cursorId'],
+        };
+        if (rewindErrorCode case final code?) {
+          if (rewindsBeforeError) push(params['sessionId']! as String, rewound);
+          _push({
+            'jsonrpc': '2.0',
+            'id': id,
+            'error': {'code': code, 'message': 'No'},
+          });
+          return;
+        }
+        push(params['sessionId']! as String, rewound);
+        unawaited(
+          (rewindGate?.future ?? Future<void>.value()).then(
+            (_) => _reply(id, <String, Object?>{}),
+          ),
+        );
+      case 'session/prompt' when v2:
+        final session = params['sessionId']! as String;
+        final text = ((params['prompt']! as List).first as Map)['text'];
+        prompts.add('$text');
+        final n = prompts.length;
+        push(session, {
+          'sessionUpdate': 'user_message',
+          'messageId': 'u$n',
+          'content': params['prompt'],
+        });
+        _reply(id, {'messageId': 'u$n'});
+        push(session, {'sessionUpdate': 'state_update', 'state': 'running'});
+        push(
+          session,
+          _cursor(
+            'before:u$n',
+            anchor: {
+              'type': 'user_message',
+              'messageId': 'u$n',
+              'position': 'before',
+            },
+            capabilities: {
+              'fork': <String, Object?>{},
+              if (n > 1) 'rewind': <String, Object?>{},
+            },
+          ),
+        );
+        push(session, {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'a$n',
+          'content': {'type': 'text', 'text': 'reply $n'},
+        });
+        push(session, {
+          'sessionUpdate': 'state_update',
+          'state': 'idle',
+          'stopReason': 'end_turn',
+        });
       case 'session/prompt':
         _reply(id, {'stopReason': 'end_turn'});
       default:
@@ -150,6 +269,9 @@ class _Connector implements AcpBridgeConnector {
 
   /// Turns the bridges report running, as for a reattach mid-turn.
   int inFlightTurns = 0;
+
+  /// Reads history loads apart from the connection when set.
+  AcpHistoryLoadStarter? beginHistoryLoad;
 
   MonkeyMuxAcpBridgeMetadata _metadata(String bridgeId) =>
       MonkeyMuxAcpBridgeMetadata(
@@ -227,6 +349,7 @@ class _Connector implements AcpBridgeConnector {
       readStatus: () => bridgeStatus(hostId, bridgeId),
       transportStates: states.stream,
       transportErrors: errors.stream,
+      beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
         await client.close();
         await states.close();
@@ -239,6 +362,11 @@ class _Connector implements AcpBridgeConnector {
   Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
     int hostId,
   ) async => null;
+}
+
+class _HistoryLoad implements AcpHistoryLoad {
+  @override
+  Future<void> finish() async {}
 }
 
 Future<void> _pump() => Future<void>.delayed(const Duration(milliseconds: 20));
@@ -326,6 +454,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         allOf(
           containsPair('promptSuggestions', <String, Object?>{}),
           containsPair('cursors', <String, Object?>{}),
+          containsPair('rewind', <String, Object?>{}),
         ),
       );
     });
@@ -621,6 +750,408 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       final cursors = manager.state.byKeyValue(key.value)!.timeline.cursors;
       expect(cursors.canFork('c1'), isFalse);
       expect(cursors['c1']!.anchor?.entityId, 'm1');
+    });
+
+    group('rewind', () {
+      late AcpSessionManager v2;
+      late _Agent agent;
+      late AcpSessionKey key;
+
+      AcpTimeline timeline() => v2.state.byKeyValue(key.value)!.timeline;
+
+      List<String> messages() => [
+        for (final entry in timeline().entries.whereType<AcpMessageEntry>())
+          entry.content.whereType<AcpTextContent>().map((b) => b.text).join(),
+      ];
+
+      Future<void> send(String text) async {
+        await v2.prompt(key, [AcpTextContent(text)]);
+        await _pump();
+      }
+
+      setUp(() async {
+        final speaking = _Connector(() => _Agent(v2: true));
+        v2 = build(speaking);
+        final launched = await v2.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/repo',
+        );
+        key = (launched as AcpSessionLaunchStarted).key;
+        agent = speaking.agents[key.bridgeId]!;
+        await send('first');
+        await send('second');
+        expect(messages(), ['first', 'reply 1', 'second', 'reply 2']);
+      });
+
+      test('edits a live message the agent named', () async {
+        // The entry keeps its local id; the cursor names the agent's.
+        expect(acpRewindCursors(timeline()).values, ['before:u2']);
+        expect(await v2.rewindSession(key, 'before:u2'), _rewound);
+        expect(agent.rewindParams, [
+          {'sessionId': key.acpSessionId, 'cursorId': 'before:u2'},
+        ]);
+        expect(messages(), ['first', 'reply 1']);
+
+        await send('second, edited');
+        expect(messages(), ['first', 'reply 1', 'second, edited', 'reply 3']);
+      });
+
+      test('holds a prompt sent before the agent is done', () async {
+        final gate = agent.rewindGate = Completer<void>();
+        final rewinding = v2.rewindSession(key, 'before:u2');
+        await _pump();
+        final sent = v2.prompt(key, const [AcpTextContent('early')]);
+        await _pump();
+        expect(agent.prompts, ['first', 'second']);
+        final second = await v2.rewindSession(key, 'before:u2');
+        expect(second, _notRewound);
+        expect(second.error?.retryable, isTrue);
+
+        gate.complete();
+        expect(await rewinding, _rewound);
+        await sent;
+        await _pump();
+        expect(agent.prompts, ['first', 'second', 'early']);
+        expect(messages(), ['first', 'reply 1', 'early', 'reply 3']);
+      });
+
+      test('never asks for a cursor without the grant', () async {
+        expect(await v2.rewindSession(key, 'before:u1'), _notRewound);
+        expect(await v2.rewindSession(key, 'unknown'), _notRewound);
+        expect(agent.rewindParams, isEmpty);
+      });
+
+      test('stops offering a cursor the agent rejects', () async {
+        agent.rewindErrorCode = -32602;
+        expect(await v2.rewindSession(key, 'before:u2'), _notRewound);
+        expect(messages(), hasLength(4));
+        expect(timeline().cursors.canRewind('before:u2'), isFalse);
+        expect(timeline().cursors.canFork('before:u2'), isTrue);
+      });
+
+      test('keeps offering a cursor after a failure worth a retry', () async {
+        agent.rewindErrorCode = -32603;
+        expect(await v2.rewindSession(key, 'before:u2'), _notRewound);
+        expect(timeline().cursors.canRewind('before:u2'), isTrue);
+        agent.rewindErrorCode = null;
+        expect(await v2.rewindSession(key, 'before:u2'), _rewound);
+      });
+
+      test('an error after the history went is no failure', () async {
+        agent
+          ..rewindErrorCode = -32603
+          ..rewindsBeforeError = true;
+        expect(await v2.rewindSession(key, 'before:u2'), _rewound);
+        expect(messages(), ['first', 'reply 1']);
+      });
+
+      test('takes the report of a rewind whose answer is lost', () async {
+        agent.rewindGate = Completer<void>();
+        final rewinding = v2.rewindSession(key, 'before:u2');
+        await _pump();
+        await agent.close();
+        // The report came before the connection went.
+        expect(await rewinding, _rewound);
+      });
+
+      test('allows for a rewind whose report never came', () async {
+        agent.dropsRewind = true;
+        final rewinding = v2.rewindSession(key, 'before:u2');
+        await _pump();
+        await agent.close();
+        final result = await rewinding;
+        expect(result.error, isNotNull);
+        expect(result.mayHaveRemoved, isTrue);
+      });
+
+      test('applies a rewind the agent makes on its own', () async {
+        agent
+          ..push(key.acpSessionId, _suggestions(['Run the tests']))
+          ..push(key.acpSessionId, {
+            'sessionUpdate': 'session_rewound',
+            'cursorId': 'before:u2',
+          });
+        await _pump();
+        expect(messages(), ['first', 'reply 1']);
+        final state = v2.state.byKeyValue(key.value)!;
+        expect(state.promptSuggestions, isEmpty);
+        expect(state.notices, isEmpty);
+      });
+
+      test(
+        'forgets the subagents it removes, even one still running',
+        () async {
+          void launch(String child, {String? from}) =>
+              agent.push(from ?? key.acpSessionId, {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': child,
+                'title': child,
+                'state': {'state': 'running'},
+              });
+          void work(String child) => agent
+            ..push(child, {
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'm-$child',
+              'content': {'type': 'text', 'text': 'from $child'},
+            })
+            ..push(child, {
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'tool-$child',
+              'title': 'Search',
+              'status': 'in_progress',
+            });
+          Set<String> shown() {
+            final state = v2.state.byKeyValue(key.value)!;
+            return {
+              ...state.childStates.keys,
+              for (final tool in state.liveTools.values) tool.sessionId,
+              for (final entry in state.timeline.entries)
+                if (entry case AcpActivityRecord(kind: 'child', :final id)) id,
+              for (final entry in state.timeline.entries)
+                if (entry case AcpMessageEntry(:final parentToolCallId?))
+                  ?acpChildSessionId(parentToolCallId),
+            };
+          }
+
+          launch('kept');
+          work('kept');
+          await _pump();
+          await send('third');
+          launch('gone');
+          work('gone');
+          launch('below', from: 'gone');
+          work('below');
+          await _pump();
+          expect(shown(), {'kept', 'gone', 'below'});
+
+          expect(await v2.rewindSession(key, 'before:u3'), _rewound);
+          await _pump();
+          expect(shown(), {'kept'});
+
+          // They do not know that they were removed.
+          launch('gone');
+          work('gone');
+          launch('later', from: 'below');
+          work('later');
+          work('kept');
+          await _pump();
+          expect(shown(), {'kept'});
+          expect(messages(), isNot(contains('from gone')));
+        },
+      );
+
+      // A bridge replays what another device did while this one was away.
+      for (final replayed in [false, true]) {
+        test('says so when it cannot tell what was removed'
+            '${replayed ? ' while it was away' : ''}', () async {
+          agent.push(key.acpSessionId, {
+            'sessionUpdate': 'session_rewound',
+            'cursorId': 'unknown',
+          }, replayed: replayed);
+          await _pump();
+          expect(messages(), hasLength(4));
+          expect(
+            v2.state.byKeyValue(key.value)!.notices.single.severity,
+            'warning',
+          );
+        });
+      }
+
+      test('follows a rewind made while it was away', () async {
+        agent
+          ..push(key.acpSessionId, {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'gone',
+            'title': 'gone',
+            'state': {'state': 'running'},
+          })
+          ..push(key.acpSessionId, _suggestions(['Run the tests']));
+        await _pump();
+        expect(
+          v2.state.byKeyValue(key.value)!.childStates.keys,
+          contains('gone'),
+        );
+        agent.push(key.acpSessionId, {
+          'sessionUpdate': 'session_rewound',
+          'cursorId': 'before:u2',
+        }, replayed: true);
+        await _pump();
+        final state = v2.state.byKeyValue(key.value)!;
+        expect(messages(), ['first', 'reply 1']);
+        expect(state.childStates, isEmpty);
+        expect(state.promptSuggestions, isEmpty);
+        expect(state.notices, isEmpty);
+      });
+    });
+
+    // Joining a turn under way, the chat loads its history again at the end.
+    // A worker reads that history apart from what the chat takes up.
+    for (final (fails, worker) in [
+      (true, false),
+      (false, false),
+      (true, true),
+      (false, true),
+    ]) {
+      test(
+        'a load ${worker ? 'read by a worker ' : ''}that ${fails ? 'fails leaves a removed subagent gone' : 'succeeds brings a removed subagent back'}',
+        () async {
+          const launch = {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'gone',
+            'title': 'gone',
+            'state': {'state': 'running'},
+          };
+          Map<String, Object?> answer(String id) => {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': id,
+            'content': {'type': 'text', 'text': id},
+          };
+          final agent = _Agent(replayOnLoad: [answer('m1')]);
+          final joining = _Connector(() => agent)
+            ..bridges.add('bridge')
+            ..inFlightTurns = 1;
+          AcpTimelineBuilder? history;
+          joining.beginHistoryLoad =
+              ({
+                required sessionId,
+                required loadRequestId,
+                required maxFrameBytes,
+                required childParents,
+                required toolCallDefaults,
+                required onTimeline,
+                required onChildSession,
+              }) {
+                final read = history;
+                if (read == null) return null;
+                scheduleMicrotask(() {
+                  onTimeline(read, 2);
+                  agent.loadGate!.complete();
+                });
+                return _HistoryLoad();
+              };
+          final manager = build(joining);
+          final launched = await manager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            bridgeId: 'bridge',
+            acpSessionId: 'stored',
+            cwd: '/repo',
+          );
+          final key = (launched as AcpSessionLaunchStarted).key;
+          bool shown() {
+            final state = manager.state.byKeyValue(key.value)!;
+            return state.childStates.containsKey('gone') ||
+                state.timeline.entries.any(
+                  (entry) =>
+                      entry is AcpActivityRecord && entry.kind == 'child' ||
+                      entry is AcpMessageEntry &&
+                          entry.parentToolCallId != null,
+                );
+          }
+
+          agent
+            ..push('stored', answer('m2'))
+            ..push(
+              'stored',
+              _cursor(
+                'c1',
+                anchor: {
+                  'type': 'agent_message',
+                  'messageId': 'm2',
+                  'position': 'before',
+                },
+                capabilities: {'rewind': <String, Object?>{}},
+              ),
+            )
+            ..push('stored', launch);
+          await _pump();
+          expect(shown(), isTrue);
+          agent.push('stored', {
+            'sessionUpdate': 'session_rewound',
+            'cursorId': 'c1',
+          });
+          await _pump();
+          expect(shown(), isFalse);
+
+          final loads = agent.loads;
+          agent
+            ..replayOnLoad = worker ? [] : [answer('m1'), launch]
+            ..afterLoad = worker ? [] : [launch]
+            ..childrenAfterLoad = [('gone', answer('g0'))]
+            ..loadErrorCode = fails ? -32603 : null;
+          if (worker) {
+            agent.loadGate = Completer<void>();
+            history = AcpTimelineBuilder()
+              ..apply(AcpSessionUpdate.fromJson(answer('m1')))
+              ..apply(AcpSessionUpdate.fromJson(launch));
+          }
+          joining.inFlightTurns = 0;
+          await _pump();
+          await _pump();
+          expect(agent.loads, loads + 1);
+          expect(shown(), !fails);
+          // Nor is what it said right after the answer lost.
+          expect(
+            manager.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries
+                .whereType<AcpMessageEntry>()
+                .map((entry) => entry.messageId),
+            fails ? isNot(contains('g0')) : contains('g0'),
+          );
+          agent
+            ..push('stored', launch)
+            ..push('gone', answer('g1'));
+          await _pump();
+          expect(shown(), !fails);
+        },
+      );
+    }
+
+    test('a chat opened since shows no subagent a rewind removed', () async {
+      final agent = _Agent();
+      final manager = build(_Connector(() => agent)..bridges.add('bridge'));
+      final launched = await manager.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        bridgeId: 'bridge',
+        acpSessionId: 'stored',
+        cwd: '/repo',
+      );
+      final key = (launched as AcpSessionLaunchStarted).key;
+      for (final (child, removed) in [('gone', true), ('new', false)]) {
+        agent
+          ..push('stored', {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': child,
+            'title': child,
+            'state': {'state': 'idle', 'stopReason': 'cancelled'},
+            if (removed)
+              '_meta': {
+                'monkeyssh': {'removed': true},
+              },
+          })
+          ..push(child, {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'from-$child',
+            'content': {'type': 'text', 'text': 'Late'},
+          });
+      }
+      await _pump();
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.childStates.keys, ['new']);
+      expect(
+        [
+          for (final entry in state.timeline.entries)
+            if (entry is AcpActivityRecord)
+              entry.id
+            else if (entry is AcpMessageEntry)
+              entry.messageId,
+        ],
+        ['new', 'from-new'],
+      );
     });
 
     test('times live messages and leaves loaded history untimed', () async {

@@ -6,8 +6,8 @@ import 'acp_updates.dart';
 /// One session cursor the agent announced (unstable `cursor_update`).
 ///
 /// A cursor names a position in the root session's timeline. Its [anchor] is
-/// fixed after the first update that carries one; [canFork] follows the
-/// latest `capabilities` patch.
+/// fixed after the first update that carries one; [canFork] and [canRewind]
+/// follow the latest `capabilities` patch.
 @immutable
 final class AcpSessionCursor {
   /// Creates a cursor.
@@ -15,6 +15,7 @@ final class AcpSessionCursor {
     required this.cursorId,
     this.anchor,
     this.canFork = false,
+    this.canRewind = false,
   });
 
   /// Agent-owned opaque id. Never parsed or built by this client.
@@ -26,12 +27,16 @@ final class AcpSessionCursor {
   /// Whether `session/fork` currently accepts this cursor.
   final bool canFork;
 
+  /// Whether `session/rewind` currently accepts this cursor.
+  final bool canRewind;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AcpSessionCursor &&
           cursorId == other.cursorId &&
           canFork == other.canFork &&
+          canRewind == other.canRewind &&
           anchor?.type == other.anchor?.type &&
           anchor?.entityId == other.anchor?.entityId &&
           anchor?.position == other.anchor?.position;
@@ -40,6 +45,7 @@ final class AcpSessionCursor {
   int get hashCode => Object.hash(
     cursorId,
     canFork,
+    canRewind,
     anchor?.type,
     anchor?.entityId,
     anchor?.position,
@@ -70,6 +76,9 @@ final class AcpSessionCursors {
 
   /// Whether [cursorId] was announced and currently grants `session/fork`.
   bool canFork(String cursorId) => _byId[cursorId]?.canFork ?? false;
+
+  /// Whether [cursorId] was announced and currently grants `session/rewind`.
+  bool canRewind(String cursorId) => _byId[cursorId]?.canRewind ?? false;
 
   @override
   bool operator ==(Object other) =>
@@ -118,6 +127,9 @@ final class AcpSessionCursorTracker {
       canFork: update.hasCapabilities
           ? update.canFork
           : previous?.canFork ?? false,
+      canRewind: update.hasCapabilities
+          ? update.canRewind
+          : previous?.canRewind ?? false,
     );
     if (previous == next) return false;
     if (previous == null && _cursors.length >= maxCursors) {
@@ -126,6 +138,13 @@ final class AcpSessionCursorTracker {
     _cursors[id] = next;
     _snapshot = null;
     return true;
+  }
+
+  /// Forgets every cursor that [test] accepts.
+  void removeWhere(bool Function(AcpSessionCursor cursor) test) {
+    final before = _cursors.length;
+    _cursors.removeWhere((_, cursor) => test(cursor));
+    if (_cursors.length != before) _snapshot = null;
   }
 
   /// The current cursors, rebuilt only after a change.

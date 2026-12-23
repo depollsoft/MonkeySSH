@@ -332,6 +332,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Cursor of each fork request, `null` for a whole-session fork.
   final List<String?> forkCursorIds = <String?>[];
 
+  /// Cursor of each [rewindSession] request.
+  final List<String> rewindCursorIds = <String>[];
+
+  /// Answers [rewindSession]; success when null.
+  Future<AcpRewindResult> Function()? onRewind;
+
   /// Result returned by [startNewSession]; defaults to a safe failure.
   AcpSessionLaunchResult startNewSessionResult = const AcpSessionLaunchFailed(
     null,
@@ -754,6 +760,15 @@ class FakeAcpSessionManager extends AcpSessionManager {
             acpSessionId: acpSessionId,
           ),
         );
+  }
+
+  @override
+  Future<AcpRewindResult> rewindSession(
+    AcpSessionKey key,
+    String cursorId,
+  ) async {
+    rewindCursorIds.add(cursorId);
+    return await onRewind?.call() ?? (error: null, mayHaveRemoved: true);
   }
 
   @override
@@ -1183,6 +1198,14 @@ class FakeAcpSessionManager extends AcpSessionManager {
     final handler = onRefreshAuthStatus;
     if (handler != null) return handler(key);
     return refreshAuthResult;
+  }
+
+  /// Sessions refreshed through [refreshQuota].
+  final List<String> refreshedQuotaKeys = <String>[];
+
+  @override
+  Future<void> refreshQuota(AcpSessionKey key) async {
+    refreshedQuotaKeys.add(key.value);
   }
 
   @override

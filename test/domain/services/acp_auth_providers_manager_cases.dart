@@ -32,7 +32,12 @@ const _agentId = AcpBuiltinProviderIds.copilotCli;
 /// A scripted agent: what it advertises and how it answers `auth/*` and
 /// `providers/*`.
 class _Agent {
-  _Agent({this.authStatus = true, this.providers = true, this.logout = false});
+  _Agent({
+    this.authStatus = true,
+    this.providers = true,
+    this.logout = false,
+    this.quota,
+  });
 
   final bool authStatus;
   final bool providers;
@@ -50,6 +55,19 @@ class _Agent {
       },
     ],
   };
+
+  /// Answer to `quota/status`, which is only advertised when set at first.
+  /// Without one later, the agent answers with an error.
+  Map<String, Object?>? quota;
+
+  /// Sent as an update right before each answer to `quota/status`.
+  Map<String, Object?>? quotaUpdate;
+
+  /// Collects the ids of `quota/status` requests instead of answering them.
+  List<Object?>? heldQuotaRequests;
+
+  /// When set, `session/prompt` fails with this error.
+  Map<String, Object?>? promptError;
 
   /// Sent right after the `auth/status` answer, in the same read.
   Map<String, Object?>? updateAfterStatus;
@@ -74,6 +92,7 @@ class _Agent {
       if (logout) 'logout': <String, Object?>{},
     },
     if (providers) 'providers': <String, Object?>{},
+    if (quota != null) 'quota': <String, Object?>{},
   };
 
   FakeAcpBridgeConnector connector({
@@ -104,6 +123,23 @@ class _Agent {
           case 'session/new':
             if (!failSessionNewWithAuthRequired) return false;
             transport.replyError(id, -32000, 'Authentication required');
+            return true;
+          case 'quota/status' when heldQuotaRequests != null:
+            heldQuotaRequests!.add(id);
+            return true;
+          case 'quota/status':
+            if (quotaUpdate case final update?) {
+              transport.notify('quota/status_update', update);
+            }
+            final snapshot = quota;
+            if (snapshot == null) {
+              transport.replyError(id, -32603, 'No quota');
+            } else {
+              transport.reply(id, snapshot);
+            }
+            return true;
+          case 'session/prompt' when promptError != null:
+            transport.push({'jsonrpc': '2.0', 'id': id, 'error': promptError});
             return true;
           case 'session/prompt':
             if (!failPromptWithAuthRequired) return false;
@@ -216,6 +252,223 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
 
     AcpAuthStatus? authOf(AcpSessionManager manager, AcpSessionKey key) =>
         manager.state.byKeyValue(key.value)?.authStatus;
+
+    group('usage limits', () {
+      Map<String, Object?> plan(num used) => {
+        'pools': [
+          {
+            'poolId': 'plan',
+            'label': 'Plan usage',
+            'meters': [
+              {
+                'meterId': 'five_hour',
+                'label': '5-hour limit',
+                'usedPercent': used,
+                'window': 'PT5H',
+                'resetsAt': '2026-12-22T18:00:00Z',
+              },
+            ],
+          },
+        ],
+      };
+      num? usedOf(AcpSessionManager manager, AcpSessionKey key) => manager.state
+          .byKeyValue(key.value)!
+          .quota
+          ?.pools
+          .single
+          .meters
+          .single
+          .usedPercent;
+
+      test('are read once the session is ready, then follow pushes', () async {
+        final agent = _Agent(quota: plan(10));
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        final wire = connector.transports[key.bridgeId]!;
+        expect(usedOf(manager, key), 10);
+        expect(
+          wire.methods.skipWhile((method) => method != 'session/new'),
+          contains('quota/status'),
+        );
+
+        var changes = 0;
+        final sub = manager.states.listen((_) => changes++);
+        addTearDown(sub.cancel);
+        wire.notify('quota/status_update', plan(42));
+        await pumpAcpEventLoop();
+        expect(usedOf(manager, key), 42);
+        expect(changes, 1);
+
+        // The same figures again rebuild nothing.
+        wire
+          ..notify('quota/status_update', plan(42))
+          ..notify('quota/status_update', {'pools': 'junk'});
+        await pumpAcpEventLoop();
+        expect(changes, 1);
+        expect(usedOf(manager, key), 42);
+      });
+
+      test('are never asked for without the capability', () async {
+        final agent = _Agent();
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await manager.refreshQuota(key);
+        final wire = connector.transports[key.bridgeId]!
+          ..notify('quota/status_update', plan(42));
+        await pumpAcpEventLoop();
+        expect(wire.methods, isNot(contains('quota/status')));
+        expect(usedOf(manager, key), isNull);
+      });
+
+      test('are unknown once the agent answers with an error', () async {
+        final agent = _Agent(quota: plan(10));
+        final manager = build(agent.connector());
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        agent.quota = null;
+        await manager.refreshQuota(key);
+        expect(usedOf(manager, key), isNull);
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.status, AcpConnectionStatus.ready);
+        expect(state.error, isNull);
+      });
+
+      test('follow an update that came during a read', () async {
+        final agent = _Agent(quota: plan(10));
+        final manager = build(agent.connector());
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        // The agent never answers with older figures than its last update.
+        agent
+          ..quotaUpdate = plan(20)
+          ..quota = plan(21);
+        await manager.refreshQuota(key);
+        expect(usedOf(manager, key), 21);
+        // An error does not take back what it just reported.
+        agent
+          ..quotaUpdate = plan(30)
+          ..quota = null;
+        await manager.refreshQuota(key);
+        expect(usedOf(manager, key), 30);
+      });
+
+      test('are read again after sign-out and once the transport '
+          'recovers', () async {
+        final agent = _Agent(quota: plan(10), logout: true);
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        agent.quota = plan(20);
+        expect(await manager.logout(key), isNull);
+        await pumpAcpEventLoop();
+        expect(usedOf(manager, key), 20);
+
+        agent.quota = plan(30);
+        MonkeyMuxAcpTransportState transport(
+          MonkeyMuxAcpTransportStatus status,
+        ) => MonkeyMuxAcpTransportState(
+          status: status,
+          bridgeId: key.bridgeId,
+          lastDeliveredSequence: 0,
+        );
+        connector.stateControllers.last
+          ..add(transport(MonkeyMuxAcpTransportStatus.reconnecting))
+          ..add(transport(MonkeyMuxAcpTransportStatus.connected));
+        await pumpAcpEventLoop();
+        expect(usedOf(manager, key), 30);
+      });
+
+      test('are read again when the transport went down during a '
+          'read', () async {
+        final agent = _Agent(quota: plan(10));
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        final held = agent.heldQuotaRequests = [];
+        final reading = manager.refreshQuota(key);
+        await pumpAcpEventLoop();
+        for (final status in [
+          MonkeyMuxAcpTransportStatus.reconnecting,
+          MonkeyMuxAcpTransportStatus.connected,
+        ]) {
+          connector.stateControllers.last.add(
+            MonkeyMuxAcpTransportState(
+              status: status,
+              bridgeId: key.bridgeId,
+              lastDeliveredSequence: 0,
+            ),
+          );
+        }
+        await pumpAcpEventLoop();
+        expect(held, hasLength(1));
+
+        // The bridge replays the answer. An update after it was dropped.
+        agent
+          ..heldQuotaRequests = null
+          ..quota = plan(30);
+        connector.transports[key.bridgeId]!.reply(held.single, plan(20));
+        await reading;
+        await pumpAcpEventLoop();
+        expect(usedOf(manager, key), 30);
+      });
+
+      test('drop updates a bridge replays', () async {
+        final transport = _DecodedTransport();
+        final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+        addTearDown(client.close);
+        final received = <Map<String, Object?>>[];
+        client.quotaStatusUpdates.listen(received.add);
+        Map<String, Object?> update(num used) => {
+          'jsonrpc': '2.0',
+          'method': 'quota/status_update',
+          'params': plan(used),
+        };
+        transport
+          ..send(update(1), isReplay: true)
+          ..send(update(2));
+        await pumpAcpEventLoop();
+        expect(received, [plan(2)]);
+      });
+
+      test('name the limit that stopped a prompt', () async {
+        final agent = _Agent(quota: plan(100))
+          ..promptError = {
+            'code': -32003,
+            'message': 'Quota exceeded',
+            'data': {'poolId': 'plan', 'meterId': 'five_hour'},
+          };
+        final manager = build(agent.connector());
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        await expectLater(
+          manager.prompt(key, const [AcpTextContent('Hi')]),
+          throwsA(anything),
+        );
+        await pumpAcpEventLoop();
+        final error = manager.state.byKeyValue(key.value)!.error!;
+        expect(error.message, '5-hour limit reached.');
+        expect(error.limit!.resetsAt, DateTime.utc(2026, 12, 22, 18));
+        expect(error.kind, AcpSessionErrorKind.protocol);
+
+        agent.promptError = {
+          'code': -32003,
+          'message': 'You have used all of your plan.',
+        };
+        await expectLater(
+          manager.prompt(key, const [AcpTextContent('Hi')]),
+          throwsA(anything),
+        );
+        await pumpAcpEventLoop();
+        final second = manager.state.byKeyValue(key.value)!.error!;
+        expect(second.message, 'You have used all of your plan.');
+        expect(second.limit!.label, isNull);
+      });
+    });
 
     group('sign-in state', () {
       test('is read after initialize when the agent advertises it', () async {

@@ -470,6 +470,7 @@ func (b *acpBridge) runQueue(session string) {
 // queueSessionBusyLocked reports whether session cannot take a prompt now: a
 // prompt of it or a session setup is in flight.
 func (b *acpBridge) queueSessionBusyLocked(session string) bool {
+	b.releaseStaleRewindsLocked()
 	if b.promptInFlightLocked(session) || len(b.loadingSessions) > 0 ||
 		len(b.sessionSetupRequests) > 0 {
 		return true

@@ -53,6 +53,9 @@ type acpTranscriptState struct {
 	prompts map[string]*acpTranscriptPrompt
 	// echoes holds, per session, the prompts whose echo may still arrive.
 	echoes map[string]*acpSessionEchoes
+	// cursors holds where each announced session cursor sits, oldest first,
+	// for a rewind that names one.
+	cursors []acpTranscriptCursor
 	// sessions interns session IDs so entries share one copy of each.
 	sessions map[string]string
 }
@@ -78,6 +81,9 @@ type acpTranscriptEntry struct {
 	// messageID is the normalized update.messageId for user message entries.
 	messageID string
 	prompt    bool
+	// sent marks the provider's own copy of a prompt the bridge forwarded,
+	// which takes the place of the entry with prompt set.
+	sent bool
 	// chunk is the parsed form of the newest entry while deltas still merge.
 	chunk *acpTextChunk
 	// sealed stops later deltas merging in, across a load's start or end.
@@ -95,6 +101,9 @@ type acpTranscriptLoad struct {
 	// newSession is a session/new, which starts an empty conversation.
 	newSession    bool
 	sawTranscript bool
+	// returned holds the children a rewind had removed that this load lists.
+	// They go again if it fails.
+	returned map[string]bool
 }
 
 func (t *acpTranscriptState) internSession(sessionID string) string {
@@ -130,17 +139,16 @@ func acpMergeableTextKind(kind string) bool {
 }
 
 // sessionInTreeLocked reports whether session is root or one of its
-// descendants, as the bridge's child announcements record them.
+// descendants, as the bridge's child announcements record them. A descendant
+// that a rewind removed still belongs to the tree: it can go on asking.
 func (b *acpBridge) sessionInTreeLocked(session, root string) bool {
-	for depth := 0; depth <= len(b.childAssociations); depth++ {
+	for depth := 0; depth <= len(b.childAssociations)+len(b.rewoundChildren); depth++ {
 		if session == root {
 			return true
 		}
-		index, ok := b.childIndex[session]
-		if !ok {
+		if session = b.childParentLocked(session); session == "" {
 			return false
 		}
-		session = b.childAssociations[index].Parent
 	}
 	return false
 }
@@ -252,6 +260,9 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 		b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
 			return entry.load == load
 		})
+		b.forgetChildrenLocked(func(child *acpChildAssociation) bool {
+			return load.returned[child.Update.Child]
+		})
 		return
 	}
 	// The load's session state is now current, and replaces what it staged
@@ -270,6 +281,11 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 		return entry.serial < load.serial && !acpSessionStateKind(entry.kind) &&
 			b.sessionInTreeLocked(entry.sessionID, load.sessionID)
 	})
+	for index := range b.childAssociations {
+		if child := &b.childAssociations[index]; child.replayedIn == id {
+			child.announcedAt = child.replayedAt
+		}
+	}
 }
 
 func (b *acpBridge) removeTranscriptEntriesLocked(remove func(int, *acpTranscriptEntry) bool) {
@@ -288,6 +304,17 @@ func (b *acpBridge) removeTranscriptEntriesLocked(remove func(int, *acpTranscrip
 
 // appendTranscriptLocked records a display notification the provider sent.
 func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint64, data json.RawMessage) {
+	if b.heardFromRewoundChildLocked(sessionID) {
+		return
+	}
+	switch kind {
+	case "cursor_update":
+		b.recordTranscriptCursorLocked(sessionID, data)
+		return
+	case "session_rewound":
+		b.rewindTranscriptLocked(sessionID, data)
+		return
+	}
 	inLoad := b.childInLoadLocked(sessionID)
 	if !inLoad {
 		switch kind {
@@ -332,6 +359,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 	}
 	sessionID = b.transcript.internSession(sessionID)
 	var entryMessageID string
+	sent := false
 	if kind == "user_message" {
 		if userMsg, ok := parseAcpUserMessageUpdate(data); ok {
 			if userMsg.hasContent {
@@ -360,6 +388,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 					if userMsg.messageID == "" {
 						return
 					}
+					sent = true
 					if userMsg.hasContent {
 						if b.replaceCommittedEntriesInPlaceLocked(func(entry *acpTranscriptEntry) bool {
 							return b.stagedLoadLocked(entry) == nil &&
@@ -427,6 +456,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 		kind:      kind,
 		data:      data,
 		messageID: entryMessageID,
+		sent:      sent,
 		load:      replaying,
 	})
 }
@@ -745,6 +775,9 @@ func (b *acpBridge) replaceCommittedEntriesInPlaceLocked(
 	entries := b.transcript.entries
 	kept := entries[:0]
 	for i, entry := range entries {
+		if match(entry) && (entry.prompt || entry.sent) {
+			replacement.sent = true
+		}
 		if i == firstIndex {
 			b.transcript.bytes -= entry.bytes
 			b.transcript.bytes += replacement.bytes
@@ -804,6 +837,7 @@ func (b *acpBridge) reconcilePromptMessageIDLocked(requestID, sessionID, message
 			entry.kind == "user_message" &&
 			entry.messageID == messageID {
 			hasAuthoritative = true
+			entry.sent = true
 			break
 		}
 	}

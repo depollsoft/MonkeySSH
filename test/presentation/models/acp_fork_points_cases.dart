@@ -24,6 +24,7 @@ Map<String, Object?> _cursor(
   String entityId,
   String position, {
   bool fork = true,
+  bool rewind = false,
 }) => {
   'sessionUpdate': 'cursor_update',
   'cursorId': id,
@@ -36,7 +37,10 @@ Map<String, Object?> _cursor(
     }: entityId,
     'position': position,
   },
-  'capabilities': fork ? {'fork': <String, Object?>{}} : <String, Object?>{},
+  'capabilities': {
+    if (fork) 'fork': <String, Object?>{},
+    if (rewind) 'rewind': <String, Object?>{},
+  },
 };
 
 /// Registers fork point mapping tests.
@@ -176,6 +180,98 @@ void registerPresentationModelsAcpForkPointsTests() {
         'capabilities': null,
       });
       expect(acpForkPoints(builder.snapshot()), isEmpty);
+    });
+  });
+
+  group('acpRewindCursors', () {
+    late d.AcpTimelineBuilder builder;
+
+    String prompt(String id) => acpPresentationEntryId(
+      builder.snapshot().entries.firstWhere(
+        (entry) => entry is d.AcpMessageEntry && entry.messageId == id,
+      ),
+    );
+
+    setUp(() {
+      builder = d.AcpTimelineBuilder();
+      _apply(builder, _chunk('user_message_chunk', 'u1', 'Hello'));
+      _apply(builder, _chunk('agent_message_chunk', 'a1', 'Hi'));
+      _apply(builder, _chunk('user_message_chunk', 'u2', 'Next'));
+      _apply(builder, _chunk('agent_message_chunk', 'a2', 'Done'));
+    });
+
+    test('offers a cursor on the message it sits before', () {
+      _apply(
+        builder,
+        _cursor('own', 'user_message', 'u2', 'before', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot()), {prompt('u2'): 'own'});
+    });
+
+    test('offers a cursor after the reply before the message', () {
+      _apply(
+        builder,
+        _cursor('v1', 'agent_message', 'a1', 'after', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot()), {prompt('u2'): 'v1'});
+    });
+
+    test('offers none when several could be the message', () {
+      for (final id in ['cancelled', 'next']) {
+        _apply(
+          builder,
+          _cursor(id, 'agent_message', 'a1', 'after', rewind: true),
+        );
+      }
+      expect(acpRewindCursors(builder.snapshot()), isEmpty);
+      // One anchored to the message itself settles it.
+      _apply(
+        builder,
+        _cursor('own', 'user_message', 'u2', 'before', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot()), {prompt('u2'): 'own'});
+    });
+
+    test('offers it beside the cursor agents put after every reply', () {
+      _apply(builder, _cursor('after:a1', 'agent_message', 'a1', 'after'));
+      _apply(
+        builder,
+        _cursor('before:u2', 'agent_message', 'a1', 'after', rewind: true),
+      );
+      _apply(builder, _cursor('after:a2', 'agent_message', 'a2', 'after'));
+      expect(acpRewindCursors(builder.snapshot()), {prompt('u2'): 'before:u2'});
+    });
+
+    test('offers none when the reply is followed by several messages', () {
+      // A slash command that said nothing gets no cursor, so the one after
+      // the last reply is that of the message below it.
+      _apply(builder, _chunk('user_message_chunk', 'u3', '/clear-cache'));
+      _apply(builder, {
+        'sessionUpdate': 'plan',
+        'entries': [
+          {'content': 'Step', 'priority': 'high', 'status': 'pending'},
+        ],
+      });
+      _apply(builder, _chunk('user_message_chunk', 'u4', 'Go on'));
+      _apply(builder, _chunk('agent_message_chunk', 'a4', 'Sure'));
+      _apply(
+        builder,
+        _cursor('before:u4', 'agent_message', 'a2', 'after', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot()), isEmpty);
+    });
+
+    test('leaves out cursors that only fork or end the chat', () {
+      _apply(builder, _cursor('fork', 'user_message', 'u2', 'before'));
+      _apply(
+        builder,
+        _cursor('end', 'agent_message', 'a2', 'after', rewind: true),
+      );
+      _apply(
+        builder,
+        _cursor('reply', 'agent_message', 'a2', 'before', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot()), isEmpty);
     });
   });
 }

@@ -75,6 +75,7 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_subagent_row.dart';
+import 'package:monkeyssh/presentation/widgets/acp_subagent_window.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
@@ -1633,6 +1634,90 @@ void main() {
       tester.getTopLeft(copilotPrompt).dy,
       lessThan(tester.getTopLeft(copilotReply).dy),
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a message between agents opens at its place in the other '
+      'transcript', (tester) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final timeline = AcpTimelineBuilder();
+    void add(Map<String, Object?> update, [String? child]) {
+      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
+    }
+
+    add({
+      'sessionUpdate': 'subagent_update',
+      'sessionId': 'scout',
+      'title': 'Scout',
+    });
+    void message(String id, String text, {bool body = true}) {
+      for (final incoming in [true, false]) {
+        add({
+          'sessionUpdate': 'session_message',
+          'messageId': incoming ? '$id-in' : '$id-out',
+          'senderSessionId': 'session-1',
+          'recipientSessionId': 'scout',
+          if (incoming)
+            'senderMessageId': '$id-out'
+          else
+            'recipientMessageId': '$id-in',
+          if (body || incoming)
+            'content': [
+              {'type': 'text', 'text': text},
+            ],
+        }, incoming ? 'scout' : null);
+      }
+    }
+
+    message('first', 'Check the router first');
+    for (var i = 0; i < 40; i++) {
+      add({
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': 'reply-$i',
+        'content': {'type': 'text', 'text': 'Router finding $i'},
+      }, 'scout');
+    }
+    message('second', 'Now check the guards', body: false);
+    for (var i = 0; i < 40; i++) {
+      add({
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': 'later-$i',
+        'content': {'type': 'text', 'text': 'Guard finding $i'},
+      }, 'scout');
+    }
+
+    final manager = FakeAcpSessionManager(
+      sessions: [fakeAcpSession(timeline: timeline.snapshot())],
+    );
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+
+    final rows = find.widgetWithText(ListTile, 'Main agent → Scout');
+    expect(rows, findsNWidgets(2));
+    Finder open(int row) => find.descendant(
+      of: rows.at(row),
+      matching: findTooltip('Show in Scout'),
+    );
+    Finder prompt(String text) => find.descendant(
+      of: find.byType(AcpUserPromptView),
+      matching: find.text(text, findRichText: true),
+    );
+
+    await tester.tap(open(0));
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpSubagentWindow), findsOneWidget);
+    expect(prompt('Check the router first').hitTestable(), findsOneWidget);
+    expect(find.text('Guard finding 39', findRichText: true), findsNothing);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // Without text of its own, the whole row opens the message.
+    await tester.tap(find.text('Main agent → Scout').at(1));
+    await tester.pumpAndSettle();
+    expect(prompt('Now check the guards').hitTestable(), findsOneWidget);
+    expect(find.text('Guard finding 39', findRichText: true), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -3307,6 +3392,80 @@ void main() {
       expect(find.text('Hand off to'), findsNothing);
     },
   );
+
+  testWidgets('a chat going back to an earlier message cannot be handed off', (
+    tester,
+  ) async {
+    final timeline = AcpTimelineBuilder();
+    for (final update in <Map<String, Object?>>[
+      {
+        'sessionUpdate': 'user_message',
+        'messageId': 'u1',
+        'content': [
+          {'type': 'text', 'text': 'Refactor the parser'},
+        ],
+      },
+      {
+        'sessionUpdate': 'cursor_update',
+        'cursorId': 'before:u1',
+        'anchor': {
+          'type': 'user_message',
+          'messageId': 'u1',
+          'position': 'before',
+        },
+        'capabilities': {'rewind': <String, Object?>{}},
+      },
+    ]) {
+      timeline.apply(AcpSessionUpdate.fromJson(update));
+    }
+    final rewind = Completer<AcpRewindResult>();
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          timeline: timeline.snapshot(),
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              currentValue: 'sonnet',
+              category: 'model',
+              options: [
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                AcpConfigValue(value: 'opus', name: 'Opus'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    )..onRewind = () => rewind.future;
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(
+      _wrap(manager, overrides: _handoffOverrides(manager, _handoffAgents)),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> expectHandoff(Matcher matcher) async {
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      expect(find.text('Opus'), findsOneWidget);
+      expect(find.text('Hand off to'), matcher);
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).first);
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Edit message'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
+    await tester.pumpAndSettle();
+    await _openComposer(tester);
+    await expectHandoff(findsNothing);
+
+    rewind.complete((error: null, mayHaveRemoved: false));
+    await tester.pumpAndSettle();
+    await expectHandoff(findsOneWidget);
+  });
 
   testWidgets('selector captions stay legible on every terminal theme', (
     tester,

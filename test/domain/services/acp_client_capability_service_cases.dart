@@ -247,6 +247,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
               'compaction': {},
               'promptSuggestions': {},
               'cursors': {},
+              'rewind': {},
               'configOptions': {'boolean': {}},
             },
             'auth': {'terminal': true},

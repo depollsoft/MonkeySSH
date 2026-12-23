@@ -283,6 +283,7 @@ class AcpMessageThread extends StatefulWidget {
     this.onStickyPromptVisibilityChanged,
     this.onLastVisibleEntryChanged,
     this.onOpenSubagent,
+    this.onOpenLinkedMessage,
     this.initialTargetAtTop = false,
     this.onTargetAtTopChanged,
     this.initialScrollAnchor,
@@ -369,6 +370,9 @@ class AcpMessageThread extends StatefulWidget {
 
   /// Opens the selected subagent's conversation window.
   final ValueChanged<AcpSubagentTranscriptEntry>? onOpenSubagent;
+
+  /// Opens a message between sessions where the other session has it.
+  final ValueChanged<AcpLinkedMessage>? onOpenLinkedMessage;
 
   /// Called when a tool-call file location is opened.
   final ValueChanged<AcpToolLocation>? onOpenLocation;
@@ -2785,10 +2789,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         return AcpUsageView(usage: entry.usage, trailing: usageTrailing);
       case AcpStatusEntry():
         final body = entry.body;
-        if (body == null) return AcpStatusEntryView(entry: entry);
-        final open = _expandedActivities.contains(entry.id);
+        final link = entry.linkedMessage;
+        final openLink = link == null || widget.onOpenLinkedMessage == null
+            ? null
+            : () => widget.onOpenLinkedMessage!(link);
+        if (body == null && openLink == null) {
+          return AcpStatusEntryView(entry: entry);
+        }
+        final open = body != null && _expandedActivities.contains(entry.id);
         return Semantics(
-          expanded: open,
+          expanded: body == null ? null : open,
           child: ListTile(
             contentPadding: const EdgeInsets.symmetric(
               horizontal: FluttyTheme.spacingSm,
@@ -2798,8 +2808,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
               entry.message,
               style: Theme.of(context).textTheme.labelLarge,
             ),
-            trailing: Icon(open ? Icons.expand_less : Icons.expand_more),
-            onTap: () => _toggleActivity(entry.id),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (openLink != null)
+                  IconButton(
+                    tooltip: 'Show in ${link!.sessionName}',
+                    onPressed: openLink,
+                    icon: const Icon(Icons.open_in_new, size: 18),
+                  ),
+                if (body != null)
+                  Icon(open ? Icons.expand_less : Icons.expand_more),
+              ],
+            ),
+            onTap: body == null ? openLink : () => _toggleActivity(entry.id),
           ),
         );
       case AcpModelChangeEntry():

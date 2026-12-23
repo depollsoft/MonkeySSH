@@ -155,6 +155,35 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
       expect(tool.resources.last.text, 'embedded notes');
     });
 
+    test('keeps only the inline bitmap icons of a link', () {
+      final link = _mapTool({
+        'content': [
+          {
+            'type': 'content',
+            'content': {
+              'type': 'resource_link',
+              'uri': 'https://example.com/issue/1',
+              'name': 'Issue 1',
+              'icons': [
+                {'src': 'https://example.com/icon.png'},
+                {'src': 'http://example.com/icon.png'},
+                {'src': 'file:///etc/icon.png'},
+                {'src': 'data:image/svg+xml;base64,PHN2Zy8+'},
+                {'src': 'data:image/png;base64,${'A' * 70000}'},
+                {'src': 'data:image/png;base64,ZGFyaw==', 'theme': 'dark'},
+                {'src': 'data:image/png;base64,YW55'},
+                'junk',
+              ],
+            },
+          },
+        ],
+      }).resources.single;
+      expect(link.icons, hasLength(2));
+      expect(link.iconFor(dark: true)!.uri, endsWith('ZGFyaw=='));
+      expect(link.iconFor(dark: false)!.uri, endsWith('YW55'));
+      expect(p.AcpResourceRef(uri: link.uri).iconFor(dark: true), isNull);
+    });
+
     test('hides content whose audience excludes the user', () {
       final tool = _mapTool({
         'content': [

@@ -171,6 +171,8 @@ class _FakeAcpServer implements AcpTransport {
 
   /// When set, session/prompt returns this remote error message.
   String? promptErrorMessage;
+  int promptErrorCode = -32000;
+  Object? promptErrorData;
 
   /// When set, a `session/load` pushes an agent message chunk with this text
   /// BEFORE replying, simulating synchronous history replay during the load.
@@ -470,7 +472,12 @@ class _FakeAcpServer implements AcpTransport {
         if (promptRequiresAuthentication && !authenticated) {
           _replyError(id, -32000, 'Authentication required');
         } else if (promptErrorMessage != null) {
-          _replyError(id, -32000, promptErrorMessage!);
+          _replyError(
+            id,
+            promptErrorCode,
+            promptErrorMessage!,
+            data: promptErrorData,
+          );
         } else if (holdPrompts) {
           _heldPromptIds.addLast(id);
           await promptWriteGate?.future;
@@ -4902,6 +4909,15 @@ void registerDomainServicesAcpSessionManagerTests() {
           ));
           server.promptErrorMessage = 'Rate limited — retrying';
           expect(await send(), isNull);
+
+          // The same words about a pool that is not the account's.
+          server
+            ..promptErrorMessage = 'You’ve hit your usage limit.'
+            ..promptErrorCode = -32003
+            ..promptErrorData = {'poolId': 'code_review'};
+          expect(await send(), isNull);
+          server.promptErrorData = {'poolId': 'codex'};
+          expect((await send())?.limit, AcpUsageLimit.account);
         },
       );
 
@@ -5608,6 +5624,53 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
         },
       );
+
+      test('ACP v2 says which usage limit ended a turn', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        void stop(String resetsAt) => server.pushV2State(
+          key.acpSessionId,
+          'idle',
+          stopReason: 'error',
+          error: {
+            'code': -32003,
+            'message': 'Quota exceeded',
+            'data': {'poolId': 'plan', 'resetsAt': resetsAt},
+          },
+        );
+        AcpSessionError? error() => local.state.byKeyValue(key.value)!.error;
+
+        final prompt = expectLater(
+          local.prompt(key, const [AcpTextContent('Hi')]),
+          throwsA(anything),
+        );
+        await _pump();
+        server
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushV2State(key.acpSessionId, 'running');
+        await _pump();
+        stop('2026-12-22T18:00:00Z');
+        await prompt;
+        await _pump();
+        expect(error()!.message, 'Usage limit reached.');
+        expect(error()!.limit!.resetsAt, DateTime.utc(2026, 12, 22, 18));
+
+        // A turn nobody here is waiting for, such as one that continued after
+        // background work.
+        server.pushV2State(key.acpSessionId, 'running');
+        await _pump();
+        stop('2026-12-23T18:00:00Z');
+        await _pump();
+        expect(error()!.limit!.resetsAt, DateTime.utc(2026, 12, 23, 18));
+      });
 
       test('ACP v2 agents without _meta.steering steer via concurrent session/prompt', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
@@ -12012,6 +12075,65 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         expect(transcript(key), ['the whole conversation']);
         expect(loads(), 2);
+      });
+
+      test('a load left behind brings no subagent back', () async {
+        isPro = true;
+        final server = _FakeAcpServer();
+        serve([server]);
+        final key = await startCopilot();
+        expect(await manager.forkSession(key), isA<AcpSessionLaunchStarted>());
+        const launch = {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'gone',
+          'state': {'state': 'running'},
+        };
+        say(server, key.acpSessionId, 'a', 'early');
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'cursor_update',
+            'cursorId': 'c1',
+            'anchor': {
+              'type': 'agent_message',
+              'messageId': 'a',
+              'position': 'after',
+            },
+            'capabilities': {'rewind': <String, Object?>{}},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'b',
+            'content': {'type': 'text', 'text': 'removed'},
+          })
+          ..pushUpdate(key.acpSessionId, launch)
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'session_rewound',
+            'cursorId': 'c1',
+          });
+        await _pump();
+        expect(transcript(key), ['early']);
+
+        final gate = Completer<void>();
+        server.loadResponseGate = gate.future;
+        reportOverflow(key);
+        await _waitUntil(() => server.loadRequests.isNotEmpty);
+        server.pushUpdate(key.acpSessionId, launch);
+        await _pump();
+        // The fork keeps the connection, and with it the load.
+        await manager.detachSession(key);
+
+        server
+          ..loadResponseGate = null
+          ..loadErrorMessage = 'no such session';
+        final reattaching = reattach(key);
+        await _pump();
+        say(server, 'gone', 'g', 'stray');
+        await _pump();
+        gate.complete();
+        expect(await reattaching, isA<AcpSessionLaunchStarted>());
+        await _pump();
+        expect(transcript(key), ['early']);
+        expect(manager.state.byKeyValue(key.value)!.childStates, isEmpty);
       });
 
       group('a load left behind that has no answer', () {

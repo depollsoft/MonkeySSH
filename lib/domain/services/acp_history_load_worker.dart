@@ -300,6 +300,10 @@ final class AcpHistoryAbsorber {
     var applies = _applies(update, scope);
     var applied = update;
     if (update case AcpActivityUpdate(kind: 'subagent_update', :final fields)) {
+      if (update.isOfRemovedSubagent) {
+        _pass(frame, out);
+        return true;
+      }
       // The transport takes out of a historical announcement what describes
       // the child now, before the controller sees it.
       final historicalChild = message['historicalChild'] == true;
@@ -395,7 +399,11 @@ final class AcpHistoryAbsorber {
     final scope = session == sessionId ? null : session;
     if (update case AcpActivityUpdate(kind: 'subagent_update', :final fields)) {
       final child = AcpJson.identifier(fields, 'sessionId');
-      if (child == null || childParents[child] != session) return null;
+      if (child == null ||
+          childParents[child] != session ||
+          update.isOfRemovedSubagent) {
+        return null;
+      }
     } else if (!_applies(update, scope)) {
       return null;
     }
@@ -447,7 +455,7 @@ final class AcpHistoryAbsorber {
         AcpTerminalUpdate() ||
         AcpTerminalOutputChunkUpdate() ||
         AcpActivityUpdate() => true,
-        AcpCursorUpdate() => scope == null,
+        AcpCursorUpdate() || AcpSessionRewoundUpdate() => scope == null,
         AcpPlanUpdate() => scope != null,
         _ => false,
       };

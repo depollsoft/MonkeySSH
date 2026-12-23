@@ -25,6 +25,7 @@ import '../models/acp_peer.dart';
 import '../models/acp_permission_policy.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
+import '../models/acp_quota.dart';
 import '../models/acp_recent_session.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_session_state.dart';
@@ -55,6 +56,7 @@ import 'acp_mcp_over_acp_bridge.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_model_provider_store.dart';
 import 'acp_provider_service.dart';
+import 'acp_quota_tracker.dart';
 import 'acp_recent_sessions_service.dart';
 import 'acp_session_page_cache.dart';
 import 'acp_telemetry.dart';
@@ -73,6 +75,14 @@ import 'user_engagement.dart';
 
 /// Completes a Continue handoff. Until called, queued input stays on hold.
 typedef AcpResumeDecision = Future<void> Function({required bool committed});
+
+/// What came of [AcpSessionManager.rewindSession]: a safe error, or null when
+/// the history was removed.
+///
+/// `mayHaveRemoved` also holds when a request got no answer, since the agent
+/// may still remove the history. Whoever asked in order to edit a message
+/// should then keep its text.
+typedef AcpRewindResult = ({AcpSessionError? error, bool mayHaveRemoved});
 
 /// Result of a request to start or reconnect a live ACP session.
 @immutable
@@ -2907,6 +2917,11 @@ class AcpSessionManager {
     );
   }
 
+  /// Asks [key]'s live agent for its account's usage limits through unstable
+  /// `quota/status`, which updates [AcpSessionState.quota]. Never throws.
+  Future<void> refreshQuota(AcpSessionKey key) =>
+      _controllerFor(key)?.refreshQuota() ?? Future.value();
+
   /// Retitles [key]'s session through unstable `session/set_title`, when the
   /// agent advertises `sessionCapabilities.title`.
   ///
@@ -3636,6 +3651,30 @@ class AcpSessionManager {
       return _Continue(pending);
     });
   }
+
+  /// Removes the history after [cursorId] from [key]'s session (unstable
+  /// `session/rewind`), so that an earlier message can be sent again edited.
+  ///
+  /// [cursorId] must be one the agent announced on [key] that currently
+  /// grants `rewind`; any other id fails without asking the agent, and so
+  /// does a session with a turn running or prompts waiting. The agent stops
+  /// background work and leaves files as they are. Prompts sent meanwhile
+  /// wait here until it is done. Returns a safe error instead of throwing.
+  Future<AcpRewindResult> rewindSession(AcpSessionKey key, String cursorId) {
+    final controller = _controllerFor(key);
+    if (controller == null) {
+      return Future.value((
+        error: _untrackedSessionError,
+        mayHaveRemoved: false,
+      ));
+    }
+    return controller.rewind(cursorId);
+  }
+
+  static const _staleRewindCursorError = AcpSessionError(
+    kind: AcpSessionErrorKind.protocol,
+    message: 'The agent can no longer go back to this message.',
+  );
 
   static const _staleForkCursorError = AcpSessionError(
     kind: AcpSessionErrorKind.protocol,
@@ -6241,6 +6280,12 @@ class _BridgeAttachment {
          session.client,
          transportStates: session.transportStates,
          diagnostics: diagnostics,
+       ),
+       quota = AcpQuotaTracker(
+         session.client,
+         transportStates: session.transportStates,
+         diagnostics: diagnostics,
+         clock: clock,
        ) {
     _backgroundWork = AcpBackgroundWorkTracker(
       clock: clock,
@@ -6271,6 +6316,9 @@ class _BridgeAttachment {
 
   /// The connection's sign-in state, shared by every session on it.
   final AcpAuthStatusTracker authStatus;
+
+  /// The usage limits of the connection's account, shared the same way.
+  final AcpQuotaTracker quota;
 
   late final AcpBackgroundWorkTracker _backgroundWork;
   final _backgroundWorkChanges = StreamController<void>.broadcast(sync: true);
@@ -6533,6 +6581,7 @@ class _BridgeAttachment {
     _backgroundWork.dispose();
     await _backgroundWorkChanges.close();
     await authStatus.close();
+    await quota.close();
     await _session.close();
   }
 
@@ -7817,6 +7866,15 @@ class _SessionController {
         AcpJson.object(fields['_meta'])?['monkeyssh'],
       )?['permissionPolicy'] ==
       'ask';
+
+  /// Subagents launched by history that a rewind removed. One can still be
+  /// running. Its requests are shown, since it waits for the answer, but
+  /// nothing else brings it back unless a load does.
+  final _rewoundChildren = <String>{};
+
+  /// Those of [_rewoundChildren] that the history load under way lists. They
+  /// are back once its history is adopted, and stay removed if it is not.
+  Set<String>? _childrenBackInLoad;
   final _childLabels = <String, AcpChildLabel>{};
   Map<String, AcpChildLabel>? _loadingChildLabels;
   Map<String, ({bool needsTitle, bool needsDescription})>?
@@ -7988,6 +8046,9 @@ class _SessionController {
   // Notifications that were history when they arrived: bridge replay or a
   // session/load in flight. They get no live time.
   final _historicalNotifications = Expando<bool>('historical ACP update');
+  // Those of them that arrived during a session/load. What a bridge replays
+  // otherwise did happen in this conversation, while the app was not there.
+  final _loadNotifications = Expando<bool>('ACP update during a load');
   Future<void>? _sessionUpdatePumpFuture;
   var _sessionUpdatesEnqueued = 0;
   var _sessionUpdatesApplied = 0;
@@ -8092,6 +8153,7 @@ class _SessionController {
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
   StreamSubscription<AcpAuthStatus>? _authStatusSub;
+  StreamSubscription<AcpQuotaSnapshot?>? _quotaSub;
   int? _authRequiredQuerySequence;
   int? _authRequiredUpdateCount;
   final LinkedHashMap<String, McpUiModelContext> _mcpUiModelContexts =
@@ -9935,6 +9997,7 @@ class _SessionController {
         fields: {'durationMs': elapsed.elapsedMilliseconds},
       );
       unawaited(attachment.authStatus.refresh());
+      unawaited(attachment.quota.refresh());
       return null;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -10090,6 +10153,7 @@ class _SessionController {
       await attachment.client.logout();
       _diagnostics.info('acp.session', 'logout_complete');
       unawaited(attachment.authStatus.refresh());
+      unawaited(attachment.quota.refresh());
       return null;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -10150,6 +10214,101 @@ class _SessionController {
       return _mapClientError(error);
     }
   }
+
+  var _rewinding = false;
+
+  /// The cursor of the last `session_rewound` applied since the rewind in
+  /// progress was asked for.
+  String? _rewoundCursorId;
+
+  /// Sends `session/rewind`. The agent reports what it removed with a
+  /// `session_rewound` update before it answers.
+  Future<AcpRewindResult> rewind(String cursorId) async {
+    AcpRewindResult refused(AcpSessionError error) =>
+        (error: error, mayHaveRemoved: false);
+    if (_disposed ||
+        !_holdsAttachment ||
+        isHeldElsewhere ||
+        _state.status != AcpConnectionStatus.ready) {
+      return refused(
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.transport,
+          message: 'The agent is not connected.',
+          retryable: true,
+        ),
+      );
+    }
+    if (_rewinding ||
+        _isPromptOpen ||
+        _promptQueue.isNotEmpty ||
+        _backgroundWork.state.agentTurn) {
+      return refused(
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.unknown,
+          message: 'Wait for the agent to finish, then try again.',
+          retryable: true,
+        ),
+      );
+    }
+    final cursor = _timelineBuilder.snapshot().cursors[cursorId];
+    if (cursor == null || !cursor.canRewind) {
+      return refused(AcpSessionManager._staleRewindCursorError);
+    }
+    // A prompt sent while the agent rewinds would be shown among the messages
+    // being removed.
+    _rewinding = true;
+    _rewoundCursorId = null;
+    final held = _manager._holdDispatch([_key]);
+    try {
+      await attachment.client.rewindSession(
+        sessionId: _key.acpSessionId,
+        cursorId: cursorId,
+        timeout: _rewindTimeout,
+      );
+      if (!_disposed) _applyReceivedSessionUpdates();
+      _diagnostics.info('acp.session', 'rewound');
+      return (error: null, mayHaveRemoved: true);
+    } on Object catch (error) {
+      if (!_disposed) _applyReceivedSessionUpdates();
+      final rewound = _rewoundCursorId == cursorId;
+      _diagnostics.warning(
+        'acp.session',
+        'rewind_failed',
+        fields: {
+          'errorType': error.runtimeType,
+          if (error is AcpRemoteException) 'errorCode': error.code,
+          'rewound': rewound,
+        },
+      );
+      // The history is gone, so for the user this went as asked. If the
+      // connection dropped since, the session's status says so.
+      if (rewound) return (error: null, mayHaveRemoved: true);
+      if (error is! AcpRemoteException) {
+        // Without an answer, the agent may still have done it or do it yet.
+        return (error: _mapClientError(error), mayHaveRemoved: true);
+      }
+      if (error.code != -32602) return refused(_mapClientError(error));
+      // The agent no longer accepts the cursor: stop offering it.
+      if (!_disposed) {
+        _timelineBuilder.apply(
+          AcpCursorUpdate(
+            cursorId: cursorId,
+            hasCapabilities: true,
+            canFork: _timelineBuilder.snapshot().cursors.canFork(cursorId),
+          ),
+        );
+        _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
+      }
+      return refused(AcpSessionManager._staleRewindCursorError);
+    } finally {
+      _rewinding = false;
+      _manager._releaseDispatch(held);
+    }
+  }
+
+  /// How long a rewind may take. Agents stop running subagents and wait for
+  /// their old process to exit first, for 10 seconds each.
+  static const _rewindTimeout = Duration(seconds: 60);
 
   /// Tells the user which of the [sent] picks the new session did not take,
   /// by comparing them with its setup [result].
@@ -10216,6 +10375,24 @@ class _SessionController {
       );
     }
     return null;
+  }
+
+  /// Asks the agent for its account's usage limits, when it can tell.
+  Future<void> refreshQuota() async {
+    if (_disposed || !_holdsAttachment || isHeldElsewhere) return;
+    await attachment.quota.refresh();
+  }
+
+  /// Follows the attachment's usage limits, starting from what it knows.
+  void _subscribeQuota() {
+    unawaited(_quotaSub?.cancel());
+    void apply(AcpQuotaSnapshot? quota) {
+      if (_disposed || quota == _state.quota) return;
+      _update((s) => s.copyWith(quota: quota, clearQuota: quota == null));
+    }
+
+    _quotaSub = attachment.quota.changes.listen(apply);
+    apply(attachment.quota.current);
   }
 
   /// Follows the attachment's sign-in state, starting from what it knows.
@@ -10789,6 +10966,7 @@ class _SessionController {
       );
       loadingTimeline = ownTimeline;
       _loadingTimelineBuilder = ownTimeline;
+      _childrenBackInLoad = {};
       _reseedActiveModelFromRemote = true;
       _loadingChildLabels = <String, AcpChildLabel>{};
       _deferredLoadLabelFields =
@@ -10849,6 +11027,12 @@ class _SessionController {
             }
             loadingTimeline = timeline;
             _loadingTimelineBuilder = timeline;
+            if (_rewoundChildren.isNotEmpty) {
+              // Not announced here, and what they send next is live.
+              _childrenBackInLoad?.addAll(
+                _childrenInTimeline(timeline).intersection(_rewoundChildren),
+              );
+            }
             if (absorbedCount > 0) _rootOutputRevision++;
           },
         );
@@ -11041,6 +11225,10 @@ class _SessionController {
               for (final prompt in _promptQueue) prompt.localMessageId,
             },
           );
+        if (_rewoundChildren.isNotEmpty) {
+          _rewoundChildren.removeAll(_childrenBackInLoad ?? const {});
+        }
+        _childrenBackInLoad = null;
       } else if (!revoked && replayed != null) {
         // Only the local answers survive a discarded replay. An adopted
         // replay already has them in order among the provider's messages.
@@ -11048,6 +11236,7 @@ class _SessionController {
       }
       replayedTail.clear();
       _loadingTimelineBuilder = null;
+      _discardChildrenBackInLoad();
       _loadingChildLabels = null;
       _deferredLoadLabelFields = null;
       // An abandoned load let go of the publication when it was abandoned.
@@ -11065,6 +11254,17 @@ class _SessionController {
     if (_state.warning?.kind == AcpSessionErrorKind.historyUnavailable) {
       _update((state) => state.copyWith(clearWarning: true));
     }
+  }
+
+  /// Takes the subagents that a discarded load listed for removed again.
+  /// What they sent since its answer was taken for live state.
+  void _discardChildrenBackInLoad() {
+    final back = _childrenBackInLoad;
+    _childrenBackInLoad = null;
+    if (back == null || back.isEmpty) return;
+    final gone = _withDescendants(back);
+    _rememberRewoundChildren(gone);
+    _state = _withoutChildren(_state, gone);
   }
 
   /// The loaded conversation holds what the bridge no longer had.
@@ -11151,6 +11351,7 @@ class _SessionController {
     _transportSub = attachment.transportStates.listen(_onTransportState);
     _transportErrorSub = attachment.transportErrors.listen(_onTransportError);
     _subscribeAuthStatus();
+    _subscribeQuota();
     if (attachment.isTransportConnected) {
       _queueTransportConnected = true;
       _hadTransportConnect = true;
@@ -11669,6 +11870,7 @@ class _SessionController {
     if (notification.update case AcpActivityUpdate(
       kind: 'subagent_update',
       :final fields,
+      :final isOfRemovedSubagent,
     )) {
       final child = AcpJson.identifier(fields, 'sessionId');
       if (child == null) return;
@@ -11681,6 +11883,21 @@ class _SessionController {
         return;
       }
       final historical = _isActivelyLoadingSession;
+      if (isOfRemovedSubagent) {
+        _rememberRewoundChildren({child});
+        _childrenBackInLoad?.remove(child);
+      } else if (historical) {
+        if (_rewoundChildren.contains(child)) _childrenBackInLoad?.add(child);
+      } else if (_isRewoundChild(notification.sessionId)) {
+        _rememberRewoundChildren({child});
+      }
+      if (_isRewoundChild(child)) {
+        final reported = AcpJson.objectField(fields, 'state');
+        if (!notification.isReplay && reported?['state'] == 'idle') {
+          _settleIdleChildRequests(child, reported, receivedRequests);
+        }
+        return;
+      }
       if (fields.containsKey('title') || fields.containsKey('description')) {
         if (historical) {
           final target = _loadingChildLabels;
@@ -11736,15 +11953,8 @@ class _SessionController {
         }
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
-        if (state == 'idle' && child.startsWith(kAcpCopilotTaskSessionPrefix)) {
-          attachment.capabilityService?.clearTrackedToolCalls(child);
-        }
-        if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
-          attachment.client.cancelBufferedSessionRequests(
-            child,
-            through: receivedRequests ?? attachment.client.receivedRequestCount,
-          );
-          unawaited(attachment.capabilityService?.cancelSessionRequests(child));
+        if (state == 'idle') {
+          _settleIdleChildRequests(child, reported, receivedRequests);
         }
         final idleUsage = state == 'idle'
             ? AcpTokenUsage.tryFromJson(reported?['usage'])
@@ -11822,7 +12032,9 @@ class _SessionController {
       }
     }
     if (notification.update case final AcpToolCallUpdate update
-        when !notification.isReplay && !_isActivelyLoadingSession) {
+        when !notification.isReplay &&
+            !_isActivelyLoadingSession &&
+            !_isRewoundChild(notification.sessionId)) {
       _recordLiveTool(notification.sessionId, update);
     }
     if (notification.sessionId == _key.acpSessionId &&
@@ -12110,6 +12322,69 @@ class _SessionController {
     target[child] = label;
   }
 
+  /// Withdraws what a subagent still asked once it stopped.
+  void _settleIdleChildRequests(
+    String child,
+    AcpJsonMap? reported,
+    int? receivedRequests,
+  ) {
+    if (child.startsWith(kAcpCopilotTaskSessionPrefix)) {
+      attachment.capabilityService?.clearTrackedToolCalls(child);
+    }
+    if (reported?['stopReason'] == 'cancelled') {
+      attachment.client.cancelBufferedSessionRequests(
+        child,
+        through: receivedRequests ?? attachment.client.receivedRequestCount,
+      );
+      unawaited(attachment.capabilityService?.cancelSessionRequests(child));
+    }
+  }
+
+  /// Whether a rewind removed [sessionId], a subagent's session, and no load
+  /// brought it back.
+  bool _isRewoundChild(String sessionId) =>
+      _rewoundChildren.contains(sessionId) &&
+      !(_childrenBackInLoad?.contains(sessionId) ?? false);
+
+  static AcpSessionState _withoutChildren(
+    AcpSessionState state,
+    Set<String> children,
+  ) => children.isEmpty
+      ? state
+      : state.copyWith(
+          childStates: Map.of(state.childStates)
+            ..removeWhere((id, _) => children.contains(id)),
+          childUsages: Map.of(state.childUsages)
+            ..removeWhere((id, _) => children.contains(id)),
+          liveTools: Map.of(state.liveTools)
+            ..removeWhere((_, tool) => children.contains(tool.sessionId)),
+        );
+
+  void _rememberRewoundChildren(Set<String> children) {
+    _rewoundChildren.addAll(children);
+    while (_rewoundChildren.length > 256) {
+      _rewoundChildren.remove(_rewoundChildren.first);
+    }
+  }
+
+  static Set<String> _childrenInTimeline(AcpTimelineBuilder timeline) => {
+    for (final entry in timeline.snapshot().entries)
+      if (entry is AcpActivityRecord && entry.kind == 'child') entry.id,
+  };
+
+  /// [children] and every subagent below them.
+  Set<String> _withDescendants(Set<String> children) {
+    final all = {...children};
+    if (all.isEmpty) return all;
+    for (var grew = true; grew;) {
+      grew = false;
+      for (final MapEntry(key: child, value: parent) in _childParents.entries) {
+        if (all.contains(parent) && all.add(child)) grew = true;
+      }
+    }
+    return all;
+  }
+
   static bool _isChildWorking(String status) =>
       status == 'running' || status == 'requires_action';
 
@@ -12180,9 +12455,10 @@ class _SessionController {
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
     // Judged on arrival: publication may be held for other reasons, such as
     // reattaching to a running turn, while its new output is still live.
-    if (notification.isReplay ||
-        _loadingTimelineBuilder != null ||
-        _isActivelyLoadingSession) {
+    if (_loadingTimelineBuilder != null || _isActivelyLoadingSession) {
+      _loadNotifications[notification] = true;
+      _historicalNotifications[notification] = true;
+    } else if (notification.isReplay) {
       _historicalNotifications[notification] = true;
     }
     if (_isRootOutputNotification(notification)) {
@@ -12480,6 +12756,23 @@ class _SessionController {
     bool toTimeline = true,
   }) {
     final update = notification.update;
+    // Sent before the rewind that removed the subagent was applied.
+    if (_isRewoundChild(notification.sessionId)) return;
+    final rewinds =
+        update is AcpSessionRewoundUpdate &&
+        notification.sessionId == _key.acpSessionId &&
+        _loadNotifications[notification] != true;
+    // Asked before the timeline drops the cursor along with the history. A
+    // timeline that a load is about to replace says nothing.
+    final rewoundOutOfSight =
+        rewinds &&
+        toTimeline &&
+        !_timelineBuilder.isEmpty &&
+        !_timelineBuilder.canPlaceCursor(update.cursorId);
+    if (rewinds) _rewoundCursorId = update.cursorId;
+    final childrenBefore = rewinds
+        ? _childrenInTimeline(_timelineBuilder)
+        : const <String>{};
     if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
       // anything else written here, so the list stays short.
@@ -12493,7 +12786,8 @@ class _SessionController {
                 AcpTerminalUpdate() ||
                 AcpTerminalOutputChunkUpdate() ||
                 AcpActivityUpdate() ||
-                AcpCursorUpdate() => true,
+                AcpCursorUpdate() ||
+                AcpSessionRewoundUpdate() => true,
                 AcpPlanUpdate() => notification.sessionId != _key.acpSessionId,
                 _ => false,
               }) {
@@ -12504,6 +12798,12 @@ class _SessionController {
         _loadingTimelineBuilder ?? _timelineBuilder,
       );
     }
+    final rewoundChildren = childrenBefore.isEmpty
+        ? childrenBefore
+        : _withDescendants(
+            childrenBefore.difference(_childrenInTimeline(_timelineBuilder)),
+          );
+    if (rewoundChildren.isNotEmpty) _rememberRewoundChildren(rewoundChildren);
     if (!notification.isReplay && !_isActivelyLoadingSession) {
       final isChild = notification.sessionId != _key.acpSessionId;
       final safeProviderId = isAcpAppDefinedProviderId(_key.providerId)
@@ -12679,6 +12979,18 @@ class _SessionController {
                   : suggestions.sublist(0, _maxPromptSuggestions),
             );
           case AcpPromptSuggestionsUpdate():
+          // The timeline removes the history. Suggestions were for it.
+          case AcpSessionRewoundUpdate() when rewinds:
+            next = _withoutChildren(next, rewoundChildren).copyWith(
+              promptSuggestions: const <AcpPromptSuggestion>[],
+              notices: rewoundOutOfSight
+                  ? _enqueueNotice(next.notices, _rewoundOutOfSightNotice)
+                  : null,
+            );
+            if (rewoundOutOfSight) {
+              _diagnostics.warning('acp.session', 'rewind_not_placed');
+            }
+          case AcpSessionRewoundUpdate():
           // Cursors are tracked by the timeline, which owns their anchors.
           case AcpCursorUpdate():
           case AcpContentChunkUpdate():
@@ -12725,6 +13037,16 @@ class _SessionController {
       fromRemoteBaseline: remoteModelUpdate,
     );
   }
+
+  /// Shown when the agent rewound to a point this device cannot find, so the
+  /// chat still shows messages the agent no longer has.
+  static const _rewoundOutOfSightNotice = AcpNoticeUpdate(
+    title: 'Earlier messages were removed',
+    description:
+        'The agent went back to an earlier point in this chat. Reopen the '
+        'chat to see where it continues from.',
+    severity: 'warning',
+  );
 
   static const _maxNotices = 5;
   static const _maxPromptSuggestions = 8;
@@ -16945,6 +17267,7 @@ class _SessionController {
       _deferredLoadLabelFields = null;
       _historyLoadLateWrites = null;
       _onLoadReplayActivity = null;
+      _discardChildrenBackInLoad();
       _finishHistoryReplayPublication();
     }
     _pendingSessionUpdates.clear();
@@ -16956,6 +17279,8 @@ class _SessionController {
     await _transportErrorSub?.cancel();
     await _authStatusSub?.cancel();
     _authStatusSub = null;
+    await _quotaSub?.cancel();
+    _quotaSub = null;
     _updatesSub = null;
     _extensionNotificationsSub = null;
     _mcpUiToolEventsSub = null;
@@ -17052,7 +17377,11 @@ class _SessionController {
       // All readiness transitions resume held input, including app-restart
       // loads, authentication, and automatic SSH recovery. Defer until the
       // caller finishes binding subscriptions and publishing the session.
-      scheduleMicrotask(() => unawaited(_drainPromptQueue()));
+      scheduleMicrotask(() {
+        unawaited(_drainPromptQueue());
+        // Not sooner: an agent may read its limits through a session.
+        unawaited(refreshQuota());
+      });
     }
   }
 
@@ -17062,7 +17391,9 @@ class _SessionController {
         error is! AcpRemoteException) {
       return mapped;
     }
-    final limit = classifyAcpUsageLimit(error.message, error.data);
+    final said = classifyAcpUsageLimit(error.message, error.data);
+    final reached = mapped.limit;
+    final limit = reached == null ? said : reached.resolveKind(said);
     if (limit == null) return mapped;
     // Capture the failed turn before a pre-admission rejection restores
     // the prior transcript model. Do not offer for a different selection.
@@ -17086,6 +17417,16 @@ class _SessionController {
       message: mapped.message,
       retryable: mapped.retryable,
       resetTarget: target,
+      limit: mapped.limit,
+    );
+  }
+
+  AcpSessionError _mapQuotaExceeded(AcpRemoteException error) {
+    final reached = AcpReachedLimit.fromErrorData(error.data, _state.quota);
+    return AcpSessionError(
+      kind: AcpSessionErrorKind.protocol,
+      message: _quotaExceededMessage(error, reached),
+      limit: reached,
     );
   }
 
@@ -17126,6 +17467,9 @@ class _SessionController {
       message: 'Rate limit reached. Please wait a moment and try again.',
       retryable: true,
     ),
+    final AcpRemoteException remote
+        when remote.code == acpQuotaExceededErrorCode =>
+      _mapQuotaExceeded(remote),
     final AcpRemoteException remote => AcpSessionError(
       kind: AcpSessionErrorKind.protocol,
       message: _safeAcpRemoteError(remote),
@@ -17243,6 +17587,29 @@ String? _acpRemoteErrorDetail(Object? data) {
   if (raw == null) return null;
   final compact = _compactAcpErrorText(raw);
   return compact.isEmpty ? null : compact;
+}
+
+/// The agent's own words for a [reached] usage limit, which a code in front
+/// would not explain any better.
+String _quotaExceededMessage(
+  AcpRemoteException error,
+  AcpReachedLimit reached,
+) {
+  final message = _compactAcpErrorText(error.message);
+  final words = message.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+  if (words.isEmpty ||
+      words == 'quota exceeded' ||
+      _genericJsonRpcErrorMessages.contains(words)) {
+    final label = reached.label;
+    if (label == null) return 'Usage limit reached.';
+    return label.toLowerCase().contains('limit')
+        ? '$label reached.'
+        : '$label: limit reached.';
+  }
+  const maxChars = 240;
+  return message.length <= maxChars
+      ? message
+      : '${message.substring(0, maxChars - 1)}…';
 }
 
 String _safeAcpRemoteError(AcpRemoteException error) {

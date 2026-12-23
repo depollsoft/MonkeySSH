@@ -31,7 +31,7 @@ const (
 // initialize payload (AcpClientCapabilityService.unattendedCapabilities and
 // AcpClient.initializeParams) so an agent started through MonkeyMux MCP
 // negotiates the same protocol version and passive capabilities (steering,
-// subagent transcripts, prompt suggestions, cursors, elicitation, terminal
+// subagent transcripts, prompt suggestions, cursors, rewind, elicitation, terminal
 // auth, and boolean config options) that an attaching app expects. File and
 // terminal client capabilities stay off because no client is attached yet.
 func orchestratorAcpInitializeParams(protocolVersion int) map[string]any {
@@ -58,6 +58,7 @@ func orchestratorAcpInitializeParams(protocolVersion int) map[string]any {
 			"compaction":        map[string]any{},
 			"promptSuggestions": map[string]any{},
 			"cursors":           map[string]any{},
+			"rewind":            map[string]any{},
 			"configOptions": map[string]any{
 				"boolean": map[string]any{},
 			},
@@ -84,6 +85,7 @@ func orchestratorAcpInitializeParams(protocolVersion int) map[string]any {
 				"compaction":        map[string]any{},
 				"promptSuggestions": map[string]any{},
 				"cursors":           map[string]any{},
+				"rewind":            map[string]any{},
 			},
 			"auth": map[string]any{"terminal": map[string]any{}},
 			"elicitation": map[string]any{

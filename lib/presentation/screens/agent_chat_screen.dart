@@ -114,6 +114,7 @@ import '../widgets/acp_new_session_sheet.dart';
 import '../widgets/acp_ongoing_activity_bar.dart';
 import '../widgets/acp_permission_surface.dart';
 import '../widgets/acp_prompt_suggestions_bar.dart';
+import '../widgets/acp_quota_sheet.dart';
 import '../widgets/acp_rename_session_dialog.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
@@ -509,6 +510,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _lastEntries;
   domain.AcpTimeline? _forkPointsTimeline;
   Map<String, List<AcpForkPoint>> _forkPoints = const {};
+  domain.AcpTimeline? _rewindCursorsTimeline;
+  Map<String, String> _rewindCursors = const {};
+  var _rewinding = false;
   int? _lastVisibleEntryIndex;
   String? _lastVisibleRowId;
   bool _stickyPromptVisible = false;
@@ -517,6 +521,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   bool _hostedActivityChipSyncScheduled = false;
   ModalBottomSheetRoute<void>? _ongoingActivitySheetRoute;
   bool _restartingSession = false;
+
+  /// Whether this chat is being replaced, restarted or taken back. Each holds
+  /// the composer's sending until it is done, so only one may run at a time.
+  bool get _sessionChanging =>
+      _handingOffTo != null ||
+      _resumingSessionTitle != null ||
+      _restartingSession ||
+      _rewinding;
   String? _installedAgentVersion;
   String? _dismissedOutdatedOfferKey;
   StreamSubscription<({int connectionId, Map<String, String?> versions})>?
@@ -1848,9 +1860,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       setMode: (value) => manager.setMode(_key, value),
       setPermissionPolicy: (policy) =>
           manager.setPermissionPolicy(_key, policy),
-      switchAgents: _handingOffTo == null && _resumingSessionTitle == null
-          ? _switchAgents
-          : const <AcpHandoffAgent>[],
+      switchAgents: _sessionChanging
+          ? const <AcpHandoffAgent>[]
+          : _switchAgents,
       switchAgent: _handOffTo,
       sendPrompt: (text) async {
         final result = await manager.prompt(_key, [AcpTextContent(text)]);
@@ -2306,6 +2318,29 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   void _openSubagentFromThread(ui.AcpSubagentTranscriptEntry agent) =>
       _openSubagent(agent, focus: _search.focus);
+
+  /// Opens the other end of a message between sessions, at that message.
+  void _openLinkedMessage(ui.AcpLinkedMessage link) {
+    final session = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(_key.value);
+    if (session == null) return;
+    final agent = acpSessionSubagents(
+      session,
+      _timelineMapperCache.map(session),
+    ).where((agent) => agent.launchToolCallId == link.groupId).firstOrNull;
+    if (agent == null) return;
+    _openSubagent(
+      agent,
+      focus: AcpThreadSearchFocus(
+        entryIndex: 0,
+        childKey: link.entryId,
+        entryId: link.entryId,
+        serial: 0,
+      ),
+    );
+  }
 
   void _handleTargetAtTopChanged(bool value) {
     _targetAtTop = value;
@@ -3010,9 +3045,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     !hasVisiblePendingCard &&
                                     !hasTerminalDisconnect &&
                                     session.remoteWriter == null &&
-                                    _resumingSessionTitle == null &&
-                                    _handingOffTo == null &&
-                                    !_restartingSession)
+                                    !_sessionChanging)
                               Padding(
                                 padding: EdgeInsets.fromLTRB(
                                   gutter + FluttyTheme.spacingSm,
@@ -3675,6 +3708,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 onCopyCode: _copyCode,
                 onOpenLocation: _openLocation,
                 onOpenSubagent: _openSubagentFromThread,
+                onOpenLinkedMessage: _openLinkedMessage,
                 initialTargetAtTop: _targetAtTop,
                 onTargetAtTopChanged: _handleTargetAtTopChanged,
                 initialScrollAnchor: _scrollAnchor,
@@ -3698,6 +3732,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                   forkPoints: _forkPointsOf(session),
                   onCopy: _copyToClipboard,
                   onFork: _handleForkAtPoint,
+                  rewindCursors: _rewindCursorsOf(session),
+                  onEdit: (edit) => unawaited(_editSentMessage(edit)),
                 ),
               ),
             ),
@@ -3838,6 +3874,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 onStickyPromptTap: () => setFollowing(false),
                 searchFocus: windowFocus,
                 onOpenSubagent: _openSubagent,
+                onOpenLinkedMessage: _openLinkedMessage,
                 imageResolver: _resolveChatImage,
                 onTapImage: _openImageViewer,
                 onTapLink: subagentTapLink,
@@ -4836,6 +4873,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Widget _buildOverflowMenu(AcpSessionState session) {
     final sessionCaps = session.capabilities.session;
     final account = acpSignedInSummary(session.authStatus);
+    // An agent that knows no limits for this account reports no pools.
+    final quota = (session.quota?.pools.isNotEmpty ?? false)
+        ? session.quota
+        : null;
     final canRefreshAuth =
         session.isLive &&
         (session.capabilities.auth.status || _sessionNeedsSignIn(session));
@@ -4967,7 +5008,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               ),
             ),
           ],
-          if (account != null || canRefreshAuth || canSignOut)
+          if (account != null || quota != null || canRefreshAuth || canSignOut)
             const PopupMenuDivider(),
           if (account != null)
             PopupMenuItem(
@@ -4986,6 +5027,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
+              ),
+            ),
+          if (quota != null)
+            const PopupMenuItem(
+              value: _ChatAction.usageLimits,
+              child: ListTile(
+                leading: Icon(Icons.data_usage_rounded),
+                title: Text('Usage limits'),
               ),
             ),
           if (canRefreshAuth)
@@ -5181,6 +5230,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 ? () => unawaited(_signOut(session))
                 : null,
           );
+        case _ChatAction.usageLimits:
+          await showAcpQuotaSheet(
+            context,
+            sessionKey: _key,
+            providerLabel: session.providerLabel,
+          );
         case _ChatAction.modelProviders:
           await showAcpModelProvidersSheet(
             context,
@@ -5285,6 +5340,95 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       _forkPoints = acpForkPoints(session.timeline);
     }
     return _forkPoints;
+  }
+
+  /// Which sent messages can be edited: those with a cursor before them that
+  /// grants `rewind`, while this device can send and nothing is running or
+  /// waiting.
+  Map<String, String> _rewindCursorsOf(AcpSessionState session) {
+    if (_sessionChanging ||
+        !session.attached ||
+        session.status != AcpConnectionStatus.ready ||
+        session.promptStatus != AcpPromptStatus.idle ||
+        session.backgroundWork.agentTurn ||
+        session.timeline.queuedPrompts.isNotEmpty) {
+      return const {};
+    }
+    if (!identical(_rewindCursorsTimeline, session.timeline)) {
+      _rewindCursorsTimeline = session.timeline;
+      _rewindCursors = acpRewindCursors(session.timeline);
+    }
+    return _rewindCursors;
+  }
+
+  /// Takes the chat back to before a sent message and puts its text in the
+  /// composer, once the user agrees to lose what came after it.
+  Future<void> _editSentMessage(AcpEditAction edit) async {
+    if (_sessionChanging ||
+        !_composer.isEditable ||
+        _composer.sendingPaused ||
+        _composer.isEditingQueuedPrompt) {
+      return;
+    }
+    final key = _key;
+    final composer = _composer;
+    final manager = ref.read(acpSessionManagerProvider);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      requestFocus: terminalOverlayRouteRequestFocus(context),
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Edit this message?'),
+        content: Text(
+          'This removes the message and everything after it from the chat, '
+          'and stops background work. Files the agent changed stay changed.'
+          '${edit.attachments > 0 ? '\n\nOnly the text comes back. Add the '
+                    'attachments again if you still need them.' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Edit message'),
+          ),
+        ],
+      ),
+    );
+    if (!(confirmed ?? false) ||
+        !mounted ||
+        _key != key ||
+        _sessionChanging ||
+        composer.sendingPaused) {
+      return;
+    }
+    setState(() => _rewinding = true);
+    composer.sendingPaused = true;
+    final AcpRewindResult result;
+    try {
+      result = await manager.rewindSession(key, edit.cursorId);
+    } finally {
+      composer.sendingPaused = false;
+      if (mounted) setState(() => _rewinding = false);
+    }
+    if (result.error case final error? when mounted) _showSnack(error.message);
+    if (!result.mayHaveRemoved || edit.text.isEmpty) return;
+    final restored =
+        mounted &&
+        _key == key &&
+        composer.restoreDraft(
+          AcpComposerDraftSnapshot(text: edit.text, caret: edit.text.length),
+        );
+    if (restored) {
+      widget.composerFocusController?.showKeyboard();
+    } else {
+      // The message is gone from the chat. Whichever chat shows this session
+      // next puts its text in the composer.
+      manager.restoreReturnedPrompts(key, [
+        [AcpTextContent(edit.text)],
+      ]);
+    }
   }
 
   Future<void> _forkAt(AcpForkPoint point) async {
@@ -5455,9 +5599,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Future<void> _handOffTo(AcpHandoffAgent agent) async {
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
-    if (!_switchAgents.contains(agent) ||
-        session == null ||
-        _handingOffTo != null) {
+    if (!_switchAgents.contains(agent) || session == null || _sessionChanging) {
       return;
     }
     if (session.promptStatus != AcpPromptStatus.idle ||
@@ -5698,7 +5840,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// Restarts the live agent process and resumes the current ACP session so it
   /// picks up the currently installed version on the host.
   Future<void> _restartSession() async {
-    if (_restartingSession || _resumingSessionTitle != null) return;
+    if (_sessionChanging) return;
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
     if (session == null) return;
@@ -5842,7 +5984,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// Lets the user pick one of this agent's stored sessions and loads it
   /// into this chat, keeping the same agent process and window.
   Future<void> _resumeStoredSession() async {
-    if (_resumingSessionTitle != null) return;
+    if (_sessionChanging) return;
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
     if (session == null) return;
@@ -5887,7 +6029,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       onUnarchiveSession: pickerConfig.onUnarchiveSession,
       canArchiveSession: pickerConfig.canArchiveSession,
     );
-    if (!mounted || selected == null) return;
+    if (!mounted || selected == null || _sessionChanging) return;
     await _loadStoredSession(selected);
   }
 
@@ -7453,5 +7595,6 @@ enum _ChatAction {
   workingTreeChanges,
   tasks,
   account,
+  usageLimits,
   modelProviders,
 }

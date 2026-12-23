@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'acp_inline_image.dart';
 
 /// Formats a byte [size] into a short human-readable string.
 String formatResourceSize(int size) {
@@ -93,6 +94,34 @@ class AcpResourceChip extends StatelessWidget {
     return Icons.insert_drive_file_outlined;
   }
 
+  Widget _buildIcon(ThemeData theme) {
+    const size = 18.0;
+    final fallback = Icon(
+      _icon,
+      size: size,
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final image = resource.iconFor(dark: theme.brightness == Brightness.dark);
+    if (image == null) return fallback;
+    // The chip already names the resource.
+    return ExcludeSemantics(
+      child: SizedBox.square(
+        dimension: size,
+        child: Center(
+          child: AcpInlineImage(
+            image: image,
+            maxWidth: size,
+            maxHeight: size,
+            // Sharp on the densest phone screens.
+            defaultDecodeDimension: 72,
+            showFrame: false,
+            placeholder: fallback,
+          ),
+        ),
+      ),
+    );
+  }
+
   String? get _metadata {
     final parts = <String>[];
     final mime = resource.mimeType;
@@ -125,7 +154,7 @@ class AcpResourceChip extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(_icon, size: 18, color: scheme.onSurfaceVariant),
+          _buildIcon(theme),
           const SizedBox(width: FluttyTheme.spacingSm),
           Flexible(
             child: Column(

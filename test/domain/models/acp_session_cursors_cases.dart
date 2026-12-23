@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_cursors.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
@@ -31,6 +32,41 @@ final class _Omitted {
 }
 
 const _fork = <String, Object?>{'fork': <String, Object?>{}};
+
+const _rewind = <String, Object?>{'rewind': <String, Object?>{}};
+
+void _wire(
+  AcpTimelineBuilder builder,
+  Map<String, Object?> update, {
+  String? child,
+}) => builder.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
+
+Map<String, Object?> _text(String kind, String id, String text) => {
+  'sessionUpdate': kind,
+  'messageId': id,
+  'content': {'type': 'text', 'text': text},
+};
+
+Map<String, Object?> _tool(String id) => {
+  'sessionUpdate': 'tool_call',
+  'toolCallId': id,
+  'title': id,
+};
+
+const _rewound = {'sessionUpdate': 'session_rewound', 'cursorId': 'c'};
+
+/// The entries left, by message text, tool id or activity kind and id.
+List<String> _left(AcpTimelineBuilder builder) => [
+  for (final entry in builder.snapshot().entries)
+    switch (entry) {
+      AcpMessageEntry(:final content) =>
+        (content.single as AcpTextContent).text,
+      AcpToolCallEntry(:final title) => title ?? '',
+      AcpActivityRecord(:final kind, :final id) => '$kind:$id',
+      AcpModelChangeEntry() => 'model',
+      AcpQuestionResponseEntry() => 'answer',
+    },
+];
 
 /// Registers session cursor and suggestion model tests.
 void registerDomainModelsAcpSessionCursorsTests() {
@@ -159,6 +195,153 @@ void registerDomainModelsAcpSessionCursorsTests() {
         ..apply(_update('c1', capabilities: _fork));
       expect(live.snapshot().cursors.canFork('c1'), isTrue);
       expect(AcpTimelineBuilder().snapshot().cursors.isEmpty, isTrue);
+    });
+  });
+
+  group('AcpTimelineBuilder rewind', () {
+    late AcpTimelineBuilder builder;
+
+    void cursor(
+      String type,
+      String id,
+      String position, {
+      String cursorId = 'c',
+    }) => builder.apply(
+      _update(
+        cursorId,
+        anchorType: type,
+        anchorId: id,
+        position: position,
+        capabilities: _rewind,
+      ),
+    );
+
+    setUp(() {
+      builder = AcpTimelineBuilder();
+      _wire(builder, _text('user_message_chunk', 'u1', 'first'));
+      _wire(builder, _text('agent_message_chunk', 'a1', 'one'));
+      _wire(builder, _text('user_message_chunk', 'u2', 'second'));
+      _wire(builder, _tool('t2'));
+      _wire(builder, _text('agent_message_chunk', 'a2', 'two'));
+    });
+
+    test('removes the message and everything after it', () {
+      cursor('user_message', 'u2', 'before');
+      _wire(builder, _rewound);
+      expect(_left(builder), ['first', 'one']);
+      expect(builder.snapshot().cursors.isEmpty, isTrue);
+
+      // The agent's next reply does not run on from the one that is left.
+      _wire(builder, _text('user_message_chunk', 'u3', 'second, edited'));
+      _wire(builder, _text('agent_message_chunk', 'a3', 'three'));
+      expect(_left(builder), ['first', 'one', 'second, edited', 'three']);
+    });
+
+    test('keeps the entry a cursor sits after', () {
+      cursor('agent_message', 'a1', 'after');
+      _wire(builder, _rewound);
+      expect(_left(builder), ['first', 'one']);
+    });
+
+    test('keeps a subagent that the entry a cursor sits after started', () {
+      cursor('agent_message', 'a2', 'after');
+      for (final id in ['early', 'late']) {
+        _wire(builder, {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': id,
+          'title': id,
+        });
+        if (id == 'early') {
+          _wire(builder, _text('user_message_chunk', 'u3', 'third'));
+        }
+      }
+      _wire(builder, _rewound);
+      expect(_left(builder).sublist(4), ['two', 'child:early']);
+    });
+
+    test('drops only the cursors anchored to what it removed', () {
+      cursor('user_message', 'u2', 'before');
+      cursor('agent_message', 'a1', 'after', cursorId: 'kept');
+      cursor('agent_message', 'a2', 'after', cursorId: 'gone');
+      cursor('user_message', 'elsewhere', 'before', cursorId: 'unplaced');
+      _wire(builder, _rewound);
+      expect(
+        [for (final c in builder.snapshot().cursors.values) c.cursorId],
+        ['kept', 'unplaced'],
+      );
+    });
+
+    test('changes nothing for a cursor it cannot place', () {
+      cursor('user_message', 'elsewhere', 'before');
+      expect(builder.canPlaceCursor('c'), isFalse);
+      expect(builder.canPlaceCursor('unknown'), isFalse);
+      final before = _left(builder);
+      expect(builder.apply(AcpSessionUpdate.fromJson(_rewound)), isNull);
+      expect(_left(builder), before);
+      expect(
+        builder.apply(
+          AcpSessionUpdate.fromJson(_rewound),
+          childSessionId: 'child',
+        ),
+        isNull,
+      );
+    });
+
+    test('keeps the plan and the output of a subagent that stays', () {
+      builder = AcpTimelineBuilder();
+      _wire(builder, _text('user_message_chunk', 'u1', 'first'));
+      _wire(builder, {
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'early',
+        'title': 'Explore',
+      });
+      _wire(builder, _text('user_message_chunk', 'u2', 'second'));
+      _wire(builder, {
+        'sessionUpdate': 'plan_update',
+        'plan': {'type': 'markdown', 'planId': 'p', 'content': 'Plan'},
+      });
+      _wire(
+        builder,
+        _text('agent_message_chunk', 'e1', 'early output'),
+        child: 'early',
+      );
+      _wire(builder, {
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'late',
+        'title': 'Fix',
+      });
+      _wire(
+        builder,
+        _text('agent_message_chunk', 'l1', 'late output'),
+        child: 'late',
+      );
+      cursor('user_message', 'u2', 'before');
+      _wire(builder, _rewound);
+      expect(_left(builder), [
+        'first',
+        'child:early',
+        'plan:p',
+        'early output',
+      ]);
+    });
+
+    test('keeps prompts that wait in the queue', () {
+      builder.appendLocalUserPrompt([
+        const AcpTextContent('later'),
+      ], queued: true);
+      cursor('user_message', 'u2', 'before');
+      _wire(builder, _rewound);
+      expect(builder.snapshot().queuedPrompts, hasLength(1));
+    });
+
+    test('grants rewind apart from fork', () {
+      cursor('user_message', 'u2', 'before');
+      final cursors = builder.snapshot().cursors;
+      expect(cursors.canRewind('c'), isTrue);
+      expect(cursors.canFork('c'), isFalse);
+      builder.apply(_update('c', capabilities: _fork));
+      expect(builder.snapshot().cursors.canRewind('c'), isFalse);
+      expect(builder.snapshot().cursors.canFork('c'), isTrue);
     });
   });
 

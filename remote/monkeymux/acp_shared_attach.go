@@ -644,10 +644,9 @@ func (b *acpBridge) observeSharedInput(client *acpBridgeClient, envelope acpEnve
 	if len(envelope.Method) > 0 {
 		if envelope.method == acpPromptMethod || envelope.method == acpSteeringMethod {
 			b.makePrimary(client)
-			// Counted as in flight before the others hear of it. A device
-			// told of the prompt may ask at once whether its turn runs, and
-			// must not be told the session is idle.
-			b.reserveInFlight(acpRequestKey(envelope.ID), acpSessionID(envelope.Params))
+			// admitPrompt counted it as in flight before the others hear of
+			// it. A device told of the prompt may ask at once whether its
+			// turn runs, and must not be told the session is idle.
 			// Before the prompt reaches the provider, so no reply to it can
 			// reach the other devices first.
 			session := b.publishPeerPrompt(client, envelope)
@@ -730,6 +729,10 @@ func (b *acpBridge) publishPeerPrompt(client *acpBridgeClient, envelope acpEnvel
 func (b *acpBridge) reserveInFlight(key string, session string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.reserveInFlightLocked(key, session)
+}
+
+func (b *acpBridge) reserveInFlightLocked(key string, session string) {
 	b.inFlightTurns[key] = struct{}{}
 	if session == "" {
 		return

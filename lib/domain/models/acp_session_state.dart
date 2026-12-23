@@ -7,6 +7,7 @@ import 'acp_elicitation.dart';
 import 'acp_handoff.dart';
 import 'acp_permission_policy.dart';
 import 'acp_protocol.dart';
+import 'acp_quota.dart';
 import 'acp_session_keys.dart';
 import 'acp_timeline.dart';
 import 'acp_updates.dart';
@@ -149,10 +150,14 @@ final class AcpSessionError {
     required this.message,
     this.retryable = false,
     this.resetTarget,
+    this.limit,
   });
 
   /// Provider and quota identified by a failed prompt, when applicable.
   final AcpResetTarget? resetTarget;
+
+  /// The usage limit that stopped a prompt, when the agent reported one.
+  final AcpReachedLimit? limit;
 
   /// Stable error category.
   final AcpSessionErrorKind kind;
@@ -170,10 +175,11 @@ final class AcpSessionError {
           kind == other.kind &&
           message == other.message &&
           retryable == other.retryable &&
-          resetTarget == other.resetTarget;
+          resetTarget == other.resetTarget &&
+          limit == other.limit;
 
   @override
-  int get hashCode => Object.hash(kind, message, retryable, resetTarget);
+  int get hashCode => Object.hash(kind, message, retryable, resetTarget, limit);
 
   @override
   String toString() => 'AcpSessionError(${kind.name})';
@@ -410,6 +416,7 @@ final class AcpSessionState {
     List<AcpAuthMethod> authMethods = const <AcpAuthMethod>[],
     this.pendingAuthentication = false,
     this.authStatus,
+    this.quota,
     this.modeState,
     this.modelState,
     this.activeModel,
@@ -541,6 +548,10 @@ final class AcpSessionState {
   /// The agent's latest sign-in state (unstable `auth/status`), when it
   /// reports one. Accounts are user data: display them, never log them.
   final AcpAuthStatus? authStatus;
+
+  /// The account's usage limits (unstable `quota/status`), or null while the
+  /// agent reports none. Account data: display it, never log it.
+  final AcpQuotaSnapshot? quota;
 
   /// Latest legacy mode state, if reported.
   final AcpSessionModeState? modeState;
@@ -776,6 +787,8 @@ final class AcpSessionState {
     List<AcpAuthMethod>? authMethods,
     bool? pendingAuthentication,
     AcpAuthStatus? authStatus,
+    AcpQuotaSnapshot? quota,
+    bool clearQuota = false,
     AcpSessionModeState? modeState,
     AcpModelState? modelState,
     AcpActiveModel? activeModel,
@@ -841,6 +854,7 @@ final class AcpSessionState {
     authMethods: authMethods ?? this.authMethods,
     pendingAuthentication: pendingAuthentication ?? this.pendingAuthentication,
     authStatus: authStatus ?? this.authStatus,
+    quota: clearQuota ? null : quota ?? this.quota,
     modeState: modeState ?? this.modeState,
     modelState: modelState ?? this.modelState,
     activeModel: clearActiveModel ? null : (activeModel ?? this.activeModel),
@@ -919,6 +933,7 @@ final class AcpSessionState {
           initialization == other.initialization &&
           pendingAuthentication == other.pendingAuthentication &&
           authStatus == other.authStatus &&
+          quota == other.quota &&
           modeState == other.modeState &&
           modelState == other.modelState &&
           activeModel == other.activeModel &&
@@ -1033,6 +1048,7 @@ final class AcpSessionState {
       const ListEquality<AcpNoticeUpdate>().hash(notices),
       detachReason,
       authStatus,
+      quota,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
       const MapEquality<String, AcpTokenUsage>().hash(childUsages),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),

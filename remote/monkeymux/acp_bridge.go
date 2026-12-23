@@ -332,12 +332,18 @@ type acpBridge struct {
 	nextSequence         uint64
 	childAssociations    []acpChildAssociation
 	childIndex           map[string]int
-	rootChildCounts      map[string]int // only roots established by client session setup
-	provisionalChildren  int
-	replay               []acpReplayEvent
-	replayBytes          int
-	pendingReplayEvents  int
-	pendingReplayBytes   int
+	// rewoundChildren holds the children a rewind removed, whose late updates
+	// must not bring them back. rewoundHeard counts what they still send.
+	rewoundChildren map[string]acpRewoundChild
+	rewoundHeard    uint64
+	// rewindRequests holds each session/rewind the agent has not answered.
+	rewindRequests      map[string]acpRewindRequest
+	rootChildCounts     map[string]int // only roots established by client session setup
+	provisionalChildren int
+	replay              []acpReplayEvent
+	replayBytes         int
+	pendingReplayEvents int
+	pendingReplayBytes  int
 	// pendingReplayMaxBytes overrides acpPendingReplayMaxBytes when positive (used by tests).
 	pendingReplayMaxBytes int
 	// ackedReplayKeepBytes overrides acpAckedReplayKeepBytes when positive (used by tests).
@@ -392,6 +398,7 @@ type acpBridge struct {
 	inFlightTurns          map[string]struct{}
 	inFlightSessions       map[string]string // request ID to the session it names
 	inFlightPromptSessions map[string]string // session/prompt request ID to session ID
+	inFlightSteers         map[string]string // _session/steering request ID to session ID
 	inFlightAuthRequests   map[string]struct{}
 	privateResponseClients map[string]string
 	subagents              map[string]acpSubagentActivity
@@ -1680,6 +1687,8 @@ func (b *acpBridge) waitForProvider() {
 	b.inFlightTurns = map[string]struct{}{}
 	b.inFlightSessions = nil
 	b.inFlightPromptSessions = nil
+	b.inFlightSteers = nil
+	b.rewindRequests = nil
 	b.announcedSteers = nil
 	b.inFlightAuthRequests = map[string]struct{}{}
 	b.privateResponseClients = map[string]string{}
@@ -1793,8 +1802,15 @@ const acpMaxChildrenPerRoot = 256
 type acpChildAssociation struct {
 	root             string
 	discoveredInLoad string
-	Parent           string `json:"sessionId"`
-	Update           struct {
+	// announcedAt is the serial the next transcript entry had when the child
+	// was announced, which places it in its parent's conversation. A load
+	// that replays the announcement leaves the new place in replayedAt until
+	// it succeeds.
+	announcedAt uint64
+	replayedAt  uint64
+	replayedIn  string
+	Parent      string `json:"sessionId"`
+	Update      struct {
 		Kind         string          `json:"sessionUpdate"`
 		Child        string          `json:"sessionId"`
 		Cwd          json.RawMessage `json:"cwd,omitempty"`
@@ -1996,6 +2012,9 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 		"terminal_update", "terminal_output_chunk",
 		"plan", "plan_update", "plan_removed", "compaction_update", "compaction_summary_chunk",
 		"session_message", "session_message_chunk":
+		return nil, association.Update.Kind, association.Parent
+	case "cursor_update", "session_rewound":
+		// Not kept: they say what a rewind removes from the transcript.
 		return nil, association.Update.Kind, association.Parent
 	case "available_commands_update", "current_mode_update", "current_model_update",
 		"config_option_update", "session_info_update", "usage_update":
@@ -2287,6 +2306,8 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		}
 		if child.discoveredInLoad == "" {
 			known.discoveredInLoad = ""
+		} else if known.replayedIn != child.discoveredInLoad {
+			known.replayedIn, known.replayedAt = child.discoveredInLoad, b.transcript.serial
 		}
 		if child.Update.Cwd != nil {
 			known.Update.Cwd = child.Update.Cwd
@@ -2321,6 +2342,23 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		}
 		return true
 	}
+	parentRewound := b.heardFromRewoundChildLocked(child.Parent)
+	if b.heardFromRewoundChildLocked(child.Update.Child) || parentRewound {
+		if child.discoveredInLoad == "" {
+			// A subagent of a removed one goes with it.
+			parent := b.rewoundChildren[child.Parent]
+			b.rememberRewoundChildLocked(child.Update.Child, child.Parent, parent.root)
+			return false
+		}
+		// The agent's own history still has it.
+		delete(b.rewoundChildren, child.Update.Child)
+		if load := b.transcript.loads[child.discoveredInLoad]; load != nil {
+			if load.returned == nil {
+				load.returned = make(map[string]bool)
+			}
+			load.returned[child.Update.Child] = true
+		}
+	}
 	root := child.Parent
 	if index, ok := b.childIndex[child.Parent]; ok {
 		root = b.childAssociations[index].root
@@ -2341,6 +2379,7 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		b.provisionalChildren++
 	}
 	child.root = root
+	child.announcedAt = b.transcript.serial
 	if b.childIndex == nil {
 		b.childIndex = make(map[string]int)
 	}
@@ -2456,18 +2495,24 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		b.mu.Unlock()
 		return "", false, errAcpSessionStartBusy
 	}
+	if clientID != "" && isAcpReplayingLoadRequest(envelope.method, envelope.Params) &&
+		b.treeRewindingLocked(acpSessionID(envelope.Params)) {
+		b.mu.Unlock()
+		return "", false, errAcpLoadDuringRewind
+	}
+	if envelope.method == acpRewindMethod {
+		if err := b.admitRewindLocked(id, acpSessionID(envelope.Params)); err != nil {
+			b.mu.Unlock()
+			return "", false, err
+		}
+	}
 	b.inFlightTurns[id] = struct{}{}
 	if session := acpSessionID(envelope.Params); session != "" {
 		if b.inFlightSessions == nil {
 			b.inFlightSessions = make(map[string]string)
 		}
 		b.inFlightSessions[id] = session
-		if envelope.method == acpPromptMethod {
-			if b.inFlightPromptSessions == nil {
-				b.inFlightPromptSessions = make(map[string]string)
-			}
-			b.inFlightPromptSessions[id] = session
-		}
+		b.notePromptInFlightLocked(envelope.method, id, session)
 	}
 	if isAcpAuthMethod(envelope.method) {
 		if b.inFlightAuthRequests == nil {
@@ -2557,6 +2602,8 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.inFlightTurns, id)
 	delete(b.inFlightSessions, id)
 	delete(b.inFlightPromptSessions, id)
+	delete(b.inFlightSteers, id)
+	delete(b.rewindRequests, id)
 	delete(b.announcedSteers, id)
 	delete(b.inFlightAuthRequests, id)
 	delete(b.privateResponseClients, id)
@@ -3112,6 +3159,12 @@ func (b *acpBridge) publishRouted(
 		}
 	}
 	retainedChild := b.retainChildLocked(child)
+	if child != nil && !retainedChild {
+		if _, removed := b.rewoundChildren[child.Update.Child]; removed {
+			data = markAcpChildRemoved(data)
+			messageBytes = len(data) + acpReplayEventOverheadBytes
+		}
+	}
 	if pendingID != "" &&
 		(b.pendingReplayEvents >= acpPendingReplayMaxEvents ||
 			b.pendingReplayBytes+messageBytes > b.maxPendingReplayBytes()) {
@@ -3154,8 +3207,8 @@ func (b *acpBridge) publishRouted(
 		// A subagent asks in its parent's chat, which is the chat a client
 		// shows and the one a notification is about.
 		if request, waits := b.push.attention[pendingID]; waits {
-			if index, child := b.childIndex[acpSessionID(envelope.Params)]; child && b.childAssociations[index].root != "" {
-				request.sessionRef = acpPushSessionIDRef(b.childAssociations[index].root)
+			if session := acpSessionID(envelope.Params); b.childSessionLocked(session) {
+				request.sessionRef = acpPushSessionIDRef(b.rootSessionIDLocked(session))
 				b.push.attention[pendingID] = request
 			}
 		}
@@ -3221,6 +3274,8 @@ func (b *acpBridge) publishRouted(
 		delete(b.inFlightTurns, providerResponseID)
 		delete(b.inFlightSessions, providerResponseID)
 		delete(b.inFlightPromptSessions, providerResponseID)
+		delete(b.inFlightSteers, providerResponseID)
+		delete(b.rewindRequests, providerResponseID)
 		b.settleAnnouncedSteerLocked(providerResponseID, envelope)
 		b.settleConfigOptionRequestLocked(providerResponseID, envelope)
 		delete(b.inFlightAuthRequests, providerResponseID)
@@ -3367,7 +3422,7 @@ func (b *acpBridge) publishRouted(
 	}
 	b.appendReplayLocked(message, pendingID, route)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
-		if _, isChild := b.childIndex[stateUpdate.SessionID]; !isChild {
+		if !b.childSessionLocked(stateUpdate.SessionID) {
 			b.push.observeStateUpdateLocked(
 				stateUpdate.SessionID,
 				stateUpdate.State,
@@ -3385,7 +3440,7 @@ func (b *acpBridge) publishRouted(
 	if transcriptKind != "" {
 		if (transcriptKind == "user_message" || transcriptKind == "user_message_chunk") &&
 			!b.childInLoadLocked(transcriptSession) {
-			if _, isChild := b.childIndex[transcriptSession]; !isChild {
+			if !b.childSessionLocked(transcriptSession) {
 				if messageID := parseAcpUserMessageID(envelope.Params); messageID != "" {
 					b.push.observeUserMessageLocked(transcriptSession, messageID, message.Sequence)
 				}
@@ -4111,6 +4166,10 @@ func (b *acpBridge) handleAttach(
 				continue
 			case acpClaimForward:
 			}
+			if err := b.admitPrompt(envelope); err != nil {
+				b.refuseClientRequest(client, envelope.ID, err)
+				continue
+			}
 			broadcastAnswer := b.observeSharedInput(client, envelope)
 			if err := b.forwardInputFromClient(clientID, message.Data, envelope); err != nil {
 				b.withdrawPeerPrompt(client, envelope)
@@ -4174,16 +4233,17 @@ func (b *acpBridge) forwardInputFromClient(
 	providerData := data
 	var rollbackMcpServers func()
 	requestID, trackedRequest, admissionErr := b.trackClientRequestFromClient(clientID, envelope)
+	for giveUp := time.Now().Add(acpRewindLoadWait); errors.Is(admissionErr, errAcpLoadDuringRewind) &&
+		time.Now().Before(giveUp); {
+		time.Sleep(acpHostIdlePoll)
+		requestID, trackedRequest, admissionErr = b.trackClientRequestFromClient(clientID, envelope)
+	}
 	if admissionErr != nil {
 		b.mu.Lock()
 		client := b.clients[clientID]
 		b.mu.Unlock()
 		if client != nil {
-			refusal, _ := json.Marshal(map[string]any{
-				"jsonrpc": "2.0", "id": envelope.ID,
-				"error": map[string]any{"code": -32603, "message": admissionErr.Error()},
-			})
-			b.publishNotice(refusal, acpEventRoute{only: client.identity()})
+			b.refuseClientRequest(client, envelope.ID, admissionErr)
 		}
 		return nil
 	}
@@ -4226,6 +4286,15 @@ func (b *acpBridge) forwardInputFromClient(
 		}
 	}
 	return nil
+}
+
+// refuseClientRequest answers a request the provider was never sent.
+func (b *acpBridge) refuseClientRequest(client *acpBridgeClient, id json.RawMessage, reason error) {
+	refusal, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": id,
+		"error": map[string]any{"code": -32603, "message": reason.Error()},
+	})
+	b.publishNotice(refusal, acpEventRoute{only: client.identity()})
 }
 
 func parseAcpCancelRequestID(raw json.RawMessage) string {
@@ -4697,6 +4766,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	now := b.clock()
 	// A held turn also ends when its last working child goes quiet.
 	b.settleHeldTurnsLocked(now)
+	b.releaseStaleRewindsLocked()
 	info := acpBridgeInfo{
 		ID:              b.id,
 		ProviderID:      b.providerID,
@@ -4737,6 +4807,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.releaseStaleRewindsLocked()
 	return len(b.clients) == 0 && len(b.pendingRequests) == 0 &&
 		len(b.inFlightTurns) == 0 && len(b.push.activeTurns) == 0 && b.activeSubagentCountLocked(now) == 0 &&
 		now.Sub(b.lastActivity) >= acpIdleTimeout
@@ -4765,6 +4836,7 @@ func (b *acpBridge) hasKnownSessionLocked(sessionID string) bool {
 
 func (b *acpBridge) busyReasonLocked(now time.Time) string {
 	b.settleHeldTurnsLocked(now)
+	b.releaseStaleRewindsLocked()
 	if len(b.inFlightTurns) > 0 || len(b.push.activeTurns) > 0 {
 		return "native ACP chat is still responding"
 	}

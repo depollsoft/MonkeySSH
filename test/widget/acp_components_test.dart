@@ -1851,6 +1851,46 @@ void main() {}
     });
 
     group('AcpResourceChip', () {
+      testWidgets('draws the icon the agent sent, or its own when that is '
+          'broken', (tester) async {
+        Widget chip(String data) => wrap(
+          AcpResourceChip(
+            resource: AcpResourceRef(
+              uri: 'https://example.com/issue/1',
+              name: 'Issue 1',
+              icons: [
+                (
+                  image: AcpImageContent(uri: 'data:image/png;base64,$data'),
+                  dark: null,
+                ),
+              ],
+            ),
+          ),
+        );
+        Future<void> settle() async {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 100)),
+          );
+          await tester.pump();
+        }
+
+        await tester.pumpWidget(chip('bm90IGFuIGltYWdl'));
+        await settle();
+        expect(find.byIcon(Icons.link_rounded), findsOneWidget);
+        expect(find.byType(Image), findsNothing);
+
+        await tester.pumpWidget(
+          chip(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9Q'
+            'DwADhgGAWjR9awAAAABJRU5ErkJggg==',
+          ),
+        );
+        await settle();
+        expect(find.byType(Image), findsOneWidget);
+        expect(find.byIcon(Icons.link_rounded), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+
       testWidgets('shows name, metadata and fires open/copy callbacks', (
         tester,
       ) async {
