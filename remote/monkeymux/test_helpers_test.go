@@ -13,10 +13,11 @@ import (
 	"time"
 )
 
-// testHangGuard bounds a wait for something that must happen. A test that
-// passes never waits this long, so it is generous: on a loaded CI runner a
-// goroutine can go without the CPU for more than a second.
-const testHangGuard = 10 * time.Second
+// testHangGuard bounds a wait for something the test itself set off. It is
+// generous, because on a loaded CI runner a goroutine can go without the CPU
+// for more than a second. Do not use it to show that something is not held
+// up: a product timeout such as socketTimeout would end the hold within it.
+const testHangGuard = 5 * time.Second
 
 type recordingConn struct {
 	mu  sync.Mutex
@@ -301,7 +302,7 @@ func attachTestClient(
 		_ = peer.Close()
 		select {
 		case <-done:
-		case <-time.After(testHangGuard):
+		case <-time.After(time.Second):
 			t.Error("attach did not stop")
 		}
 	})
@@ -385,7 +386,7 @@ func assertTestDeadline(t *testing.T, deadlines <-chan time.Time, cleared bool) 
 		if deadline.IsZero() != cleared || (!cleared && !deadline.After(time.Now())) {
 			t.Fatalf("deadline = %v, want cleared=%t or a future deadline", deadline, cleared)
 		}
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatalf("deadline was not set, want cleared=%t", cleared)
 	}
 }

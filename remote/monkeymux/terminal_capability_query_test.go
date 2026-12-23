@@ -363,7 +363,7 @@ func TestLocallyAnsweredQueryDoesNotWaitForBlockedInput(t *testing.T) {
 	}()
 	select {
 	case <-outputDone:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		close(pty.release)
 		t.Fatal("the output reader waited for a blocked paste to answer a query")
 	}

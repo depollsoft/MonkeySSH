@@ -368,7 +368,7 @@ func TestStopAcpBridgeIfUnattachedSparesABridgeWithAClient(t *testing.T) {
 	}
 	select {
 	case <-bridge.done:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("the bridge did not stop")
 	}
 	// With no client, the bridge counts as stopped from the moment it is
@@ -1536,7 +1536,7 @@ func TestAcpAttachPrimesMaximumPinnedReplay(t *testing.T) {
 	defer finishPrimedTestAttach(t, peer, release, attachDone)
 	select {
 	case <-primed:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("attach blocked while priming pinned replay")
 	}
 
@@ -1677,7 +1677,7 @@ func TestAcpProviderExitWaitsForFinalOutputDrain(t *testing.T) {
 	}()
 	select {
 	case <-bridge.providerDone:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("provider process did not exit")
 	}
 
@@ -1697,7 +1697,7 @@ func TestAcpProviderExitWaitsForFinalOutputDrain(t *testing.T) {
 	close(bridge.providerOutputDone)
 	select {
 	case <-waitDone:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("provider exit was not published after stdout drained")
 	}
 
@@ -1969,7 +1969,7 @@ func finishPrimedTestAttach(
 	_ = peer.Close()
 	select {
 	case <-attachDone:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Error("primed attach did not stop")
 	}
 }
@@ -1997,7 +1997,7 @@ func TestAcpDetachedIdleClientStopsWriter(t *testing.T) {
 
 	select {
 	case <-writerDone:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("idle detached client left its writer goroutine running")
 	}
 }
@@ -2025,7 +2025,7 @@ func TestAcpProviderReapGateBlocksWaitUntilGroupCleanup(t *testing.T) {
 	bridge.stopProviderProcess()
 	select {
 	case <-bridge.providerDone:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("provider was not reaped after group cleanup opened the gate")
 	}
 }
@@ -2152,7 +2152,7 @@ func TestAcpProviderForceWaitsForProcessGroupExit(t *testing.T) {
 	}()
 	select {
 	case <-forced:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("force-stop was not requested")
 	}
 	select {
@@ -2162,7 +2162,7 @@ func TestAcpProviderForceWaitsForProcessGroupExit(t *testing.T) {
 	}
 	select {
 	case <-stopDone:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("provider stop did not finish after the process group exited")
 	}
 	_ = cmd.Wait()
@@ -2249,7 +2249,7 @@ func TestAcpBridgeStartConnectListStatusAndStop(t *testing.T) {
 	}
 	select {
 	case <-bridge.done:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("bridge did not stop")
 	}
 }
@@ -2593,7 +2593,7 @@ func startTestAcpBridge(t *testing.T, command string) (*acpBridge, func()) {
 					if err != nil {
 						t.Errorf("ACP serve: %v", err)
 					}
-				case <-time.After(testHangGuard):
+				case <-time.After(time.Second):
 					t.Error("ACP server did not stop")
 				}
 			}
@@ -2626,7 +2626,7 @@ func TestAcpWaitRejectsInvalidStatusFrame(t *testing.T) {
 				go func() {
 					defer close(done)
 					defer server.Close()
-					_ = server.SetDeadline(time.Now().Add(testHangGuard))
+					_ = server.SetDeadline(time.Now().Add(time.Second))
 					request, err := readAcpWireFrame(bufio.NewReader(server))
 					if err != nil || request.Command != "status" {
 						t.Errorf("request = %+v, error = %v, want status only", request, err)

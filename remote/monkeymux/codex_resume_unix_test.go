@@ -49,7 +49,7 @@ func TestCodexSessionGateWaitsForHeldFile(t *testing.T) {
 			}
 			select {
 			case <-done:
-			case <-time.After(testHangGuard):
+			case <-time.After(time.Second):
 				t.Fatal("gate did not notice released lock")
 			}
 		})

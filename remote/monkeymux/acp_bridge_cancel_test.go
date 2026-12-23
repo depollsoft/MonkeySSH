@@ -352,7 +352,7 @@ func TestParseAcpProviderOutputRecognizesOnlyCancelNotifications(t *testing.T) {
 	}
 }
 
-// readTestAcpFrame reads the next bridge frame, failing after a second. It
+// readTestAcpFrame reads the next bridge frame, failing if none comes. It
 // lives in this untagged file because the Windows build vets these tests too.
 func readTestAcpFrame(
 	t *testing.T,
@@ -398,7 +398,7 @@ func TestAcpCancellationFloodWithoutReadsFailsProvider(t *testing.T) {
 		if err == nil {
 			t.Fatal("write to a failed provider succeeded")
 		}
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("write to a failed provider blocked")
 	}
 }

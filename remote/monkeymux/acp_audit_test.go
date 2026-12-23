@@ -71,7 +71,7 @@ func auditAcpAttach(t *testing.T, bridge *acpBridge) (net.Conn, *bufio.Reader, *
 		peer.Close()
 		select {
 		case <-done:
-		case <-time.After(testHangGuard):
+		case <-time.After(time.Second):
 			t.Error("attach did not exit")
 		}
 	})
@@ -211,7 +211,7 @@ func TestAcpAuditStopInterruptsBlockedProviderWrite(t *testing.T) {
 	go func() { bridge.stop(); close(stopDone) }()
 	select {
 	case <-stopDone:
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		peer.Close() // Release the original implementation before failing.
 		<-stopDone
 		t.Error("stop waited for a provider that never reads stdin")
@@ -221,7 +221,7 @@ func TestAcpAuditStopInterruptsBlockedProviderWrite(t *testing.T) {
 		if err == nil {
 			t.Error("blocked write succeeded after stop")
 		}
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Error("provider write did not unblock")
 	}
 }
@@ -276,7 +276,7 @@ func TestAcpAuditIncompleteHandshakeExpires(t *testing.T) {
 			}
 			select {
 			case <-done:
-			case <-time.After(testHangGuard):
+			case <-time.After(time.Second):
 				t.Fatal("incomplete handshake retained its connection")
 			}
 		})

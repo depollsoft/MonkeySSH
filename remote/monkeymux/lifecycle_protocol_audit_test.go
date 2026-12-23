@@ -25,7 +25,7 @@ func auditMuxConnection(t *testing.T, server *muxServer) (net.Conn, *deadlineRec
 		_ = peer.Close()
 		select {
 		case <-done:
-		case <-time.After(testHangGuard):
+		case <-time.After(time.Second):
 			t.Error("connection handler did not exit")
 		}
 	})
@@ -109,7 +109,7 @@ func TestMuxHelloPreservesBufferedControlRequest(t *testing.T) {
 	}
 	assertTestDeadline(t, conn.readDeadlines, false)
 	assertTestDeadline(t, conn.readDeadlines, true)
-	_ = peer.SetDeadline(time.Now().Add(testHangGuard))
+	_ = peer.SetDeadline(time.Now().Add(time.Second))
 	if _, err := io.WriteString(peer, "{\"type\":\"ping\",\"id\":\"after-handshake\"}\n"); err != nil {
 		t.Fatalf("handshake deadline was not cleared: %v", err)
 	}

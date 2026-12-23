@@ -369,7 +369,7 @@ func TestAmbiguousPasteStartFlushesAsOrdinaryInput(t *testing.T) {
 		if !bytes.Equal(data, []byte{0x1b}) {
 			t.Fatalf("flushed input = %q, want ESC", data)
 		}
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for ambiguous ESC flush")
 	}
 	select {
@@ -377,7 +377,7 @@ func TestAmbiguousPasteStartFlushesAsOrdinaryInput(t *testing.T) {
 		if sequence != 42 {
 			t.Fatalf("focus sequence = %d, want 42", sequence)
 		}
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for focus claim")
 	}
 }
@@ -399,7 +399,7 @@ func TestLateSplitPasteStartAfterTimeoutStaysOrdinary(t *testing.T) {
 		if !bytes.Equal(data, []byte{0x1b}) {
 			t.Fatalf("flushed prefix = %q, want ESC", data)
 		}
-	case <-time.After(testHangGuard):
+	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for paste prefix flush")
 	}
 
