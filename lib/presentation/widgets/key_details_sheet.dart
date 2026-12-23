@@ -1,11 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
+import '../../domain/services/auth_service.dart';
+import '../screens/transfer_screen.dart';
 import 'adaptive_button_row.dart';
 import 'brand_empty_state.dart';
 import 'public_key_share_sheet.dart';
@@ -69,6 +72,7 @@ void showSshKeyDetailsSheet(BuildContext context, SshKey sshKey) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       builder: (context) => DraggableScrollableSheet(
         initialChildSize: 0.6,
         maxChildSize: 0.9,
@@ -85,7 +89,7 @@ void showSshKeyDetailsSheet(BuildContext context, SshKey sshKey) {
 
 /// Scrollable bottom sheet displaying an SSH key's public material and gated
 /// private key access.
-class SshKeyDetailsSheet extends StatelessWidget {
+class SshKeyDetailsSheet extends ConsumerStatefulWidget {
   /// Creates a details sheet for [sshKey].
   const SshKeyDetailsSheet({
     required this.sshKey,
@@ -100,69 +104,116 @@ class SshKeyDetailsSheet extends StatelessWidget {
   final ScrollController scrollController;
 
   @override
+  ConsumerState<SshKeyDetailsSheet> createState() => _SshKeyDetailsSheetState();
+}
+
+class _SshKeyDetailsSheetState extends ConsumerState<SshKeyDetailsSheet> {
+  var _isPrivateKeyVisible = false;
+  var _isAuthorizingReveal = false;
+
+  Future<void> _togglePrivateKeyVisibility() async {
+    if (_isPrivateKeyVisible) {
+      setState(() => _isPrivateKeyVisible = false);
+      return;
+    }
+    if (_isAuthorizingReveal) {
+      return;
+    }
+    setState(() => _isAuthorizingReveal = true);
+    try {
+      final authorized = await authorizeSensitiveTransferExport(
+        context: context,
+        authService: ref.read(authServiceProvider),
+        readAuthState: () => ref.read(authStateProvider),
+        reason: 'Authenticate to reveal SSH private key',
+      );
+      if (!mounted) {
+        return;
+      }
+      if (authorized) {
+        setState(() => _isPrivateKeyVisible = true);
+      }
+    } on Object catch (error, stackTrace) {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stackTrace,
+          library: 'auth',
+          context: ErrorDescription('while authorizing private key reveal'),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isAuthorizingReveal = false);
+      }
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    var isPrivateKeyVisible = false;
+    final sshKey = widget.sshKey;
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      child: ListView(
-        controller: scrollController,
-        children: [
-          Center(
-            child: Container(
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: theme.colorScheme.outline.withAlpha(100),
-                borderRadius: BorderRadius.circular(2),
+    return SafeArea(
+      top: false,
+      child: Container(
+        padding: const EdgeInsets.all(16),
+        child: ListView(
+          controller: widget.scrollController,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.outline.withAlpha(100),
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 16),
-          Text(sshKey.name, style: theme.textTheme.headlineSmall),
-          const SizedBox(height: 4),
-          Text(
-            sshKeyTypeLabel(sshKey),
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.primary,
-            ),
-          ),
-          const SizedBox(height: 24),
-          Text('Public Key', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: theme.colorScheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: SelectableText(
-              sshKey.publicKey,
-              style: FluttyTheme.monoStyle.copyWith(fontSize: 12),
-            ),
-          ),
-          const SizedBox(height: 8),
-          AdaptiveButtonRow(
-            children: [
-              OutlinedButton.icon(
-                onPressed: () => _copyToClipboard(context, sshKey.publicKey),
-                icon: const Icon(Icons.copy),
-                label: const Text('Copy Public Key'),
+            const SizedBox(height: 16),
+            Text(sshKey.name, style: theme.textTheme.headlineSmall),
+            const SizedBox(height: 4),
+            Text(
+              sshKeyTypeLabel(sshKey),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onPrimaryContainer,
               ),
-              OutlinedButton.icon(
-                onPressed: () => showPublicKeyShareSheet(context, sshKey),
-                icon: const Icon(Icons.qr_code_2),
-                label: const Text('QR & Share'),
-              ),
-            ],
-          ),
-          if (sshKey.privateKey.isNotEmpty) ...[
+            ),
             const SizedBox(height: 24),
-            Text('Private Key', style: theme.textTheme.titleMedium),
+            Text('Public Key', style: theme.textTheme.titleMedium),
             const SizedBox(height: 8),
-            StatefulBuilder(
-              builder: (context, setPrivateKeyState) => Column(
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: SelectableText(
+                sshKey.publicKey,
+                style: FluttyTheme.monoStyle.copyWith(fontSize: 12),
+              ),
+            ),
+            const SizedBox(height: 8),
+            AdaptiveButtonRow(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => _copyToClipboard(context, sshKey.publicKey),
+                  icon: const Icon(Icons.copy),
+                  label: const Text('Copy Public Key'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => showPublicKeyShareSheet(context, sshKey),
+                  icon: const Icon(Icons.qr_code_2),
+                  label: const Text('QR & Share'),
+                ),
+              ],
+            ),
+            if (sshKey.privateKey.isNotEmpty) ...[
+              const SizedBox(height: 24),
+              Text('Private Key', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 8),
+              Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Container(
@@ -172,7 +223,7 @@ class SshKeyDetailsSheet extends StatelessWidget {
                       color: theme.colorScheme.surfaceContainerHighest,
                       borderRadius: BorderRadius.circular(8),
                     ),
-                    child: isPrivateKeyVisible
+                    child: _isPrivateKeyVisible
                         ? SelectableText(
                             sshKey.privateKey,
                             style: FluttyTheme.monoStyle.copyWith(fontSize: 12),
@@ -183,21 +234,21 @@ class SshKeyDetailsSheet extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   OutlinedButton.icon(
-                    onPressed: () => setPrivateKeyState(
-                      () => isPrivateKeyVisible = !isPrivateKeyVisible,
-                    ),
+                    onPressed: _isAuthorizingReveal
+                        ? null
+                        : () => unawaited(_togglePrivateKeyVisibility()),
                     icon: Icon(
-                      isPrivateKeyVisible
+                      _isPrivateKeyVisible
                           ? Icons.visibility_off
                           : Icons.visibility,
                     ),
                     label: Text(
-                      isPrivateKeyVisible
+                      _isPrivateKeyVisible
                           ? 'Hide Private Key'
                           : 'Reveal Private Key',
                     ),
                   ),
-                  if (isPrivateKeyVisible) ...[
+                  if (_isPrivateKeyVisible) ...[
                     const SizedBox(height: 8),
                     OutlinedButton.icon(
                       onPressed: () => _confirmAndCopyPrivateKey(context),
@@ -207,16 +258,16 @@ class SshKeyDetailsSheet extends StatelessWidget {
                   ],
                 ],
               ),
+            ],
+            const SizedBox(height: 24),
+            Text('Created', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 4),
+            Text(
+              sshKey.createdAt.toString().split('.').first,
+              style: theme.textTheme.bodyMedium,
             ),
           ],
-          const SizedBox(height: 24),
-          Text('Created', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 4),
-          Text(
-            sshKey.createdAt.toString().split('.').first,
-            style: theme.textTheme.bodyMedium,
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -250,6 +301,6 @@ class SshKeyDetailsSheet extends StatelessWidget {
     if (confirmed != true || !context.mounted) {
       return;
     }
-    _copyToClipboard(context, sshKey.privateKey);
+    _copyToClipboard(context, widget.sshKey.privateKey);
   }
 }

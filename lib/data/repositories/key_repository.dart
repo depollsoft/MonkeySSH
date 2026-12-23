@@ -152,12 +152,15 @@ class KeyRepository {
     return updated;
   }
 
-  /// Delete a key.
+  /// Delete a key, detaching it from every host that used it.
   Future<int> delete(int id) async {
     final previousStoredSecrets = await _storedSecretsForKey(id);
-    final deleted = await (_db.delete(
-      _db.sshKeys,
-    )..where((k) => k.id.equals(id))).go();
+    final deleted = await _db.transaction(() async {
+      await (_db.update(_db.hosts)..where((h) => h.keyId.equals(id))).write(
+        const HostsCompanion(keyId: Value<int?>(null)),
+      );
+      return (_db.delete(_db.sshKeys)..where((k) => k.id.equals(id))).go();
+    });
     if (deleted > 0) {
       _undecryptablePrivateKeyIds.remove(id);
       _undecryptablePassphraseKeyIds.remove(id);

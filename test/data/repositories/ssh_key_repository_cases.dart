@@ -477,6 +477,40 @@ void registerSshKeyRepositoryTests() {
         expect(key, isNull);
       });
 
+      for (final foreignKeys in ['ON', 'OFF']) {
+        test('delete detaches hosts, foreign keys $foreignKeys', () async {
+          await db.customStatement('PRAGMA foreign_keys = $foreignKeys');
+          final ids = [
+            for (final name in ['Deleted', 'Kept'])
+              await repository.insert(
+                SshKeysCompanion.insert(
+                  name: name,
+                  keyType: 'ed25519',
+                  publicKey: 'ssh-ed25519 AAAA...',
+                  privateKey: 'fixture-open-ssh-material...',
+                ),
+              ),
+          ];
+          for (final id in ids) {
+            await db
+                .into(db.hosts)
+                .insert(
+                  HostsCompanion.insert(
+                    label: 'Host $id',
+                    hostname: 'example.com',
+                    username: 'root',
+                    keyId: Value(id),
+                  ),
+                );
+          }
+
+          expect(await repository.delete(ids.first), 1);
+
+          final hosts = await db.select(db.hosts).get();
+          expect(hosts.map((host) => host.keyId), [null, ids.last]);
+        });
+      }
+
       test('delete returns 0 when key not exists', () async {
         final deleted = await repository.delete(999);
         expect(deleted, 0);

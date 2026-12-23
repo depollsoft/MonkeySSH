@@ -1190,6 +1190,96 @@ void main() {
       },
     );
 
+    for (final foreignKeys in ['ON', 'OFF']) {
+      for (final danglingReferences in [
+        false,
+        // Only a database without enforcement can hold these.
+        if (foreignKeys == 'OFF') true,
+      ]) {
+        test(
+          'a backup made after deleting a used key and snippet restores, '
+          'foreign keys $foreignKeys, dangling $danglingReferences',
+          () async {
+            await db.customStatement('PRAGMA foreign_keys = $foreignKeys');
+            final keyId = await keyRepository.insert(
+              SshKeysCompanion.insert(
+                name: 'Deploy Key',
+                keyType: 'ed25519',
+                publicKey: _publicKeyA,
+                privateKey: 'test-open-ssh-key-materialxyz',
+              ),
+            );
+            final snippetRepository = SnippetRepository(db);
+            final snippetId = await snippetRepository.insert(
+              SnippetsCompanion.insert(name: 'Attach', command: 'tmux attach'),
+            );
+            await hostRepository.insert(
+              HostsCompanion.insert(
+                label: 'Production',
+                hostname: 'prod.example.com',
+                username: 'root',
+                keyId: Value(keyId),
+                autoConnectCommand: const Value('tmux attach'),
+                autoConnectSnippetId: Value(snippetId),
+              ),
+            );
+            if (danglingReferences) {
+              await db.delete(db.sshKeys).go();
+              await db.delete(db.snippets).go();
+            } else {
+              await keyRepository.delete(keyId);
+              await snippetRepository.delete(snippetId);
+            }
+            final stored = await db.select(db.hosts).getSingle();
+            expect(stored.keyId, danglingReferences ? keyId : isNull);
+
+            final logger = RecordingDiagnosticsLogger();
+            final data = await SecureTransferService(
+              db,
+              keyRepository,
+              hostRepository,
+              diagnosticsLogger: logger,
+            ).createMigrationData();
+            expect(
+              logger.events
+                  .where((event) => event.message.endsWith('removed'))
+                  .map(
+                    (event) =>
+                        '${event.message} ${event.fields['removedCount']}',
+                  ),
+              danglingReferences
+                  ? [
+                      'migration_export_key_references_removed 1',
+                      'migration_export_snippet_references_removed 1',
+                    ]
+                  : isEmpty,
+            );
+
+            final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
+            addTearDown(importedDb.close);
+            await importedDb.customStatement(
+              'PRAGMA foreign_keys = $foreignKeys',
+            );
+            final importedEncryption = SecretEncryptionService.forTesting();
+            await SecureTransferService(
+              importedDb,
+              KeyRepository(importedDb, importedEncryption),
+              HostRepository(importedDb, importedEncryption),
+            ).importMigrationData(
+              data: data,
+              mode: MigrationImportMode.replace,
+            );
+            final imported = await importedDb
+                .select(importedDb.hosts)
+                .getSingle();
+            expect(imported.keyId, isNull);
+            expect(imported.autoConnectSnippetId, isNull);
+            expect(imported.autoConnectCommand, 'tmux attach');
+          },
+        );
+      }
+    }
+
     test(
       'createMigrationData excludes port forwards for missing hosts',
       () async {
@@ -2239,6 +2329,45 @@ void main() {
       },
     );
 
+    for (final mode in MigrationImportMode.values) {
+      test('${mode.name} import requires a review of a host whose only startup '
+          'command is an agent launch preset', () async {
+        await transferService.importMigrationData(
+          data: {
+            'hosts': [
+              for (final (id, label) in [(41, 'Preset'), (42, 'Plain')])
+                {
+                  'id': id,
+                  'label': label,
+                  'hostname': 'example.com',
+                  'username': 'root',
+                  'autoConnectCommand': null,
+                },
+            ],
+            'settings': {
+              SettingKeys.agentLaunchPresets: jsonEncode({
+                '41': {
+                  'tool': AgentLaunchTool.codex.name,
+                  'additionalArguments': '; touch /tmp/imported',
+                },
+              }),
+            },
+          },
+          mode: mode,
+        );
+
+        final hosts = {
+          for (final host in await hostRepository.getAll()) host.label: host,
+        };
+        expect(hosts['Preset']!.autoConnectCommand, isNull);
+        expect(hosts['Preset']!.autoConnectRequiresConfirmation, isTrue);
+        expect(hosts['Plain']!.autoConnectRequiresConfirmation, isFalse);
+        final preset = await AgentLaunchPresetService(SettingsService(db))
+            .getPresetForHost(hosts['Preset']!.id);
+        expect(preset?.additionalArguments, '; touch /tmp/imported');
+      });
+    }
+
     test(
       'merge import remaps and preserves host setup checklist state',
       () async {
@@ -2401,9 +2530,12 @@ void main() {
       );
     });
 
-    test(
-      'merge import replaces an older known-host entry with newer trust data',
-      () async {
+    for (final (name, importedLastSeen) in [
+      ('newer', DateTime.utc(2024, 2, 2)),
+      ('far-future', DateTime.utc(9999)),
+    ]) {
+      test('merge import keeps the trusted local key over a conflicting key '
+          'with a $name last-seen date', () async {
         final existingFirstSeen = DateTime.utc(2024);
         final existingLastSeen = DateTime.utc(2024, 1, 2);
         final existingKnownHost = _knownHostRecord(
@@ -2414,39 +2546,32 @@ void main() {
         );
         await db.into(db.knownHosts).insert(existingKnownHost.toCompanion());
 
-        final importedFirstSeen = DateTime.utc(2024, 2);
-        final importedLastSeen = DateTime.utc(2024, 2, 2);
-        final importedKnownHost = _knownHostRecord(
-          hostname: 'shared.example.com',
-          keyData: const [9, 8, 7, 6],
-          firstSeen: importedFirstSeen,
-          lastSeen: importedLastSeen,
-        );
-
         await transferService.importFullMigrationPayload(
           payload: TransferPayload(
             type: TransferPayloadType.fullMigration,
             schemaVersion: 1,
             createdAt: DateTime.now().toUtc(),
             data: {
-              'knownHosts': [importedKnownHost.toJson()],
+              'knownHosts': [
+                _knownHostRecord(
+                  hostname: 'shared.example.com',
+                  keyData: const [9, 8, 7, 6],
+                  firstSeen: DateTime.utc(2024, 2),
+                  lastSeen: importedLastSeen,
+                ).toJson(),
+              ],
             },
           ),
           mode: MigrationImportMode.merge,
         );
 
-        final storedKnownHost =
-            await (db.select(db.knownHosts)..where(
-                  (knownHost) =>
-                      knownHost.hostname.equals('shared.example.com'),
-                ))
-                .getSingle();
-        expect(storedKnownHost.hostKey, importedKnownHost.hostKey);
-        expect(storedKnownHost.fingerprint, importedKnownHost.fingerprint);
-        expect(storedKnownHost.firstSeen.toUtc(), importedFirstSeen);
-        expect(storedKnownHost.lastSeen.toUtc(), importedLastSeen);
-      },
-    );
+        final storedKnownHost = await db.select(db.knownHosts).getSingle();
+        expect(storedKnownHost.hostKey, existingKnownHost.hostKey);
+        expect(storedKnownHost.fingerprint, existingKnownHost.fingerprint);
+        expect(storedKnownHost.firstSeen.toUtc(), existingFirstSeen);
+        expect(storedKnownHost.lastSeen.toUtc(), existingLastSeen);
+      });
+    }
 
     test('merge import preserves a newer local known-host entry when import is older', () async {
       final existingFirstSeen = DateTime.utc(2024, 2);
@@ -2530,16 +2655,6 @@ void main() {
     });
 
     test('merge import falls back to fingerprint-only trust for malformed host keys', () async {
-      final existingFirstSeen = DateTime.utc(2024);
-      final existingLastSeen = DateTime.utc(2024, 1, 2);
-      final existingKnownHost = _knownHostRecord(
-        hostname: 'shared.example.com',
-        keyData: const [1, 2, 3, 4],
-        firstSeen: existingFirstSeen,
-        lastSeen: existingLastSeen,
-      );
-      await db.into(db.knownHosts).insert(existingKnownHost.toCompanion());
-
       const importedFingerprint = 'SHA256:malformedImportedHostKey';
       final importedFirstSeen = DateTime.utc(2024, 2);
       final importedLastSeen = DateTime.utc(2024, 2, 2);
@@ -2579,16 +2694,6 @@ void main() {
     });
 
     test('merge import falls back to fingerprint-only trust for non-host-key base64 blobs', () async {
-      final existingFirstSeen = DateTime.utc(2024);
-      final existingLastSeen = DateTime.utc(2024, 1, 2);
-      final existingKnownHost = _knownHostRecord(
-        hostname: 'shared.example.com',
-        keyData: const [1, 2, 3, 4],
-        firstSeen: existingFirstSeen,
-        lastSeen: existingLastSeen,
-      );
-      await db.into(db.knownHosts).insert(existingKnownHost.toCompanion());
-
       const importedFingerprint = 'SHA256:decodableButNotHostKey';
       final importedFirstSeen = DateTime.utc(2024, 2);
       final importedLastSeen = DateTime.utc(2024, 2, 2);
