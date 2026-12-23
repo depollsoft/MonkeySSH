@@ -5220,20 +5220,6 @@ void registerTmuxWindowNavigatorTests() {
         );
       });
 
-      test('storeScreenshotWindowTitle brands native ACP windows', () {
-        const nativeWindow = TmuxWindow(
-          index: 1,
-          name: 'private-client-repo',
-          isActive: false,
-          nativeAcpBridgeId: 'bridge-1',
-          nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
-        );
-        expect(
-          storeScreenshotWindowTitle(nativeWindow),
-          'Claude Code Workspace',
-        );
-      });
-
       testWidgets('long press overrides the app preference for one launch', (
         tester,
       ) async {

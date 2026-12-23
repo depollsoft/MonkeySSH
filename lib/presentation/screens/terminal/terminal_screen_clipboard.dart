@@ -1072,9 +1072,8 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       RemoteFileService remoteFileService,
       _ClipboardUploadTarget uploadTarget,
     )
-    action, {
-    String? uploadBaseDirectory,
-  }) async {
+    action,
+  ) async {
     final session = _activeSession();
     if (session == null) {
       throw StateError('Connection is not ready yet');
@@ -1084,10 +1083,9 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     _pathVerifier.disposeTerminalPathVerificationSftp();
     final sftp = await session.sftp();
     try {
-      final resolvedUploadBaseDirectory = uploadBaseDirectory?.trim();
-      final homeDirectory = resolvedUploadBaseDirectory?.isNotEmpty ?? false
-          ? resolvedUploadBaseDirectory!
-          : await remoteFileService.resolveInitialDirectory(sftp);
+      final homeDirectory = await remoteFileService.resolveInitialDirectory(
+        sftp,
+      );
       final appUploadParentDirectory =
           buildRemoteClipboardUploadParentDirectory(homeDirectory);
       final uploadDirectory = buildRemoteClipboardUploadDirectory(
@@ -1131,24 +1129,9 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     required String message,
     required String confirmLabel,
     List<String> details = const [],
-    Duration? autoConfirmAfter,
   }) async {
     if (!mounted) {
       return false;
-    }
-    final dialogState = _StoreDemoAutoConfirmDialogState();
-    if (autoConfirmAfter != null) {
-      unawaited(
-        Future<void>.delayed(autoConfirmAfter, () {
-          if (!mounted || !dialogState.open) {
-            return;
-          }
-          final navigator = Navigator.of(context, rootNavigator: true);
-          if (navigator.canPop()) {
-            navigator.pop(true);
-          }
-        }),
-      );
     }
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1184,7 +1167,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         ],
       ),
     );
-    dialogState.open = false;
     return confirmed ?? false;
   }
 
@@ -1415,61 +1397,11 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     );
   }
 
-  void _maybePasteStoreDemoImage() {
-    if (!widget.pasteDemoImage || _didPasteDemoImage || !mounted) {
-      return;
-    }
-    _didPasteDemoImage = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
-        return;
-      }
-      unawaited(_pasteStoreDemoImage());
-    });
-  }
-
-  Future<void> _pasteStoreDemoImage() async {
-    final pasteCompleter = storeDemoImagePasteCompleter;
-    try {
-      final pathInserted = await _pasteClipboardImage(
-        _storeDemoClipboardImageBytes,
-        autoConfirmAfter: const Duration(milliseconds: 4200),
-        showKeyboardAfterPaste: false,
-        uploadBaseDirectory: _workingDirectoryPath,
-      );
-      if (!pathInserted) {
-        throw StateError('Demo image path was not inserted into the terminal');
-      }
-      if (!mounted) {
-        return;
-      }
-      FocusManager.instance.primaryFocus?.unfocus();
-      await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
-      // Signal the store video harness that the image path is in the terminal
-      // so Beat 5 does not type the Copilot prompt before the paste lands.
-      debugPrintSynchronously('STORE_SCREENSHOT_DEMO_IMAGE_PASTED');
-      if (pasteCompleter != null && !pasteCompleter.isCompleted) {
-        pasteCompleter.complete();
-      }
-    } on Object catch (error, stackTrace) {
-      debugPrintSynchronously(
-        'STORE_SCREENSHOT_ERROR demo image paste failed: $error',
-      );
-      if (pasteCompleter != null && !pasteCompleter.isCompleted) {
-        pasteCompleter.completeError(error, stackTrace);
-      }
-      rethrow;
-    }
-  }
-
   /// Uploads [imageBytes] and pastes its remote path into [inputTarget], the
   /// input target the paste was asked for in, or by default the one current
   /// once the upload is confirmed.
   Future<bool> _pasteClipboardImage(
     Uint8List imageBytes, {
-    Duration? autoConfirmAfter,
-    bool showKeyboardAfterPaste = true,
-    String? uploadBaseDirectory,
     Object? inputTarget,
   }) async {
     final shouldUpload = await _confirmClipboardUpload(
@@ -1477,8 +1409,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       message:
           'This will upload the clipboard image to $_clipboardUploadDirectoryDisplay on the connected host and paste its remote path into the terminal.',
       confirmLabel: 'Upload and paste',
-      details: const ['monkeyssh-light-mode.png'],
-      autoConfirmAfter: autoConfirmAfter,
     );
     if (!shouldUpload) {
       _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
@@ -1519,7 +1449,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
           path: uploadTarget.terminalPathForSftpPath(remotePath),
           windows: uploadTarget.windows,
         );
-      }, uploadBaseDirectory: uploadBaseDirectory);
+      });
     } finally {
       _endPasteUpload(uploadGeneration);
     }
@@ -1546,9 +1476,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       );
     }
     _terminalController.clearSelection();
-    _restoreTerminalFocus(
-      showSystemKeyboard: showKeyboardAfterPaste && _isMobilePlatform,
-    );
+    _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
     _showClipboardMessage(
       pathInserted
           ? 'Uploaded clipboard image to ${remotePath.path}'
@@ -2275,9 +2203,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     final reasons = describeTerminalCommandReview(review);
     const maxPreviewLength = 2000;
     final command = review.command;
-    final config = share == null || _redactStoreScreenshotIdentities
-        ? null
-        : _activeSession()?.config;
+    final config = share == null ? null : _activeSession()?.config;
     final commandPreview = share != null
         ? shareReviewLiteral(command)
         : command.length <= maxPreviewLength

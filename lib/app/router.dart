@@ -432,7 +432,6 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       state.uri.queryParameters['expandTmux'] == '1';
   final initiallyShowKeyboard =
       state.uri.queryParameters['showKeyboard'] == '1';
-  final pasteDemoImage = state.uri.queryParameters['pasteDemoImage'] == '1';
   final linkTap = state.uri.queryParameters[appLinkTapQueryKey];
   final shareId = incomingShareId(state.extra);
   final startPresetAgent =
@@ -502,7 +501,6 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           startPresetAgent,
           initiallyExpandTmuxWindows,
           initiallyShowKeyboard,
-          pasteDemoImage,
         ),
       ),
       hostId: hostId,
@@ -526,7 +524,6 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       startPresetAgent: startPresetAgent,
       initiallyExpandTmuxWindows: initiallyExpandTmuxWindows,
       initiallyShowKeyboard: initiallyShowKeyboard,
-      pasteDemoImage: pasteDemoImage,
     ),
   );
 }

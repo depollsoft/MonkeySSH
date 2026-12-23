@@ -2,11 +2,8 @@
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/store_capture.dart';
 import '../../domain/models/agent_runtime_info.dart';
-
-const _redactStoreScreenshotIdentities = bool.fromEnvironment(
-  'STORE_SCREENSHOT_REDACT_IDENTITIES',
-);
 
 class AgentStatusPresentation {
   const AgentStatusPresentation(this.label, this.icon, this.color);
@@ -79,4 +76,4 @@ String? agentSourceLine(AgentRuntimeInfo runtime) {
 }
 
 String displayAgentExecutablePath(String path) =>
-    _redactStoreScreenshotIdentities ? path.split(RegExp(r'[/\\]')).last : path;
+    isStoreCapture ? path.split(RegExp(r'[/\\]')).last : path;

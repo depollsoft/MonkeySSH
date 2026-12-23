@@ -3357,14 +3357,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     return MuxWindowPresentation.window(
       window,
       session: session,
-      folder: _redactStoreScreenshotIdentities
-          ? null
-          : _projection.folderLabels[session?.key],
+      folder: _projection.folderLabels[session?.key],
       isActive: _isWindowShown(window),
       showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
-      displayTitle: _redactStoreScreenshotIdentities
-          ? storeScreenshotWindowTitle(window)
-          : null,
       fallbackTitle: _recentNativeWindowTitle(window),
     );
   }
@@ -3641,21 +3636,4 @@ class _TmuxHandleActivityChip extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Store-safe window title that brands by detected agent without private names.
-@visibleForTesting
-String storeScreenshotWindowTitle(TmuxWindow window) {
-  final tool =
-      window.displayAgentTool ??
-      agentLaunchToolForCommandName(window.name) ??
-      agentLaunchToolForCommandText(window.name);
-  if (tool != null) {
-    return '${tool.label} Workspace';
-  }
-  final name = window.name.trim();
-  if (name.isNotEmpty) {
-    return name;
-  }
-  return window.displayTitle;
 }

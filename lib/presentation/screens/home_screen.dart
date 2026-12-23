@@ -11,6 +11,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_metadata.dart';
+import '../../app/store_capture.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
@@ -98,9 +99,6 @@ import '../widgets/window_title_viewer.dart';
 import 'snippet_edit_screen.dart';
 import 'transfer_screen.dart';
 
-const _redactStoreScreenshotIdentities = bool.fromEnvironment(
-  'STORE_SCREENSHOT_REDACT_IDENTITIES',
-);
 const _connectionTileHorizontalPadding = 16.0;
 const _connectionTileMinLeadingWidth = 24.0;
 const _connectionTileHorizontalTitleGap = 12.0;
@@ -1046,8 +1044,7 @@ class _WaitingBadge extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    if (_redactStoreScreenshotIdentities ||
-        !attentionSurfaceVisible(context) ||
+    if (!attentionSurfaceVisible(context) ||
         !ref.watch(
           activeSessionsProvider.select((states) => states.isNotEmpty),
         )) {
@@ -1400,7 +1397,7 @@ class HostsPanel extends ConsumerWidget {
   ) => ReorderableListView.builder(
     // Keeps its place when home changes layout or tab and builds it anew.
     key: PageStorageKey(filtering ? 'filtered-hosts' : 'home-hosts'),
-    header: arranging || filtering || _redactStoreScreenshotIdentities
+    header: arranging || filtering
         ? null
         : Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1733,6 +1730,11 @@ class _HostRow extends ConsumerWidget {
     final connectionCount = rowData.connectionCount;
     final isPinnedToHomeScreen = rowData.isPinnedToHomeScreen;
     final previewEntries = rowData.previewEntries;
+    final endpoint = displayHostEndpoint(
+      username: host.username,
+      hostname: host.hostname,
+      port: host.port,
+    );
     void openHostConnection() => unawaited(_openHostConnection(context, ref));
 
     return _HomeListRow(
@@ -1819,12 +1821,8 @@ class _HostRow extends ConsumerWidget {
                     ),
                     const SizedBox(height: 4),
                     _HomeEndpoint(
-                      user: _redactStoreScreenshotIdentities
-                          ? 'store'
-                          : host.username,
-                      address: _redactStoreScreenshotIdentities
-                          ? 'local-demo:${host.port}'
-                          : '${host.hostname}:${host.port}',
+                      user: endpoint.username,
+                      address: '${endpoint.hostname}:${endpoint.port}',
                     ),
                     if (connectionAttemptMessage != null) ...[
                       const SizedBox(height: 4),
@@ -1857,8 +1855,7 @@ class _HostRow extends ConsumerWidget {
             ],
           ),
           if (previewEntries.any((entry) => entry.hasPreview) &&
-              reorderHandle == null &&
-              !_redactStoreScreenshotIdentities) ...[
+              reorderHandle == null) ...[
             const SizedBox(height: 8),
             Padding(
               padding: const EdgeInsetsDirectional.only(start: 24, end: 8),
@@ -2315,12 +2312,13 @@ class _ConnectionRow extends ConsumerWidget {
         .getActiveConnection(connectionId);
     if (connection == null) return const SliverToBoxAdapter();
     final state = connection.state;
-    final user = _redactStoreScreenshotIdentities
-        ? 'store'
-        : connection.config.username;
-    final address = _redactStoreScreenshotIdentities
-        ? 'local-demo'
-        : '${connection.config.hostname}:${connection.config.port}';
+    final endpoint = displayHostEndpoint(
+      username: connection.config.username,
+      hostname: connection.config.hostname,
+      port: connection.config.port,
+    );
+    final user = endpoint.username;
+    final address = '${endpoint.hostname}:${endpoint.port}';
     void openConnection() => _openTerminalRoute(
       context,
       '/terminal/${connection.hostId}?connectionId=$connectionId',
@@ -2531,9 +2529,12 @@ class _ConnectionChooserTile extends ConsumerWidget {
         .read(activeSessionsProvider.notifier)
         .getSession(connectionId)
         ?.createdAt;
-    final endpoint = _redactStoreScreenshotIdentities
-        ? 'store@local-demo'
-        : '${host.username}@${host.hostname}:${host.port}';
+    final (:username, :hostname, :port) = displayHostEndpoint(
+      username: host.username,
+      hostname: host.hostname,
+      port: host.port,
+    );
+    final endpoint = '$username@$hostname:$port';
     final subtitle = createdAt == null
         ? endpoint
         : '$endpoint\nOpened ${createdAt.hour.toString().padLeft(2, '0')}:${createdAt.minute.toString().padLeft(2, '0')}';
