@@ -253,6 +253,7 @@ func (b *acpBridge) forgetChildrenLocked(forget func(*acpChildAssociation) bool)
 			kept = append(kept, child)
 			continue
 		}
+		b.rememberRewoundChildLocked(child.Update.Child, child.Parent, child.root)
 		delete(b.childIndex, child.Update.Child)
 		if _, confirmed := b.rootChildCounts[child.root]; confirmed {
 			b.rootChildCounts[child.root]--
@@ -268,12 +269,10 @@ func (b *acpBridge) forgetChildrenLocked(forget func(*acpChildAssociation) bool)
 		return gone[cursor.sessionID]
 	})
 	for child := range gone {
-		b.rememberRewoundChildLocked(child)
 		delete(b.transcript.echoes, child)
 		delete(b.subagents, child)
 		delete(b.hostChildren, child)
 		delete(b.hostChildReplays, child)
-		delete(b.hostAutoApproveBySession, child)
 	}
 	b.settleHeldTurnsLocked(b.clock())
 	if b.handoff != nil {
@@ -285,35 +284,70 @@ func (b *acpBridge) forgetChildrenLocked(forget func(*acpChildAssociation) bool)
 // acpRewoundChildrenMax bounds the removed subagents a bridge remembers.
 const acpRewoundChildrenMax = 2048
 
+// acpRewoundChild is a subagent that a rewind removed. It may still run, and
+// what it asks for is asked in the chat it belonged to.
+type acpRewoundChild struct {
+	parent string
+	root   string
+	// heard is what rewoundHeard was when the child last sent something.
+	heard uint64
+}
+
 // rememberRewoundChildLocked keeps child, which a rewind removed, from coming
 // back with what it still sends. Past the bound, the child that has been
 // quiet for longest is forgotten: one that still works is heard from.
-func (b *acpBridge) rememberRewoundChildLocked(child string) {
+func (b *acpBridge) rememberRewoundChildLocked(child, parent, root string) {
+	if b.heardFromRewoundChildLocked(child) {
+		return
+	}
 	if b.rewoundChildren == nil {
-		b.rewoundChildren = make(map[string]uint64)
+		b.rewoundChildren = make(map[string]acpRewoundChild)
 	}
 	b.rewoundHeard++
-	b.rewoundChildren[child] = b.rewoundHeard
+	b.rewoundChildren[child] = acpRewoundChild{parent: parent, root: root, heard: b.rewoundHeard}
 	if len(b.rewoundChildren) <= acpRewoundChildrenMax {
 		return
 	}
 	quietest, since := child, b.rewoundHeard
-	for id, heard := range b.rewoundChildren {
-		if heard < since {
-			quietest, since = id, heard
+	for id, known := range b.rewoundChildren {
+		if known.heard < since {
+			quietest, since = id, known.heard
 		}
 	}
 	delete(b.rewoundChildren, quietest)
+	delete(b.hostAutoApproveBySession, quietest)
+}
+
+// childParentLocked names the session that started sessionID, or nothing when
+// it is not a subagent's session.
+func (b *acpBridge) childParentLocked(sessionID string) string {
+	if index, ok := b.childIndex[sessionID]; ok {
+		return b.childAssociations[index].Parent
+	}
+	return b.rewoundChildren[sessionID].parent
+}
+
+// childSessionLocked reports whether sessionID is a subagent's session, also
+// when a rewind removed the subagent. Such a session has no turns of its own
+// for the chat to wait for or to tell the user about.
+func (b *acpBridge) childSessionLocked(sessionID string) bool {
+	if _, known := b.childIndex[sessionID]; known {
+		return true
+	}
+	_, removed := b.rewoundChildren[sessionID]
+	return removed
 }
 
 // heardFromRewoundChildLocked reports whether a rewind removed the session
 // that just sent something, and notes that it still does.
 func (b *acpBridge) heardFromRewoundChildLocked(sessionID string) bool {
-	if _, removed := b.rewoundChildren[sessionID]; !removed {
+	child, removed := b.rewoundChildren[sessionID]
+	if !removed {
 		return false
 	}
 	b.rewoundHeard++
-	b.rewoundChildren[sessionID] = b.rewoundHeard
+	child.heard = b.rewoundHeard
+	b.rewoundChildren[sessionID] = child
 	return true
 }
 

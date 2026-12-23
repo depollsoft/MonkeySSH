@@ -333,9 +333,8 @@ type acpBridge struct {
 	childAssociations    []acpChildAssociation
 	childIndex           map[string]int
 	// rewoundChildren holds the children a rewind removed, whose late updates
-	// must not bring them back, with when each was last heard from, counted
-	// by rewoundHeard.
-	rewoundChildren map[string]uint64
+	// must not bring them back. rewoundHeard counts what they still send.
+	rewoundChildren map[string]acpRewoundChild
 	rewoundHeard    uint64
 	// rewindRequests holds each session/rewind the agent has not answered.
 	rewindRequests      map[string]acpRewindRequest
@@ -2347,7 +2346,8 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 	if b.heardFromRewoundChildLocked(child.Update.Child) || parentRewound {
 		if child.discoveredInLoad == "" {
 			// A subagent of a removed one goes with it.
-			b.rememberRewoundChildLocked(child.Update.Child)
+			parent := b.rewoundChildren[child.Parent]
+			b.rememberRewoundChildLocked(child.Update.Child, child.Parent, parent.root)
 			return false
 		}
 		// The agent's own history still has it.
@@ -3195,8 +3195,8 @@ func (b *acpBridge) publishRouted(
 		// A subagent asks in its parent's chat, which is the chat a client
 		// shows and the one a notification is about.
 		if request, waits := b.push.attention[pendingID]; waits {
-			if index, child := b.childIndex[acpSessionID(envelope.Params)]; child && b.childAssociations[index].root != "" {
-				request.sessionRef = acpPushSessionIDRef(b.childAssociations[index].root)
+			if session := acpSessionID(envelope.Params); b.childSessionLocked(session) {
+				request.sessionRef = acpPushSessionIDRef(b.rootSessionIDLocked(session))
 				b.push.attention[pendingID] = request
 			}
 		}
@@ -3410,7 +3410,7 @@ func (b *acpBridge) publishRouted(
 	}
 	b.appendReplayLocked(message, pendingID, route)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
-		if _, isChild := b.childIndex[stateUpdate.SessionID]; !isChild {
+		if !b.childSessionLocked(stateUpdate.SessionID) {
 			b.push.observeStateUpdateLocked(
 				stateUpdate.SessionID,
 				stateUpdate.State,
@@ -3428,7 +3428,7 @@ func (b *acpBridge) publishRouted(
 	if transcriptKind != "" {
 		if (transcriptKind == "user_message" || transcriptKind == "user_message_chunk") &&
 			!b.childInLoadLocked(transcriptSession) {
-			if _, isChild := b.childIndex[transcriptSession]; !isChild {
+			if !b.childSessionLocked(transcriptSession) {
 				if messageID := parseAcpUserMessageID(envelope.Params); messageID != "" {
 					b.push.observeUserMessageLocked(transcriptSession, messageID, message.Sequence)
 				}

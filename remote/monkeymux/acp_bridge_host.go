@@ -524,13 +524,10 @@ func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
 		if enabled, ok := b.hostAutoApproveBySession[current]; ok {
 			return enabled
 		}
-		index, child := b.childIndex[current]
-		if !child {
-			break
-		}
-		parent := b.childAssociations[index].Parent
+		// A child a rewind removed keeps to what its parent's chat allows.
+		parent := b.childParentLocked(current)
 		if parent == "" {
-			parent = b.childAssociations[index].root
+			parent = b.rootSessionIDLocked(current)
 		}
 		current = parent
 	}

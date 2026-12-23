@@ -136,17 +136,16 @@ func acpMergeableTextKind(kind string) bool {
 }
 
 // sessionInTreeLocked reports whether session is root or one of its
-// descendants, as the bridge's child announcements record them.
+// descendants, as the bridge's child announcements record them. A descendant
+// that a rewind removed still belongs to the tree: it can go on asking.
 func (b *acpBridge) sessionInTreeLocked(session, root string) bool {
-	for depth := 0; depth <= len(b.childAssociations); depth++ {
+	for depth := 0; depth <= len(b.childAssociations)+len(b.rewoundChildren); depth++ {
 		if session == root {
 			return true
 		}
-		index, ok := b.childIndex[session]
-		if !ok {
+		if session = b.childParentLocked(session); session == "" {
 			return false
 		}
-		session = b.childAssociations[index].Parent
 	}
 	return false
 }

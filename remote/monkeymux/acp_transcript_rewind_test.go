@@ -211,6 +211,51 @@ func TestAcpTranscriptRewindForgetsTheSubagentsItRemoves(t *testing.T) {
 	}
 }
 
+// A removed subagent that still runs is no chat of its own: its state is not
+// a turn to wait for or to tell the user about, and what it asks is asked in
+// the chat it belonged to, under that chat's rules.
+func TestAcpRewoundSubagentStillBelongsToItsChat(t *testing.T) {
+	bridge := newTestAcpBridge()
+	state := func(session, state string) string {
+		return `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + session +
+			`","update":{"sessionUpdate":"state_update","state":"` + state + `"}}}`
+	}
+	publishTranscriptTest(t, bridge, rewindTestMessage("user_message", "u1", "go"))
+	publishTranscriptTest(t, bridge, rewindTestCursor("c1", `{"type":"user_message","messageId":"u1","position":"before"}`))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "gone", `{"state":"running"}`)))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("gone", "below", `{"state":"running"}`)))
+	publishTranscriptTest(t, bridge, rewindTestRewound("c1"))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("below", "later", `{"state":"running"}`)))
+
+	bridge.mu.Lock()
+	bridge.hostAutoApprove = true
+	bridge.hostAutoApproveBySession = map[string]bool{"root": false}
+	bridge.mu.Unlock()
+	for _, child := range []string{"gone", "below", "later"} {
+		publishTranscriptTest(t, bridge, state(child, "running"))
+		if info := bridge.snapshot(); info.InFlightTurn != 0 {
+			t.Fatalf("%s: turns in flight = %d, want none", child, info.InFlightTurn)
+		}
+		publishTranscriptTest(t, bridge, state(child, "idle"))
+		if info := bridge.snapshot(); info.CompletedTurns != 0 {
+			t.Fatalf("%s: completed turns = %d, want none", child, info.CompletedTurns)
+		}
+
+		publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"ask-`+child+`","method":"session/request_permission","params":{"sessionId":"`+child+
+			`","toolCall":{"toolCallId":"t"},"options":[{"optionId":"y","name":"Allow","kind":"allow_once"}]}}`)
+		info := bridge.snapshot()
+		if info.PendingPermission == 0 || info.PermissionSessionRef != acpPushSessionIDRef("root") {
+			t.Fatalf("%s: pending = %d for %q, want the root chat", child, info.PendingPermission, info.PermissionSessionRef)
+		}
+		bridge.mu.Lock()
+		approves, inTree := bridge.hostAutoApproveForSessionLocked(child), bridge.sessionInTreeLocked(child, "root")
+		bridge.mu.Unlock()
+		if approves || !inTree {
+			t.Fatalf("%s: approved for the user = %v, in the chat = %v", child, approves, inTree)
+		}
+	}
+}
+
 // However many subagents rewinds removed, the ones that still work stay gone.
 func TestAcpTranscriptRewindRemembersRemovedSubagentsThatStillWork(t *testing.T) {
 	bridge := newTestAcpBridge()
