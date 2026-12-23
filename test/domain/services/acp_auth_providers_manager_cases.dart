@@ -60,6 +60,9 @@ class _Agent {
   /// Without one later, the agent answers with an error.
   Map<String, Object?>? quota;
 
+  /// Sent as an update right before each answer to `quota/status`.
+  Map<String, Object?>? quotaUpdate;
+
   /// When set, `session/prompt` fails with this error.
   Map<String, Object?>? promptError;
 
@@ -119,6 +122,9 @@ class _Agent {
             transport.replyError(id, -32000, 'Authentication required');
             return true;
           case 'quota/status':
+            if (quotaUpdate case final update?) {
+              transport.notify('quota/status_update', update);
+            }
             final snapshot = quota;
             if (snapshot == null) {
               transport.replyError(id, -32603, 'No quota');
@@ -322,6 +328,25 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         final state = manager.state.byKeyValue(key.value)!;
         expect(state.status, AcpConnectionStatus.ready);
         expect(state.error, isNull);
+      });
+
+      test('follow an update that came during a read', () async {
+        final agent = _Agent(quota: plan(10));
+        final manager = build(agent.connector());
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        // The agent never answers with older figures than its last update.
+        agent
+          ..quotaUpdate = plan(20)
+          ..quota = plan(21);
+        await manager.refreshQuota(key);
+        expect(usedOf(manager, key), 21);
+        // An error does not take back what it just reported.
+        agent
+          ..quotaUpdate = plan(30)
+          ..quota = null;
+        await manager.refreshQuota(key);
+        expect(usedOf(manager, key), 30);
       });
 
       test('are read again after sign-out and once the transport '

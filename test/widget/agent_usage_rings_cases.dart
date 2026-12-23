@@ -437,13 +437,14 @@ void registerWidgetAgentUsageRingsTests() {
         DateTime at, {
         required double weekly,
         double? fiveHours,
+        bool fiveHoursUnknown = false,
       }) => AcpQuotaSnapshot(
         receivedAt: at,
         pools: [
           AcpQuotaPool(
             id: 'plan',
             meters: [
-              if (fiveHours != null)
+              if (fiveHours != null || fiveHoursUnknown)
                 AcpQuotaMeter(
                   id: 'five_hour',
                   window: 'PT5H',
@@ -534,6 +535,11 @@ void registerWidgetAgentUsageRingsTests() {
         );
         final chat = container.read(chatQuota.notifier)
           ..report(report(reader.now, weekly: 99));
+        await tester.pumpAndSettle();
+        expect((shown(tester).shortTerm, shown(tester).weekly), (58, 82));
+
+        // The agent knows of the window, but not how much of it is used.
+        chat.report(report(reader.now, fiveHoursUnknown: true, weekly: 99));
         await tester.pumpAndSettle();
         expect((shown(tester).shortTerm, shown(tester).weekly), (58, 82));
 

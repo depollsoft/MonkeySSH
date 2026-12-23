@@ -42,6 +42,8 @@ final class AcpQuotaTracker {
   late final StreamSubscription<Map<String, Object?>> _updates;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transport;
   Future<void>? _refresh;
+  // Counts updates, so that a failed query can tell whether one came since.
+  var _updateCount = 0;
   AcpQuotaSnapshot? _current;
   var _recovering = false;
   var _closed = false;
@@ -64,7 +66,10 @@ final class AcpQuotaTracker {
   }
 
   Future<void> _query() async {
+    final updatesBefore = _updateCount;
     try {
+      // The agent answers with nothing older than its last update, so the
+      // answer replaces one that came in the meantime.
       _publish(await _client.quotaStatus(timeout: acpQuotaStatusTimeout));
     } on Object catch (error) {
       _diagnostics.debug(
@@ -76,8 +81,11 @@ final class AcpQuotaTracker {
         },
       );
       // An agent that cannot tell answers with an error, for example once
-      // its account signed out.
-      if (error is AcpRemoteException && !_closed && _current != null) {
+      // its account signed out. What it reported since stands.
+      if (error is AcpRemoteException &&
+          !_closed &&
+          _current != null &&
+          _updateCount == updatesBefore) {
         _current = null;
         _changes.add(null);
       }
@@ -95,13 +103,14 @@ final class AcpQuotaTracker {
 
   void _onUpdate(Map<String, Object?> json) {
     // Only an agent that advertised it may send this.
-    if (supported) _publish(json);
+    if (supported && _publish(json)) _updateCount++;
   }
 
-  void _publish(Map<String, Object?> json) {
-    if (_closed) return;
+  /// Takes a snapshot, and returns whether [json] was one.
+  bool _publish(Map<String, Object?> json) {
+    if (_closed) return false;
     final next = AcpQuotaSnapshot.tryFromJson(json, receivedAt: _clock());
-    if (next == null) return;
+    if (next == null) return false;
     final previous = _current;
     // An agent may repeat itself after each turn. Rings only care for the age
     // of a snapshot by the minute, so do not rebuild anything sooner.
@@ -109,7 +118,7 @@ final class AcpQuotaTracker {
         const DeepCollectionEquality().equals(previous.pools, next.pools) &&
         next.receivedAt.difference(previous.receivedAt).abs() <
             const Duration(minutes: 1)) {
-      return;
+      return true;
     }
     _current = next;
     _diagnostics.debug(
@@ -118,6 +127,7 @@ final class AcpQuotaTracker {
       fields: {'poolCount': next.pools.length},
     );
     _changes.add(next);
+    return true;
   }
 
   void _onTransportState(MonkeyMuxAcpTransportState state) {

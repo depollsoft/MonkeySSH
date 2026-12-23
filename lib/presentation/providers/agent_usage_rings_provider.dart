@@ -166,7 +166,11 @@ final agentUsageRingsProvider = StreamProvider.autoDispose
         if (usage == null) return null;
         final time = now();
         final reportedAt = usage.checkedAt!;
-        final windows = {for (final window in usage.windows) window.label};
+        // A window without a figure would leave its ring empty.
+        final windows = {
+          for (final window in usage.windows)
+            if (window.usedPercent?.isFinite ?? false) window.label,
+        };
         final current =
             windows.containsAll(accountWindows ?? {'5 hours', 'Weekly'}) &&
             time.difference(reportedAt) <
