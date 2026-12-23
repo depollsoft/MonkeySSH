@@ -81,6 +81,9 @@ type acpTranscriptEntry struct {
 	// messageID is the normalized update.messageId for user message entries.
 	messageID string
 	prompt    bool
+	// sent marks the provider's own copy of a prompt the bridge forwarded,
+	// which takes the place of the entry with prompt set.
+	sent bool
 	// chunk is the parsed form of the newest entry while deltas still merge.
 	chunk *acpTextChunk
 	// sealed stops later deltas merging in, across a load's start or end.
@@ -296,7 +299,7 @@ func (b *acpBridge) removeTranscriptEntriesLocked(remove func(int, *acpTranscrip
 
 // appendTranscriptLocked records a display notification the provider sent.
 func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint64, data json.RawMessage) {
-	if b.rewoundChildren[sessionID] {
+	if b.heardFromRewoundChildLocked(sessionID) {
 		return
 	}
 	switch kind {
@@ -351,6 +354,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 	}
 	sessionID = b.transcript.internSession(sessionID)
 	var entryMessageID string
+	sent := false
 	if kind == "user_message" {
 		if userMsg, ok := parseAcpUserMessageUpdate(data); ok {
 			if userMsg.hasContent {
@@ -379,6 +383,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 					if userMsg.messageID == "" {
 						return
 					}
+					sent = true
 					if userMsg.hasContent {
 						if b.replaceCommittedEntriesInPlaceLocked(func(entry *acpTranscriptEntry) bool {
 							return b.stagedLoadLocked(entry) == nil &&
@@ -446,6 +451,7 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 		kind:      kind,
 		data:      data,
 		messageID: entryMessageID,
+		sent:      sent,
 		load:      replaying,
 	})
 }
@@ -764,6 +770,9 @@ func (b *acpBridge) replaceCommittedEntriesInPlaceLocked(
 	entries := b.transcript.entries
 	kept := entries[:0]
 	for i, entry := range entries {
+		if match(entry) && (entry.prompt || entry.sent) {
+			replacement.sent = true
+		}
 		if i == firstIndex {
 			b.transcript.bytes -= entry.bytes
 			b.transcript.bytes += replacement.bytes
@@ -823,6 +832,7 @@ func (b *acpBridge) reconcilePromptMessageIDLocked(requestID, sessionID, message
 			entry.kind == "user_message" &&
 			entry.messageID == messageID {
 			hasAuthoritative = true
+			entry.sent = true
 			break
 		}
 	}

@@ -165,7 +165,8 @@ type acpTranscriptUnit struct {
 // placeTranscriptLocked returns where the unit each entry of sessionID's
 // conversation belongs to begins, and the units by name. Like the client, it
 // takes a message that goes on after a prompt sent from here, such as a
-// steer, for a new part of the conversation.
+// steer, for a new part of the conversation. A user message of a loaded
+// history does not split one.
 func (b *acpBridge) placeTranscriptLocked(sessionID string) (
 	map[*acpTranscriptEntry]uint64,
 	map[acpTranscriptUnitKey]acpTranscriptUnit,
@@ -195,7 +196,7 @@ func (b *acpBridge) placeTranscriptLocked(sessionID string) (
 			units[key] = unit
 		}
 		placed[entry] = start
-		if entry.prompt {
+		if entry.prompt || entry.sent {
 			lastPrompt, prompted = start, true
 		}
 	}
@@ -266,11 +267,8 @@ func (b *acpBridge) forgetChildrenLocked(forget func(*acpChildAssociation) bool)
 	b.transcript.cursors = slices.DeleteFunc(b.transcript.cursors, func(cursor acpTranscriptCursor) bool {
 		return gone[cursor.sessionID]
 	})
-	if b.rewoundChildren == nil || len(b.rewoundChildren) >= acpMaxChildrenPerRoot {
-		b.rewoundChildren = make(map[string]bool, len(gone))
-	}
 	for child := range gone {
-		b.rewoundChildren[child] = true
+		b.rememberRewoundChildLocked(child)
 		delete(b.transcript.echoes, child)
 		delete(b.subagents, child)
 		delete(b.hostChildren, child)
@@ -282,6 +280,41 @@ func (b *acpBridge) forgetChildrenLocked(forget func(*acpChildAssociation) bool)
 		// Its lock is taken before this one elsewhere.
 		go b.handoff.forgetRewound(b, gone)
 	}
+}
+
+// acpRewoundChildrenMax bounds the removed subagents a bridge remembers.
+const acpRewoundChildrenMax = 2048
+
+// rememberRewoundChildLocked keeps child, which a rewind removed, from coming
+// back with what it still sends. Past the bound, the child that has been
+// quiet for longest is forgotten: one that still works is heard from.
+func (b *acpBridge) rememberRewoundChildLocked(child string) {
+	if b.rewoundChildren == nil {
+		b.rewoundChildren = make(map[string]uint64)
+	}
+	b.rewoundHeard++
+	b.rewoundChildren[child] = b.rewoundHeard
+	if len(b.rewoundChildren) <= acpRewoundChildrenMax {
+		return
+	}
+	quietest, since := child, b.rewoundHeard
+	for id, heard := range b.rewoundChildren {
+		if heard < since {
+			quietest, since = id, heard
+		}
+	}
+	delete(b.rewoundChildren, quietest)
+}
+
+// heardFromRewoundChildLocked reports whether a rewind removed the session
+// that just sent something, and notes that it still does.
+func (b *acpBridge) heardFromRewoundChildLocked(sessionID string) bool {
+	if _, removed := b.rewoundChildren[sessionID]; !removed {
+		return false
+	}
+	b.rewoundHeard++
+	b.rewoundChildren[sessionID] = b.rewoundHeard
+	return true
 }
 
 // acpRewindMaxWait is how long an unanswered rewind keeps prompts out. The
@@ -345,26 +378,43 @@ func (b *acpBridge) admitPrompt(envelope acpEnvelope) error {
 		return errAcpSessionRewinding
 	}
 	b.reserveInFlightLocked(key, session)
-	if envelope.method == acpPromptMethod && session != "" {
-		if b.inFlightPromptSessions == nil {
-			b.inFlightPromptSessions = make(map[string]string)
-		}
-		b.inFlightPromptSessions[key] = session
+	if session != "" {
+		b.notePromptInFlightLocked(envelope.method, key, session)
 	}
 	return nil
 }
 
+// notePromptInFlightLocked remembers which session a prompt or a steer is
+// for, until the provider answers it.
+func (b *acpBridge) notePromptInFlightLocked(method, id, session string) {
+	switch method {
+	case acpPromptMethod:
+		if b.inFlightPromptSessions == nil {
+			b.inFlightPromptSessions = make(map[string]string)
+		}
+		b.inFlightPromptSessions[id] = session
+	case acpSteeringMethod:
+		if b.inFlightSteers == nil {
+			b.inFlightSteers = make(map[string]string)
+		}
+		b.inFlightSteers[id] = session
+	}
+}
+
 // admitRewindLocked registers a client's session/rewind, or refuses it while
-// a prompt is on its way to the agent or running: another device may have
-// sent one that the device asking has not heard of.
+// a prompt is on its way to the agent or running, or the agent has not said
+// whether it takes a steer: another device may have sent one that the device
+// asking has not heard of.
 func (b *acpBridge) admitRewindLocked(id, sessionID string) error {
 	if b.promptInFlightLocked(sessionID) || b.hostTurns[sessionID] != nil ||
 		b.rewindInFlightLocked(sessionID) {
 		return errAcpSessionWorking
 	}
-	for _, session := range b.inFlightPromptSessions {
-		if session == sessionID {
-			return errAcpSessionWorking
+	for _, inFlight := range []map[string]string{b.inFlightPromptSessions, b.inFlightSteers} {
+		for _, session := range inFlight {
+			if session == sessionID {
+				return errAcpSessionWorking
+			}
 		}
 	}
 	if b.rewindRequests == nil {

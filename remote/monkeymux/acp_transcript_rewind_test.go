@@ -211,6 +211,76 @@ func TestAcpTranscriptRewindForgetsTheSubagentsItRemoves(t *testing.T) {
 	}
 }
 
+// However many subagents rewinds removed, the ones that still work stay gone.
+func TestAcpTranscriptRewindRemembersRemovedSubagentsThatStillWork(t *testing.T) {
+	bridge := newTestAcpBridge()
+	remove := func(ids ...string) {
+		t.Helper()
+		publishTranscriptTest(t, bridge, rewindTestMessage("user_message", "u1", "go"))
+		publishTranscriptTest(t, bridge, rewindTestCursor("c1", `{"type":"user_message","messageId":"u1","position":"before"}`))
+		for _, id := range ids {
+			publishTranscriptTest(t, bridge, string(subagentUpdate("root", id, `{"state":"running"}`)))
+		}
+		publishTranscriptTest(t, bridge, rewindTestRewound("c1"))
+	}
+	batch := make([]string, 200)
+	remove("quiet", "busy")
+	for round := 0; round*len(batch) <= acpRewoundChildrenMax; round++ {
+		for i := range batch {
+			batch[i] = fmt.Sprintf("child-%d-%d", round, i)
+		}
+		remove(batch...)
+		publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("busy", "agent_message_chunk", "m1", "late"))
+		publishTranscriptTest(t, bridge, string(subagentUpdate("root", "busy", `{"state":"running"}`)))
+		if got := rewindTestChildren(bridge); got != "" {
+			t.Fatalf("after round %d = %s, want nothing back", round, got)
+		}
+	}
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	if got := len(bridge.rewoundChildren); got != acpRewoundChildrenMax {
+		t.Fatalf("remembered = %d, want %d", got, acpRewoundChildrenMax)
+	}
+	if _, kept := bridge.rewoundChildren["quiet"]; kept {
+		t.Fatal("the quietest subagent was not the one forgotten")
+	}
+}
+
+// An agent can go on with a message ID after a later prompt. What follows the
+// prompt is a new part, also once the agent's own copy of the prompt has
+// taken the place of the one recorded when it was sent.
+func TestAcpTranscriptRewindSplitsARecurringReplyAtAnEchoedPrompt(t *testing.T) {
+	const (
+		ack    = `{"jsonrpc":"2.0","id":2,"result":{"messageId":"u2"}}`
+		echo   = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"user_message","messageId":"u2","content":[{"type":"text","text":"second"}]}}}`
+		before = `{"type":"user_message","messageId":"u2","position":"before"}`
+	)
+	for name, frames := range map[string][]string{
+		"acknowledged":                    {ack},
+		"echoed":                          {echo},
+		"echoed, then acknowledged":       {echo, ack},
+		"acknowledged, then echoed twice": {ack, echo, echo},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bridge := newTestAcpBridge()
+			bridge.mu.Lock()
+			bridge.initializeResult = json.RawMessage(`{"protocolVersion":2}`)
+			bridge.mu.Unlock()
+			publishTranscriptTest(t, bridge, rewindTestMessage("agent_message_chunk", "a1", "one"))
+			transcriptTestPrompt(t, bridge, "session/prompt", 2, "second")
+			for _, frame := range frames {
+				publishTranscriptTest(t, bridge, frame)
+			}
+			publishTranscriptTest(t, bridge, rewindTestMessage("agent_message_chunk", "a1", "two"))
+			publishTranscriptTest(t, bridge, rewindTestCursor("c2", before))
+			publishTranscriptTest(t, bridge, rewindTestRewound("c2"))
+			assertTranscriptTail(t, readTranscriptTail(t, bridge),
+				transcriptTestUpdate{"agent_message_chunk", "one"},
+			)
+		})
+	}
+}
+
 // A load replays a subagent's announcement later than it first arrived, so
 // the subagent takes its place in the history the load brought.
 func TestAcpTranscriptRewindPlacesSubagentsWhereALoadPutThem(t *testing.T) {
@@ -285,6 +355,20 @@ func TestAcpRewindKeepsPromptsOfOtherDevicesOut(t *testing.T) {
 	sendTestClientInput(t, ipad, testRewindInput)
 	expectNoProviderLine(t, lines)
 	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"prompt-phone","result":{"stopReason":"end_turn"}}`)
+	sendTestClientInput(t, ipad, testRewindInput)
+	if line := nextProviderLine(t, lines); line != testRewindInput {
+		t.Fatalf("provider input = %s, want the rewind", line)
+	}
+
+	// So does a steer the agent has not answered, turn or no turn.
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"rewind-1","result":{}}`)
+	sendTestClientInput(t, iphone, testPadSteer)
+	if line := nextProviderLine(t, lines); line != testPadSteer {
+		t.Fatalf("provider input = %s, want the steer", line)
+	}
+	sendTestClientInput(t, ipad, testRewindInput)
+	expectNoProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"steer-pad","result":{}}`)
 	sendTestClientInput(t, ipad, testRewindInput)
 	if line := nextProviderLine(t, lines); line != testRewindInput {
 		t.Fatalf("provider input = %s, want the rewind", line)

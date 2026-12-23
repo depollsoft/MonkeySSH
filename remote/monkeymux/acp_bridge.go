@@ -333,8 +333,10 @@ type acpBridge struct {
 	childAssociations    []acpChildAssociation
 	childIndex           map[string]int
 	// rewoundChildren holds the children a rewind removed, whose late updates
-	// must not bring them back.
-	rewoundChildren map[string]bool
+	// must not bring them back, with when each was last heard from, counted
+	// by rewoundHeard.
+	rewoundChildren map[string]uint64
+	rewoundHeard    uint64
 	// rewindRequests holds each session/rewind the agent has not answered.
 	rewindRequests      map[string]acpRewindRequest
 	rootChildCounts     map[string]int // only roots established by client session setup
@@ -397,6 +399,7 @@ type acpBridge struct {
 	inFlightTurns          map[string]struct{}
 	inFlightSessions       map[string]string // request ID to the session it names
 	inFlightPromptSessions map[string]string // session/prompt request ID to session ID
+	inFlightSteers         map[string]string // _session/steering request ID to session ID
 	inFlightAuthRequests   map[string]struct{}
 	privateResponseClients map[string]string
 	subagents              map[string]acpSubagentActivity
@@ -1685,6 +1688,7 @@ func (b *acpBridge) waitForProvider() {
 	b.inFlightTurns = map[string]struct{}{}
 	b.inFlightSessions = nil
 	b.inFlightPromptSessions = nil
+	b.inFlightSteers = nil
 	b.rewindRequests = nil
 	b.announcedSteers = nil
 	b.inFlightAuthRequests = map[string]struct{}{}
@@ -2339,12 +2343,11 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		}
 		return true
 	}
-	if b.rewoundChildren[child.Update.Child] || b.rewoundChildren[child.Parent] {
+	parentRewound := b.heardFromRewoundChildLocked(child.Parent)
+	if b.heardFromRewoundChildLocked(child.Update.Child) || parentRewound {
 		if child.discoveredInLoad == "" {
 			// A subagent of a removed one goes with it.
-			if len(b.rewoundChildren) < acpMaxChildrenPerRoot {
-				b.rewoundChildren[child.Update.Child] = true
-			}
+			b.rememberRewoundChildLocked(child.Update.Child)
 			return false
 		}
 		// The agent's own history still has it.
@@ -2498,12 +2501,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 			b.inFlightSessions = make(map[string]string)
 		}
 		b.inFlightSessions[id] = session
-		if envelope.method == acpPromptMethod {
-			if b.inFlightPromptSessions == nil {
-				b.inFlightPromptSessions = make(map[string]string)
-			}
-			b.inFlightPromptSessions[id] = session
-		}
+		b.notePromptInFlightLocked(envelope.method, id, session)
 	}
 	if isAcpAuthMethod(envelope.method) {
 		if b.inFlightAuthRequests == nil {
@@ -2593,6 +2591,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.inFlightTurns, id)
 	delete(b.inFlightSessions, id)
 	delete(b.inFlightPromptSessions, id)
+	delete(b.inFlightSteers, id)
 	delete(b.rewindRequests, id)
 	delete(b.announcedSteers, id)
 	delete(b.inFlightAuthRequests, id)
@@ -3258,6 +3257,7 @@ func (b *acpBridge) publishRouted(
 		delete(b.inFlightTurns, providerResponseID)
 		delete(b.inFlightSessions, providerResponseID)
 		delete(b.inFlightPromptSessions, providerResponseID)
+		delete(b.inFlightSteers, providerResponseID)
 		delete(b.rewindRequests, providerResponseID)
 		b.settleAnnouncedSteerLocked(providerResponseID, envelope)
 		b.settleConfigOptionRequestLocked(providerResponseID, envelope)
