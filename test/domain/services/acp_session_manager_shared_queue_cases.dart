@@ -23,6 +23,16 @@ import '../../helpers/acp_test_fakes.dart';
 
 Future<void> _pump() => pumpAcpEventLoop();
 
+/// Waits for [condition], for a while at most, and then a little longer for
+/// anything that should not follow it.
+Future<void> _settle(bool Function() condition) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 2));
+  }
+  await Future<void>.delayed(const Duration(milliseconds: 40));
+}
+
 const _a = 'monkeyssh-user-q-a';
 const _b = 'monkeyssh-user-q-b';
 
@@ -372,7 +382,11 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       turnDone(key, waiting.id, result: const {'stopReason': 'end_turn'});
       turnsInFlight = 0;
       await waiting.second;
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+      await _settle(
+        () =>
+            wireOf(key).methods.contains('session/load') &&
+            stateOf(key).promptStatus == AcpPromptStatus.idle,
+      );
       expect(
         wireOf(key).methods.where((method) => method == 'session/load'),
         hasLength(1),
@@ -398,7 +412,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       losesHistory();
       await Future<void>.delayed(Duration.zero);
       manager.prompt(key, const [AcpTextContent('one')]).ignore();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await _settle(() => promptTexts.isNotEmpty);
 
       expect(ops(key), isEmpty);
       expect(loadsAndPrompts(key), ['session/load', 'session/prompt']);
@@ -417,7 +431,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
           manager.prompt(key, const [AcpTextContent('late')]).ignore();
         };
       };
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await _settle(() => promptTexts.isNotEmpty);
 
       expect(ops(key), isEmpty);
       expect(loadsAndPrompts(key), ['session/load', 'session/prompt']);
@@ -428,12 +442,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
         'it', () async {
       final key = await start();
       await anotherDevicesTurn(key);
-      connector.errorControllers.last.add(
-        const MonkeyMuxAcpBridgeException(
-          MonkeyMuxAcpBridgeErrorKind.replayOverflow,
-          'overflow',
-        ),
-      );
+      losesHistory();
       await _pump();
       // While a turn runs the bridge takes prompts as ever, and sends them
       // even when this device goes away.
@@ -452,14 +461,9 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
         turnsInFlight = 0;
         manager.prompt(key, const [AcpTextContent('late')]).ignore();
       };
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await _settle(() => promptTexts.isNotEmpty);
       expect(ops(key), [add]);
-      expect(
-        wireOf(key).methods.where(
-          (method) => method == 'session/load' || method == 'session/prompt',
-        ),
-        ['session/load', 'session/prompt'],
-      );
+      expect(loadsAndPrompts(key), ['session/load', 'session/prompt']);
       expect(promptTexts, ['late']);
     });
 

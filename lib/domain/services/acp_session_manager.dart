@@ -7916,6 +7916,13 @@ class _SessionController {
   /// Completes when the running history load is over, or `null` without one.
   Future<void>? _historyLoadDone;
 
+  /// Whether the transport lost its connection during the running load.
+  bool _loadLostConnection = false;
+
+  /// Whether the bridge no longer had all the output from that time, which
+  /// may have been part of the replay.
+  bool _loadMissedOutput = false;
+
   /// The transcript tail a running history load holds back from the timeline.
   final _loadReplayedTail = <AcpSessionNotification>[];
 
@@ -10653,6 +10660,8 @@ class _SessionController {
     _checkSetupAuthorization(cancelled);
     final done = Completer<void>();
     _historyLoadDone = done.future;
+    _loadLostConnection = false;
+    _loadMissedOutput = false;
     try {
       return await _runHistoryLoad(sessionId, workspace, cancelled);
     } finally {
@@ -10970,7 +10979,9 @@ class _SessionController {
           !historyLost &&
           replayed != null &&
           (hasHistory || _timelineBuilder.isEmpty)) {
-        _historyGap = false;
+        // Output missing from a connection opened before the load asked for
+        // the history is part of that history.
+        if (!_loadMissedOutput) _historyGap = false;
         final loadedLabels = <String, AcpChildLabel>{
           ...replayed.childLabels,
           ...?_loadingChildLabels,
@@ -11013,7 +11024,7 @@ class _SessionController {
           _state = _state.copyWith(clearHandoffContextResetAfterOrder: true);
         }
         _remoteToLocalUserMessageIds.clear();
-        if (hasHistory) _clearReplayOverflowWarning();
+        if (hasHistory && !_loadMissedOutput) _clearReplayOverflowWarning();
         _timelineBuilder = replayed
           ..retainPendingToolCalls({
             for (final request in _pendingPermissionRequests)
@@ -16540,6 +16551,7 @@ class _SessionController {
         transportState.status == MonkeyMuxAcpTransportStatus.connected;
     final reconnected = connected && !_queueTransportConnected;
     _queueTransportConnected = connected;
+    if (!connected && _historyLoadDone != null) _loadLostConnection = true;
     if (reconnected) {
       // An agent that refused to load the history may do so by now. On the
       // first connection the setup is still to ask.
@@ -16763,6 +16775,7 @@ class _SessionController {
       );
       _historyGap = true;
       _historyGapTried = false;
+      if (_loadLostConnection) _loadMissedOutput = true;
       _fillHistoryGap();
       return;
     }

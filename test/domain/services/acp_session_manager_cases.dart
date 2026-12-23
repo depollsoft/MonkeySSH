@@ -11660,6 +11660,17 @@ void registerDomainServicesAcpSessionManagerTests() {
             ),
           );
 
+      void transportIs(AcpSessionKey key, MonkeyMuxAcpTransportStatus status) =>
+          connector
+              .statesFor(key.bridgeId)
+              .add(
+                MonkeyMuxAcpTransportState(
+                  status: status,
+                  bridgeId: key.bridgeId,
+                  lastDeliveredSequence: 0,
+                ),
+              );
+
       List<String> transcript(AcpSessionKey key) => [
         for (final entry
             in manager.state
@@ -11887,7 +11898,8 @@ void registerDomainServicesAcpSessionManagerTests() {
         // This transport began with a baseline, so its history has to load.
         connector.skippedHistoricalReplay = true;
         reportOverflow(key);
-        await Future<void>.delayed(const Duration(milliseconds: 200));
+        await _waitUntil(() => failing.loadRequests.isNotEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
         expect(failing.loadRequests, hasLength(1));
         expect(transcript(key), ['early']);
         expect(
@@ -11993,6 +12005,9 @@ void registerDomainServicesAcpSessionManagerTests() {
         await _pump();
         gate.complete();
         expect(await reattaching, isA<AcpSessionLaunchStarted>());
+        await _waitUntil(
+          () => transcript(key).contains('the whole conversation'),
+        );
         await Future<void>.delayed(const Duration(milliseconds: 60));
 
         expect(transcript(key), ['the whole conversation']);
@@ -12064,9 +12079,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           };
           expect(await reattach(key), isA<AcpSessionLaunchStarted>());
           await _waitUntil(
-            () => transcript(key).contains('the whole conversation'),
+            () =>
+                transcript(key).contains('the whole conversation') &&
+                manager.state.byKeyValue(key.value)!.promptStatus ==
+                    AcpPromptStatus.idle,
           );
-          await Future<void>.delayed(const Duration(milliseconds: 60));
 
           expect(count(r'$/cancel_request'), 1);
           expect(transcript(key), ['the whole conversation']);
@@ -12101,16 +12118,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         await _pump();
         await drop(key);
         await reattach(key);
-        void transportIs(MonkeyMuxAcpTransportStatus status) => connector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: status,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
-        transportIs(MonkeyMuxAcpTransportStatus.connected);
+        transportIs(key, MonkeyMuxAcpTransportStatus.connected);
         reportOverflow(key);
         await _waitUntil(() => server.resumedIds.length > 1);
         await Future<void>.delayed(const Duration(milliseconds: 60));
@@ -12119,13 +12127,60 @@ void registerDomainServicesAcpSessionManagerTests() {
         server
           ..loadErrorMessage = null
           ..replayTextOnLoad = 'the whole conversation';
-        transportIs(MonkeyMuxAcpTransportStatus.reconnecting);
-        transportIs(MonkeyMuxAcpTransportStatus.connected);
-        await _waitUntil(() => server.loadRequests.length > 1);
+        transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
+        transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+        await _waitUntil(
+          () => transcript(key).contains('the whole conversation'),
+        );
         await Future<void>.delayed(const Duration(milliseconds: 60));
         expect(server.loadRequests, hasLength(2));
         expect(transcript(key), ['the whole conversation']);
       });
+
+      for (final replaced in [true, false]) {
+        test(
+          replaced
+              ? 'a load whose replay lost output is done again'
+              : 'a load covers output lost before it asked for the history',
+          () async {
+            final answer = Completer<void>();
+            final server = _FakeAcpServer(replayTextOnLoad: 'the end')
+              ..loadAnswerGate = answer.future;
+            serve([_FakeAcpServer(), server]);
+            final key = await startCopilot();
+            await drop(key);
+            await reattach(key);
+            transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+            reportOverflow(key);
+            await _waitUntil(() => server.loadRequests.isNotEmpty);
+
+            if (replaced) {
+              transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
+              transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+            }
+            reportOverflow(key);
+            await _pump();
+            server
+              ..replayTextOnLoad = 'the whole conversation'
+              ..loadAnswerGate = null;
+            answer.complete();
+            final loaded = replaced ? 'the whole conversation' : 'the end';
+            await _waitUntil(
+              () =>
+                  transcript(key).contains(loaded) &&
+                  manager.state.byKeyValue(key.value)!.promptStatus ==
+                      AcpPromptStatus.idle,
+            );
+            await Future<void>.delayed(const Duration(milliseconds: 60));
+
+            expect(server.loadRequests, hasLength(replaced ? 2 : 1));
+            expect(transcript(key), [loaded]);
+            final state = manager.state.byKeyValue(key.value)!;
+            expect(state.warning, isNull);
+            expect(state.promptStatus, AcpPromptStatus.idle);
+          },
+        );
+      }
 
       test('an agent that cannot load history is left alone', () async {
         serve([
