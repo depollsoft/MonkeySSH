@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
@@ -14,7 +15,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/incoming_share_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -656,6 +659,62 @@ void main() {
       expect(find.text('Save copy'), findsOneWidget);
       expect(find.text('Open/Share'), findsOneWidget);
     });
+
+    for (final (name, theme) in [
+      ('light', FluttyTheme.light),
+      ('dark', FluttyTheme.dark),
+    ]) {
+      testWidgets('video preview labels are readable in the $name theme', (
+        tester,
+      ) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: buildRemoteVideoPreviewErrorForTesting(
+              fileName: 'demo.mp4',
+              remotePath: '/home/demo/demo.mp4',
+              localPath: 'build/sftp-video-preview-test/demo.mp4',
+              errorMessage: 'Unsupported codec',
+              sizeBytes: 42,
+              modifiedAt: DateTime.utc(2024, 1, 2, 3, 4, 5),
+              mimeType: 'video/mp4',
+            ),
+          ),
+        );
+
+        final card = tester
+            .widget<Material>(
+              find
+                  .descendant(
+                    of: find.byType(Card),
+                    matching: find.byType(Material),
+                  )
+                  .first,
+            )
+            .color!;
+        for (final label in [
+          'Path',
+          'Size',
+          'Modified',
+          'MIME',
+          'Cached copy',
+        ]) {
+          final text = tester.renderObject<RenderParagraph>(find.text(label));
+          expect(
+            contrastRatio(text.text.style!.color!, card),
+            greaterThanOrEqualTo(4.5),
+            reason: label,
+          );
+        }
+        expect(
+          tester
+                  .getRect(find.text('build/sftp-video-preview-test/demo.mp4'))
+                  .left -
+              tester.getRect(find.text('Cached copy')).right,
+          greaterThanOrEqualTo(8),
+        );
+      });
+    }
 
     testWidgets('video preview keeps clear of the iPhone Duo vertical bar', (
       tester,
