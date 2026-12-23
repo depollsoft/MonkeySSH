@@ -7865,6 +7865,10 @@ class _SessionController {
   /// running. Its requests are shown, since it waits for the answer, but
   /// nothing else brings it back unless a load does.
   final _rewoundChildren = <String>{};
+
+  /// Those of [_rewoundChildren] that the history load under way lists. They
+  /// are back once its history is adopted, and stay removed if it is not.
+  Set<String>? _childrenBackInLoad;
   final _childLabels = <String, AcpChildLabel>{};
   Map<String, AcpChildLabel>? _loadingChildLabels;
   Map<String, ({bool needsTitle, bool needsDescription})>?
@@ -8003,6 +8007,9 @@ class _SessionController {
   // Notifications that were history when they arrived: bridge replay or a
   // session/load in flight. They get no live time.
   final _historicalNotifications = Expando<bool>('historical ACP update');
+  // Those of them that arrived during a session/load. What a bridge replays
+  // otherwise did happen in this conversation, while the app was not there.
+  final _loadNotifications = Expando<bool>('ACP update during a load');
   Future<void>? _sessionUpdatePumpFuture;
   var _sessionUpdatesEnqueued = 0;
   var _sessionUpdatesApplied = 0;
@@ -10834,6 +10841,7 @@ class _SessionController {
       );
       loadingTimeline = ownTimeline;
       _loadingTimelineBuilder = ownTimeline;
+      _childrenBackInLoad = {};
       _reseedActiveModelFromRemote = true;
       _loadingChildLabels = <String, AcpChildLabel>{};
       _deferredLoadLabelFields =
@@ -11074,12 +11082,19 @@ class _SessionController {
               for (final prompt in _promptQueue) prompt.localMessageId,
             },
           );
+        if (_rewoundChildren.isNotEmpty) {
+          // A worker reads the load without announcing its subagents here.
+          _rewoundChildren
+            ..removeAll(_childrenBackInLoad ?? const {})
+            ..removeAll(_childrenInTimeline());
+        }
       } else if (!revoked && replayed != null) {
         // Only the local answers survive a discarded replay. An adopted
         // replay already has them in order among the provider's messages.
         _timelineBuilder.retainQuestionResponsesFrom(replayed);
       }
       _loadingTimelineBuilder = null;
+      _childrenBackInLoad = null;
       _loadingChildLabels = null;
       _deferredLoadLabelFields = null;
       if (!wasPublicationHeld) {
@@ -11707,11 +11722,11 @@ class _SessionController {
       }
       final historical = _isActivelyLoadingSession;
       if (historical) {
-        _rewoundChildren.remove(child);
-      } else if (_rewoundChildren.contains(notification.sessionId)) {
+        if (_rewoundChildren.contains(child)) _childrenBackInLoad?.add(child);
+      } else if (_isRewoundChild(notification.sessionId)) {
         _rememberRewoundChildren({child});
       }
-      if (_rewoundChildren.contains(child)) {
+      if (_isRewoundChild(child)) {
         final reported = AcpJson.objectField(fields, 'state');
         if (!notification.isReplay && reported?['state'] == 'idle') {
           _settleIdleChildRequests(child, reported, receivedRequests);
@@ -11854,7 +11869,7 @@ class _SessionController {
     if (notification.update case final AcpToolCallUpdate update
         when !notification.isReplay &&
             !_isActivelyLoadingSession &&
-            !_rewoundChildren.contains(notification.sessionId)) {
+            !_isRewoundChild(notification.sessionId)) {
       _recordLiveTool(notification.sessionId, update);
     }
     if (notification.sessionId == _key.acpSessionId &&
@@ -12160,6 +12175,12 @@ class _SessionController {
     }
   }
 
+  /// Whether a rewind removed [sessionId], a subagent's session, and no load
+  /// brought it back.
+  bool _isRewoundChild(String sessionId) =>
+      _rewoundChildren.contains(sessionId) &&
+      !(_childrenBackInLoad?.contains(sessionId) ?? false);
+
   void _rememberRewoundChildren(Set<String> children) {
     _rewoundChildren.addAll(children);
     while (_rewoundChildren.length > 256) {
@@ -12255,9 +12276,10 @@ class _SessionController {
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
     // Judged on arrival: publication may be held for other reasons, such as
     // reattaching to a running turn, while its new output is still live.
-    if (notification.isReplay ||
-        _loadingTimelineBuilder != null ||
-        _isActivelyLoadingSession) {
+    if (_loadingTimelineBuilder != null || _isActivelyLoadingSession) {
+      _loadNotifications[notification] = true;
+      _historicalNotifications[notification] = true;
+    } else if (notification.isReplay) {
       _historicalNotifications[notification] = true;
     }
     if (_isRootOutputNotification(notification)) {
@@ -12556,14 +12578,18 @@ class _SessionController {
   }) {
     final update = notification.update;
     // Sent before the rewind that removed the subagent was applied.
-    if (_rewoundChildren.contains(notification.sessionId)) return;
+    if (_isRewoundChild(notification.sessionId)) return;
     final rewinds =
         update is AcpSessionRewoundUpdate &&
         notification.sessionId == _key.acpSessionId &&
-        _historicalNotifications[notification] != true;
-    // Asked before the timeline drops the cursor along with the history.
+        _loadNotifications[notification] != true;
+    // Asked before the timeline drops the cursor along with the history. A
+    // timeline that a load is about to replace says nothing.
     final rewoundOutOfSight =
-        rewinds && !_timelineBuilder.canPlaceCursor(update.cursorId);
+        rewinds &&
+        toTimeline &&
+        !_timelineBuilder.isEmpty &&
+        !_timelineBuilder.canPlaceCursor(update.cursorId);
     if (rewinds) _rewoundCursorId = update.cursorId;
     final childrenBefore = rewinds ? _childrenInTimeline() : const <String>{};
     if (toTimeline) {
@@ -12771,7 +12797,7 @@ class _SessionController {
             );
           case AcpPromptSuggestionsUpdate():
           // The timeline removes the history. Suggestions were for it.
-          case AcpSessionRewoundUpdate() when !notification.isReplay:
+          case AcpSessionRewoundUpdate() when rewinds:
             next = next.copyWith(
               promptSuggestions: const <AcpPromptSuggestion>[],
               notices: rewoundOutOfSight

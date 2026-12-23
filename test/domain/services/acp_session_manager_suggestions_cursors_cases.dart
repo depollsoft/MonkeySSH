@@ -49,7 +49,11 @@ class _Agent implements AcpDecodedTransport {
   /// Live updates, by session, sent while answering `initialize`.
   final List<(String, Map<String, Object?>)> onInitialize;
 
-  final List<Map<String, Object?>> replayOnLoad;
+  List<Map<String, Object?>> replayOnLoad;
+
+  /// When set, `session/load` fails with this JSON-RPC code after its replay.
+  int? loadErrorCode;
+  int loads = 0;
 
   /// Live updates sent right after the `session/load` response.
   final List<Map<String, Object?>> afterLoad;
@@ -126,8 +130,17 @@ class _Agent implements AcpDecodedTransport {
           _reply(id, {'sessionId': 'fork-${++_sessions}'});
         }
       case 'session/load':
+        loads++;
         for (final update in replayOnLoad) {
           push(params['sessionId']! as String, update);
+        }
+        if (loadErrorCode case final code?) {
+          _push({
+            'jsonrpc': '2.0',
+            'id': id,
+            'error': {'code': code, 'message': 'No'},
+          });
+          return;
         }
         _reply(id, <String, Object?>{});
         for (final update in afterLoad) {
@@ -907,19 +920,130 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         },
       );
 
-      test('says so when it cannot tell what was removed', () async {
+      // A bridge replays what another device did while this one was away.
+      for (final replayed in [false, true]) {
+        test('says so when it cannot tell what was removed'
+            '${replayed ? ' while it was away' : ''}', () async {
+          agent.push(key.acpSessionId, {
+            'sessionUpdate': 'session_rewound',
+            'cursorId': 'unknown',
+          }, replayed: replayed);
+          await _pump();
+          expect(messages(), hasLength(4));
+          expect(
+            v2.state.byKeyValue(key.value)!.notices.single.severity,
+            'warning',
+          );
+        });
+      }
+
+      test('follows a rewind made while it was away', () async {
+        agent
+          ..push(key.acpSessionId, {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'gone',
+            'title': 'gone',
+            'state': {'state': 'running'},
+          })
+          ..push(key.acpSessionId, _suggestions(['Run the tests']));
+        await _pump();
+        expect(
+          v2.state.byKeyValue(key.value)!.childStates.keys,
+          contains('gone'),
+        );
         agent.push(key.acpSessionId, {
           'sessionUpdate': 'session_rewound',
-          'cursorId': 'unknown',
-        });
+          'cursorId': 'before:u2',
+        }, replayed: true);
         await _pump();
-        expect(messages(), hasLength(4));
-        expect(
-          v2.state.byKeyValue(key.value)!.notices.single.severity,
-          'warning',
-        );
+        final state = v2.state.byKeyValue(key.value)!;
+        expect(messages(), ['first', 'reply 1']);
+        expect(state.childStates, isEmpty);
+        expect(state.promptSuggestions, isEmpty);
+        expect(state.notices, isEmpty);
       });
     });
+
+    // Joining a turn under way, the chat loads its history again at the end.
+    for (final fails in [true, false]) {
+      test(
+        'a load that ${fails ? 'fails leaves a removed subagent gone' : 'succeeds brings a removed subagent back'}',
+        () async {
+          const launch = {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'gone',
+            'title': 'gone',
+            'state': {'state': 'running'},
+          };
+          Map<String, Object?> answer(String id) => {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': id,
+            'content': {'type': 'text', 'text': id},
+          };
+          final agent = _Agent(replayOnLoad: [answer('m1')]);
+          final joining = _Connector(() => agent)
+            ..bridges.add('bridge')
+            ..inFlightTurns = 1;
+          final manager = build(joining);
+          final launched = await manager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            bridgeId: 'bridge',
+            acpSessionId: 'stored',
+            cwd: '/repo',
+          );
+          final key = (launched as AcpSessionLaunchStarted).key;
+          bool shown() {
+            final state = manager.state.byKeyValue(key.value)!;
+            return state.childStates.containsKey('gone') ||
+                state.timeline.entries.any(
+                  (entry) =>
+                      entry is AcpActivityRecord && entry.kind == 'child' ||
+                      entry is AcpMessageEntry &&
+                          entry.parentToolCallId != null,
+                );
+          }
+
+          agent
+            ..push('stored', answer('m2'))
+            ..push(
+              'stored',
+              _cursor(
+                'c1',
+                anchor: {
+                  'type': 'agent_message',
+                  'messageId': 'm2',
+                  'position': 'before',
+                },
+                capabilities: {'rewind': <String, Object?>{}},
+              ),
+            )
+            ..push('stored', launch);
+          await _pump();
+          expect(shown(), isTrue);
+          agent.push('stored', {
+            'sessionUpdate': 'session_rewound',
+            'cursorId': 'c1',
+          });
+          await _pump();
+          expect(shown(), isFalse);
+
+          final loads = agent.loads;
+          agent
+            ..replayOnLoad = [answer('m1'), launch]
+            ..loadErrorCode = fails ? -32603 : null;
+          joining.inFlightTurns = 0;
+          await _pump();
+          await _pump();
+          expect(agent.loads, loads + 1);
+          agent
+            ..push('stored', launch)
+            ..push('gone', answer('g1'));
+          await _pump();
+          expect(shown(), !fails);
+        },
+      );
+    }
 
     test('times live messages and leaves loaded history untimed', () async {
       final time = DateTime(2026, 11, 29, 21, 42);
