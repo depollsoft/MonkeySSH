@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -43,6 +44,7 @@ import '../widgets/brand_list_skeleton.dart';
 import '../widgets/connection_preview_snippet.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
+import '../widgets/full_screen_video.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/incoming_share.dart';
 import '../widgets/markdown_document_view.dart';
@@ -229,6 +231,21 @@ Widget buildRemoteVideoPreviewErrorForTesting({
   modifiedAt: modifiedAt,
   mimeType: mimeType,
   initialError: errorMessage,
+);
+
+/// Builds a video preview screen that plays through [controllerFactory].
+@visibleForTesting
+Widget buildRemoteVideoPreviewForTesting({
+  required String fileName,
+  required String remotePath,
+  required String localPath,
+  required VideoPlayerController Function(File file) controllerFactory,
+}) => _RemoteVideoViewerScreen(
+  fileName: fileName,
+  localFile: File(localPath),
+  remotePath: remotePath,
+  sizeBytes: 0,
+  controllerFactory: controllerFactory,
 );
 
 /// Pushes the SFTP browser in remote-file selection mode.
@@ -4771,6 +4788,7 @@ class _RemoteVideoViewerScreen extends StatefulWidget {
     this.modifiedAt,
     this.mimeType,
     this.initialError,
+    this.controllerFactory = VideoPlayerController.file,
   });
 
   final String fileName;
@@ -4780,6 +4798,7 @@ class _RemoteVideoViewerScreen extends StatefulWidget {
   final DateTime? modifiedAt;
   final String? mimeType;
   final String? initialError;
+  final VideoPlayerController Function(File file) controllerFactory;
 
   @override
   State<_RemoteVideoViewerScreen> createState() =>
@@ -4787,8 +4806,14 @@ class _RemoteVideoViewerScreen extends StatefulWidget {
 }
 
 class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
+  static const _minVideoHeight = 120.0;
+
+  /// The space above the video and around its controls.
+  static const _videoMargins = 16.0 + 12 + 16;
+
   VideoPlayerController? _controller;
   String? _error;
+  var _fullScreen = false;
   var _keepCachedFile = false;
   var _activeExports = 0;
   var _deleteCachedFileOnExportComplete = false;
@@ -4803,7 +4828,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
   }
 
   Future<void> _initializeController() async {
-    final controller = VideoPlayerController.file(widget.localFile);
+    final controller = widget.controllerFactory(widget.localFile);
     _controller = controller..addListener(_handleVideoValueChanged);
     try {
       await controller.initialize();
@@ -4845,7 +4870,20 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
       }
       return;
     }
-    if (_error == null) {
+    // Full screen covers this page, so its position can wait.
+    if (_error == null && !_fullScreen) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _openFullScreen(VideoPlayerController controller) async {
+    if (_fullScreen) {
+      return;
+    }
+    _fullScreen = true;
+    await FullScreenVideoScreen.open(context, controller: controller);
+    _fullScreen = false;
+    if (mounted) {
       setState(() {});
     }
   }
@@ -4929,26 +4967,54 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
   ) {
     final theme = Theme.of(context);
     final videoValue = controller.value;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
 
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        DecoratedBox(
-          decoration: const BoxDecoration(color: Colors.black),
-          child: AspectRatio(
-            aspectRatio: videoValue.aspectRatio == 0
-                ? 16 / 9
-                : videoValue.aspectRatio,
-            child: VideoPlayer(controller),
+    return LayoutBuilder(
+      builder: (context, constraints) => ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // A tall video, or any video on a phone held sideways, shrinks to
+          // leave the controls in view.
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: math.max(
+                _minVideoHeight,
+                constraints.maxHeight -
+                    bottomInset -
+                    _videoMargins -
+                    VideoPlaybackControls.heightFor(
+                      context,
+                      width: constraints.maxWidth - 32,
+                      duration: videoValue.duration,
+                    ),
+              ),
+            ),
+            child: ColoredBox(
+              color: Colors.black,
+              child: Center(
+                heightFactor: 1,
+                child: AspectRatio(
+                  aspectRatio: videoValue.aspectRatio,
+                  child: VideoPlayer(controller),
+                ),
+              ),
+            ),
           ),
-        ),
-        const SizedBox(height: 12),
-        _buildPlaybackControls(context, controller),
-        const SizedBox(height: 16),
-        Text('Remote video', style: theme.textTheme.titleMedium),
-        const SizedBox(height: 8),
-        _buildMetadataCard(context),
-      ],
+          const SizedBox(height: 12),
+          VideoPlaybackControls(
+            value: videoValue,
+            onPlayPause: () => unawaited(
+              videoValue.isPlaying ? controller.pause() : controller.play(),
+            ),
+            onSeek: (position) => unawaited(controller.seekTo(position)),
+            onToggleFullScreen: () => unawaited(_openFullScreen(controller)),
+          ),
+          const SizedBox(height: 16),
+          Text('Remote video', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          _buildMetadataCard(context),
+        ],
+      ),
     );
   }
 
@@ -4997,56 +5063,6 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
       _buildMetadataCard(context),
     ],
   );
-
-  Widget _buildPlaybackControls(
-    BuildContext context,
-    VideoPlayerController controller,
-  ) {
-    final value = controller.value;
-    final duration = value.duration;
-    final position = value.position > duration ? duration : value.position;
-    final canSeek = duration.inMilliseconds > 0;
-    final max = canSeek ? duration.inMilliseconds.toDouble() : 1.0;
-    final sliderValue = canSeek
-        ? position.inMilliseconds.clamp(0, duration.inMilliseconds).toDouble()
-        : 0.0;
-
-    return Column(
-      children: [
-        Row(
-          children: [
-            IconButton.filled(
-              onPressed: () {
-                if (value.isPlaying) {
-                  unawaited(controller.pause());
-                } else {
-                  unawaited(controller.play());
-                }
-              },
-              icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
-              tooltip: value.isPlaying ? 'Pause' : 'Play',
-            ),
-            const SizedBox(width: 12),
-            Text(_formatVideoDuration(position)),
-            Expanded(
-              child: Slider(
-                value: sliderValue,
-                max: max,
-                onChanged: canSeek
-                    ? (value) => unawaited(
-                        controller.seekTo(
-                          Duration(milliseconds: value.round()),
-                        ),
-                      )
-                    : null,
-              ),
-            ),
-            Text(_formatVideoDuration(duration)),
-          ],
-        ),
-      ],
-    );
-  }
 
   Widget _buildMetadataCard(BuildContext context) => Card(
     child: Padding(
@@ -5114,16 +5130,6 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
   String _playbackErrorMessage(Object _) =>
       'This platform could not decode or play the video. Try saving or '
       'opening the cached copy in another app.';
-
-  String _formatVideoDuration(Duration duration) {
-    final hours = duration.inHours;
-    final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
-    if (hours > 0) {
-      return '$hours:$minutes:$seconds';
-    }
-    return '$minutes:$seconds';
-  }
 }
 
 class _RemoteImageViewerScreen extends StatelessWidget {
