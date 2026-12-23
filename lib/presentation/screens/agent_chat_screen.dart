@@ -5443,18 +5443,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (!(confirmed ?? false) || !mounted || _key != key || _rewinding) return;
     setState(() => _rewinding = true);
     composer.sendingPaused = true;
-    AcpSessionError? error;
+    final AcpRewindResult result;
     try {
-      error = await manager.rewindSession(key, edit.cursorId);
+      result = await manager.rewindSession(key, edit.cursorId);
     } finally {
       composer.sendingPaused = false;
       if (mounted) setState(() => _rewinding = false);
     }
-    if (error != null) {
-      _showSnack(error.message);
-      return;
-    }
-    if (edit.text.isEmpty) return;
+    if (result.error case final error? when mounted) _showSnack(error.message);
+    if (!result.mayHaveRemoved || edit.text.isEmpty) return;
     final restored =
         mounted &&
         _key == key &&

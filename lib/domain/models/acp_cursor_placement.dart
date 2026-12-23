@@ -85,10 +85,21 @@ final class AcpCursorPlacement {
   }
 
   /// Index of the first entry after the position [anchor] marks, or null
-  /// when it has no place here.
+  /// when it has no place here. A subagent announced right after the anchor
+  /// was started by what comes before the cut and stays with it, and so does
+  /// a plan, which is no part of the conversation.
   int? cutFor(AcpCursorAnchor anchor) {
     final index = indexOf(anchor);
     if (index == null || !anchor.isAfter) return index;
-    return nextRootIndex(index) ?? _entries.length;
+    var next = nextRootIndex(index);
+    while (next != null) {
+      final entry = _entries[next];
+      if (entry is! AcpActivityRecord ||
+          (entry.kind != 'child' && entry.kind != 'plan')) {
+        return next;
+      }
+      next = nextRootIndex(next);
+    }
+    return _entries.length;
   }
 }

@@ -23,6 +23,13 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 
+const _rewound = (error: null, mayHaveRemoved: true);
+
+/// The rewind failed, and the history is known to be as it was.
+final _notRewound = isA<AcpRewindResult>()
+    .having((result) => result.error, 'error', isNotNull)
+    .having((result) => result.mayHaveRemoved, 'mayHaveRemoved', isFalse);
+
 /// A small ACP agent: answers setup, records `session/fork` params, and
 /// pushes session updates on demand or while it answers `session/load`.
 /// Frames go out decoded, as a MonkeyMux bridge delivers them, so a test can
@@ -59,6 +66,12 @@ class _Agent implements AcpDecodedTransport {
 
   /// When set, `session/rewind` fails with this JSON-RPC code.
   int? rewindErrorCode;
+
+  /// Whether a `session/rewind` that fails removed the history first.
+  bool rewindsBeforeError = false;
+
+  /// Takes a `session/rewind` and says nothing about it.
+  bool dropsRewind = false;
   final prompts = <String>[];
   var _sessions = 0;
   bool closed = false;
@@ -122,7 +135,13 @@ class _Agent implements AcpDecodedTransport {
         }
       case 'session/rewind':
         rewindParams.add(params);
+        if (dropsRewind) return;
+        final rewound = {
+          'sessionUpdate': 'session_rewound',
+          'cursorId': params['cursorId'],
+        };
         if (rewindErrorCode case final code?) {
+          if (rewindsBeforeError) push(params['sessionId']! as String, rewound);
           _push({
             'jsonrpc': '2.0',
             'id': id,
@@ -130,10 +149,7 @@ class _Agent implements AcpDecodedTransport {
           });
           return;
         }
-        push(params['sessionId']! as String, {
-          'sessionUpdate': 'session_rewound',
-          'cursorId': params['cursorId'],
-        });
+        push(params['sessionId']! as String, rewound);
         unawaited(
           (rewindGate?.future ?? Future<void>.value()).then(
             (_) => _reply(id, <String, Object?>{}),
@@ -737,7 +753,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       test('edits a live message the agent named', () async {
         // The entry keeps its local id; the cursor names the agent's.
         expect(acpRewindCursors(timeline()).values, ['before:u2']);
-        expect(await v2.rewindSession(key, 'before:u2'), isNull);
+        expect(await v2.rewindSession(key, 'before:u2'), _rewound);
         expect(agent.rewindParams, [
           {'sessionId': key.acpSessionId, 'cursorId': 'before:u2'},
         ]);
@@ -754,10 +770,12 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         final sent = v2.prompt(key, const [AcpTextContent('early')]);
         await _pump();
         expect(agent.prompts, ['first', 'second']);
-        expect((await v2.rewindSession(key, 'before:u2'))?.retryable, isTrue);
+        final second = await v2.rewindSession(key, 'before:u2');
+        expect(second, _notRewound);
+        expect(second.error?.retryable, isTrue);
 
         gate.complete();
-        expect(await rewinding, isNull);
+        expect(await rewinding, _rewound);
         await sent;
         await _pump();
         expect(agent.prompts, ['first', 'second', 'early']);
@@ -765,14 +783,14 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       });
 
       test('never asks for a cursor without the grant', () async {
-        expect(await v2.rewindSession(key, 'before:u1'), isNotNull);
-        expect(await v2.rewindSession(key, 'unknown'), isNotNull);
+        expect(await v2.rewindSession(key, 'before:u1'), _notRewound);
+        expect(await v2.rewindSession(key, 'unknown'), _notRewound);
         expect(agent.rewindParams, isEmpty);
       });
 
       test('stops offering a cursor the agent rejects', () async {
         agent.rewindErrorCode = -32602;
-        expect(await v2.rewindSession(key, 'before:u2'), isNotNull);
+        expect(await v2.rewindSession(key, 'before:u2'), _notRewound);
         expect(messages(), hasLength(4));
         expect(timeline().cursors.canRewind('before:u2'), isFalse);
         expect(timeline().cursors.canFork('before:u2'), isTrue);
@@ -780,10 +798,37 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
 
       test('keeps offering a cursor after a failure worth a retry', () async {
         agent.rewindErrorCode = -32603;
-        expect(await v2.rewindSession(key, 'before:u2'), isNotNull);
+        expect(await v2.rewindSession(key, 'before:u2'), _notRewound);
         expect(timeline().cursors.canRewind('before:u2'), isTrue);
         agent.rewindErrorCode = null;
-        expect(await v2.rewindSession(key, 'before:u2'), isNull);
+        expect(await v2.rewindSession(key, 'before:u2'), _rewound);
+      });
+
+      test('an error after the history went is no failure', () async {
+        agent
+          ..rewindErrorCode = -32603
+          ..rewindsBeforeError = true;
+        expect(await v2.rewindSession(key, 'before:u2'), _rewound);
+        expect(messages(), ['first', 'reply 1']);
+      });
+
+      test('takes the report of a rewind whose answer is lost', () async {
+        agent.rewindGate = Completer<void>();
+        final rewinding = v2.rewindSession(key, 'before:u2');
+        await _pump();
+        await agent.close();
+        // The report came before the connection went.
+        expect(await rewinding, _rewound);
+      });
+
+      test('allows for a rewind whose report never came', () async {
+        agent.dropsRewind = true;
+        final rewinding = v2.rewindSession(key, 'before:u2');
+        await _pump();
+        await agent.close();
+        final result = await rewinding;
+        expect(result.error, isNotNull);
+        expect(result.mayHaveRemoved, isTrue);
       });
 
       test('applies a rewind the agent makes on its own', () async {

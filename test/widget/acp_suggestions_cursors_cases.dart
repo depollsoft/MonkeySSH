@@ -396,23 +396,33 @@ void registerWidgetAcpSuggestionsCursorsTests() {
 
     testWidgets('says why when the agent cannot go back', (tester) async {
       final manager = await pump(tester);
-      manager.onRewind = () async => const AcpSessionError(
-        kind: AcpSessionErrorKind.protocol,
-        message: 'Not possible.',
-      );
-      await openCorner(tester);
-      await tester.tap(findTooltip('Edit message'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
-      await tester.pumpAndSettle();
-      expect(find.text('Not possible.'), findsOneWidget);
+      for (final mayHaveRemoved in [false, true]) {
+        manager.onRewind = () async => (
+          error: const AcpSessionError(
+            kind: AcpSessionErrorKind.protocol,
+            message: 'Not possible.',
+          ),
+          mayHaveRemoved: mayHaveRemoved,
+        );
+        await openCorner(tester);
+        await tester.tap(findTooltip('Edit message'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
+        await tester.pumpAndSettle();
+        expect(find.text('Not possible.'), findsOneWidget);
+        // The message may be gone from the chat without a word.
+        expect(_draft(tester), mayHaveRemoved ? 'Refactor the parser' : '');
+        ScaffoldMessenger.of(tester.element(find.text('Not possible.')))
+            .removeCurrentSnackBar();
+        await tester.pumpAndSettle();
+      }
     });
 
     testWidgets('keeps the text when the chat closes meanwhile', (
       tester,
     ) async {
       final manager = await pump(tester);
-      final answer = Completer<AcpSessionError?>();
+      final answer = Completer<AcpRewindResult>();
       manager.onRewind = () => answer.future;
       await openCorner(tester);
       await tester.tap(findTooltip('Edit message'));
@@ -420,7 +430,7 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
       await tester.pump();
       await tester.pumpWidget(const SizedBox.shrink());
-      answer.complete(null);
+      answer.complete((error: null, mayHaveRemoved: true));
       await tester.pump();
       final returned = manager.returnedPrompts.values.single.single.single;
       expect((returned as AcpTextContent).text, 'Refactor the parser');

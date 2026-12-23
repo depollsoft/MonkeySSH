@@ -336,7 +336,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> rewindCursorIds = <String>[];
 
   /// Answers [rewindSession]; success when null.
-  Future<AcpSessionError?> Function()? onRewind;
+  Future<AcpRewindResult> Function()? onRewind;
 
   /// Result returned by [startNewSession]; defaults to a safe failure.
   AcpSessionLaunchResult startNewSessionResult = const AcpSessionLaunchFailed(
@@ -763,12 +763,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
   }
 
   @override
-  Future<AcpSessionError?> rewindSession(
+  Future<AcpRewindResult> rewindSession(
     AcpSessionKey key,
     String cursorId,
   ) async {
     rewindCursorIds.add(cursorId);
-    return onRewind?.call();
+    return await onRewind?.call() ?? (error: null, mayHaveRemoved: true);
   }
 
   @override

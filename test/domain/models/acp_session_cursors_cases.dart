@@ -243,6 +243,22 @@ void registerDomainModelsAcpSessionCursorsTests() {
       expect(_left(builder), ['first', 'one']);
     });
 
+    test('keeps a subagent that the entry a cursor sits after started', () {
+      cursor('agent_message', 'a2', 'after');
+      for (final id in ['early', 'late']) {
+        _wire(builder, {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': id,
+          'title': id,
+        });
+        if (id == 'early') {
+          _wire(builder, _text('user_message_chunk', 'u3', 'third'));
+        }
+      }
+      _wire(builder, _rewound);
+      expect(_left(builder).sublist(4), ['two', 'child:early']);
+    });
+
     test('drops only the cursors anchored to what it removed', () {
       cursor('user_message', 'u2', 'before');
       cursor('agent_message', 'a1', 'after', cursorId: 'kept');

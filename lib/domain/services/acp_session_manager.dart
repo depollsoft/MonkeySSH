@@ -72,6 +72,14 @@ import 'user_engagement.dart';
 /// Completes a Continue handoff. Until called, queued input stays on hold.
 typedef AcpResumeDecision = Future<void> Function({required bool committed});
 
+/// What came of [AcpSessionManager.rewindSession]: a safe error, or null when
+/// the history was removed.
+///
+/// `mayHaveRemoved` also holds when a request got no answer, since the agent
+/// may still remove the history. Whoever asked in order to edit a message
+/// should then keep its text.
+typedef AcpRewindResult = ({AcpSessionError? error, bool mayHaveRemoved});
+
 /// Result of a request to start or reconnect a live ACP session.
 @immutable
 sealed class AcpSessionLaunchResult {
@@ -3592,9 +3600,14 @@ class AcpSessionManager {
   /// does a session with a turn running or prompts waiting. The agent stops
   /// background work and leaves files as they are. Prompts sent meanwhile
   /// wait here until it is done. Returns a safe error instead of throwing.
-  Future<AcpSessionError?> rewindSession(AcpSessionKey key, String cursorId) {
+  Future<AcpRewindResult> rewindSession(AcpSessionKey key, String cursorId) {
     final controller = _controllerFor(key);
-    if (controller == null) return Future.value(_untrackedSessionError);
+    if (controller == null) {
+      return Future.value((
+        error: _untrackedSessionError,
+        mayHaveRemoved: false,
+      ));
+    }
     return controller.rewind(cursorId);
   }
 
@@ -10056,36 +10069,47 @@ class _SessionController {
 
   var _rewinding = false;
 
+  /// The cursor of the last `session_rewound` applied since the rewind in
+  /// progress was asked for.
+  String? _rewoundCursorId;
+
   /// Sends `session/rewind`. The agent reports what it removed with a
   /// `session_rewound` update before it answers.
-  Future<AcpSessionError?> rewind(String cursorId) async {
+  Future<AcpRewindResult> rewind(String cursorId) async {
+    AcpRewindResult refused(AcpSessionError error) =>
+        (error: error, mayHaveRemoved: false);
     if (_disposed ||
         !_holdsAttachment ||
         isHeldElsewhere ||
         _state.status != AcpConnectionStatus.ready) {
-      return const AcpSessionError(
-        kind: AcpSessionErrorKind.transport,
-        message: 'The agent is not connected.',
-        retryable: true,
+      return refused(
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.transport,
+          message: 'The agent is not connected.',
+          retryable: true,
+        ),
       );
     }
     if (_rewinding ||
         _isPromptOpen ||
         _promptQueue.isNotEmpty ||
         _backgroundWork.state.agentTurn) {
-      return const AcpSessionError(
-        kind: AcpSessionErrorKind.unknown,
-        message: 'Wait for the agent to finish, then try again.',
-        retryable: true,
+      return refused(
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.unknown,
+          message: 'Wait for the agent to finish, then try again.',
+          retryable: true,
+        ),
       );
     }
     final cursor = _timelineBuilder.snapshot().cursors[cursorId];
     if (cursor == null || !cursor.canRewind) {
-      return AcpSessionManager._staleRewindCursorError;
+      return refused(AcpSessionManager._staleRewindCursorError);
     }
     // A prompt sent while the agent rewinds would be shown among the messages
     // being removed.
     _rewinding = true;
+    _rewoundCursorId = null;
     final held = _manager._holdDispatch([_key]);
     try {
       await attachment.client.rewindSession(
@@ -10095,19 +10119,27 @@ class _SessionController {
       );
       if (!_disposed) _applyReceivedSessionUpdates();
       _diagnostics.info('acp.session', 'rewound');
-      return null;
+      return (error: null, mayHaveRemoved: true);
     } on Object catch (error) {
+      if (!_disposed) _applyReceivedSessionUpdates();
+      final rewound = _rewoundCursorId == cursorId;
       _diagnostics.warning(
         'acp.session',
         'rewind_failed',
         fields: {
           'errorType': error.runtimeType,
           if (error is AcpRemoteException) 'errorCode': error.code,
+          'rewound': rewound,
         },
       );
-      if (error is! AcpRemoteException || error.code != -32602) {
-        return _mapClientError(error);
+      // The history is gone, so for the user this went as asked. If the
+      // connection dropped since, the session's status says so.
+      if (rewound) return (error: null, mayHaveRemoved: true);
+      if (error is! AcpRemoteException) {
+        // Without an answer, the agent may still have done it or do it yet.
+        return (error: _mapClientError(error), mayHaveRemoved: true);
       }
+      if (error.code != -32602) return refused(_mapClientError(error));
       // The agent no longer accepts the cursor: stop offering it.
       if (!_disposed) {
         _timelineBuilder.apply(
@@ -10119,7 +10151,7 @@ class _SessionController {
         );
         _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
       }
-      return AcpSessionManager._staleRewindCursorError;
+      return refused(AcpSessionManager._staleRewindCursorError);
     } finally {
       _rewinding = false;
       _manager._releaseDispatch(held);
@@ -12332,6 +12364,11 @@ class _SessionController {
         notification.sessionId == _key.acpSessionId &&
         _historicalNotifications[notification] != true &&
         !_timelineBuilder.canPlaceCursor(update.cursorId);
+    if (update is AcpSessionRewoundUpdate &&
+        notification.sessionId == _key.acpSessionId &&
+        _historicalNotifications[notification] != true) {
+      _rewoundCursorId = update.cursorId;
+    }
     if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
       // anything else written here, so the list stays short.
