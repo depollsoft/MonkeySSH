@@ -380,6 +380,50 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
+    void losesHistory() => connector.errorControllers.last.add(
+      const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+        'overflow',
+      ),
+    );
+
+    Iterable<String> loadsAndPrompts(AcpSessionKey key) => wireOf(key).methods
+        .where(
+          (method) => method == 'session/load' || method == 'session/prompt',
+        );
+
+    test('a prompt written right after a gap was found waits here for the '
+        'history', () async {
+      final key = await start();
+      losesHistory();
+      await Future<void>.delayed(Duration.zero);
+      manager.prompt(key, const [AcpTextContent('one')]).ignore();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      expect(ops(key), isEmpty);
+      expect(loadsAndPrompts(key), ['session/load', 'session/prompt']);
+      expect(promptTexts, ['one']);
+    });
+
+    test('a gap found while the bridge is asked for its status holds the '
+        'next prompt', () async {
+      final key = await start();
+      await anotherDevicesTurn(key);
+      duringStatus = () {
+        turnsInFlight = 0;
+        losesHistory();
+        duringStatus = () {
+          duringStatus = null;
+          manager.prompt(key, const [AcpTextContent('late')]).ignore();
+        };
+      };
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      expect(ops(key), isEmpty);
+      expect(loadsAndPrompts(key), ['session/load', 'session/prompt']);
+      expect(promptTexts, ['late']);
+    });
+
     test('a prompt written as the history is about to load waits here for '
         'it', () async {
       final key = await start();

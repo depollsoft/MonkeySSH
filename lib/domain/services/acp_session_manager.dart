@@ -10464,10 +10464,9 @@ class _SessionController {
           );
         } on AcpRemoteException catch (error) {
           // The conversation is already on screen, only with a gap. An agent
-          // that refuses to load it again must not cost the user the session,
-          // and is not asked again after every turn.
+          // that refuses to load it again must not cost the user the session.
+          // The gap stays, and the next attachment asks again.
           if (needsHistory) rethrow;
-          _historyGap = false;
           if (!caps.session.resume) rethrow;
           _diagnostics.info(
             'acp.session',
@@ -10480,7 +10479,6 @@ class _SessionController {
           throw const AcpConnectionClosedException();
         }
         _needsInitialHistory = false;
-        _historyGap = false;
         _historyLoadedOn = attachment;
         if (result != null) {
           if (result.meta['sessionLoadReady'] != 'replay_idle') {
@@ -10937,6 +10935,7 @@ class _SessionController {
           !historyLost &&
           replayed != null &&
           (hasHistory || _timelineBuilder.isEmpty)) {
+        _historyGap = false;
         final loadedLabels = <String, AcpChildLabel>{
           ...replayed.childLabels,
           ...?_loadingChildLabels,
@@ -16253,15 +16252,23 @@ class _SessionController {
 
   /// Waits for a turn this client did not start to end. With [refreshSetup]
   /// the session's setup is read again afterwards, for a turn that ran while
-  /// this client was not attached to see it.
-  void _startDetachedTurnMonitor({bool refreshSetup = true}) {
+  /// this client was not attached to see it. With [checkNow] the first check
+  /// is not put off, for when no turn is known to run.
+  void _startDetachedTurnMonitor({
+    bool refreshSetup = true,
+    bool checkNow = false,
+  }) {
     _stopDetachedTurnMonitor();
     _detachedTurnInFlight = true;
     _detachedTurnObservedIdle = false;
     _detachedTurnRefreshesSetup =
         refreshSetup || (_historyGap && !_historyGapTried);
     final generation = _detachedTurnMonitorGeneration;
-    _scheduleDetachedTurnStatusPoll(generation);
+    if (checkNow) {
+      unawaited(_pollDetachedTurnStatus(generation));
+    } else {
+      _scheduleDetachedTurnStatusPoll(generation);
+    }
   }
 
   /// Whether this copy of the conversation has a gap that a load can still
@@ -16285,7 +16292,9 @@ class _SessionController {
     if (_detachedTurnInFlight) {
       _detachedTurnRefreshesSetup = true;
     } else {
-      _startDetachedTurnMonitor();
+      // At once: until the first check a prompt would go to the bridge, which
+      // sends it ahead of the load.
+      _startDetachedTurnMonitor(checkNow: true);
     }
   }
 
@@ -16330,6 +16339,12 @@ class _SessionController {
       }
       if (_promptActive) {
         _stopDetachedTurnMonitor(keepPendingSetupRefresh: true);
+        return;
+      }
+      if (_detachedTurnRefreshesSetup && hold == null) {
+        // The gap was found during this check, and the bridge may have been
+        // handed a prompt since. Check again with prompts held here.
+        unawaited(_pollDetachedTurnStatus(generation));
         return;
       }
       final init = attachment.initialization;

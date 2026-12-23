@@ -11828,6 +11828,36 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(state.error, isNull);
       });
 
+      test('a refused load is tried again after the next reconnect', () async {
+        serve([
+          _FakeAcpServer(),
+          _FakeAcpServer(loadErrorMessage: 'busy'),
+          _FakeAcpServer(replayTextOnLoad: 'the whole conversation'),
+          _FakeAcpServer(),
+        ]);
+        final key = await startCopilot();
+        say(connector.servers[key.bridgeId]!, key.acpSessionId, 'a', 'early');
+        await _pump();
+        await drop(key);
+        await reattach(key);
+        final refusing = connector.servers[key.bridgeId]!;
+        reportOverflow(key);
+        await _waitUntil(() => refusing.resumedIds.length > 1);
+        await _pump();
+        expect(transcript(key), ['early']);
+
+        await drop(key);
+        await reattach(key);
+        expect(transcript(key), ['the whole conversation']);
+        expect(refusing.loadRequests, hasLength(1));
+
+        // With the conversation back, later reconnects do not load it.
+        await drop(key);
+        await reattach(key);
+        expect(connector.servers[key.bridgeId]!.loadRequests, isEmpty);
+        expect(transcript(key), ['the whole conversation']);
+      });
+
       test('a load that fails is tried again only after a reattach', () async {
         serve([
           _FakeAcpServer(),
