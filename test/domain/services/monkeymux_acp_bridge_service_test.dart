@@ -36,6 +36,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
+import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
@@ -1331,7 +1332,11 @@ void main() {
           '/bin/sh',
           ['-c', command],
           workingDirectory: home.path,
-          environment: {'HOME': home.path, 'CODEX_PATH': ?inherited},
+          environment: {
+            'HOME': home.path,
+            'CODEX_PATH': ?inherited,
+            ...hostScriptShell,
+          },
           includeParentEnvironment: false,
         );
         expect(result.exitCode, 0, reason: '${result.stderr}');

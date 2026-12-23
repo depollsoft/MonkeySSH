@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_launch_profile_service.dart';
 
+import '../../helpers/host_script_shell.dart';
+
 import 'acp_connection_support_cases.dart';
 import 'acp_launch_profile_picker_cases.dart';
 
@@ -120,7 +122,11 @@ void registerDomainServicesAcpLaunchProfileServiceTests() {
               final result = await Process.run(
                 '/bin/sh',
                 ['-c', command],
-                environment: {'HOME': home.path, 'HERMES_HOME': hermesHome},
+                environment: {
+                  'HOME': home.path,
+                  'HERMES_HOME': hermesHome,
+                  ...hostScriptShell,
+                },
               );
               expect(result.exitCode, 0);
               expect(
@@ -160,7 +166,7 @@ void registerDomainServicesAcpLaunchProfileServiceTests() {
             final result = await Process.run(
               '/bin/sh',
               ['-c', command],
-              environment: {'HOME': home.path},
+              environment: {'HOME': home.path, ...hostScriptShell},
             );
             expect(result.exitCode, 0);
             expect(

@@ -7,6 +7,8 @@ import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
+import '../../helpers/host_script_shell.dart';
+
 /// Registers tests from codex_active_session_metadata_test.dart.
 void registerDomainServicesCodexActiveSessionMetadataTests() {
   group('codex_active_session_metadata', () {
@@ -308,6 +310,7 @@ esac
             environment: {
               'HOME': probe.home.path,
               'PATH': '${probe.bin}:/usr/bin:/bin',
+              ...hostScriptShell,
             },
             includeParentEnvironment: false,
           );
@@ -379,6 +382,7 @@ esac
               'HOME': probe.home.path,
               'CODEX_HOME': '${customRoot.path}/',
               'PATH': '${probe.bin}:/usr/bin:/bin',
+              ...hostScriptShell,
             },
             includeParentEnvironment: false,
           );
@@ -409,6 +413,7 @@ esac
               'HOME': probe.home.path,
               'CODEX_HOME': customRoot.path,
               'PATH': '${probe.bin}:/usr/bin:/bin',
+              ...hostScriptShell,
             },
             includeParentEnvironment: false,
           );
@@ -516,7 +521,11 @@ fi
         '-c',
         buildAgentActiveSessionMetadataCommand({42, 43}),
       ],
-      environment: {'HOME': home.path, 'PATH': '$bin:/usr/bin:/bin'},
+      environment: {
+        'HOME': home.path,
+        'PATH': '$bin:/usr/bin:/bin',
+        ...hostScriptShell,
+      },
       includeParentEnvironment: false,
     );
     expect(result.exitCode, 0, reason: result.stderr.toString());

@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
+import '../../helpers/host_script_shell.dart';
 import '../../helpers/mocks.dart';
 
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
@@ -715,6 +716,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
           environment: {
             'HOME': home.path,
             'PATH': '${fakeBin.path}:/usr/bin:/bin',
+            ...hostScriptShell,
           },
           includeParentEnvironment: false,
         );
@@ -840,6 +842,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
             environment: {
               'HOME': home.path,
               'PATH': '${fakeBin.path}:/usr/bin:/bin',
+              ...hostScriptShell,
             },
             includeParentEnvironment: false,
           );

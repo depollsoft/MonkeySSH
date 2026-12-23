@@ -33,6 +33,7 @@ import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
+import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 
@@ -3357,6 +3358,7 @@ void main() {
         environment: {
           'HOME': tempDir.path,
           'PATH': '${fakeBin.path}:/usr/bin:/bin',
+          ...hostScriptShell,
         },
       );
       expect(result.exitCode, 0, reason: '${result.stderr}');
@@ -3502,6 +3504,7 @@ void main() {
           environment: {
             'HOME': tempDir.path,
             'PATH': '${fakeBin.path}:/usr/bin:/bin',
+            ...hostScriptShell,
           },
         );
         expect(result.exitCode, 0, reason: '${result.stderr}');
