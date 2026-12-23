@@ -54,6 +54,10 @@ const (
 	// the clients take it: past this many queued frames the reader waits. The
 	// rest of the queue is for frames that do not come from the provider.
 	acpLoadQueueHighWater = acpClientLiveQueueCapacity / 2
+	// A client that takes nothing from its full queue for this long, for
+	// instance because it still reads a long replay, is detached rather than
+	// waited for. Well below the time other devices give a request.
+	acpLoadClientStall = 10 * time.Second
 	// Provider requests the bridge answered as cancelled, remembered so a
 	// late client response is not forwarded as a second answer.
 	acpCancelledRequestMemory = 1024
@@ -417,6 +421,7 @@ type acpBridge struct {
 	subagents              map[string]acpSubagentActivity
 	background             acpBackgroundTracker
 	loadingSessions        map[string]string // request ID to session/load root
+	loadClientStall        time.Duration     // acpLoadClientStall unless set
 	transcript             acpTranscriptState
 	sessionSetupRequests   map[string]string
 	setTitleRequests       map[string]acpSetTitleRequest
@@ -1642,9 +1647,16 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 // behind used to be detached, and by the time it was back the bridge no longer
 // had the output it missed, so it had to load again, with the same result.
 //
-// A client that takes nothing cannot hold the agent for long: its writer's
-// deadline detaches it. Outside a load the agent never waits for a client.
-func (b *acpBridge) waitForLoadClients() {
+// Only session/update frames wait. A request or a response the bridge has read
+// goes out at once, into the part of the queue kept free for it. A client that
+// takes nothing for acpLoadClientStall is detached, and resumes from its last
+// ACK. Outside a load the agent never waits for a client.
+func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
+	stall := b.loadClientStall
+	if stall <= 0 {
+		stall = acpLoadClientStall
+	}
+	checked := false
 	for {
 		var behind *acpBridgeClient
 		b.mu.Lock()
@@ -1660,11 +1672,24 @@ func (b *acpBridge) waitForLoadClients() {
 		if behind == nil {
 			return
 		}
+		if !checked {
+			var update struct {
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(frame, &update) != nil || update.Method != "session/update" {
+				return
+			}
+			checked = true
+		}
+		timer := time.NewTimer(stall)
 		select {
 		case <-behind.room:
 		case <-behind.done:
 		case <-behind.displaced:
+		case <-timer.C:
+			b.detachClient(behind.id)
 		}
+		timer.Stop()
 	}
 }
 
@@ -1674,7 +1699,7 @@ func (b *acpBridge) readProviderOutput(stdout io.Reader) {
 		raw, err := readBoundedAcpLine(reader)
 		if len(raw) > 0 {
 			if json.Valid(raw) {
-				b.waitForLoadClients()
+				b.waitForLoadClients(raw)
 				if !b.publish("output", raw, "", nil) {
 					b.failProviderProtocol()
 					return

@@ -106,32 +106,77 @@ func expectLoadFrames(t *testing.T, client *acpBridgeClient, conn net.Conn, coun
 	}
 }
 
-// A client that stopped reading must not hold the agent.
+// A client that stopped reading must not hold the agent, whether its writer's
+// deadline notices or not.
 func TestAcpHistoryLoadGoesOnWithoutAStalledClient(t *testing.T) {
 	t.Parallel()
-	const count = 3 * acpClientLiveQueueCapacity
+	for name, limits := range map[string]struct{ write, stall time.Duration }{
+		"write deadline": {50 * time.Millisecond, time.Minute},
+		"full queue":     {time.Minute, 50 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const count = 3 * acpClientLiveQueueCapacity
+			bridge := newTestAcpBridge()
+			bridge.clientWriteTimeout = limits.write
+			bridge.loadClientStall = limits.stall
+			client, _ := newLoadBackpressureClient(t, bridge)
+
+			stdout, output := io.Pipe()
+			go writeLoadReplay(output, count)
+			read := make(chan struct{})
+			go func() {
+				defer close(read)
+				bridge.readProviderOutput(stdout)
+			}()
+			select {
+			case <-read:
+			case <-time.After(20 * time.Second):
+				t.Fatal("the stalled client held the provider's output")
+			}
+			select {
+			case <-client.done:
+			default:
+				t.Fatal("the stalled client is still attached")
+			}
+			if got := bridge.snapshot().NextSequence; got != count {
+				t.Fatalf("published %d frames, want %d", got, count)
+			}
+		})
+	}
+}
+
+// Other devices wait for requests and responses, which need not wait for a
+// client that is behind on the history.
+func TestAcpHistoryLoadDoesNotHoldBackRequests(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
-	bridge.clientWriteTimeout = 50 * time.Millisecond
+	bridge.clientWriteTimeout = time.Minute
+	bridge.loadClientStall = time.Minute
 	client, _ := newLoadBackpressureClient(t, bridge)
+	update := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}`)
+	for len(client.send) < acpLoadQueueHighWater {
+		if !bridge.publish("output", update, "", nil) {
+			t.Fatal("publish failed")
+		}
+	}
 
 	stdout, output := io.Pipe()
-	go writeLoadReplay(output, count)
-	read := make(chan struct{})
-	go func() {
-		defer close(read)
-		bridge.readProviderOutput(stdout)
-	}()
-	select {
-	case <-read:
-	case <-time.After(20 * time.Second):
-		t.Fatal("the stalled client held the provider's output")
+	defer output.Close()
+	go bridge.readProviderOutput(stdout)
+	if _, err := io.WriteString(output, `{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s1"}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for bridge.snapshot().PendingRequest == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the permission request waited for the client that is behind")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	select {
 	case <-client.done:
+		t.Fatal("the client was detached")
 	default:
-		t.Fatal("the stalled client is still attached")
-	}
-	if got := bridge.snapshot().NextSequence; got != count {
-		t.Fatalf("published %d frames, want %d", got, count)
 	}
 }
