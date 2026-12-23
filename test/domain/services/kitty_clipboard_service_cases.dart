@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:fake_async/fake_async.dart';
@@ -767,16 +768,27 @@ void registerDomainServicesKittyClipboardServiceTests() {
       ]);
       late List<String> calls;
       late Map<String, Object?> pasteboardResults;
+      late Directory imageDir;
       String? clipboardText;
 
+      // The plugin reads images the way of the host the tests run on, whatever
+      // platform a test sets: Windows hands over the path of a temporary file,
+      // which the plugin deletes, and the others the bytes.
+      Object? nativeResult(Object? result) {
+        if (!Platform.isWindows || result is! Uint8List) return result;
+        final file = File('${imageDir.path}/image')..writeAsBytesSync(result);
+        return file.path;
+      }
+
       setUp(() {
+        imageDir = Directory.systemTemp.createTempSync('kitty_clipboard_test');
         calls = [];
         pasteboardResults = {};
         clipboardText = null;
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           ..setMockMethodCallHandler(pasteboard, (call) async {
             calls.add('pasteboard.${call.method}');
-            return pasteboardResults[call.method];
+            return nativeResult(pasteboardResults[call.method]);
           })
           ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
             calls.add(call.method);
@@ -794,6 +806,7 @@ void registerDomainServicesKittyClipboardServiceTests() {
       });
 
       tearDown(() {
+        imageDir.deleteSync(recursive: true);
         debugDefaultTargetPlatformOverride = null;
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           ..setMockMethodCallHandler(pasteboard, null)
