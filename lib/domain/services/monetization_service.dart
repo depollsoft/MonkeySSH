@@ -29,6 +29,9 @@ const _purchaseLaunchFailedMessage = 'Could not start the purchase flow.';
 const _purchaseTimeoutMessage =
     'The purchase is taking longer than expected. If it completed, try '
     'restoring purchases.';
+const _unreconciledPurchaseMessage =
+    'A previous purchase for this subscription is still pending. Restore '
+    'purchases to check its status before switching plans.';
 const _restoreFailedMessage = 'Could not restore purchases. Try again.';
 const _playCheckFailedMessage = 'Could not check Google Play purchases.';
 const _catalogFailedMessage = 'Could not load purchase options. Try again.';
@@ -55,6 +58,9 @@ class _StoreAttempt {
 
   /// Whether the platform call returned successfully.
   bool storeCallCompleted = false;
+
+  /// Whether the platform call failed or returned false without starting.
+  bool launchFailed = false;
 
   /// Whether the store reported anything about this attempt.
   bool observedUpdate = false;
@@ -113,6 +119,13 @@ class MonetizationService {
 
   StreamSubscription<List<PurchaseDetails>>? _purchaseSubscription;
   _StoreAttempt? _pendingAttempt;
+  // Timed-out purchase attempts keyed by product ID that have not yet been
+  // reconciled by a terminal store update or an explicit Play query. Google
+  // Play sells multiple plans under one product ID without identifying the
+  // plan on [PurchaseDetails], so keeping the timed-out attempt preserves its
+  // offer attribution for late transactions and prevents ambiguous retries for
+  // a different plan on the same product until reconciled.
+  final _timedOutAttemptsByProductId = <String, _StoreAttempt>{};
   String? _activePurchaseId;
   // Android restores query Google Play directly instead of waiting for the
   // purchase stream, so they need no [_StoreAttempt].
@@ -487,6 +500,13 @@ class MonetizationService {
         'The subscription is not currently available.',
       );
     }
+    final timedOutAttempt =
+        _timedOutAttemptsByProductId[purchaseOption.productDetails.id];
+    if (timedOutAttempt != null && timedOutAttempt.offerId != offerId) {
+      return const MonetizationActionResult.failure(
+        _unreconciledPurchaseMessage,
+      );
+    }
 
     final attempt = _StoreAttempt.purchase(
       productId: purchaseOption.productDetails.id,
@@ -513,7 +533,14 @@ class MonetizationService {
       return await _withinLimit(() => attempt.result.future, _purchaseTimeout);
     } on TimeoutException {
       const result = MonetizationActionResult.failure(_purchaseTimeoutMessage);
-      _resolveAttempt(attempt, result);
+      if (_releaseAttempt(attempt)) {
+        if (!attempt.launchFailed &&
+            !attempt.observedTransaction &&
+            attempt.productId != null) {
+          _timedOutAttemptsByProductId[attempt.productId!] = attempt;
+        }
+        attempt.result.complete(result);
+      }
       return result;
     }
   }
@@ -530,6 +557,8 @@ class MonetizationService {
     } on Exception {
       _diagnostics.warning('billing', 'purchase_launch_failed');
     } on Object catch (error, stackTrace) {
+      attempt.launchFailed = true;
+      _clearTimedOutAttempt(attempt);
       // Release the attempt, then let the programming error reach the caller.
       if (_releaseAttempt(attempt, lastError: _purchaseLaunchFailedMessage)) {
         attempt.result.completeError(error, stackTrace);
@@ -539,11 +568,21 @@ class MonetizationService {
     if (started) {
       attempt.storeCallCompleted = true;
     } else if (!attempt.observedTransaction) {
+      attempt.launchFailed = true;
+      _clearTimedOutAttempt(attempt);
       _resolveAttempt(
         attempt,
         const MonetizationActionResult.failure(_purchaseLaunchFailedMessage),
         lastError: _purchaseLaunchFailedMessage,
       );
+    }
+  }
+
+  void _clearTimedOutAttempt(_StoreAttempt attempt) {
+    final productId = attempt.productId;
+    if (productId != null &&
+        identical(_timedOutAttemptsByProductId[productId], attempt)) {
+      _timedOutAttemptsByProductId.remove(productId);
     }
   }
 
@@ -715,6 +754,7 @@ class MonetizationService {
   Future<void> dispose() async {
     _restoreEmptyResultTimer?.cancel();
     _restoreEmptyResultTimer = null;
+    _timedOutAttemptsByProductId.clear();
     _disposed = true;
     for (final abandon in _abandonStoreCalls.toList()) {
       abandon();
@@ -761,16 +801,26 @@ class MonetizationService {
           if (_appleReconciliation != null) {
             _appleReconciliationObservedEntitlement = true;
           }
+          final timedOutAttempt = !_isActiveTransaction(purchase)
+              ? _timedOutAttemptsByProductId.remove(purchase.productID)
+              : null;
           unawaited(
             _enqueuePurchaseHandler(
-              () => _handleSuccessfulPurchase(purchase, attempt),
+              () => _handleSuccessfulPurchase(
+                purchase,
+                attempt,
+                timedOutAttempt: attempt == null ? timedOutAttempt : null,
+              ),
             ),
           );
           break;
         case PurchaseStatus.error:
           unawaited(_completeFailedPurchase(purchase));
-          if (attempt == null && pending != null) {
-            break;
+          if (attempt == null) {
+            _timedOutAttemptsByProductId.remove(purchase.productID);
+            if (pending != null) {
+              break;
+            }
           }
           const failureMessage = 'Purchase failed. Try again.';
           _emit(_state.copyWith(lastError: failureMessage));
@@ -780,6 +830,9 @@ class MonetizationService {
           );
           break;
         case PurchaseStatus.canceled:
+          if (attempt == null) {
+            _timedOutAttemptsByProductId.remove(purchase.productID);
+          }
           _resolveAttempt(
             attempt,
             const MonetizationActionResult.cancelled('Purchase cancelled.'),
@@ -799,8 +852,9 @@ class MonetizationService {
 
   Future<void> _handleSuccessfulPurchase(
     PurchaseDetails purchase,
-    _StoreAttempt? attempt,
-  ) async {
+    _StoreAttempt? attempt, {
+    _StoreAttempt? timedOutAttempt,
+  }) async {
     final isLifetime = MonetizationProductIds.isLifetime(purchase.productID);
     final successMessage = isLifetime
         ? (purchase.status == PurchaseStatus.restored
@@ -811,6 +865,7 @@ class MonetizationService {
       purchase,
       successMessage: successMessage,
       attempt: attempt,
+      timedOutAttempt: timedOutAttempt,
     );
     _resolveAttempt(attempt, result);
   }
@@ -822,6 +877,7 @@ class MonetizationService {
     PurchaseDetails purchase, {
     required String successMessage,
     _StoreAttempt? attempt,
+    _StoreAttempt? timedOutAttempt,
   }) async {
     bool isStillLoading() =>
         _pendingAttempt != null && !identical(_pendingAttempt, attempt);
@@ -857,7 +913,11 @@ class MonetizationService {
       // "Current plan" / "Switch to ..." against a defunct sub offer.
       final activeOfferId = isLifetime
           ? null
-          : _resolveOfferIdForPurchase(purchase, attempt);
+          : _resolveOfferIdForPurchase(
+              purchase,
+              attempt,
+              timedOutAttempt: timedOutAttempt,
+            );
       if (activeOfferId != null) {
         await _settings.setString(
           SettingKeys.monetizationActiveOfferId,
@@ -883,6 +943,12 @@ class MonetizationService {
       );
       return MonetizationActionResult.success(successMessage);
     } on Object catch (error, stackTrace) {
+      if (timedOutAttempt != null) {
+        _timedOutAttemptsByProductId.putIfAbsent(
+          purchase.productID,
+          () => timedOutAttempt,
+        );
+      }
       const message = 'Could not finalize purchase. Try again.';
       _diagnostics.warning('billing', 'purchase_finalize_failed');
       if (kDebugMode) {
@@ -978,11 +1044,13 @@ class MonetizationService {
   ///
   /// Google Play sells every plan as one product and does not say which plan
   /// a transaction is for, so the plan is only known from the attempt that
-  /// bought it or from what was recorded for the same transaction before.
+  /// bought it, a timed-out attempt waiting on that product, or what was
+  /// recorded for the same transaction before.
   String? _resolveOfferIdForPurchase(
     PurchaseDetails purchase,
-    _StoreAttempt? attempt,
-  ) {
+    _StoreAttempt? attempt, {
+    _StoreAttempt? timedOutAttempt,
+  }) {
     final activeOfferId = _state.activeProductId == purchase.productID
         ? _state.activeOfferId
         : null;
@@ -991,6 +1059,9 @@ class MonetizationService {
     }
     if (attempt?.productId == purchase.productID) {
       return attempt?.offerId;
+    }
+    if (timedOutAttempt?.productId == purchase.productID) {
+      return timedOutAttempt?.offerId;
     }
     final matches = _purchaseOptionsByOfferId.entries
         .where((entry) => entry.value.productDetails.id == purchase.productID)
@@ -1020,10 +1091,11 @@ class MonetizationService {
         _isSwitchingOffersOnSameProduct(purchase, pending)) {
       return null;
     }
-    final resolvedOfferId = _resolveOfferIdForPurchase(purchase, pending);
+    final timedOutOfferId =
+        _timedOutAttemptsByProductId[purchase.productID]?.offerId;
     if (pending.offerId != null &&
-        resolvedOfferId != null &&
-        resolvedOfferId != pending.offerId) {
+        timedOutOfferId != null &&
+        timedOutOfferId != pending.offerId) {
       return null;
     }
     return pending;
@@ -1104,6 +1176,9 @@ class MonetizationService {
       final (selected: selectedPurchase, :hasPending) =
           _selectAndroidEntitlement(response);
       if (selectedPurchase == null) {
+        if (!hasPending) {
+          _timedOutAttemptsByProductId.clear();
+        }
         await _clearCachedStoreEntitlement();
         return MonetizationActionResult.failure(
           hasPending
@@ -1112,6 +1187,13 @@ class MonetizationService {
         );
       }
 
+      final isActive = _isActiveTransaction(selectedPurchase);
+      final timedOutAttempt = !isActive
+          ? _timedOutAttemptsByProductId.remove(selectedPurchase.productID)
+          : null;
+      if (isActive && !hasPending) {
+        _timedOutAttemptsByProductId.remove(selectedPurchase.productID);
+      }
       final isLifetime = MonetizationProductIds.isLifetime(
         selectedPurchase.productID,
       );
@@ -1120,6 +1202,7 @@ class MonetizationService {
         successMessage: isLifetime
             ? 'Restored MonkeySSH Pro Lifetime.'
             : 'Restored MonkeySSH Pro subscription.',
+        timedOutAttempt: timedOutAttempt,
       );
     } finally {
       _androidRestoreInFlight = false;
@@ -1194,6 +1277,7 @@ class MonetizationService {
       return;
     }
 
+    _timedOutAttemptsByProductId.remove(selectedPurchase.productID);
     final isLifetime = MonetizationProductIds.isLifetime(
       selectedPurchase.productID,
     );

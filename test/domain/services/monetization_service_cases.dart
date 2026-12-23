@@ -890,6 +890,159 @@ void registerDomainServicesMonetizationServiceTests() {
           },
         );
 
+        test(
+          'a timed-out Google Play purchase prevents an ambiguous switch to '
+          'another plan and attributes a late transaction to the original plan',
+          () async {
+            useStore(TargetPlatform.android);
+            stubBuy(() async => true);
+            final service = buildService(
+              android: true,
+              purchaseTimeout: const Duration(milliseconds: 150),
+            );
+            await service.initialize();
+            final monthly = offerIdFor(
+              service,
+              MonetizationBillingPeriod.monthly,
+            );
+            final annual = offerIdFor(
+              service,
+              MonetizationBillingPeriod.annual,
+            );
+
+            final timedOut = await service.purchaseOffer(monthly);
+            expect(timedOut.success, isFalse);
+            expect(timedOut.message, contains('longer than expected'));
+            expect(service.currentState.isLoading, isFalse);
+
+            // Starting a different offer on the shared monkeyssh_pro product
+            // before the timed-out monthly checkout reconciles must be blocked
+            // so a late monthly transaction cannot be recorded as annual.
+            final blockedSwitch = await service.purchaseOffer(annual);
+            expect(blockedSwitch.success, isFalse);
+            expect(blockedSwitch.message, contains('Restore purchases'));
+            expect(service.currentState.isLoading, isFalse);
+            verify(
+              () => inAppPurchase.buyNonConsumable(
+                purchaseParam: any(named: 'purchaseParam'),
+              ),
+            ).called(1);
+
+            // When the late monthly transaction arrives, it unlocks Pro and
+            // preserves monthly (never annual) as the active plan.
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                purchaseId: 'order-late-monthly',
+              ),
+            ]);
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(
+              service.currentState.activeProductId,
+              MonetizationProductIds.androidPro,
+            );
+            expect(service.currentState.activeOfferId, monthly);
+            expect(
+              await settings.getString(SettingKeys.monetizationActiveOfferId),
+              monthly,
+            );
+
+            // Once reconciled, switching to annual proceeds normally.
+            final annualSwitch = service.purchaseOffer(annual);
+            await Future<void>.delayed(Duration.zero);
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                time: 1712732500000,
+                purchaseId: 'order-annual',
+              ),
+            ]);
+            expect((await annualSwitch).success, isTrue);
+            expect(service.currentState.activeOfferId, annual);
+          },
+        );
+
+        test(
+          'restoring Google Play purchases reconciles a timed-out checkout and '
+          'permits choosing another plan when nothing is pending',
+          () async {
+            useStore(TargetPlatform.android);
+            stubBuy(() async => true);
+            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+              (_) async =>
+                  QueryPurchaseDetailsResponse(pastPurchases: const []),
+            );
+            final service = buildService(
+              android: true,
+              purchaseTimeout: const Duration(milliseconds: 150),
+            );
+            await service.initialize();
+            final monthly = offerIdFor(
+              service,
+              MonetizationBillingPeriod.monthly,
+            );
+            final annual = offerIdFor(
+              service,
+              MonetizationBillingPeriod.annual,
+            );
+
+            expect((await service.purchaseOffer(monthly)).success, isFalse);
+            expect((await service.purchaseOffer(annual)).success, isFalse);
+
+            final restore = await service.restorePurchases();
+            expect(restore.success, isFalse);
+
+            final annualRetry = service.purchaseOffer(annual);
+            await Future<void>.delayed(Duration.zero);
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                purchaseId: 'order-annual',
+              ),
+            ]);
+            expect((await annualRetry).success, isTrue);
+            expect(service.currentState.activeOfferId, annual);
+          },
+        );
+
+        test(
+          'restoring Google Play purchases preserves the timed-out plan when '
+          'the timed-out checkout completed',
+          () async {
+            useStore(TargetPlatform.android);
+            stubBuy(() async => true);
+            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+              (_) async => QueryPurchaseDetailsResponse(
+                pastPurchases: [
+                  _androidPastPurchase(purchaseTimeMillis: 1712732400000),
+                ],
+              ),
+            );
+            final service = buildService(
+              android: true,
+              purchaseTimeout: const Duration(milliseconds: 150),
+            );
+            await service.initialize();
+            final monthly = offerIdFor(
+              service,
+              MonetizationBillingPeriod.monthly,
+            );
+
+            expect((await service.purchaseOffer(monthly)).success, isFalse);
+
+            final restore = await service.restorePurchases();
+            expect(restore.success, isTrue);
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(service.currentState.activeOfferId, monthly);
+            expect(
+              await settings.getString(SettingKeys.monetizationActiveOfferId),
+              monthly,
+            );
+          },
+        );
+
         test('disposal ends a waiting restore and keeps the cached '
             'unlock', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
