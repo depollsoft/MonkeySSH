@@ -1,1 +1,1 @@
-Native coding agents, SSH, terminal, SFTP, MonkeyMux, and tmux.
+Boss Claude Code, Codex and Copilot CLI around from bed. SSH, terminal and SFTP.

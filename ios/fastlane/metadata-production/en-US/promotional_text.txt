@@ -1,0 +1,1 @@
+Your agent wants to deploy. On a Friday. Read the exact command on your phone, say no, and finish your lunch. No account, open source, straight over SSH.

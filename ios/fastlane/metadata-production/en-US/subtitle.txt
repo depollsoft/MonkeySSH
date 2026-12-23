@@ -1,1 +1,1 @@
-Native agents over SSH
+Boss coding agents over SSH
