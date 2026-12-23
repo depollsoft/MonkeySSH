@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/app_metadata.dart';
 import '../../../app/theme.dart';
 import '../../../domain/models/agent_catalog.dart';
+import '../../../domain/services/app_privacy_cover_service.dart';
 import '../../../domain/services/background_ssh_service.dart';
 import '../../../domain/services/nearby_sync_controller.dart';
 import '../../../domain/services/port_forward_browser_service.dart';
@@ -381,6 +382,25 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       icon: Icons.timer_outlined,
       keywords: ['timeout', 'idle', 'lock', 'minutes'],
     ),
+    if (supportsAppSwitcherPrivacyCover(defaultTargetPlatform))
+      const SettingsSearchEntry(
+        target: SettingsControl.privacyCover,
+        title: 'Hide screen in app switcher',
+        subtitle: 'Cover MonkeySSH in the app switcher',
+        category: SettingsCategory.security,
+        icon: Icons.visibility_off_outlined,
+        keywords: [
+          'privacy',
+          'cover',
+          'switcher',
+          'recents',
+          'snapshot',
+          'blur',
+          'hide',
+          'screen',
+          'screenshot',
+        ],
+      ),
     const SettingsSearchEntry(
       target: SettingsControl.analytics,
       title: 'Share analytics and crash reports',

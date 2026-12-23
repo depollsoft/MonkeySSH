@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../app/routes.dart';
+import '../../../domain/services/app_privacy_cover_service.dart';
 import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/settings_service.dart';
 import '../../../domain/services/telemetry_service.dart';
@@ -60,6 +61,9 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
     final isAuthConfigured =
         authState == AuthState.locked || authState == AuthState.unlocked;
     final autoLockTimeout = ref.watch(autoLockTimeoutNotifierProvider);
+    final appSwitcherPrivacyCoverEnabled = ref.watch(
+      effectiveAppSwitcherPrivacyCoverProvider,
+    );
     final biometricSettings = ref.watch(_biometricSettingsStateProvider);
     final telemetryService = ref.watch(telemetryServiceProvider);
     final telemetryCollectionEnabled = ref.watch(
@@ -230,6 +234,32 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
         const SettingsSectionHeader(title: 'privacy'),
         SettingsGroupCard(
           children: [
+            if (supportsAppSwitcherPrivacyCover(theme.platform))
+              SwitchListTile(
+                secondary: Icon(
+                  Icons.visibility_off_outlined,
+                  size: 22,
+                  color: secondary,
+                ),
+                title: const Text('Hide screen in app switcher'),
+                subtitle: Text(
+                  appSwitcherPrivacyCoverEnabled
+                      ? 'Covers MonkeySSH in the app switcher'
+                      : 'App switcher preview stays visible',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontSize: 13,
+                    color: secondary,
+                  ),
+                ),
+                value: appSwitcherPrivacyCoverEnabled,
+                onChanged: (value) {
+                  unawaited(
+                    ref
+                        .read(appSwitcherPrivacyCoverNotifierProvider.notifier)
+                        .setEnabled(enabled: value),
+                  );
+                },
+              ).forSetting(SettingsControl.privacyCover),
             SwitchListTile(
               secondary: Icon(
                 Icons.insights_outlined,
