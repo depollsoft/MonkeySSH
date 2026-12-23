@@ -1,6 +1,7 @@
 """Checks of the store screenshot scripts. They need Pillow."""
 
 import base64
+import contextlib
 import fcntl
 import gzip
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -393,6 +395,10 @@ class CaptureTest(unittest.TestCase):
             self.assertEqual(attempts, [['chat', 'home'], ['home']])
             self.assertEqual(demo.ensure_ready.call_count, 2)
 
+    def test_the_status_bar_shows_a_friday(self):
+        shown = datetime.fromisoformat(capture._status_bar_time())
+        self.assertEqual((shown.year, shown.strftime('%a %H:%M')), (2000, 'Fri 09:41'))
+
     def test_status_bar_is_restored_after_a_failure(self):
         for name, last in (
             ('ios_phone', ['xcrun', 'simctl', 'status_bar', 'device', 'clear']),
@@ -718,7 +724,7 @@ class DemoWorkspaceTest(unittest.TestCase):
         # A recorded video tapped Yes.
         windows[workspace.DEPLOY_WINDOW]['status'] = 'idle'
         with patch.object(workspace, 'MonkeyMuxTools') as tools, \
-             patch.object(chats, '_windows', return_value=windows), \
+             patch.object(chats, 'windows', return_value=windows), \
              patch.object(chats, '_open') as reopen:
             chats.ensure_ready()
         # The load test ends by itself, so it always starts again.
@@ -727,14 +733,57 @@ class DemoWorkspaceTest(unittest.TestCase):
         self.assertEqual([call.kwargs['window'] for call in closed], expected)
         self.assertEqual([call.args[0].name for call in reopen.call_args_list], expected)
 
+    def test_the_deploy_chat_has_to_ask_for_the_deploy(self):
+        # The request itself has no title, so the check reads the transcript.
+        blocked = {workspace.DEPLOY_WINDOW: {'id': '@1', 'status': 'blocked'}}
+        chats = workspace.DemoChats(Path('/monkeymux'), {}, self.folder)
+        for commands, outcome in (
+            (['npm test', 'npm run deploy'], contextlib.nullcontext()),
+            (['npm test'] * 4, self.assertRaisesRegex(RuntimeError, 'asked for permission: npm test')),
+        ):
+            shown = iter(commands)
+            with self.subTest(commands=commands), patch.object(workspace, 'MonkeyMuxTools') as tools, \
+                 patch.object(chats, 'windows', return_value=blocked):
+                call = tools.return_value.__enter__.return_value.call
+                call.side_effect = lambda tool, **_: {'transcript': [
+                    # What the prompt says must not count.
+                    {'role': 'user', 'text': workspace.DEPLOY_CHAT.prompt},
+                    {'role': 'tool', 'title': 'Terminal'},
+                    {'role': 'tool', 'title': next(shown)},
+                    {'role': 'tool', 'status': 'pending'},
+                ]} if tool == 'read_window' else {}
+                with outcome:
+                    chats._open(workspace.DEPLOY_CHAT)
+                used = [entry.args[0] for entry in call.call_args_list]
+                self.assertEqual(used.count('create_window'), len(commands))
+                self.assertEqual(used.count('close_window'), len(commands) - 1)
+
+    def test_vim_opens_again_only_after_a_video_left_it(self):
+        demo = object.__new__(workspace.StoreDemo)
+        demo.workspace, demo.directory, demo._run = 'shop', self.folder, self.folder
+        demo._monkeymux, demo._env, demo._chats = Path('/monkeymux'), {}, Mock()
+        demo._chats.windows.return_value = {workspace.VIM_WINDOW: {'id': '@9'}}
+        for screens, expected in (
+            ([workspace.VIM_TEXT], ['read_window']),
+            # The shell, the new shell, and Vim in it.
+            (['banana-stand %', 'banana-stand %', workspace.VIM_TEXT],
+             ['read_window', 'close_window', 'create_window', 'read_window', 'send_keys', 'read_window']),
+        ):
+            shown = iter(screens)
+            with self.subTest(screens=screens), patch.object(workspace, 'MonkeyMuxTools') as tools:
+                call = tools.return_value.__enter__.return_value.call
+                call.side_effect = lambda tool, **_: {'screen': next(shown)} if tool == 'read_window' else {}
+                demo._ensure_vim()
+                self.assertEqual([entry.args[0] for entry in call.call_args_list], expected)
+
     def test_slow_hosts_get_more_time_to_list_windows(self):
         chats = workspace.DemoChats(Path('/monkeymux'), {}, self.folder)
         tools = Mock()
         tools.call.side_effect = [RuntimeError('i/o timeout'), {'windows': [{'name': 'vim'}]}]
-        self.assertEqual(chats._windows(tools), {'vim': {'name': 'vim'}})
+        self.assertEqual(chats.windows(tools), {'vim': {'name': 'vim'}})
         tools.call.side_effect = RuntimeError('no such workspace')
         with self.assertRaisesRegex(RuntimeError, 'no such workspace'):
-            chats._windows(tools)
+            chats.windows(tools)
 
     def test_transcripts_of_this_run_are_removed_and_others_stay(self):
         project = self.folder / '.claude/projects/-shop'

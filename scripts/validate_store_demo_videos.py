@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from store_media import (
-    ROOT, SCENES, VIDEO_SCENES, _ocr_texts, compact, display_path, float_or_none,
+    ROOT, SCENES, SIGN_OFF, VIDEO_SCENES, _ocr_texts, compact, display_path, float_or_none,
     reject_private_content,
 )
 
@@ -33,9 +33,13 @@ class VideoTarget:
     size: tuple[int, int]
     live_crop: str
     slot: str
+    # App Store Connect takes previews of 15 to 30 seconds. The others end on the
+    # app's name.
+    max_duration: float = 33
+    signs_off: bool = True
 
 
-# Parts of the picture where only the app moves; see Format in
+# Parts of the picture that show the app; see Format in
 # scripts/render_store_screenshots.swift.
 _APP_PREVIEW_CROP = 'crop=iw*0.62:ih*0.40:iw*0.19:ih*0.30'
 _PORTRAIT_ADS_CROP = 'crop=iw*0.50:ih*0.46:iw*0.25:ih*0.38'
@@ -49,6 +53,8 @@ TARGETS = [
         size=(886, 1920),
         live_crop=_APP_PREVIEW_CROP,
         slot='App Store iPhone 6.9" app preview',
+        max_duration=30,
+        signs_off=False,
     ),
     VideoTarget(
         name='ipad_app_preview',
@@ -57,6 +63,8 @@ TARGETS = [
         size=(1200, 1600),
         live_crop=_APP_PREVIEW_CROP,
         slot='App Store iPad 13" app preview',
+        max_duration=30,
+        signs_off=False,
     ),
     VideoTarget(
         name='google_play_promo',
@@ -111,14 +119,13 @@ def main() -> None:
             path=path,
             expected_size=target.size,
             min_duration=args.min_duration,
-            max_duration=args.max_duration,
+            max_duration=target.max_duration,
             info=infos[path],
         )
         if not infos[path].has_audio:
             raise ValueError(
                 f'{display_path(path)} ({target.slot}) has no audio track; '
-                'the recorder adds a silent one because App Store Connect '
-                'refuses previews without it',
+                'App Store Connect refuses previews without one',
             )
         _validate_dynamics(ffmpeg, path, target=target, info=infos[path])
     _validate_sampled_ocr_content(ffmpeg, infos)
@@ -140,12 +147,6 @@ def _parse_args() -> argparse.Namespace:
         type=float,
         default=15,
         help='Minimum acceptable duration in seconds.',
-    )
-    parser.add_argument(
-        '--max-duration',
-        type=float,
-        default=30,
-        help='Maximum acceptable duration in seconds.',
     )
     return parser.parse_args()
 
@@ -322,26 +323,43 @@ def _validate_sampled_ocr_content(ffmpeg: str, infos: dict[Path, VideoInfo]) -> 
         for video_path, frames in frames_by_video.items():
             for frame in frames:
                 reject_private_content(frame.name, texts[frame])
-            _require_headlines(video_path, [texts[frame] for frame in frames])
+            signs_off = any(
+                video_path == ROOT / target.rel_path and target.signs_off for target in TARGETS
+            )
+            _require_headlines(
+                video_path, [texts[frame] for frame in frames],
+                [SCENES[scene] for scene in VIDEO_SCENES] + [SIGN_OFF] * signs_off,
+            )
 
 
-def _require_headlines(path: Path, frames: list[str]) -> None:
-    """Checks that the copy of every scene shows, in order."""
+def _require_headlines(path: Path, frames: list[str], pages: list[dict]) -> None:
+    """Checks that the copy of every page shows, in order and never with another."""
     found = [compact(text) for text in frames]
+    headlines = {
+        page.get('name', page.get('scene')): [compact(line) for line in page['headline'].splitlines()]
+        for page in pages
+    }
     position = 0
-    for scene in VIDEO_SCENES:
-        lines = [compact(line) for line in SCENES[scene]['headline'].splitlines()]
+    for name, lines in headlines.items():
         position = next(
             (index for index in range(position, len(found))
              if all(line in found[index] for line in lines)),
             -1,
         )
         if position < 0:
-            raise ValueError(f'{display_path(path)} never shows the {scene} headline')
+            raise ValueError(f'{display_path(path)} never shows the {name} headline')
+    for text in found:
+        # The app itself can show its name, which is all the sign-off says.
+        mixed = [
+            name for name, lines in headlines.items()
+            if len(lines) > 1 and all(line in text for line in lines)
+        ]
+        if len(mixed) > 1:
+            raise ValueError(f'{display_path(path)} shows the headlines of {" and ".join(mixed)} at once')
 
 
 def _sample_count(duration: float) -> int:
-    # Often enough to see a caption while it is fully there.
+    # Often enough to see a headline while it is fully there.
     return max(1, int(duration * SAMPLES_PER_SECOND))
 
 

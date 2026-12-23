@@ -126,14 +126,17 @@ class VideoValidationTest(unittest.TestCase):
             self.assertEqual(result[frames[0]], result[frames[1]])
             self.assertEqual(result[frames[15]], 'text:unique-15')
 
-    def test_each_video_shows_every_headline_in_order(self):
-        def text(scene):
-            return SCENE_COPY[scene]['headline'].replace('\n', ' ')
-        whole = [text(scene) for scene in videos.VIDEO_SCENES]
-        videos._require_headlines(Path('/phone.mov'), ['', *whole, whole[-1]])
-        for name, frames in (('missing', whole[:-1]), ('out of order', whole[::-1])):
-            with self.subTest(name), self.assertRaisesRegex(ValueError, 'phone.mov never shows the'):
-                videos._require_headlines(Path('/phone.mov'), frames)
+    def test_each_video_shows_every_headline_in_order_and_alone(self):
+        pages = [*(SCENE_COPY[scene] for scene in videos.VIDEO_SCENES), videos.SIGN_OFF]
+        whole = [page['headline'].replace('\n', ' ') for page in pages]
+        videos._require_headlines(Path('/phone.mov'), ['', *whole, whole[-1]], pages)
+        for name, frames, problem in (
+            ('missing', whole[:-1], 'never shows the sign-off'),
+            ('out of order', whole[::-1], 'never shows the'),
+            ('ghosting', [*whole, whole[1] + whole[2]], 'windows and approval at once'),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, problem):
+                videos._require_headlines(Path('/phone.mov'), frames, pages)
 
 
 if __name__ == '__main__':

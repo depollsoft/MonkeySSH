@@ -22,6 +22,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -37,7 +38,10 @@ POSE_MARKER = 'STORE_SCREENSHOT_POSE '
 DONE_MARKER = 'STORE_SCREENSHOT_DONE'
 ERROR_MARKER = 'STORE_SCREENSHOT_ERROR '
 CAPTURES = ROOT / 'build/store-screenshots/raw'
-RENDERER = ROOT / 'scripts/render_store_screenshots.swift'
+RENDERER = (
+    ROOT / 'scripts/render_store_screenshots.swift', ROOT / 'scripts/render_store_film.swift',
+)
+FONTS = ROOT / 'assets/fonts'
 IOS_BUNDLE_IDS = ('xyz.depollsoft.monkeyssh', 'xyz.depollsoft.monkeyssh.private')
 
 
@@ -299,9 +303,7 @@ def _run_capture_app(
                 scene = ready['scene']
                 folder = CAPTURES / target.name
                 folder.mkdir(parents=True, exist_ok=True)
-                data = ''.join(marks[part] for part in sorted(marks))
-                marks.clear()
-                (folder / f'{scene}.json').write_bytes(gzip.decompress(base64.b64decode(data)))
+                (folder / f'{scene}.json').write_bytes(take_marks(marks))
                 _capture_screen(
                     target, device_id, folder / f'{scene}.png', pose=ready.get('pose'),
                 )
@@ -315,6 +317,13 @@ def _run_capture_app(
     finally:
         terminate_process(process, timeout=20)
     raise RuntimeError(f'{target.name} ended before its last scene')
+
+
+def take_marks(parts: dict[int, str]) -> bytes:
+    """The widget positions that arrived in numbered [parts], as JSON."""
+    data = ''.join(parts[part] for part in sorted(parts))
+    parts.clear()
+    return gzip.decompress(base64.b64decode(data))
 
 
 def terminate_process(process: subprocess.Popen, *, timeout: float) -> None:
@@ -384,28 +393,30 @@ def render_pages(target: ScreenshotTarget, scenes: list[str]) -> None:
     print(f'Wrote {len(pages)} {target.name} pages')
 
 
-def run_renderer(pages: list[dict]) -> str:
-    """Draws pages with the Swift renderer, compiling it when it changed. Returns
-    what it printed."""
-    folder = ROOT / 'build/store-screenshots'
-    folder.mkdir(parents=True, exist_ok=True)
-    renderer = folder / 'render'
-    if not renderer.exists() or renderer.stat().st_mtime < RENDERER.stat().st_mtime:
-        # Another device can be rendering at the same time.
-        fresh = folder / f'render-{os.getpid()}'
-        subprocess.run(
-            ['xcrun', 'swiftc', '-parse-as-library', '-O', str(RENDERER), '-o', str(fresh)],
-            check=True,
-        )
-        fresh.replace(renderer)
+def run_renderer(pages: list[dict]) -> None:
+    """Draws pages with the Swift renderer."""
     for page in pages:
         Path(page['output']).parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile('w', suffix='.json') as jobs:
-        json.dump({'fonts': str(ROOT / 'assets/fonts'), 'pages': pages}, jobs)
+        json.dump({'fonts': str(FONTS), 'pages': pages}, jobs)
         jobs.flush()
-        return subprocess.run(
-            [str(renderer), jobs.name], check=True, stdout=subprocess.PIPE, text=True,
-        ).stdout
+        subprocess.run([str(compile_swift(*RENDERER)), jobs.name], check=True)
+
+
+def compile_swift(*sources: Path) -> Path:
+    """Compiles a program in Swift, unless it did not change since the last time."""
+    folder = ROOT / 'build/store-screenshots'
+    folder.mkdir(parents=True, exist_ok=True)
+    program = folder / sources[0].stem
+    if not program.exists() or program.stat().st_mtime < max(path.stat().st_mtime for path in sources):
+        # Another device can be rendering at the same time.
+        fresh = folder / f'{program.name}-{os.getpid()}'
+        subprocess.run(
+            ['xcrun', 'swiftc', '-parse-as-library', '-O', *map(str, sources), '-o', str(fresh)],
+            check=True,
+        )
+        fresh.replace(program)
+    return program
 
 
 def write_feature_graphic() -> None:
@@ -443,6 +454,15 @@ def _write_gallery() -> Path:
     return output
 
 
+def _status_bar_time() -> str:
+    """9:41 on a Friday: iPads show the date, and one headline names the day.
+
+    simctl can drop the year and then takes the weekday from 2000, so this is a
+    day in 2000.
+    """
+    return datetime(2000, 1, 14, 9, 41).astimezone().isoformat(timespec='milliseconds')
+
+
 @contextmanager
 def clean_status_bar(target: ScreenshotTarget, device_id: str):
     """Shows 9:41, a full battery and no notifications. Android goes dark as
@@ -450,7 +470,7 @@ def clean_status_bar(target: ScreenshotTarget, device_id: str):
     if target.platform == 'ios':
         status_bar = ['xcrun', 'simctl', 'status_bar', device_id]
         subprocess.run(
-            [*status_bar, 'override', '--time', '9:41', '--dataNetwork', 'wifi',
+            [*status_bar, 'override', '--time', _status_bar_time(), '--dataNetwork', 'wifi',
              '--wifiMode', 'active', '--wifiBars', '3', '--cellularMode', 'active',
              '--cellularBars', '4', '--batteryState', 'charged', '--batteryLevel', '100'],
             check=True,

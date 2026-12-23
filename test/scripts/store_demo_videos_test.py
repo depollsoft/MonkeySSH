@@ -19,7 +19,7 @@ class RecordingCleanupTest(unittest.TestCase):
             with self.subTest(failure=failure):
                 restore = Mock()
                 process = Mock(stdout=iter([
-                    video.store_screenshots.READY_MARKER + '{"scene":"chat"}\n',
+                    video.ROLL_MARKER + '\n',
                     video.store_screenshots.DONE_MARKER + '\n',
                 ]))
                 watchdog, recorder = Mock(), Mock()
@@ -70,37 +70,96 @@ class RecordingCleanupTest(unittest.TestCase):
             run.assert_not_called()
 
 
+def shown(start=0.0):
+    """The scenes of a recording, with three seconds to spare around each."""
+    found = {}
+    for name, (beats, anchor) in video.VIDEO_SCENES.items():
+        lands = start + 3 + anchor * video.BEAT
+        found[name] = {
+            'start': start, 'end': start + 6 + beats * video.BEAT, 'hits': [],
+            'beats': [['note', lands]],
+        }
+        start = found[name]['end'] + 10
+    return found
+
+
 class SceneTimingTest(unittest.TestCase):
     def test_every_scene_has_to_show_once_and_in_order(self):
-        clips = {scene: [10.0 * index, 10.0 * index + 4] for index, scene in enumerate(video.VIDEO_SCENES)}
-        self.assertEqual(video.check_clips(clips), list(clips.values()))
+        events = {'sync': 2.0, 'scenes': shown()}
+        aligned = video.align(events, 1.5)
+        self.assertEqual(aligned['chat']['start'], -0.5)
+        self.assertEqual(aligned['chat']['beats'][0][1], events['scenes']['chat']['beats'][0][1] - 0.5)
+        scenes = events['scenes']
         for wrong in (
-            {scene: clip for scene, clip in clips.items() if scene != 'windows'},
-            {**clips, 'home': [60.0, 64.0]},
-            {**clips, 'windows': [20.0]},
-            dict(reversed(clips.items())),
+            {scene: times for scene, times in scenes.items() if scene != 'windows'},
+            {**scenes, 'home': scenes['chat']},
+            {**scenes, 'windows': {**scenes['windows'], 'beats': []}},
+            {**scenes, 'windows': {'start': 1.0, 'hits': [], 'beats': [['note', 2.0]]}},
+            dict(reversed(scenes.items())),
             {},
         ):
             with self.subTest(scenes=wrong), self.assertRaisesRegex(RuntimeError, 'expected'):
-                video.check_clips(wrong)
+                video.align({'sync': 2.0, 'scenes': wrong}, 1.5)
+        with self.assertRaisesRegex(RuntimeError, 'expected'):
+            video.align({'sync': None, 'scenes': scenes}, 1.5)
 
-    def test_time_between_scenes_is_cut(self):
-        self.assertEqual(
-            video.copy_spans([[0.0, 6.0], [30.0, 35.0], [50.0, 57.0]]),
-            [(0.0, 6.0), (6.0, 11.0), (11.0, 18.0)],
-        )
-        for clips, problem in (
-            ([[0.0, 20.0], [21.0, 21.5]], 'too short'),
-            ([[0.0, 5.0], [6.0, 11.0]], 'take 10.0 s'),
-            ([[0.0, 20.0], [30.0, 50.0]], 'take 40.0 s'),
-        ):
-            with self.subTest(clips=clips), self.assertRaisesRegex(RuntimeError, problem):
-                video.copy_spans(clips)
+    def test_flash_gives_the_clock_of_the_recording(self):
+        app, flash = (bytes(color) * 256 for color in ([13, 23, 26], [250, 10, 245]))
+        with patch.object(video.subprocess, 'run', return_value=Mock(stdout=app * 90 + flash * 30 + app)):
+            self.assertEqual(video.find_flash(Path('/video.mov')), 1.5)
+        with patch.object(video.subprocess, 'run', return_value=Mock(stdout=app * 90)), \
+             self.assertRaisesRegex(RuntimeError, 'does not show the flash'):
+            video.find_flash(Path('/video.mov'))
 
-    def test_app_announces_the_scenes_the_videos_caption(self):
+    def test_scenes_change_on_a_downbeat_and_taps_land_on_a_beat(self):
+        times = shown()
+        tap = times['approval']['beats'][0][1]
+        times['approval']['hits'] = [tap]
+        times['approval']['beats'] = [['asked', tap - 2.9], ['shipped', tap + 0.4]]
+        cut = video.edit(times)
+        start = 0
+        for scene, (beats, anchor) in zip(cut, video.VIDEO_SCENES.values()):
+            self.assertAlmostEqual(scene['start'], start * video.BEAT)
+            self.assertAlmostEqual(scene['hit'], start + anchor)
+            start += beats
+        approval = cut[list(times).index('approval')]
+        self.assertAlmostEqual(approval['source'], tap - video.VIDEO_SCENES['approval'][1] * video.BEAT)
+        asked, shipped = approval['beats']
+        # The first notes leave before the tap, and notes come in on half beats.
+        self.assertAlmostEqual(asked['end'], approval['start'] + tap - video.TOUCH - approval['source'])
+        for note in (asked, shipped):
+            beats = note['start'] / video.BEAT * 2
+            self.assertAlmostEqual(beats, round(beats))
+        self.assertAlmostEqual(shipped['end'], approval['end'])
+
+    def test_a_scene_the_app_left_too_soon_is_recorded_again(self):
+        for edge, seconds in (('start', 3.5), ('end', -4)):
+            times = shown()
+            times['preview'][edge] += seconds
+            with self.subTest(edge=edge), self.assertRaisesRegex(RuntimeError, 'the video needs'):
+                video.edit(times)
+
+    def test_videos_have_the_lengths_the_stores_take(self):
+        lengths = {beats for beats, _ in video.VIDEO_SCENES.values()}
+        self.assertTrue(all(beats % 4 == 0 for beats in lengths), 'A scene ends in the middle of a bar')
+        # The App Store shows the frame at second 5 before a preview plays.
+        self.assertGreater(video.VIDEO_SCENES['chat'][0] * video.BEAT, 5.5)
+        for target in video.TARGETS.values():
+            for output in target.outputs:
+                limit = next(t for t in validator.TARGETS if t.rel_path == output.rel_path).max_duration
+                self.assertTrue(15 < output.beats * video.BEAT < limit, output.rel_path)
+
+    def test_app_announces_the_scenes_and_the_moments_the_videos_are_about(self):
         source = (ROOT / 'tool/store_screenshot_app.dart').read_text()
-        self.assertEqual(re.findall(r"_clip\(\s*'(\w+)'", source), list(video.VIDEO_SCENES))
+        clips = re.split(r"_clip\(\s*'(\w+)'", source[:source.index('Future<void> _syncRecording')])[1:]
+        self.assertEqual(clips[::2], list(video.VIDEO_SCENES))
         self.assertLessEqual(set(video.VIDEO_SCENES), set(store_media.SCENES))
+        renderer = (ROOT / 'scripts/render_store_film.swift').read_text()
+        self.assertEqual(
+            re.findall(r'case "(\w+/\w+)":', renderer),
+            [f'{scene}/{beat}' for scene, body in zip(clips[::2], clips[1::2])
+             for beat in re.findall(r"_beat\('(\w+)'\)", body)],
+        )
 
     def test_validator_checks_every_video(self):
         generated = {
@@ -108,13 +167,6 @@ class SceneTimingTest(unittest.TestCase):
             for target in video.TARGETS.values() for output in target.outputs
         }
         self.assertEqual(generated, {t.rel_path: t.size for t in validator.TARGETS})
-
-    def test_validator_wants_every_headline_in_order(self):
-        frames = [store_media.SCENES[scene]['headline'] for scene in video.VIDEO_SCENES]
-        validator._require_headlines(Path('/video.mov'), ['', *frames])
-        for wrong, scene in ((frames[:-1], 'terminal'), (frames[::-1], 'approval')):
-            with self.subTest(scene=scene), self.assertRaisesRegex(ValueError, f'the {scene} headline'):
-                validator._require_headlines(Path('/video.mov'), wrong)
 
 
 if __name__ == '__main__':

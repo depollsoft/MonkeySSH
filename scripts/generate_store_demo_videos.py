@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Records the App Store previews and the Google Play promo.
+"""Records the App Store previews, the Google Play promo and the ads.
 
-Records one walk through the real app per device, then adds the copy of each
-scene in store/scenes.json, drawn by the renderer of the store screenshots.
+Records one walk through the real app per device, then cuts it to the beat of a
+track made by render_store_music.swift and adds the copy of store/scenes.json
+and notes about what happens, drawn like the store screenshots.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import shutil
 import signal
@@ -24,19 +26,27 @@ from pathlib import Path
 
 import generate_store_screenshots as store_screenshots
 from store_demo_workspace import StoreDemo
-from store_media import ROOT, VIDEO_SCENES, display_path, scene_copy
+from store_media import BEAT, ROOT, SIGN_OFF, VIDEO_SCENES, display_path, scene_copy
 
 ANDROID_RECORDING_BIT_RATE = 8_000_000
 APP_PREVIEW_DIR = 'ios/fastlane/app-previews/en-US'
 ADS_DIR = 'store/demo-videos/ads'
 GOOGLE_PLAY_DIR = 'store/demo-videos/google-play'
 FPS = 30
-# App Store Connect takes previews of 15 to 30 seconds.
-DURATION = (15.5, 29.5)
-# The app prints READY_MARKER when a scene is worth watching, and this when the
-# scene is over. What happens between two scenes is cut.
+MUSIC = ROOT / 'scripts/render_store_music.swift'
+# What the app prints while it is recorded, besides the markers of the
+# screenshots: it is ready to be recorded, it shows FLASH, the scene is over,
+# there is something to write a note about, and something was pressed.
+ROLL_MARKER = 'STORE_SCREENSHOT_ROLL'
+SYNC_MARKER = 'STORE_SCREENSHOT_SYNC'
 CUT_MARKER = 'STORE_SCREENSHOT_CUT '
-FADE = 0.35
+BEAT_MARKER = 'STORE_SCREENSHOT_BEAT '
+HIT_MARKER = 'STORE_SCREENSHOT_HIT '
+# Beats after the last scene, for the pages that end on the app's name.
+SIGN_OFF_BEATS = 5
+# Seconds a scene plays before its first note, and a note stays before a tap.
+FIRST_NOTE = 0.8
+TOUCH = 0.3
 PIXEL_LAUNCHER_PACKAGE = 'com.google.android.apps.nexuslauncher'
 
 
@@ -46,9 +56,15 @@ class VideoOutput:
 
     rel_path: str
     size: tuple[int, int]
-    # The renderer's layout: `caption` lays notes over a full-screen recording,
-    # as Apple's rules for app previews want; the others put it in a page.
+    # `full_screen` lays the words over the recording, because App Review rejects
+    # previews with anything around it, a device or a margin. The others put the
+    # recording in the page of a store screenshot, and end on the app's name.
     layout: str
+
+    @property
+    def beats(self) -> int:
+        length = sum(beats for beats, _ in VIDEO_SCENES.values())
+        return length if self.layout == 'full_screen' else length + SIGN_OFF_BEATS
 
 
 @dataclass(frozen=True)
@@ -61,12 +77,12 @@ class DemoVideoTarget:
 TARGETS = {
     target.name: target for target in (
         DemoVideoTarget('iphone', store_screenshots.TARGETS['ios_phone'], (
-            VideoOutput(f'{APP_PREVIEW_DIR}/iphone_67_1.mov', (886, 1920), 'caption'),
+            VideoOutput(f'{APP_PREVIEW_DIR}/iphone_67_1.mov', (886, 1920), 'full_screen'),
             VideoOutput(f'{ADS_DIR}/monkeyssh-ios-ads.mp4', (1320, 2868), 'phone'),
         )),
         DemoVideoTarget('ipad', store_screenshots.TARGETS['ios_ipad'], (
             VideoOutput(
-                f'{APP_PREVIEW_DIR}/ipad_pro_3gen_129_1.mov', (1200, 1600), 'caption',
+                f'{APP_PREVIEW_DIR}/ipad_pro_3gen_129_1.mov', (1200, 1600), 'full_screen',
             ),
         )),
         # A shorter screen than the screenshots use, so text stays readable in the
@@ -93,14 +109,12 @@ def main() -> None:
     store_screenshots._prefer_stable_xcode()
     args = _parse_args()
     targets = _targets_for_platform(args.platform)
-    if args.compose_only:
-        for target in targets:
-            compose(target)
-        return
-    with StoreDemo() as demo:
-        for target in targets:
-            record(target, demo)
-            compose(target)
+    if not args.compose_only:
+        with StoreDemo() as demo:
+            for target in targets:
+                record(target, demo)
+    for target in targets:
+        compose(target)
 
 
 def _parse_args() -> argparse.Namespace:
@@ -126,7 +140,8 @@ def _targets_for_platform(platform: str) -> list[DemoVideoTarget]:
 
 
 def _recording(target: DemoVideoTarget) -> Path:
-    """The recording of a device; a .json beside it says when each scene starts and ends."""
+    """The recording of a device. A .json beside it says what happens when, and a
+    folder has what the app showed at each beat."""
     suffix = '.mov' if target.screenshot_target.platform == 'ios' else '.mp4'
     return ROOT / f'build/store-videos/{target.name}{suffix}'
 
@@ -136,22 +151,24 @@ def record(target: DemoVideoTarget, demo: StoreDemo) -> None:
     screenshot_target = target.screenshot_target
     path = _recording(target)
     path.parent.mkdir(parents=True, exist_ok=True)
-    for last_attempt in (False, True):
+    for last_attempt in (False, False, True):
         demo.ensure_ready()
         device_id = store_screenshots.prepare_device(screenshot_target)
         try:
             with store_screenshots.display_override(screenshot_target, device_id), \
                  store_screenshots.clean_status_bar(screenshot_target, device_id):
-                clips = _run_flutter_recording(
+                events = _run_flutter_recording(
                     target=screenshot_target, device_id=device_id, demo=demo,
                     output_path=path,
                 )
+            times = align(events, find_flash(path))
+            path.with_suffix('.json').write_text(json.dumps(times))
+            scenes(target)  # Raises if one is too short.
             break
         except RuntimeError as error:
             if last_attempt:
                 raise
             print(f'Recording {target.name} again: {error}')
-    path.with_suffix('.json').write_text(json.dumps(clips))
 
 
 def _run_flutter_recording(
@@ -160,7 +177,8 @@ def _run_flutter_recording(
     device_id: str,
     demo: StoreDemo,
     output_path: Path,
-) -> list[list[float]]:
+) -> dict:
+    """Records the app. Returns when it flashed, and the times of each scene."""
     env = store_screenshots.flutter_environment()
     defines = [
         *store_screenshots.capture_defines(target, demo),
@@ -196,28 +214,42 @@ def _run_flutter_recording(
         saw_done = False
         failure: str | None = None
         began = 0.0
-        clips: dict[str, list[float]] = {}
+        events: dict = {'sync': None, 'scenes': {}}
+        marks: dict[int, str] = {}
         for raw_line in process.stdout:
-            print(raw_line, end='')
+            now = time.monotonic() - began
             line = raw_line.strip()
-            if store_screenshots.READY_MARKER in line:
-                if recorder is None:
-                    if target.platform == 'android':
-                        _dismiss_android_system_dialogs(device_id, force=True)
-                    recorder = _recorder_for_target(
-                        target, device_id, output_path,
-                    )
-                    # A failed start() cleans up after itself; registering
-                    # stop() only afterwards keeps its error from being
-                    # replaced by a "no recording produced" one.
-                    recorder.start()
-                    cleanup.callback(recorder.stop)
-                    began = time.monotonic()
-                ready = json.loads(line.split(store_screenshots.READY_MARKER, 1)[1])
-                clips[ready['scene']] = [time.monotonic() - began]
-            if CUT_MARKER in line:
-                cut = json.loads(line.split(CUT_MARKER, 1)[1])
-                clips[cut['scene']].append(time.monotonic() - began)
+
+            def read(marker: str) -> dict | None:
+                return json.loads(line.split(marker, 1)[1]) if marker in line else None
+
+            if part := read(store_screenshots.MARKS_MARKER):
+                marks[part['part']] = part['data']
+                continue
+            print(raw_line, end='')
+            if ROLL_MARKER in line:
+                if target.platform == 'android':
+                    _dismiss_android_system_dialogs(device_id, force=True)
+                recorder = _recorder_for_target(target, device_id, output_path)
+                # A failed start() cleans up after itself; registering stop()
+                # only afterwards keeps its error from being replaced by a "no
+                # recording produced" one.
+                recorder.start()
+                cleanup.callback(recorder.stop)
+                began = time.monotonic()
+            elif SYNC_MARKER in line:
+                events['sync'] = now
+            elif ready := read(store_screenshots.READY_MARKER):
+                events['scenes'][ready['scene']] = {'start': now, 'hits': [], 'beats': []}
+            elif cut := read(CUT_MARKER):
+                events['scenes'][cut['scene']]['end'] = now
+            elif hit := read(HIT_MARKER):
+                events['scenes'][hit['scene']]['hits'].append(now)
+            elif beat := read(BEAT_MARKER):
+                events['scenes'][beat['scene']]['beats'].append([beat['beat'], now])
+                path = _moment(output_path, beat['scene'], beat['beat']).with_suffix('.json')
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(store_screenshots.take_marks(marks))
             if store_screenshots.ERROR_MARKER in line:
                 failure = line.split(store_screenshots.ERROR_MARKER, 1)[1].strip()
                 break
@@ -239,30 +271,83 @@ def _run_flutter_recording(
         raise RuntimeError(f'{output_path} is too small to be a real screen recording')
 
     print(f'Wrote {display_path(output_path)}')
-    return check_clips(clips)
+    return events
 
 
-def check_clips(clips: dict[str, list[float]]) -> list[list[float]]:
-    """The start and end of each scene, if the app showed all of them in order.
-
-    The copy would run beside the wrong scenes if it skipped one.
-    """
-    if list(clips) != list(VIDEO_SCENES) or any(len(clip) != 2 for clip in clips.values()):
-        raise RuntimeError(f'The app showed {clips}, expected {list(VIDEO_SCENES)}.')
-    return list(clips.values())
+def _moment(recording: Path, scene: str, beat: str) -> Path:
+    """What the app showed at a beat, without its extension."""
+    return recording.with_suffix('') / f'{scene}-{beat}'
 
 
-def copy_spans(clips: list[list[float]]) -> list[tuple[float, float]]:
-    """From when to when each scene and its copy show in the video."""
-    spans, now = [], 0.0
-    for start, end in clips:
-        if end - start < 2 * FADE:
-            raise RuntimeError(f'A scene is too short for its copy: {clips}')
-        spans.append((now, now + end - start))
-        now += end - start
-    if not DURATION[0] <= now <= DURATION[1]:
-        raise RuntimeError(f'The scenes take {now:.1f} s together, not {DURATION[0]} to {DURATION[1]}.')
-    return spans
+def find_flash(recording: Path) -> float:
+    """When the recording shows the color the app flashes to sync it."""
+    rate = 60
+    pixels = subprocess.run(
+        ['ffmpeg', '-loglevel', 'error', '-t', '30', '-i', str(recording),
+         '-vf', f'fps={rate},crop=16:16,format=rgb24', '-f', 'rawvideo', '-'],
+        stdout=subprocess.PIPE, check=True,
+    ).stdout
+    frame = 16 * 16 * 3
+    for index in range(len(pixels) // frame):
+        red, green, blue = pixels[index * frame:index * frame + 3]
+        if red > 180 and green < 90 and blue > 180:
+            return index / rate
+    raise RuntimeError(f'{display_path(recording)} does not show the flash that syncs it.')
+
+
+def align(events: dict, flash: float) -> dict[str, dict]:
+    """The times of each scene in the recording, if the app showed all of them in
+    order. The copy would run beside the wrong scenes if it skipped one."""
+    found = events['scenes']
+    if events['sync'] is None or list(found) != list(VIDEO_SCENES) or not all(
+        'end' in scene and scene['beats'] for scene in found.values()
+    ):
+        raise RuntimeError(f'The app showed {events}, expected {list(VIDEO_SCENES)}.')
+    late = flash - events['sync']
+    return {
+        name: {
+            'start': scene['start'] + late,
+            'end': scene['end'] + late,
+            'hits': [time + late for time in scene['hits']],
+            'beats': [[beat, time + late] for beat, time in scene['beats']],
+        }
+        for name, scene in found.items()
+    }
+
+
+def edit(times: dict[str, dict]) -> list[dict]:
+    """Cuts the scenes to the beat: where each starts in the recording and in the
+    video, and when its notes show, in seconds of the video."""
+    cut, start = [], 0.0
+    for name, (beats, anchor) in VIDEO_SCENES.items():
+        scene = times[name]
+        hits, moments = scene['hits'], scene['beats']
+        lands = hits[-1] if hits else moments[0][1]
+        source, length = lands - anchor * BEAT, beats * BEAT
+        # Markers and frames do not arrive at exactly the same time.
+        if source < scene['start'] - 0.1 or source + length > scene['end'] + 0.3:
+            raise RuntimeError(
+                f'The app showed {name} from {scene["start"]:.1f} to {scene["end"]:.1f} s, '
+                f'but the video needs {source:.1f} to {source + length:.1f} s.',
+            )
+        notes = []
+        for index, (beat, time) in enumerate(moments):
+            ends = [hit - TOUCH for hit in hits if hit > time] + [
+                later for _, later in moments[index + 1:]] + [source + length]
+            # Notes land on the music as well, on the next half of a beat, or on
+            # one that is just over: the app needs a moment to say it is ready.
+            at = math.ceil(max(FIRST_NOTE, time - source) / BEAT * 2 - 0.3) / 2 * BEAT
+            notes.append({'name': beat, 'start': start + at, 'end': start + min(ends) - source})
+        cut.append({
+            'scene': name, 'source': source, 'start': start, 'end': start + length,
+            'hit': start / BEAT + anchor, 'beats': notes,
+        })
+        start += length
+    return cut
+
+
+def scenes(target: DemoVideoTarget) -> list[dict]:
+    return edit(json.loads(_recording(target).with_suffix('.json').read_text()))
 
 
 def compose(target: DemoVideoTarget) -> None:
@@ -272,99 +357,139 @@ def compose(target: DemoVideoTarget) -> None:
         raise RuntimeError(f'There is no {target.name} recording yet.')
     if shutil.which('ffmpeg') is None:
         raise RuntimeError('ffmpeg is required to compose store videos.')
-    clips = json.loads(path.with_suffix('.json').read_text())
-    spans = copy_spans(clips)
+    cut = scenes(target)
+    times: dict[Path, float] = {}
+    for scene in cut:
+        for beat in scene['beats']:
+            moment = _moment(path, scene['scene'], beat['name'])
+            beat['raw'] = str(moment)
+            times[moment.with_suffix('.png')] = scene['source'] + beat['start'] - scene['start']
+    _write_frames(path, times)
+    if len({frame.read_bytes() for frame in times}) < len(times):
+        raise RuntimeError(f'The {target.name} recording stopped moving. Record it again.')
     for output in target.outputs:
-        _compose_output(target, output, path, clips, spans)
+        _compose_output(target, output, path, cut)
+
+
+def _write_frames(recording: Path, times: dict[Path, float]) -> None:
+    """Saves the frames that the recording shows at [times]."""
+    names = range(len(times))
+    subprocess.run(
+        [
+            'ffmpeg', '-y', '-loglevel', 'error', '-i', str(recording), '-filter_complex',
+            ';'.join([
+                f'[0:v]{_steady()},split={len(times)}' + ''.join(f'[all{name}]' for name in names),
+                *(f'[all{name}]trim=start={time:.3f}[one{name}]' for name, time in zip(names, times.values())),
+            ]),
+            *(part for name, path in zip(names, times)
+              for part in ('-map', f'[one{name}]', '-frames:v', '1', str(path))),
+        ],
+        check=True,
+    )
+
+
+def _steady() -> str:
+    # Recorders write no frames while nothing changes, so the last one is held.
+    return f'fps={FPS},tpad=stop_mode=clone:stop_duration=5'
 
 
 def _compose_output(
-    target: DemoVideoTarget, output: VideoOutput, recording: Path,
-    clips: list[list[float]], spans: list[tuple[float, float]],
+    target: DemoVideoTarget, output: VideoOutput, recording: Path, cut: list[dict],
 ) -> None:
     width, height = output.size
-    # Recorders write no frames while nothing changes, so the last one is held.
-    cuts = ';'.join([
-        f'[0:v]fps={FPS},tpad=stop_mode=clone:stop_duration=5,split={len(clips)}'
-        + ''.join(f'[whole{index}]' for index in range(len(clips))),
-        *(
-            f'[whole{index}]trim={start:.2f}:{end:.2f},setpts=PTS-STARTPTS[clip{index}]'
-            for index, (start, end) in enumerate(clips)
-        ),
-        ''.join(f'[clip{index}]' for index in range(len(clips)))
-        + f'concat=n={len(clips)}[scenes]',
-    ])
-    with tempfile.TemporaryDirectory(prefix='store-video-') as folder:
-        pages = [
-            {
-                **scene_copy(scene, target.screenshot_target.noun),
-                'device': output.layout,
-                'video': _video_size(recording),
-                'size': output.size,
-                'output': f'{folder}/{scene}.png',
-            }
-            for scene in VIDEO_SCENES
-        ]
-        screens = _screens(store_screenshots.run_renderer(pages))
-        if output.layout == 'caption':
-            app = (
-                f'[scenes]scale={width}:{height}:force_original_aspect_ratio=increase,'
-                f'crop={width}:{height},setsar=1[v0]'
-            )
-        else:
+    length = output.beats * BEAT
+    signs_off = output.layout != 'full_screen'
+    film = {
+        'layout': output.layout,
+        'size': output.size,
+        'video': _video_size(recording),
+        'fps': FPS,
+        'frames': round(length * FPS),
+        'beat': BEAT,
+        'scenes': [
+            {**scene_copy(scene['scene'], target.screenshot_target.noun), **scene} for scene in cut
+        ],
+        'signOff': {**SIGN_OFF, 'start': cut[-1]['end']} if signs_off else None,
+    }
+    path = ROOT / output.rel_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    renderer = store_screenshots.compile_swift(*store_screenshots.RENDERER)
+    composer = store_screenshots.compile_swift(MUSIC)
+    with tempfile.TemporaryDirectory(prefix='store-video-') as folder, ExitStack() as cleanup:
+        jobs, score, music = (Path(folder) / name for name in ('film.json', 'score.json', 'music.wav'))
+        jobs.write_text(json.dumps({'fonts': str(store_screenshots.FONTS), 'film': film}))
+        frames = subprocess.Popen([str(renderer), str(jobs)], stdout=subprocess.PIPE, bufsize=0)
+        cleanup.callback(store_screenshots.terminate_process, frames, timeout=5)
+        x, y, screen_width, screen_height = _header(frames, 'SCREEN')
+        score.write_text(json.dumps({
+            'beat': BEAT,
+            'length': length,
+            'scenes': [
+                {'name': scene['scene'], 'start': scene['start'] / BEAT, 'hit': scene['hit']}
+                for scene in cut
+            ],
+            # The last chord is for the app's name, or rings out under the last scene.
+            'end': cut[-1]['end'] / BEAT - (0 if signs_off else 2),
+            'pops': _header(frames, 'POPS'),
+            'output': str(music),
+        }))
+        subprocess.run([str(composer), str(score)], check=True)
+        filters = [
+            f'[0:v]{_steady()},split={len(cut)}'
+            + ''.join(f'[whole{index}]' for index in range(len(cut))),
+            *(
+                f'[whole{index}]trim=start={scene["source"]:.3f}:duration={scene["end"] - scene["start"]:.3f},'
+                f'setpts=PTS-STARTPTS[clip{index}]'
+                for index, scene in enumerate(cut)
+            ),
+            ''.join(f'[clip{index}]' for index in range(len(cut)))
+            # The sign-off covers the last frame.
+            + f'concat=n={len(cut)},fps={FPS},tpad=stop_mode=clone:stop_duration={length:.1f}[app]',
             # A pixel more on each side, so no gap shows at the see-through edge.
-            x, y, screen_width, screen_height = screens[0]
-            app = (
-                f'[scenes]scale={_even(screen_width)}:{_even(screen_height)},setsar=1[app];'
-                f'color=black:size={width}x{height}:rate={FPS}[ground];'
-                f'[ground][app]overlay=x={x - 1:.0f}:y={y - 1:.0f}[v0]'
-            )
-        filters = [cuts, app]
-        for index, (start, end) in enumerate(spans):
-            fades = []
-            if index > 0 or output.layout == 'caption':
-                fades.append(f'fade=t=in:st={start:.2f}:d={FADE}:alpha=1')
-            if output.layout == 'caption':
-                fades.append(f'fade=t=out:st={end - FADE:.2f}:d={FADE}:alpha=1')
-            filters += [
-                ','.join([
-                    f'[{index + 1}:v]loop=loop=-1:size=1:start=0',
-                    f'setpts=N/{FPS}/TB', 'format=rgba', *fades,
-                ]) + f'[page{index}]',
-                f'[v{index}][page{index}]overlay=shortest=1:'
-                f"enable='gte(t,{start:.2f})'[v{index + 1}]",
-            ]
-        filters.append(f'[v{len(spans)}]format=yuv420p[out]')
-        path = ROOT / output.rel_path
-        path.parent.mkdir(parents=True, exist_ok=True)
+            f'[app]scale={_even(screen_width)}:{_even(screen_height)}:in_color_matrix=bt709:in_range=tv,'
+            'format=gbrp,setsar=1[screen]',
+            f'color=black:size={width}x{height}:rate={FPS},format=gbrp[ground]',
+            f'[ground][screen]overlay=x={x - 1:.0f}:y={y - 1:.0f}:format=gbrp[under]',
+            '[under][1:v]overlay=format=gbrp:shortest=1,'
+            'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,'
+            'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709[out]',
+        ]
         subprocess.run(
             [
                 'ffmpeg', '-y', '-loglevel', 'error', '-i', str(recording),
-                *(part for page in pages for part in ('-i', page['output'])),
-                # App Store Connect refuses previews without an audio track.
-                '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
-                '-filter_complex', ';'.join(filters),
-                '-map', '[out]', '-map', f'{len(pages) + 1}:a',
-                '-t', f'{spans[-1][1]:.2f}', '-r', str(FPS),
+                '-f', 'rawvideo', '-pixel_format', 'bgra', '-video_size', f'{width}x{height}',
+                '-framerate', str(FPS), '-i', 'pipe:0', '-i', str(music),
+                '-filter_complex', ';'.join(filters), '-map', '[out]', '-map', '2:a',
+                '-t', f'{length:.3f}', '-r', str(FPS),
                 '-c:v', 'libx264', '-profile:v', 'high', '-crf', '18',
                 '-c:a', 'aac', '-b:a', '256k', '-movflags', '+faststart', str(path),
             ],
-            check=True,
+            stdin=frames.stdout, check=True,
         )
+        if frames.wait() != 0:
+            raise RuntimeError(f'The renderer stopped before the end of {output.rel_path}.')
     print(f'Wrote {display_path(path)}')
+
+
+def _header(frames: subprocess.Popen, name: str) -> list[float]:
+    """One line of numbers that the renderer writes before its frames."""
+    assert frames.stdout is not None
+    line = b''
+    # Byte by byte: ffmpeg reads the rest of the pipe.
+    while not line.endswith(b'\n'):
+        byte = frames.stdout.read(1)
+        if not byte:
+            raise RuntimeError('The renderer drew nothing.')
+        line += byte
+    found, *numbers = line.decode().split()
+    if found != name:
+        raise RuntimeError(f'The renderer said {found} instead of {name}.')
+    return [float(number) for number in numbers]
 
 
 def _even(value: float) -> int:
     """The next even number that leaves a pixel on each side."""
     return (int(value) + 4) // 2 * 2
-
-
-def _screens(output: str) -> list[list[float]]:
-    """Where the renderer left room for the recording on each page."""
-    return [
-        [float(part) for part in line.split()[1:]]
-        for line in output.splitlines() if line.startswith('SCREEN ')
-    ]
 
 
 def _video_size(path: Path) -> list[int]:

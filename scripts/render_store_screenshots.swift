@@ -1,6 +1,5 @@
 // Frames and annotates the raw captures of scripts/generate_store_screenshots.py, which compiles
-// and calls this. scripts/generate_store_demo_videos.py uses it as well, for pages whose screen is
-// see-through and for captions, so the videos look like the screenshots.
+// and calls this. The store videos are drawn with the same pieces; see render_store_film.swift.
 //
 // Usage: render_store_screenshots <jobs.json>
 //
@@ -13,7 +12,7 @@ import SwiftUI
 
 // MARK: - Palette and type
 
-private extension Color {
+extension Color {
     init(hex: UInt32) {
         self.init(.sRGB, red: Double(hex >> 16 & 0xFF) / 255, green: Double(hex >> 8 & 0xFF) / 255,
                   blue: Double(hex & 0xFF) / 255)
@@ -77,32 +76,52 @@ struct Problem: Error, CustomStringConvertible {
     init(_ description: String) { self.description = description }
 }
 
+/// What a page or a scene of a video says; see store/scenes.json.
+struct Copy: Decodable {
+    let scene: String
+    let headline: String
+    let detail: String
+    /// What the monkey's two eyes show, one character each.
+    let eyes: [String]
+    let ground: String
+    let pro: Bool
+
+    func look() throws -> Look {
+        guard let look = Look.named[ground] else { throw Problem("The \(scene) page needs a known ground") }
+        return look
+    }
+}
+
 struct Jobs: Decodable {
     struct Page: Decodable {
-        let scene: String
+        let copy: Copy
         /// phone, ipad, duo, android_phone or android_tablet: a store screenshot. feature: Google Play's
-        /// wide banner. promo: a wide video page. caption: only a note, to lay over a video.
+        /// wide banner.
         let device: String
-        let headline: String
-        let detail: String
-        /// What the monkey's two eyes show, one character each.
-        let eyes: [String]
-        let ground: String
-        let pro: Bool
-        /// A capture without its extension. A video page has the size of its video instead.
-        let raw: String?
-        let video: [CGFloat]?
+        /// A capture without its extension.
+        let raw: String
         let output: String
         let size: [CGFloat]
+
+        private enum Key: CodingKey { case device, raw, output, size }
+
+        init(from decoder: Decoder) throws {
+            copy = try Copy(from: decoder)
+            let values = try decoder.container(keyedBy: Key.self)
+            device = try values.decode(String.self, forKey: .device)
+            raw = try values.decode(String.self, forKey: .raw)
+            output = try values.decode(String.self, forKey: .output)
+            size = try values.decode([CGFloat].self, forKey: .size)
+        }
     }
 
     let fonts: String
-    let pages: [Page]
+    let pages: [Page]?
+    let film: Film?
 }
 
 struct Capture {
-    /// Nil on a video page, whose screen stays see-through.
-    let image: NSImage?
+    let image: NSImage
     /// Pixel size of the capture.
     let size: CGSize
     private let texts: [(String, CGRect)]
@@ -142,11 +161,6 @@ struct Capture {
         keys = marks.keys.map(pixels)
     }
 
-    init(video size: CGSize) {
-        self.size = size
-        (image, texts, keys, name) = (nil, [], [], "A video")
-    }
-
     /// Where the app shows text that contains `label`.
     func text(_ label: String, last: Bool = false) throws -> CGRect {
         guard let rect = find(label, last: last) else {
@@ -172,31 +186,48 @@ struct Capture {
             .min { $0.minX < $1.minX }
     }
 
+    /// Where the first row of text below an area starts, not counting text further left than `edge`.
+    func text(below area: CGRect, from edge: CGFloat) -> CGRect? {
+        let below = texts.map(\.1).filter { $0.minY >= area.maxY && $0.minX >= edge }
+        guard let first = below.min(by: { $0.minY < $1.minY }) else { return nil }
+        return below.filter { $0.minY < first.maxY }.min { $0.minX < $1.minX }
+    }
+
+    /// The first line in an area, whatever the agent wrote there. Icons are text as well, but no wider than high.
+    func title(in area: CGRect) -> CGRect? {
+        texts.map(\.1).filter { area.contains($0) && $0.width > $0.height * 1.5 }.min { $0.minY < $1.minY }
+    }
+
     /// The closest text that stands above an area.
     func text(above area: CGRect) -> CGRect? {
         texts.map(\.1).filter { $0.maxY <= area.minY + 2 && $0.minX < area.maxX && $0.maxX > area.minX }
             .max { $0.maxY < $1.maxY }
     }
 
-    /// The part of the right half that has a color.
+    /// The part of the right half that has a color, without specks of it elsewhere.
     func area(red: Int, green: Int, blue: Int) -> CGRect? {
-        guard let bitmap = image?.representations.first as? NSBitmapImageRep, let data = bitmap.bitmapData else { return nil }
-        var found: CGRect?
-        for y in 0 ..< bitmap.pixelsHigh {
-            for x in bitmap.pixelsWide / 2 ..< bitmap.pixelsWide {
+        guard let bitmap = image.representations.first as? NSBitmapImageRep, let data = bitmap.bitmapData else { return nil }
+        let rows = (0 ..< bitmap.pixelsHigh).map { y in
+            (bitmap.pixelsWide / 2 ..< bitmap.pixelsWide).filter { x in
                 let pixel = data + y * bitmap.bytesPerRow + x * bitmap.bitsPerPixel / 8
-                guard abs(Int(pixel[0]) - red) < 6, abs(Int(pixel[1]) - green) < 6, abs(Int(pixel[2]) - blue) < 6 else { continue }
-                let point = CGRect(x: x, y: y, width: 1, height: 1)
-                found = found?.union(point) ?? point
+                return abs(Int(pixel[0]) - red) < 6 && abs(Int(pixel[1]) - green) < 6 && abs(Int(pixel[2]) - blue) < 6
             }
         }
-        return found
+        guard let densest = rows.indices.max(by: { rows[$0].count < rows[$1].count }), !rows[densest].isEmpty else { return nil }
+        var top = densest, bottom = densest
+        while top > 0, !rows[top - 1].isEmpty { top -= 1 }
+        while bottom < rows.count - 1, !rows[bottom + 1].isEmpty { bottom += 1 }
+        let columns = rows[top ... bottom].joined()
+        let left = columns.min()!, right = columns.max()!
+        return CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
     }
 
     func color(at point: CGPoint) -> Color {
-        let bitmap = image?.representations.first as? NSBitmapImageRep
+        let bitmap = image.representations.first as? NSBitmapImageRep
         return bitmap?.colorAt(x: Int(point.x), y: Int(point.y)).map(Color.init(nsColor:)) ?? .black
     }
+
+    func widget(named key: String) -> CGRect? { keys.last { $0.0 == key }?.1 }
 
     /// The smallest keyed widget around a point.
     func widget(around rect: CGRect, prefix: String = "") -> CGRect? {
@@ -247,6 +278,21 @@ struct Format {
             monkeyAt = CGPoint(x: w * 0.8, y: deviceTop.y - w * 0.014)
             return
         }
+        if device == "full_screen" {
+            // The recording fills the video, and the words are on a card in front of it.
+            wide = false
+            let unit = min(w, h * 0.6)
+            screenWidth = max(w, h * capture.width / capture.height)
+            text = CGRect(x: 0, y: 0, width: unit * 0.9, height: 0)
+            headline = unit * 0.1
+            detail = unit * 0.041
+            note = unit * 0.047
+            deviceTop = CGPoint(x: w / 2, y: (h - screenWidth * capture.height / capture.width) / 2)
+            corner = 0
+            monkey = unit * 0.28
+            monkeyAt = .zero
+            return
+        }
         wide = canvas.width > canvas.height
         if device == "duo" {
             screenWidth = w * 0.39
@@ -266,7 +312,7 @@ struct Format {
             text = CGRect(x: w * 0.055, y: 0, width: w * 0.55, height: h)
             headline = w * 0.065
             detail = w * 0.0255
-            note = w * 0.026
+            note = w * (video ? 0.018 : 0.026)
             deviceTop = CGPoint(x: w * 0.79, y: h * 0.2)
             corner = 0.09
             monkey = w * 0.15
@@ -281,12 +327,18 @@ struct Format {
         detail = w * (tablet ? 0.031 : stout ? 0.04 : 0.0425)
         note = w * (tablet ? 0.029 : stout ? 0.039 : 0.042)
         let roomy = w * (tablet ? 0.86 : stout ? 0.78 : 0.862)
-        // A video has no notes that repeat what happens at the bottom, so it shows the whole screen.
+        // A video has nothing that repeats what happens at the bottom, so it shows the whole screen.
         screenWidth = video ? min(roomy, h * 0.68 * capture.width / capture.height) : roomy
         deviceTop = CGPoint(x: w / 2, y: w * (tablet ? 0.397 : stout ? 0.51 : 0.569))
         corner = tablet ? 0.03 : (device == "phone" ? 0.128 : 0.09)
         monkey = w * (tablet ? 0.245 : stout ? 0.28 : 0.32)
         monkeyAt = CGPoint(x: w * (stout ? 0.77 : 0.8), y: deviceTop.y - w * 0.02)
+    }
+}
+
+extension Format {
+    func placement(_ screen: CGSize) -> Placement {
+        Placement(origin: CGPoint(x: deviceTop.x - screenWidth / 2, y: deviceTop.y), scale: screenWidth / screen.width)
     }
 }
 
@@ -355,13 +407,15 @@ struct Backdrop: View {
 }
 
 struct Device: View {
-    let capture: Capture
+    /// Nil in a video, whose screen stays see-through.
+    let image: NSImage?
+    let screen: CGSize
     let place: Placement
     let kind: String
     let corner: CGFloat
 
     var body: some View {
-        let rect = place(CGRect(origin: .zero, size: capture.size))
+        let rect = place(CGRect(origin: .zero, size: screen))
         let short = min(rect.width, rect.height)
         let radius = short * corner
         let bezel = short * (kind == "ipad" || kind == "android_tablet" ? 0.02 : 0.026)
@@ -376,7 +430,7 @@ struct Device: View {
             RoundedRectangle(cornerRadius: radius + bezel, style: .continuous).fill(Color.black)
                 .frame(width: rect.width + bezel * 2, height: rect.height + bezel * 2)
             Group {
-                if let image = capture.image {
+                if let image {
                     Image(nsImage: image).resizable().interpolation(.high)
                 } else {
                     Color.black.blendMode(.destinationOut)
@@ -435,8 +489,11 @@ struct Note: View {
 struct Pointer: View {
     let from: CGPoint
     let to: CGPoint
-    var bend: CGFloat = 0
+    let bend: CGFloat
     let width: CGFloat
+    /// How much of the line is there, and how big the ring is.
+    var drawn: CGFloat = 1
+    var ring: CGFloat = 1
 
     var body: some View {
         let length = max(1, hypot(to.x - from.x, to.y - from.y))
@@ -445,14 +502,48 @@ struct Pointer: View {
         let line = Path { path in
             path.move(to: from)
             path.addQuadCurve(to: to, control: control)
-        }
+        }.trimmedPath(from: 0, to: drawn)
         ZStack {
             line.stroke(Color.ink, style: StrokeStyle(lineWidth: width * 2.3, lineCap: .round))
-            Circle().fill(Color.ink).frame(width: width * 5, height: width * 5).position(to)
+            Circle().fill(Color.ink).frame(width: width * 5 * ring, height: width * 5 * ring).position(to)
             line.stroke(Color.green, style: StrokeStyle(lineWidth: width, lineCap: .round))
-            Circle().fill(Color.green).frame(width: width * 3.6, height: width * 3.6).position(to)
+            Circle().fill(Color.green).frame(width: width * 3.6 * ring, height: width * 3.6 * ring).position(to)
         }
     }
+}
+
+/// A note, and the line to what it is about if it is about anything in particular.
+struct Remark: View {
+    let text: String
+    let center: CGPoint
+    var target: CGPoint?
+    var bend: CGFloat = 0
+    let size: CGFloat
+    let line: CGFloat
+    var angle = 0.0
+    /// 0: not there yet. 1: there. 2: gone again.
+    var stage: CGFloat = 1
+
+    var body: some View {
+        let left = max(0, stage - 1), scale = stage < 1 ? overshoot(ramp(stage, 0, 0.55)) : 1 - left
+        if let target {
+            Pointer(from: center, to: target, bend: bend, width: line,
+                    drawn: stage < 1 ? ramp(stage, 0.25, 0.7) : 1 - left,
+                    ring: stage < 1 ? overshoot(ramp(stage, 0.6, 1)) : 1 - left)
+        }
+        Note(text: text, size: size).rotationEffect(.degrees(angle)).scaleEffect(max(0.001, scale)).position(center)
+    }
+}
+
+/// How far `value` is from `start` to `end`, from 0 to 1.
+func ramp(_ value: CGFloat, _ start: CGFloat, _ end: CGFloat) -> CGFloat {
+    min(1, max(0, (value - start) / (end - start)))
+}
+
+/// Eases to 1, a little past it and back.
+func overshoot(_ value: CGFloat) -> CGFloat {
+    let rest = value - 1
+    return 1 + 2.70158 * rest * rest * rest + 1.70158 * rest * rest
 }
 
 /// An outline around part of the app.
@@ -480,7 +571,7 @@ struct Lifted: View {
     var body: some View {
         let scale = width / source.width
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        Image(nsImage: capture.image ?? NSImage()).resizable().interpolation(.high)
+        Image(nsImage: capture.image).resizable().interpolation(.high)
             .frame(width: capture.size.width * scale, height: capture.size.height * scale)
             .offset(x: -source.minX * scale, y: -source.minY * scale)
             .frame(width: width, height: source.height * scale, alignment: .topLeading)
@@ -507,41 +598,72 @@ struct ProBadge: View {
     }
 }
 
-struct Heading: View {
-    let page: Jobs.Page
+/// A headline and its detail.
+struct Words: View {
+    let copy: Copy
     let look: Look
-    let format: Format
+    /// The largest size of the headline, which gets smaller until every line fits.
+    let headline: CGFloat
+    let detail: CGFloat
+    let width: CGFloat
+    /// Leaves room for the monkey beside the detail.
+    let detailWidth: CGFloat
+    /// How far each line of the headline has come in, and then the detail.
+    var shown: [CGFloat] = []
 
-    /// The largest size up to the format's at which every line fits.
+    private var lines: [String] { copy.headline.components(separatedBy: "\n") }
+
     @MainActor private var size: CGFloat {
-        let font = Typeface.inter.font(format.headline, weight: 850)
-        let widest = page.headline.components(separatedBy: "\n").map {
-            ($0 as NSString).size(withAttributes: [.font: font, .kern: -format.headline * 0.035]).width
+        let font = Typeface.inter.font(headline, weight: 850)
+        let widest = lines.map {
+            ($0 as NSString).size(withAttributes: [.font: font, .kern: -headline * 0.035]).width
         }.max() ?? 1
-        return min(1, format.text.width / widest) * format.headline
+        return min(1, width / widest) * headline
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: format.detail * 0.62) {
-            if page.pro { ProBadge(look: look, size: format.detail * 0.8) }
-            Text(page.headline)
-                .font(Font(Typeface.inter.font(size, weight: 850) as CTFont))
-                .tracking(-size * 0.035)
-                .lineSpacing(-size * 0.2)
-                .foregroundStyle(look.headline)
-                .fixedSize()
-            Text(page.detail)
-                .font(Font(Typeface.inter.font(format.detail, weight: 520) as CTFont))
-                .tracking(-format.detail * 0.008)
-                .lineSpacing(format.detail * 0.12)
-                .foregroundStyle(look.detail)
-                .fixedSize(horizontal: false, vertical: true)
-                // Leaves room for the monkey on upright pages.
-                .frame(width: format.text.width * (format.wide ? 1 : 0.7), alignment: .leading)
+        VStack(alignment: .leading, spacing: detail * 0.62) {
+            if copy.pro { ProBadge(look: look, size: detail * 0.8) }
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                    slide(index, size) {
+                        Text(line)
+                            .font(Font(Typeface.inter.font(size, weight: 850) as CTFont))
+                            .tracking(-size * 0.035)
+                            .foregroundStyle(look.headline)
+                            .fixedSize()
+                    }
+                }
+            }
+            slide(lines.count, detail) {
+                Text(copy.detail)
+                    .font(Font(Typeface.inter.font(detail, weight: 520) as CTFont))
+                    .tracking(-detail * 0.008)
+                    .lineSpacing(detail * 0.12)
+                    .foregroundStyle(look.detail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: detailWidth, alignment: .leading)
+            }
         }
-        .frame(width: format.text.width, height: format.text.height,
-               alignment: format.wide ? .leading : .topLeading)
-        .position(x: format.text.midX, y: format.text.midY)
+    }
+
+    private func slide(_ index: Int, _ size: CGFloat, @ViewBuilder _ line: () -> some View) -> some View {
+        let stage = index < shown.count ? shown[index] : 1
+        return line().opacity(ramp(stage, 0, 0.4)).offset(y: (1 - overshoot(stage)) * size * 0.8)
+    }
+}
+
+struct Heading: View {
+    let copy: Copy
+    let look: Look
+    let format: Format
+    var shown: [CGFloat] = []
+
+    var body: some View {
+        Words(copy: copy, look: look, headline: format.headline, detail: format.detail, width: format.text.width,
+              detailWidth: format.text.width * (format.wide ? 1 : 0.7), shown: shown)
+            .frame(width: format.text.width, height: format.text.height, alignment: format.wide ? .leading : .topLeading)
+            .position(x: format.text.midX, y: format.text.midY)
     }
 }
 
@@ -550,17 +672,17 @@ struct Heading: View {
 /// What a scene adds around the device. Rectangles are on the page unless they say otherwise.
 @MainActor
 struct Composer {
-    let page: Jobs.Page
+    let device: String
     let capture: Capture
     let format: Format
     let place: Placement
 
-    private var canvas: CGRect { CGRect(origin: .zero, size: format.canvas) }
-    private var screen: CGRect { place(CGRect(origin: .zero, size: capture.size)) }
-    private var note: CGFloat { format.note }
+    var canvas: CGRect { CGRect(origin: .zero, size: format.canvas) }
+    var screen: CGRect { place(CGRect(origin: .zero, size: capture.size)) }
+    var note: CGFloat { format.note }
     /// Whether the app shows its windows beside the chat, as it does on a wide screen.
-    private var hasSidebar: Bool {
-        guard let waiting = capture.find("waiting") else { return false }
+    var hasSidebar: Bool {
+        guard let waiting = capture.all("waiting").first else { return false }
         return waiting.maxX < capture.size.width / 2
     }
 
@@ -572,12 +694,11 @@ struct Composer {
         return CGRect(x: x - size.width / 2, y: y - size.height / 2, width: size.width, height: size.height)
     }
 
-    /// A note at `center` with a line to `target`.
-    @ViewBuilder
-    private func remark(_ text: String, at center: CGPoint, to target: CGPoint, bend: CGFloat = 0) -> some View {
+    /// A note at `center`, or as close to it as the page allows, with a line to `target`.
+    func remark(_ text: String, at center: CGPoint, to target: CGPoint, bend: CGFloat = 0) -> Remark {
         let rect = fit(Note.extent(text, note), center)
-        Pointer(from: CGPoint(x: rect.midX, y: rect.midY), to: target, bend: bend * note, width: format.line)
-        Note(text: text, size: note).position(x: rect.midX, y: rect.midY)
+        return Remark(text: text, center: CGPoint(x: rect.midX, y: rect.midY), target: target, bend: bend * note,
+                      size: note, line: format.line)
     }
 
     /// Lifts part of the app out of the device. Returns where it lands as well, for notes about it.
@@ -590,10 +711,8 @@ struct Composer {
                                 scale: scale))
     }
 
-    func notes() throws -> AnyView {
-        // A video page says it all in its headline.
-        guard capture.image != nil else { return AnyView(EmptyView()) }
-        switch page.scene {
+    func notes(_ scene: String) throws -> AnyView {
+        switch scene {
         case "chat": return try chat()
         case "approval": return try approval()
         case "windows": return try windows()
@@ -602,7 +721,7 @@ struct Composer {
         case "preview": return try preview()
         case "terminal": return try terminal()
         case "trust": return try trust()
-        default: throw Problem("No page is designed for the scene \(page.scene)")
+        default: throw Problem("No page is designed for the scene \(scene)")
         }
     }
 
@@ -612,7 +731,7 @@ struct Composer {
         let result = place(capture.text(above: usage) ?? usage)
         return AnyView(ZStack(alignment: .topLeading) {
             // Unfolded, iPhone Duo is short: below the answer there is no room, but beside it the list has some.
-            let short = page.device == "duo"
+            let short = device == "duo"
             remark("Found it. Fixed it. Tested it.",
                    at: short ? CGPoint(x: result.minX - note * 8.6, y: result.midY)
                        : CGPoint(x: result.midX + note * 2, y: result.maxY + note * 3.4),
@@ -627,9 +746,10 @@ struct Composer {
     }
 
     private func approval() throws -> AnyView {
-        let title = try capture.text("Deploy the shop to production", last: true), yes = try capture.text("Yes", last: true)
-        let command = try capture.text("npm run deploy", last: true)
-        guard let card = capture.widget(around: yes, prefix: "session:") else { throw Problem("The approval page has no card") }
+        let yes = try capture.text("Yes", last: true), command = try capture.text("npm run deploy", last: true)
+        guard let card = capture.widget(around: yes, prefix: "session:"), let title = capture.title(in: card) else {
+            throw Problem("The approval page has no card")
+        }
         let gap = place(card)
         let (view, at) = lift(card, width: min(canvas.width - note * 1.6, screen.width * 1.1),
                               center: CGPoint(x: screen.midX, y: min(gap.minY - note * 1.6, canvas.maxY - note * 7)))
@@ -640,7 +760,7 @@ struct Composer {
                 .position(x: gap.midX, y: gap.midY)
             view
             // The banner is too low for more than one note.
-            if page.device != "feature" {
+            if device != "feature" {
                 remark("Exactly this", at: CGPoint(x: at(card).maxX - note * 3.2, y: at(title).maxY + note * 1.1),
                        to: CGPoint(x: at(command).maxX + note * 0.5, y: at(command).midY), bend: 0.5)
             }
@@ -735,20 +855,23 @@ struct Composer {
     private func terminal() throws -> AnyView {
         let escape = place(try capture.text("Esc"))
         // A propped-up iPhone Duo has little terminal to spare, but a gap between the keys and the keyboard.
-        let below = page.device == "duo"
+        let below = device == "duo"
         return AnyView(remark(
             "Look what we found", at: CGPoint(x: escape.midX + note * 7, y: escape.midY + note * (below ? 4.4 : -5.6)),
             to: CGPoint(x: escape.midX, y: below ? escape.maxY + note * 0.5 : escape.minY - note * 0.2), bend: 1))
     }
 
-    /// Facts for people who read the fine print, stuck on like stickers.
+    /// Facts for people who read the fine print, how far from the middle they go, and how crooked.
+    static let facts: [(String, CGFloat, Double)] = [
+        ("Keys stay on your device", -0.13, -4), ("No sign-up", 0.27, 3),
+        ("MIT licensed. Go snoop.", -0.14, 2.5), ("Analytics off by default", 0.1, -2.5),
+        ("Nobody in the middle", -0.1, 3),
+    ]
+
+    /// The facts are stuck on like stickers.
     private func trust() throws -> AnyView {
         let top = place(try capture.text("RSA")).maxY + note * 4, row = note * 3.5
-        let facts: [(String, CGFloat, Double)] = [
-            ("Keys stay on your device", -0.13, -4), ("No sign-up", 0.27, 3),
-            ("MIT licensed. Go snoop.", -0.14, 2.5), ("Analytics off by default", 0.1, -2.5),
-            ("Nobody in the middle", -0.1, 3),
-        ]
+        let facts = Self.facts
         // iPhone Duo's outer display is short.
         let fitting = facts.prefix(Int((canvas.maxY - top) / row + 0.6))
         return AnyView(ZStack(alignment: .topLeading) {
@@ -760,82 +883,41 @@ struct Composer {
     }
 }
 
-/// A note with the monkey looking over it, low on a see-through page.
-struct Caption: View {
-    let page: Jobs.Page
-    let look: Look
-    let canvas: CGSize
-
-    var body: some View {
-        let size = min(canvas.width, canvas.height * 0.6) * 0.082
-        let extent = Note.extent(page.headline, size)
-        // Mostly over the composer or the keyboard, but clear of the buttons and the list a scene is about.
-        // An iPad shows that list on the left.
-        let tablet = canvas.width > canvas.height * 0.6
-        let bottom = ["approval": 0.65, "windows": tablet ? 0.65 : 0.46][page.scene] ?? 0.93
-        let top = canvas.height * bottom - extent.height
-        let middle = canvas.width * (tablet && page.scene != "preview" ? 0.655 : 0.5)
-        ZStack(alignment: .topLeading) {
-            Color.clear
-            Monkey(eyes: page.eyes, look: look, size: size * 4.6)
-                .position(x: middle + extent.width * 0.27, y: top - size * 0.72)
-            Note(text: page.headline, size: size).position(x: middle, y: top + extent.height / 2)
-        }
-    }
-}
-
 @MainActor
 private func render(_ page: Jobs.Page) throws {
-    guard let look = Look.named[page.ground], page.size.count == 2 else {
-        throw Problem("The \(page.scene) page needs a known ground and a size")
-    }
-    let canvas = CGSize(width: page.size[0], height: page.size[1])
-    if page.device == "caption" {
-        // Green fur stands out from the dark app.
-        return try write(Caption(page: page, look: Look.named["night"]!, canvas: canvas), canvas, seeThrough: true, page.output)
-    }
-    let capture = if let raw = page.raw { try Capture(raw) } else if let video = page.video, video.count == 2 {
-        Capture(video: CGSize(width: video[0], height: video[1]))
-    } else {
-        throw Problem("The \(page.scene) page needs a capture or the size of a video")
-    }
-    let format = Format(device: page.device, canvas: canvas, capture: capture.size, video: capture.image == nil)
-    let place = Placement(origin: CGPoint(x: format.deviceTop.x - format.screenWidth / 2, y: format.deviceTop.y),
-                          scale: format.screenWidth / capture.size.width)
-    let notes = try Composer(page: page, capture: capture, format: format, place: place).notes()
+    let look = try page.copy.look(), canvas = CGSize(width: page.size[0], height: page.size[1])
+    let capture = try Capture(page.raw)
+    let format = Format(device: page.device, canvas: canvas, capture: capture.size, video: false)
+    let place = format.placement(capture.size)
+    let notes = try Composer(device: page.device, capture: capture, format: format, place: place).notes(page.copy.scene)
     let view = ZStack(alignment: .topLeading) {
-        Backdrop(look: look, canvas: canvas, flipped: page.scene.count % 2 == 0)
+        Backdrop(look: look, canvas: canvas, flipped: page.copy.scene.count % 2 == 0)
         // Peeks over the top edge, with its eyes just clear of the frame.
-        Monkey(eyes: page.eyes, look: look, size: format.monkey)
+        Monkey(eyes: page.copy.eyes, look: look, size: format.monkey)
             .position(x: format.monkeyAt.x, y: format.monkeyAt.y - format.monkey * 0.19)
-        Device(capture: capture, place: place, kind: page.device, corner: format.corner)
-        Heading(page: page, look: look, format: format)
+        Device(image: capture.image, screen: capture.size, place: place, kind: page.device, corner: format.corner)
+        Heading(copy: page.copy, look: look, format: format)
         notes
     }
-    try write(view, canvas, seeThrough: capture.image == nil, page.output)
-    if capture.image == nil {
-        // Where the video goes, for the script that puts it there.
-        let screen = place(CGRect(origin: .zero, size: capture.size))
-        print("SCREEN \(screen.minX) \(screen.minY) \(screen.width) \(screen.height)")
-    }
+    // The stores reject an alpha channel in a picture.
+    let bitmap = try draw(view, canvas, CGImageAlphaInfo.noneSkipLast.rawValue)
+    let data = NSBitmapImageRep(cgImage: bitmap.makeImage()!).representation(using: .png, properties: [:])!
+    try data.write(to: URL(fileURLWithPath: page.output))
 }
 
+/// Draws a view in sRGB, with the pixel format that [layout] says.
 @MainActor
-private func write(_ view: some View, _ canvas: CGSize, seeThrough: Bool, _ output: String) throws {
+func draw(_ view: some View, _ canvas: CGSize, _ layout: UInt32) throws -> CGContext {
     let renderer = ImageRenderer(
         content: view.frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
             .clipped().compositingGroup().environment(\.colorScheme, .light))
     renderer.scale = 1
-    renderer.isOpaque = !seeThrough
-    // The stores reject an alpha channel in a picture.
     guard let image = renderer.cgImage, image.width == Int(canvas.width), image.height == Int(canvas.height),
-          let bitmap = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
-                                 space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                 bitmapInfo: (seeThrough ? CGImageAlphaInfo.premultipliedLast : .noneSkipLast).rawValue)
-    else { throw Problem("Couldn't render \(output)") }
+          let bitmap = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                 bytesPerRow: image.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: layout)
+    else { throw Problem("Couldn't render a page of \(canvas)") }
     bitmap.draw(image, in: CGRect(origin: .zero, size: canvas))
-    let data = NSBitmapImageRep(cgImage: bitmap.makeImage()!).representation(using: .png, properties: [:])!
-    try data.write(to: URL(fileURLWithPath: output))
+    return bitmap
 }
 
 @main
@@ -846,7 +928,8 @@ struct RenderStoreScreenshots {
             guard CommandLine.arguments.count == 2 else { throw Problem("Usage: render_store_screenshots <jobs.json>") }
             let jobs = try JSONDecoder().decode(Jobs.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
             try Typeface.load(URL(fileURLWithPath: jobs.fonts))
-            for page in jobs.pages { try autoreleasepool { try render(page) } }
+            for page in jobs.pages ?? [] { try autoreleasepool { try render(page) } }
+            if let film = jobs.film { try Projector(film).run() }
         } catch {
             FileHandle.standardError.write(Data("error: \(error)\n".utf8))
             exit(1)

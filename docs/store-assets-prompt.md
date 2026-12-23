@@ -6,7 +6,7 @@ For a full release walkthrough use the agent skill `/prepare-release` (`.agents/
 
 The listing is for people who run coding agents and are not always at their desk. It should be fun and just a little edgy: the headline makes the joke, and the plain line under it says what you get. The mascot looks over every device, with a pair of characters for eyes. Do not use em dashes, rankings, prices, invented numbers or testimonials, or jokes at the expense of other tools.
 
-[`store/scenes.json`](../store/scenes.json) is the source for every screenshot page and video caption. It has eight scenes, and the first three matter most because App Store search shows only those.
+[`store/scenes.json`](../store/scenes.json) is the source of the headline and detail on every screenshot page and in the videos. It has eight scenes, and the first three matter most because App Store search shows only those.
 
 | Scene | Shows |
 | --- | --- |
@@ -44,13 +44,21 @@ python3 scripts/generate_store_demo_videos.py both
 
 ## Videos
 
-Each device is recorded once, through five of the scenes. The copy comes from `store/scenes.json`. The app marks when each scene starts and ends, and everything between, such as loading, is cut. A scene's length is therefore the pauses in `_runVideoDemoScenes` in `tool/store_screenshot_app.dart`.
+Each device is recorded once, through six of the scenes, and every video is cut from that recording. Videos look like the screenshots: the same grounds, headlines, mascot, and notes with a pointer. Their copy comes from `store/scenes.json`, and the notes are in `scripts/render_store_film.swift`.
 
-- App Store app previews are the full-screen app at the exact size of their slot (iPhone 886x1920, iPad 1200x1600), with a caption per scene and a silent audio track. The App Store shows the frame at second 5 until the preview plays, so keep the first scene longer than that. App Store Connect refuses other sizes and files without audio.
+- App Store app previews show the app full screen, at the exact size of their slot (iPhone 886x1920, iPad 1200x1600). The words are on a card in front of it. App Review rejects previews with a device or a margin around the recording, so do not frame them. App Store Connect also refuses other sizes and files without audio.
 - The Google Play promo is a 1920x1080 page around the recording. Google Play hosts no videos, so upload it to YouTube and set the URL in Play Console.
-- The portrait versions are for ads.
+- The portrait versions are for ads. They and the promo end on the app's name.
 
-Captions must not use rankings, calls to action, prices, or dates, which both stores refuse.
+Nothing cross-fades. At the end of a scene the notes and the mascot leave, the next ground grows over the old headline, and only then does the new headline come in.
+
+### Timing and music
+
+`scripts/render_store_music.swift` writes the track from scratch, so there is nothing to license. It runs at 126 beats a minute, and `VIDEO_SCENES` in `scripts/store_media.py` gives each scene its length in beats and the beat its last tap lands on. The build-up runs until the deploy is approved, and the drop is the tap on Yes. The second drop is the Enter that leaves Vim.
+
+`_runVideoDemoScenes` in `tool/store_screenshot_app.dart` drives the app and reports what it does. `_clip` marks the usable part of a scene, `_beat` asks for the notes of a moment and sends the widget positions they point at, and every tap is reported as it lands. The app also flashes magenta once, before the first scene, so the script can match the recording to those reports. Give each scene a second more than it needs on both sides: the script cuts it to length, and records again when it is too short.
+
+The App Store shows the frame at second 5 until a preview plays, so the first scene lasts longer than that. Copy must not use rankings, calls to action, prices, or dates, which both stores refuse.
 
 ## Check and publish
 
@@ -61,7 +69,7 @@ python3 scripts/validate_store_screenshots.py both
 python3 scripts/validate_store_demo_videos.py all
 ```
 
-Look at every page as well. The validators read the text on the pages; they do not notice a note that covers something.
+Look at every page as well. The validators read the text on the pages; they do not notice a note that covers something. Watch the videos with sound.
 
 Do not commit screenshots, App Previews or demo videos. Publish them with `scripts/store_assets.sh publish` (add `--sync` to update the live listings), and CI restores them from the rolling `store-assets` release. Listing copy and feature graphics stay in git. Keep the production and beta listings aligned while preserving their names and the beta wording.
 

@@ -70,6 +70,9 @@ class AgentChat:
     status: str
     mode: str | None = None
     model: str | None = None
+    # A word in the title of the tool call that a blocked chat asks about, in
+    # lower case.
+    asks: str | None = None
 
 
 # Its answer is the hero shot, and the other chats rely on its change.
@@ -83,7 +86,7 @@ FIX_CHAT = AgentChat(
 DEPLOY_CHAT = AgentChat(
     DEPLOY_WINDOW, 'claude',
     'The tests pass. Ship the bunch discount fix: run `npm run deploy`.',
-    'blocked', mode='default', model='sonnet',
+    'blocked', mode='default', model='sonnet', asks='deploy',
 )
 OTHER_CHATS = (
     AgentChat(
@@ -125,6 +128,9 @@ syntax on
 colorscheme habamax
 highlight Normal guibg=NONE
 '''
+# In src/cart.js.
+VIM_TEXT = 'BUNCH_DISCOUNT'
+SHELL_PROMPT = f'%F{{green}}{WORKSPACE}%f %% '
 
 
 def require_agents() -> None:
@@ -252,7 +258,7 @@ class DemoChats:
         minutes, so those chats may have to be opened again.
         """
         with MonkeyMuxTools(self._executable, self._env) as tools:
-            windows = self._windows(tools)
+            windows = self.windows(tools)
             stale = [
                 chat for chat in (FIX_CHAT, DEPLOY_CHAT, *OTHER_CHATS)
                 if chat.status == 'working'
@@ -267,42 +273,55 @@ class DemoChats:
         for chat in stale:
             self._open(chat)
 
-    def _windows(self, tools: MonkeyMuxTools) -> dict[str, dict]:
+    def windows(self, tools: MonkeyMuxTools) -> dict[str, dict]:
         # Reading is safe to repeat, and a busy host can miss the deadline.
-        for attempt in range(6):
+        deadline = time.monotonic() + 180
+        while True:
             try:
                 listed = tools.call('list_windows', workspace=self._workspace)
-                break
+                return {window['name']: window for window in listed['windows']}
             except RuntimeError as error:
-                if attempt == 5 or 'timeout' not in str(error):
+                if time.monotonic() > deadline or 'timeout' not in str(error):
                     raise
-        return {window['name']: window for window in listed['windows']}
 
     def _open(self, chat: AgentChat) -> None:
         with MonkeyMuxTools(self._executable, self._env) as tools:
-            tools.call(
-                'create_window', workspace=self._workspace, kind='acp',
-                agent=chat.agent, name=chat.name, cwd=str(self._directory),
-                mode=chat.mode, model=chat.model, orchestrator_mcp=False,
-                prompt=chat.prompt,
-            )
-            deadline = time.monotonic() + 240
-            status = None
-            while time.monotonic() < deadline:
-                window = self._windows(tools).get(chat.name, {})
-                if session := window.get('agentSessionId'):
-                    self._sessions.add((chat.agent, session))
-                status = window.get('status')
-                answered = window.get('acp', {}).get('completedTurns')
-                if status == chat.status and (status != 'idle' or answered):
-                    print(f'{chat.agent} chat "{chat.name}" is {status}.')
+            for attempt in range(4):
+                tools.call(
+                    'create_window', workspace=self._workspace, kind='acp',
+                    agent=chat.agent, name=chat.name, cwd=str(self._directory),
+                    mode=chat.mode, model=chat.model, orchestrator_mcp=False,
+                    prompt=chat.prompt,
+                )
+                window = self._wait_for(tools, chat)
+                asked = window['status'] == 'blocked' and self._last_tool(tools, window)
+                if window['status'] == chat.status and (not asked or chat.asks in asked.lower()):
+                    print(f'{chat.agent} chat "{chat.name}" is {chat.status}.')
                     return
-                if status == 'blocked':
-                    raise RuntimeError(
-                        f'"{chat.name}" asked for permission: '
-                        f'{window.get("acp", {}).get("pendingRequests")}',
-                    )
-                time.sleep(1)
+                if chat.asks is None or attempt == 3:
+                    raise RuntimeError(f'"{chat.name}" asked for permission: {asked}.')
+                # Now and then the agent wants to run the tests again first.
+                tools.call('close_window', workspace=self._workspace, window=window['id'])
+
+    def _last_tool(self, tools: MonkeyMuxTools, window: dict) -> str:
+        """The title of the last tool call. The pending request may not have one."""
+        read = tools.call('read_window', workspace=self._workspace, window=window['id'])
+        titles = [item.get('title') for item in read['transcript'] if item['role'] == 'tool']
+        return next(filter(None, reversed(titles)), 'something without a title')
+
+    def _wait_for(self, tools: MonkeyMuxTools, chat: AgentChat) -> dict:
+        """The window of a chat that got where it should, or that asks for permission."""
+        deadline = time.monotonic() + 240
+        status = None
+        while time.monotonic() < deadline:
+            window = self.windows(tools).get(chat.name, {})
+            if session := window.get('agentSessionId'):
+                self._sessions.add((chat.agent, session))
+            status = window.get('status')
+            answered = window.get('acp', {}).get('completedTurns')
+            if status == 'blocked' or status == chat.status and (status != 'idle' or answered):
+                return window
+            time.sleep(1)
         raise RuntimeError(
             f'"{chat.name}" is {status}, not {chat.status}, after four minutes.',
         )
@@ -384,7 +403,7 @@ class StoreDemo:
             self._start_sshd()
             self._start_workspace()
             self._chats.start()
-            self._open_vim()
+            self._ensure_vim()
             self._arrange_windows()
         except BaseException:
             self.__exit__(*sys.exc_info())
@@ -414,6 +433,7 @@ class StoreDemo:
     def ensure_ready(self) -> None:
         """Puts the workspace back to how every capture starts."""
         self._chats.ensure_ready()
+        self._ensure_vim()
         self._arrange_windows()
 
     def _start_sshd(self) -> None:
@@ -505,16 +525,44 @@ class StoreDemo:
                     raise
                 time.sleep(0.5)
 
-    def _open_vim(self) -> None:
-        # After the agents are done with the file, so vim shows the fix and has
-        # no reason to complain about a change on disk.
+    def _ensure_vim(self) -> None:
+        """Opens the fixed file in Vim, in a shell for the video to come back to.
+
+        This runs after the agents are done with the file, so vim shows the fix
+        and has no reason to complain about a change on disk.
+        """
         vimrc = self._run / 'vimrc'
         vimrc.write_text(VIMRC)
         with MonkeyMuxTools(self._monkeymux, self._env) as tools:
+            windows = self._chats.windows(tools)
+            if VIM_WINDOW in windows:
+                if self._vim_shows(tools, VIM_TEXT):
+                    return
+                tools.call('close_window', workspace=self.workspace, window=windows[VIM_WINDOW]['id'])
             tools.call(
                 'create_window', workspace=self.workspace, name=VIM_WINDOW,
-                cwd=str(self.directory), command=f'vim -u {vimrc} src/cart.js',
+                cwd=str(self.directory),
+                # The prompt is not the one of the person who runs the capture.
+                command=f"env VIMINIT='source {vimrc}' PS1='{SHELL_PROMPT}' /bin/zsh -f",
             )
+            self._wait_for_vim(tools, WORKSPACE)
+            tools.call(
+                'send_keys', workspace=self.workspace, window=VIM_WINDOW,
+                keys=['vim src/cart.js', 'Enter'],
+            )
+            self._wait_for_vim(tools, VIM_TEXT)
+
+    def _vim_shows(self, tools: MonkeyMuxTools, text: str) -> bool:
+        return text in tools.call(
+            'read_window', workspace=self.workspace, window=VIM_WINDOW, screen_only=True,
+        )['screen']
+
+    def _wait_for_vim(self, tools: MonkeyMuxTools, text: str) -> None:
+        deadline = time.monotonic() + 30
+        while not self._vim_shows(tools, text):
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'The {VIM_WINDOW} window never showed "{text}".')
+            time.sleep(0.3)
 
     def _arrange_windows(self) -> None:
         """Puts the windows in [WINDOW_ORDER], with the fixed bug selected."""

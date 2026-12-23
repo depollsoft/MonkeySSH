@@ -36,7 +36,7 @@ import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
-import 'package:xterm/xterm.dart' show Terminal;
+import 'package:xterm/xterm.dart' show Terminal, TerminalKey;
 
 const _targetName = String.fromEnvironment('STORE_SCREENSHOT_TARGET');
 
@@ -63,6 +63,10 @@ const _workspacePath = String.fromEnvironment(
 const _fixWindow = 'Fix the bunch discount';
 const _deployWindow = 'Ship the discount fix';
 const _vimWindow = 'vim';
+// The key of the bar that phones fold the window list into.
+const _windowBar = 'tmux-handle-bar';
+// The key of the folded tool calls of an answer.
+const _toolCalls = 'acp-tool-group-header';
 const _requiredWindows = {_fixWindow, _deployWindow, _vimWindow};
 const _previewForwardName = 'Banana Stand';
 // The dev server's port on the capture host.
@@ -503,11 +507,10 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   /// keep it beside the terminal.
   Future<void> _expandWindowList() async {
     _go(_terminalRoute);
-    const bar = ValueKey('tmux-handle-bar');
-    await _waitFor('The window list', () => _find(key: bar.value));
+    await _waitFor('The window list', () => _find(key: _windowBar));
     await _settle(const Duration(seconds: 1));
     final title = await _windowTitle(_deployWindow);
-    if (_find(text: title) == null) await _tapAt(_find(key: bar.value)!);
+    if (_find(text: title) == null) await _tapAt(_find(key: _windowBar)!);
     await _waitForText(title);
     await _settle(const Duration(seconds: 1));
   }
@@ -563,10 +566,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   /// them.
   Future<void> _expandToolCalls() async {
     await _tapAt(
-      await _waitFor(
-        'The tool calls',
-        () => _find(key: 'acp-tool-group-header'),
-      ),
+      await _waitFor('The tool calls', () => _find(key: _toolCalls)),
     );
     await _settle(const Duration(seconds: 1));
   }
@@ -657,6 +657,17 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
         final found = locate(element, key);
         if (found != null) keys.add(found);
       }
+      if (element case StatefulElement(
+        state: MonkeyTerminalViewState(:final globalCursorRect),
+      )) {
+        keys.add([
+          'terminal-cursor',
+          globalCursorRect.left,
+          globalCursorRect.top,
+          globalCursorRect.width,
+          globalCursorRect.height,
+        ]);
+      }
       element.debugVisitOnstageChildren(visit);
     }
 
@@ -705,7 +716,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     final viewId =
         WidgetsBinding.instance.platformDispatcher.views.first.viewId;
     final pointer = _nextPointer += 1;
-    if (_recordingClip) {
+    if (_clipScene != null) {
       _showTouch(position);
       await _settle(const Duration(milliseconds: 250));
     }
@@ -716,6 +727,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     GestureBinding.instance.handlePointerEvent(
       PointerUpEvent(pointer: pointer, position: position, viewId: viewId),
     );
+    _hit();
     await _settle(const Duration(milliseconds: 400));
   }
 
@@ -732,7 +744,6 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   }
 
   /// Prints one capture request, preceded by the on-screen widget positions.
-  /// Logs cut long lines, so the positions travel in numbered parts.
   Future<void> _announce({
     required String scene,
     required int index,
@@ -740,6 +751,16 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   }) async {
     if (scene != 'terminal') FocusManager.instance.primaryFocus?.unfocus();
     await _settle(const Duration(milliseconds: 300));
+    _sendMarks();
+    debugPrintSynchronously(
+      'STORE_SCREENSHOT_READY ${jsonEncode({'scene': scene, 'index': index + 1, 'pose': ?pose})}',
+    );
+    await Future<void>.delayed(_postReadyCaptureDelay);
+  }
+
+  /// Prints the on-screen widget positions. Logs cut long lines, so they travel
+  /// in numbered parts.
+  void _sendMarks() {
     final data = base64Encode(
       gzip.encode(utf8.encode(jsonEncode(_collectMarks()))),
     );
@@ -751,10 +772,6 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
         'STORE_SCREENSHOT_MARKS ${jsonEncode({'part': part, 'of': count, 'data': data.substring(part * chunk, end > data.length ? data.length : end)})}',
       );
     }
-    debugPrintSynchronously(
-      'STORE_SCREENSHOT_READY ${jsonEncode({'scene': scene, 'index': index + 1, 'pose': ?pose})}',
-    );
-    await Future<void>.delayed(_postReadyCaptureDelay);
   }
 
   /// Captures the iPhone Duo set, grouped by pose so the hinge moves as
@@ -888,32 +905,51 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     }
   }
 
-  /// Must match VIDEO_SCENES in scripts/store_media.py. Only the clips reach
-  /// the videos, so the app can take its time to load things between them.
+  /// Must match VIDEO_SCENES in scripts/store_media.py, which also says how long
+  /// each scene is in the videos and on which beat of the music its last tap
+  /// lands. Only the clips reach the videos, so the app can take its time to
+  /// load things between them.
   Future<void> _runVideoDemoScenes() async {
+    final deploy = await _windowTitle(_deployWindow);
     await _openWindow(_fixWindow);
-    await _clip('chat', () async {
-      // The recorder starts on the first clip, which takes it up to a second.
-      await _settle(const Duration(milliseconds: 2600));
-      await _expandToolCalls();
-      await _settle(const Duration(milliseconds: 1600));
-    });
+    await _syncRecording();
 
-    await _openWindow(_deployWindow);
-    await _waitForText('Yes');
-    await _clip('approval', () async {
-      await _settle(const Duration(milliseconds: 2200));
-      await _tapText('Yes');
-      await _settle(const Duration(milliseconds: 2800));
+    await _clip('chat', () async {
+      await _settle(const Duration(milliseconds: 1500));
+      _beat('asked');
+      await _settle(const Duration(milliseconds: 1500));
+      await _tapAt(_find(key: _toolCalls)!);
+      _beat('fixed');
+      await _settle(const Duration(milliseconds: 3000));
     });
 
     await _clip('windows', () async {
-      await _expandWindowList();
-      await _settle(const Duration(milliseconds: 1800));
+      await _settle(const Duration(milliseconds: 800));
+      // Phones fold the list into a bar, as in _expandWindowList.
+      if (_find(text: deploy) == null) await _tapAt(_find(key: _windowBar)!);
+      _beat('list');
+      await _settle(const Duration(milliseconds: 2200));
+      await _tapText(deploy);
+      await _settle(const Duration(milliseconds: 800));
+    });
+
+    await _waitForText('Yes');
+    await _settle(const Duration(seconds: 3));
+    await _clip('approval', () async {
+      await _settle(const Duration(milliseconds: 1400));
+      _beat('asked');
+      await _settle(const Duration(milliseconds: 2900));
+      await _tapText('Yes');
+      _beat('shipped');
+      await _settle(const Duration(milliseconds: 2400));
     });
 
     await _openPreview();
-    await _clip('preview', () => _settle(const Duration(milliseconds: 3600)));
+    await _clip('preview', () async {
+      await _settle(const Duration(milliseconds: 1800));
+      _beat('fixed');
+      await _settle(const Duration(milliseconds: 3400));
+    });
     await _leaveScene();
 
     await _openWindow(_vimWindow);
@@ -921,15 +957,45 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     await _settle(const Duration(seconds: 3));
     final terminal = _terminalOnScreen();
     await _clip('terminal', () async {
-      await _settle(const Duration(milliseconds: 1600));
+      await _settle(const Duration(milliseconds: 1400));
+      _beat('stuck');
+      await _settle(const Duration(milliseconds: 1500));
+      await _tapText('Esc');
       for (final key in [':', 'q', '!']) {
         terminal.textInput(key);
-        await _settle(const Duration(milliseconds: 350));
+        await _settle(const Duration(milliseconds: 240));
       }
-      await _settle(const Duration(milliseconds: 2000));
+      terminal.keyInput(TerminalKey.enter);
+      _hit();
+      await _settle(const Duration(milliseconds: 400));
+      _beat('free');
+      await _settle(const Duration(milliseconds: 2200));
     });
-    // The next device needs Vim again.
-    terminal.textInput('\x1b');
+    await _leaveScene();
+
+    _go('/keys');
+    await _waitForText('Phone key');
+    await _settle(const Duration(seconds: 1));
+    await _clip('trust', () async {
+      await _settle(const Duration(milliseconds: 1500));
+      _beat('facts');
+      await _settle(const Duration(milliseconds: 4000));
+    });
+  }
+
+  /// Flashes a color the app never shows and says so, which tells how far the
+  /// clock of the recording is from the app's messages.
+  Future<void> _syncRecording() async {
+    debugPrintSynchronously('STORE_SCREENSHOT_ROLL');
+    await _settle(const Duration(seconds: 4));
+    final flash = OverlayEntry(
+      builder: (_) => const ColoredBox(color: Color(0xFFFF00FF)),
+    );
+    appNavigatorKey.currentState!.overlay!.insert(flash);
+    await WidgetsBinding.instance.endOfFrame;
+    debugPrintSynchronously('STORE_SCREENSHOT_SYNC');
+    await _settle(const Duration(milliseconds: 600));
+    flash.remove();
     await _settle(const Duration(seconds: 1));
   }
 
@@ -945,21 +1011,36 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     return found ?? (throw StateError('No terminal is on screen.'));
   }
 
-  var _recordingClip = false;
+  String? _clipScene;
 
-  /// Tells the recorder what to keep: from the first marker to the second.
+  /// Tells the recorder what it can use: from the first marker to the second.
   Future<void> _clip(String scene, Future<void> Function() action) async {
     debugPrintSynchronously(
       'STORE_SCREENSHOT_READY ${jsonEncode({'scene': scene})}',
     );
-    _recordingClip = true;
+    _clipScene = scene;
     await action();
-    _recordingClip = false;
+    _clipScene = null;
     debugPrintSynchronously(
       'STORE_SCREENSHOT_CUT ${jsonEncode({'scene': scene})}',
     );
-    // Markers and frames do not arrive at exactly the same time.
-    await _settle(const Duration(milliseconds: 500));
+  }
+
+  /// Says that the screen is ready for the notes the renderer has for [name].
+  void _beat(String name) {
+    _sendMarks();
+    debugPrintSynchronously(
+      'STORE_SCREENSHOT_BEAT ${jsonEncode({'scene': _clipScene, 'beat': name})}',
+    );
+  }
+
+  /// Says that something was pressed, which ends the notes of the last beat.
+  void _hit() {
+    if (_clipScene case final scene?) {
+      debugPrintSynchronously(
+        'STORE_SCREENSHOT_HIT ${jsonEncode({'scene': scene})}',
+      );
+    }
   }
 
   /// Shows viewers of a video where the app was tapped.

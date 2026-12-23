@@ -31,8 +31,25 @@ def _android_pages(folder: str) -> tuple[str, ...]:
 
 
 # The scenes of the store videos, in the order _runVideoDemoScenes in
-# tool/store_screenshot_app.dart announces them.
-VIDEO_SCENES = ('chat', 'approval', 'windows', 'preview', 'terminal')
+# tool/store_screenshot_app.dart announces them. Each has its length in beats of
+# the music, and the beat on which its last tap lands, or its notes if nothing is
+# tapped. Lengths are whole bars of four beats, so scenes change on a downbeat.
+VIDEO_SCENES = {
+    'chat': (12, 6),
+    'windows': (8, 6.5),
+    'approval': (12, 8),
+    'preview': (8, 3),
+    'terminal': (12, 8),
+    'trust': (8, 2),
+}
+# Seconds. The first scene lasts past second 5, whose frame the App Store shows
+# before a preview plays.
+BEAT = 60 / 126
+# The last page of the videos that run where nobody knows the app yet.
+SIGN_OFF = {
+    'scene': 'sign-off', 'ground': 'teal', 'eyes': ['>', '_'], 'pro': False,
+    'headline': 'MonkeySSH', 'detail': 'Your agents are waiting.',
+}
 
 # The size the store asks for on each device, and where the pages go. {index}
 # counts the scenes from 1.
