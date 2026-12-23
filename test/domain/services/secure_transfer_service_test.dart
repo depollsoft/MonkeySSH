@@ -2973,6 +2973,23 @@ void main() {
       expect(await settings.getString(SettingKeys.themeMode), 'light');
     });
 
+    test('the window shown last stays on this device', () async {
+      final settings = SettingsService(db);
+      const key = '${SettingKeys.lastViewedWindowPrefix}[1,"work"]';
+      await settings.setString(key, 'local');
+
+      final data = await transferService.createMigrationData();
+      final exported = data['settings'] as Map<String, dynamic>;
+      expect(exported, isNot(contains(key)));
+
+      exported[key] = 'foreign';
+      await transferService.importMigrationData(
+        data: data,
+        mode: MigrationImportMode.merge,
+      );
+      expect(await settings.getString(key), 'local');
+    });
+
     test('saved model provider settings stay on this device', () async {
       final settings = SettingsService(db);
       const providersKey = '${SettingKeys.acpModelProvidersPrefix}[1,"p"]';

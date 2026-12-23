@@ -180,6 +180,11 @@ abstract final class SettingKeys {
   /// Device-local reference to the last foreground terminal or native chat.
   static const lastSession = 'last_session';
 
+  /// Key prefix for the MonkeyMux window this device showed last, one row per
+  /// host and workspace. The rest of the key is `[hostId,workspace]`. The
+  /// choice belongs to this device, so the rows are never exported.
+  static const lastViewedWindowPrefix = 'last_viewed_window:';
+
   /// Whether to reconnect hosts that were still open after an unexpected close.
   static const autoReconnectOpenHosts = 'auto_reconnect_open_hosts';
 
@@ -298,6 +303,7 @@ class SettingsService {
     SettingKeys.acpComposerDraftChipsPrefix,
     SettingKeys.acpWorkspaceInstructionsPrefix,
     SettingKeys.acpModelProvidersPrefix,
+    SettingKeys.lastViewedWindowPrefix,
   ];
 
   static bool _isCacheableKey(String key) {

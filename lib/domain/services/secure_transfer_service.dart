@@ -263,14 +263,16 @@ class SecureTransferService {
   };
 
   /// Whether [key] is a setting that stays on this device: onboarding state
-  /// in [_deviceLocalSettingsKeys], and unsent chat drafts, which are user
-  /// content tied to this device's sessions and files.
+  /// in [_deviceLocalSettingsKeys], unsent chat drafts, which are user
+  /// content tied to this device's sessions and files, and the window this
+  /// device showed last.
   static bool _isDeviceLocalSetting(String key) =>
       _deviceLocalSettingsKeys.contains(key) ||
       SettingKeys.isAcpComposerDraft(key) ||
       key.startsWith(SettingKeys.acpInlineTranscriptPrefix) ||
       key.startsWith(SettingKeys.acpWorkspaceInstructionsPrefix) ||
-      key.startsWith(SettingKeys.acpModelProvidersPrefix);
+      key.startsWith(SettingKeys.acpModelProvidersPrefix) ||
+      key.startsWith(SettingKeys.lastViewedWindowPrefix);
 
   /// Where payloads from before per-host notification settings kept the
   /// hosts whose push was off, by host id. It now lives on each host row.

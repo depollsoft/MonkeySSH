@@ -51,6 +51,7 @@ extension _TerminalContinuation on _TerminalScreenState {
           return;
         }
       }
+      _rememberLastViewedWindow(session, chat);
       ref
           .read(lastSessionProvider.notifier)
           .remember(
@@ -68,6 +69,30 @@ extension _TerminalContinuation on _TerminalScreenState {
                 : null,
           );
     });
+  }
+
+  // Continue keeps one destination for the whole app. This is the window each
+  // workspace reopens on a plain connection. The terminal can also be on
+  // screen because a chat failed to open, so only a chosen terminal replaces
+  // the chat.
+  void _rememberLastViewedWindow(SshSession session, AcpSessionKey? chat) {
+    final workspace = session.remoteMuxSessionName;
+    if (workspace == null ||
+        session.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
+      return;
+    }
+    final terminalId = session.hasExplicitTerminalSelection
+        ? session.activeMuxWindowId
+        : null;
+    final window = chat != null
+        ? LastViewedChat.of(chat)
+        : terminalId != null
+        ? LastViewedTerminal(terminalId)
+        : null;
+    if (window == null) return;
+    ref
+        .read(lastViewedWindowStoreProvider)
+        .save(session.hostId, workspace, window);
   }
 
   bool get _continuationCurrent =>

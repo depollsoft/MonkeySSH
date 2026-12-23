@@ -78,6 +78,7 @@ import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/host_notification_prefs_reader.dart';
 import '../../domain/services/kitty_clipboard_service.dart';
+import '../../domain/services/last_viewed_window_store.dart';
 import '../../domain/services/local_notification_service.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart'
@@ -795,6 +796,9 @@ class _DefaultMuxWindow {
   _DefaultMuxWindow(this.navigationGeneration);
 
   final int navigationGeneration;
+
+  /// What this device showed last in each of the host's workspaces.
+  Map<String, LastViewedWindow> lastViewed = const {};
   bool pending = true;
 }
 
@@ -4634,6 +4638,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // scrollback and screen buffer across screen navigations).
       final existingTerminal = session.terminal;
       final sessionTerminal = existingTerminal ?? session.getOrCreateTerminal();
+      if (_defaultMuxWindow case final choice?) {
+        // The first window list settles the choice, so load this before one
+        // can arrive.
+        choice.lastViewed = await ref
+            .read(lastViewedWindowStoreProvider)
+            .load(session.hostId);
+        if (!stillOwnsSession()) return false;
+      }
       final sharedClipboardEnabled = await ref.read(
         sharedClipboardProvider.future,
       );
@@ -10412,6 +10424,54 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _restoredNativeWindows = current;
   }
 
+  // The window a plain connection opens: what this device showed last while it
+  // is still open, otherwise the server's active window. Devices share the
+  // terminal, so a remembered terminal follows its current window and is only
+  // looked up when a chat's placeholder is active instead.
+  ({TmuxWindow window, String? sessionId, bool lastViewed})? _defaultWindowIn(
+    _DefaultMuxWindow choice,
+    List<TmuxWindow> windows,
+  ) {
+    final active = activeTmuxWindow(windows);
+    final last = choice.lastViewed[_tmuxSessionName];
+    final window = switch (last) {
+      null => null,
+      LastViewedTerminal() when active?.isNativeAcp != true => null,
+      LastViewedChat() when _userDetachedFrom(last) => null,
+      _ => last.findIn(windows),
+    };
+    if (window != null) {
+      return (
+        window: window,
+        // Another device can have moved the bridge to a different fork.
+        sessionId: last is LastViewedChat ? last.acpSessionId : null,
+        lastViewed: true,
+      );
+    }
+    if (active == null) return null;
+    return (
+      window: active,
+      sessionId: active.nativeAcpSessionId,
+      lastViewed: false,
+    );
+  }
+
+  bool _userDetachedFrom(LastViewedChat chat) {
+    final tracked = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(
+          AcpSessionKey.of(
+            hostId: widget.hostId,
+            providerId: chat.providerId,
+            bridgeId: chat.bridgeId,
+            acpSessionId: chat.acpSessionId,
+          ).value,
+        );
+    return tracked?.status == AcpConnectionStatus.detached &&
+        tracked?.detachReason == AcpDetachReason.user;
+  }
+
   // A plain connection has no local choice yet. Resolve it once, before
   // revealing the terminal or starting background preloads. Later snapshots
   // must not steal focus or retry a failed open. Closing the last real
@@ -10427,9 +10487,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _pendingPresetAgentWindow != null) {
       return;
     }
-    final active = activeTmuxWindow(windows);
-    if (active == null) return;
-    if (!active.isNativeAcp) {
+    final target = _defaultWindowIn(choice, windows);
+    if (target == null) return;
+    final window = target.window;
+    if (!window.isNativeAcp && window.isActive) {
       choice.pending = false;
       return;
     }
@@ -10442,12 +10503,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     choice.pending = false;
-    final sessionId = active.nativeAcpSessionId;
-    if (sessionId != null && active.nativeAcpPreviousBridgeIds.isNotEmpty) {
+    if (!window.isNativeAcp) {
+      _pendingInitialTmuxWindowTarget = _InitialTmuxWindowTarget(
+        sessionName: _tmuxSessionName,
+        windowIndex: window.index,
+        windowId: window.id,
+        requiresVisibleSession: false,
+      );
+      unawaited(
+        _activateInitialTmuxWindowIfNeeded(session, _tmuxSessionName!, windows),
+      );
+      return;
+    }
+    final sessionId = target.sessionId;
+    if (sessionId != null && window.nativeAcpPreviousBridgeIds.isNotEmpty) {
       final key = AcpSessionKey.of(
         hostId: session.hostId,
-        providerId: active.nativeAcpProviderId!,
-        bridgeId: active.nativeAcpBridgeId!,
+        providerId: window.nativeAcpProviderId!,
+        bridgeId: window.nativeAcpBridgeId!,
         acpSessionId: sessionId,
       );
       final manager = ref.read(acpSessionManagerProvider);
@@ -10471,13 +10544,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     unawaited(
       _openNativeWindowFromSnapshot(
         session,
-        active,
+        window,
         requestedSessionId: sessionId?.isEmpty == true ? null : sessionId,
         defaultWindow: choice,
       ).whenComplete(() {
         if (!mounted || !identical(choice, _defaultMuxWindow)) return;
         if (!choice.pending) {
           _defaultMuxWindow = null;
+          // The chat shown last could not be opened. Unless the user has moved
+          // on, settle for the window a first connection would open.
+          if (target.lastViewed &&
+              (!window.isActive || window.nativeAcpSessionId != sessionId) &&
+              _activeNativeAcpSessionKey == null &&
+              !session.hasExplicitTerminalSelection) {
+            _defaultMuxWindow = _DefaultMuxWindow(
+              _nativeAcpNavigationGeneration,
+            );
+            _resumeDefaultNativeWindow();
+          }
         } else if (!identical(windows, _terminalMuxWindows)) {
           // A newer snapshot may have supplied the ID during lookup.
           _resumeDefaultNativeWindow();
@@ -12311,12 +12395,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool canActivate() {
       if (!requestIsCurrent()) return false;
       if (defaultWindow == null) return true;
-      final latest = _activeTerminalMuxWindow;
+      final latest = _defaultWindowIn(defaultWindow, _terminalMuxWindows);
       if (!_canOpenDefaultWindow ||
-          latest?.nativeAcpBridgeId != bridgeId ||
-          latest?.nativeAcpProviderId != providerId ||
-          (latest?.nativeAcpSessionId?.isNotEmpty == true &&
-              latest?.nativeAcpSessionId != requestedSessionId)) {
+          latest?.window.nativeAcpBridgeId != bridgeId ||
+          latest?.window.nativeAcpProviderId != providerId ||
+          (latest?.sessionId?.isNotEmpty == true &&
+              latest?.sessionId != requestedSessionId)) {
         defaultWindow.pending = true;
         return false;
       }
