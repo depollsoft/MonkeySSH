@@ -982,6 +982,9 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
       _beat('fixed');
       await _settle(const Duration(milliseconds: 3400));
     });
+    // Recorders write a frame when the next one comes, so without another one
+    // the video would lack the page.
+    await _leaveScene();
   }
 
   /// Flashes a color the app never shows and says so, which tells how far the

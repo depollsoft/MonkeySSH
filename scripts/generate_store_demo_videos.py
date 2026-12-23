@@ -373,12 +373,14 @@ def compose(target: DemoVideoTarget) -> None:
 
 def _write_frames(recording: Path, times: dict[Path, float]) -> None:
     """Saves the frames that the recording shows at [times]."""
+    for path in times:
+        path.unlink(missing_ok=True)
     names = range(len(times))
     subprocess.run(
         [
             'ffmpeg', '-y', '-loglevel', 'error', '-i', str(recording), '-filter_complex',
             ';'.join([
-                f'[0:v]{_steady()},split={len(times)}' + ''.join(f'[all{name}]' for name in names),
+                f'[0:v]fps={FPS},split={len(times)}' + ''.join(f'[all{name}]' for name in names),
                 *(f'[all{name}]trim=start={time:.3f}[one{name}]' for name, time in zip(names, times.values())),
             ]),
             *(part for name, path in zip(names, times)
@@ -386,11 +388,9 @@ def _write_frames(recording: Path, times: dict[Path, float]) -> None:
         ],
         check=True,
     )
-
-
-def _steady() -> str:
-    # Recorders write no frames while nothing changes, so the last one is held.
-    return f'fps={FPS},tpad=stop_mode=clone:stop_duration=5'
+    missing = [path.stem for path in times if not path.is_file()]
+    if missing:
+        raise RuntimeError(f'{recording.name} ends before {", ".join(missing)}. Record it again.')
 
 
 def _compose_output(
@@ -435,7 +435,7 @@ def _compose_output(
         }))
         subprocess.run([str(composer), str(score)], check=True)
         filters = [
-            f'[0:v]{_steady()},split={len(cut)}'
+            f'[0:v]fps={FPS},split={len(cut)}'
             + ''.join(f'[whole{index}]' for index in range(len(cut))),
             *(
                 f'[whole{index}]trim=start={scene["source"]:.3f}:duration={scene["end"] - scene["start"]:.3f},'

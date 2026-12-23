@@ -2,6 +2,7 @@
 
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -138,6 +139,14 @@ class SceneTimingTest(unittest.TestCase):
             times['preview'][edge] += seconds
             with self.subTest(edge=edge), self.assertRaisesRegex(RuntimeError, 'the video needs'):
                 video.edit(times)
+
+    def test_a_recording_that_ends_early_gets_no_frames_of_an_older_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shown, late = (Path(folder) / name for name in ('chat-asked.png', 'preview-fixed.png'))
+            late.write_bytes(b'from the last recording')
+            with patch.object(video.subprocess, 'run', side_effect=lambda *_, **__: shown.write_bytes(b'new')), \
+                 self.assertRaisesRegex(RuntimeError, 'ipad.mov ends before preview-fixed'):
+                video._write_frames(Path('ipad.mov'), {shown: 1.0, late: 9.0})
 
     def test_videos_have_the_lengths_the_stores_take(self):
         lengths = {beats for beats, _ in video.VIDEO_SCENES.values()}
