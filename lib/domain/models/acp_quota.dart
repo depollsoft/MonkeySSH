@@ -122,6 +122,7 @@ final class AcpQuotaMeter extends Equatable {
     remaining: remaining,
     unit: unit,
     resetsAt: resetsAt,
+    restricted: exceeded ? true : null,
   );
 
   @override
@@ -269,7 +270,13 @@ final class AcpQuotaSnapshot extends Equatable {
 /// The limit that stopped a prompt, as far as the agent named it.
 final class AcpReachedLimit extends Equatable {
   /// Creates a reached limit.
-  const AcpReachedLimit({this.label, this.resetsAt, this.url, this.kind});
+  const AcpReachedLimit({
+    this.label,
+    this.resetsAt,
+    this.url,
+    this.kind,
+    this.namesPool = false,
+  });
 
   /// Reads the [data] of an [acpQuotaExceededErrorCode] error, and looks up
   /// the pool and the meter it names in [snapshot].
@@ -291,6 +298,7 @@ final class AcpReachedLimit extends Equatable {
           : pool?.label ?? meter?.title,
       resetsAt: _time(json, 'resetsAt') ?? meter?.resetsAt,
       url: pool?.url,
+      namesPool: poolId != null,
       kind: switch (poolId) {
         'seven_day_fable' => AcpUsageLimit.fable,
         'seven_day_opus' => AcpUsageLimit.opus,
@@ -315,8 +323,21 @@ final class AcpReachedLimit extends Equatable {
   /// Which of the account's known allowances this is.
   final AcpUsageLimit? kind;
 
+  /// Whether the agent said which pool it is. Without a [kind], that is one
+  /// of which the app knows no more than its name.
+  final bool namesPool;
+
+  /// The allowance that stopped the prompt, given what the error's words
+  /// [said]. They only add to a pool that is not named, or to an account
+  /// whose window is not: "usage limit reached" can also be about one model.
+  AcpUsageLimit? resolveKind(AcpUsageLimit? said) => switch (kind) {
+    null => namesPool ? null : said,
+    AcpUsageLimit.account => said ?? kind,
+    _ => kind,
+  };
+
   @override
-  List<Object?> get props => [label, resetsAt, url, kind];
+  List<Object?> get props => [label, resetsAt, url, kind, namesPool];
 }
 
 const _maxPools = 32;

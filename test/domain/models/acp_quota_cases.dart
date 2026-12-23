@@ -144,6 +144,17 @@ void registerDomainModelsAcpQuotaTests() {
       expect(percent({'status': 'exceeded', 'remaining': 0}), isNull);
     });
 
+    test('keeps that a limit was reached, whatever is left', () {
+      bool? reached(Map<String, Object?> meter) =>
+          AcpQuotaMeter.fromJson({'meterId': 'm', ...meter})
+              .toUsageWindow('m')
+              .restricted;
+      expect(reached({'status': 'exceeded', 'usedPercent': 99.6}), isTrue);
+      expect(reached({'status': 'exceeded', 'remaining': 2}), isTrue);
+      expect(reached({'status': 'ok', 'usedPercent': 99.6}), isNull);
+      expect(reached({'usedPercent': 99.6}), isNull);
+    });
+
     test('names a window the agent left without a label', () {
       String title(String? window) =>
           AcpQuotaMeter(id: 'primary_window', window: window).title;
@@ -203,6 +214,25 @@ void registerDomainModelsAcpQuotaTests() {
       expect(limit.label, 'Opus weekly');
       expect(limit.resetsAt, DateTime.utc(2026, 12, 25, 8));
       expect(limit.kind, AcpUsageLimit.opus);
+    });
+
+    test('goes by the words only for what the error does not name', () {
+      AcpUsageLimit? kind(Object? data, AcpUsageLimit? said) =>
+          AcpReachedLimit.fromErrorData(data, _claude).resolveKind(said);
+      const account = AcpUsageLimit.account;
+      const weekly = AcpUsageLimit.weekly;
+
+      expect(kind(null, account), account);
+      expect(kind(null, null), isNull);
+      expect(kind({'poolId': 'plan'}, weekly), weekly);
+      expect(kind({'poolId': 'plan'}, null), account);
+      // A refill of the account would not help with these.
+      expect(kind({'poolId': 'seven_day_opus'}, account), AcpUsageLimit.opus);
+      expect(kind({'poolId': 'code_review'}, account), isNull);
+      expect(
+        kind({'poolId': 'plan', 'meterId': 'five_hour'}, account),
+        AcpUsageLimit.session,
+      );
     });
 
     test('works without a snapshot and without data', () {

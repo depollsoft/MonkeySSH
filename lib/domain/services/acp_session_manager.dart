@@ -17096,8 +17096,9 @@ class _SessionController {
         error is! AcpRemoteException) {
       return mapped;
     }
-    final limit =
-        classifyAcpUsageLimit(error.message, error.data) ?? mapped.limit?.kind;
+    final said = classifyAcpUsageLimit(error.message, error.data);
+    final reached = mapped.limit;
+    final limit = reached == null ? said : reached.resolveKind(said);
     if (limit == null) return mapped;
     // Capture the failed turn before a pre-admission rejection restores
     // the prior transcript model. Do not offer for a different selection.

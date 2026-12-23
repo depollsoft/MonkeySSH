@@ -171,6 +171,8 @@ class _FakeAcpServer implements AcpTransport {
 
   /// When set, session/prompt returns this remote error message.
   String? promptErrorMessage;
+  int promptErrorCode = -32000;
+  Object? promptErrorData;
 
   /// When set, a `session/load` pushes an agent message chunk with this text
   /// BEFORE replying, simulating synchronous history replay during the load.
@@ -458,7 +460,12 @@ class _FakeAcpServer implements AcpTransport {
         if (promptRequiresAuthentication && !authenticated) {
           _replyError(id, -32000, 'Authentication required');
         } else if (promptErrorMessage != null) {
-          _replyError(id, -32000, promptErrorMessage!);
+          _replyError(
+            id,
+            promptErrorCode,
+            promptErrorMessage!,
+            data: promptErrorData,
+          );
         } else if (holdPrompts) {
           _heldPromptIds.addLast(id);
           await promptWriteGate?.future;
@@ -4888,6 +4895,15 @@ void registerDomainServicesAcpSessionManagerTests() {
           ));
           server.promptErrorMessage = 'Rate limited — retrying';
           expect(await send(), isNull);
+
+          // The same words about a pool that is not the account's.
+          server
+            ..promptErrorMessage = 'You’ve hit your usage limit.'
+            ..promptErrorCode = -32003
+            ..promptErrorData = {'poolId': 'code_review'};
+          expect(await send(), isNull);
+          server.promptErrorData = {'poolId': 'codex'};
+          expect((await send())?.limit, AcpUsageLimit.account);
         },
       );
 

@@ -57,6 +57,12 @@ void registerWidgetAcpQuotaTests() {
                       unit: 'credits',
                     ),
                     AcpQuotaMeter(
+                      id: 'daily',
+                      remaining: 2,
+                      unit: 'credits',
+                      exceeded: true,
+                    ),
+                    AcpQuotaMeter(
                       id: 'spend_cap',
                       label: 'Monthly spend limit',
                       used: 12.4,
@@ -85,6 +91,10 @@ void registerWidgetAcpQuotaTests() {
       expect(find.textContaining('Resets '), findsOneWidget);
       expect(find.text('Open on example.com'), findsOneWidget);
       expect(find.text('balance · 1240 credits remaining'), findsOneWidget);
+      expect(
+        find.text('daily · 2 credits remaining · Limit reached'),
+        findsOneWidget,
+      );
       expect(find.text('EUR 12.40 / EUR 50.00'), findsOneWidget);
       expect(find.text('Extra usage · Not available'), findsOneWidget);
       expect(find.text('Disabled by your organization'), findsOneWidget);

@@ -205,7 +205,7 @@ class AgentUsageSummary extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '${window.label} · $amount${exhausted && window.usedPercent != null ? ' · Limit reached' : ''}',
+                      '${window.label} · $amount${exhausted && (window.usedPercent ?? window.remaining) != null ? ' · Limit reached' : ''}',
                       style: FluttyTheme.monoStyle.copyWith(
                         fontSize: 12,
                         color: exhausted
