@@ -38,6 +38,12 @@ class _DelayedPinService extends _BiometricAvailableAuthService {
   Future<bool> isAuthEnabled() async => saving.isCompleted;
 }
 
+class _ThrowingPinService extends _BiometricAvailableAuthService {
+  @override
+  Future<void> setupPin(String pin) async =>
+      throw StateError('keychain write failed');
+}
+
 class _BiometricSupportedAuthService extends AuthService {
   @override
   Future<bool> isDeviceAuthSupported() async => true;
@@ -115,6 +121,7 @@ void registerWidgetAuthSetupScreenTests() {
             await tester.testTextInput.receiveAction(TextInputAction.done);
             await tester.pumpAndSettle();
             expect(find.text('Create PIN'), findsOneWidget);
+            expect(find.text('PIN must be 6–8 digits'), findsOneWidget);
           }
           await tester.enterText(find.byType(TextField), '123456');
           await tester.pump();
@@ -188,5 +195,57 @@ void registerWidgetAuthSetupScreenTests() {
         findsOneWidget,
       );
     });
+
+    testWidgets(
+      'reports save error, shows SnackBar, and stays open when setupPin throws',
+      (tester) async {
+        final reportedErrors = <FlutterErrorDetails>[];
+        final originalOnError = FlutterError.onError;
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              authServiceProvider.overrideWithValue(_ThrowingPinService()),
+            ],
+            child: const MaterialApp(home: AuthSetupScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('PIN Code'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(find.byType(TextField), '123456');
+        await tester.pump();
+        await tester.tap(find.widgetWithText(ElevatedButton, 'Next'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(find.byType(TextField), '123456');
+        await tester.pump();
+
+        FlutterError.onError = reportedErrors.add;
+        try {
+          await tester.tap(find.widgetWithText(ElevatedButton, 'Complete'));
+          await tester.pumpAndSettle();
+        } finally {
+          FlutterError.onError = originalOnError;
+        }
+
+        expect(reportedErrors, hasLength(1));
+        expect(
+          find.text('Could not save security settings. Try again.'),
+          findsOneWidget,
+        );
+        expect(find.byType(AuthSetupScreen), findsOneWidget);
+        expect(find.text('Enter your PIN again to confirm.'), findsOneWidget);
+        expect(
+          tester
+              .widget<ElevatedButton>(
+                find.widgetWithText(ElevatedButton, 'Complete'),
+              )
+              .onPressed,
+          isNotNull,
+        );
+      },
+    );
   });
 }

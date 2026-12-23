@@ -21,6 +21,7 @@ import '../widgets/brand_error_state.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/unsaved_changes_guard.dart';
+import 'settings/settings_components.dart';
 
 /// Opens the custom agent list on the root navigator so adaptive settings
 /// layout changes underneath do not dispose active editors.
@@ -67,14 +68,28 @@ class AcpCustomProvidersSettingsTile extends StatelessWidget {
   const AcpCustomProvidersSettingsTile({super.key});
 
   @override
-  Widget build(BuildContext context) => ListTile(
-    key: const ValueKey('settings-acp-custom-providers'),
-    leading: const Icon(Icons.terminal, size: 22),
-    title: const Text('Custom agents'),
-    subtitle: const Text('Any ACP agent, started by a command you approve'),
-    trailing: const Icon(Icons.chevron_right),
-    onTap: () => unawaited(openAcpCustomProvidersScreen(context)),
-  );
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final secondary = settingsSecondaryColor(context);
+    return ListTile(
+      key: const ValueKey('settings-acp-custom-providers'),
+      leading: Icon(Icons.terminal, size: 22, color: secondary),
+      title: const Text('Custom agents'),
+      subtitle: Text(
+        'Any ACP agent, started by a command you approve',
+        style: theme.textTheme.bodySmall?.copyWith(
+          fontSize: 13,
+          color: secondary,
+        ),
+      ),
+      trailing: Icon(
+        Icons.chevron_right_rounded,
+        size: 20,
+        color: secondary.withAlpha(180),
+      ),
+      onTap: () => unawaited(openAcpCustomProvidersScreen(context)),
+    );
+  }
 }
 
 enum _ListAction { import, exportAll }

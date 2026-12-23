@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../../app/routes.dart';
 import '../../../domain/services/auth_service.dart';
@@ -12,6 +13,10 @@ import '../../../domain/services/telemetry_service.dart';
 import '../settings_labels.dart';
 import 'settings_components.dart';
 import 'settings_selection.dart';
+
+final _privacyPolicyUri = Uri.parse(
+  'https://github.com/depollsoft/MonkeySSH/blob/main/docs/privacy-policy.md',
+);
 
 final _biometricSettingsStateProvider =
     FutureProvider.autoDispose<_BiometricSettingsState>((ref) async {
@@ -253,10 +258,49 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
                     }
                   : null,
             ).forSetting(SettingsControl.analytics),
+            ListTile(
+              leading: Icon(
+                Icons.privacy_tip_outlined,
+                size: 22,
+                color: secondary,
+              ),
+              title: const Text('Privacy Policy'),
+              subtitle: Text(
+                'Read how MonkeySSH handles your data',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontSize: 13,
+                  color: secondary,
+                ),
+              ),
+              trailing: Icon(
+                Icons.open_in_new_rounded,
+                size: 18,
+                color: secondary.withAlpha(180),
+              ),
+              onTap: () => unawaited(_openPrivacyPolicy(context)),
+            ),
           ],
         ),
       ],
     );
+  }
+
+  Future<void> _openPrivacyPolicy(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    var didOpen = false;
+    try {
+      didOpen = await launchUrl(
+        _privacyPolicyUri,
+        mode: LaunchMode.externalApplication,
+      );
+    } on PlatformException {
+      didOpen = false;
+    }
+    if (!didOpen && context.mounted) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Could not open the privacy policy.')),
+      );
+    }
   }
 
   void _showChangePinDialog(BuildContext context) {
@@ -305,6 +349,8 @@ class _ChangePinDialogState extends ConsumerState<_ChangePinDialog> {
   final _currentPinController = TextEditingController();
   final _newPinController = TextEditingController();
   final _confirmPinController = TextEditingController();
+  final _newPinFocusNode = FocusNode();
+  final _confirmPinFocusNode = FocusNode();
   final _formKey = GlobalKey<FormState>();
   var _currentPinErrorText = '';
   var _isChanging = false;
@@ -322,6 +368,8 @@ class _ChangePinDialogState extends ConsumerState<_ChangePinDialog> {
     _confirmPinController
       ..clear()
       ..dispose();
+    _newPinFocusNode.dispose();
+    _confirmPinFocusNode.dispose();
     super.dispose();
   }
 
@@ -387,6 +435,7 @@ class _ChangePinDialogState extends ConsumerState<_ChangePinDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: const Text('Change PIN'),
     content: Form(
       key: _formKey,
@@ -395,6 +444,9 @@ class _ChangePinDialogState extends ConsumerState<_ChangePinDialog> {
         children: [
           TextFormField(
             controller: _currentPinController,
+            autofocus: true,
+            textInputAction: TextInputAction.next,
+            onFieldSubmitted: (_) => _newPinFocusNode.requestFocus(),
             decoration: const InputDecoration(
               labelText: 'Current PIN',
               counterText: '',
@@ -415,6 +467,9 @@ class _ChangePinDialogState extends ConsumerState<_ChangePinDialog> {
           const SizedBox(height: 16),
           TextFormField(
             controller: _newPinController,
+            focusNode: _newPinFocusNode,
+            textInputAction: TextInputAction.next,
+            onFieldSubmitted: (_) => _confirmPinFocusNode.requestFocus(),
             decoration: const InputDecoration(
               labelText: 'New PIN',
               counterText: '',
@@ -428,6 +483,13 @@ class _ChangePinDialogState extends ConsumerState<_ChangePinDialog> {
           const SizedBox(height: 16),
           TextFormField(
             controller: _confirmPinController,
+            focusNode: _confirmPinFocusNode,
+            textInputAction: TextInputAction.done,
+            onFieldSubmitted: (_) {
+              if (!_isChanging) {
+                unawaited(_submit());
+              }
+            },
             decoration: const InputDecoration(
               labelText: 'Confirm new PIN',
               counterText: '',

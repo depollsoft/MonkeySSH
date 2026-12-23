@@ -2189,6 +2189,7 @@ class _JavaScriptPromptDialogState extends State<_JavaScriptPromptDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: Text(widget.title),
     content: Column(
       mainAxisSize: MainAxisSize.min,
@@ -2247,6 +2248,7 @@ class _HttpAuthDialogState extends State<_HttpAuthDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: const Text('Sign in'),
     content: AutofillGroup(
       child: Column(

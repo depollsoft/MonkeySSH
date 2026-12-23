@@ -4084,11 +4084,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           ),
                           child: Row(
                             children: [
-                              const SizedBox(
-                                width: 12,
-                                height: 12,
-                                child: CircularProgressIndicator.adaptive(
-                                  strokeWidth: 2,
+                              const RepaintBoundary(
+                                child: SizedBox(
+                                  width: 12,
+                                  height: 12,
+                                  child: CircularProgressIndicator.adaptive(
+                                    strokeWidth: 2,
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 8),
@@ -4221,13 +4223,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                       Icon(
                         Icons.workspace_premium,
                         size: 12,
-                        color: theme.colorScheme.primary,
+                        color: theme.colorScheme.onPrimaryContainer,
                       ),
                       const Spacer(),
                       Text(
                         'Pro',
                         style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.primary,
+                          color: theme.colorScheme.onPrimaryContainer,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -4673,17 +4675,21 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             ),
           ),
           if (provider.isLoading && !provider.hasSessions)
-            const SizedBox(
-              width: 12,
-              height: 12,
-              child: CircularProgressIndicator.adaptive(strokeWidth: 2),
-            )
-          else ...[
-            if (provider.isLoading) ...[
-              const SizedBox(
+            const RepaintBoundary(
+              child: SizedBox(
                 width: 12,
                 height: 12,
                 child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+              ),
+            )
+          else ...[
+            if (provider.isLoading) ...[
+              const RepaintBoundary(
+                child: SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+                ),
               ),
               const SizedBox(width: 4),
             ],

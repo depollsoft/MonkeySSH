@@ -2661,5 +2661,116 @@ void main() {
       expect(config!.privateKey, 'pinned-private-key');
       expect(config.identityKeys, isNull);
     });
+
+    testWidgets(
+      'shows inline Retry buttons for failed keys, hosts, and snippets loads',
+      (tester) async {
+        final fixture = HostEditFixture(
+          host: _testHost(
+            id: 1,
+            label: 'Retry Host',
+            autoConnectRequiresConfirmation: false,
+            autoConnectSnippetId: 1,
+          ),
+        );
+        var keysAttempts = 0;
+        var hostsAttempts = 0;
+        var snippetsAttempts = 0;
+
+        await fixture.setSurfaceSize(tester);
+        await fixture.pump(
+          tester,
+          overrides: [
+            monetizationServiceProvider.overrideWithValue(
+              _buildProMonetizationService(),
+            ),
+            monetizationStateProvider.overrideWith(
+              (ref) => Stream.value(_proMonetizationState),
+            ),
+            allKeysProvider.overrideWith((ref) {
+              if (keysAttempts++ == 0) {
+                return Stream<List<SshKey>>.error(StateError('keys failed'));
+              }
+              return Stream.value(const <SshKey>[]);
+            }),
+            allHostsProvider.overrideWith((ref) {
+              if (hostsAttempts++ == 0) {
+                return Stream<List<Host>>.error(StateError('hosts failed'));
+              }
+              return Stream.value(const <Host>[]);
+            }),
+            allSnippetsProvider.overrideWith((ref) {
+              if (snippetsAttempts++ == 0) {
+                return Stream<List<Snippet>>.error(
+                  StateError('snippets failed'),
+                );
+              }
+              return Stream.value(const <Snippet>[]);
+            }),
+          ],
+        );
+
+        expect(find.text('Error loading keys'), findsOneWidget);
+        final keysRow = find.ancestor(
+          of: find.text('Error loading keys'),
+          matching: find.byType(Row),
+        );
+        final keysRetry = find.descendant(
+          of: keysRow,
+          matching: find.text('Retry'),
+        );
+        expect(keysRetry, findsOneWidget);
+        await tester.ensureVisible(keysRetry);
+        await tester.tap(keysRetry);
+        await tester.pumpAndSettle();
+        expect(find.text('Error loading keys'), findsNothing);
+        expect(keysAttempts, 2);
+
+        final mainScrollable = find.byType(Scrollable).first;
+        await tester.scrollUntilVisible(
+          find.text('Error loading snippets'),
+          300,
+          scrollable: mainScrollable,
+        );
+        final snippetsRow = find.ancestor(
+          of: find.text('Error loading snippets'),
+          matching: find.byType(Row),
+        );
+        final snippetsRetry = find.descendant(
+          of: snippetsRow,
+          matching: find.text('Retry'),
+        );
+        expect(snippetsRetry, findsOneWidget);
+        await tester.ensureVisible(snippetsRetry);
+        await tester.tap(snippetsRetry);
+        await tester.pumpAndSettle();
+        expect(find.text('Error loading snippets'), findsNothing);
+        expect(snippetsAttempts, 2);
+
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('host-advanced-tile')),
+          300,
+          scrollable: mainScrollable,
+        );
+        await tester.tap(find.byKey(const Key('host-advanced-tile')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Error loading hosts'), findsOneWidget);
+        final hostsRow = find.ancestor(
+          of: find.text('Error loading hosts'),
+          matching: find.byType(Row),
+        );
+        final hostsRetry = find.descendant(
+          of: hostsRow,
+          matching: find.text('Retry'),
+        );
+        expect(hostsRetry, findsOneWidget);
+        await tester.ensureVisible(hostsRetry);
+        await tester.tap(hostsRetry);
+        await tester.pumpAndSettle();
+        expect(find.text('Error loading hosts'), findsNothing);
+        expect(hostsAttempts, 2);
+      },
+    );
   });
 }

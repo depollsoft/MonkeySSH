@@ -16,6 +16,7 @@ import '../widgets/brand_error_state.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/unsaved_changes_guard.dart';
+import 'settings/settings_components.dart';
 
 /// Opens the MCP server list on the root navigator so adaptive settings layout
 /// changes underneath do not dispose active editors.
@@ -33,16 +34,28 @@ class AcpMcpServersSettingsTile extends StatelessWidget {
   const AcpMcpServersSettingsTile({super.key});
 
   @override
-  Widget build(BuildContext context) => ListTile(
-    key: const ValueKey('settings-acp-mcp-servers'),
-    leading: const Icon(Icons.extension_outlined, size: 22),
-    title: const Text('MCP servers'),
-    subtitle: const Text(
-      'Tools agents can use, on by default or chosen per session',
-    ),
-    trailing: const Icon(Icons.chevron_right),
-    onTap: () => unawaited(openAcpMcpServersScreen(context)),
-  );
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final secondary = settingsSecondaryColor(context);
+    return ListTile(
+      key: const ValueKey('settings-acp-mcp-servers'),
+      leading: Icon(Icons.extension_outlined, size: 22, color: secondary),
+      title: const Text('MCP servers'),
+      subtitle: Text(
+        'Tools agents can use, on by default or chosen per session',
+        style: theme.textTheme.bodySmall?.copyWith(
+          fontSize: 13,
+          color: secondary,
+        ),
+      ),
+      trailing: Icon(
+        Icons.chevron_right_rounded,
+        size: 20,
+        color: secondary.withAlpha(180),
+      ),
+      onTap: () => unawaited(openAcpMcpServersScreen(context)),
+    );
+  }
 }
 
 /// Lists, adds, edits, and deletes user-defined MCP servers.

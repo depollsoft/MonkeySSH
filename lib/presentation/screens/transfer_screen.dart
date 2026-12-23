@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -305,10 +306,13 @@ class _TransferPassphraseDialogState extends State<_TransferPassphraseDialog> {
       controller: _controller,
       autofocus: true,
       obscureText: _obscureText,
+      textInputAction: TextInputAction.done,
+      onSubmitted: (value) => Navigator.pop(context, value.trim()),
       decoration: InputDecoration(
         labelText: 'Transfer passphrase',
         helperText: 'Required to encrypt/decrypt transfer data',
         suffixIcon: IconButton(
+          tooltip: _obscureText ? 'Show passphrase' : 'Hide passphrase',
           onPressed: () => setState(() => _obscureText = !_obscureText),
           icon: Icon(_obscureText ? Icons.visibility : Icons.visibility_off),
         ),
@@ -426,9 +430,14 @@ class _PinDialogState extends State<_PinDialog> {
     title: const Text('Enter PIN'),
     content: TextField(
       controller: _controller,
+      autofocus: true,
       keyboardType: TextInputType.number,
       obscureText: true,
-      decoration: const InputDecoration(labelText: 'PIN'),
+      maxLength: 8,
+      textInputAction: TextInputAction.done,
+      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+      onSubmitted: (value) => Navigator.pop(context, value.trim()),
+      decoration: const InputDecoration(labelText: 'PIN', counterText: ''),
     ),
     actions: [
       TextButton(

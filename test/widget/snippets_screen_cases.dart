@@ -12,6 +12,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/presentation/screens/snippet_edit_screen.dart';
 import 'package:monkeyssh/presentation/screens/snippets_screen.dart';
+import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
@@ -299,6 +300,7 @@ void registerWidgetSnippetsScreenTests() {
 
             expect(find.byType(CircularProgressIndicator), findsNothing);
             expect(find.byType(TextFormField), findsNothing);
+            expect(find.byType(BrandErrorState), findsOneWidget);
             expect(
               find.text(
                 fails
@@ -307,10 +309,44 @@ void registerWidgetSnippetsScreenTests() {
               ),
               findsOneWidget,
             );
+            expect(find.text('Retry'), fails ? findsOneWidget : findsNothing);
             expect(tester.takeException(), isNull);
           },
         );
       }
+
+      testWidgets('full editor Retry recovers after a snippet load failure', (
+        tester,
+      ) async {
+        final repository = MockSnippetRepository();
+        var attempts = 0;
+        when(repository.keyTokensReady).thenAnswer((_) async => true);
+        when(repository.getAllFolders).thenAnswer((_) async => []);
+        when(() => repository.getById(99)).thenAnswer((_) async {
+          if (attempts++ == 0) {
+            throw StateError('load failed');
+          }
+          return _buildSnippet(id: 99, name: 'Recovered', sortOrder: 0);
+        });
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              snippetRepositoryProvider.overrideWithValue(repository),
+            ],
+            child: const MaterialApp(home: SnippetEditScreen(snippetId: 99)),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(BrandErrorState), findsOneWidget);
+        expect(find.text('Retry'), findsOneWidget);
+
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(BrandErrorState), findsNothing);
+        expect(find.text('Recovered'), findsOneWidget);
+      });
 
       for (final editing in [false, true]) {
         testWidgets(

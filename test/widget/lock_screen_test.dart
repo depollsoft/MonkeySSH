@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/presentation/screens/lock_screen.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tooltip_finder.dart';
 
 const _shortPinHash = 'AAECAwQFBgcICQoLDA0ODw==';
 const _validPinSalt = 'AAECAwQFBgcICQoLDA0ODw==';
@@ -22,6 +23,9 @@ class _MockLocalAuthentication extends Mock implements LocalAuthentication {}
 class _LockedAuthStateNotifier extends AuthStateNotifier {
   @override
   AuthState build() => AuthState.locked;
+
+  @override
+  Future<bool> unlockWithBiometrics() async => false;
 }
 
 class _BlockingUnlockAuthStateNotifier extends _LockedAuthStateNotifier {
@@ -657,6 +661,62 @@ void main() {
       expect(decoration.suffixIcon, isNotNull);
       expect(decoration.prefixIconConstraints?.minWidth, 48);
       expect(decoration.suffixIconConstraints?.minWidth, 48);
+    });
+
+    testWidgets(
+      'shows biometric-specific subtitle when AuthMethod is biometric',
+      (tester) async {
+        final authService = MockAuthService();
+        when(authService.getAuthMethod)
+            .thenAnswer((_) async => AuthMethod.biometric);
+        when(
+          () => authService.authenticateWithBiometrics(
+            reason: any(named: 'reason'),
+          ),
+        ).thenAnswer((_) async => false);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              authServiceProvider.overrideWithValue(authService),
+              authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
+            ],
+            child: const MaterialApp(home: LockScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.text('Authenticate with biometrics to unlock'),
+          findsOneWidget,
+        );
+        expect(find.text('Enter your PIN to unlock'), findsNothing);
+      },
+    );
+
+    testWidgets('provides descriptive tooltip on PIN visibility toggle', (
+      tester,
+    ) async {
+      final authService = MockAuthService();
+      when(authService.getAuthMethod).thenAnswer((_) async => AuthMethod.pin);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            authServiceProvider.overrideWithValue(authService),
+            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
+          ],
+          child: const MaterialApp(home: LockScreen()),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(findTooltip('Show PIN'), findsOneWidget);
+      await tester.tap(findTooltip('Show PIN'));
+      await tester.pump();
+      expect(findTooltip('Hide PIN'), findsOneWidget);
     });
   });
 }

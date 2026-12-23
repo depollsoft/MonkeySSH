@@ -10,6 +10,7 @@ import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage.dart';
 import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
+import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/user_engagement.dart';
 
@@ -498,8 +499,14 @@ class AgentManagementViewModel extends ChangeNotifier {
         unawaited(_refreshUsage(force: forceUsage));
       }
     } on Object catch (error) {
+      DiagnosticsLogService.instance.warning(
+        'agents',
+        'refresh_failed',
+        fields: {'errorType': error.runtimeType.toString()},
+      );
       if (!mounted || generation != _refreshGeneration) return;
-      final message = error.toString();
+      const message =
+          'Could not check installed agents. Check the connection and try again.';
       _change(() {
         refreshError = message;
         if (_hasCheckingRuntimes(runtimes)) {
@@ -785,9 +792,14 @@ class AgentManagementViewModel extends ChangeNotifier {
         },
       );
     } on Object catch (error) {
-      result = AgentRuntimeActionResult(
+      DiagnosticsLogService.instance.warning(
+        'agents',
+        'action_failed',
+        fields: {'errorType': error.runtimeType.toString()},
+      );
+      result = const AgentRuntimeActionResult(
         succeeded: false,
-        output: 'The remote command could not be completed. $error',
+        output: 'The remote command could not be completed. Check the connection and try again.',
       );
     } finally {
       final verified = result.verifiedRuntime;
@@ -907,12 +919,18 @@ class AgentManagementViewModel extends ChangeNotifier {
         );
       }
     } on Object catch (error) {
+      DiagnosticsLogService.instance.warning(
+        'agents',
+        'recheck_failed',
+        fields: {'errorType': error.runtimeType.toString()},
+      );
       if (!mounted) return;
       await showActionResult(
         runtime,
-        AgentRuntimeActionResult(
+        const AgentRuntimeActionResult(
           succeeded: false,
-          output: 'Could not check this agent. $error',
+          output:
+              'Could not check this agent. Check the connection and try again.',
         ),
       );
     } finally {

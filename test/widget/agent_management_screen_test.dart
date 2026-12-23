@@ -42,6 +42,7 @@ void main() {
     );
     billing = MockMonetizationService();
     when(() => billing.currentState).thenAnswer((_) => access);
+    when(billing.refreshCatalog).thenAnswer((_) async {});
     when(() => billing.canUseFeature(MonetizationFeature.agentManagement))
         .thenAnswer((_) async => access.isProUnlocked);
     service = _MockAgentManagementService();
@@ -1522,13 +1523,37 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Claude Code failed'), findsOneWidget);
-    expect(find.textContaining('connection closed'), findsOneWidget);
+    expect(
+      find.text(
+        'The remote command could not be completed. Check the connection and try again.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('connection closed'), findsNothing);
     await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('agent-action-cli:claude')),
       findsOneWidget,
     );
+  });
+
+  testWidgets('refresh errors show friendly copy without raw exception text', (
+    tester,
+  ) async {
+    when(
+      () =>
+          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
+    ).thenThrow(StateError('socket reset by peer'));
+    await pumpScreen(tester);
+
+    expect(
+      find.text(
+        'Could not check installed agents. Check the connection and try again.',
+      ),
+      findsWidgets,
+    );
+    expect(find.textContaining('socket reset'), findsNothing);
   });
 
   testWidgets('successful update refreshes inline without a dialog', (
@@ -1763,7 +1788,15 @@ void main() {
           find.textContaining('Could not check this agent.'),
           findsOneWidget,
         );
-        expect(find.textContaining('probe timed out'), findsOneWidget);
+        if (returnsFailure) {
+          expect(find.textContaining('probe timed out'), findsOneWidget);
+        } else {
+          expect(
+            find.textContaining('Check the connection and try again.'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('probe timed out'), findsNothing);
+        }
 
         await tester.tap(find.text('Close'));
         await tester.pumpAndSettle();

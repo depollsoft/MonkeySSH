@@ -681,8 +681,10 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               padding: const EdgeInsets.only(bottom: 12),
                               child: keysAsync.when(
                                 loading: () => const LinearProgressIndicator(),
-                                error: (_, _) =>
-                                    const Text('Error loading keys'),
+                                error: (_, _) => _buildInlineLoadError(
+                                  'Error loading keys',
+                                  () => ref.invalidate(allKeysProvider),
+                                ),
                                 data: (keys) {
                                   // Validate selected key still exists
                                   final validKeyId =
@@ -789,8 +791,10 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                             // Jump host dropdown
                             hostsAsync.when(
                               loading: () => const LinearProgressIndicator(),
-                              error: (_, _) =>
-                                  const Text('Error loading hosts'),
+                              error: (_, _) => _buildInlineLoadError(
+                                'Error loading hosts',
+                                () => ref.invalidate(allHostsProvider),
+                              ),
                               data: (hosts) {
                                 // Filter out current host from jump host options
                                 final availableHosts = hosts
@@ -1520,6 +1524,17 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         ],
       );
 
+  Widget _buildInlineLoadError(String message, VoidCallback onRetry) => Row(
+    children: [
+      Expanded(child: Text(message)),
+      TextButton.icon(
+        onPressed: onRetry,
+        icon: const Icon(Icons.refresh, size: 18),
+        label: const Text('Retry'),
+      ),
+    ],
+  );
+
   Widget _buildSnippetFields(
     BuildContext context, {
     required AsyncValue<List<Snippet>> snippetsAsync,
@@ -1529,7 +1544,10 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       const SizedBox(height: 16),
       snippetsAsync.when(
         loading: () => const LinearProgressIndicator(),
-        error: (_, _) => const Text('Error loading snippets'),
+        error: (_, _) => _buildInlineLoadError(
+          'Error loading snippets',
+          () => ref.invalidate(allSnippetsProvider),
+        ),
         data: (snippets) {
           final selectedSnippetStillExists = snippets.any(
             (snippet) => snippet.id == _selectedAutoConnectSnippetId,

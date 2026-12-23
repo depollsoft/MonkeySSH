@@ -71,7 +71,10 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
   static const _minimumPinLength = 6;
 
   void _advancePin() {
-    if (_pinController.text.length < _minimumPinLength) return;
+    if (_pinController.text.length < _minimumPinLength) {
+      setState(() => _error = 'PIN must be 6–8 digits');
+      return;
+    }
     setState(() {
       _step = 2;
       _error = null;
@@ -102,6 +105,23 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
       }
 
       await authState.refresh();
+    } on Object catch (error, stackTrace) {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stackTrace,
+          library: 'auth',
+          context: ErrorDescription('while saving app lock setup settings'),
+        ),
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not save security settings. Try again.'),
+          ),
+        );
+      }
+      return;
     } finally {
       if (mounted) {
         setState(() => _isLoading = false);
