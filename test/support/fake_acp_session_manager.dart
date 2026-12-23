@@ -1200,6 +1200,14 @@ class FakeAcpSessionManager extends AcpSessionManager {
     return refreshAuthResult;
   }
 
+  /// Sessions refreshed through [refreshQuota].
+  final List<String> refreshedQuotaKeys = <String>[];
+
+  @override
+  Future<void> refreshQuota(AcpSessionKey key) async {
+    refreshedQuotaKeys.add(key.value);
+  }
+
   @override
   Future<AcpSessionError?> logout(AcpSessionKey key) async {
     loggedOut.add(key.value);

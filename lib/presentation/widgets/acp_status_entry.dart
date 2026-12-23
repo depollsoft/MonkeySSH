@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../models/acp_timeline.dart';
+import 'acp_markdown.dart' show launchAcpLink;
+import 'agent_usage_summary.dart' show agentUsageResetLabel;
 
 /// Renders a status, stop-reason, or error entry as a compact, icon-tagged
 /// line.
@@ -35,13 +38,31 @@ class AcpStatusEntryView extends StatelessWidget {
         ),
       };
 
+  /// What the message leaves out about the limit it reports: its name, and
+  /// when it resets in this device's time.
+  String? _limitDetail(BuildContext context) {
+    final limit = entry.limit;
+    if (limit == null) return null;
+    final said = entry.message.toLowerCase();
+    final label = limit.label;
+    final resetsAt = limit.resetsAt;
+    final now = DateTime.now();
+    final parts = [
+      if (label != null && !said.contains(label.toLowerCase())) label,
+      if (resetsAt != null && resetsAt.isAfter(now) && !said.contains('reset'))
+        agentUsageResetLabel(context, resetsAt, now),
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
+
   @override
   Widget build(BuildContext context) {
     const iconSize = 16.0;
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final visual = _visual(scheme);
-    final detail = entry.detail;
+    final detail = entry.detail ?? _limitDetail(context);
+    final usagePage = entry.limit?.url;
     final messageStyle = theme.textTheme.bodySmall?.copyWith(
       color: visual.color,
       fontWeight: FontWeight.w600,
@@ -81,6 +102,16 @@ class AcpStatusEntryView extends StatelessWidget {
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: scheme.onSurfaceVariant,
                       ),
+                    ),
+                  if (usagePage != null)
+                    TextButton(
+                      onPressed: () =>
+                          unawaited(launchAcpLink(usagePage.toString())),
+                      style: TextButton.styleFrom(
+                        padding: EdgeInsets.zero,
+                        minimumSize: const Size(48, 48),
+                      ),
+                      child: const Text('Open usage'),
                     ),
                 ],
               ),

@@ -2334,6 +2334,21 @@ class AgentManagementService {
   // repopulate the cache after a credit has been redeemed.
   final _usageResets = <int, Completer<void>>{};
 
+  // When a credit was last spent, by host and usage reader.
+  final _usageResetAt = <(int, String), DateTime>{};
+
+  /// Whether usage of [tool] on [session]'s host that was reported at
+  /// [reportedAt] predates a reset redeemed here, and so no longer applies.
+  bool usagePredatesReset(
+    SshSession session,
+    AgentLaunchTool tool,
+    DateTime reportedAt,
+  ) {
+    final usageId = agentDescriptorFor(tool).identity.usageId;
+    final resetAt = _usageResetAt[(session.hostId, usageId)];
+    return resetAt != null && !reportedAt.isAfter(resetAt);
+  }
+
   /// Redeems the confirmed credit only on the connection and executable
   /// which produced the offer. The host independently checks the credit again.
   Future<AgentResetOutcome> consumeUsageReset(
@@ -2419,6 +2434,7 @@ class AgentManagementService {
       if (cached != null && identical(cached.session, session)) {
         cached.values.remove(usageId);
       }
+      _usageResetAt[(session.hostId, usageId)] = _now();
       _usageResets.remove(id);
       done.complete();
     }

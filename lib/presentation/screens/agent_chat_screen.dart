@@ -114,6 +114,7 @@ import '../widgets/acp_new_session_sheet.dart';
 import '../widgets/acp_ongoing_activity_bar.dart';
 import '../widgets/acp_permission_surface.dart';
 import '../widgets/acp_prompt_suggestions_bar.dart';
+import '../widgets/acp_quota_sheet.dart';
 import '../widgets/acp_rename_session_dialog.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
@@ -4935,6 +4936,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Widget _buildOverflowMenu(AcpSessionState session) {
     final sessionCaps = session.capabilities.session;
     final account = acpSignedInSummary(session.authStatus);
+    // An agent that knows no limits for this account reports no pools.
+    final quota = (session.quota?.pools.isNotEmpty ?? false)
+        ? session.quota
+        : null;
     final canRefreshAuth =
         session.isLive &&
         (session.capabilities.auth.status || _sessionNeedsSignIn(session));
@@ -5066,7 +5071,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               ),
             ),
           ],
-          if (account != null || canRefreshAuth || canSignOut)
+          if (account != null || quota != null || canRefreshAuth || canSignOut)
             const PopupMenuDivider(),
           if (account != null)
             PopupMenuItem(
@@ -5085,6 +5090,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
+              ),
+            ),
+          if (quota != null)
+            const PopupMenuItem(
+              value: _ChatAction.usageLimits,
+              child: ListTile(
+                leading: Icon(Icons.data_usage_rounded),
+                title: Text('Usage limits'),
               ),
             ),
           if (canRefreshAuth)
@@ -5279,6 +5292,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             onSignOut: session.isLive && session.capabilities.auth.logout
                 ? () => unawaited(_signOut(session))
                 : null,
+          );
+        case _ChatAction.usageLimits:
+          await showAcpQuotaSheet(
+            context,
+            sessionKey: _key,
+            providerLabel: session.providerLabel,
           );
         case _ChatAction.modelProviders:
           await showAcpModelProvidersSheet(
@@ -7635,5 +7654,6 @@ enum _ChatAction {
   workingTreeChanges,
   tasks,
   account,
+  usageLimits,
   modelProviders,
 }

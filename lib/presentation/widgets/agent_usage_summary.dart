@@ -249,7 +249,7 @@ class AgentUsageSummary extends StatelessWidget {
                             window.restricted != null ||
                             window.resetsAt != null))
                       Text(
-                        _resetLabel(context, window.resetsAt, clock),
+                        agentUsageResetLabel(context, window.resetsAt, clock),
                         style: style,
                       ),
                     if (expanded && window.used != null && window.limit != null)
@@ -324,8 +324,15 @@ String _statusLabel(AgentUsageStatus? status) => switch (status) {
   _ => 'Usage unavailable · re-check to retry',
 };
 
-String _amount(double value, String? unit) =>
-    unit == 'USD' ? '\$${value.toStringAsFixed(2)}' : _number(value);
+final _currencyCode = RegExp(r'^[A-Z]{3}$');
+
+String _amount(double value, String? unit) => switch (unit) {
+  null => _number(value),
+  'USD' => '\$${value.toStringAsFixed(2)}',
+  // A currency code stands before the amount, any other unit after it.
+  _ when _currencyCode.hasMatch(unit) => '$unit ${value.toStringAsFixed(2)}',
+  _ => '${_number(value)} $unit',
+};
 
 String _number(double value) => value == value.roundToDouble()
     ? value.toInt().toString()
@@ -337,7 +344,12 @@ String _age(Duration age) => age.inMinutes < 1
     ? '${age.inMinutes} min ago'
     : '${age.inHours} hr ago';
 
-String _resetLabel(BuildContext context, DateTime? reset, DateTime now) {
+/// When an allowance resets, such as "Resets Dec 24, 2026, 9:00 AM".
+String agentUsageResetLabel(
+  BuildContext context,
+  DateTime? reset,
+  DateTime now,
+) {
   if (reset == null) return 'Reset time not reported';
   if (!reset.isAfter(now)) return 'Reset time passed · re-check usage';
   final local = reset.toLocal();

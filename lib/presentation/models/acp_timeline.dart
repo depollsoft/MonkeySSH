@@ -14,6 +14,7 @@ import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../domain/models/acp_elicitation_questions.dart';
+import '../../domain/models/acp_quota.dart';
 import '../../domain/models/mcp_ui.dart';
 
 /// Streaming lifecycle of a piece of assistant content.
@@ -471,6 +472,7 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     this.body,
     this.severity = AcpStatusSeverity.info,
     this.detail,
+    this.limit,
     this.stop = AcpSubagentStop.unavailable,
   });
 
@@ -498,6 +500,9 @@ final class AcpStatusEntry extends AcpTimelineEntry {
   /// Optional secondary detail line.
   final String? detail;
 
+  /// The usage limit this error is about, when the agent reported one.
+  final AcpReachedLimit? limit;
+
   @override
   List<Object?> get props => [
     id,
@@ -505,6 +510,7 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     message,
     severity,
     detail,
+    limit,
     groupId,
     subagentStatus,
     subagentDescription,

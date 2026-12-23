@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_quota.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
@@ -34,7 +35,19 @@ MonetizationState access(bool pro) => MonetizationState(
 class Session extends Fake implements SshSession {
   @override
   int get connectionId => 7;
+  @override
+  int get hostId => 1;
 }
+
+/// What a chat's agent reports about its limits.
+class ChatQuota extends Notifier<AcpQuotaSnapshot?> {
+  @override
+  AcpQuotaSnapshot? build() => null;
+  // ignore: use_setters_to_change_properties
+  void report(AcpQuotaSnapshot? quota) => state = quota;
+}
+
+final chatQuota = NotifierProvider<ChatQuota, AcpQuotaSnapshot?>(ChatQuota.new);
 
 class Connections extends ActiveSessionsNotifier {
   @override
@@ -78,6 +91,13 @@ class DelayedPreference extends Preference {
 
 class Reader extends Fake implements AgentManagementService {
   int calls = 0;
+  DateTime? resetAt;
+  @override
+  bool usagePredatesReset(
+    SshSession session,
+    AgentLaunchTool tool,
+    DateTime reportedAt,
+  ) => resetAt != null && !reportedAt.isAfter(resetAt!);
   int? resetCredits;
   final requestedTools = <AgentLaunchTool>[];
   DateTime now = DateTime.utc(2026, 9, 8);
@@ -363,6 +383,7 @@ void registerWidgetAgentUsageRingsTests() {
             showUsageRingsNotifierProvider.overrideWith(() => preference),
             activeSessionsProvider.overrideWith(Connections.new),
             agentUsageRingsClockProvider.overrideWithValue(() => reader.now),
+            chatQuotaProvider.overrideWith((ref, _) => ref.watch(chatQuota)),
           ],
           child: MaterialApp(
             home: Scaffold(
@@ -409,6 +430,135 @@ void registerWidgetAgentUsageRingsTests() {
       await tester.pump(const Duration(minutes: 5));
       await tester.pumpAndSettle();
       expect(find.text('Review'), findsNothing);
+    });
+
+    group('with a chat that reports its limits', () {
+      AcpQuotaSnapshot report(
+        DateTime at, {
+        required double weekly,
+        double? fiveHours,
+      }) => AcpQuotaSnapshot(
+        receivedAt: at,
+        pools: [
+          AcpQuotaPool(
+            id: 'plan',
+            meters: [
+              if (fiveHours != null)
+                AcpQuotaMeter(
+                  id: 'five_hour',
+                  window: 'PT5H',
+                  usedPercent: fiveHours,
+                ),
+              AcpQuotaMeter(
+                id: 'seven_day',
+                window: 'P7D',
+                usedPercent: weekly,
+              ),
+            ],
+          ),
+        ],
+      );
+      AgentUsageRings shown(WidgetTester tester) =>
+          tester.widget<SplitUsageRing>(find.byType(SplitUsageRing)).rings;
+
+      testWidgets('rings follow it and ask the host less', (tester) async {
+        final reader = Reader();
+        final container = await pumpIcon(
+          tester,
+          reader,
+          Billing(true),
+          Preference(true),
+        );
+        expect(reader.calls, 1);
+        expect((shown(tester).shortTerm, shown(tester).weekly), (58, 82));
+
+        final chat = container.read(chatQuota.notifier);
+        for (var turn = 1; turn <= 3; turn++) {
+          reader.now = reader.now.add(const Duration(minutes: 6));
+          await tester.pump(const Duration(minutes: 6));
+          chat.report(
+            report(reader.now, fiveHours: 50.0 + turn, weekly: 20.0 + turn),
+          );
+          await tester.pumpAndSettle();
+          expect(shown(tester).shortTerm, 50 - turn);
+          expect(shown(tester).weekly, 80 - turn);
+        }
+        expect(reader.calls, 1);
+
+        // Once it stops reporting, the host is asked again.
+        reader.now = reader.now.add(const Duration(minutes: 10));
+        await tester.pump(const Duration(minutes: 10));
+        await tester.pumpAndSettle();
+        expect(reader.calls, 2);
+        expect(shown(tester).shortTerm, 58);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('a report beats a host read that was already under way', (
+        tester,
+      ) async {
+        final reader = Reader();
+        final slow = reader.pending = Completer<AgentUsage?>();
+        final container = await pumpIcon(
+          tester,
+          reader,
+          Billing(true),
+          Preference(true),
+        );
+        expect(find.byType(SplitUsageRing), findsNothing);
+        container
+            .read(chatQuota.notifier)
+            .report(report(reader.now, fiveHours: 90, weekly: 30));
+        await tester.pumpAndSettle();
+        expect(shown(tester).shortTerm, 10);
+        slow.complete(
+          AgentUsage(
+            status: AgentUsageStatus.available,
+            checkedAt: reader.now,
+            windows: const [AgentUsageWindow(label: '5 hours', usedPercent: 1)],
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(shown(tester).shortTerm, 10);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('a report that lacks a window or predates a reset is not '
+          'used', (tester) async {
+        final reader = Reader();
+        final container = await pumpIcon(
+          tester,
+          reader,
+          Billing(true),
+          Preference(true),
+        );
+        final chat = container.read(chatQuota.notifier)
+          ..report(report(reader.now, weekly: 99));
+        await tester.pumpAndSettle();
+        expect((shown(tester).shortTerm, shown(tester).weekly), (58, 82));
+
+        reader.resetAt = reader.now.add(const Duration(seconds: 1));
+        chat.report(report(reader.now, fiveHours: 99, weekly: 99));
+        await tester.pumpAndSettle();
+        expect((shown(tester).shortTerm, shown(tester).weekly), (58, 82));
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('shows nothing without Pro', (tester) async {
+        final reader = Reader();
+        final container = await pumpIcon(
+          tester,
+          reader,
+          Billing(false),
+          Preference(true),
+        );
+        container
+            .read(chatQuota.notifier)
+            .report(report(reader.now, fiveHours: 90, weekly: 30));
+        await tester.pumpAndSettle();
+        expect(find.byType(SplitUsageRing), findsNothing);
+        expect(reader.calls, 0);
+      });
     });
 
     testWidgets('Pi rings follow provider changes and hide while unknown', (

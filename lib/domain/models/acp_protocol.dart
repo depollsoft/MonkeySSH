@@ -567,6 +567,7 @@ final class AcpAgentCapabilities implements AcpExtensible {
     this.session = const AcpSessionCapabilities(),
     this.auth = const AcpAuthCapabilities(),
     this.providers = false,
+    this.quota = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -592,6 +593,7 @@ final class AcpAgentCapabilities implements AcpExtensible {
           ? const AcpAuthCapabilities()
           : AcpAuthCapabilities.fromJson(auth),
       providers: _supportsCapability(json, 'providers'),
+      quota: _supportsCapability(json, 'quota'),
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
         'loadSession',
@@ -600,6 +602,7 @@ final class AcpAgentCapabilities implements AcpExtensible {
         'sessionCapabilities',
         'auth',
         'providers',
+        'quota',
       ]),
     );
   }
@@ -640,11 +643,13 @@ final class AcpAgentCapabilities implements AcpExtensible {
           : AcpSessionCapabilities.fromV2Json(session),
       auth: parsedAuth,
       providers: _supportsCapability(json, 'providers'),
+      quota: _supportsCapability(json, 'quota'),
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
         'session',
         'auth',
         'providers',
+        'quota',
       ]),
     );
   }
@@ -666,6 +671,9 @@ final class AcpAgentCapabilities implements AcpExtensible {
 
   /// Whether the unstable `providers/*` methods are supported.
   final bool providers;
+
+  /// Whether the unstable `quota/status` method is supported.
+  final bool quota;
 
   @override
   final AcpJsonMap meta;

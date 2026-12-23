@@ -5595,6 +5595,53 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      test('ACP v2 says which usage limit ended a turn', () async {
+        final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        final started = await local.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/workspace/app',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        void stop(String resetsAt) => server.pushV2State(
+          key.acpSessionId,
+          'idle',
+          stopReason: 'error',
+          error: {
+            'code': -32003,
+            'message': 'Quota exceeded',
+            'data': {'poolId': 'plan', 'resetsAt': resetsAt},
+          },
+        );
+        AcpSessionError? error() => local.state.byKeyValue(key.value)!.error;
+
+        final prompt = expectLater(
+          local.prompt(key, const [AcpTextContent('Hi')]),
+          throwsA(anything),
+        );
+        await _pump();
+        server
+          ..ackNextV2Prompt(messageId: 'srv-1')
+          ..pushV2State(key.acpSessionId, 'running');
+        await _pump();
+        stop('2026-12-22T18:00:00Z');
+        await prompt;
+        await _pump();
+        expect(error()!.message, 'Usage limit reached.');
+        expect(error()!.limit!.resetsAt, DateTime.utc(2026, 12, 22, 18));
+
+        // A turn nobody here is waiting for, such as one that continued after
+        // background work.
+        server.pushV2State(key.acpSessionId, 'running');
+        await _pump();
+        stop('2026-12-23T18:00:00Z');
+        await _pump();
+        expect(error()!.limit!.resetsAt, DateTime.utc(2026, 12, 23, 18));
+      });
+
       test('ACP v2 agents without _meta.steering steer via concurrent session/prompt', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
         final local = buildManagerWith(

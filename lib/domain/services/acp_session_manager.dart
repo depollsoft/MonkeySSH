@@ -24,6 +24,7 @@ import '../models/acp_peer.dart';
 import '../models/acp_permission_policy.dart';
 import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
+import '../models/acp_quota.dart';
 import '../models/acp_recent_session.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_session_state.dart';
@@ -53,6 +54,7 @@ import 'acp_mcp_over_acp_bridge.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_model_provider_store.dart';
 import 'acp_provider_service.dart';
+import 'acp_quota_tracker.dart';
 import 'acp_recent_sessions_service.dart';
 import 'acp_session_page_cache.dart';
 import 'acp_telemetry.dart';
@@ -2861,6 +2863,11 @@ class AcpSessionManager {
       waitForChange: waitForChange ?? _authStatusRefreshWait,
     );
   }
+
+  /// Asks [key]'s live agent for its account's usage limits through unstable
+  /// `quota/status`, which updates [AcpSessionState.quota]. Never throws.
+  Future<void> refreshQuota(AcpSessionKey key) =>
+      _controllerFor(key)?.refreshQuota() ?? Future.value();
 
   /// Retitles [key]'s session through unstable `session/set_title`, when the
   /// agent advertises `sessionCapabilities.title`.
@@ -6203,6 +6210,12 @@ class _BridgeAttachment {
          session.client,
          transportStates: session.transportStates,
          diagnostics: diagnostics,
+       ),
+       quota = AcpQuotaTracker(
+         session.client,
+         transportStates: session.transportStates,
+         diagnostics: diagnostics,
+         clock: clock,
        ) {
     _backgroundWork = AcpBackgroundWorkTracker(
       clock: clock,
@@ -6233,6 +6246,9 @@ class _BridgeAttachment {
 
   /// The connection's sign-in state, shared by every session on it.
   final AcpAuthStatusTracker authStatus;
+
+  /// The usage limits of the connection's account, shared the same way.
+  final AcpQuotaTracker quota;
 
   late final AcpBackgroundWorkTracker _backgroundWork;
   final _backgroundWorkChanges = StreamController<void>.broadcast(sync: true);
@@ -6495,6 +6511,7 @@ class _BridgeAttachment {
     _backgroundWork.dispose();
     await _backgroundWorkChanges.close();
     await authStatus.close();
+    await quota.close();
     await _session.close();
   }
 
@@ -8017,6 +8034,7 @@ class _SessionController {
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
   StreamSubscription<AcpAuthStatus>? _authStatusSub;
+  StreamSubscription<AcpQuotaSnapshot?>? _quotaSub;
   int? _authRequiredQuerySequence;
   int? _authRequiredUpdateCount;
   final LinkedHashMap<String, McpUiModelContext> _mcpUiModelContexts =
@@ -9851,6 +9869,7 @@ class _SessionController {
         fields: {'durationMs': elapsed.elapsedMilliseconds},
       );
       unawaited(attachment.authStatus.refresh());
+      unawaited(attachment.quota.refresh());
       return null;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -10006,6 +10025,7 @@ class _SessionController {
       await attachment.client.logout();
       _diagnostics.info('acp.session', 'logout_complete');
       unawaited(attachment.authStatus.refresh());
+      unawaited(attachment.quota.refresh());
       return null;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -10227,6 +10247,24 @@ class _SessionController {
       );
     }
     return null;
+  }
+
+  /// Asks the agent for its account's usage limits, when it can tell.
+  Future<void> refreshQuota() async {
+    if (_disposed || !_holdsAttachment || isHeldElsewhere) return;
+    await attachment.quota.refresh();
+  }
+
+  /// Follows the attachment's usage limits, starting from what it knows.
+  void _subscribeQuota() {
+    unawaited(_quotaSub?.cancel());
+    void apply(AcpQuotaSnapshot? quota) {
+      if (_disposed || quota == _state.quota) return;
+      _update((s) => s.copyWith(quota: quota, clearQuota: quota == null));
+    }
+
+    _quotaSub = attachment.quota.changes.listen(apply);
+    apply(attachment.quota.current);
   }
 
   /// Follows the attachment's sign-in state, starting from what it knows.
@@ -11042,6 +11080,7 @@ class _SessionController {
     _transportSub = attachment.transportStates.listen(_onTransportState);
     _transportErrorSub = attachment.transportErrors.listen(_onTransportError);
     _subscribeAuthStatus();
+    _subscribeQuota();
     if (attachment.isTransportConnected) {
       _queueTransportConnected = true;
       _hadTransportConnect = true;
@@ -16333,6 +16372,8 @@ class _SessionController {
     await _transportErrorSub?.cancel();
     await _authStatusSub?.cancel();
     _authStatusSub = null;
+    await _quotaSub?.cancel();
+    _quotaSub = null;
     _updatesSub = null;
     _extensionNotificationsSub = null;
     _mcpUiToolEventsSub = null;
@@ -16429,7 +16470,11 @@ class _SessionController {
       // All readiness transitions resume held input, including app-restart
       // loads, authentication, and automatic SSH recovery. Defer until the
       // caller finishes binding subscriptions and publishing the session.
-      scheduleMicrotask(() => unawaited(_drainPromptQueue()));
+      scheduleMicrotask(() {
+        unawaited(_drainPromptQueue());
+        // Not sooner: an agent may read its limits through a session.
+        unawaited(refreshQuota());
+      });
     }
   }
 
@@ -16439,7 +16484,8 @@ class _SessionController {
         error is! AcpRemoteException) {
       return mapped;
     }
-    final limit = classifyAcpUsageLimit(error.message, error.data);
+    final limit =
+        classifyAcpUsageLimit(error.message, error.data) ?? mapped.limit?.kind;
     if (limit == null) return mapped;
     // Capture the failed turn before a pre-admission rejection restores
     // the prior transcript model. Do not offer for a different selection.
@@ -16463,6 +16509,16 @@ class _SessionController {
       message: mapped.message,
       retryable: mapped.retryable,
       resetTarget: target,
+      limit: mapped.limit,
+    );
+  }
+
+  AcpSessionError _mapQuotaExceeded(AcpRemoteException error) {
+    final reached = AcpReachedLimit.fromErrorData(error.data, _state.quota);
+    return AcpSessionError(
+      kind: AcpSessionErrorKind.protocol,
+      message: _quotaExceededMessage(error, reached),
+      limit: reached,
     );
   }
 
@@ -16503,6 +16559,9 @@ class _SessionController {
       message: 'Rate limit reached. Please wait a moment and try again.',
       retryable: true,
     ),
+    final AcpRemoteException remote
+        when remote.code == acpQuotaExceededErrorCode =>
+      _mapQuotaExceeded(remote),
     final AcpRemoteException remote => AcpSessionError(
       kind: AcpSessionErrorKind.protocol,
       message: _safeAcpRemoteError(remote),
@@ -16620,6 +16679,29 @@ String? _acpRemoteErrorDetail(Object? data) {
   if (raw == null) return null;
   final compact = _compactAcpErrorText(raw);
   return compact.isEmpty ? null : compact;
+}
+
+/// The agent's own words for a [reached] usage limit, which a code in front
+/// would not explain any better.
+String _quotaExceededMessage(
+  AcpRemoteException error,
+  AcpReachedLimit reached,
+) {
+  final message = _compactAcpErrorText(error.message);
+  final words = message.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+  if (words.isEmpty ||
+      words == 'quota exceeded' ||
+      _genericJsonRpcErrorMessages.contains(words)) {
+    final label = reached.label;
+    if (label == null) return 'Usage limit reached.';
+    return label.toLowerCase().contains('limit')
+        ? '$label reached.'
+        : '$label: limit reached.';
+  }
+  const maxChars = 240;
+  return message.length <= maxChars
+      ? message
+      : '${message.substring(0, maxChars - 1)}…';
 }
 
 String _safeAcpRemoteError(AcpRemoteException error) {

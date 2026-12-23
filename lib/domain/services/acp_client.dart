@@ -68,6 +68,9 @@ final class AcpClient {
   final _authStatusUpdates = StreamController<AcpAuthStatus>.broadcast(
     sync: true,
   );
+  final _quotaStatusUpdates = StreamController<AcpJsonMap>.broadcast(
+    sync: true,
+  );
   final _hostPrompts = StreamController<AcpHostPrompt>.broadcast(sync: true);
   final _peerPrompts = StreamController<AcpPeerPrompt>.broadcast(sync: true);
   final _peerPromptWithdrawals =
@@ -177,6 +180,12 @@ final class AcpClient {
   /// Snapshots a MonkeyMux bridge replays on attach are dropped: they predate
   /// the attach, so query [authStatus] after attaching instead.
   Stream<AcpAuthStatus> get authStatusUpdates => _authStatusUpdates.stream;
+
+  /// Unsolicited live `quota/status_update` snapshots (unstable), as sent.
+  ///
+  /// As for [authStatusUpdates], what a bridge replays on attach is dropped:
+  /// ask with [quotaStatus] instead.
+  Stream<AcpJsonMap> get quotaStatusUpdates => _quotaStatusUpdates.stream;
 
   /// Proxied MCP UI tool lifecycle notifications (`monkeyssh/mcp_ui/tool_event`).
   Stream<McpUiToolEvent> get mcpUiToolEvents => _mcpUiToolEvents.stream;
@@ -414,6 +423,22 @@ final class AcpClient {
       timeout: timeout,
     );
     return AcpAuthStatus.fromJson(_requireObject(result));
+  }
+
+  /// Reads the account's usage limits as the agent knows them (unstable
+  /// `quota/status`, advertised as `quota`). Needs no session.
+  Future<AcpJsonMap> quotaStatus({Duration? timeout}) async {
+    _requireCapability(
+      'quota/status',
+      _initialization?.agentCapabilities.quota ?? false,
+    );
+    return _requireObject(
+      await connection.request(
+        'quota/status',
+        params: const <String, Object?>{},
+        timeout: timeout,
+      ),
+    );
   }
 
   /// Lists configurable LLM providers (unstable `providers/list`).
@@ -1183,6 +1208,7 @@ final class AcpClient {
     await _backgroundWorkSnapshots.close();
     await _sessionSetups.close();
     await _authStatusUpdates.close();
+    await _quotaStatusUpdates.close();
     await _extensionNotifications.close();
   }
 
@@ -1228,6 +1254,11 @@ final class AcpClient {
         if (params != null && params['state'] is String) {
           _authStatusUpdates.add(AcpAuthStatus.fromJson(params));
         }
+        return;
+      case 'quota/status_update':
+        if (notification.isReplay) return;
+        final params = AcpJson.object(notification.params);
+        if (params != null) _quotaStatusUpdates.add(params);
         return;
       case kMcpUiToolEventMethod:
         final params = AcpJson.object(notification.params);

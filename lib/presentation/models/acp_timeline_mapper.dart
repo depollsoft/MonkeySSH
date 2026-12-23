@@ -4098,6 +4098,7 @@ AcpStatusEntry? _mapFatalStatus(d.AcpSessionState state) {
     return AcpStatusEntry(
       id: 'status-error',
       message: error.message,
+      limit: error.limit,
       severity: _severityForError(error.kind),
     );
   }
