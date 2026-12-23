@@ -52,11 +52,16 @@ class AcpAgentConfigStore {
     required String configId,
     required Object value,
     List<String>? optionOrder,
+    bool? isPermissionOption,
   }) => _updateProvider(
     hostId,
     providerId,
-    (current) =>
-        current.withConfigOption(configId, value, optionOrder: optionOrder),
+    (current) => current.withConfigOption(
+      configId,
+      value,
+      optionOrder: optionOrder,
+      isPermissionOption: isPermissionOption,
+    ),
   );
 
   /// Records multiple generic config option choices for [providerId] on
@@ -66,12 +71,19 @@ class AcpAgentConfigStore {
     String providerId,
     Map<String, Object> values, {
     List<String>? optionOrder,
+    Set<String>? permissionOptionIds,
+    Set<String>? nonPermissionOptionIds,
   }) {
     if (values.isEmpty) return Future<void>.value();
     return _updateProvider(
       hostId,
       providerId,
-      (current) => current.withConfigOptions(values, optionOrder: optionOrder),
+      (current) => current.withConfigOptions(
+        values,
+        optionOrder: optionOrder,
+        permissionOptionIds: permissionOptionIds,
+        nonPermissionOptionIds: nonPermissionOptionIds,
+      ),
     );
   }
 
@@ -104,26 +116,29 @@ class AcpAgentConfigStore {
 
   /// Copies every remembered agent configuration from [sourceHostId] to
   /// [targetHostId].
-  Future<void> copyHost(int sourceHostId, int targetHostId) =>
-      _mutations.run(() async {
-        if (sourceHostId == targetHostId) return;
-        await _settings.updateJson(SettingKeys.acpAgentConfig, (current) {
-          if (current == null) return null;
-          final source = current[sourceHostId.toString()];
-          if (source is! Map) return current;
-          final copied = <String, dynamic>{};
-          for (final entry in source.entries) {
-            final providerId = entry.key;
-            if (providerId is! String || providerId.trim().isEmpty) continue;
-            final prefs = AcpAgentConfigPreferences.fromJson(entry.value);
-            if (!prefs.isEmpty) {
-              copied[providerId] = prefs.toJson();
-            }
-          }
-          if (copied.isEmpty) return current;
-          return <String, dynamic>{...current, targetHostId.toString(): copied};
-        });
-      });
+  ///
+  /// Calls [SettingsService.updateJson] directly without waiting on the store's
+  /// mutation queue so callers running inside an open database transaction
+  /// (such as host duplication) cannot deadlock with an in-flight save.
+  Future<void> copyHost(int sourceHostId, int targetHostId) async {
+    if (sourceHostId == targetHostId) return;
+    await _settings.updateJson(SettingKeys.acpAgentConfig, (current) {
+      if (current == null) return null;
+      final source = current[sourceHostId.toString()];
+      if (source is! Map) return current;
+      final copied = <String, dynamic>{};
+      for (final entry in source.entries) {
+        final providerId = entry.key;
+        if (providerId is! String || providerId.trim().isEmpty) continue;
+        final prefs = AcpAgentConfigPreferences.fromJson(entry.value);
+        if (!prefs.isEmpty) {
+          copied[providerId] = prefs.toJson();
+        }
+      }
+      if (copied.isEmpty) return current;
+      return <String, dynamic>{...current, targetHostId.toString(): copied};
+    });
+  }
 
   /// Deletes all remembered agent configurations for [hostId].
   Future<void> deleteForHost(int hostId) => _mutations.run(

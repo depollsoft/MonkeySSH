@@ -1053,22 +1053,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         onSessionPublished: onSessionPublished,
       );
     }
-    final optionsController = _sessionOptions[(hostId, providerId)];
-    final userPicks = optionsController?.userPicks;
-    if (userPicks != null && userPicks.isNotEmpty) {
-      try {
-        await ref
-            .read(acpAgentConfigStoreProvider)
-            .saveConfigOptions(
-              hostId,
-              providerId,
-              userPicks,
-              optionOrder: optionsController!.listedOptionOrder,
-            );
-      } on Object {
-        // Best-effort persistence never blocks launching a new session.
-      }
-    }
     return manager.startNewSession(
       stillWanted: _stillWanted,
       hostId: hostId,

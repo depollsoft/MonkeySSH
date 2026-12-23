@@ -26,11 +26,17 @@ final class AcpAgentConfigPreferences {
   /// Creates remembered agent configuration preferences.
   AcpAgentConfigPreferences({
     Map<String, Object> configOptions = const <String, Object>{},
+    List<String>? configOptionOrder,
+    Set<String> permissionOptionIds = const <String>{},
     String? legacyModelId,
     String? legacyModeId,
     this.permissionPolicy,
-  }) : configOptions = Map<String, Object>.unmodifiable(
-         _sanitizeConfigOptions(configOptions),
+  }) : _orderedOptions = _buildOrderedOptions(
+         configOptions,
+         explicitOrder: configOptionOrder,
+       ),
+       permissionOptionIds = Set<String>.unmodifiable(
+         _sanitizePermissionOptionIds(permissionOptionIds, configOptions),
        ),
        legacyModelId = _isValidIdentifier(legacyModelId) ? legacyModelId : null,
        legacyModeId = _isValidIdentifier(legacyModeId) ? legacyModeId : null;
@@ -52,6 +58,23 @@ final class AcpAgentConfigPreferences {
         }
       }
     }
+    List<String>? optionOrder;
+    final rawOrder = json['configOptionOrder'];
+    if (rawOrder is List) {
+      optionOrder = <String>[
+        for (final item in rawOrder)
+          if (_isValidIdentifier(item)) item as String,
+      ];
+    }
+    final permissionIds = <String>{};
+    final rawPermissionIds = json['permissionOptionIds'];
+    if (rawPermissionIds is List) {
+      for (final item in rawPermissionIds) {
+        if (_isValidIdentifier(item)) {
+          permissionIds.add(item as String);
+        }
+      }
+    }
     final rawModel = json['legacyModelId'];
     final rawMode = json['legacyModeId'];
     final rawPolicy = json['permissionPolicy'];
@@ -66,6 +89,8 @@ final class AcpAgentConfigPreferences {
     }
     return AcpAgentConfigPreferences(
       configOptions: options,
+      configOptionOrder: optionOrder,
+      permissionOptionIds: permissionIds,
       legacyModelId: _isValidIdentifier(rawModel) ? rawModel as String : null,
       legacyModeId: _isValidIdentifier(rawMode) ? rawMode as String : null,
       permissionPolicy: policy,
@@ -75,8 +100,21 @@ final class AcpAgentConfigPreferences {
   /// An empty preferences record with no saved choices.
   static final empty = AcpAgentConfigPreferences();
 
-  /// Remembered generic config option values keyed by `configId`.
-  final Map<String, Object> configOptions;
+  final Map<String, Object> _orderedOptions;
+
+  /// Remembered generic config option values keyed by `configId`, in saved
+  /// application order.
+  Map<String, Object> get configOptions => _orderedOptions;
+
+  /// Explicit order of keys in [configOptions], serialized as a JSON array so
+  /// key-sorting transforms (such as migration export/import) preserve order
+  /// even for model selectors whose id is not literally `model`.
+  List<String> get configOptionOrder =>
+      List<String>.unmodifiable(_orderedOptions.keys);
+
+  /// Subset of [configOptions] ids known from agent metadata to represent
+  /// permission/approval settings (such as `category: "permissions"`).
+  final Set<String> permissionOptionIds;
 
   /// Remembered legacy model id for `session/set_model`.
   final String? legacyModelId;
@@ -102,23 +140,39 @@ final class AcpAgentConfigPreferences {
     String configId,
     Object value, {
     List<String>? optionOrder,
-  }) => withConfigOptions(<String, Object>{
-    configId: value,
-  }, optionOrder: optionOrder);
+    bool? isPermissionOption,
+  }) => withConfigOptions(
+    <String, Object>{configId: value},
+    optionOrder: optionOrder,
+    permissionOptionIds: isPermissionOption == true ? {configId} : null,
+    nonPermissionOptionIds: isPermissionOption == false ? {configId} : null,
+  );
 
   /// Returns a copy with all valid entries in [updates] merged in.
   AcpAgentConfigPreferences withConfigOptions(
     Map<String, Object> updates, {
     List<String>? optionOrder,
+    Set<String>? permissionOptionIds,
+    Set<String>? nonPermissionOptionIds,
   }) {
     final merged = <String, Object>{...configOptions};
     for (final MapEntry(:key, :value) in updates.entries) {
       if (!_isValidIdentifier(key) || !_isValidConfigValue(value)) continue;
       merged[key] = value;
     }
-    final ordered = _reorderConfigOptions(merged, optionOrder: optionOrder);
+    final ordered = _reorderConfigOptions(
+      merged,
+      optionOrder: optionOrder,
+      previousOrder: configOptionOrder,
+    );
+    final nextPermissionIds = <String>{
+      ...this.permissionOptionIds,
+      ...?permissionOptionIds,
+    }..removeAll(nonPermissionOptionIds ?? const <String>{});
     return AcpAgentConfigPreferences(
       configOptions: ordered,
+      configOptionOrder: ordered.keys.toList(growable: false),
+      permissionOptionIds: nextPermissionIds,
       legacyModelId: legacyModelId,
       legacyModeId: legacyModeId,
       permissionPolicy: permissionPolicy,
@@ -130,6 +184,8 @@ final class AcpAgentConfigPreferences {
     if (!_isValidIdentifier(modelId)) return this;
     return AcpAgentConfigPreferences(
       configOptions: configOptions,
+      configOptionOrder: configOptionOrder,
+      permissionOptionIds: permissionOptionIds,
       legacyModelId: modelId,
       legacyModeId: legacyModeId,
       permissionPolicy: permissionPolicy,
@@ -141,6 +197,8 @@ final class AcpAgentConfigPreferences {
     if (!_isValidIdentifier(modeId)) return this;
     return AcpAgentConfigPreferences(
       configOptions: configOptions,
+      configOptionOrder: configOptionOrder,
+      permissionOptionIds: permissionOptionIds,
       legacyModelId: legacyModelId,
       legacyModeId: modeId,
       permissionPolicy: permissionPolicy,
@@ -151,6 +209,8 @@ final class AcpAgentConfigPreferences {
   AcpAgentConfigPreferences withPermissionPolicy(AcpPermissionPolicy policy) =>
       AcpAgentConfigPreferences(
         configOptions: configOptions,
+        configOptionOrder: configOptionOrder,
+        permissionOptionIds: permissionOptionIds,
         legacyModelId: legacyModelId,
         legacyModeId: legacyModeId,
         permissionPolicy: policy,
@@ -158,8 +218,13 @@ final class AcpAgentConfigPreferences {
 
   /// Encodes this record as JSON.
   Map<String, Object?> toJson() => <String, Object?>{
-    if (configOptions.isNotEmpty)
+    if (configOptions.isNotEmpty) ...<String, Object?>{
       'configOptions': Map<String, Object>.of(configOptions),
+      'configOptionOrder': List<String>.of(configOptionOrder),
+    },
+    if (permissionOptionIds.isNotEmpty)
+      'permissionOptionIds': permissionOptionIds.toList(growable: false)
+        ..sort(),
     if (legacyModelId != null) 'legacyModelId': legacyModelId,
     if (legacyModeId != null) 'legacyModeId': legacyModeId,
     if (permissionPolicy != null) 'permissionPolicy': permissionPolicy!.name,
@@ -172,6 +237,8 @@ final class AcpAgentConfigPreferences {
           legacyModelId == other.legacyModelId &&
           legacyModeId == other.legacyModeId &&
           permissionPolicy == other.permissionPolicy &&
+          setEquals(permissionOptionIds, other.permissionOptionIds) &&
+          listEquals(configOptionOrder, other.configOptionOrder) &&
           mapEquals(configOptions, other.configOptions);
 
   @override
@@ -179,14 +246,17 @@ final class AcpAgentConfigPreferences {
     legacyModelId,
     legacyModeId,
     permissionPolicy,
+    Object.hashAll(configOptionOrder),
+    Object.hashAllUnordered(permissionOptionIds),
     Object.hashAllUnordered(
       configOptions.entries.map((entry) => Object.hash(entry.key, entry.value)),
     ),
   );
 
-  static Map<String, Object> _sanitizeConfigOptions(
-    Map<String, Object> source,
-  ) {
+  static Map<String, Object> _buildOrderedOptions(
+    Map<String, Object> source, {
+    List<String>? explicitOrder,
+  }) {
     final sanitized = <String, Object>{};
     for (final MapEntry(:key, :value) in source.entries) {
       if (sanitized.length >= kAcpAgentConfigMaxOptions) break;
@@ -194,18 +264,42 @@ final class AcpAgentConfigPreferences {
         sanitized[key] = value;
       }
     }
-    return sanitized;
+    if (explicitOrder == null || explicitOrder.isEmpty) {
+      return Map<String, Object>.unmodifiable(sanitized);
+    }
+    final ordered = <String, Object>{};
+    for (final id in explicitOrder) {
+      if (sanitized.containsKey(id)) {
+        ordered[id] = sanitized[id]!;
+      }
+    }
+    for (final MapEntry(:key, :value) in sanitized.entries) {
+      ordered.putIfAbsent(key, () => value);
+    }
+    return Map<String, Object>.unmodifiable(ordered);
   }
+
+  static Set<String> _sanitizePermissionOptionIds(
+    Set<String> ids,
+    Map<String, Object> options,
+  ) => <String>{
+    for (final id in ids)
+      if (_isValidIdentifier(id) && options.containsKey(id)) id,
+  };
 
   static Map<String, Object> _reorderConfigOptions(
     Map<String, Object> entries, {
     List<String>? optionOrder,
+    List<String> previousOrder = const <String>[],
   }) {
-    if (optionOrder == null || optionOrder.isEmpty) {
+    final order = (optionOrder != null && optionOrder.isNotEmpty)
+        ? optionOrder
+        : previousOrder;
+    if (order.isEmpty) {
       return _prioritizeModelOption(entries);
     }
     final ordered = <String, Object>{};
-    for (final id in optionOrder) {
+    for (final id in order) {
       if (entries.containsKey(id)) {
         ordered[id] = entries[id]!;
       }
@@ -213,7 +307,9 @@ final class AcpAgentConfigPreferences {
     for (final MapEntry(:key, :value) in entries.entries) {
       ordered.putIfAbsent(key, () => value);
     }
-    return _prioritizeModelOption(ordered);
+    return (optionOrder != null && optionOrder.isNotEmpty)
+        ? ordered
+        : _prioritizeModelOption(ordered);
   }
 }
 
@@ -242,6 +338,77 @@ bool isAcpPermissionConfigOption(AcpSessionConfigOption option) {
   return isAcpPermissionConfigId('${option.id} ${option.name}');
 }
 
+/// Whether [option] represents a reasoning/thinking effort selector, matching
+/// the quick selector classification.
+bool isAcpEffortConfigOption(AcpSelectConfigOption option) {
+  final category = (option.category ?? '').trim().toLowerCase();
+  if (category == 'thought_level' ||
+      category == 'thought' ||
+      category == 'thinking') {
+    return true;
+  }
+  if (category == 'speed' || category == 'model_config') {
+    return false;
+  }
+  final identity = '${option.id} ${option.name}'.toLowerCase();
+  if (identity.contains('effort') ||
+      identity.contains('reasoning') ||
+      identity.contains('thinking')) {
+    return true;
+  }
+  final values = [
+    for (final value in option.options) value.value,
+    for (final group in option.groups)
+      for (final value in group.options) value.value,
+  ];
+  return values.any(_isEffortStrengthLevel) && values.every(_isEffortLevel);
+}
+
+/// Whether [option] represents a generic non-effort, non-permission mode
+/// selector (such as Plan/Build), matching the quick selector classification.
+bool isAcpGenericModeConfigOption(AcpSelectConfigOption option) {
+  final category = (option.category ?? '').trim().toLowerCase();
+  return category == 'mode' &&
+      !isAcpEffortConfigOption(option) &&
+      !isAcpPermissionConfigOption(option);
+}
+
+/// Whether a legacy [AcpSessionModeState] actually represents reasoning effort
+/// levels rather than workflow modes.
+bool isAcpLegacyModeEffort(AcpSessionModeState state) =>
+    state.availableModes.any(
+      (mode) =>
+          _isEffortStrengthLevel(mode.id) || _isEffortStrengthLevel(mode.name),
+    ) &&
+    state.availableModes.every(
+      (mode) => _isEffortLevel(mode.id) || _isEffortLevel(mode.name),
+    );
+
+bool _isEffortStrengthLevel(String value) => const {
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+}.contains(_normalizedEffortValue(value));
+
+bool _isEffortLevel(String value) => const {
+  'off',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'auto',
+  'default',
+}.contains(_normalizedEffortValue(value));
+
+String _normalizedEffortValue(String value) =>
+    value.trim().toLowerCase().replaceAll(RegExp(r'[\s_-]+'), '');
+
 /// Returns [options] ordered so model options run before dependent options
 /// (such as effort, speed, or model_config), preserving the agent's order
 /// within each group.
@@ -266,21 +433,25 @@ List<AcpSessionConfigOption> orderAcpConfigOptionsForApply(
 /// launch, letting [explicit] win on colliding keys.
 ///
 /// When [skipSavedPermissions] is true (for example when host YOLO mode is
-/// enabled), saved permission-related entries are omitted so they do not
-/// override host YOLO defaults; explicit picks are still honored.
+/// enabled), saved entries flagged in [savedPermissionOptionIds] or matching
+/// [isAcpPermissionConfigId] are omitted so they do not override host YOLO
+/// defaults; explicit picks are still honored.
 ///
 /// When [saved] contributes no entries, [explicit] is returned in its original
-/// order. Otherwise model-id options are placed first so agents apply the model
-/// before reasoning/effort options that depend on it.
+/// order. Otherwise [saved]'s persisted order is preserved (with literal
+/// `model` keys promoted first when no explicit order was recorded).
 Map<String, Object> mergeAcpInitialConfigOptions({
   required Map<String, Object> saved,
   required Map<String, Object> explicit,
+  Set<String> savedPermissionOptionIds = const <String>{},
   bool skipSavedPermissions = false,
 }) {
   final filteredSaved = skipSavedPermissions
       ? <String, Object>{
           for (final MapEntry(:key, :value) in saved.entries)
-            if (!isAcpPermissionConfigId(key)) key: value,
+            if (!savedPermissionOptionIds.contains(key) &&
+                !isAcpPermissionConfigId(key))
+              key: value,
         }
       : saved;
   if (filteredSaved.isEmpty) return explicit;

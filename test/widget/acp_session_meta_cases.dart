@@ -573,18 +573,34 @@ void registerWidgetAcpSessionMetaTests() {
         );
       });
 
-      testWidgets('pre-populates remembered settings and saves explicit '
-          'overrides on start', (tester) async {
+      testWidgets('pre-populates remembered settings and sends explicit '
+          'default resets in launch options', (tester) async {
         final settings = MemorySettingsService();
         final store = AcpAgentConfigStore(settings);
-        await store.saveConfigOption(
+        await store.saveConfigOptions(
           1,
           AcpBuiltinProviderIds.claudeAgent,
-          configId: 'model',
-          value: 'opus',
+          const {'model': 'opus', 'effort': 'max'},
+        );
+        // Default model (Sonnet) only lists Medium/High effort; 'max' belongs
+        // to the remembered model (Opus).
+        final optionsWithModelDependentEffort = AcpSessionOptions(
+          configOptions: [
+            ..._options.configOptions,
+            const AcpSelectConfigOption(
+              id: 'effort',
+              name: 'Effort',
+              category: 'thought_level',
+              currentValue: 'medium',
+              options: [
+                AcpConfigValue(value: 'medium', name: 'Medium'),
+                AcpConfigValue(value: 'high', name: 'High'),
+              ],
+            ),
+          ],
         );
         final manager = FakeAcpSessionManager()
-          ..newSessionOptionsResult = _options
+          ..newSessionOptionsResult = optionsWithModelDependentEffort
           ..startNewSessionResult = AcpSessionLaunchStarted(_claudeKey);
         addTearDown(manager.dispose);
         await _openNewSessionSheet(tester, manager, settings: settings);
@@ -592,14 +608,26 @@ void registerWidgetAcpSessionMetaTests() {
         // Remembered model is shown immediately in the summary.
         expect(find.text(' · Opus'), findsOneWidget);
 
-        // Switching back to the agent default (Sonnet) updates saved config on
-        // start so the old remembered Opus does not win.
         final toggle = find.byKey(
           const ValueKey('acp-new-session-options-toggle'),
         );
         await tester.ensureVisible(toggle);
         await tester.tap(toggle);
         await tester.pumpAndSettle();
+
+        // Remembered model-dependent effort ('max') stays visible instead of
+        // silently displaying the default model's 'Medium', and can be
+        // explicitly overridden back to 'Medium'.
+        expect(find.text('max'), findsOneWidget);
+        final effort = find.widgetWithText(ListTile, 'Effort');
+        await tester.ensureVisible(effort);
+        await tester.tap(effort);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Medium'));
+        await tester.pumpAndSettle();
+
+        // Switching model back to the agent default (Sonnet) includes the
+        // explicit reset in initialConfigOptions so it overrides saved Opus.
         final model = find.widgetWithText(ListTile, 'Model');
         await tester.ensureVisible(model);
         await tester.tap(model);
@@ -612,8 +640,12 @@ void registerWidgetAcpSessionMetaTests() {
         await tester.tap(start);
         await tester.pumpAndSettle();
 
+        final sent = manager.startWorkspaces.single!.initialConfigOptions;
+        expect(sent, {'model': 'sonnet', 'effort': 'medium'});
+        // Sheet does not pre-write storage before AcpSessionManager confirms
+        // the launch on session/new.
         final saved = await store.read(1, AcpBuiltinProviderIds.claudeAgent);
-        expect(saved.configOptions['model'], 'sonnet');
+        expect(saved.configOptions, {'model': 'opus', 'effort': 'max'});
       });
 
       testWidgets('does not pre-fill saved permission options when host YOLO '

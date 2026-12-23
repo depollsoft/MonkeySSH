@@ -8,7 +8,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_agent_config_preferences.dart';
-import '../../domain/models/acp_initial_config_options.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../models/acp_select_choice_groups.dart';
 import 'acp_config_option_controls.dart';
@@ -64,11 +63,23 @@ class AcpNewSessionOptionsController extends ChangeNotifier {
     for (final option in _listed) _withPick(option),
   ];
 
-  /// The explicit picks made in this sheet that differ from the agent's
-  /// defaults, in the agent's order, to send as `configOptions` on
-  /// `session/new`.
-  Map<String, Object> get initialConfigOptions =>
-      acpInitialConfigOptionPicks(_listed, _userPicks);
+  /// The explicit picks made in this sheet that either differ from the agent's
+  /// defaults or override a remembered value, in the agent's order, to send as
+  /// `configOptions` on `session/new`.
+  Map<String, Object> get initialConfigOptions => <String, Object>{
+    for (final option in _listed)
+      if (_userPicks[option.id] case final value?)
+        if (switch (option) {
+          AcpSelectConfigOption(:final currentValue) =>
+            value is String &&
+                (value != currentValue || _savedPicks.containsKey(option.id)),
+          AcpBooleanConfigOption(:final currentValue) =>
+            value is bool &&
+                (value != currentValue || _savedPicks.containsKey(option.id)),
+          AcpUnknownConfigOption() => false,
+        })
+          option.id: value,
+  };
 
   /// Every explicit pick made in this sheet (including values matching the
   /// agent's default, so reverting a remembered option updates storage).
@@ -112,12 +123,32 @@ class AcpNewSessionOptionsController extends ChangeNotifier {
       }
       if (_disposed) return;
       _savedPicks.clear();
+      var savedModelChanged = false;
       for (final option in _listed) {
         if (skipPermissions && isAcpPermissionConfigOption(option)) continue;
+        if (!isAcpModelConfigOption(option)) continue;
+        final value = saved[option.id];
+        if (option is AcpSelectConfigOption &&
+            value is String &&
+            option.offers(value)) {
+          _savedPicks[option.id] = value;
+          if (value != option.currentValue) {
+            savedModelChanged = true;
+          }
+        }
+      }
+      for (final option in _listed) {
+        if (skipPermissions && isAcpPermissionConfigOption(option)) continue;
+        if (isAcpModelConfigOption(option)) continue;
         final value = saved[option.id];
         if (value == null) continue;
         final valid = switch (option) {
-          AcpSelectConfigOption() => value is String && option.offers(value),
+          // A saved choice such as a higher effort level may belong to the
+          // remembered model rather than the default model whose options
+          // `session/options` listed. Keep it visible so the sheet matches
+          // what launch sends and lets the user override it explicitly.
+          AcpSelectConfigOption() =>
+            value is String && (option.offers(value) || savedModelChanged),
           AcpBooleanConfigOption() => value is bool,
           AcpUnknownConfigOption() => false,
         };
