@@ -17566,8 +17566,10 @@ class _SessionController {
     _sessionUpdateCoalesceTimer?.cancel();
     _sessionUpdateCoalesceTimer = null;
     // One pump applies only what was queued when it started. The bridge does
-    // not send the rest again.
-    if (_sessionUpdatePumpFuture == null &&
+    // not send the rest again. Skip repumping when already disposed so
+    // teardown clears queued chunks instead of looping on an unconsumed queue.
+    if (!_disposed &&
+        _sessionUpdatePumpFuture == null &&
         (_pendingSessionUpdates.isNotEmpty ||
             _pendingBridgeSessionSetups.isNotEmpty)) {
       _startSessionUpdatePump();
@@ -17576,7 +17578,8 @@ class _SessionController {
       await _sessionUpdatePumpFuture;
       _sessionUpdateCoalesceTimer?.cancel();
       _sessionUpdateCoalesceTimer = null;
-      if (_sessionUpdatePumpFuture == null &&
+      if (!_disposed &&
+          _sessionUpdatePumpFuture == null &&
           (_pendingSessionUpdates.isNotEmpty ||
               _pendingBridgeSessionSetups.isNotEmpty)) {
         _startSessionUpdatePump();

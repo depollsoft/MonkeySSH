@@ -384,6 +384,51 @@ void main() {
     expect(finalText, endsWith('final-token'));
   });
 
+  test(
+    'disposing with a pending coalesced chunk completes without looping',
+    () async {
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: recents,
+        isProUnlocked: () => true,
+        streamCoalesceInterval: const Duration(milliseconds: 500),
+      );
+      var disposed = false;
+      addTearDown(() async {
+        if (!disposed) {
+          await manager.dispose();
+        }
+      });
+
+      final launch = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/repo',
+      );
+      expect(launch, isA<AcpSessionLaunchStarted>());
+      final key = (launch as AcpSessionLaunchStarted).key;
+      final transport = connector.transports[key.bridgeId]!;
+      final sessionId = key.acpSessionId;
+
+      manager.prompt(key, const [AcpTextContent('hello')]).ignore();
+      await pumpEventQueue();
+      expect(transport.pendingPromptId, isNotNull);
+
+      // Emit a leading chunk to arm the coalescing window, then a second chunk
+      // that stays queued behind the trailing timer when disposal begins.
+      transport.emitAgentChunk(sessionId, 'leading ');
+      await pumpEventQueue();
+      transport.emitAgentChunk(sessionId, 'coalesced-pending');
+      await pumpEventQueue();
+
+      await expectLater(
+        manager.dispose().timeout(const Duration(seconds: 2)),
+        completes,
+      );
+      disposed = true;
+    },
+  );
+
   test('enforces global detached timeline memory budget by trimming oldest viewed detached sessions while preserving metadata', () async {
     var now = DateTime.utc(2026, 12, 23, 12);
     final manager = AcpSessionManager(
