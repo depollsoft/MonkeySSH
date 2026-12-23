@@ -24914,6 +24914,11 @@ void registerTerminalScreenTests({required int partIndex}) {
                 ),
               );
             }
+            expect(promptRailShows(tester), isTrue);
+            // It stays in the bar once the chat has stopped scrolling.
+            await tester.pump(const Duration(seconds: 4));
+            await tester.pump(const Duration(milliseconds: 300));
+            expect(promptRailRests(tester), isTrue);
             expect(promptRail.hitTestable(), findsOneWidget);
 
             for (final tooltip in ['Browse files', 'Hide extra keys']) {
