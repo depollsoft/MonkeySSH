@@ -9799,6 +9799,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     _activatingInitialTmuxWindow = true;
+    final navigationGeneration = _nativeAcpNavigationGeneration;
     try {
       await _switchTmuxWindow(
         session,
@@ -9808,7 +9809,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         forceVisibleTmux: target?.requiresVisibleSession ?? false,
         deferPostSwitchExec: false,
       );
-      if (!mounted) return;
+      // The user can have opened another window before the server replied.
+      if (!mounted || navigationGeneration != _nativeAcpNavigationGeneration) {
+        return;
+      }
       session.hasExplicitTerminalSelection = true;
       if (_activeNativeAcpSessionKey != null) {
         _showTerminalViewport();

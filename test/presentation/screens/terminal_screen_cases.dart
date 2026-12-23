@@ -17927,6 +17927,38 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(session.activeNativeAcpSessionKey, isNull);
           });
 
+          testWidgets('a chat opened while the terminal was being selected', (
+            tester,
+          ) async {
+            setUpLast(const LastViewedTerminal('@0'));
+            windows = [idleShell, chat()];
+            final selected = Completer<void>();
+            when(
+              () => mux.selectWindow(
+                session,
+                'work',
+                any(),
+                windowId: '@0',
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            ).thenAnswer((_) => selected.future);
+            await openPage(tester);
+            verifySelected('@0').called(1);
+            await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+            await _settle(tester);
+            await tester.tap(find.byKey(const ValueKey('monkeymux-window-1')));
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+
+            selected.complete();
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+            expect(find.byType(AgentChatScreen), findsOneWidget);
+            expect(session.hasExplicitTerminalSelection, isFalse);
+          });
+
           testWidgets('the shared terminal without moving other devices', (
             tester,
           ) async {
