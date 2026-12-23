@@ -276,6 +276,7 @@ class AcpInlineImage extends StatefulWidget {
     this.maxBytes = kAcpMaxInlineImageBytes,
     this.defaultDecodeDimension = kAcpDefaultImageDecodeDimension,
     this.showFrame = true,
+    this.placeholder,
   });
 
   /// The image to render.
@@ -301,6 +302,10 @@ class AcpInlineImage extends StatefulWidget {
 
   /// Whether to draw the rounded inline-card border around the image.
   final bool showFrame;
+
+  /// Shown instead of the usual progress and error boxes, for an image too
+  /// small to hold them.
+  final Widget? placeholder;
 
   @override
   State<AcpInlineImage> createState() => _AcpInlineImageState();
@@ -673,6 +678,9 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
   @override
   Widget build(BuildContext context) {
+    if (_state != _ImageState.ready) {
+      if (widget.placeholder case final placeholder?) return placeholder;
+    }
     final scheme = Theme.of(context).colorScheme;
     final child = switch (_state) {
       _ImageState.ready => _buildImage(scheme),

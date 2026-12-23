@@ -674,6 +674,105 @@ void registerAcpSubagentPresentationTests() {
       expect(legacyNode.items.map((i) => i.title), ['grep lib/']);
     });
 
+    test('links a message to its row in the subagent at the other end', () {
+      final builder = AcpTimelineBuilder();
+      void message(
+        String id,
+        Map<String, Object?> fields, {
+        String? scope,
+        String? text = 'Hi',
+      }) => builder.apply(
+        AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'session_message',
+          'messageId': id,
+          ...fields,
+          if (text != null)
+            'content': [
+              {'type': 'text', 'text': text},
+            ],
+        }),
+        childSessionId: scope,
+      );
+      p.AcpLinkedMessage? link(String text, [String? scope]) {
+        final mapped = mapAcpSessionTimeline(_session(builder.snapshot()));
+        final entries = scope == null
+            ? mapped
+            : p
+                  .acpSubagents(mapped)
+                  .singleWhere((agent) => agent.sessionId == scope)
+                  .entries;
+        return entries
+            .whereType<p.AcpStatusEntry>()
+            .singleWhere((entry) => entry.body?.markdown == text)
+            .linkedMessage;
+      }
+
+      for (final (id, parent) in [('coord', null), ('worker', 'coord')]) {
+        builder.apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': id,
+            'title': id == 'coord' ? 'Coordinator' : 'Worker',
+          }),
+          childSessionId: parent,
+        );
+      }
+      const toCoord = {
+        'senderSessionId': 'root',
+        'recipientSessionId': 'coord',
+      };
+      const fromCoord = {
+        'senderSessionId': 'coord',
+        'recipientSessionId': 'root',
+      };
+
+      // The link may name a row that has not arrived.
+      message('out', {...toCoord, 'recipientMessageId': 'in'}, text: 'Task');
+      expect(link('Task'), isNull);
+      message('in', toCoord, scope: 'coord', text: 'Task');
+      expect(link('Task')!.sessionName, 'Coordinator');
+      final coord = p
+          .acpSubagents(mapAcpSessionTimeline(_session(builder.snapshot())))
+          .singleWhere((agent) => agent.sessionId == 'coord');
+      expect(link('Task')!.groupId, coord.launchToolCallId);
+      expect(
+        coord.windowEntries.map((entry) => entry.id),
+        contains(link('Task')!.entryId),
+      );
+
+      // An answer links the other way, once a later update says so. Its copy
+      // in the subagent points at the main chat, which is a Back away.
+      message(
+        'answer',
+        {...fromCoord, 'recipientMessageId': 'answer-in'},
+        scope: 'coord',
+        text: 'Done',
+      );
+      message('answer-in', fromCoord, text: 'Done');
+      expect(link('Done'), isNull);
+      message('answer-in', {'senderMessageId': 'answer'}, text: null);
+      expect(link('Done')!.groupId, coord.launchToolCallId);
+      expect(link('Done', 'coord'), isNull);
+
+      // Between a subagent and its own subagent.
+      const toWorker = {
+        'senderSessionId': 'coord',
+        'recipientSessionId': 'worker',
+      };
+      message('w-in', toWorker, scope: 'worker', text: 'Subtask');
+      message(
+        'w-out',
+        {...toWorker, 'recipientMessageId': 'w-in'},
+        scope: 'coord',
+        text: 'Subtask',
+      );
+      expect(link('Subtask', 'coord')!.sessionName, 'Worker');
+
+      // null takes a link back.
+      message('answer-in', {'senderMessageId': null}, text: null);
+      expect(link('Done'), isNull);
+    });
+
     test('incoming child session_message renders as the first prompt while '
         'keeping outgoing messages and grandchild replies as status entries', () {
       final builder = AcpTimelineBuilder()

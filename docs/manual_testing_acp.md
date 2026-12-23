@@ -147,6 +147,17 @@ go back to before the first message of a chat.
 4. Edit a message, send it, and background the app until it reconnects while
    the agent still works. The removed messages do not come back.
 
+## Usage limits and links between agents
+
+1. Open a Claude Code or Codex chat signed in with a subscription. The chat's
+   menu has **Usage limits**. It lists the same limits as `/usage`, and they
+   change after a turn without reopening the sheet.
+2. With Pro and usage rings on, the ring of that window follows the same
+   figures.
+3. Ask for a subagent. Tap the button beside "Main agent → ...". The subagent's
+   transcript opens at the prompt it got. On its answer the button opens the
+   transcript at that answer.
+
 ## Tool output, resources, and permission details
 
 1. Run `/terminal`. The tool card shows `$ sh -c ...`, the first line, a

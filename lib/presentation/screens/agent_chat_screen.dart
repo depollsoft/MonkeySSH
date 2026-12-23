@@ -2321,6 +2321,29 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   void _openSubagentFromThread(ui.AcpSubagentTranscriptEntry agent) =>
       _openSubagent(agent, focus: _search.focus);
 
+  /// Opens the other end of a message between sessions, at that message.
+  void _openLinkedMessage(ui.AcpLinkedMessage link) {
+    final session = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(_key.value);
+    if (session == null) return;
+    final agent = acpSessionSubagents(
+      session,
+      _timelineMapperCache.map(session),
+    ).where((agent) => agent.launchToolCallId == link.groupId).firstOrNull;
+    if (agent == null) return;
+    _openSubagent(
+      agent,
+      focus: AcpThreadSearchFocus(
+        entryIndex: 0,
+        childKey: link.entryId,
+        entryId: link.entryId,
+        serial: 0,
+      ),
+    );
+  }
+
   void _handleTargetAtTopChanged(bool value) {
     _targetAtTop = value;
     _publishScrollState();
@@ -3717,6 +3740,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                   onCopyCode: _copyCode,
                   onOpenLocation: _openLocation,
                   onOpenSubagent: _openSubagentFromThread,
+                  onOpenLinkedMessage: _openLinkedMessage,
                   initialTargetAtTop: _targetAtTop,
                   onTargetAtTopChanged: _handleTargetAtTopChanged,
                   initialScrollAnchor: _scrollAnchor,
@@ -3938,6 +3962,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                     onStickyPromptTap: pauseFollowing,
                     searchFocus: windowFocus,
                     onOpenSubagent: _openSubagent,
+                    onOpenLinkedMessage: _openLinkedMessage,
                     imageResolver: _resolveChatImage,
                     onTapImage: _openImageViewer,
                     onTapLink: subagentTapLink,

@@ -3689,6 +3689,9 @@ class AcpTimelineBuilder {
         'description',
         'senderSessionId',
         'recipientSessionId',
+        // The same message's row in the other session's transcript.
+        'senderMessageId',
+        'recipientMessageId',
       ]) {
         if (wire.containsKey(key)) fields[key] = wire[key];
       }
