@@ -71,6 +71,7 @@ import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
+import 'package:monkeyssh/domain/services/last_viewed_window_store.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
@@ -17516,7 +17517,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           nativeAcpSessionId: sessionId,
         );
 
-        void setUpWindow() {
+        void setUpWindow({String? bridgeSessionId}) {
           host = _buildHost(
             id: host.id,
             tmuxSessionName: 'work',
@@ -17541,6 +17542,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               MonkeyMuxAcpBridgeMetadata(
                 id: bridgeId,
                 providerId: key.providerId,
+                sessionId: bridgeSessionId,
                 provider: 'Codex',
                 commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
@@ -17565,15 +17567,21 @@ void registerTerminalScreenTests({required int partIndex}) {
               .thenAnswer((_) async {});
         }
 
-        Future<void> open(WidgetTester tester, {bool link = false}) =>
-            pumpScreen(
-              tester,
-              openedFromLink: link,
-              tmuxService: tmux,
-              monkeyMuxService: mux,
-              acpSessionManager: manager,
-              monetizationState: _freeMonetizationState,
-            );
+        Future<void> open(
+          WidgetTester tester, {
+          bool link = false,
+          GoRouter? router,
+        }) => pumpScreen(
+          tester,
+          openedFromLink: link,
+          goRouter: router,
+          tmuxService: tmux,
+          monkeyMuxService: mux,
+          acpSessionManager: manager,
+          monetizationState: _freeMonetizationState,
+          // Nothing is remembered while the app could be locked.
+          overrides: [authStateProvider.overrideWith(_UnlockedAuth.new)],
+        );
 
         void publish(TmuxWindow window) {
           windows = [window];
@@ -17646,6 +17654,401 @@ void registerTerminalScreenTests({required int partIndex}) {
           await _settle(tester);
           expect(manager.reconnects.single.acpSessionId, key.acpSessionId);
           expect(session.activeNativeAcpSessionKey, key);
+        });
+
+        group('returns to the window this device showed last', () {
+          const idleShell = TmuxWindow(
+            index: 0,
+            id: '@0',
+            name: 'sh',
+            isActive: false,
+          );
+          late LastViewedWindowStore store;
+
+          TmuxWindow idleChat({String? sessionId = 'conversation'}) =>
+              chat(sessionId: sessionId).copyWith(isActive: false);
+
+          TmuxWindow otherChat({bool isActive = true}) => TmuxWindow(
+            index: 2,
+            id: '@2',
+            name: 'Pi',
+            isActive: isActive,
+            nativeAcpProviderId: AcpBuiltinProviderIds.pi,
+            nativeAcpBridgeId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            nativeAcpSessionId: 'other',
+          );
+
+          final otherBridge = MonkeyMuxAcpBridgeMetadata(
+            id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            providerId: AcpBuiltinProviderIds.pi,
+            sessionId: 'other',
+            provider: 'Pi',
+            commandHash: 'hash',
+            state: MonkeyMuxAcpProviderState.running,
+            clientCount: 0,
+            pendingRequestCount: 0,
+            inFlightTurnCount: 0,
+            lastActivity: DateTime(2026),
+            startedAt: DateTime(2026),
+            nextSequence: 1,
+          );
+
+          void setUpLast(
+            LastViewedWindow? window, {
+            String bridgeSessionId = 'conversation',
+            bool holdLookups = false,
+          }) {
+            setUpWindow(bridgeSessionId: bridgeSessionId);
+            if (!holdLookups) manager.remoteBridgesGate.complete();
+            store = LastViewedWindowStore(SettingsService(db));
+            if (window != null) store.save(host.id, 'work', window);
+            when(
+              () => mux.selectWindow(
+                session,
+                'work',
+                any(),
+                windowId: any(named: 'windowId'),
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            ).thenAnswer((_) async {});
+          }
+
+          VerificationResult verifySelected(String id) => verify(
+            () => mux.selectWindow(
+              session,
+              'work',
+              any(),
+              windowId: id,
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          );
+
+          // The screen reports what it shows only from a page, as in the app.
+          Future<void> openPage(WidgetTester tester) async {
+            final router = GoRouter(
+              routes: [
+                GoRoute(
+                  path: '/',
+                  builder: (_, _) => TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                  ),
+                ),
+              ],
+            );
+            addTearDown(router.dispose);
+            await open(tester, router: router);
+            await _settle(tester);
+          }
+
+          // A new connection knows nothing of the old one's selection.
+          Future<void> reconnect(WidgetTester tester) async {
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+            session
+              ..activeNativeAcpSessionKey = null
+              ..hasExplicitTerminalSelection = false;
+            manager
+              ..reconnects.clear()
+              ..emit(AcpSessionManagerState());
+            await openPage(tester);
+          }
+
+          testWidgets('a chat, then the terminal it was left for', (
+            tester,
+          ) async {
+            setUpLast(null);
+            windows = [shell, idleChat()];
+            await openPage(tester);
+            expect(session.activeNativeAcpSessionKey, isNull);
+            await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+            await _settle(tester);
+            await tester.tap(find.byKey(const ValueKey('monkeymux-window-1')));
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+
+            await reconnect(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+            expect(find.byType(AgentChatScreen), findsOneWidget);
+            expect(manager.reconnects, hasLength(1));
+
+            tester
+                .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                .onExitEmbedded!();
+            await _settle(tester);
+            await reconnect(tester);
+            expect(session.activeNativeAcpSessionKey, isNull);
+            expect(find.byType(AgentChatScreen), findsNothing);
+            expect(manager.reconnects, isEmpty);
+          });
+
+          testWidgets('the same fork after another device changed it', (
+            tester,
+          ) async {
+            setUpLast(
+              LastViewedChat.of(
+                fakeAcpKey(
+                  hostId: host.id,
+                  providerId: AcpBuiltinProviderIds.codex,
+                  bridgeId: bridgeId,
+                  acpSessionId: 'conversation',
+                ),
+              ),
+              bridgeSessionId: 'their fork',
+            );
+            windows = [shell, idleChat(sessionId: 'their fork')];
+            await open(tester);
+            await _settle(tester);
+            expect(manager.reconnects.single.acpSessionId, 'conversation');
+            expect(session.activeNativeAcpSessionKey, key);
+          });
+
+          for (final activeChat in [false, true]) {
+            testWidgets(
+              'the active window once the chat has closed, chat $activeChat',
+              (tester) async {
+                setUpLast(
+                  const LastViewedChat(
+                    providerId: AcpBuiltinProviderIds.codex,
+                    bridgeId: 'cccccccccccccccccccccccccccccccc',
+                    acpSessionId: 'closed',
+                  ),
+                );
+                windows = activeChat ? [idleShell, chat()] : [shell];
+                await open(tester);
+                await _settle(tester);
+                expect(
+                  session.activeNativeAcpSessionKey,
+                  activeChat ? key : null,
+                );
+                expect(
+                  find.byType(AgentChatScreen),
+                  activeChat ? findsOneWidget : findsNothing,
+                );
+              },
+            );
+          }
+
+          testWidgets('the active chat when the last one has stopped', (
+            tester,
+          ) async {
+            setUpLast(
+              const LastViewedChat(
+                providerId: AcpBuiltinProviderIds.pi,
+                bridgeId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                acpSessionId: 'other',
+              ),
+            );
+            windows = [idleShell, chat(), otherChat(isActive: false)];
+            await openPage(tester);
+            expect(manager.reconnects.single.acpSessionId, 'conversation');
+            expect(session.activeNativeAcpSessionKey, key);
+
+            // Nobody chose the active chat, so the last one keeps its place.
+            manager.remoteBridges = [...manager.remoteBridges, otherBridge];
+            await reconnect(tester);
+            expect(manager.reconnects.first.acpSessionId, 'other');
+          });
+
+          testWidgets('a chat chosen while the last one was being looked up', (
+            tester,
+          ) async {
+            setUpLast(
+              const LastViewedChat(
+                providerId: AcpBuiltinProviderIds.codex,
+                bridgeId: bridgeId,
+                acpSessionId: 'conversation',
+              ),
+              holdLookups: true,
+            );
+            windows = [shell, idleChat(), otherChat(isActive: false)];
+            final chosen = fakeAcpKey(
+              hostId: host.id,
+              providerId: AcpBuiltinProviderIds.pi,
+              bridgeId: otherBridge.id,
+              acpSessionId: 'other',
+            );
+            manager
+              ..remoteBridges = [...manager.remoteBridges, otherBridge]
+              ..reconnectSessionResult = AcpSessionLaunchStarted(chosen)
+              ..reconnectSessionState = fakeAcpSession(key: chosen);
+            await openPage(tester);
+            expect(manager.remoteBridgeLookups, 1);
+            await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+            await _settle(tester);
+            await tester.tap(find.byKey(const ValueKey('monkeymux-window-2')));
+            await _settle(tester);
+            manager.remoteBridgesGate.complete();
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, chosen);
+
+            await reconnect(tester);
+            expect(manager.reconnects.first.acpSessionId, 'other');
+          });
+
+          for (final reason in [
+            AcpDetachReason.user,
+            AcpDetachReason.authLock,
+          ]) {
+            testWidgets(
+              'the active chat after a ${reason.name} detach from a restarted one',
+              (tester) async {
+                const retiredBridgeId = '0123456789abcdef0123456789abcdef';
+                setUpLast(
+                  const LastViewedChat(
+                    providerId: AcpBuiltinProviderIds.codex,
+                    bridgeId: retiredBridgeId,
+                    acpSessionId: 'conversation',
+                  ),
+                );
+                windows = [
+                  TmuxWindow(
+                    index: 1,
+                    id: '@1',
+                    name: 'Codex',
+                    isActive: false,
+                    nativeAcpProviderId: key.providerId,
+                    nativeAcpBridgeId: bridgeId,
+                    nativeAcpPreviousBridgeIds: const [retiredBridgeId],
+                    nativeAcpSessionId: key.acpSessionId,
+                  ),
+                  otherChat(),
+                ];
+                manager
+                  ..remoteBridges = [...manager.remoteBridges, otherBridge]
+                  ..emit(
+                    AcpSessionManagerState(
+                      sessions: [
+                        fakeAcpSession(key: key).copyWith(
+                          status: AcpConnectionStatus.detached,
+                          attached: false,
+                          detachReason: reason,
+                        ),
+                      ],
+                    ),
+                  );
+                await open(tester);
+                await _settle(tester);
+                expect(manager.reconnects.single.acpSessionId, 'other');
+              },
+            );
+          }
+
+          testWidgets('a failed open does not forget the chat', (tester) async {
+            setUpLast(
+              const LastViewedChat(
+                providerId: AcpBuiltinProviderIds.codex,
+                bridgeId: bridgeId,
+                acpSessionId: 'conversation',
+              ),
+            );
+            windows = [shell, idleChat()];
+            manager.reconnectSessionResult = AcpSessionLaunchFailed(
+              key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message: 'Resume failed',
+              ),
+            );
+            await openPage(tester);
+            expect(session.activeNativeAcpSessionKey, isNull);
+            expect(manager.reconnects, hasLength(1));
+
+            manager.reconnectSessionResult = AcpSessionLaunchStarted(key);
+            await reconnect(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+          });
+
+          testWidgets('a terminal while a chat placeholder is active', (
+            tester,
+          ) async {
+            setUpLast(const LastViewedTerminal('@0'));
+            windows = [idleShell, chat()];
+            await open(tester);
+            await _settle(tester);
+            verifySelected('@0').called(1);
+            expect(manager.reconnects, isEmpty);
+            expect(session.activeNativeAcpSessionKey, isNull);
+          });
+
+          testWidgets('a chat opened while the terminal was being selected', (
+            tester,
+          ) async {
+            setUpLast(const LastViewedTerminal('@0'));
+            windows = [idleShell, chat()];
+            final selected = Completer<void>();
+            when(
+              () => mux.selectWindow(
+                session,
+                'work',
+                any(),
+                windowId: '@0',
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            ).thenAnswer((_) => selected.future);
+            await openPage(tester);
+            verifySelected('@0').called(1);
+            await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+            await _settle(tester);
+            await tester.tap(find.byKey(const ValueKey('monkeymux-window-1')));
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+
+            selected.complete();
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+            expect(find.byType(AgentChatScreen), findsOneWidget);
+            expect(session.hasExplicitTerminalSelection, isFalse);
+          });
+
+          testWidgets('the shared terminal without moving other devices', (
+            tester,
+          ) async {
+            setUpLast(const LastViewedTerminal('@7'));
+            windows = [
+              shell,
+              const TmuxWindow(index: 7, id: '@7', name: 'sh', isActive: false),
+            ];
+            await open(tester);
+            await _settle(tester);
+            verifyNever(
+              () => mux.selectWindow(
+                session,
+                'work',
+                any(),
+                windowId: any(named: 'windowId'),
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            );
+          });
+
+          testWidgets('the active chat when its target closed in between', (
+            tester,
+          ) async {
+            setUpLast(null);
+            windows = [idleShell, chat()];
+            await pumpScreen(
+              tester,
+              tmuxService: tmux,
+              monkeyMuxService: mux,
+              acpSessionManager: manager,
+              initialNativeAcpSessionKey: fakeAcpKey(
+                hostId: host.id,
+                bridgeId: 'cccccccccccccccccccccccccccccccc',
+                acpSessionId: 'closed',
+              ),
+            );
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+          });
         });
 
         testWidgets('a host link cannot restart a missing bridge', (

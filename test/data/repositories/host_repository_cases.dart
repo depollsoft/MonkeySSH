@@ -1033,6 +1033,7 @@ void registerHostRepositoryTests() {
           row(SettingKeys.acpComposerDraftPrefix, id),
           row(SettingKeys.acpComposerDraftChipsPrefix, id),
           '${SettingKeys.acpModelProvidersPrefix}[$id,"p"]',
+          '${SettingKeys.lastViewedWindowPrefix}[$id,"work"]',
         ];
         final kept = [
           // Another host whose id starts with the same digit.
@@ -1040,6 +1041,7 @@ void registerHostRepositoryTests() {
           row(SettingKeys.acpComposerDraftPrefix, id * 10),
           row(SettingKeys.acpComposerDraftChipsPrefix, id * 10),
           '${SettingKeys.acpModelProvidersPrefix}[${id * 10},"p"]',
+          '${SettingKeys.lastViewedWindowPrefix}[${id * 10},"work"]',
           // `_` in the prefix must not act as a wildcard.
           row('acpXcomposer_draft:', id),
         ];

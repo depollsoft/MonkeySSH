@@ -413,12 +413,13 @@ class HostRepository {
       await (_db.delete(
         _db.portForwards,
       )..where((portForward) => portForward.hostId.equals(id))).go();
-      // Device-local chat data for this host goes with it.
+      // Device-local chat and window data for this host goes with it.
       for (final prefix in [
         ...SettingKeys.acpComposerDraftHostPrefixes(id),
         '${SettingKeys.acpInlineTranscriptPrefix}[$id,',
         '${SettingKeys.acpWorkspaceInstructionsPrefix}[$id,',
         '${SettingKeys.acpModelProvidersPrefix}[$id,',
+        '${SettingKeys.lastViewedWindowPrefix}[$id,',
       ]) {
         await (_db.delete(
           _db.settings,
