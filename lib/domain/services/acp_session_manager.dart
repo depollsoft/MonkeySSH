@@ -262,6 +262,8 @@ class AcpSessionManager {
     Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
     Duration authStatusRefreshWait = acpAuthStatusRefreshWait,
     Duration handoffRetryBaseDelay = const Duration(seconds: 1),
+    Duration streamCoalesceInterval = defaultStreamCoalesceInterval,
+    int maxDetachedTimelineBytes = defaultMaxDetachedTimelineBytes,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
        _recentSessions = recentSessions,
@@ -280,7 +282,17 @@ class AcpSessionManager {
        _sessionLoadReplayIdleGap = sessionLoadReplayIdleGap,
        _authStatusRefreshWait = authStatusRefreshWait,
        _handoffRetryBaseDelay = handoffRetryBaseDelay,
+       _streamCoalesceInterval = streamCoalesceInterval,
+       _maxDetachedTimelineBytes = maxDetachedTimelineBytes,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
+
+  /// Default frame-aligned coalescing window for routine streaming message
+  /// chunks before emitting an updated timeline snapshot.
+  static const defaultStreamCoalesceInterval = Duration(milliseconds: 16);
+
+  /// Default global cross-session memory budget (48 MiB) for timelines kept by
+  /// detached/offscreen session controllers.
+  static const defaultMaxDetachedTimelineBytes = 48 * 1024 * 1024;
 
   final AcpBridgeConnector _connector;
   final AcpRecentSessionsService _recentSessions;
@@ -301,6 +313,8 @@ class AcpSessionManager {
   final Duration? _sessionLoadReplayIdleGap;
   final Duration _authStatusRefreshWait;
   final Duration _handoffRetryBaseDelay;
+  final Duration _streamCoalesceInterval;
+  final int _maxDetachedTimelineBytes;
   final String Function() _idempotencyKeyFactory;
 
   final Map<String, _SessionController> _controllers =
@@ -1684,6 +1698,27 @@ class AcpSessionManager {
     if (key.acpSessionId.isEmpty) return;
     await _adoptBackgroundReconnect(key);
     await _recentSessions.setLastSelected(key);
+  }
+
+  /// Refreshes [key]'s last-viewed timestamp for cross-session timeline memory
+  /// eviction ordering.
+  void markSessionViewed(AcpSessionKey key) {
+    _controllerFor(key)?.markViewed();
+  }
+
+  /// Approximate timeline bytes currently retained by detached/offscreen
+  /// session controllers.
+  @visibleForTesting
+  int get debugDetachedTimelineBytes {
+    var total = 0;
+    for (final controller in _controllers.values) {
+      if (controller._isDetachedForMemoryBudget(
+        selectedKeyValue: _selectedKeyValue,
+      )) {
+        total += controller.estimatedTimelineBytes;
+      }
+    }
+    return total;
   }
 
   /// Treats [key]'s window as opened by the user: a background attach of it
@@ -5738,13 +5773,73 @@ class AcpSessionManager {
 
   void _select(String? keyValue) {
     _selectedKeyValue = keyValue;
+    if (keyValue != null) {
+      _controllers[keyValue]?.markViewed();
+    }
+    _enforceGlobalTimelineMemoryBudget(exemptKeyValue: keyValue);
     _emit();
   }
 
   void _onControllerChanged(_SessionController controller) {
     if (!_controllers.containsValue(controller)) return;
     controller._commitPublishedState();
+    _enforceGlobalTimelineMemoryBudget();
     _emit();
+  }
+
+  void _enforceGlobalTimelineMemoryBudget({String? exemptKeyValue}) {
+    if (_disposed || _maxDetachedTimelineBytes < 0) return;
+    final candidates = <_SessionController>[];
+    var detachedBytes = 0;
+    for (final controller in _controllers.values) {
+      if (!controller._isDetachedForMemoryBudget(
+        selectedKeyValue: _selectedKeyValue,
+        exemptKeyValue: exemptKeyValue,
+      )) {
+        continue;
+      }
+      final bytes = controller.estimatedTimelineBytes;
+      detachedBytes += bytes;
+      if (controller.state.timeline.entries.isNotEmpty) {
+        candidates.add(controller);
+      }
+    }
+    if (detachedBytes <= _maxDetachedTimelineBytes || candidates.isEmpty) {
+      return;
+    }
+    candidates.sort((a, b) {
+      final viewed = a.lastViewedAt.compareTo(b.lastViewedAt);
+      if (viewed != 0) return viewed;
+      final created = a.state.createdAt.compareTo(b.state.createdAt);
+      if (created != 0) return created;
+      return a.state.key.value.compareTo(b.state.key.value);
+    });
+    var trimmedCount = 0;
+    var freedBytes = 0;
+    for (final controller in candidates) {
+      if (detachedBytes <= _maxDetachedTimelineBytes) break;
+      final before = controller.estimatedTimelineBytes;
+      if (!controller._trimDetachedTimelineForMemoryBudget()) continue;
+      final after = controller.estimatedTimelineBytes;
+      final delta = before - after;
+      if (delta > 0) {
+        detachedBytes -= delta;
+        freedBytes += delta;
+      }
+      trimmedCount += 1;
+    }
+    if (trimmedCount > 0) {
+      _diagnostics.info(
+        'acp.session',
+        'detached_timeline_trimmed_for_budget',
+        fields: {
+          'trimmedCount': trimmedCount,
+          'freedBytes': freedBytes,
+          'remainingDetachedBytes': detachedBytes,
+          'budgetBytes': _maxDetachedTimelineBytes,
+        },
+      );
+    }
   }
 
   void _emit() {
@@ -7709,9 +7804,61 @@ class _SessionController {
        _fallbackToFreshSessionOnMissing = fallbackToFreshSessionOnMissing,
        _hadConfirmedHistory = hadConfirmedHistory,
        _detachedTurnPollInterval = detachedTurnPollInterval,
-       _initialPendingHandoffContext = initialPendingHandoffContext;
+       _initialPendingHandoffContext = initialPendingHandoffContext,
+       _lastViewedAt = clock();
 
   final AcpSessionManager _manager;
+
+  DateTime _lastViewedAt;
+
+  /// Most recent timestamp when the user viewed or activated this session.
+  DateTime get lastViewedAt => _lastViewedAt;
+
+  /// Records that this session was viewed or activated now.
+  void markViewed() {
+    _lastViewedAt = _clock();
+  }
+
+  /// Approximate in-memory size of this controller's retained timeline.
+  int get estimatedTimelineBytes {
+    var total = 0;
+    final timeline = _state.timeline;
+    for (final entry in timeline.entries) {
+      total += approximateTimelineEntryBytes(entry);
+    }
+    for (final queued in timeline.queuedPrompts) {
+      total += approximateTimelineEntryBytes(queued);
+    }
+    return total;
+  }
+
+  bool _isDetachedForMemoryBudget({
+    required String? selectedKeyValue,
+    String? exemptKeyValue,
+  }) {
+    if (_disposed || _state.attached) return false;
+    if (_loadingTimelineBuilder != null || _isActivelyLoadingSession) {
+      return false;
+    }
+    final keyValue = _state.key.value;
+    if (keyValue == selectedKeyValue || keyValue == exemptKeyValue) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _trimDetachedTimelineForMemoryBudget() {
+    if (_disposed || _state.attached || _state.timeline.entries.isEmpty) {
+      return false;
+    }
+    final queued = _state.timeline.queuedPrompts;
+    _timelineBuilder = AcpTimelineBuilder(clock: _clock);
+    _state = _state.copyWith(
+      timeline: AcpTimeline(queuedPrompts: queued, overflowed: true),
+    );
+    _commitPublishedState();
+    return true;
+  }
 
   /// Shared bridge attachment backing this session.
   _BridgeAttachment attachment;
@@ -7882,6 +8029,10 @@ class _SessionController {
   // session/load in flight. They get no live time.
   final _historicalNotifications = Expando<bool>('historical ACP update');
   Future<void>? _sessionUpdatePumpFuture;
+  Timer? _sessionUpdateCoalesceTimer;
+  final _streamCoalesceWatch = Stopwatch();
+  Duration? _lastStreamPumpElapsed;
+  var _streamCoalesceResetEpoch = 0;
   var _sessionUpdatesEnqueued = 0;
   var _sessionUpdatesApplied = 0;
   var _rootOutputRevision = 0;
@@ -11941,6 +12092,18 @@ class _SessionController {
             update.kind == 'agent_thought');
   }
 
+  bool _isRoutineStreamingContentChunk(AcpSessionNotification notification) {
+    if (notification.isReplay ||
+        _loadingTimelineBuilder != null ||
+        _isActivelyLoadingSession ||
+        _historyReplayPublicationHeld) {
+      return false;
+    }
+    return notification.update is AcpContentChunkUpdate ||
+        notification.update is AcpToolCallContentChunkUpdate ||
+        notification.update is AcpTerminalOutputChunkUpdate;
+  }
+
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
     // Judged on arrival: publication may be held for other reasons, such as
     // reattaching to a running turn, while its new output is still live.
@@ -11958,11 +12121,62 @@ class _SessionController {
     }
     _pendingSessionUpdates.addLast(notification);
     _sessionUpdatesEnqueued += 1;
-    _scheduleSessionUpdatePump();
+    _scheduleSessionUpdatePump(
+      immediate: !_isRoutineStreamingContentChunk(notification),
+    );
   }
 
-  void _scheduleSessionUpdatePump() {
-    if (_sessionUpdatePumpFuture != null || _disposed) return;
+  void _scheduleSessionUpdatePump({bool immediate = true}) {
+    if (_disposed) return;
+    if (_sessionUpdatePumpFuture != null) {
+      if (immediate && _sessionUpdateCoalesceTimer != null) {
+        _sessionUpdateCoalesceTimer!.cancel();
+        _sessionUpdateCoalesceTimer = null;
+      }
+      return;
+    }
+    final coalesceInterval = _manager._streamCoalesceInterval;
+    if (immediate || coalesceInterval <= Duration.zero) {
+      _sessionUpdateCoalesceTimer?.cancel();
+      _sessionUpdateCoalesceTimer = null;
+      _startSessionUpdatePump();
+      return;
+    }
+    // Frame-aligned leading + trailing coalescing for routine streaming
+    // content chunks: emit immediately on the leading edge after an idle gap,
+    // and coalesce rapid follow-up chunks onto a single trailing timer.
+    if (!_streamCoalesceWatch.isRunning) {
+      _streamCoalesceWatch.start();
+    }
+    final elapsed = _streamCoalesceWatch.elapsed;
+    final lastPumpElapsed = _lastStreamPumpElapsed;
+    if (lastPumpElapsed == null ||
+        elapsed - lastPumpElapsed >= coalesceInterval) {
+      _sessionUpdateCoalesceTimer?.cancel();
+      _sessionUpdateCoalesceTimer = null;
+      _startSessionUpdatePump();
+      return;
+    }
+    if (_sessionUpdateCoalesceTimer?.isActive ?? false) return;
+    final remaining = coalesceInterval - (elapsed - lastPumpElapsed);
+    _sessionUpdateCoalesceTimer = Timer(
+      remaining > Duration.zero ? remaining : Duration.zero,
+      () {
+        _sessionUpdateCoalesceTimer = null;
+        if (_disposed || _sessionUpdatePumpFuture != null) return;
+        if (_pendingSessionUpdates.isNotEmpty ||
+            _pendingBridgeSessionSetups.isNotEmpty) {
+          _startSessionUpdatePump();
+        }
+      },
+    );
+  }
+
+  void _startSessionUpdatePump() {
+    if (!_streamCoalesceWatch.isRunning) {
+      _streamCoalesceWatch.start();
+    }
+    _lastStreamPumpElapsed = _streamCoalesceWatch.elapsed;
     // Defer one microtask so a synchronous replay burst coalesces into this
     // bounded queue instead of doing all timeline work inside the transport's
     // stream callback.
@@ -11974,6 +12188,7 @@ class _SessionController {
     // arriving from a still-running turn form the next pump, so reconnect can
     // await its replay high-water mark without starving on live output.
     final targetAppliedCount = _sessionUpdatesEnqueued;
+    final coalesceResetEpoch = _streamCoalesceResetEpoch;
     final burst = Stopwatch()..start();
     var updateCount = 0;
     var unpublishedCount = 0;
@@ -12030,6 +12245,12 @@ class _SessionController {
         if (_historyReplayPublicationHeld) {
           _managerNotificationPending = true;
         } else {
+          if (coalesceResetEpoch == _streamCoalesceResetEpoch) {
+            if (!_streamCoalesceWatch.isRunning) {
+              _streamCoalesceWatch.start();
+            }
+            _lastStreamPumpElapsed = _streamCoalesceWatch.elapsed;
+          }
           _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
           _managerNotificationPending = false;
           _manager._onControllerChanged(this);
@@ -12039,7 +12260,10 @@ class _SessionController {
       if ((_pendingSessionUpdates.isNotEmpty ||
               _pendingBridgeSessionSetups.isNotEmpty) &&
           !_disposed) {
-        _scheduleSessionUpdatePump();
+        final onlyRoutineChunks =
+            _pendingBridgeSessionSetups.isEmpty &&
+            _pendingSessionUpdates.every(_isRoutineStreamingContentChunk);
+        _scheduleSessionUpdatePump(immediate: !onlyRoutineChunks);
       }
       if (yieldCount > 0) {
         _diagnostics.debug(
@@ -12058,6 +12282,10 @@ class _SessionController {
   /// Applies every already-received update now, so a pump that yielded
   /// mid-burst cannot land the previous turn's tail after a turn boundary.
   void _applyReceivedSessionUpdates() {
+    _sessionUpdateCoalesceTimer?.cancel();
+    _sessionUpdateCoalesceTimer = null;
+    _lastStreamPumpElapsed = null;
+    _streamCoalesceResetEpoch += 1;
     final coalescing = _coalescingSessionUpdateNotifications;
     _coalescingSessionUpdateNotifications = true;
     try {
@@ -12084,6 +12312,8 @@ class _SessionController {
 
   void _finishHistoryReplayPublication() {
     if (!_historyReplayPublicationHeld) return;
+    _lastStreamPumpElapsed = null;
+    _streamCoalesceResetEpoch += 1;
     _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
     _historyReplayPublicationHeld = false;
     _syncActiveModelMetadata(fromRemote: true);
@@ -12092,6 +12322,14 @@ class _SessionController {
   Future<void> _drainHistoryReplayNotifications() async {
     var stableTurns = 0;
     for (var turn = 0; turn < 64 && stableTurns < 2; turn++) {
+      if (_sessionUpdateCoalesceTimer != null) {
+        _sessionUpdateCoalesceTimer!.cancel();
+        _sessionUpdateCoalesceTimer = null;
+        if (_pendingSessionUpdates.isNotEmpty ||
+            _pendingBridgeSessionSetups.isNotEmpty) {
+          _scheduleSessionUpdatePump();
+        }
+      }
       await Future<void>.delayed(Duration.zero);
       final pump = _sessionUpdatePumpFuture;
       if (pump != null) await pump;
@@ -12099,13 +12337,16 @@ class _SessionController {
           _sessionUpdatesApplied == _sessionUpdatesEnqueued &&
           _pendingSessionUpdates.isEmpty &&
           _pendingBridgeSessionSetups.isEmpty &&
-          _sessionUpdatePumpFuture == null;
+          _sessionUpdatePumpFuture == null &&
+          _sessionUpdateCoalesceTimer == null;
       if (appliedThroughHighWater) {
         stableTurns += 1;
       } else {
         stableTurns = 0;
       }
     }
+    _lastStreamPumpElapsed = null;
+    _streamCoalesceResetEpoch += 1;
   }
 
   String? _remoteIdForLocalUserPrompt(String localMessageId) {
@@ -12570,8 +12811,16 @@ class _SessionController {
         promptOpen: _isPromptOpen,
       );
     }
+    final hadCoalescedUpdates =
+        hasPendingCapabilityRequest &&
+        (_pendingSessionUpdates.isNotEmpty ||
+            _sessionUpdateCoalesceTimer != null);
+    if (hadCoalescedUpdates) {
+      _applyReceivedSessionUpdates();
+    }
     _update(
       (s) => s.copyWith(
+        timeline: hadCoalescedUpdates ? _timelineBuilder.snapshot() : null,
         pendingPermissions: permissions,
         pendingWrites: writes,
         pendingElicitations: pendingElicitations,
@@ -16162,6 +16411,8 @@ class _SessionController {
     _backgroundWorkChangesSub = null;
     await _sessionSetupsSub?.cancel();
     _sessionSetupsSub = null;
+    _sessionUpdateCoalesceTimer?.cancel();
+    _sessionUpdateCoalesceTimer = null;
     final updatePump = _sessionUpdatePumpFuture;
     if (updatePump != null) await updatePump;
     _pendingSessionUpdates.clear();
@@ -16188,10 +16439,24 @@ class _SessionController {
     bool fromRemoteBaseline = false,
   }) {
     final previousStatus = _state.status;
+    final previousPromptStatus = _state.promptStatus;
+    final previousError = _state.error;
     final previousNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
     _state = transform(_state);
+    final isUrgentTransition =
+        (_state.promptStatus == AcpPromptStatus.idle &&
+            previousPromptStatus != AcpPromptStatus.idle) ||
+        (_state.error != null && _state.error != previousError) ||
+        _state.status != previousStatus;
+    if (isUrgentTransition &&
+        (_sessionUpdateCoalesceTimer != null ||
+            _pendingSessionUpdates.isNotEmpty) &&
+        !_historyReplayPublicationHeld) {
+      _applyReceivedSessionUpdates();
+      _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
+    }
     if (!_state.attached || _state.promptStatus == AcpPromptStatus.idle) {
       _currentModelChange = null;
     }

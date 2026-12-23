@@ -215,6 +215,21 @@ Set<int> pushRegistrantConnections(
 final pushHostLinksProvider = Provider<List<PushHostLink> Function()>((ref) {
   final sshService = ref.watch(sshServiceProvider);
   final monkeyMux = ref.watch(monkeyMuxServiceProvider);
+  // Wake the controller when membership changes, even between heartbeats.
+  // Session previews and terminal output do not change the links.
+  final sessions = ref.watch(activeSessionsProvider.notifier);
+  ref.onDispose(
+    sessions.addLifecycleListener((event) {
+      if (event is ActiveSessionConnectedEvent ||
+          event is ActiveSessionDisconnectedEvent ||
+          event is ActiveSessionsClearedEvent) {
+        scheduleMicrotask(() {
+          if (!ref.mounted) return;
+          ref.read(pushNotificationControllerProvider.notifier).scheduleSync();
+        });
+      }
+    }),
+  );
   return () => [
     for (final session in sshService.allSessions)
       if (session.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
@@ -1474,33 +1489,32 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     if (reports) scheduleSync();
   }
 
+  bool get _needsHeartbeat =>
+      _pendingUnregister.isNotEmpty ||
+      _unregisterPending ||
+      _autoInitDisablePending ||
+      (state.enabled &&
+          (_refreshNeeded || _retryFcmCheckAt != null || _links().isNotEmpty));
+
+  void _updateHeartbeat() {
+    if (!_disposed && (_heartbeat != null) != _needsHeartbeat) {
+      _restartHeartbeat();
+    }
+  }
+
   void _restartHeartbeat() {
     _heartbeat?.cancel();
     _heartbeat = null;
-    if (_disposed) return;
-    final needed =
-        state.enabled ||
-        _pendingUnregister.isNotEmpty ||
-        _unregisterPending ||
-        _autoInitDisablePending;
-    if (!needed) return;
-    // Runs in the background too: a backgrounded app that keeps its
-    // connection (Android's background service) tells hosts it raises its own
-    // notifications, and stops doing so the moment it is suspended or killed.
-    if (_slowHeartbeat) {
-      _heartbeat = Timer(
-        untilSharedTick(pushPresenceSlowHeartbeatInterval),
-        () {
-          _restartHeartbeat();
-          scheduleSync();
-        },
-      );
-      return;
-    }
-    _heartbeat = Timer.periodic(
-      pushPresenceHeartbeatInterval,
-      (_) => scheduleSync(),
-    );
+    if (_disposed || !_needsHeartbeat) return;
+    // Android can still deliver notifications in the background, so both
+    // intervals run there while attached and share the same wakeups.
+    final interval = _slowHeartbeat
+        ? pushPresenceSlowHeartbeatInterval
+        : pushPresenceHeartbeatInterval;
+    _heartbeat = Timer(untilSharedTick(interval), () {
+      _restartHeartbeat();
+      scheduleSync();
+    });
   }
 
   void _listenForRegistrations() {
@@ -1631,6 +1645,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
     } finally {
       _checkingFid = false;
+      _updateHeartbeat();
     }
   }
 
@@ -1658,6 +1673,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   void _requestRefresh({bool reregister = false, bool resumed = false}) {
     _retryFcmCheckAt = null;
     _refreshNeeded = true;
+    _updateHeartbeat();
     if (reregister && _repair == _FcmRepair.none) _repair = _FcmRepair.needed;
     unawaited(_maybeRefresh(resumed: resumed));
   }
@@ -1814,6 +1830,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       return fresh;
     } finally {
       _syncFuture = null;
+      _updateHeartbeat();
     }
   }
 
@@ -1850,6 +1867,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
             if ((_unregisterPending || _autoInitDisablePending) &&
                 !state.enabled) {
               await _retireRegistration();
+              _updateHeartbeat();
             }
           }),
         );
@@ -1865,6 +1883,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       unawaited(_reconcileRegistration());
     }
     if (state.enabled && !_optingOut) await _refreshNotificationContext();
+    if (links.isEmpty) {
+      // Cleanup and ticket retries can still be pending without a host.
+      _syncHeartbeatInterval(const []);
+      return null;
+    }
 
     for (final link in links) {
       final pending = _pendingUnregister[link.hostId];
@@ -2000,13 +2023,6 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         if (value != _Presence.idle) key,
     ]);
     if (bookkeepingChanged) await _persistHostBookkeeping();
-    if (_pendingUnregister.isEmpty &&
-        !state.enabled &&
-        !_unregisterPending &&
-        !_autoInitDisablePending) {
-      _heartbeat?.cancel();
-      _heartbeat = null;
-    }
     return fresh;
   }
 

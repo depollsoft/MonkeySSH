@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:drift/native.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show appFlavor;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -352,6 +353,8 @@ class _Harness {
 
   /// Makes reading the hosts' settings fail while set.
   bool hostSettingsFail = false;
+  int hostSettingsReads = 0;
+  int linkReads = 0;
   final hostChanges = StreamController<void>.broadcast();
   bool terminalNotifications = true;
   final context = _MemoryContextStore();
@@ -381,18 +384,22 @@ class _Harness {
       settingsServiceProvider.overrideWithValue(settings),
       diagnosticsLoggerProvider.overrideWithValue(logger),
       telemetryServiceProvider.overrideWithValue(telemetry),
-      pushHostLinksProvider.overrideWithValue(() => List.of(links)),
+      pushHostLinksProvider.overrideWithValue(() {
+        linkReads++;
+        return List.of(links);
+      }),
       pushHostIdsProvider.overrideWithValue(() async => hostIds()),
-      pushHostSettingsProvider.overrideWithValue(
-        () async => {
+      pushHostSettingsProvider.overrideWithValue(() async {
+        hostSettingsReads++;
+        return {
           if (hostSettingsFail) ...throw StateError('hosts unreadable'),
           for (final id in hostIds())
             id: (
               sessionName: hostSessions[id],
               prefs: hostPrefs[id] ?? const HostNotificationPrefs(),
             ),
-        },
-      ),
+        };
+      }),
       pushHostPushWriterProvider.overrideWithValue((
         hostId, {
         required enabled,
@@ -547,6 +554,37 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       },
     );
 
+    test(
+      'ten minutes without links runs no heartbeat or host queries',
+      () async {
+        await h.start();
+        expect(await h.controller.enable(), isNull);
+        await h.controller.syncNow();
+        expect(h.state.enabled, isTrue);
+
+        fakeAsync((async) {
+          h.hostSettingsReads = 0;
+          // Re-evaluate the timer inside the fake clock, and run an explicit
+          // sync to exercise the empty-link query path too.
+          h.controller.reportVisibility(foreground: false);
+          async.flushMicrotasks();
+          final reads = h.linkReads;
+          async.elapse(const Duration(minutes: 10));
+          expect(h.linkReads, reads);
+          expect(h.hostSettingsReads, 0);
+        });
+
+        final link = _FakeLink(connectionId: 10, hostId: 2);
+        h.links.add(link);
+        await h.controller.syncNow();
+        expect(h.state.linkedHostIds, contains(2));
+        expect(h.hostSettingsReads, greaterThan(0));
+        h.links.clear();
+        await h.controller.syncNow();
+        expect(h.state.linkedHostIds, isEmpty);
+      },
+    );
+
     test('the heartbeat slows once every reporting host accepts it', () async {
       final link = _FakeLink(connectionId: 10, hostId: 2)
         ..heartbeatSeconds = pushPresenceSlowHeartbeatLimit.inSeconds;
@@ -573,13 +611,9 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           expect(long.last.isActive, isFalse);
         }),
         zoneSpecification: ZoneSpecification(
-          createPeriodicTimer: (self, parent, zone, duration, callback) {
-            final timer = parent.createPeriodicTimer(zone, duration, callback);
-            if (duration == pushPresenceHeartbeatInterval) short.add(timer);
-            return timer;
-          },
           createTimer: (self, parent, zone, duration, callback) {
             final timer = parent.createTimer(zone, duration, callback);
+            if (duration == pushPresenceHeartbeatInterval) short.add(timer);
             if (duration == pushPresenceSlowHeartbeatInterval) long.add(timer);
             return timer;
           },

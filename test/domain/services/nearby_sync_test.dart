@@ -83,11 +83,31 @@ class _Network extends Fake implements NearbyNetwork {
   void close() => closed = true;
 }
 
+class _SelectRecorder extends QueryInterceptor {
+  final selects = <(String, List<Object?>)>[];
+
+  int count(bool Function(String sql, List<Object?> args) matches) =>
+      selects.where((select) => matches(select.$1, select.$2)).length;
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+    QueryExecutor executor,
+    String statement,
+    List<Object?> args,
+  ) {
+    selects.add((statement, args));
+    return super.runSelect(executor, statement, args);
+  }
+}
+
 class _Device {
   _Device(this.code);
 
   final String code;
-  final db = AppDatabase.forTesting(NativeDatabase.memory());
+  final queries = _SelectRecorder();
+  late final db = AppDatabase.forTesting(
+    NativeDatabase.memory().interceptWith(queries),
+  );
   final encryption = SecretEncryptionService.forTesting();
   late final hosts = HostRepository(db, encryption);
   late final keys = KeyRepository(db, encryption);
@@ -654,7 +674,9 @@ void main() {
         ),
       );
       await _exchange(a, b);
-      await a.keys.delete(id);
+      // Versions that did not detach hosts left the deleted key's id behind.
+      await a.db.customStatement('PRAGMA foreign_keys = OFF');
+      await a.db.delete(a.db.sshKeys).go();
       late final SyncConflict issue;
       try {
         await a.snapshot();
@@ -671,6 +693,146 @@ void main() {
       await _exchange(a, b);
       expect((await b.hosts.getAll()).single.keyId, isNull);
       expect(await b.keys.getAll(), isEmpty);
+    },
+  );
+
+  test('deleting a key detaches its hosts on every device', () async {
+    final id = await a.keys.insert(
+      SshKeysCompanion.insert(
+        name: 'Old',
+        keyType: 'rsa',
+        publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
+        privateKey: 'private',
+      ),
+    );
+    await a.hosts.insert(
+      HostsCompanion.insert(
+        label: 'Linked',
+        hostname: 'host.test',
+        username: 'user',
+        keyId: Value(id),
+      ),
+    );
+    await _exchange(a, b);
+    expect((await b.hosts.getAll()).single.keyId, isNotNull);
+
+    await a.keys.delete(id);
+    await _exchange(a, b);
+    expect((await b.hosts.getAll()).single.keyId, isNull);
+    expect(await b.keys.getAll(), isEmpty);
+  });
+
+  test(
+    'applying many changed hosts and rules reads local grants once',
+    () async {
+      const hostCount = 12;
+      for (var i = 0; i < hostCount; i++) {
+        final host = await a.add('host $i');
+        await a.db
+            .into(a.db.portForwards)
+            .insert(
+              PortForwardsCompanion.insert(
+                name: 'rule $i',
+                hostId: host,
+                forwardType: 'local',
+                localPort: 5000 + i,
+                remoteHost: 'localhost',
+                remotePort: 80,
+              ),
+            );
+      }
+      await _exchange(a, b);
+
+      // Local grants that a rename keeps and a new address does not.
+      final settings = SettingsService(b.db);
+      final byLabel = {
+        for (final host in await b.hosts.getAll()) host.label: host.id,
+      };
+      await settings.setJson(SettingKeys.agentLaunchPresets, {
+        '${byLabel['host 0']}': {'tool': 'copilotCli'},
+        '${byLabel['host 1']}': {'tool': 'copilotCli'},
+      });
+      await b.hosts.updateFields(
+        byLabel['host 2']!,
+        const HostsCompanion(autoConnectRequiresConfirmation: Value(true)),
+      );
+      await b.db
+          .update(b.db.portForwards)
+          .write(const PortForwardsCompanion(autoStart: Value(true)));
+
+      for (final host in await a.hosts.getAll()) {
+        await a.hosts.updateFields(
+          host.id,
+          HostsCompanion(
+            notes: const Value('edited'),
+            hostname: host.label == 'host 0' || host.label == 'host 3'
+                ? const Value('moved.test')
+                : const Value.absent(),
+          ),
+        );
+      }
+      await a.db
+          .update(a.db.portForwards)
+          .write(const PortForwardsCompanion(localHost: Value('127.0.0.1')));
+      for (final forward in await a.db.select(a.db.portForwards).get()) {
+        await (a.db.update(
+          a.db.portForwards,
+        )..where((row) => row.id.equals(forward.id))).write(
+          PortForwardsCompanion(name: Value('${forward.name} edited')),
+        );
+      }
+      final remote = await a.snapshot();
+      b.queries.selects.clear();
+      await b.accept(remote);
+
+      for (final key in [
+        SettingKeys.agentLaunchPresets,
+        SettingKeys.hostAgentForwarding,
+      ]) {
+        expect(
+          b.queries.count((_, args) => args.contains(key)),
+          1,
+          reason: key,
+        );
+      }
+      expect(
+        b.queries.count(
+          (sql, args) => sql.contains('"port_forwards"') && args.isNotEmpty,
+        ),
+        0,
+      );
+      // HostRepository.update reads the stored password once per saved host.
+      expect(
+        b.queries.count(
+          (sql, args) => sql.contains('FROM "hosts"') && args.isNotEmpty,
+        ),
+        lessThanOrEqualTo(hostCount),
+      );
+
+      final hosts = {
+        for (final host in await b.hosts.getAll()) host.label: host,
+      };
+      expect(hosts.values.map((host) => host.notes), everyElement('edited'));
+      expect(
+        {
+          for (final host in hosts.values)
+            if (host.autoConnectRequiresConfirmation) host.label,
+        },
+        {'host 0', 'host 2'},
+      );
+      final forwards = await b.db.select(b.db.portForwards).get();
+      expect(forwards, hasLength(hostCount));
+      expect(
+        forwards.map((forward) => forward.name),
+        everyElement(endsWith('edited')),
+      );
+      expect(
+        {
+          for (final forward in forwards)
+            if (!forward.autoStart) forward.hostId,
+        },
+        {hosts['host 0']!.id, hosts['host 3']!.id},
+      );
     },
   );
 

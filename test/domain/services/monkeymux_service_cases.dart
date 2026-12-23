@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
@@ -3772,60 +3773,88 @@ exit 17
         });
       });
 
-      test('periodic agent metadata probe pauses while backgrounded', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = _buildSession(client, connectionId: 907);
-        final stdoutController = StreamController<Uint8List>();
-        final controlSession = _buildSilentControlSession(stdoutController);
-        final writes = <Map<String, Object?>>[];
-        when(() => controlSession.write(any())).thenAnswer((invocation) {
-          final data = invocation.positionalArguments.single as List<int>;
-          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-          writes.add(request);
-          final response = jsonEncode({
-            'id': request['id'],
-            'type': 'window_list',
-            'status': 'ok',
-            'windows': [
-              {..._fakeWindowJson, 'panePid': 42},
-            ],
+      test('periodic probes pause while away or backgrounded and stop for idle agents', () {
+        fakeAsync((async) {
+          final level = UserEngagementMonitor.instance.level;
+          final previous = level.value;
+          addTearDown(() => level.value = previous);
+          final client = MockSshClient();
+          final installer = _MockMonkeyMuxInstaller();
+          final session = _buildSession(client, connectionId: 907);
+          final stdoutController = StreamController<Uint8List>();
+          final controlSession = _buildSilentControlSession(stdoutController);
+          final writes = <Map<String, Object?>>[];
+          when(() => controlSession.write(any())).thenAnswer((invocation) {
+            final data = invocation.positionalArguments.single as List<int>;
+            final request =
+                jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+            writes.add(request);
+            final response = jsonEncode({
+              'id': request['id'],
+              'type': 'window_list',
+              'status': 'ok',
+              'windows': [
+                {
+                  ..._fakeWindowJson,
+                  'panePid': 42,
+                  'lastActivityEpochSeconds': 10,
+                },
+              ],
+            });
+            scheduleMicrotask(
+              () => stdoutController.add(
+                Uint8List.fromList(utf8.encode('$response\n')),
+              ),
+            );
           });
-          scheduleMicrotask(
-            () => stdoutController.add(
-              Uint8List.fromList(utf8.encode('$response\n')),
+          int probeCount() => writes
+              .where((request) => request['type'] == 'run_command')
+              .length;
+
+          when(() => installer.ensureInstalled(session))
+              .thenAnswer((_) async => _fakeInstallation);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => controlSession);
+
+          var backgrounded = true;
+          var ticks = 0;
+          final service = MonkeyMuxService(
+            installer: installer,
+            agentSessionMetadataPeriodicRefreshInterval: const Duration(
+              seconds: 4,
             ),
-          );
+            isAppBackgrounded: () {
+              ticks++;
+              return backgrounded;
+            },
+          )..watchWindowChanges(session, 'work');
+          unawaited(service.listWindows(session, 'work'));
+          async.flushMicrotasks();
+          expect(probeCount(), 1);
+          async.elapse(const Duration(seconds: 10));
+          expect(probeCount(), 1);
+
+          level.value = UserEngagement.away;
+          backgrounded = false;
+          final beforeAway = ticks;
+          expect(beforeAway, greaterThan(0));
+          async.elapse(const Duration(minutes: 10));
+          expect(ticks, beforeAway);
+          expect(probeCount(), 1);
+          level.value = UserEngagement.watching;
+          async.elapse(const Duration(seconds: 10));
+          expect(probeCount(), greaterThan(1));
+
+          async.elapse(const Duration(minutes: 3));
+          final idleCount = probeCount();
+          async.elapse(const Duration(minutes: 10));
+          expect(probeCount(), idleCount);
+
+          unawaited(service.clearCache(907));
+          async.flushMicrotasks();
+          unawaited(stdoutController.close());
+          async.flushMicrotasks();
         });
-        int probeCount() =>
-            writes.where((request) => request['type'] == 'run_command').length;
-
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => controlSession);
-
-        var backgrounded = true;
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: const Duration(
-            milliseconds: 20,
-          ),
-          isAppBackgrounded: () => backgrounded,
-        )..watchWindowChanges(session, 'work');
-        await service.listWindows(session, 'work');
-        await pumpEventQueue();
-        expect(probeCount(), 1);
-
-        await Future<void>.delayed(const Duration(milliseconds: 150));
-        expect(probeCount(), 1);
-
-        backgrounded = false;
-        await Future<void>.delayed(const Duration(milliseconds: 150));
-        expect(probeCount(), greaterThan(1));
-
-        await service.clearCache(907);
-        await stdoutController.close();
       });
 
       for (final (name, platform, exitCode) in [

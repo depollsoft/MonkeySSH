@@ -2721,10 +2721,12 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final displayedWindows = _displayedWindows;
     if (_isLoading) {
       return const Center(
-        child: SizedBox(
-          width: 20,
-          height: 20,
-          child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+        child: RepaintBoundary(
+          child: SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+          ),
         ),
       );
     }
@@ -3031,10 +3033,12 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       return const Padding(
         padding: EdgeInsets.all(16),
         child: Center(
-          child: SizedBox(
-            width: 20,
-            height: 20,
-            child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+          child: RepaintBoundary(
+            child: SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+            ),
           ),
         ),
       );

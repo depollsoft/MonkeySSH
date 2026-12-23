@@ -13,6 +13,7 @@ import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
+import 'package:monkeyssh/presentation/widgets/acp_markdown_body.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 
 import '../helpers/tap_selectable_text.dart';
@@ -473,4 +474,87 @@ void main() {
     );
     expect(spans, isNotEmpty);
   });
+
+  group('findFinalizedMarkdownPrefixLength', () {
+    test('freezes finalized paragraphs and respects fenced code blocks', () {
+      const paragraphs = 'First paragraph.\n\nSecond paragraph.\n\nThird open';
+      final split = findFinalizedMarkdownPrefixLength(paragraphs);
+      expect(
+        paragraphs.substring(0, split),
+        'First paragraph.\n\nSecond paragraph.\n\n',
+      );
+      expect(paragraphs.substring(split), 'Third open');
+
+      // Blank lines inside an open fenced code block must never split.
+      const openFence = '```dart\nvoid a() {}\n\nvoid b() {}\n';
+      expect(findFinalizedMarkdownPrefixLength(openFence), 0);
+
+      // Once closed and followed by an independent block, the fence freezes.
+      const closedFence =
+          '```dart\nvoid a() {}\n\nvoid b() {}\n```\n\nAfter fence';
+      final closedSplit = findFinalizedMarkdownPrefixLength(closedFence);
+      expect(
+        closedFence.substring(0, closedSplit),
+        '```dart\nvoid a() {}\n\nvoid b() {}\n```\n\n',
+      );
+      expect(closedFence.substring(closedSplit), 'After fence');
+
+      // Tilde fences and loose lists stay intact until closed.
+      const looseList = '- one\n\n- two';
+      expect(findFinalizedMarkdownPrefixLength(looseList), 0);
+      const closedList = '- one\n\n- two\n\nParagraph after list';
+      final listSplit = findFinalizedMarkdownPrefixLength(closedList);
+      expect(closedList.substring(0, listSplit), '- one\n\n- two\n\n');
+
+      // Reference link definitions force a full parse.
+      const withRef = '[docs]\n\nSecond\n\n[docs]: https://example.com';
+      expect(findFinalizedMarkdownPrefixLength(withRef), 0);
+    });
+  });
+
+  testWidgets(
+    'AcpMarkdownBody caches finalized prefixes and only parses the trailing open block while streaming',
+    (tester) async {
+      final parsedSlices = <String>[];
+      final styleSheet = MarkdownStyleSheet();
+      final prefixParagraphs = List<String>.generate(
+        20,
+        (i) =>
+            'Paragraph $i: ${List<String>.filled(24, 'streaming').join(' ')}.',
+      ).join('\n\n');
+      expect(prefixParagraphs.length, greaterThan(4000));
+
+      Future<void> pumpData(String data) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMarkdownBody(
+              data: data,
+              styleSheet: styleSheet,
+              blockInputs: 'stable',
+              debugOnParse: parsedSlices.add,
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      // Initial render freezes prefixParagraphs and parses trailing open block.
+      await pumpData('$prefixParagraphs\n\nTrailing');
+      parsedSlices.clear();
+
+      // Appending tokens to the trailing paragraph only parses the small tail,
+      // never the >4 KiB finalized prefix.
+      for (final suffix in [' word', ' word two', ' word two three']) {
+        await pumpData('$prefixParagraphs\n\nTrailing$suffix');
+      }
+
+      expect(parsedSlices, hasLength(3));
+      for (final slice in parsedSlices) {
+        expect(slice.length, lessThan(64));
+        expect(slice, startsWith('Trailing'));
+      }
+      expect(find.text('Trailing word two three'), findsOneWidget);
+      expect(find.textContaining('Paragraph 0:'), findsOneWidget);
+    },
+  );
 }
