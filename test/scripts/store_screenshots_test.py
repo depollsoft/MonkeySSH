@@ -4,9 +4,11 @@ import base64
 import contextlib
 import fcntl
 import gzip
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -595,12 +597,16 @@ class PageTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'alpha'):
                 validate.validate_file(page, (30, 20))
 
-    def test_identical_pages_are_read_once(self):
+    def test_copies_of_a_page_are_read_once_unless_they_stand_for_another_scene(self):
         with tempfile.TemporaryDirectory() as directory:
-            pages = {Path(directory) / name: name for name in ('a', 'b', 'c')}
-            for path, content in zip(pages, ('one', 'one', 'two')):
-                path.write_text(content)
-            self.assertEqual(list(validate.unique_pages(pages).values()), ['a', 'c'])
+            pages = {
+                Path(directory) / 'production-1.png': 'chat',
+                Path(directory) / 'private-1.png': 'chat',
+                Path(directory) / 'production-2.png': 'approval',
+            }
+            for path in pages:
+                path.write_text('the chat page')
+            self.assertEqual(list(validate.unique_pages(pages).values()), ['chat', 'approval'])
 
 
 class DemoWorkspaceTest(unittest.TestCase):
@@ -666,12 +672,42 @@ class DemoWorkspaceTest(unittest.TestCase):
         workspace.remove_project(project, owner=run)
         self.assertFalse(project.exists())
 
+    @unittest.skipIf(shutil.which('node') is None, 'needs Node.js')
+    def test_a_deploy_stays_in_the_project(self):
+        project = self.folder / 'banana-stand'
+        workspace.create_project(project, owner=self.folder / 'run')
+        for _ in range(2):
+            subprocess.run(
+                ['node', 'scripts/deploy.js'], cwd=project, check=True, stdout=subprocess.DEVNULL,
+                env={**os.environ, 'LIVE_DIR': str(self.folder / 'elsewhere')},
+            )
+        self.assertTrue((project / 'live/src/cart.js').is_file())
+        self.assertEqual([path.name for path in self.folder.iterdir()], ['banana-stand'])
+        status = subprocess.run(
+            ['git', 'status', '--porcelain'], cwd=project, check=True,
+            stdout=subprocess.PIPE, text=True,
+        ).stdout
+        self.assertEqual(status, '')
+
+    def test_a_capture_leaves_a_workspace_of_the_same_name_alone(self):
+        with patch.object(workspace.Path, 'home', return_value=self.folder):
+            workspace.require_no_saved_workspace()
+            saved = self.folder / '.monkeyssh/state/workspaces/NAME.json'
+            saved = saved.with_stem(hashlib.sha256(b'banana-stand').hexdigest()[:24])
+            saved.parent.mkdir(parents=True)
+            saved.touch()
+            with self.assertRaisesRegex(RuntimeError, 'called banana-stand already'):
+                workspace.require_no_saved_workspace()
+
     def test_only_interrupted_runs_are_cleaned_up(self):
-        for name in ('ended', 'running', 'other'):
+        for name in ('ended', 'running', 'other', 'planted'):
             run = self.folder / f'{workspace.RUN_PREFIX}{name}'
             run.mkdir()
             if name != 'other':
                 (run / 'lock').touch()
+        # Anybody could have put a program in this one.
+        (self.folder / f'{workspace.RUN_PREFIX}planted').chmod(0o777)
+        (self.folder / f'{workspace.RUN_PREFIX}linked').symlink_to(self.folder / 'elsewhere')
         with (self.folder / f'{workspace.RUN_PREFIX}running/lock').open('w') as lock, \
              patch.object(workspace, 'RUN_PARENT', self.folder), \
              patch.object(workspace, 'PROJECT_PARENT', self.folder), \
@@ -681,7 +717,7 @@ class DemoWorkspaceTest(unittest.TestCase):
         self.assertEqual(kill.call_count, 1)
         self.assertEqual(
             sorted(path.name for path in self.folder.iterdir()),
-            [f'{workspace.RUN_PREFIX}other', f'{workspace.RUN_PREFIX}running'],
+            [f'{workspace.RUN_PREFIX}{name}' for name in ('linked', 'other', 'planted', 'running')],
         )
 
     def test_a_run_is_deleted_after_its_helpers_quit(self):

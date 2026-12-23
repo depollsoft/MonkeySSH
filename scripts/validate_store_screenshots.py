@@ -49,10 +49,11 @@ def validate_file(path: Path, expected: tuple[int, int]) -> None:
 
 
 def unique_pages(pages: dict[Path, str]) -> dict[Path, str]:
-    """Drops copies: both Google Play listings show the same pages."""
-    unique: dict[str, Path] = {}
-    for path in pages:
-        unique.setdefault(hashlib.sha256(path.read_bytes()).hexdigest(), path)
+    """Drops copies of a scene: both Google Play listings show the same pages.
+    A copy in the place of another scene stays, and fails."""
+    unique: dict[tuple[str, str], Path] = {}
+    for path, scene in pages.items():
+        unique.setdefault((scene, hashlib.sha256(path.read_bytes()).hexdigest()), path)
     return {path: pages[path] for path in unique.values()}
 
 

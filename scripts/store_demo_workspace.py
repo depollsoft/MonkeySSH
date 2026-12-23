@@ -19,6 +19,7 @@ import platform
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -364,6 +365,7 @@ class StoreDemo:
     def __init__(self) -> None:
         require_agents()
         remove_stale_runs()
+        require_no_saved_workspace()
         self.username = getpass.getuser()
         self.port = _free_local_port()
         self.preview_port = _free_local_port()
@@ -627,9 +629,29 @@ def monkeymux_environment(runtime: Path) -> dict[str, str]:
     return {**env, 'XDG_RUNTIME_DIR': str(runtime)}
 
 
+def require_no_saved_workspace() -> None:
+    """Fails when a capture would replace somebody's own workspace.
+
+    MonkeyMux saves the windows of a workspace for after a restart, by its name
+    alone, whatever its runtime directory is.
+    """
+    name = hashlib.sha256(WORKSPACE.encode()).hexdigest()[:24]
+    saved = Path.home() / '.monkeyssh/state/workspaces' / f'{name}.json'
+    if saved.exists():
+        raise RuntimeError(
+            f'There is a MonkeyMux workspace called {WORKSPACE} already, and a capture '
+            f'would replace its saved windows. Close it, or delete {saved} if an '
+            'interrupted capture left it behind.',
+        )
+
+
 def remove_stale_runs() -> None:
     """Cleans up after captures that were killed before they could."""
     for run in RUN_PARENT.glob(f'{RUN_PREFIX}*'):
+        # Everybody can write to RUN_PARENT, and this runs a program in the folder.
+        info = run.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            continue
         try:
             lock = (run / 'lock').open('r+')
         except OSError:
