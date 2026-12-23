@@ -263,6 +263,7 @@ class AcpSessionManager {
     DateTime Function() clock = DateTime.now,
     Duration detachedTurnPollInterval = const Duration(seconds: 3),
     Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
+    Duration abandonedLoadQuietLimit = const Duration(seconds: 15),
     Duration authStatusRefreshWait = acpAuthStatusRefreshWait,
     Duration handoffRetryBaseDelay = const Duration(seconds: 1),
     String Function()? idempotencyKeyFactory,
@@ -282,6 +283,7 @@ class AcpSessionManager {
        _clock = clock,
        _detachedTurnPollInterval = detachedTurnPollInterval,
        _sessionLoadReplayIdleGap = sessionLoadReplayIdleGap,
+       _abandonedLoadQuietLimit = abandonedLoadQuietLimit,
        _authStatusRefreshWait = authStatusRefreshWait,
        _handoffRetryBaseDelay = handoffRetryBaseDelay,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
@@ -304,6 +306,10 @@ class AcpSessionManager {
   final DateTime Function() _clock;
   final Duration _detachedTurnPollInterval;
   final Duration? _sessionLoadReplayIdleGap;
+
+  /// How long the bridge may send nothing before a history load that its chat
+  /// detached from is given up.
+  final Duration _abandonedLoadQuietLimit;
   final Duration _authStatusRefreshWait;
   final Duration _handoffRetryBaseDelay;
   final String Function() _idempotencyKeyFactory;
@@ -7910,6 +7916,9 @@ class _SessionController {
   /// Completes when the running history load is over, or `null` without one.
   Future<void>? _historyLoadDone;
 
+  /// [_listeningEpoch] as the running history load began.
+  int _historyLoadEpoch = 0;
+
   /// The transcript tail a running history load holds back from the timeline.
   final _loadReplayedTail = <AcpSessionNotification>[];
 
@@ -10642,17 +10651,50 @@ class _SessionController {
     // A load this chat detached from still runs where another chat keeps the
     // connection open. Its replay has to end before the next one starts.
     while (_historyLoadDone != null) {
-      await _historyLoadDone;
+      final running = _historyLoadDone!;
+      if (_historyLoadEpoch == _listeningEpoch) {
+        await running;
+      } else {
+        await _endAbandonedLoad(sessionId, running);
+      }
     }
     _checkSetupAuthorization(cancelled);
     final done = Completer<void>();
     _historyLoadDone = done.future;
+    _historyLoadEpoch = _listeningEpoch;
     try {
       return await _runHistoryLoad(sessionId, workspace, cancelled);
     } finally {
       _historyLoadDone = null;
       done.complete();
     }
+  }
+
+  /// Waits for a load this chat detached from, which completes [ended].
+  ///
+  /// Nothing else limits it, and its answer may have been lost. Once the
+  /// bridge has sent nothing for a while, or after a few such waits in any
+  /// case, its request is cancelled, which ends its worker too.
+  Future<void> _endAbandonedLoad(String sessionId, Future<void> ended) async {
+    for (var waits = 0; waits < 4; waits++) {
+      final delivered = attachment.lastDeliveredSequence;
+      var waiting = false;
+      await ended.timeout(
+        _manager._abandonedLoadQuietLimit,
+        onTimeout: () => waiting = true,
+      );
+      if (!waiting) return;
+      if (attachment.lastDeliveredSequence == delivered) break;
+    }
+    final connection = attachment.client.connection;
+    final requestId = connection.loadRequestId(sessionId);
+    if (requestId != null) connection.cancelRequest(requestId);
+    _diagnostics.info(
+      'acp.session',
+      'abandoned_history_load_cancelled',
+      fields: {'requestPending': requestId != null},
+    );
+    await ended;
   }
 
   Future<AcpSessionSetupResult?> _runHistoryLoad(
@@ -10893,6 +10935,8 @@ class _SessionController {
       loaded = true;
       return result;
     } on AcpRemoteException catch (error) {
+      // Its cancelled request says nothing about the session.
+      if (abandoned()) throw const AcpConnectionClosedException();
       if (!_isAcpSessionAlreadyLoadedError(error, sessionId)) rethrow;
       await settleHistoryLoad();
       _diagnostics.info(
@@ -16272,10 +16316,11 @@ class _SessionController {
   }
 
   /// Whether this copy of the conversation has a gap that a load can still
-  /// fill. Session setup loads the history itself.
+  /// fill, and none is running. Session setup loads the history itself.
   bool get _historyGapOpen =>
       _historyGap &&
       !_historyGapTried &&
+      _historyLoadDone == null &&
       !_disposed &&
       _setupStatus == null &&
       _holdsAttachment &&
@@ -16505,6 +16550,9 @@ class _SessionController {
     final reconnected = connected && !_queueTransportConnected;
     _queueTransportConnected = connected;
     if (reconnected) {
+      // An agent that refused to load the history may do so by now. On the
+      // first connection the setup is still to ask.
+      if (_hadTransportConnect) _historyGapTried = false;
       final shouldConfigureHandoff =
           _hadTransportConnect ||
           _handoffConfigDeferredUntilConnect ||
@@ -16515,6 +16563,7 @@ class _SessionController {
       // connection this one replaces.
       scheduleMicrotask(() {
         if (_disposed || !_queueTransportConnected) return;
+        _fillHistoryGap();
         if (shouldConfigureHandoff) {
           unawaited(
             _configureHandoff().whenComplete(() {
