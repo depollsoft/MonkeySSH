@@ -174,13 +174,13 @@ class _FakeAcpServer implements AcpTransport {
 
   /// When set, a `session/load` pushes an agent message chunk with this text
   /// BEFORE replying, simulating synchronous history replay during the load.
-  final String? replayTextOnLoad;
+  String? replayTextOnLoad;
 
   /// Optional history text synchronously replayed by `session/resume`.
   final String? replayTextOnResume;
 
   /// Fails a load after emitting its history, to exercise partial replay.
-  final String? loadErrorMessage;
+  String? loadErrorMessage;
 
   /// Simulates bridge history delivered during a new attachment's handshake.
   final void Function(_FakeAcpServer server)? onInitialize;
@@ -193,7 +193,7 @@ class _FakeAcpServer implements AcpTransport {
 
   /// Holds the session/load response so reconnecting-state publication can be
   /// observed independently from provider history latency.
-  final Future<void>? loadResponseGate;
+  Future<void>? loadResponseGate;
   final Future<void>? newResponseGate;
 
   /// When set, a `session/load` pushes a permission request with this stable
@@ -11826,6 +11826,133 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(state.warning?.kind, AcpSessionErrorKind.replayOverflow);
         expect(state.status, AcpConnectionStatus.ready);
         expect(state.error, isNull);
+      });
+
+      test('a load that fails is tried again only after a reattach', () async {
+        serve([
+          _FakeAcpServer(),
+          _FakeAcpServer(loadErrorMessage: 'busy'),
+          _FakeAcpServer(replayTextOnLoad: 'the whole conversation'),
+        ]);
+        final key = await startCopilot();
+        say(connector.servers[key.bridgeId]!, key.acpSessionId, 'a', 'early');
+        await _pump();
+        await drop(key);
+        await reattach(key);
+        final failing = connector.servers[key.bridgeId]!;
+        // This transport began with a baseline, so its history has to load.
+        connector.skippedHistoricalReplay = true;
+        reportOverflow(key);
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        expect(failing.loadRequests, hasLength(1));
+        expect(transcript(key), ['early']);
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.idle,
+        );
+
+        connector.skippedHistoricalReplay = false;
+        await drop(key);
+        await reattach(key);
+        expect(transcript(key), ['the whole conversation']);
+      });
+
+      test(
+        'a refused reload does not fail a chat that has its history',
+        () async {
+          isPro = true;
+          final server = _FakeAcpServer(replayTextOnLoad: 'the conversation');
+          serve([server]);
+          // The transport says so for as long as it lives.
+          connector.skippedHistoricalReplay = true;
+          final key = await startCopilot();
+          // The fork keeps the connection, so both reattach to it.
+          expect(
+            await manager.forkSession(key),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          await manager.detachSession(key);
+          connector.lastDeliveredSequences[key.bridgeId] = 5;
+          expect(await reattach(key), isA<AcpSessionLaunchStarted>());
+          expect(transcript(key), ['the conversation']);
+
+          server.loadErrorMessage = 'busy';
+          await manager.detachSession(key);
+          connector.lastDeliveredSequences[key.bridgeId] = 9;
+          final loads = server.loadRequests.length;
+          expect(await reattach(key), isA<AcpSessionLaunchStarted>());
+          expect(server.loadRequests, hasLength(loads + 1));
+          expect(transcript(key), ['the conversation']);
+          expect(
+            manager.state.byKeyValue(key.value)!.status,
+            AcpConnectionStatus.ready,
+          );
+        },
+      );
+
+      test('queued prompts wait for the history to load', () async {
+        serve([
+          _FakeAcpServer(),
+          _FakeAcpServer(replayTextOnLoad: 'the whole conversation')
+            ..holdPrompts = true,
+        ]);
+        final key = await startCopilot();
+        await drop(key);
+        await reattach(key);
+        final server = connector.servers[key.bridgeId]!;
+        final first = manager.prompt(key, const [AcpTextContent('one')]);
+        final second = manager.prompt(key, const [AcpTextContent('two')]);
+        await _waitUntil(() => server.heldPromptCount == 1);
+        reportOverflow(key);
+        await _pump();
+        server.completeNextPrompt();
+        await first;
+        await _waitUntil(() => server.heldPromptCount == 1);
+        server.completeNextPrompt();
+        expect((await second).stopReason, AcpStopReason.endTurn);
+
+        expect(
+          server.methods.where(
+            (method) => method == 'session/prompt' || method == 'session/load',
+          ),
+          ['session/prompt', 'session/load', 'session/prompt'],
+        );
+        expect(transcript(key), ['the whole conversation', 'two']);
+      });
+
+      test('a load left behind by a detach changes nothing', () async {
+        isPro = true;
+        final server = _FakeAcpServer();
+        serve([server]);
+        final key = await startCopilot();
+        expect(await manager.forkSession(key), isA<AcpSessionLaunchStarted>());
+        say(server, key.acpSessionId, 'a', 'early');
+        await _pump();
+        int loads() => server.loadRequests
+            .where((request) => request.$1 == key.acpSessionId)
+            .length;
+
+        final gate = Completer<void>();
+        server
+          ..replayTextOnLoad = 'stale'
+          ..loadResponseGate = gate.future;
+        reportOverflow(key);
+        await _waitUntil(() => loads() == 1);
+        // The fork keeps the connection, and with it the load.
+        await manager.detachSession(key);
+        expect(transcript(key), ['early']);
+
+        server
+          ..replayTextOnLoad = 'the whole conversation'
+          ..loadResponseGate = null;
+        final reattaching = reattach(key);
+        await _pump();
+        gate.complete();
+        expect(await reattaching, isA<AcpSessionLaunchStarted>());
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+
+        expect(transcript(key), ['the whole conversation']);
+        expect(loads(), 2);
       });
 
       test('an agent that cannot load history is left alone', () async {

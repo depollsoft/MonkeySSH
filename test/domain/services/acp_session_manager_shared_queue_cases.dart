@@ -64,16 +64,24 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
     var turnsInFlight = 0;
     // What a bridge says with its hello, to a chat that opens later.
     void Function(FakeAcpTransport wire)? primed;
+    // Runs as the bridge is asked for its status.
+    void Function()? duringStatus;
 
     setUp(() {
       database = AppDatabase.forTesting(NativeDatabase.memory());
       turnsInFlight = 0;
       primed = null;
+      duringStatus = null;
       promptIds = <Object>[];
       promptTexts = <String>[];
       connector = FakeAcpBridgeConnector(
-        metadataBuilder: (bridgeId) =>
-            fakeAcpBridgeMetadata(bridgeId, inFlightTurnCount: turnsInFlight),
+        metadataBuilder: (bridgeId) {
+          duringStatus?.call();
+          return fakeAcpBridgeMetadata(
+            bridgeId,
+            inFlightTurnCount: turnsInFlight,
+          );
+        },
         transportFactory: (_, _, _, {required takeOver}) {
           final wire = FakeAcpTransport(
             onRequest: (wire, id, method, params) {
@@ -339,6 +347,76 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       turnDone(key, waiting.id, result: const {'stopReason': 'max_tokens'});
       expect((await waiting.second).stopReason, AcpStopReason.maxTokens);
       expect(stateOf(key).lastStopReason, AcpStopReason.maxTokens);
+    });
+
+    test('history the bridge no longer had is loaded after a turn the bridge '
+        'started', () async {
+      final key = await start();
+      final waiting = await queueBehindTurn(key);
+      wireOf(key).reply(promptIds.single, const {'stopReason': 'end_turn'});
+      await waiting.first;
+      turnsInFlight = 1;
+      bridgeSends(key, waiting.id, 'two');
+      queueIs(key, const []);
+      await _pump();
+      connector.errorControllers.last.add(
+        const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+          'overflow',
+        ),
+      );
+      await _pump();
+      expect(wireOf(key).methods, isNot(contains('session/load')));
+
+      // The bridge reports the end before the status shows it.
+      turnDone(key, waiting.id, result: const {'stopReason': 'end_turn'});
+      turnsInFlight = 0;
+      await waiting.second;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(
+        wireOf(key).methods.where((method) => method == 'session/load'),
+        hasLength(1),
+      );
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    });
+
+    test('a prompt written as the history is about to load waits here for '
+        'it', () async {
+      final key = await start();
+      await anotherDevicesTurn(key);
+      connector.errorControllers.last.add(
+        const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+          'overflow',
+        ),
+      );
+      await _pump();
+      // While a turn runs the bridge takes prompts as ever, and sends them
+      // even when this device goes away.
+      manager.prompt(key, const [AcpTextContent('early')]).ignore();
+      await _pump();
+      final add = ops(key).single;
+      expect(add['op'], 'add');
+      answer(key, add);
+      // It sends that one, whose turn ends.
+      bridgeSends(key, add['id']! as String, 'early');
+      queueIs(key, const []);
+      await _pump();
+
+      duringStatus = () {
+        duringStatus = null;
+        turnsInFlight = 0;
+        manager.prompt(key, const [AcpTextContent('late')]).ignore();
+      };
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(ops(key), [add]);
+      expect(
+        wireOf(key).methods.where(
+          (method) => method == 'session/load' || method == 'session/prompt',
+        ),
+        ['session/load', 'session/prompt'],
+      );
+      expect(promptTexts, ['late']);
     });
 
     test("a steer that still runs keeps the chat busy after the bridge's "
