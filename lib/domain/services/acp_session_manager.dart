@@ -11088,12 +11088,20 @@ class _SessionController {
             ..removeAll(_childrenBackInLoad ?? const {})
             ..removeAll(_childrenInTimeline());
         }
+        _childrenBackInLoad = null;
       } else if (!revoked && replayed != null) {
         // Only the local answers survive a discarded replay. An adopted
         // replay already has them in order among the provider's messages.
         _timelineBuilder.retainQuestionResponsesFrom(replayed);
       }
       _loadingTimelineBuilder = null;
+      if (_childrenBackInLoad case final back? when back.isNotEmpty) {
+        // The load was discarded. What these subagents sent since its answer
+        // was taken for live state of a subagent that is back.
+        final gone = _withDescendants(back);
+        _rememberRewoundChildren(gone);
+        _state = _withoutChildren(_state, gone);
+      }
       _childrenBackInLoad = null;
       _loadingChildLabels = null;
       _deferredLoadLabelFields = null;
@@ -12181,6 +12189,20 @@ class _SessionController {
       _rewoundChildren.contains(sessionId) &&
       !(_childrenBackInLoad?.contains(sessionId) ?? false);
 
+  static AcpSessionState _withoutChildren(
+    AcpSessionState state,
+    Set<String> children,
+  ) => children.isEmpty
+      ? state
+      : state.copyWith(
+          childStates: Map.of(state.childStates)
+            ..removeWhere((id, _) => children.contains(id)),
+          childUsages: Map.of(state.childUsages)
+            ..removeWhere((id, _) => children.contains(id)),
+          liveTools: Map.of(state.liveTools)
+            ..removeWhere((_, tool) => children.contains(tool.sessionId)),
+        );
+
   void _rememberRewoundChildren(Set<String> children) {
     _rewoundChildren.addAll(children);
     while (_rewoundChildren.length > 256) {
@@ -12798,24 +12820,11 @@ class _SessionController {
           case AcpPromptSuggestionsUpdate():
           // The timeline removes the history. Suggestions were for it.
           case AcpSessionRewoundUpdate() when rewinds:
-            next = next.copyWith(
+            next = _withoutChildren(next, rewoundChildren).copyWith(
               promptSuggestions: const <AcpPromptSuggestion>[],
               notices: rewoundOutOfSight
                   ? _enqueueNotice(next.notices, _rewoundOutOfSightNotice)
                   : null,
-              childStates: rewoundChildren.isEmpty
-                  ? null
-                  : (Map.of(next.childStates)
-                      ..removeWhere((id, _) => rewoundChildren.contains(id))),
-              childUsages: rewoundChildren.isEmpty
-                  ? null
-                  : (Map.of(next.childUsages)
-                      ..removeWhere((id, _) => rewoundChildren.contains(id))),
-              liveTools: rewoundChildren.isEmpty
-                  ? null
-                  : (Map.of(next.liveTools)..removeWhere(
-                      (_, tool) => rewoundChildren.contains(tool.sessionId),
-                    )),
             );
             if (rewoundOutOfSight) {
               _diagnostics.warning('acp.session', 'rewind_not_placed');

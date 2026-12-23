@@ -55,8 +55,8 @@ class _Agent implements AcpDecodedTransport {
   int? loadErrorCode;
   int loads = 0;
 
-  /// Live updates sent right after the `session/load` response.
-  final List<Map<String, Object?>> afterLoad;
+  /// Live updates sent right after the `session/load` response or error.
+  List<Map<String, Object?>> afterLoad;
   final _frames = StreamController<AcpDecodedFrame>();
   Map<String, Object?>? initializeParams;
   final forkParams = <Map<String, Object?>>[];
@@ -140,9 +140,9 @@ class _Agent implements AcpDecodedTransport {
             'id': id,
             'error': {'code': code, 'message': 'No'},
           });
-          return;
+        } else {
+          _reply(id, <String, Object?>{});
         }
-        _reply(id, <String, Object?>{});
         for (final update in afterLoad) {
           push(params['sessionId']! as String, update);
         }
@@ -1031,11 +1031,13 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           final loads = agent.loads;
           agent
             ..replayOnLoad = [answer('m1'), launch]
+            ..afterLoad = [launch]
             ..loadErrorCode = fails ? -32603 : null;
           joining.inFlightTurns = 0;
           await _pump();
           await _pump();
           expect(agent.loads, loads + 1);
+          expect(shown(), !fails);
           agent
             ..push('stored', launch)
             ..push('gone', answer('g1'));
