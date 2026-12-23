@@ -615,25 +615,21 @@ void registerWidgetAcpSessionMetaTests() {
         await tester.tap(toggle);
         await tester.pumpAndSettle();
 
-        // Remembered model-dependent effort ('max') stays visible instead of
-        // silently displaying the default model's 'Medium', and can be
-        // explicitly overridden back to 'Medium'.
+        // Remembered model-dependent effort ('max') stays visible while Opus
+        // is selected.
         expect(find.text('max'), findsOneWidget);
-        final effort = find.widgetWithText(ListTile, 'Effort');
-        await tester.ensureVisible(effort);
-        await tester.tap(effort);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Medium'));
-        await tester.pumpAndSettle();
 
-        // Switching model back to the agent default (Sonnet) includes the
-        // explicit reset in initialConfigOptions so it overrides saved Opus.
+        // Switching model back to the agent default (Sonnet) stops displaying
+        // 'max' (which Sonnet does not offer) and emits a reset to 'medium'
+        // along with 'model': 'sonnet' in initialConfigOptions.
         final model = find.widgetWithText(ListTile, 'Model');
         await tester.ensureVisible(model);
         await tester.tap(model);
         await tester.pumpAndSettle();
         await tester.tap(find.text('Sonnet'));
         await tester.pumpAndSettle();
+        expect(find.text('max'), findsNothing);
+        expect(find.text('Medium'), findsOneWidget);
 
         final start = find.widgetWithText(FilledButton, 'Start session');
         await tester.ensureVisible(start);
@@ -642,6 +638,9 @@ void registerWidgetAcpSessionMetaTests() {
 
         final sent = manager.startWorkspaces.single!.initialConfigOptions;
         expect(sent, {'model': 'sonnet', 'effort': 'medium'});
+        expect(manager.startWorkspaces.single!.initialConfigModelOptionIds, {
+          'model',
+        });
         // Sheet does not pre-write storage before AcpSessionManager confirms
         // the launch on session/new.
         final saved = await store.read(1, AcpBuiltinProviderIds.claudeAgent);

@@ -383,6 +383,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ),
         loadSaved: () async =>
             (await configStore.read(hostId, providerId)).configOptions,
+        loadSavedPermissionOptionIds: () async =>
+            (await configStore.read(hostId, providerId)).permissionOptionIds,
         skipSavedPermissions: () async =>
             (await launchPrefs.getPreferencesForHost(hostId)).startInYoloMode,
       )..start();
@@ -479,9 +481,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     String providerId,
   ) {
     final options = _workspace.options;
+    final optionsController = _sessionOptions[(hostId, providerId)];
     final picks =
-        _sessionOptions[(hostId, providerId)]?.initialConfigOptions ??
-        const <String, Object>{};
+        optionsController?.initialConfigOptions ?? const <String, Object>{};
     if (picks.isEmpty) return options;
     return AcpSessionWorkspaceOptions(
       instructions: options.instructions,
@@ -489,6 +491,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       mcpServerIds: options.mcpServerIds,
       additionalDirectories: options.additionalDirectories,
       initialConfigOptions: picks,
+      initialConfigModelOptionIds:
+          optionsController?.modelOptionIds ?? const <String>{},
     );
   }
 

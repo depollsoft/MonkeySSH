@@ -115,6 +115,18 @@ void main() {
         ('fast', true),
       ]);
 
+      // Non-literal explicit model selector IDs still sort ahead of saved
+      // effort.
+      final nonLiteralModel = mergeAcpInitialConfigOptions(
+        saved: const {'effort': 'max'},
+        explicit: const {'selected_model': 'opus'},
+        explicitModelOptionIds: const {'selected_model'},
+      );
+      expect(nonLiteralModel.entries.map((e) => (e.key, e.value)).toList(), [
+        ('selected_model', 'opus'),
+        ('effort', 'max'),
+      ]);
+
       // Pure explicit picks keep their original order untouched.
       final explicitOnly = mergeAcpInitialConfigOptions(
         saved: const {},
@@ -1496,6 +1508,97 @@ void main() {
         final restarted = await manager.restartSession(key);
         expect(restarted, isA<AcpSessionLaunchStarted>());
         expect(setCalls, ['model=opus']);
+      },
+    );
+
+    test(
+      'skips saved permissionOptionIds on YOLO host even when new session '
+      'omits category, and clears one-time initialConfigOptions on restart',
+      () async {
+        const optionsWithoutCategory = <Map<String, Object?>>[
+          ..._defaultConfigOptions,
+          {
+            'id': 'sandbox',
+            'name': 'Sandbox',
+            'type': 'select',
+            'currentValue': 'yolo',
+            'options': [
+              {'value': 'ask', 'name': 'Ask'},
+              {'value': 'yolo', 'name': 'YOLO'},
+            ],
+          },
+        ];
+        await configStore.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'sandbox': 'ask'},
+          permissionOptionIds: const {'sandbox'},
+        );
+        final setCalls = <String>[];
+        final newPayloads = <Object?>[];
+        var nextSession = 0;
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            agentCapabilities: const {
+              'loadSession': true,
+              'sessionCapabilities': {'options': <String, Object?>{}},
+            },
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                newPayloads.add(params['configOptions']);
+                var opts = optionsWithoutCategory;
+                final sent = params['configOptions'];
+                if (sent is List) {
+                  for (final entry in sent.whereType<Map>()) {
+                    opts = _applyOptionChange(
+                      opts,
+                      entry['configId']! as String,
+                      entry['value']!,
+                    );
+                  }
+                }
+                transport.reply(id, {
+                  'sessionId': 's-${++nextSession}',
+                  'configOptions': opts,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                setCalls.add('${params['configId']}=${params['value']}');
+                transport.reply(id, {
+                  'configOptions': _applyOptionChange(
+                    optionsWithoutCategory,
+                    params['configId']! as String,
+                    params['value']!,
+                  ),
+                });
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+
+        final key = await startNew(
+          manager,
+          autoApprovePermissions: true,
+          workspace: AcpSessionWorkspaceOptions(
+            initialConfigOptions: const {'model': 'sonnet'},
+          ),
+        );
+        await manager.setConfigOption(key, configId: 'model', value: 'opus');
+        newPayloads.clear();
+        setCalls.clear();
+
+        final restarted = await manager.restartSession(key);
+        expect(restarted, isA<AcpSessionLaunchStarted>());
+        expect(newPayloads.single, [
+          {'configId': 'model', 'value': 'opus'},
+        ]);
+        expect(setCalls, isEmpty);
       },
     );
   });

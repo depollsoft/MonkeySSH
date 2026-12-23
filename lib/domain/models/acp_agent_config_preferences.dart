@@ -438,12 +438,14 @@ List<AcpSessionConfigOption> orderAcpConfigOptionsForApply(
 /// defaults; explicit picks are still honored.
 ///
 /// When [saved] contributes no entries, [explicit] is returned in its original
-/// order. Otherwise [saved]'s persisted order is preserved (with literal
-/// `model` keys promoted first when no explicit order was recorded).
+/// order. Otherwise [saved]'s persisted order is preserved with literal `model`
+/// keys and any ids in [explicitModelOptionIds] promoted first so the model
+/// applies before dependent options such as effort.
 Map<String, Object> mergeAcpInitialConfigOptions({
   required Map<String, Object> saved,
   required Map<String, Object> explicit,
   Set<String> savedPermissionOptionIds = const <String>{},
+  Set<String> explicitModelOptionIds = const <String>{},
   bool skipSavedPermissions = false,
 }) {
   final filteredSaved = skipSavedPermissions
@@ -455,17 +457,25 @@ Map<String, Object> mergeAcpInitialConfigOptions({
         }
       : saved;
   if (filteredSaved.isEmpty) return explicit;
-  if (explicit.isEmpty) return _prioritizeModelOption(filteredSaved);
+  if (explicit.isEmpty) {
+    return _prioritizeModelOption(
+      filteredSaved,
+      extraModelIds: explicitModelOptionIds,
+    );
+  }
   final merged = <String, Object>{...filteredSaved, ...explicit};
-  return _prioritizeModelOption(merged);
+  return _prioritizeModelOption(merged, extraModelIds: explicitModelOptionIds);
 }
 
-Map<String, Object> _prioritizeModelOption(Map<String, Object> entries) {
+Map<String, Object> _prioritizeModelOption(
+  Map<String, Object> entries, {
+  Set<String> extraModelIds = const <String>{},
+}) {
   if (entries.length <= 1) return entries;
   final models = <String, Object>{};
   final others = <String, Object>{};
   for (final MapEntry(:key, :value) in entries.entries) {
-    if (key.trim().toLowerCase() == 'model') {
+    if (key.trim().toLowerCase() == 'model' || extraModelIds.contains(key)) {
       models[key] = value;
     } else {
       others[key] = value;

@@ -555,6 +555,7 @@ class AcpSessionManager {
         (autoApprovePermissions
             ? AcpPermissionPolicy.yolo
             : AcpPermissionPolicy.ask),
+    preserveHostYoloPermissions: autoApprovePermissions,
     replace: replace,
     existingSessionId: acpSessionId,
     workspace: workspace,
@@ -1042,6 +1043,7 @@ class AcpSessionManager {
           (autoApprovePermissions
               ? AcpPermissionPolicy.yolo
               : AcpPermissionPolicy.ask),
+      preserveHostYoloPermissions: autoApprovePermissions,
       selectOnSuccess: background == null,
       knownRemoteBridge: knownRemoteBridge,
       replace: replace,
@@ -1149,6 +1151,7 @@ class AcpSessionManager {
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _BackgroundAttach? background,
     required bool Function()? stillWanted,
+    bool preserveHostYoloPermissions = false,
   }) async {
     if (_disposed) throw const AcpConnectionClosedException();
     if (selectOnSuccess) _telemetry.featureOpened();
@@ -1377,6 +1380,7 @@ class AcpSessionManager {
         launchCommandOverride: launchCommandOverride,
         providerLabelOverride: providerLabelOverride,
         permissionPolicy: permissionPolicy,
+        preserveHostYoloPermissions: preserveHostYoloPermissions,
         selectOnSuccess: selectOnSuccess,
         knownRemoteBridge: null,
         replace: const <AcpSessionKey>[],
@@ -1457,6 +1461,7 @@ class AcpSessionManager {
             chooseAuthentication: chooseAuthentication,
             existingSessionId: acpSessionId,
             permissionPolicy: permissionPolicy,
+            preserveHostYoloPermissions: preserveHostYoloPermissions,
             workspace: reconnectWorkspace,
             onSessionPublished: onSessionPublished,
             reservation: reservation,
@@ -1638,6 +1643,7 @@ class AcpSessionManager {
           permissionPolicy: restored
               ? existing._permissionPolicy
               : permissionPolicy,
+          preserveHostYoloPermissions: preserveHostYoloPermissions,
           workspace: reconnectWorkspace,
           liveBridge: liveBridge,
           cancelled: recoveredWindow || restored
@@ -2459,7 +2465,7 @@ class AcpSessionManager {
     // bridge shuts down.
     controller._replacementSessionId = key.acpSessionId;
     final cwd = controller._cwd;
-    final workspace = controller._workspace;
+    final workspace = controller._workspace.withoutInitialConfigOptions();
     final permissionPolicy = controller._permissionPolicy;
     _diagnostics.info(
       'acp.manager',
@@ -2746,7 +2752,7 @@ class AcpSessionManager {
     // bridge shuts down.
     controller._replacementSessionId = key.acpSessionId;
     final cwd = controller._cwd;
-    final workspace = controller._workspace;
+    final workspace = controller._workspace.withoutInitialConfigOptions();
     final permissionPolicy = controller._permissionPolicy;
     _diagnostics.info(
       'acp.manager',
@@ -5686,6 +5692,8 @@ class AcpSessionManager {
         additionalDirectories: directories,
         initialConfigOptions:
             options?.initialConfigOptions ?? const <String, Object>{},
+        initialConfigModelOptionIds:
+            options?.initialConfigModelOptionIds ?? const <String>{},
       ),
     );
   }
@@ -10332,6 +10340,7 @@ class _SessionController {
                 saved: savedConfig.configOptions,
                 explicit: picks,
                 savedPermissionOptionIds: savedConfig.permissionOptionIds,
+                explicitModelOptionIds: _workspace.initialConfigModelOptionIds,
                 skipSavedPermissions: _preserveHostYoloPermissions,
               )
             : const <String, Object>{};
@@ -10360,7 +10369,7 @@ class _SessionController {
         );
         _applySetupResult(result);
         _noteIgnoredInitialConfigOptions(picks, result);
-        if (caps.session.options && picks.isNotEmpty) {
+        if (picks.isNotEmpty) {
           await _rememberConfirmedInitialConfigOptions(
             picks,
             result.configOptions,
@@ -15053,6 +15062,7 @@ class _SessionController {
 
     var applied = 0;
     var failed = 0;
+    var appliedLegacyModel = false;
 
     // Restore legacy model before scanning generic configOptions so agents
     // using legacy models alongside generic effort options expose the saved
@@ -15077,6 +15087,7 @@ class _SessionController {
             timeout: timeout,
           );
           applied++;
+          appliedLegacyModel = true;
           if (_disposed || !_holdsAttachment) return;
           _flushPendingSessionUpdates();
           final latestModels = _state.modelState;
@@ -15110,7 +15121,8 @@ class _SessionController {
       }
     }
 
-    if (!init.agentCapabilities.session.options &&
+    final explicitPicks = _workspace.initialConfigOptions;
+    if ((!init.agentCapabilities.session.options || appliedLegacyModel) &&
         saved.configOptions.isNotEmpty) {
       final attempted = <String>{};
       while (!_disposed && _holdsAttachment && cancelled?.call() != true) {
@@ -15122,9 +15134,12 @@ class _SessionController {
         for (final option in ordered) {
           if (attempted.contains(option.id)) continue;
           if (_preserveHostYoloPermissions &&
-              isAcpPermissionConfigOption(option)) {
+              (saved.permissionOptionIds.contains(option.id) ||
+                  isAcpPermissionConfigOption(option))) {
             continue;
           }
+          // Explicit launch picks win over remembered defaults.
+          if (explicitPicks.containsKey(option.id)) continue;
           final desired = saved.configOptions[option.id];
           if (desired == null) continue;
           final shouldApply = switch (option) {
@@ -17000,6 +17015,7 @@ final class _ResolvedWorkspace {
     this.mcpServers = const <AcpMcpServerConfig>[],
     this.additionalDirectories = const <String>[],
     this.initialConfigOptions = const <String, Object>{},
+    this.initialConfigModelOptionIds = const <String>{},
   });
 
   /// Selected server ids to persist, or `null` when defaults are unresolved.
@@ -17011,6 +17027,22 @@ final class _ResolvedWorkspace {
 
   /// Picks sent only on `session/new`, never persisted or re-sent.
   final Map<String, Object> initialConfigOptions;
+
+  /// Model selector ids among [initialConfigOptions].
+  final Set<String> initialConfigModelOptionIds;
+
+  /// Returns a copy without one-time `session/new` picks, used when restarting
+  /// an already-established session so stale sheet picks are never re-sent.
+  _ResolvedWorkspace withoutInitialConfigOptions() =>
+      initialConfigOptions.isEmpty && initialConfigModelOptionIds.isEmpty
+      ? this
+      : _ResolvedWorkspace(
+          instructions: instructions,
+          systemPromptMode: systemPromptMode,
+          mcpServerIds: mcpServerIds,
+          mcpServers: mcpServers,
+          additionalDirectories: additionalDirectories,
+        );
 
   AcpSessionWorkspaceOptions get options => AcpSessionWorkspaceOptions(
     mcpServerIds: mcpServerIds,
