@@ -415,6 +415,7 @@ func (b *acpBridge) hostNotify(method string, params any) error {
 func (b *acpBridge) hostSessionBusyLocked(sessionID string) bool {
 	return b.push.promptInFlightLocked(sessionID) ||
 		b.hostTurns[sessionID] != nil ||
+		b.rewindInFlightLocked(sessionID) ||
 		len(b.loadingSessions) > 0 ||
 		len(b.sessionSetupRequests) > 0
 }

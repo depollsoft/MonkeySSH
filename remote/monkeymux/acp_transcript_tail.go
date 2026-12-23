@@ -273,6 +273,11 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 		return entry.serial < load.serial && !acpSessionStateKind(entry.kind) &&
 			b.sessionInTreeLocked(entry.sessionID, load.sessionID)
 	})
+	for index := range b.childAssociations {
+		if child := &b.childAssociations[index]; child.replayedIn == id {
+			child.announcedAt = child.replayedAt
+		}
+	}
 }
 
 func (b *acpBridge) removeTranscriptEntriesLocked(remove func(int, *acpTranscriptEntry) bool) {
@@ -291,6 +296,9 @@ func (b *acpBridge) removeTranscriptEntriesLocked(remove func(int, *acpTranscrip
 
 // appendTranscriptLocked records a display notification the provider sent.
 func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint64, data json.RawMessage) {
+	if b.rewoundChildren[sessionID] {
+		return
+	}
 	switch kind {
 	case "cursor_update":
 		b.recordTranscriptCursorLocked(sessionID, data)

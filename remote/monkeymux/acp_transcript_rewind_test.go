@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 )
 
 func rewindTestMessage(kind, id, text string) string {
@@ -112,5 +114,250 @@ func TestAcpTranscriptBoundsCursors(t *testing.T) {
 	}
 	if first := bridge.transcript.cursors[0].cursorID; first != "c5" {
 		t.Fatalf("oldest cursor = %s, want c5", first)
+	}
+}
+
+// A tool that started before the cursor keeps the updates that arrived after
+// it, and they do not move the cut past the messages being removed.
+func TestAcpTranscriptRewindKeepsLateUpdatesOfWhatStays(t *testing.T) {
+	const tool = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read"}}}`
+	const toolDone = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}`
+	for name, anchor := range map[string]string{
+		"after the tool":     `{"type":"tool_call","toolCallId":"t1","position":"after"}`,
+		"before the message": `{"type":"user_message","messageId":"u2","position":"before"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bridge := newTestAcpBridge()
+			for _, frame := range []string{
+				tool,
+				rewindTestMessage("user_message", "u2", "second"),
+				rewindTestMessage("agent_message_chunk", "a2", "two"),
+				toolDone,
+				rewindTestCursor("c2", anchor),
+				rewindTestRewound("c2"),
+			} {
+				publishTranscriptTest(t, bridge, frame)
+			}
+			assertTranscriptTail(t, readTranscriptTail(t, bridge),
+				transcriptTestUpdate{"tool_call", ""},
+				transcriptTestUpdate{"tool_call_update", ""},
+			)
+		})
+	}
+}
+
+func rewindTestChildren(bridge *acpBridge) string {
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	var children []string
+	for index, child := range bridge.childAssociations {
+		if bridge.childIndex[child.Update.Child] != index {
+			return "childIndex is out of step"
+		}
+		children = append(children, child.Update.Child)
+	}
+	for _, entry := range bridge.transcript.entries {
+		children = append(children, entry.sessionID+":"+entry.kind)
+	}
+	return strings.Join(children, " ")
+}
+
+func TestAcpTranscriptRewindForgetsTheSubagentsItRemoves(t *testing.T) {
+	bridge := newTestAcpBridge()
+	child := func(parent, id string) {
+		t.Helper()
+		publishTranscriptTest(t, bridge, string(subagentUpdate(parent, id, `{"state":"running"}`)))
+		publishTranscriptTest(t, bridge, transcriptTestSessionUpdate(id, "agent_message_chunk", id+"-1", id))
+	}
+	publishTranscriptTest(t, bridge, rewindTestMessage("user_message", "u1", "first"))
+	child("root", "kept")
+	publishTranscriptTest(t, bridge, rewindTestMessage("user_message", "u2", "second"))
+	publishTranscriptTest(t, bridge, rewindTestCursor("c2", `{"type":"user_message","messageId":"u2","position":"before"}`))
+	child("root", "gone")
+	child("gone", "nested")
+	if got := bridge.snapshot().ActiveChildren; got != 3 {
+		t.Fatalf("active subagents = %d, want 3", got)
+	}
+
+	publishTranscriptTest(t, bridge, rewindTestRewound("c2"))
+	const want = "kept root:user_message kept:agent_message_chunk"
+	if got := rewindTestChildren(bridge); got != want {
+		t.Fatalf("after the rewind = %s, want %s", got, want)
+	}
+	if got := bridge.snapshot().ActiveChildren; got != 1 {
+		t.Fatalf("active subagents = %d, want only the kept one", got)
+	}
+	bridge.mu.Lock()
+	if bridge.provisionalChildren != 1 {
+		t.Errorf("provisional children = %d, want 1", bridge.provisionalChildren)
+	}
+	bridge.mu.Unlock()
+
+	// What a removed subagent still sends does not bring it back.
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "gone", `{"state":"idle","stopReason":"cancelled"}`)))
+	publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("gone", "agent_message_chunk", "gone-2", "late"))
+	child("nested", "later")
+	if got := rewindTestChildren(bridge); got != want {
+		t.Fatalf("after late updates = %s, want %s", got, want)
+	}
+
+	// A history load that still has it does.
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, rewindTestMessage("user_message", "u1", "first"))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "gone", "")))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"result":{}}`)
+	if got := rewindTestChildren(bridge); !strings.Contains(got, "gone") {
+		t.Fatalf("after a load = %s, want the subagent back", got)
+	}
+}
+
+// A load replays a subagent's announcement later than it first arrived, so
+// the subagent takes its place in the history the load brought.
+func TestAcpTranscriptRewindPlacesSubagentsWhereALoadPutThem(t *testing.T) {
+	bridge := newTestAcpBridge()
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "child", "")))
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	for _, frame := range []string{
+		rewindTestMessage("user_message", "u1", "first"),
+		rewindTestCursor("c1", `{"type":"user_message","messageId":"u1","position":"after"}`),
+		rewindTestMessage("agent_message_chunk", "a1", "one"),
+		string(subagentUpdate("root", "child", "")),
+		`{"jsonrpc":"2.0","id":5,"result":{}}`,
+		rewindTestRewound("c1"),
+	} {
+		publishTranscriptTest(t, bridge, frame)
+	}
+	if got := rewindTestChildren(bridge); got != "root:user_message" {
+		t.Fatalf("after the rewind = %s, want no subagent", got)
+	}
+}
+
+const (
+	testRewindInput = `{"jsonrpc":"2.0","id":"rewind-1","method":"session/rewind","params":{"sessionId":"s","cursorId":"c1"}}`
+	testPadSteer    = `{"jsonrpc":"2.0","id":"steer-pad","method":"_session/steering","params":{"sessionId":"s","prompt":[{"type":"text","text":"and the pad"}]}}`
+)
+
+// While one device's rewind is under way, another device's prompt would be
+// shown to everyone and then removed with the messages being rewound.
+func TestAcpRewindKeepsPromptsOfOtherDevicesOut(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	clock := newTestLeaseClock(bridge)
+	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+	refused := func(id string) {
+		t.Helper()
+		message := readTestAcpFrame(t, iphoneReader, iphone)
+		if text := string(message.Data); !strings.Contains(text, id) || !strings.Contains(text, `"code":-32603`) {
+			t.Fatalf("answer = %#v (data %s), want %s refused", message, text, id)
+		}
+		// The other device hears nothing of it.
+		if message := readTestAcpFrame(t, ipadReader, ipad); !message.Passive || len(message.Data) != 0 {
+			t.Fatalf("iPad got %s", message.Data)
+		}
+	}
+	sendTestClientInput(t, ipad, testRewindInput)
+	if line := nextProviderLine(t, lines); line != testRewindInput {
+		t.Fatalf("provider input = %s, want the rewind", line)
+	}
+	sendTestClientInput(t, iphone, testPhonePrompt)
+	refused(`"prompt-phone"`)
+	sendTestClientInput(t, iphone, testPadSteer)
+	refused(`"steer-pad"`)
+	sendTestClientInput(t, iphone, strings.Replace(testRewindInput, "rewind-1", "rewind-2", 1))
+	refused(`"rewind-2"`)
+	expectNoProviderLine(t, lines)
+	bridge.mu.Lock()
+	busy, held := bridge.hostSessionBusyLocked("s"), bridge.queueSessionBusyLocked("s")
+	bridge.mu.Unlock()
+	if !busy || !held {
+		t.Fatalf("host busy = %v, queue busy = %v, want both to wait", busy, held)
+	}
+
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"rewind-1","result":{}}`)
+	sendTestClientInput(t, iphone, testPhonePrompt)
+	if line := nextProviderLine(t, lines); line != testPhonePrompt {
+		t.Fatalf("provider input = %s, want the prompt", line)
+	}
+
+	// Now the prompt keeps a rewind out.
+	sendTestClientInput(t, ipad, testRewindInput)
+	expectNoProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"prompt-phone","result":{"stopReason":"end_turn"}}`)
+	sendTestClientInput(t, ipad, testRewindInput)
+	if line := nextProviderLine(t, lines); line != testRewindInput {
+		t.Fatalf("provider input = %s, want the rewind", line)
+	}
+
+	// An agent that never answers does not lock the chat.
+	clock.Advance(acpRewindMaxWait)
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	if bridge.rewindInFlightLocked("s") {
+		t.Fatal("an unanswered rewind still keeps prompts out")
+	}
+}
+
+func TestAcpRewindOfOneSessionLeavesOthersAlone(t *testing.T) {
+	bridge := newTestAcpBridge()
+	trackTranscriptTestRequest(t, bridge, testRewindInput)
+	if err := bridge.admitPrompt(parseAcpEnvelope(json.RawMessage(testPhonePrompt))); err == nil {
+		t.Fatal("prompt of the rewinding session was admitted")
+	}
+	other := strings.Replace(testPhonePrompt, `"sessionId":"s"`, `"sessionId":"other"`, 1)
+	if err := bridge.admitPrompt(parseAcpEnvelope(json.RawMessage(other))); err != nil {
+		t.Fatal(err)
+	}
+	// The provider did not take the rewind.
+	bridge.untrackClientRequest(`"rewind-1"`)
+	if err := bridge.admitPrompt(parseAcpEnvelope(json.RawMessage(testPhonePrompt))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A task handed off by a call that a rewind removed is stopped, and neither
+// its progress nor its result shows up again.
+func TestHandoffTaskOfARewoundCallIsForgotten(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	publish := func(update string) {
+		rig.parent.publish("output", json.RawMessage(
+			`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"parent-1","update":`+update+`}}`), "", nil)
+	}
+	publish(`{"sessionUpdate":"user_message","messageId":"u1","content":[]}`)
+	publish(`{"sessionUpdate":"cursor_update","cursorId":"c1","anchor":{"type":"user_message","messageId":"u1","position":"before"}}`)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"Review calc.py"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	shown := rig.shown("t1")
+	_ = rig.frame(func(data string) bool { return strings.Contains(data, shown) })
+
+	publish(`{"sessionUpdate":"session_rewound","cursorId":"c1"}`)
+	select {
+	case <-child.cancels:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the task was not stopped")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rig.parent.mu.Lock()
+		busy := rig.parent.handoffBusy["parent-1"]
+		rig.parent.mu.Unlock()
+		if !busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the chat still counts the task as running")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rig.noWake(200 * time.Millisecond)
+	if text, _ := rig.call("list_agents", `{}`); strings.Contains(text, "t1") {
+		t.Fatalf("list_agents = %q", text)
+	}
+	if got := rewindTestChildren(rig.parent); strings.Contains(got, shown) {
+		t.Fatalf("subagents = %s", got)
 	}
 }

@@ -97,6 +97,10 @@ func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, 
 	task.announcing.Lock()
 	defer task.announcing.Unlock()
 	s.mu.Lock()
+	if task.forgotten {
+		s.mu.Unlock()
+		return
+	}
 	reported := map[string]string{"state": "idle", "stopReason": "end_turn"}
 	switch {
 	case task.status == handoffTaskRunning && len(task.relayed) > 0:
@@ -315,9 +319,11 @@ func (s *handoffBridgeState) relay(b *acpBridge, task *handoffTask, frame acpHos
 		modelChanged := s.observeHandoffSessionUpdate(task, frame.envelope.Params)
 		if handoffRelaysUpdate(frame.envelope.Params) {
 			s.mu.Lock()
-			own := task.childSession
+			own, forgotten := task.childSession, task.forgotten
 			s.mu.Unlock()
-			b.hostPublishLive(handoffShowAs(frame.data, own, task.shown))
+			if !forgotten {
+				b.hostPublishLive(handoffShowAs(frame.data, own, task.shown))
+			}
 		}
 		if modelChanged {
 			go s.announce(b, task, false)
@@ -332,10 +338,10 @@ func (s *handoffBridgeState) relayRequest(b *acpBridge, task *handoffTask, frame
 		return
 	}
 	s.mu.Lock()
-	own := task.childSession
+	own, forgotten := task.childSession, task.forgotten
 	s.mu.Unlock()
 	var fields map[string]json.RawMessage
-	if (!permission && method != acpElicitationMethod) ||
+	if forgotten || (!permission && method != acpElicitationMethod) ||
 		json.Unmarshal(handoffShowAs(frame.data, own, task.shown), &fields) != nil {
 		handoffRefuseRequest(task.child, frame.envelope.ID, permission)
 		return

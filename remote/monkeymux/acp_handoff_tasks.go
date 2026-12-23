@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -117,6 +118,9 @@ type handoffTask struct {
 	observedUpdateCh  chan struct{}
 	// closed is set once the agent was stopped; the task keeps its result.
 	closed bool
+	// forgotten is set once a rewind removed the call that handed the task
+	// off. Nothing about it is shown any more.
+	forgotten bool
 	// relayed holds the agent's requests that wait for a client's answer,
 	// by the id this bridge published them under.
 	relayed map[string]handoffRelayedRequest
@@ -800,6 +804,32 @@ func (s *handoffBridgeState) trimTasksLocked() []*handoffTask {
 		s.tasks = append(s.tasks[:index], s.tasks[index+1:]...)
 	}
 	return forgotten
+}
+
+// forgetRewound stops and forgets the tasks shown as the given sessions, once
+// a rewind removed the calls that handed them off. The calling agent does not
+// know them any more, so it is told nothing.
+func (s *handoffBridgeState) forgetRewound(b *acpBridge, shown map[string]bool) {
+	sessions := map[string]bool{}
+	var forgotten []*handoffTask
+	s.mu.Lock()
+	s.tasks = slices.DeleteFunc(s.tasks, func(task *handoffTask) bool {
+		if !shown[task.shown] {
+			return false
+		}
+		task.forgotten, task.quiet = true, true
+		sessions[task.session] = true
+		forgotten = append(forgotten, task)
+		return true
+	})
+	s.mu.Unlock()
+	for _, task := range forgotten {
+		s.stopTask(b, task, true)
+		s.closeTask(task)
+	}
+	for session := range sessions {
+		s.syncBusy(b, session)
+	}
 }
 
 // blockedOnLocked reports what a running task waits on the user for:
