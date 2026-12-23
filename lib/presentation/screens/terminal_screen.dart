@@ -10451,10 +10451,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final window = switch (last) {
       null => null,
       LastViewedTerminal() when active?.isNativeAcp != true => null,
-      LastViewedChat() when _userDetachedFrom(last) => null,
       _ => last.findIn(windows),
     };
-    if (window != null) {
+    if (window != null &&
+        !(last is LastViewedChat &&
+            _userDetachedFrom(window, last.acpSessionId))) {
       return (
         window: window,
         // Another device can have moved the bridge to a different fork.
@@ -10470,16 +10471,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
-  bool _userDetachedFrom(LastViewedChat chat) {
+  // A restart gives the chat a new bridge, and its state moves there with it.
+  bool _userDetachedFrom(TmuxWindow window, String sessionId) {
     final tracked = ref
         .read(acpSessionManagerProvider)
         .state
         .byKeyValue(
           AcpSessionKey.of(
             hostId: widget.hostId,
-            providerId: chat.providerId,
-            bridgeId: chat.bridgeId,
-            acpSessionId: chat.acpSessionId,
+            providerId: window.nativeAcpProviderId!,
+            bridgeId: window.nativeAcpBridgeId!,
+            acpSessionId: sessionId,
           ).value,
         );
     return tracked?.status == AcpConnectionStatus.detached &&
