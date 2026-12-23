@@ -126,6 +126,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../helpers/fake_wakelock_plus_platform.dart';
 import '../../helpers/mocks.dart' show MockSSHSession;
+import '../../helpers/prompt_rail.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
 import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
@@ -24903,15 +24904,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 ),
               );
             }
-            for (final key in [
-              'acp-scroll-to-top',
-              'acp-previous-user-message',
-            ]) {
-              expect(
-                find.byKey(ValueKey<String>(key)).hitTestable(),
-                findsOneWidget,
-              );
-            }
+            expect(promptRail.hitTestable(), findsOneWidget);
 
             for (final tooltip in ['Browse files', 'Hide extra keys']) {
               expect(
@@ -24987,10 +24980,20 @@ void registerTerminalScreenTests({required int partIndex}) {
             lessThanOrEqualTo(jumpRect.top),
           );
 
-          // Opening the keyboard shrinks the vertical bar so the scroll
-          // controls fall back into the chat pane instead of colliding with
-          // rail keys.
+          // Opening the keyboard shrinks the vertical bar. The rail shortens
+          // while there is room for both controls beside the kept keys.
           tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(
+            tester.getRect(findTooltip('Jump to latest')).center.dx,
+            closeTo(innerVerticalBar.itemColumn.center.dx, 0.01),
+          );
+          expect(tester.getSize(promptRail).height, lessThan(navRect.height));
+
+          // A taller keyboard leaves no such room, so they fall back into the
+          // chat pane instead of colliding with rail keys.
+          tester.view.viewInsets = const FakeViewPadding(bottom: 380);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 250));
 

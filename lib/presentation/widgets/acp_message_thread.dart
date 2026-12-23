@@ -17,6 +17,7 @@ import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_card.dart';
 import 'acp_model_change_entry.dart';
 import 'acp_plan.dart';
+import 'acp_prompt_rail.dart';
 import 'acp_queued_prompt_stack.dart';
 import 'acp_resource_chip.dart';
 import 'acp_status_entry.dart';
@@ -99,29 +100,21 @@ const double _stickyPromptHeight = kAcpThreadStickyPromptHeight;
 /// to the transcript, which the summary would mostly cover.
 const double kAcpThreadStickyPromptMinHeight = 2 * kAcpThreadStickyPromptHeight;
 
-/// Shortest viewport that shows the prompt navigation, which is three
-/// 48 pt buttons tall.
+/// How far from the edge the prompt rail takes a drag when it stands in the
+/// thread's margin. It is narrow, so a scroll near the edge stays a scroll.
+const double _marginPromptRailWidth = 24;
+
+/// Shortest viewport that shows the prompt rail.
 const double kAcpThreadPromptNavigationMinHeight = 160;
 
-/// Height of the prompt navigation capsule when placed in the system vertical
-/// bar: three 44 pt keys separated by two 1 pt dividers.
-const double kAcpVerticalBarPromptNavigationHeight =
-    3 * verticalBarItemExtent + _promptNavigationDividersHeight;
+/// Room in the vertical bar that shows both chat scroll controls well: a
+/// prompt rail of a dozen dots above the Jump to latest key.
+const double kAcpVerticalBarScrollControlsHeight =
+    110 + verticalBarItemGap + verticalBarItemExtent;
 
-/// Least height of the prompt navigation capsule in the vertical bar. Where
-/// the bar is short its keys give up some height, down to 36 pt, before the
-/// capsule leaves the bar for the transcript.
-const double kAcpVerticalBarPromptNavigationMinHeight =
-    3 * 36 + _promptNavigationDividersHeight;
-
-/// Least room in the vertical bar that holds both chat scroll controls: the
-/// prompt navigation above the Jump to latest key.
+/// Least room in the vertical bar that holds both chat scroll controls.
 const double kAcpVerticalBarScrollControlsMinHeight =
-    kAcpVerticalBarPromptNavigationMinHeight +
-    verticalBarItemGap +
-    verticalBarItemExtent;
-
-const double _promptNavigationDividersHeight = 2;
+    AcpPromptRail.minHeight + verticalBarItemGap + verticalBarItemExtent;
 
 /// Characters of transcript prose a line holds at most on a wide screen.
 /// Transcripts mix prose with code, diffs and tool output, so they read
@@ -504,6 +497,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   Timer? _promptNavigationHideTimer;
   bool _promptNavigationVisible = false;
   bool _awayFromTop = false;
+  bool _atEnd = false;
+
+  // The entries the prompt rail stops at, and the one it last jumped to. That
+  // one stays current until something else scrolls the chat, since a prompt
+  // near the end cannot reach the top of the viewport.
+  List<int> _promptStops = const [];
+  int? _heldPromptStop;
   bool _stickyUpdateScheduled = false;
   bool _tailAnchorScheduled = false;
   bool _userOwnsScrollPosition = false;
@@ -678,6 +678,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     if (!oldWidget.followTail && widget.followTail) {
       _userOwnsScrollPosition = false;
+      _heldPromptStop = null;
       _setTargetAtViewportTop(false);
     } else if (oldWidget.followTail &&
         !widget.followTail &&
@@ -738,6 +739,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
     final generation = ++_searchRevealGeneration;
     _userOwnsScrollPosition = true;
+    _heldPromptStop = null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || widget.searchFocus?.serial != focus.serial) return;
       if (focus.entryIndex < 0 || focus.entryIndex >= widget.entries.length) {
@@ -789,6 +791,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     // Jumping is the user moving through the transcript, so it suspends
     // live-follow like a drag does.
     _userOwnsScrollPosition = true;
+    _heldPromptStop = null;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted ||
           divider.entryIndex < 0 ||
@@ -1596,6 +1599,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         stickyPromptIndex: null,
         firstEntryIndex: null,
         awayFromTop: false,
+        atEnd: false,
       );
       _reportStickyPromptVisibility(false);
       _reportUnreadDividerPosition(null);
@@ -1608,6 +1612,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         stickyPromptIndex: null,
         firstEntryIndex: null,
         awayFromTop: false,
+        atEnd: false,
       );
       _reportStickyPromptVisibility(false);
       _reportUnreadDividerPosition(null);
@@ -1642,6 +1647,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       awayFromTop:
           _controller.position.pixels >
           _controller.position.minScrollExtent + 1,
+      // A line of slack, so a streaming reply does not flip it.
+      atEnd: _controller.position.extentAfter < 40,
     );
     _reportStickyPromptVisibility(stickyVisible);
     _reportUnreadDividerPosition(
@@ -1837,51 +1844,71 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     required int? stickyPromptIndex,
     required int? firstEntryIndex,
     required bool awayFromTop,
+    required bool atEnd,
   }) {
     if (_stickyPromptIndex == stickyPromptIndex &&
         _firstVisibleEntryIndex == firstEntryIndex &&
-        _awayFromTop == awayFromTop) {
+        _awayFromTop == awayFromTop &&
+        _atEnd == atEnd) {
       return;
     }
     setState(() {
       _stickyPromptIndex = stickyPromptIndex;
       _firstVisibleEntryIndex = firstEntryIndex;
       _awayFromTop = awayFromTop;
+      _atEnd = atEnd;
     });
   }
 
-  int? _previousUserPromptIndex() {
-    final firstVisible = _firstVisibleEntryIndex;
-    if (firstVisible == null || widget.entries.isEmpty) return null;
-    final start = _stickyPromptIndex ?? firstVisible - 1;
-    if (start < 0) return null;
-    for (
-      var index = start.clamp(0, widget.entries.length - 1);
-      index >= 0;
-      index--
-    ) {
-      final entry = widget.entries[index];
-      if (entry is AcpUserPromptEntry && !entry.queued) {
-        return index;
-      }
+  bool _isSentPrompt(AcpTimelineEntry entry) =>
+      entry is AcpUserPromptEntry && !entry.queued;
+
+  /// The entries the prompt rail stops at: the start of the chat, then every
+  /// sent prompt.
+  List<int> _findPromptStops() => [
+    if (widget.entries.isNotEmpty && !_isSentPrompt(widget.entries.first)) 0,
+    for (final (index, entry) in widget.entries.indexed)
+      if (_isSentPrompt(entry)) index,
+  ];
+
+  /// The stop in [_promptStops] being read: the last one at or above the top
+  /// of the viewport, or the newest at the end of the chat, where it may not
+  /// reach the top.
+  int _currentPromptStop() {
+    if (_heldPromptStop case final held?) {
+      final stop = _promptStops.indexOf(held);
+      if (stop >= 0) return stop;
     }
-    return null;
+    if (_atEnd) return _promptStops.length - 1;
+    final at = _stickyPromptIndex ?? _firstVisibleEntryIndex ?? 0;
+    return math.max(0, _promptStops.lastIndexWhere((entry) => entry <= at));
   }
 
-  int? _nextUserPromptIndex() {
-    final firstVisible = _firstVisibleEntryIndex;
-    if (firstVisible == null || widget.entries.isEmpty) return null;
-    final start = (_stickyPromptIndex ?? firstVisible) + 1;
-    if (start >= widget.entries.length) return null;
-    for (
-      var index = start.clamp(0, widget.entries.length - 1);
-      index < widget.entries.length;
-      index++
-    ) {
-      final entry = widget.entries[index];
-      if (entry is AcpUserPromptEntry && !entry.queued) return index;
+  String _promptStopLabel(int stop) =>
+      switch (widget.entries.elementAtOrNull(_promptStops[stop])) {
+        final AcpUserPromptEntry prompt => acpUserPromptSummary(prompt),
+        _ => 'Start of chat',
+      };
+
+  void _selectPromptStop(int stop) {
+    final entryIndex = _promptStops[stop];
+    if (entryIndex == 0) {
+      _scrollToTop();
+    } else {
+      _navigateToPrompt(entryIndex);
     }
-    return null;
+  }
+
+  void _handlePromptRailActive(bool active) {
+    if (!mounted) return;
+    if (!active) {
+      _showPromptNavigation();
+      return;
+    }
+    _promptNavigationHideTimer?.cancel();
+    if (!_promptNavigationVisible) {
+      setState(() => _promptNavigationVisible = true);
+    }
   }
 
   void _fillUnderfilledTranscript(ScrollPosition position) {
@@ -1968,8 +1995,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _searchRevealGeneration++;
       _searchRevealSeeking = false;
       _userOwnsScrollPosition = true;
-      if (_awaitingInitialTailJump) {
-        setState(() => _awaitingInitialTailJump = false);
+      if (_awaitingInitialTailJump || _heldPromptStop != null) {
+        setState(() {
+          _awaitingInitialTailJump = false;
+          _heldPromptStop = null;
+        });
       }
       _setTargetAtViewportTop(false);
       _showPromptNavigation();
@@ -1977,10 +2007,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return false;
   }
 
-  void _navigateToPrompt(int? entryIndex) {
-    if (entryIndex == null) return;
+  void _navigateToPrompt(int entryIndex) {
     _showPromptNavigation();
-    unawaited(_scrollEntryIntoView(entryIndex));
+    // A newer jump takes over from one still seeking its prompt.
+    final generation = ++_searchRevealGeneration;
+    _searchRevealSeeking = false;
+    setState(() => _heldPromptStop = entryIndex);
+    unawaited(
+      _scrollEntryIntoView(
+        entryIndex,
+        isCurrent: () => generation == _searchRevealGeneration,
+      ),
+    );
   }
 
   void _scrollToTop() {
@@ -1990,9 +2028,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _setTargetAtViewportTop(true);
     final generation = ++_searchRevealGeneration;
     _userOwnsScrollPosition = true;
-    if (_awaitingInitialTailJump) {
-      setState(() => _awaitingInitialTailJump = false);
-    }
+    setState(() {
+      _awaitingInitialTailJump = false;
+      _heldPromptStop = 0;
+    });
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (!_hasEarlierChildren) {
       final destination = _controller.position.minScrollExtent;
@@ -3130,12 +3169,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         stickyCandidate is AcpUserPromptEntry && !stickyCandidate.queued
         ? stickyCandidate
         : null;
-    final previousPromptIndex = _previousUserPromptIndex();
-    final nextPromptIndex = _nextUserPromptIndex();
-    final userPromptCount = widget.entries
-        .whereType<AcpUserPromptEntry>()
-        .where((entry) => !entry.queued)
-        .length;
+    _promptStops = _findPromptStops();
     final hasEarlierSliver = !widget.shrinkWrap && _hasEarlierChildren;
     final hasFooterRow =
         widget.footer != null &&
@@ -3148,26 +3182,45 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _builtEarlierSemanticCount = earlierSemanticCount;
     final semanticChildCount = earlierSemanticCount + _forwardChildren.length;
     final direction = Directionality.of(context);
-    Widget promptNavigation({double? verticalBarHeight}) =>
-        _promptNavigationMemo(
-          (
-            _promptNavigationVisible,
-            _awayFromTop,
-            previousPromptIndex,
-            nextPromptIndex,
-            verticalBarHeight,
-          ),
-          () => _UserPromptNavigation(
-            visible: _promptNavigationVisible,
-            topEnabled: _awayFromTop,
-            previousEnabled: previousPromptIndex != null,
-            nextEnabled: nextPromptIndex != null,
-            onTop: _scrollToTop,
-            onPrevious: () => _navigateToPrompt(previousPromptIndex),
-            onNext: () => _navigateToPrompt(nextPromptIndex),
-            verticalBarHeight: verticalBarHeight,
-          ),
-        );
+    final showsRail = _promptStops.length > 1;
+    // With one stop there is nothing to pick from, only the way back to it.
+    final showsScrollToTop = !showsRail && _awayFromTop;
+    Widget scrollNavigation({
+      bool capsule = false,
+      bool dragOnly = false,
+      double? dotInset,
+      bool labelOnRight = false,
+    }) => _promptNavigationMemo(
+      (
+        _promptNavigationVisible,
+        showsRail,
+        showsRail ? _currentPromptStop() : 0,
+        _promptStops.length,
+        _promptStops.lastOrNull,
+        capsule,
+        dragOnly,
+        dotInset,
+        labelOnRight,
+      ),
+      () => showsRail
+          ? AcpPromptRail(
+              visible: _promptNavigationVisible,
+              count: _promptStops.length,
+              current: _currentPromptStop(),
+              labelAt: _promptStopLabel,
+              onSelected: _selectPromptStop,
+              onActiveChanged: _handlePromptRailActive,
+              capsule: capsule,
+              dragOnly: dragOnly,
+              dotInset: dotInset,
+              labelOnRight: labelOnRight,
+            )
+          : _ScrollToTopButton(
+              visible: _promptNavigationVisible,
+              inVerticalBar: capsule,
+              onPressed: _scrollToTop,
+            ),
+    );
     final threadContent = AcpImageActions(
       resolver: widget.imageResolver,
       onTap: widget.onTapImage,
@@ -3317,16 +3370,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 final gutterBand = widget.shrinkWrap
                     ? null
                     : VerticalBarRailSpaceScope.maybeOf(context);
-                final navigationInGutter =
+                final hasNavigation = showsRail || showsScrollToTop;
+                final navigationInVerticalBar =
                     gutterBand != null &&
                     gutterBand.width >= verticalBarItemExtent &&
-                    gutterBand.height >=
-                        kAcpVerticalBarPromptNavigationMinHeight;
-                final gutterNavigationHeight = math.min(
-                  gutterBand?.height ?? 0,
-                  kAcpVerticalBarPromptNavigationHeight,
-                );
-                final hasNavigation = userPromptCount > 1 || _awayFromTop;
+                    gutterBand.height >= AcpPromptRail.minHeight;
+                final railInMargin =
+                    showsRail && !_scrollControlFitsGutter(gutter);
                 final stickyPromptFits =
                     height >= kAcpThreadStickyPromptMinHeight;
                 if (_stickyPromptFits != stickyPromptFits) {
@@ -3345,42 +3395,42 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           () => _StickyUserPromptSummary(
                             summary: acpUserPromptSummary(stickyPrompt),
                             gutter: gutter,
-                            onTap: () => _navigateToPrompt(stickyIndex),
+                            onTap: () => _navigateToPrompt(stickyIndex!),
                           ),
                         ),
                       ),
-                    if (hasNavigation && navigationInGutter)
-                      VerticalBarRailPortal(
-                        rail: (context) => Positioned(
-                          left:
-                              gutterBand.center.dx - verticalBarItemExtent / 2,
-                          width: verticalBarItemExtent,
-                          top:
-                              gutterBand.center.dy - gutterNavigationHeight / 2,
-                          height: gutterNavigationHeight,
-                          child: Material(
-                            type: MaterialType.transparency,
-                            child: promptNavigation(
-                              verticalBarHeight: gutterNavigationHeight,
-                            ),
-                          ),
-                        ),
-                        child: const SizedBox.shrink(),
-                      )
+                    if (hasNavigation && navigationInVerticalBar)
+                      _buildVerticalBarNavigation(gutterBand, scrollNavigation)
                     else if (hasNavigation &&
                         height >= kAcpThreadPromptNavigationMinHeight)
                       Positioned(
                         top: 0,
-                        left: 0,
-                        right: 0,
-                        bottom: inset,
-                        child: Align(
-                          alignment: Alignment.centerRight,
-                          child: Padding(
-                            padding: EdgeInsets.only(
-                              right: acpScrollControlRightInset(gutter),
-                            ),
-                            child: promptNavigation(),
+                        right: railInMargin
+                            ? _promptRailMargin(context)
+                            : acpScrollControlRightInset(gutter),
+                        width: railInMargin
+                            ? _marginPromptRailWidth
+                            : kMinInteractiveDimension,
+                        height: height,
+                        child: Center(
+                          child: SizedBox(
+                            height: showsRail
+                                ? AcpPromptRail.heightFor(
+                                    _promptStops.length,
+                                    height - 2 * _stickyPromptHeight,
+                                  )
+                                : kMinInteractiveDimension,
+                            child: railInMargin
+                                ? scrollNavigation(
+                                    dragOnly: true,
+                                    dotInset: math.min(
+                                      _marginPromptRailWidth / 2,
+                                      (gutter +
+                                              kAcpMessageThreadPadding.right) /
+                                          2,
+                                    ),
+                                  )
+                                : scrollNavigation(),
                           ),
                         ),
                       ),
@@ -3396,6 +3446,47 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (mcpActions == null) return threadContent;
     return AcpMcpAppActions(data: mcpActions, child: threadContent);
   }
+
+  Widget _buildVerticalBarNavigation(
+    Rect band,
+    Widget Function({bool capsule, bool labelOnRight}) navigation,
+  ) {
+    // One stop leaves only the scroll-to-top key, which is as tall as the
+    // shortest rail.
+    final height = AcpPromptRail.heightFor(_promptStops.length, band.height);
+    return VerticalBarRailPortal(
+      rail: (context) => Positioned(
+        left: band.center.dx - verticalBarItemExtent / 2,
+        width: verticalBarItemExtent,
+        top: band.center.dy - height / 2,
+        height: height,
+        child: Material(
+          type: MaterialType.transparency,
+          child: navigation(
+            capsule: true,
+            labelOnRight: band.center.dx < MediaQuery.sizeOf(context).width / 2,
+          ),
+        ),
+      ),
+      child: const SizedBox.shrink(),
+    );
+  }
+
+  /// Whether the [gutter] beside the reading column holds a scroll control
+  /// clear of the text.
+  bool _scrollControlFitsGutter(double gutter) =>
+      gutter + kAcpMessageThreadPadding.right >=
+      acpScrollControlRightInset(gutter) + kMinInteractiveDimension;
+
+  /// Where the prompt rail starts from the edge without a gutter to stand in:
+  /// past the scrollbar, where the platform draws one.
+  double _promptRailMargin(BuildContext context) =>
+      switch (Theme.of(context).platform) {
+        TargetPlatform.linux ||
+        TargetPlatform.macOS ||
+        TargetPlatform.windows => 10,
+        _ => 0,
+      };
 
   double _gutter(double width) => acpColumnGutter(
     width,
@@ -3475,45 +3566,27 @@ class _RenderSliverRevealAboveBottomOverlay extends RenderProxySliver {
   }
 }
 
-class _UserPromptNavigation extends StatelessWidget {
-  const _UserPromptNavigation({
+/// Leads back to the start of a chat that has no second prompt to jump to,
+/// such as a subagent's transcript.
+class _ScrollToTopButton extends StatelessWidget {
+  const _ScrollToTopButton({
     required this.visible,
-    required this.topEnabled,
-    required this.previousEnabled,
-    required this.nextEnabled,
-    required this.onTop,
-    required this.onPrevious,
-    required this.onNext,
-    this.verticalBarHeight,
+    required this.inVerticalBar,
+    required this.onPressed,
   });
 
   final bool visible;
-  final bool topEnabled;
-  final bool previousEnabled;
-  final bool nextEnabled;
-  final VoidCallback onTop;
-  final VoidCallback onPrevious;
-  final VoidCallback onNext;
-
-  /// The capsule's height in the system vertical bar, or null when it floats
-  /// over the transcript.
-  final double? verticalBarHeight;
+  final bool inVerticalBar;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final verticalBarHeight = this.verticalBarHeight;
-    final inVerticalBar = verticalBarHeight != null;
     final scheme = Theme.of(context).colorScheme;
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    final slotSize = verticalBarHeight == null
-        ? const Size.square(kMinInteractiveDimension)
-        : Size(
-            verticalBarItemExtent,
-            (verticalBarHeight - _promptNavigationDividersHeight) / 3,
-          );
-    final dividerWidth = inVerticalBar ? 24.0 : 28.0;
+    final side = BorderSide(
+      color: inVerticalBar ? scheme.outline : scheme.outlineVariant,
+    );
     return AnimatedOpacity(
-      key: const ValueKey('acp-user-prompt-navigation'),
       opacity: visible ? 1 : 0,
       duration: reduceMotion
           ? Duration.zero
@@ -3528,106 +3601,27 @@ class _UserPromptNavigation extends StatelessWidget {
                 ? scheme.surfaceContainerHighest
                 : scheme.surfaceContainerHigh.withValues(alpha: 0.96),
             shape: inVerticalBar
-                ? StadiumBorder(side: BorderSide(color: scheme.outline))
+                ? CircleBorder(side: side)
                 : RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(FluttyTheme.radiusLg),
-                    side: BorderSide(color: scheme.outlineVariant),
+                    side: side,
                   ),
             clipBehavior: Clip.antiAlias,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _UserPromptNavigationButtonSlot(
-                  key: const ValueKey('acp-scroll-to-top-slot'),
-                  visible: topEnabled,
-                  size: slotSize,
-                  inVerticalBar: inVerticalBar,
-                  buttonKey: const ValueKey('acp-scroll-to-top'),
-                  tooltip: 'Scroll to top',
-                  onPressed: onTop,
-                  icon: const Icon(Icons.vertical_align_top_rounded, size: 19),
-                ),
-                SizedBox(
-                  width: dividerWidth,
-                  child: Divider(height: 1, color: scheme.outlineVariant),
-                ),
-                _UserPromptNavigationButtonSlot(
-                  key: const ValueKey('acp-previous-user-message-slot'),
-                  visible: previousEnabled,
-                  size: slotSize,
-                  inVerticalBar: inVerticalBar,
-                  buttonKey: const ValueKey('acp-previous-user-message'),
-                  tooltip: 'Previous user message',
-                  onPressed: onPrevious,
-                  icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 20),
-                ),
-                SizedBox(
-                  width: dividerWidth,
-                  child: Divider(height: 1, color: scheme.outlineVariant),
-                ),
-                _UserPromptNavigationButtonSlot(
-                  key: const ValueKey('acp-next-user-message-slot'),
-                  visible: nextEnabled,
-                  size: slotSize,
-                  inVerticalBar: inVerticalBar,
-                  buttonKey: const ValueKey('acp-next-user-message'),
-                  tooltip: 'Next user message',
-                  onPressed: onNext,
-                  icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 20),
-                ),
-              ],
+            child: IconButton(
+              tooltip: 'Scroll to top',
+              onPressed: onPressed,
+              style: IconButton.styleFrom(
+                foregroundColor: scheme.onSurface,
+                padding: EdgeInsets.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              icon: const Icon(Icons.vertical_align_top_rounded, size: 20),
             ),
           ),
         ),
       ),
     );
   }
-}
-
-class _UserPromptNavigationButtonSlot extends StatelessWidget {
-  const _UserPromptNavigationButtonSlot({
-    required this.visible,
-    required this.size,
-    required this.inVerticalBar,
-    required this.buttonKey,
-    required this.tooltip,
-    required this.onPressed,
-    required this.icon,
-    super.key,
-  });
-
-  final bool visible;
-  final Size size;
-  final bool inVerticalBar;
-  final Key buttonKey;
-  final String tooltip;
-  final VoidCallback onPressed;
-  final Widget icon;
-
-  @override
-  Widget build(BuildContext context) => SizedBox.fromSize(
-    size: size,
-    child: visible
-        ? IconButton(
-            key: buttonKey,
-            tooltip: tooltip,
-            onPressed: onPressed,
-            style: inVerticalBar
-                ? IconButton.styleFrom(
-                    fixedSize: size,
-                    minimumSize: size,
-                    maximumSize: size,
-                    padding: EdgeInsets.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    foregroundColor: Theme.of(context).colorScheme.onSurface,
-                  )
-                : null,
-            constraints: BoxConstraints.tight(size),
-            padding: EdgeInsets.zero,
-            icon: icon,
-          )
-        : null,
-  );
 }
 
 /// The prompt summary pinned across the top of the viewport. The strip spans

@@ -1,0 +1,222 @@
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
+
+import '../helpers/prompt_rail.dart';
+
+void main() {
+  late List<int> selected;
+  late int behindTaps;
+
+  setUp(() {
+    selected = [];
+    behindTaps = 0;
+  });
+
+  /// Pumps a rail of [count] messages over a page that counts its taps.
+  Future<void> pumpRail(
+    WidgetTester tester, {
+    required int count,
+    int current = 0,
+    bool visible = true,
+    bool dragOnly = false,
+    double room = 120,
+  }) async {
+    var reading = current;
+    var active = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: FluttyTheme.dark,
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => Stack(
+              children: [
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => behindTaps += 1,
+                  ),
+                ),
+                Positioned(
+                  right: 0,
+                  top: 200,
+                  width: 44,
+                  height: AcpPromptRail.heightFor(count, room),
+                  child: AcpPromptRail(
+                    count: count,
+                    current: reading,
+                    labelAt: (index) => 'message text $index',
+                    onSelected: (index) => setState(() {
+                      selected.add(index);
+                      reading = index;
+                    }),
+                    onActiveChanged: (value) => active = value,
+                    visible: visible || active,
+                    dragOnly: dragOnly,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  testWidgets('names each message under the finger and jumps on release', (
+    tester,
+  ) async {
+    final ticks = <Object?>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'HapticFeedback.vibrate') ticks.add(call.arguments);
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    await pumpRail(tester, count: 6);
+    expect(find.textContaining('message text'), findsNothing);
+
+    final rect = tester.getRect(promptRail);
+    // The first dot of six 8 pt apart, centred.
+    final gesture = await tester.startGesture(
+      rect.center - const Offset(0, 20),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('message text 0'), findsOneWidget);
+    expect(find.text('1 of 6'), findsOneWidget);
+
+    await gesture.moveBy(const Offset(0, 16));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('message text 2'), findsOneWidget);
+    expect(ticks, hasLength(2));
+    expect(selected, isEmpty);
+    // The name stands clear of the strip and the finger on it.
+    expect(
+      tester.getRect(find.byKey(const ValueKey('acp-prompt-rail-label'))).right,
+      lessThan(rect.left),
+    );
+
+    await gesture.up();
+    await tester.pump();
+    expect(selected, [2]);
+    expect(find.textContaining('message text'), findsNothing);
+  });
+
+  testWidgets('one drag reaches every message of a long chat', (tester) async {
+    await pumpRail(tester, count: 200, current: 100);
+    expect(tester.getSize(promptRail).height, lessThanOrEqualTo(120));
+
+    var gesture = await tester.startGesture(tester.getCenter(promptRail));
+    await gesture.moveTo(Offset(tester.getCenter(promptRail).dx, 40));
+    await tester.pump();
+    expect(find.text('1 of 200'), findsOneWidget);
+    await gesture.moveTo(Offset(tester.getCenter(promptRail).dx, 560));
+    await tester.pump();
+    expect(find.text('200 of 200'), findsOneWidget);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(selected, [199]);
+
+    gesture = await tester.startGesture(tester.getCenter(promptRail));
+    await gesture.moveTo(Offset(tester.getCenter(promptRail).dx, 40));
+    await gesture.up();
+    expect(selected, [199, 0]);
+  });
+
+  testWidgets('a touch the system takes away jumps nowhere', (tester) async {
+    await pumpRail(tester, count: 6);
+    final gesture = await tester.startGesture(tester.getCenter(promptRail));
+    await gesture.moveBy(const Offset(0, 16));
+    await tester.pump();
+    expect(find.textContaining('message text'), findsOneWidget);
+    await gesture.cancel();
+    await tester.pump();
+    expect(selected, isEmpty);
+    expect(find.textContaining('message text'), findsNothing);
+  });
+
+  testWidgets('over the text only a drag moves it', (tester) async {
+    await pumpRail(tester, count: 6, dragOnly: true);
+    await tester.tapAt(tester.getCenter(promptRail));
+    await tester.pump();
+    expect(behindTaps, 1);
+    expect(selected, isEmpty);
+
+    await jumpToPromptStop(tester, 4);
+    expect(selected, [4]);
+    expect(behindTaps, 1);
+  });
+
+  testWidgets('leaves the page alone while hidden', (tester) async {
+    await pumpRail(tester, count: 6, visible: false);
+    await tester.tapAt(tester.getCenter(promptRail));
+    await tester.pump();
+    expect(behindTaps, 1);
+    expect(selected, isEmpty);
+  });
+
+  testWidgets('a mouse names the message it is over and clicks to it', (
+    tester,
+  ) async {
+    await pumpRail(tester, count: 6);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    await mouse.addPointer(location: Offset.zero);
+    await mouse.moveTo(tester.getCenter(promptRail) + const Offset(0, 20));
+    await tester.pump();
+    expect(find.text('message text 5'), findsOneWidget);
+
+    await mouse.down(tester.getCenter(promptRail) + const Offset(0, 20));
+    await mouse.up();
+    await tester.pump();
+    expect(selected, [5]);
+    await mouse.moveTo(Offset.zero);
+    await tester.pump();
+    expect(find.textContaining('message text'), findsNothing);
+  });
+
+  testWidgets('the arrow keys step while it has focus', (tester) async {
+    await pumpRail(tester, count: 3, current: 1, visible: false);
+    Focus.of(tester.element(promptRail)).requestFocus();
+    await tester.pumpAndSettle();
+    expect(promptRailShows(tester), isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(selected, [2, 1]);
+  });
+
+  testWidgets('a screen reader steps through the messages', (tester) async {
+    final semantics = tester.ensureSemantics();
+    // Reachable even while the strip has faded out.
+    await pumpRail(tester, count: 3, visible: false);
+    final node = find.semantics.byLabel('Your messages');
+    expect(
+      node,
+      isSemantics(
+        value: 'Message 1 of 3: message text 0',
+        increasedValue: 'Message 2 of 3: message text 1',
+        hasIncreaseAction: true,
+        hasDecreaseAction: false,
+      ),
+    );
+    tester.semantics.increase(node);
+    await tester.pump();
+    expect(selected, [1]);
+    expect(node, isSemantics(hasIncreaseAction: true, hasDecreaseAction: true));
+    semantics.dispose();
+  });
+}

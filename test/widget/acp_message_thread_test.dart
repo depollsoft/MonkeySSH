@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
+import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
 import 'package:monkeyssh/presentation/widgets/acp_queued_prompt_stack.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 import 'package:monkeyssh/presentation/widgets/acp_status_entry.dart';
@@ -31,6 +32,7 @@ import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
+import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
@@ -448,10 +450,11 @@ void main() {
         12 + AcpCardMetrics.inset + AcpCardMetrics.leadingExtent / 2,
       );
       expect(
-        tester
-            .getRect(find.byKey(const ValueKey('acp-user-prompt-navigation')))
-            .right,
-        372,
+        tester.getRect(promptRail),
+        // In the margin at the edge, a touch over the text.
+        isA<Rect>()
+            .having((rect) => rect.right, 'right', 380)
+            .having((rect) => rect.width, 'width', 24),
       );
       expect(tester.takeException(), isNull);
     });
@@ -498,66 +501,9 @@ void main() {
         expect(navRect.center.dx, closeTo(freeBand.center.dx, 0.01));
         expect(navRect.center.dy, closeTo(freeBand.center.dy, 0.01));
         expect(navRect.width, verticalBarItemExtent);
-        expect(navRect.height, kAcpVerticalBarPromptNavigationHeight);
+        expect(navRect.height, AcpPromptRail.minHeight);
 
-        await tester.tap(find.byKey(const ValueKey('acp-scroll-to-top')));
-        await tester.pumpAndSettle();
-        expect(controller.offset, closeTo(0, 1));
-        await tester.pump(const Duration(seconds: 4));
-      },
-    );
-
-    testWidgets(
-      'shortens prompt navigation to keep it in a short vertical bar band',
-      (tester) async {
-        const windowSize = Size(466, 678);
-        const freeBand = Rect.fromLTRB(396, 264, 440, 384);
-        final controller = ScrollController();
-        addTearDown(controller.dispose);
-        await tester.binding.setSurfaceSize(windowSize);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.light,
-            home: VerticalBarRailSpaceScope(
-              freeBand: freeBand,
-              child: Scaffold(
-                body: Padding(
-                  padding: const EdgeInsets.only(right: 84),
-                  child: AcpMessageThread(
-                    entries: entries,
-                    controller: controller,
-                    maxContentWidth: 400,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 200));
-
-        expect(
-          tester.getRect(
-            find.byKey(const ValueKey('acp-user-prompt-navigation')),
-          ),
-          freeBand,
-        );
-        final top = tester.getRect(
-          find.byKey(const ValueKey('acp-scroll-to-top-slot')),
-        );
-        final next = tester.getRect(
-          find.byKey(const ValueKey('acp-next-user-message-slot')),
-        );
-        expect(top.top, freeBand.top);
-        expect(next.bottom, closeTo(freeBand.bottom, 0.01));
-        expect(top.height, greaterThanOrEqualTo(36));
-        expect(tester.takeException(), isNull);
-
-        await tester.tap(find.byKey(const ValueKey('acp-scroll-to-top')));
+        await jumpToPromptStop(tester, 0);
         await tester.pumpAndSettle();
         expect(controller.offset, closeTo(0, 1));
         await tester.pump(const Duration(seconds: 4));
@@ -569,7 +515,7 @@ void main() {
       'is too short',
       (tester) async {
         const windowSize = Size(466, 678);
-        const shortBand = Rect.fromLTRB(396, 226, 440, 320);
+        const shortBand = Rect.fromLTRB(396, 226, 440, 266);
         final controller = ScrollController();
         addTearDown(controller.dispose);
         await tester.binding.setSurfaceSize(windowSize);
@@ -602,7 +548,7 @@ void main() {
         final navRect = tester.getRect(
           find.byKey(const ValueKey('acp-user-prompt-navigation')),
         );
-        expect(navRect.right, lessThan(threadRect.right));
+        expect(navRect.right, lessThanOrEqualTo(threadRect.right));
         await tester.pump(const Duration(seconds: 4));
       },
     );
@@ -1765,8 +1711,8 @@ void main() {
         findsOneWidget,
       );
 
-      // Scroll-to-top reaches entry 0 cleanly across the reverse sliver.
-      await tester.tap(find.byKey(const ValueKey('acp-scroll-to-top')));
+      // The rail's start reaches entry 0 cleanly across the reverse sliver.
+      await jumpToChatStart(tester);
       await tester.pumpAndSettle();
       expect(
         controller.offset,
@@ -3415,100 +3361,33 @@ void main() {
     );
     await tester.pump();
 
-    AnimatedOpacity navigation() => tester.widget<AnimatedOpacity>(
-      find.byKey(const ValueKey('acp-user-prompt-navigation')),
-    );
-    expect(navigation().opacity, 0);
-    final topSlot = find.byKey(const ValueKey('acp-scroll-to-top-slot'));
-    final previousSlot = find.byKey(
-      const ValueKey('acp-previous-user-message-slot'),
-    );
-    final nextSlot = find.byKey(const ValueKey('acp-next-user-message-slot'));
-    final initialSlotPositions = [
-      tester.getTopLeft(topSlot),
-      tester.getTopLeft(previousSlot),
-      tester.getTopLeft(nextSlot),
-    ];
-    expect(find.byKey(const ValueKey('acp-scroll-to-top')), findsNothing);
-    expect(
-      find.byKey(const ValueKey('acp-previous-user-message')),
-      findsNothing,
-    );
-    expect(find.byKey(const ValueKey('acp-next-user-message')), findsOneWidget);
+    expect(promptRailShows(tester), isFalse);
+    expect(promptRailStops(tester), (count: 3, current: 0));
 
     await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
     await tester.pump();
     await tester.pump();
-    expect(navigation().opacity, 1);
-    expect([
-      tester.getTopLeft(topSlot),
-      tester.getTopLeft(previousSlot),
-      tester.getTopLeft(nextSlot),
-    ], initialSlotPositions);
-    expect(
-      tester.getSize(find.byKey(const ValueKey('acp-next-user-message'))),
-      const Size(48, 48),
-    );
-    expect(
-      tester
-          .widget<IconButton>(
-            find.byKey(const ValueKey('acp-next-user-message')),
-          )
-          .onPressed,
-      isNotNull,
-    );
-    expect(
-      tester.getSize(find.byKey(const ValueKey('acp-scroll-to-top'))),
-      const Size(48, 48),
-    );
+    expect(promptRailShows(tester), isTrue);
 
-    await tester.tap(find.byKey(const ValueKey('acp-scroll-to-top')));
+    await jumpToPromptStop(tester, 0);
     await tester.pumpAndSettle();
     expect(controller.offset, controller.position.minScrollExtent);
     expect(find.byKey(const ValueKey('prompt-1')), findsOneWidget);
-    expect(find.byKey(const ValueKey('acp-scroll-to-top')), findsNothing);
-    expect(
-      find.byKey(const ValueKey('acp-previous-user-message')),
-      findsNothing,
-    );
-    expect(find.byKey(const ValueKey('acp-next-user-message')), findsOneWidget);
-    expect([
-      tester.getTopLeft(topSlot),
-      tester.getTopLeft(previousSlot),
-      tester.getTopLeft(nextSlot),
-    ], initialSlotPositions);
 
-    await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
-    await tester.pump();
-    await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('acp-next-user-message')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('prompt-2')), findsOneWidget);
+    for (final stop in [1, 0, 2, 1]) {
+      await jumpToPromptStop(tester, stop);
+      await tester.pumpAndSettle();
+      expect(find.byKey(ValueKey('prompt-${stop + 1}')), findsOneWidget);
+      expect(promptRailStops(tester), (count: 3, current: stop));
+    }
 
-    await tester.tap(find.byKey(const ValueKey('acp-previous-user-message')));
+    // Scrolling on moves the dot with the reader.
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, 100));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('prompt-1')), findsOneWidget);
-
-    await tester.tap(find.byKey(const ValueKey('acp-next-user-message')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('prompt-2')), findsOneWidget);
-
-    await tester.tap(find.byKey(const ValueKey('acp-next-user-message')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('prompt-3')), findsOneWidget);
-    expect(find.byKey(const ValueKey('acp-next-user-message')), findsNothing);
-    expect([
-      tester.getTopLeft(topSlot),
-      tester.getTopLeft(previousSlot),
-      tester.getTopLeft(nextSlot),
-    ], initialSlotPositions);
-
-    await tester.tap(find.byKey(const ValueKey('acp-previous-user-message')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('prompt-2')), findsOneWidget);
+    expect(promptRailStops(tester).current, 0);
 
     await tester.pump(const Duration(seconds: 4));
-    expect(navigation().opacity, 0);
+    expect(promptRailShows(tester), isFalse);
 
     await tester.pumpWidget(const SizedBox.shrink());
     controller.dispose();
@@ -3551,7 +3430,7 @@ void main() {
     await tester.pump();
 
     final downwardStart = controller.offset;
-    await tester.tap(find.byKey(const ValueKey('acp-next-user-message')));
+    await jumpToPromptStop(tester, 1);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
     expect(controller.offset, greaterThan(downwardStart));
@@ -3559,7 +3438,7 @@ void main() {
     expect(find.byKey(const ValueKey('motion-prompt-2')), findsOneWidget);
 
     final upwardStart = controller.offset;
-    await tester.tap(find.byKey(const ValueKey('acp-previous-user-message')));
+    await jumpToPromptStop(tester, 0);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
     expect(controller.offset, lessThan(upwardStart));
@@ -4922,24 +4801,15 @@ void main() {
       // from the first sent prompt to the last sent prompt.
       await tester.drag(find.byType(CustomScrollView), const Offset(0, -120));
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('acp-next-user-message')),
-        findsOneWidget,
-      );
+      // The queued prompts get no dots.
+      expect(promptRailStops(tester), (count: 2, current: 0));
 
-      await tester.tap(find.byKey(const ValueKey('acp-next-user-message')));
+      await jumpToPromptStop(tester, 1);
       await tester.pumpAndSettle();
-
-      // Now at the last sent prompt: "Next prompt" must NOT jump into queued
-      // prompts, while "Previous prompt" remains enabled.
-      expect(find.byKey(const ValueKey('acp-next-user-message')), findsNothing);
-      expect(
-        find.byKey(const ValueKey('acp-previous-user-message')),
-        findsOneWidget,
-      );
+      expect(promptRailStops(tester), (count: 2, current: 1));
 
       // Scroll down to the queued stack and expand it; sticky header stays on
-      // the last sent prompt and Next prompt stays unavailable.
+      // the last sent prompt, and so does the rail.
       controller.jumpTo(controller.position.maxScrollExtent);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
@@ -4952,11 +4822,7 @@ void main() {
       );
       expect(stickyFinder, findsOneWidget);
       expect(tester.widget<Text>(stickyFinder).data, 'you · Last sent prompt');
-      expect(find.byKey(const ValueKey('acp-next-user-message')), findsNothing);
-      expect(
-        find.byKey(const ValueKey('acp-previous-user-message')),
-        findsOneWidget,
-      );
+      expect(promptRailStops(tester), (count: 2, current: 1));
     },
   );
 

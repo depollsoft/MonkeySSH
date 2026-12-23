@@ -800,26 +800,28 @@ Set<TerminalVerticalBarControl> resolveTerminalVerticalBarControls({
 /// a chat's scroll controls.
 ///
 /// The controls listed last in [TerminalVerticalBarControl] move to the menu to
-/// make that room. The keyboard, menu and Back keys do not: when the room
-/// would cost one of those, as while the keyboard covers the bar's lower part,
-/// nothing is held back and the page places its controls elsewhere.
+/// make that room. The keyboard, menu and Back keys do not: beside them the
+/// page makes do with less, down to [minimumReservedExtent]. When even that
+/// does not fit, as while the keyboard covers the bar's lower part, nothing is
+/// held back and the page places its controls elsewhere.
 int resolveTerminalVerticalBarCapacity({
   required Rect column,
   required Set<TerminalVerticalBarControl> available,
   double reservedExtent = 0,
+  double minimumReservedExtent = 0,
 }) {
   final capacity = verticalBarItemCapacity(column);
   if (reservedExtent <= 0) return capacity;
-  final remaining =
-      ((column.height - reservedExtent) /
-              (verticalBarItemExtent + verticalBarItemGap))
+  int beside(double extent) =>
+      ((column.height - extent) / (verticalBarItemExtent + verticalBarItemGap))
           .floor();
   final kept = available.intersection(const {
     TerminalVerticalBarControl.keyboard,
     TerminalVerticalBarControl.menu,
     TerminalVerticalBarControl.back,
   }).length;
-  return remaining < kept ? capacity : min(capacity, remaining);
+  if (beside(minimumReservedExtent) < kept) return capacity;
+  return min(capacity, max(kept, beside(reservedExtent)));
 }
 
 /// How the connection screen splits across a fold, such as iPhone Duo's.

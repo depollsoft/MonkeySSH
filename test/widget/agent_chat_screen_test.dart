@@ -6750,6 +6750,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
     await tester.pump(const Duration(milliseconds: 300));
+    // None of the messages are the user's, so there are no dots to jump by.
     await tester.tap(findTooltip('Scroll to top'));
     await tester.pumpAndSettle();
     expect(position().pixels, closeTo(position().minScrollExtent, 1));
@@ -9418,7 +9419,7 @@ void main() {
 
           expect(jumpRect.center.dx, closeTo(tightBand.center.dx, 0.01));
           expect(jumpRect.right, lessThanOrEqualTo(threadRect.left));
-          expect(navRect.right, lessThan(threadRect.right));
+          expect(navRect.right, lessThanOrEqualTo(threadRect.right));
           await tester.pump(const Duration(seconds: 4));
         },
       );

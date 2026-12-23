@@ -129,7 +129,10 @@ import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_diff.dart' show legibleDiffColor;
 import '../widgets/acp_launch_routes.dart';
 import '../widgets/acp_message_thread.dart'
-    show kAcpMessageThreadPadding, kAcpVerticalBarScrollControlsMinHeight;
+    show
+        kAcpMessageThreadPadding,
+        kAcpVerticalBarScrollControlsHeight,
+        kAcpVerticalBarScrollControlsMinHeight;
 import '../widgets/acp_native_badge.dart';
 import '../widgets/acp_native_starting_view.dart';
 import '../widgets/acp_new_session_sheet.dart';
@@ -15865,8 +15868,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               // clear of the conversation. The room is kept while any chat
               // shows, so the keys do not move as the controls come and go.
               reservedExtent: showsNativeAgent && verticalBarBesideContent
-                  ? kAcpVerticalBarScrollControlsMinHeight
+                  ? kAcpVerticalBarScrollControlsHeight
                   : 0,
+              minimumReservedExtent: kAcpVerticalBarScrollControlsMinHeight,
             ),
           )
         : showsProppedControls
