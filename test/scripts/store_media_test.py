@@ -1,6 +1,5 @@
 """Shared store-media subprocess contracts."""
 
-import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -34,23 +33,11 @@ class MediaProbeTest(unittest.TestCase):
         self.assertIn('request.usesLanguageCorrection = correction', scripts[0])
         self.assertIn('let text = passes.joined', scripts[0])
         self.assertEqual(result[Path('/hosts.png')], 'Ada Host Add Host')
-        screenshots._require_ocr_markers('/hosts.png', result[Path('/hosts.png')], ['Add Host'])
-        with self.assertRaisesRegex(ValueError, 'Add Host'):
-            screenshots._require_ocr_markers('/hosts.png', 'Ada Host', ['Add Host'])
 
     def test_screenshot_ocr_requires_macos_and_swift(self):
         with patch.object(screenshots.platform, 'system', return_value='Linux'):
-            with self.assertRaisesRegex(RuntimeError, 'macOS with Swift/Vision'):
-                screenshots._ocr_texts([])
-
-    def test_duration_and_probe_errors(self):
-        with patch.object(store_media.shutil, 'which', return_value='/bin/ffprobe'), \
-             patch.object(store_media.subprocess, 'run', return_value=Mock(stdout='12.5\n')) as run:
-            self.assertEqual(store_media._video_duration(Path('/video.mp4')), 12.5)
-            run.side_effect = subprocess.CalledProcessError(1, 'ffprobe', stderr='invalid media')
-            with self.assertRaises(subprocess.CalledProcessError) as raised:
-                store_media._video_duration(Path('/video.mp4'))
-            self.assertEqual(raised.exception.stderr, 'invalid media')
+            with self.assertRaisesRegex(RuntimeError, 'macOS with Swift and Vision'):
+                screenshots.validate_content({})
 
     def test_ocr_rejects_errors_missing_and_unfinished_results(self):
         for output, error in (

@@ -15,20 +15,14 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from store_media import ROOT, _ocr_texts, display_path, float_or_none, require_agent_family
+from store_media import (
+    ROOT, SCENES, VIDEO_SCENES, _ocr_texts, compact, display_path, float_or_none,
+    reject_private_content,
+)
 
 SAMPLES_PER_SECOND = 2
 MAX_OCR_WORKERS = 4
 MIN_FRAMES_FOR_PARALLEL_OCR = 8
-BAD_VIDEO_OCR_PATTERNS = {
-    'placeholder agent pane': re.compile(r'agent session ready|CLI \(demo\)', re.IGNORECASE),
-    'Android system error dialog': re.compile(
-        r"Pixel Launcher|isn[’']t responding|not responding|Close app",
-        re.IGNORECASE,
-    ),
-    'private local path': re.compile(r'/Users/depoll|/private/var/folders', re.IGNORECASE),
-    'visible API key': re.compile(r'ANTHROPIC_API_KEY|sk-ant-', re.IGNORECASE),
-}
 
 
 @dataclass(frozen=True)
@@ -39,14 +33,13 @@ class VideoTarget:
     size: tuple[int, int]
     live_crop: str
     slot: str
-    requires_audio: bool = False
-    animated_bg: bool = True
 
 
-# Crop expressions isolating the live app region for motion/progression checks.
+# Parts of the picture where only the app moves; see Format in
+# scripts/render_store_screenshots.swift.
 _APP_PREVIEW_CROP = 'crop=iw*0.62:ih*0.40:iw*0.19:ih*0.30'
-_PORTRAIT_ADS_CROP = 'crop=iw*0.58:ih*0.46:iw*0.21:ih*0.31'
-_LANDSCAPE_CROP = 'crop=iw*0.20:ih*0.62:iw*0.066:ih*0.19'
+_PORTRAIT_ADS_CROP = 'crop=iw*0.50:ih*0.46:iw*0.25:ih*0.38'
+_LANDSCAPE_CROP = 'crop=iw*0.24:ih*0.60:iw*0.67:ih*0.30'
 
 TARGETS = [
     VideoTarget(
@@ -56,8 +49,6 @@ TARGETS = [
         size=(886, 1920),
         live_crop=_APP_PREVIEW_CROP,
         slot='App Store iPhone 6.9" app preview',
-        requires_audio=True,
-        animated_bg=False,
     ),
     VideoTarget(
         name='ipad_app_preview',
@@ -66,8 +57,6 @@ TARGETS = [
         size=(1200, 1600),
         live_crop=_APP_PREVIEW_CROP,
         slot='App Store iPad 13" app preview',
-        requires_audio=True,
-        animated_bg=False,
     ),
     VideoTarget(
         name='google_play_promo',
@@ -125,10 +114,11 @@ def main() -> None:
             max_duration=args.max_duration,
             info=infos[path],
         )
-        if target.requires_audio and not infos[path].has_audio:
+        if not infos[path].has_audio:
             raise ValueError(
                 f'{display_path(path)} ({target.slot}) has no audio track; '
-                'App Store app previews require an audio track',
+                'the recorder adds a silent one because App Store Connect '
+                'refuses previews without it',
             )
         _validate_dynamics(ffmpeg, path, target=target, info=infos[path])
     _validate_sampled_ocr_content(ffmpeg, infos)
@@ -201,8 +191,7 @@ def _validate_dynamics(
             ffmpeg, '-hide_banner', '-nostats', '-hwaccel', 'none', '-i', str(path),
             '-filter_complex',
             '[0:v:0]split[full][live];'
-            '[full]blackdetect@full=d=0.4:pic_th=0.98,'
-            'freezedetect@full=n=0.003:d=2.0[full_out];'
+            '[full]blackdetect@full=d=0.4:pic_th=0.98[full_out];'
             f'[live]{target.live_crop},freezedetect@live=n=0.003:d=1.0,'
             "select='gt(scene,0.10)',"
             'metadata@scenes=print:key=lavfi.scene_score,nullsink',
@@ -223,12 +212,6 @@ def _validate_dynamics(
         raise ValueError(
             f'{display_path(path)} contains {black_total:.1f}s of near-black '
             'frames; the screen capture likely failed — regenerate the demo video',
-        )
-    # Native previews hold still during scene reads; branded backdrops animate.
-    if target.animated_bg and 'freeze_start' in full:
-        raise ValueError(
-            f'{display_path(path)} contains a frozen/static segment of 2s or '
-            'more; the promotional animation is missing — regenerate the demo video',
         )
     frozen = sum(
         float(value)
@@ -252,7 +235,9 @@ def _validate_dynamics(
         'metadata@scenes ' in line and 'lavfi.scene_score=' in line
         for line in result.stderr.splitlines()
     )
-    if scene_changes < 4:
+    # Dark screens look alike to this filter, but the light page of the dev server
+    # always comes and goes.
+    if scene_changes < 2:
         raise ValueError(
             f'{display_path(path)} live app region only changes '
             f'{scene_changes} time(s); the device capture likely stalled on '
@@ -334,22 +319,29 @@ def _validate_sampled_ocr_content(ffmpeg: str, infos: dict[Path, VideoInfo]) -> 
             frames_by_video[video_path] = frames
 
         texts = _ocr_unique_frames(frame_paths)
-        for frame_path, text in texts.items():
-            for label, pattern in BAD_VIDEO_OCR_PATTERNS.items():
-                if pattern.search(text):
-                    raise ValueError(
-                        f'{frame_path.name} appears to contain {label}; '
-                        'regenerate store-quality demo videos before syncing assets',
-                    )
         for video_path, frames in frames_by_video.items():
-            require_agent_family(
-                ' '.join(texts[frame] for frame in frames), str(video_path),
-            )
+            for frame in frames:
+                reject_private_content(frame.name, texts[frame])
+            _require_headlines(video_path, [texts[frame] for frame in frames])
+
+
+def _require_headlines(path: Path, frames: list[str]) -> None:
+    """Checks that the copy of every scene shows, in order."""
+    found = [compact(text) for text in frames]
+    position = 0
+    for scene in VIDEO_SCENES:
+        lines = [compact(line) for line in SCENES[scene]['headline'].splitlines()]
+        position = next(
+            (index for index in range(position, len(found))
+             if all(line in found[index] for line in lines)),
+            -1,
+        )
+        if position < 0:
+            raise ValueError(f'{display_path(path)} never shows the {scene} headline')
 
 
 def _sample_count(duration: float) -> int:
-    # The navigator scrolls during a short beat. Sparse percentage samples can
-    # miss either end of its agent list, so inspect frames every half second.
+    # Often enough to see a caption while it is fully there.
     return max(1, int(duration * SAMPLES_PER_SECOND))
 
 

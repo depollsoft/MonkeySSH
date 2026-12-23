@@ -68,7 +68,8 @@ class ClassificationTest(unittest.TestCase):
         for path in [
             '.github/workflows/security.yml', '.github/actions/deployment-status/action.yml',
             '.github/dependabot.yml', 'scripts/validate_app_store_metadata.py',
-            'scripts/generate_store_screenshots.py', 'test/scripts/preview_release_notes_test.rb',
+            'scripts/generate_store_screenshots.py', 'store/scenes.json',
+            'tool/store_demo_project/src/cart.js', 'test/scripts/preview_release_notes_test.rb',
             'Gemfile.lock', 'ios/fastlane/Fastfile',
             'ios/fastlane/metadata-production/en-US/description.txt',
             'android/fastlane/metadata-private/android/en-US/title.txt',

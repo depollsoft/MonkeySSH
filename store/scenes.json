@@ -1,0 +1,74 @@
+[
+  {
+    "name": "chat",
+    "headline": "Boss your agents\naround from bed",
+    "detail": "Claude Code, Codex, Copilot CLI and friends, over SSH.",
+    "eyes": [">", "_"],
+    "ground": "teal",
+    "duoPose": "open",
+    "shows": ["Six bananas"]
+  },
+  {
+    "name": "approval",
+    "headline": "It wants to deploy.\nOn a Friday.",
+    "detail": "You get the exact command. Nothing runs until you tap Yes.",
+    "eyes": ["O", "o"],
+    "ground": "green",
+    "duoPose": "closed",
+    "shows": ["npm run deploy", "Yes"]
+  },
+  {
+    "name": "windows",
+    "headline": "Who's working.\nWho's slacking.",
+    "detail": "Every agent and terminal on the machine, with its status.",
+    "eyes": ["-", "."],
+    "ground": "night",
+    "duoPose": "book",
+    "shows": ["banana-stand", "waiting"]
+  },
+  {
+    "name": "home",
+    "headline": "Go to lunch.\nThey won't.",
+    "detail": "Close the app. Your agents run on your own machine.",
+    "eyes": ["^", "^"],
+    "ground": "teal",
+    "duoPose": "book",
+    "shows": ["Continue where you left off"]
+  },
+  {
+    "name": "hire",
+    "headline": "Hire another agent.\nSkip the interview.",
+    "detail": "Any agent on your machine, started from your {device}.",
+    "eyes": ["+", "1"],
+    "ground": "green",
+    "duoPose": "open",
+    "shows": ["New window", "Claude Code", "Codex"]
+  },
+  {
+    "name": "preview",
+    "headline": "\"Works on my\nmachine.\" Prove it.",
+    "detail": "Open your dev server over SSH. No public URL needed.",
+    "eyes": ["0", "0"],
+    "ground": "night",
+    "duoPose": "closed",
+    "shows": ["Banana Stand", "Bunch discount"]
+  },
+  {
+    "name": "terminal",
+    "headline": "You can even\nexit Vim",
+    "detail": "A full terminal, plus the Esc key your {device} forgot.",
+    "eyes": [":", "q"],
+    "ground": "teal",
+    "duoPose": "propped",
+    "shows": ["cart.js", "Esc"]
+  },
+  {
+    "name": "trust",
+    "headline": "Your keys are none\nof our business",
+    "detail": "No account. Straight to your server. Open source.",
+    "eyes": ["*", "*"],
+    "ground": "green",
+    "duoPose": "closed",
+    "shows": ["SSH Keys", "Phone key"]
+  }
+]

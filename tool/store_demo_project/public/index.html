@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Banana Stand</title>
+    <link rel="stylesheet" href="/style.css">
+  </head>
+  <body>
+    <header>
+      <p class="kicker">Open until the bananas run out</p>
+      <h1>Banana<br>Stand</h1>
+      <svg class="hero" viewBox="0 0 200 170" aria-hidden="true">
+        <path d="M34 26c4 62 40 108 104 112 22 1 40-6 48-16 3-4-1-9-6-8-58 10-104-24-122-92-2-8-9-12-15-10-6 1-9 7-9 14Z" fill="#ffd23f" stroke="#2b1d0e" stroke-width="6" stroke-linejoin="round"/>
+        <path d="M52 34c16 52 52 82 104 84" fill="none" stroke="#e8a317" stroke-width="6" stroke-linecap="round"/>
+        <path d="M33 24c-2-8 0-14 8-16 6-1 10 3 12 10" fill="#7a5a1e" stroke="#2b1d0e" stroke-width="6" stroke-linejoin="round"/>
+      </svg>
+    </header>
+    <main>
+      <ul id="lines"></ul>
+      <dl class="sum">
+        <div class="saved"><dt>Bunch discount</dt><dd id="saved"></dd></div>
+        <div class="total"><dt>Total</dt><dd id="total"></dd></div>
+      </dl>
+      <button type="button">Check out</button>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

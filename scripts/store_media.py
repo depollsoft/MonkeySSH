@@ -1,68 +1,87 @@
-"""Shared OCR and duration probes for store media."""
+"""Scene copy and probes shared by the store media scripts."""
 
 from __future__ import annotations
 
+import getpass
+import json
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Shared by capture preflight and media validation. These are actual CLI panes,
-# not labels attached to shell placeholders.
-AGENT_EXECUTABLES = {
-    'copilot': ('copilot',),
-    'claude': ('claude',),
-    'codex': ('codex', 'codex-cli'),
-    'opencode': ('opencode',),
-    'antigravity': ('agy', 'antigravity', 'antigravity-cli'),
-    'pi': ('pi',),
-    'hermes': ('hermes', 'hermes-agent'),
-    'openclaw': ('openclaw',),
-    'muse': ('muse',),
+# The store pages in order, by scene name. The capture app has the same scenes in
+# the same order.
+SCENES: dict[str, dict] = {
+    scene['name']: scene
+    for scene in json.loads((ROOT / 'store/scenes.json').read_text())
 }
-OPTIONAL_AGENT_NAMES = frozenset({'hermes', 'openclaw', 'muse'})
-REQUIRED_AGENT_NAMES = frozenset(AGENT_EXECUTABLES) - OPTIONAL_AGENT_NAMES
-AGENT_LABELS = (
-    'Copilot CLI', 'Claude Code', 'Codex', 'OpenCode', 'Antigravity',
-    'Pi',
-)
 
 
-def require_agent_executables() -> dict[str, str]:
-    resolved = {}
-    missing = []
-    for name, aliases in AGENT_EXECUTABLES.items():
-        executable = next((path for alias in aliases if (path := shutil.which(alias))), None)
-        if executable is None:
-            if name not in OPTIONAL_AGENT_NAMES:
-                missing.append('/'.join(aliases))
-        else:
-            resolved[name] = executable
-    if missing:
-        raise RuntimeError(
-            'Store capture requires real agent CLIs on PATH. Missing: '
-            + ', '.join(missing)
-            + '. Configure a capture host with these tools before retrying; '
-            'no placeholder panes will be created.'
-        )
-    return resolved
+_IOS_SCREENSHOTS = 'ios/fastlane/screenshots/en-US'
 
 
-def require_agent_family(text: str, source: str) -> None:
-    compact = re.sub(r'[^a-z0-9]+', '', text.casefold())
-    missing = []
-    for label in AGENT_LABELS:
-        # Pi must be a whole word: Copilot also contains the letters "pi".
-        found = (re.search(r'\bpi\b', text, re.IGNORECASE) is not None
-                 if label == 'Pi' else
-                 re.sub(r'[^a-z0-9]+', '', label.casefold()) in compact)
-        if not found:
-            missing.append(label)
-    if missing:
-        raise ValueError(f'{source} is missing agent-family content: {", ".join(missing)}')
+def _android_pages(folder: str) -> tuple[str, ...]:
+    # Both listings show the same pages.
+    return tuple(
+        f'android/fastlane/metadata-{variant}/android/en-US/images/{folder}/{{index}}.png'
+        for variant in ('production', 'private')
+    )
+
+
+# The scenes of the store videos, in the order _runVideoDemoScenes in
+# tool/store_screenshot_app.dart announces them.
+VIDEO_SCENES = ('chat', 'approval', 'windows', 'preview', 'terminal')
+
+# The size the store asks for on each device, and where the pages go. {index}
+# counts the scenes from 1.
+STORE_PAGES: dict[str, tuple[tuple[int, int], tuple[str, ...]]] = {
+    'ios_phone': ((1320, 2868), (f'{_IOS_SCREENSHOTS}/{{index:02d}}_iphone_6_9.png',)),
+    'ios_ipad': ((2064, 2752), (f'{_IOS_SCREENSHOTS}/{{index:02d}}_ipad_13.png',)),
+    'ios_duo': ((2853, 2007), (f'{_IOS_SCREENSHOTS}/{{index:02d}}_iphone_duo.png',)),
+    'android_phone': ((1440, 2560), _android_pages('phoneScreenshots')),
+    'android_7_tablet': ((1200, 1920), _android_pages('sevenInchScreenshots')),
+    'android_10_tablet': ((1600, 2560), _android_pages('tenInchScreenshots')),
+}
+
+# What must not be in anything a store shows.
+PRIVATE_CONTENT = {
+    'a home directory': re.compile(r'/Users/(?!Shared)\w|/home/\w|/private/var/folders', re.IGNORECASE),
+    'an API key': re.compile(r'ANTHROPIC_API_KEY|OPENAI_API_KEY|sk-ant-', re.IGNORECASE),
+    'an account name': re.compile(
+        rf'\b(?:depoll|{re.escape(getpass.getuser())})@|Account\s+(?:settings|details|email|plan|billing)',
+        re.IGNORECASE,
+    ),
+    'a notification prompt': re.compile(
+        r'Would Like to Send You Notifications|Notifications may include', re.IGNORECASE,
+    ),
+    'a system error': re.compile(
+        r"isn[’']t responding|not responding|Close app", re.IGNORECASE,
+    ),
+}
+
+
+def reject_private_content(source: str, text: str) -> None:
+    for description, pattern in PRIVATE_CONTENT.items():
+        if pattern.search(text):
+            raise ValueError(f'{source} appears to show {description}. Capture it again.')
+
+
+def compact(text: str) -> str:
+    """Letters and digits only, because OCR is unreliable about the rest."""
+    return re.sub(r'[^a-z0-9]+', '', text.casefold())
+
+
+def scene_copy(name: str, noun: str) -> dict:
+    """What the renderer needs to know about a scene, for a device called [noun]."""
+    scene = SCENES[name]
+    return {
+        'scene': name,
+        **{field: scene[field] for field in ('ground', 'eyes')},
+        'pro': scene.get('pro', False),
+        **{field: scene[field].replace('{device}', noun) for field in ('headline', 'detail')},
+    }
 
 
 def _ocr_texts(paths: list[Path]) -> dict[Path, str]:
@@ -133,29 +152,6 @@ for url in urls {
     if missing:
         raise ValueError(f'OCR did not return text for {", ".join(missing)}.')
     return texts
-
-
-def _video_duration(path: Path) -> float:
-    ffprobe = shutil.which('ffprobe')
-    if ffprobe is None:
-        raise RuntimeError('ffprobe is required to read demo video duration.')
-    result = subprocess.run(
-        [
-            ffprobe,
-            '-v',
-            'error',
-            '-show_entries',
-            'format=duration',
-            '-of',
-            'default=noprint_wrappers=1:nokey=1',
-            str(path),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=True,
-    )
-    return float(result.stdout.strip())
 
 
 def float_or_none(value: object) -> float | None:

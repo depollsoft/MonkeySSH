@@ -124,7 +124,8 @@ class MetadataChangesTest(unittest.TestCase):
 
     def test_missing_base_and_pipeline_edits_validate_all_media(self):
         for paths in [None, ['scripts/store_assets.sh'], ['scripts/validate_store_screenshots.py'],
-                      ['.github/workflows/sync-metadata.yml'], ['scripts/store_media.py']]:
+                      ['.github/workflows/sync-metadata.yml'], ['scripts/store_media.py'],
+                      ['store/scenes.json']]:
             result = classify(paths)
             self.assertTrue(all(result[key] for key in
                                 ['ios', 'android', 'ios_screenshots', 'ios_app_previews', 'android_screenshots']))
