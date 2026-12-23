@@ -197,6 +197,9 @@ class _FakeAcpServer implements AcpTransport {
 
   /// Holds back only the answer to `session/load`, and no later request.
   Future<void>? loadAnswerGate;
+
+  /// Runs when the client cancels a request it made.
+  void Function()? onCancelRequest;
   final Future<void>? newResponseGate;
 
   /// When set, a `session/load` pushes a permission request with this stable
@@ -241,6 +244,7 @@ class _FakeAcpServer implements AcpTransport {
     if (method is String) methods.add(method);
 
     if (id == null) {
+      if (method == r'$/cancel_request') onCancelRequest?.call();
       if (method == 'session/cancel') {
         if (failCancel) {
           throw StateError('cancel transport failed');
@@ -12047,6 +12051,28 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(
             manager.state.byKeyValue(key.value)!.status,
             AcpConnectionStatus.ready,
+          );
+        });
+
+        test('does not keep a reattach waiting for its turn to end', () async {
+          // The bridge counts a load as a turn until the agent answers it,
+          // which it does once the load is cancelled.
+          connector.bridgeStatusInFlightTurnCount = 1;
+          server.onCancelRequest = () {
+            connector.bridgeStatusInFlightTurnCount = 0;
+            gate.complete();
+          };
+          expect(await reattach(key), isA<AcpSessionLaunchStarted>());
+          await _waitUntil(
+            () => transcript(key).contains('the whole conversation'),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+
+          expect(count(r'$/cancel_request'), 1);
+          expect(transcript(key), ['the whole conversation']);
+          expect(
+            manager.state.byKeyValue(key.value)!.promptStatus,
+            AcpPromptStatus.idle,
           );
         });
 

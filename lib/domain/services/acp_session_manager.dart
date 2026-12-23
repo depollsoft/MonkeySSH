@@ -7916,9 +7916,6 @@ class _SessionController {
   /// Completes when the running history load is over, or `null` without one.
   Future<void>? _historyLoadDone;
 
-  /// [_listeningEpoch] as the running history load began.
-  int _historyLoadEpoch = 0;
-
   /// The transcript tail a running history load holds back from the timeline.
   final _loadReplayedTail = <AcpSessionNotification>[];
 
@@ -10651,17 +10648,11 @@ class _SessionController {
     // A load this chat detached from still runs where another chat keeps the
     // connection open. Its replay has to end before the next one starts.
     while (_historyLoadDone != null) {
-      final running = _historyLoadDone!;
-      if (_historyLoadEpoch == _listeningEpoch) {
-        await running;
-      } else {
-        await _endAbandonedLoad(sessionId, running);
-      }
+      await _historyLoadDone;
     }
     _checkSetupAuthorization(cancelled);
     final done = Completer<void>();
     _historyLoadDone = done.future;
-    _historyLoadEpoch = _listeningEpoch;
     try {
       return await _runHistoryLoad(sessionId, workspace, cancelled);
     } finally {
@@ -10670,31 +10661,31 @@ class _SessionController {
     }
   }
 
-  /// Waits for a load this chat detached from, which completes [ended].
+  /// Cancels the load this chat detaches from, which completes [ended],
+  /// unless it ends by itself soon.
   ///
-  /// Nothing else limits it, and its answer may have been lost. Once the
-  /// bridge has sent nothing for a while, or after a few such waits in any
-  /// case, its request is cancelled, which ends its worker too.
-  Future<void> _endAbandonedLoad(String sessionId, Future<void> ended) async {
+  /// Nothing else limits it, and its answer may have been lost. Until the
+  /// agent answers, the bridge counts it as a running turn, which a reattach
+  /// waits for. It is cancelled once the bridge has sent nothing for a while,
+  /// or after a few such waits in any case. That ends its worker too.
+  Future<void> _limitAbandonedLoad(Future<void> ended) async {
+    final left = attachment;
+    final connection = left.client.connection;
+    final requestId = connection.loadRequestId(_key.acpSessionId);
+    // A load that has not asked the agent yet ends without asking.
+    if (requestId == null) return;
     for (var waits = 0; waits < 4; waits++) {
-      final delivered = attachment.lastDeliveredSequence;
+      final delivered = left.lastDeliveredSequence;
       var waiting = false;
       await ended.timeout(
         _manager._abandonedLoadQuietLimit,
         onTimeout: () => waiting = true,
       );
       if (!waiting) return;
-      if (attachment.lastDeliveredSequence == delivered) break;
+      if (left.lastDeliveredSequence == delivered) break;
     }
-    final connection = attachment.client.connection;
-    final requestId = connection.loadRequestId(sessionId);
-    if (requestId != null) connection.cancelRequest(requestId);
-    _diagnostics.info(
-      'acp.session',
-      'abandoned_history_load_cancelled',
-      fields: {'requestPending': requestId != null},
-    );
-    await ended;
+    if (!connection.cancelRequest(requestId)) return;
+    _diagnostics.info('acp.session', 'abandoned_history_load_cancelled');
   }
 
   Future<AcpSessionSetupResult?> _runHistoryLoad(
@@ -16900,8 +16891,11 @@ class _SessionController {
     _sharingHold = null;
     // A load that runs now misses the rest of its replay. What it took in
     // was counted as delivered, so the next attachment loads again.
-    final abandonsLoad = _historyLoadDone != null;
-    if (abandonsLoad) _historyGap = true;
+    final abandonedLoad = _historyLoadDone;
+    if (abandonedLoad != null) {
+      _historyGap = true;
+      unawaited(_limitAbandonedLoad(abandonedLoad));
+    }
     await _updatesSub?.cancel();
     await _extensionNotificationsSub?.cancel();
     await _mcpUiToolEventsSub?.cancel();
@@ -16926,7 +16920,7 @@ class _SessionController {
     while (_sessionUpdatePumpFuture != null) {
       await _sessionUpdatePumpFuture;
     }
-    if (abandonsLoad) {
+    if (abandonedLoad != null) {
       // Until then the conversation stays as it was, with the tail the load
       // held back, and takes later output itself.
       for (final notification in _loadReplayedTail) {
