@@ -370,7 +370,7 @@ extension Composer {
             let result = place(capture.text(above: usage) ?? usage)
             return [
                 // Clear of the prompt, which is a single line right above on a tablet.
-                remark("Did the actual work", at: CGPoint(x: screen.maxX - note * 5.4, y: codex.midY + note * (hasSidebar ? 2.6 : -3.4)),
+                remark("Did the actual work", at: CGPoint(x: screen.maxX - note * 5.4, y: codex.midY + note * (hasSidebar ? 2.6 : -2.3)),
                        to: CGPoint(x: codex.minX + codex.height * 7.8, y: codex.midY), bend: hasSidebar ? 1 : -1),
                 remark("Wrote the status update", at: CGPoint(x: result.minX + note * 6, y: result.maxY + note * 3.3),
                        to: CGPoint(x: result.minX + note * 3, y: result.maxY + note * 0.1), bend: 0.6),
