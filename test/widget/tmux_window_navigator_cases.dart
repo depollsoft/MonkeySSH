@@ -5392,6 +5392,89 @@ void registerTmuxWindowNavigatorTests() {
         );
       });
 
+      testWidgets('picker and mode selector line up beside a vertical bar', (
+        tester,
+      ) async {
+        // iPhone Duo's inner display held wide, with the bar on the right.
+        const insets = FakeViewPadding(left: 16, right: 84, bottom: 34);
+        tester.view
+          ..physicalSize = const Size(951, 669)
+          ..devicePixelRatio = 1
+          ..padding = insets
+          ..viewPadding = insets;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          _pickerHost(
+            (context) => showTmuxNewWindowPicker(
+              context: context,
+              isProUser: true,
+              startClisInYoloMode: false,
+              installedToolsFuture: Future.value(const <AgentLaunchTool>{
+                AgentLaunchTool.copilotCli,
+              }),
+              nativeAcpProviderIds: const <AgentLaunchTool, String>{
+                AgentLaunchTool.copilotCli: AcpBuiltinProviderIds.copilotCli,
+              },
+            ),
+          ),
+        );
+        Rect sheetRect() => tester.getRect(
+          find
+              .descendant(
+                of: find.byType(BottomSheet).last,
+                matching: find.byType(Material),
+              )
+              .first,
+        );
+
+        await tester.tap(find.text('Open picker'));
+        await tester.pumpAndSettle();
+        final picker = sheetRect();
+        final row = tester.getRect(
+          find.widgetWithText(ListTile, 'Copilot CLI'),
+        );
+        expect(picker.width, 640);
+        expect(picker.right, lessThan(951 - 84));
+        expect(row.left, picker.left);
+        expect(row.right, picker.right);
+        // The dots fill 12 of the 18 wide icon, and keep about the margin
+        // that the agent's icon has on the other side.
+        final agentIcon = tester.getRect(find.byType(AgentToolIcon));
+        final dots = tester.getRect(find.byIcon(Icons.more_horiz_rounded));
+        expect(agentIcon.left - picker.left, 16);
+        expect(picker.right - (dots.right - 3), closeTo(16, 2));
+
+        await tester.tap(find.text('Copilot CLI'));
+        await tester.pumpAndSettle();
+        final selector = sheetRect();
+        expect(selector.left, picker.left);
+        expect(selector.right, picker.right);
+
+        // The header, the modes and the checkbox share an icon column and a
+        // text column.
+        final sheet = find.byType(BottomSheet).last;
+        Finder inSheet(Finder matching) =>
+            find.descendant(of: sheet, matching: matching);
+        final iconCenter = tester
+            .getCenter(inSheet(find.byIcon(Icons.terminal_outlined)))
+            .dx;
+        for (final icon in [
+          find.byType(AgentToolIcon),
+          find.byIcon(Icons.chat_bubble_outline),
+          find.byType(Checkbox),
+        ]) {
+          expect(tester.getCenter(inSheet(icon)).dx, iconCenter);
+        }
+        final titleLeft = tester.getTopLeft(inSheet(find.text('Terminal'))).dx;
+        for (final title in [
+          'Copilot CLI',
+          'Native chat',
+          'Remember this choice',
+        ]) {
+          expect(tester.getTopLeft(inSheet(find.text(title))).dx, titleLeft);
+        }
+      });
+
       testWidgets('Pro user can choose terminal mode for an ACP-capable tool', (
         tester,
       ) async {

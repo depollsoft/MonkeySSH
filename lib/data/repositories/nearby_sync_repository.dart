@@ -20,6 +20,36 @@ import 'snippet_repository.dart';
 
 typedef _Row = Map<String, dynamic>;
 
+/// Device-local grants that [NearbySyncRepository._save] consults, read once
+/// per sync. Only a save changes them inside the transaction, and it records
+/// here what it changed.
+class _LocalGrants {
+  _LocalGrants({
+    required this.presets,
+    required this.forwarding,
+    required this.requiresConfirmation,
+    required this.autoStart,
+  });
+
+  /// Agent launch presets by host id.
+  final Map<String, dynamic> presets;
+
+  /// Agent forwarding policies by host id.
+  final Map<String, dynamic> forwarding;
+
+  /// Whether each saved host's startup command still needs a review.
+  final Map<int, bool> requiresConfirmation;
+
+  /// Whether each saved forwarding rule starts by itself.
+  final Map<int, bool> autoStart;
+
+  /// Snippets whose command changed, so hosts that run them need a review.
+  final changedSnippets = <int>{};
+
+  /// Hosts whose route changed, which turned auto-start off on their rules.
+  final reroutedHosts = <int>{};
+}
+
 typedef _Joining = ({
   String code,
   List<SyncLibrary> members,
@@ -1218,6 +1248,23 @@ class NearbySyncRepository {
     Map<String, int> ids,
     Set<String> affected,
   ) async {
+    final settings = SettingsService(db);
+    final grants = _LocalGrants(
+      presets: await settings.getJson(SettingKeys.agentLaunchPresets) ?? {},
+      forwarding: await settings.getJson(SettingKeys.hostAgentForwarding) ?? {},
+      // [rows] was read in this transaction, before anything was saved.
+      requiresConfirmation: {
+        for (final entry in rows.entries)
+          if (_Kind.of(entry.key) == _Kind.host)
+            entry.value['id'] as int:
+                entry.value['autoConnectRequiresConfirmation'] as bool,
+      },
+      autoStart: {
+        for (final entry in rows.entries)
+          if (_Kind.of(entry.key) == _Kind.forward)
+            entry.value['id'] as int: entry.value['autoStart'] as bool,
+      },
+    );
     final visiting = <String>{};
     final done = <String>{};
     Future<int> apply(String id) async {
@@ -1249,6 +1296,7 @@ class NearbySyncRepository {
           kind,
           row,
           old,
+          grants,
           routeChanged: affected.contains(id),
         );
       }
@@ -1272,7 +1320,8 @@ class NearbySyncRepository {
   Future<int> _save(
     _Kind kind,
     _Row row,
-    _Row? old, {
+    _Row? old,
+    _LocalGrants grants, {
     required bool routeChanged,
   }) async {
     final id = row['id'] as int;
@@ -1302,19 +1351,15 @@ class NearbySyncRepository {
         final hasLocalPreset =
             old != null &&
             commandChanged &&
-            (await SettingsService(db).getJson(SettingKeys.agentLaunchPresets))
-                    ?.containsKey(id.toString()) ==
-                true;
+            grants.presets.containsKey(id.toString());
         final requiresReview = commandChanged
             ? hasLocalPreset ||
                   importedAutoConnectRequiresReview(
                     command: command,
                     snippetId: row['autoConnectSnippetId'] as int?,
                   )
-            : (await (db.select(
-                    db.hosts,
-                  )..where((h) => h.id.equals(id))).getSingle())
-                  .autoConnectRequiresConfirmation;
+            : grants.requiresConfirmation[id]! ||
+                  grants.changedSnippets.contains(row['autoConnectSnippetId']);
         final host = Host.fromJson({
           'notifyAgentAttention': true,
           'notifyAgentFinished': true,
@@ -1338,14 +1383,13 @@ class NearbySyncRepository {
           );
         }
         if (endpointChanged) {
-          final forwarding = await SettingsService(db)
-              .getJson(SettingKeys.hostAgentForwarding);
-          final policy = forwarding?['$id'];
+          final policy = grants.forwarding['$id'];
           if (policy is Map && policy['enabled'] == true) {
             throw const SyncForwardingEnabled();
           }
           await (db.update(db.portForwards)..where((p) => p.hostId.equals(id)))
               .write(const PortForwardsCompanion(autoStart: Value(false)));
+          grants.reroutedHosts.add(id);
         }
         await hosts.update(host);
       case _Kind.group:
@@ -1391,6 +1435,7 @@ class NearbySyncRepository {
           )..where((h) => h.autoConnectSnippetId.equals(id))).write(
             const HostsCompanion(autoConnectRequiresConfirmation: Value(true)),
           );
+          grants.changedSnippets.add(id);
         }
       case _Kind.forward:
         final sameRoute =
@@ -1399,9 +1444,8 @@ class NearbySyncRepository {
         // An endpoint change can also disable auto-start before this save.
         final keepAutoStart =
             sameRoute &&
-            (await (db.select(
-              db.portForwards,
-            )..where((f) => f.id.equals(id))).getSingle()).autoStart;
+            grants.autoStart[id]! &&
+            !grants.reroutedHosts.contains(row['hostId']);
         final forward = PortForward.fromJson({
           ...row,
           'autoStart': keepAutoStart,

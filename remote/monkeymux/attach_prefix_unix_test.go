@@ -168,7 +168,7 @@ func TestAttachPrefixRecognizesKeysSplitAcrossReads(t *testing.T) {
 			client := registerTestAttachClient(t, server, &recordingConn{}, "keys", 80, 24)
 			detached := false
 			for _, chunk := range test.input {
-				detached = server.handleAttachInputSerialized(client, []byte(chunk), false)
+				detached = server.handleAttachInputSerialized(client, attachInputAction{data: []byte(chunk)})
 			}
 			if !detached {
 				t.Fatal("split Ctrl-B d did not detach")
@@ -196,22 +196,22 @@ func TestAttachHeldPartialKeyIsFlushedWhenNothingCompletesIt(t *testing.T) {
 
 	// A lone ESC read on its own is the Escape key, already held upstream for
 	// the paste marker, so it goes straight through.
-	server.handleAttachInputSerialized(client, []byte("\x1b"), false)
+	server.handleAttachInputSerialized(client, attachInputAction{data: []byte("\x1b")})
 	if got := readPipeUntil(t, inputReader, func(output string) bool {
 		return output == "\x1b"
 	}); got != "\x1b" {
 		t.Fatalf("escape = %q", got)
 	}
 	// A cut-off sequence is held, then released after the carry delay.
-	server.handleAttachInputSerialized(client, []byte("a\x1b[1;5"), false)
+	server.handleAttachInputSerialized(client, attachInputAction{data: []byte("a\x1b[1;5")})
 	if got := readPipeUntil(t, inputReader, func(output string) bool {
 		return output == "a\x1b[1;5"
 	}); got != "a\x1b[1;5" {
 		t.Fatalf("held partial key = %q", got)
 	}
 	// A paste arriving behind a held partial key keeps its place after it.
-	server.handleAttachInputSerialized(client, []byte("\x1b[9"), false)
-	server.handleAttachInputSerialized(client, []byte("pasted"), true)
+	server.handleAttachInputSerialized(client, attachInputAction{data: []byte("\x1b[9")})
+	server.handleAttachInputSerialized(client, attachInputAction{data: []byte("pasted"), bracketedPaste: true})
 	if got := readPipeUntil(t, inputReader, func(output string) bool {
 		return strings.HasSuffix(output, "pasted")
 	}); got != "\x1b[9pasted" {

@@ -28,6 +28,9 @@ import UserNotifications
   private var socksBrowserProxyChannel: SocksBrowserProxyChannel?
   private var pushNotificationContextChannel: FlutterMethodChannel?
   private var pairingPrivacyChannel: FlutterMethodChannel?
+  private var appPrivacyChannel: FlutterMethodChannel?
+  private var appSwitcherPrivacyCoverEnabled = false
+  private var appSwitcherCoverViews: [ObjectIdentifier: UIView] = [:]
   private var clipboardChannel: FlutterMethodChannel?
   private var deliveredPushChannel: FlutterMethodChannel?
   /// Serial, so a delete and a later write reach the keychain in call order.
@@ -215,6 +218,7 @@ import UserNotifications
     setupKeyboardVisibilityChannel(with: registrar)
     setupClipboardChannel(with: registrar)
     setupPairingPrivacy(with: registrar)
+    setupAppPrivacyChannel(with: registrar)
     socksBrowserProxyChannel = SocksBrowserProxyChannel.register(with: registrar)
     setupPushNotificationContextChannel(with: registrar)
     setupDeliveredPushChannel(with: registrar)
@@ -806,5 +810,138 @@ extension AppDelegate {
 
   @objc private func pairingCaptureChanged() {
     pairingPrivacyChannel?.invokeMethod("canDisplay", arguments: !pairingScreenCaptured)
+  }
+}
+
+// Covers active windows with an opaque system-background view when the user
+// enables app-switcher privacy protection (defaulting on with app lock).
+extension AppDelegate {
+  private func setupAppPrivacyChannel(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: "xyz.depollsoft.monkeyssh/app_privacy",
+      binaryMessenger: registrar.messenger()
+    )
+    appPrivacyChannel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "setAppSwitcherCoverEnabled", let self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.updateAppSwitcherPrivacyCover(enabled: call.arguments as? Bool == true)
+      result(true)
+    }
+  }
+
+  private func updateAppSwitcherPrivacyCover(enabled: Bool) {
+    appSwitcherPrivacyCoverEnabled = enabled
+    let center = NotificationCenter.default
+    center.removeObserver(self, name: UIScene.willDeactivateNotification, object: nil)
+    center.removeObserver(self, name: UIScene.didEnterBackgroundNotification, object: nil)
+    center.removeObserver(self, name: UIScene.didActivateNotification, object: nil)
+    center.removeObserver(self, name: UIScene.didDisconnectNotification, object: nil)
+
+    guard enabled else {
+      removeAllAppSwitcherCovers()
+      return
+    }
+
+    center.addObserver(
+      self,
+      selector: #selector(self.appPrivacySceneWillDeactivate(_:)),
+      name: UIScene.willDeactivateNotification,
+      object: nil
+    )
+    center.addObserver(
+      self,
+      selector: #selector(self.appPrivacySceneWillDeactivate(_:)),
+      name: UIScene.didEnterBackgroundNotification,
+      object: nil
+    )
+    center.addObserver(
+      self,
+      selector: #selector(self.appPrivacySceneDidActivate(_:)),
+      name: UIScene.didActivateNotification,
+      object: nil
+    )
+    center.addObserver(
+      self,
+      selector: #selector(self.appPrivacySceneDidActivate(_:)),
+      name: UIScene.didDisconnectNotification,
+      object: nil
+    )
+
+    for scene in UIApplication.shared.connectedScenes {
+      guard let windowScene = scene as? UIWindowScene else { continue }
+      if windowScene.activationState != .foregroundActive {
+        showAppSwitcherCover(in: windowScene)
+      }
+    }
+  }
+
+  @objc private func appPrivacySceneWillDeactivate(_ notification: Notification) {
+    guard
+      appSwitcherPrivacyCoverEnabled,
+      let windowScene = notification.object as? UIWindowScene
+    else {
+      return
+    }
+    showAppSwitcherCover(in: windowScene)
+  }
+
+  @objc private func appPrivacySceneDidActivate(_ notification: Notification) {
+    if let windowScene = notification.object as? UIWindowScene {
+      removeAppSwitcherCover(in: windowScene)
+    } else {
+      removeAllAppSwitcherCovers()
+    }
+  }
+
+  private func showAppSwitcherCover(in windowScene: UIWindowScene) {
+    for window in windowScene.windows where !window.isHidden {
+      let key = ObjectIdentifier(window)
+      if let existing = appSwitcherCoverViews[key] {
+        existing.frame = window.bounds
+        window.bringSubviewToFront(existing)
+        continue
+      }
+      let cover = makeAppSwitcherCoverView(frame: window.bounds)
+      window.addSubview(cover)
+      appSwitcherCoverViews[key] = cover
+    }
+  }
+
+  private func removeAppSwitcherCover(in windowScene: UIWindowScene) {
+    for window in windowScene.windows {
+      let key = ObjectIdentifier(window)
+      appSwitcherCoverViews.removeValue(forKey: key)?.removeFromSuperview()
+    }
+  }
+
+  private func removeAllAppSwitcherCovers() {
+    for cover in appSwitcherCoverViews.values {
+      cover.removeFromSuperview()
+    }
+    appSwitcherCoverViews.removeAll()
+  }
+
+  private func makeAppSwitcherCoverView(frame: CGRect) -> UIView {
+    let cover = UIView(frame: frame)
+    cover.backgroundColor = .systemBackground
+    cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    cover.isAccessibilityElement = false
+    cover.accessibilityElementsHidden = true
+
+    let symbolConfig = UIImage.SymbolConfiguration(pointSize: 44, weight: .regular)
+    let iconView = UIImageView(
+      image: UIImage(systemName: "lock.shield", withConfiguration: symbolConfig)
+    )
+    iconView.tintColor = .secondaryLabel
+    iconView.translatesAutoresizingMaskIntoConstraints = false
+    cover.addSubview(iconView)
+    NSLayoutConstraint.activate([
+      iconView.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+      iconView.centerYAnchor.constraint(equalTo: cover.centerYAnchor),
+    ])
+    return cover
   }
 }

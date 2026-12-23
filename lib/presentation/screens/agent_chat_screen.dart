@@ -560,7 +560,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _scroll = ScrollController(
       initialScrollOffset: retainedScroll?.offset ?? 0,
     );
-    final manager = ref.read(acpSessionManagerProvider);
+    final manager = ref.read(acpSessionManagerProvider)
+      ..markSessionViewed(_key);
     _composer = AcpComposerController(
       manager: manager,
       sessionKey: _key,
@@ -771,10 +772,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       acpSessionId: widget.acpSessionId,
     );
     if (widgetKey != _key && _isSetupSuccessor(widgetKey)) {
-      _moveTo(
-        widgetKey,
-        ref.read(acpSessionManagerProvider).state.byKeyValue(widgetKey.value),
-      );
+      final manager = ref.read(acpSessionManagerProvider)
+        ..markSessionViewed(widgetKey);
+      _moveTo(widgetKey, manager.state.byKeyValue(widgetKey.value));
     }
   }
 
@@ -2268,6 +2268,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }) => showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     showDragHandle: true,
     builder: (sheetContext) => AcpResourceTextSheet(
       resource: resource,
@@ -2516,7 +2517,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       }
     });
 
-    final session = ref.watch(sessionProvider);
+    // Keep the outer screen chrome (PopScope, AcpSessionRail, fold layout,
+    // IncomingShareScope) scoped to session presence so streaming content
+    // chunks only rebuild the conversation body inside Consumer below.
+    ref.watch(sessionProvider.select((session) => session != null));
     _scheduleInitialScrollRestore();
     Widget wrapContent(Widget child) => _withChatZoom(
       CallbackShortcuts(
@@ -2562,11 +2566,30 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       ),
     );
 
-    final mediaQuery = MediaQuery.of(context);
-    final fold = resolveDisplayFold(mediaQuery);
+    final screenSize = MediaQuery.sizeOf(context);
+    final fold = resolveDisplayFold(
+      MediaQueryData(
+        size: screenSize,
+        displayFeatures: MediaQuery.displayFeaturesOf(context),
+      ),
+    );
     final hasVerticalFold = fold != null && fold.isVertical;
     final isWide =
-        hasVerticalFold || mediaQuery.size.width >= kAgentChatWideBreakpoint;
+        hasVerticalFold || screenSize.width >= kAgentChatWideBreakpoint;
+    Widget buildScopedConversation({
+      required bool showBack,
+      required bool isWide,
+    }) => Consumer(
+      builder: (context, ref, _) {
+        final session = ref.watch(sessionProvider);
+        return _buildConversation(
+          session,
+          showBack: showBack,
+          isWide: isWide,
+          contentWrapper: wrapContent,
+        );
+      },
+    );
     final conversation = isWide && !widget.embedded
         ? Scaffold(
             body: Row(
@@ -2577,22 +2600,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 ),
                 if (hasVerticalFold) SizedBox(width: fold.thickness),
                 Expanded(
-                  child: _buildConversation(
-                    session,
-                    showBack: true,
-                    isWide: true,
-                    contentWrapper: wrapContent,
-                  ),
+                  child: buildScopedConversation(showBack: true, isWide: true),
                 ),
               ],
             ),
           )
-        : _buildConversation(
-            session,
-            showBack: !widget.embedded,
-            isWide: false,
-            contentWrapper: wrapContent,
-          );
+        : buildScopedConversation(showBack: !widget.embedded, isWide: false);
     // An already visible chat receives the share without pushing a route,
     // so the bridge has no navigation future to discard it on Back.
     final share = IncomingShareScope.maybeOf(context);
@@ -4285,6 +4298,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         unawaited(
           showModalBottomSheet<void>(
             context: context,
+            useSafeArea: true,
             showDragHandle: true,
             builder: (_) => SafeArea(
               child: SingleChildScrollView(

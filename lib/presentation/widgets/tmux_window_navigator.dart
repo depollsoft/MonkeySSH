@@ -57,6 +57,9 @@ export 'tmux_window_policy.dart';
 
 const _tmuxNavigatorDenseVisualDensity = VisualDensity(vertical: -2);
 const _tmuxNavigatorTilePadding = EdgeInsets.symmetric(horizontal: 16);
+// For a row that ends in the mode options button. Its 48 wide tap target already
+// holds the dots 18 from the edge, about the margin of the icons opposite.
+const _tmuxToolPickerOptionsTilePadding = EdgeInsets.only(left: 16);
 const _tmuxNavigatorGroupTilePadding = EdgeInsets.only(left: 16, right: 16);
 // Give four two-line windows and New window room on a short display.
 const _tmuxNavigatorMaxHeightFactor = 0.67;
@@ -371,6 +374,7 @@ Future<TmuxNavigatorAction?> showTmuxNavigator({
   return showModalBottomSheet<TmuxNavigatorAction>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     requestFocus: terminalOverlayRouteRequestFocus(context),
     builder: (context) => _TmuxNavigatorSheet(
       session: session,
@@ -410,6 +414,7 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
   return showModalBottomSheet<TmuxNavigatorAction>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     requestFocus: terminalOverlayRouteRequestFocus(context),
     builder: (context) => KeyboardListNavigation(
       autofocus: focusList,
@@ -614,8 +619,17 @@ class _AgentWindowModePickerSheetState
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                   child: Row(
                     children: [
-                      TmuxToolPickerSheet._iconForTool(widget.tool, theme),
-                      const SizedBox(width: 10),
+                      // The rows' icon column and title gap.
+                      SizedBox(
+                        width: 24,
+                        child: Center(
+                          child: TmuxToolPickerSheet._iconForTool(
+                            widget.tool,
+                            theme,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 16),
                       Expanded(
                         child: Text(
                           widget.tool.label,
@@ -656,16 +670,24 @@ class _AgentWindowModePickerSheetState
                       : () => unawaited(_choose(AgentWindowMode.nativeAcp)),
                 ),
                 const Divider(height: 1),
-                CheckboxListTile(
-                  key: const ValueKey('remember-agent-window-mode'),
-                  controlAffinity: ListTileControlAffinity.leading,
-                  title: const Text('Remember this choice'),
-                  subtitle: const Text('Use it for future agent windows'),
-                  value: _rememberChoice,
-                  onChanged: _saving
-                      ? null
-                      : (value) =>
-                            setState(() => _rememberChoice = value ?? false),
+                // Narrows the checkbox to the width of the rows' icons, so
+                // both share one column.
+                CheckboxTheme(
+                  data: CheckboxTheme.of(context).copyWith(
+                    visualDensity: const VisualDensity(horizontal: -4),
+                  ),
+                  child: CheckboxListTile(
+                    key: const ValueKey('remember-agent-window-mode'),
+                    minTileHeight: 52,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: const Text('Remember this choice'),
+                    subtitle: const Text('Use it for future agent windows'),
+                    value: _rememberChoice,
+                    onChanged: _saving
+                        ? null
+                        : (value) =>
+                              setState(() => _rememberChoice = value ?? false),
+                  ),
                 ),
               ],
             ),
@@ -2357,7 +2379,9 @@ class TmuxToolPickerSheet extends StatelessWidget {
                           ListTile(
                             visualDensity: _tmuxNavigatorDenseVisualDensity,
                             minTileHeight: 42,
-                            contentPadding: _tmuxNavigatorTilePadding,
+                            contentPadding: nativeAcpTools.contains(tool)
+                                ? _tmuxToolPickerOptionsTilePadding
+                                : _tmuxNavigatorTilePadding,
                             horizontalTitleGap: 12,
                             minLeadingWidth: 20,
                             leading: TmuxToolPickerSheet._iconForTool(
@@ -2386,6 +2410,10 @@ class TmuxToolPickerSheet extends StatelessWidget {
                                     constraints: const BoxConstraints.tightFor(
                                       width: 36,
                                       height: 36,
+                                    ),
+                                    style: IconButton.styleFrom(
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.padded,
                                     ),
                                     padding: EdgeInsets.zero,
                                     iconSize: 18,

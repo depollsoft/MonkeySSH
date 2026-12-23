@@ -1112,6 +1112,7 @@ class _PortForwardBrowserScreenState
     final isImage = captureType == BrowserMediaCaptureType.image;
     return showModalBottomSheet<_BrowserFileSource>(
       context: context,
+      useSafeArea: true,
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -2189,6 +2190,7 @@ class _JavaScriptPromptDialogState extends State<_JavaScriptPromptDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: Text(widget.title),
     content: Column(
       mainAxisSize: MainAxisSize.min,
@@ -2247,6 +2249,7 @@ class _HttpAuthDialogState extends State<_HttpAuthDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: const Text('Sign in'),
     content: AutofillGroup(
       child: Column(

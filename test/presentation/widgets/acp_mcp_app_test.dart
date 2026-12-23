@@ -9,6 +9,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as ui;
 import 'package:monkeyssh/presentation/widgets/acp_mcp_app_actions.dart';
@@ -460,10 +461,14 @@ void main() {
           },
         );
 
+        final diagnostics = DiagnosticsLogService(enabled: true);
         await tester.pumpWidget(
           _wrapApp(
             actions: actions,
-            child: AcpMcpAppSurface(attachment: remoteAttachment),
+            child: AcpMcpAppSurface(
+              attachment: remoteAttachment,
+              diagnostics: diagnostics,
+            ),
           ),
         );
 
@@ -472,8 +477,21 @@ void main() {
         fetchGate.complete();
         await tester.pumpAndSettle();
 
-        expect(find.textContaining('Bridge timeout'), findsOneWidget);
+        expect(
+          find.text('Could not load this MCP App resource.'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Bridge timeout'), findsNothing);
         expect(find.text('Retry'), findsOneWidget);
+        expect(
+          diagnostics.snapshot().any(
+            (entry) =>
+                entry.category == 'acp.mcp_app' &&
+                entry.message == 'resource_load_failed' &&
+                entry.fields['errorType'] != null,
+          ),
+          isTrue,
+        );
 
         await tester.tap(find.text('Retry'));
         await tester.pumpAndSettle();

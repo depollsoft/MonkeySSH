@@ -38,6 +38,7 @@ class _ReplaceSftp extends Fake implements SftpClient {
   bool ignoresMkdirMode = false;
   int originalMode = 0x81ED;
   Object? writeFailure;
+  bool failClose = false;
   Object? setStatFailure;
   Object? mkdirFailure;
 
@@ -143,7 +144,9 @@ class _ReplaceSftpFile extends Fake implements SftpFile {
   }
 
   @override
-  Future<void> close() async {}
+  Future<void> close() async {
+    if (sftp.failClose) throw const FileSystemException('close failed');
+  }
 }
 
 void registerRemoteFileServiceIoTests() {
@@ -396,6 +399,9 @@ void registerRemoteFileServiceIoTests() {
       });
 
       setUp(() {
+        when(() => sftp.stat('/remote/file', followLink: false))
+            .thenThrow(SftpStatusError(SftpStatusCode.noSuchFile, 'missing'));
+        when(() => sftp.remove('/remote/file')).thenAnswer((_) async {});
         when(() => sftp.open('/remote/file', mode: any(named: 'mode')))
             .thenAnswer((_) async => remoteFile);
         when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
@@ -426,6 +432,94 @@ void registerRemoteFileServiceIoTests() {
             () => remoteFile.writeBytes(any(), offset: any(named: 'offset')),
           );
           verify(remoteFile.close).called(1);
+        },
+      );
+
+      test(
+        'stream failure after an acknowledged write keeps the original',
+        () async {
+          final host = _ReplaceSftp({
+            '/remote/file': [7, 8, 9],
+          });
+          final acknowledged = Completer<void>();
+          Stream<List<int>> failingStream() async* {
+            yield [1, 2];
+            await acknowledged.future;
+            throw const FileSystemException('read failed');
+          }
+
+          await expectLater(
+            service.uploadStream(
+              sftp: host,
+              remotePath: '/remote/file',
+              stream: failingStream(),
+              onProgress: (bytes) {
+                expect(bytes, 2);
+                expect(host.files['/remote/file'], [7, 8, 9]);
+                acknowledged.complete();
+              },
+            ),
+            throwsA(isA<FileSystemException>()),
+          );
+          expect(acknowledged.isCompleted, isTrue);
+          expect(host.truncated, isEmpty);
+          expect(host.files, {
+            '/remote/file': [7, 8, 9],
+          });
+          expect(host.directories, isEmpty);
+        },
+      );
+
+      test('only a clean close publishes a streamed replacement', () async {
+        final host =
+            _ReplaceSftp({
+                '/remote/file': [7, 8, 9],
+              })
+              ..posixRename = false
+              ..failClose = true;
+        Future<void> upload() => service.uploadStream(
+          sftp: host,
+          remotePath: '/remote/file',
+          stream: Stream.value([1]),
+        );
+        await expectLater(upload(), throwsA(isA<FileSystemException>()));
+        expect(host.files, {
+          '/remote/file': [7, 8, 9],
+        });
+        expect(host.directories, isEmpty);
+
+        host.failClose = false;
+        await upload();
+        expect(host.truncated, isEmpty);
+        expect(host.files, {
+          '/remote/file': [1],
+        });
+        expect(host.modes['/remote/file'], remoteUploadFileMode.value);
+        expect(host.directories, isEmpty);
+      });
+
+      test(
+        'a replacement refuses an in-place fallback if staging fails',
+        () async {
+          final host =
+              _ReplaceSftp({
+                  '/remote/file': [7],
+                })
+                ..mkdirFailure = SftpStatusError(
+                  SftpStatusCode.permissionDenied,
+                  'denied',
+                );
+          await expectLater(
+            service.uploadStream(
+              sftp: host,
+              remotePath: '/remote/file',
+              stream: Stream.value([1]),
+            ),
+            throwsA(isA<RemoteFileRefusedException>()),
+          );
+          expect(host.files, {
+            '/remote/file': [7],
+          });
         },
       );
 

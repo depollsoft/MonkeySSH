@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:in_app_purchase_android/billing_client_wrappers.dart';
@@ -24,6 +23,56 @@ const _noActiveStorePurchaseMessage =
 const _pendingPlayPurchaseMessage =
     'Your Google Play payment is still pending. MonkeySSH Pro unlocks once '
     'it completes.';
+const _actionInProgressMessage =
+    'Another purchase or restore is already in progress.';
+const _purchaseLaunchFailedMessage = 'Could not start the purchase flow.';
+const _purchaseTimeoutMessage =
+    'The purchase is taking longer than expected. If it completed, try '
+    'restoring purchases.';
+const _unreconciledPurchaseMessage =
+    'A previous purchase for this subscription is still pending. Restore '
+    'purchases to check its status before switching plans.';
+const _restoreFailedMessage = 'Could not restore purchases. Try again.';
+const _playCheckFailedMessage = 'Could not check Google Play purchases.';
+const _catalogFailedMessage = 'Could not load purchase options. Try again.';
+
+/// One purchase or Apple restore that the user is waiting for.
+///
+/// Work that outlives its attempt holds the instance, so it can tell that
+/// another attempt has replaced it and must be left alone.
+class _StoreAttempt {
+  _StoreAttempt.purchase({
+    required String this.productId,
+    required this.offerId,
+  });
+
+  _StoreAttempt.restore() : productId = null, offerId = null;
+
+  /// The product being bought, or null for a restore, which takes any.
+  final String? productId;
+
+  /// The offer being bought, or null for a restore.
+  final String? offerId;
+
+  final result = Completer<MonetizationActionResult>();
+
+  /// Whether the platform call returned successfully.
+  bool storeCallCompleted = false;
+
+  /// Whether the platform call failed or returned false without starting.
+  bool launchFailed = false;
+
+  /// Whether the store reported anything about this attempt.
+  bool observedUpdate = false;
+
+  /// Whether a purchased or restored transaction arrived for this attempt.
+  bool observedTransaction = false;
+
+  bool get isRestore => productId == null;
+
+  bool accepts(PurchaseDetails purchase) =>
+      productId == null || productId == purchase.productID;
+}
 
 /// Coordinates local premium state and mobile store purchase flows.
 class MonetizationService {
@@ -36,6 +85,7 @@ class MonetizationService {
     Duration purchaseTimeout = const Duration(seconds: 60),
     Duration restoreTimeout = const Duration(seconds: 45),
     Duration restoreEmptyResultGracePeriod = const Duration(seconds: 2),
+    Duration catalogTimeout = const Duration(seconds: 30),
     Future<String> Function()? packageNameLoader,
     DiagnosticsLogger? diagnostics,
   }) : _inAppPurchase = inAppPurchase ?? InAppPurchase.instance,
@@ -44,6 +94,7 @@ class MonetizationService {
        _purchaseTimeout = purchaseTimeout,
        _restoreTimeout = restoreTimeout,
        _restoreEmptyResultGracePeriod = restoreEmptyResultGracePeriod,
+       _catalogTimeout = catalogTimeout,
        _packageNameLoader = packageNameLoader ?? _loadPackageName,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
@@ -59,6 +110,7 @@ class MonetizationService {
   // `restorePurchases` reply, so this absorbs that cross-channel delivery lag
   // instead of blocking on the full [_restoreTimeout].
   final Duration _restoreEmptyResultGracePeriod;
+  final Duration _catalogTimeout;
   final Future<String> Function() _packageNameLoader;
   final DiagnosticsLogger _diagnostics;
   Timer? _restoreEmptyResultTimer;
@@ -66,12 +118,21 @@ class MonetizationService {
   final _purchaseOptionsByOfferId = <String, _MonetizationPurchaseOption>{};
 
   StreamSubscription<List<PurchaseDetails>>? _purchaseSubscription;
-  Completer<MonetizationActionResult>? _pendingPurchaseResult;
-  String? _pendingOfferId;
-  bool _pendingPurchaseFlowStarted = false;
-  bool _pendingPurchaseObservedUpdate = false;
-  bool _restoreInFlight = false;
-  bool _restoreObservedPurchaseUpdate = false;
+  _StoreAttempt? _pendingAttempt;
+  // Timed-out purchase attempts keyed by product ID that have not yet been
+  // reconciled by a terminal store update or an explicit Play query. Google
+  // Play sells multiple plans under one product ID without identifying the
+  // plan on [PurchaseDetails], so keeping the timed-out attempt preserves its
+  // offer attribution for late transactions and prevents ambiguous retries for
+  // a different plan on the same product until reconciled.
+  final _timedOutAttemptsByProductId = <String, _StoreAttempt>{};
+  String? _activePurchaseId;
+  // Android restores query Google Play directly instead of waiting for the
+  // purchase stream, so they need no [_StoreAttempt].
+  bool _androidRestoreInFlight = false;
+  // Ends every store call that is still running, for [dispose].
+  final _abandonStoreCalls = <void Function()>{};
+  bool _disposed = false;
   // Whether the last catalog query reached the store and returned products.
   // Apple reconciliation only revokes a cached unlock after such an answer
   // from a query made for that pass.
@@ -99,6 +160,33 @@ class MonetizationService {
   Stream<MonetizationState> get states async* {
     yield _state;
     yield* _controller.stream;
+  }
+
+  bool get _storeActionInProgress =>
+      _pendingAttempt != null || _androidRestoreInFlight;
+
+  /// Runs [call], throwing a [TimeoutException] when it has not answered within
+  /// [limit] or when the service is disposed first. The platform call itself
+  /// cannot be cancelled; whatever it answers later is dropped.
+  Future<T> _withinLimit<T>(Future<T> Function() call, Duration limit) async {
+    if (_disposed) {
+      throw TimeoutException('Store service disposed');
+    }
+    final expired = Completer<T>();
+    void abandon() {
+      if (!expired.isCompleted) {
+        expired.completeError(TimeoutException('Store did not answer', limit));
+      }
+    }
+
+    final timer = Timer(limit, abandon);
+    _abandonStoreCalls.add(abandon);
+    try {
+      return await Future.any([Future.sync(call), expired.future]);
+    } finally {
+      timer.cancel();
+      _abandonStoreCalls.remove(abandon);
+    }
   }
 
   /// Initializes cached state and starts listening for store purchase updates.
@@ -233,23 +321,19 @@ class MonetizationService {
     if (queryStore) {
       await _refreshCatalogInternal();
     }
-    if (!_storeReachable ||
-        _pendingPurchaseResult != null ||
-        _restoreInFlight) {
+    if (!_storeReachable || _storeActionInProgress) {
       return;
     }
     _appleReconciliationObservedEntitlement = false;
     try {
-      await _inAppPurchase.restorePurchases().timeout(_restoreTimeout);
+      await _withinLimit(_inAppPurchase.restorePurchases, _restoreTimeout);
     } on Exception {
       _diagnostics.warning('billing', 'entitlement_check_failed');
       return;
     }
     await Future<void>.delayed(_restoreEmptyResultGracePeriod);
     await _enqueuePurchaseHandler(() async {
-      if (_appleReconciliationObservedEntitlement ||
-          _pendingPurchaseResult != null ||
-          _restoreInFlight) {
+      if (_appleReconciliationObservedEntitlement || _storeActionInProgress) {
         return;
       }
       await _clearCachedStoreEntitlement(preserveLifetime: true);
@@ -269,12 +353,32 @@ class MonetizationService {
 
     _emit(_state.copyWith(isLoading: true, lastError: null));
     _storeReachable = false;
-    final isAvailable = await _inAppPurchase.isAvailable();
+    try {
+      await _loadCatalog();
+    } on Object catch (error) {
+      _diagnostics.warning('billing', 'catalog_load_failed');
+      _emit(
+        _state.copyWith(
+          isLoading: _storeActionInProgress,
+          lastError: _catalogFailedMessage,
+        ),
+      );
+      if (error is! Exception) {
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> _loadCatalog() async {
+    final isAvailable = await _withinLimit(
+      _inAppPurchase.isAvailable,
+      _catalogTimeout,
+    );
     if (!isAvailable) {
       _purchaseOptionsByOfferId.clear();
       _emit(
         _state.copyWith(
-          isLoading: false,
+          isLoading: _storeActionInProgress,
           billingAvailability: MonetizationBillingAvailability.unavailable,
           offers: const [],
           lastError: null,
@@ -284,8 +388,9 @@ class MonetizationService {
     }
 
     final requestedProductIds = await _productIdsForCurrentStorefront();
-    final response = await _inAppPurchase.queryProductDetails(
-      requestedProductIds,
+    final response = await _withinLimit(
+      () => _inAppPurchase.queryProductDetails(requestedProductIds),
+      _catalogTimeout,
     );
     _storeReachable =
         response.error == null && response.productDetails.isNotEmpty;
@@ -301,12 +406,10 @@ class MonetizationService {
 
     _emit(
       _state.copyWith(
-        isLoading: false,
+        isLoading: _storeActionInProgress,
         billingAvailability: MonetizationBillingAvailability.available,
         offers: catalog.offers,
-        lastError: response.error == null
-            ? null
-            : 'Could not load purchase options. Try again.',
+        lastError: response.error == null ? null : _catalogFailedMessage,
       ),
     );
   }
@@ -381,14 +484,15 @@ class MonetizationService {
         _lifetimeAlreadyActiveMessage,
       );
     }
-    if (_pendingPurchaseResult != null || _restoreInFlight) {
-      return const MonetizationActionResult.failure(
-        'Another purchase or restore is already in progress.',
-      );
+    if (_storeActionInProgress) {
+      return const MonetizationActionResult.failure(_actionInProgressMessage);
     }
     var purchaseOption = _purchaseOptionsByOfferId[offerId];
     if (purchaseOption == null) {
       await refreshCatalog();
+      if (_storeActionInProgress) {
+        return const MonetizationActionResult.failure(_actionInProgressMessage);
+      }
       purchaseOption = _purchaseOptionsByOfferId[offerId];
     }
     if (purchaseOption == null) {
@@ -396,14 +500,19 @@ class MonetizationService {
         'The subscription is not currently available.',
       );
     }
+    final timedOutAttempt =
+        _timedOutAttemptsByProductId[purchaseOption.productDetails.id];
+    if (timedOutAttempt != null && timedOutAttempt.offerId != offerId) {
+      return const MonetizationActionResult.failure(
+        _unreconciledPurchaseMessage,
+      );
+    }
 
-    final completer = Completer<MonetizationActionResult>();
-    _pendingPurchaseResult = completer;
-    _pendingOfferId = offerId;
-    _pendingPurchaseFlowStarted = false;
-    _pendingPurchaseObservedUpdate = false;
-    _restoreInFlight = false;
-    _restoreObservedPurchaseUpdate = false;
+    final attempt = _StoreAttempt.purchase(
+      productId: purchaseOption.productDetails.id,
+      offerId: offerId,
+    );
+    _pendingAttempt = attempt;
     _emit(_state.copyWith(isLoading: true, lastError: null));
     final purchaseParam = switch (purchaseOption) {
       _MonetizationPurchaseOption(
@@ -417,43 +526,64 @@ class MonetizationService {
       _MonetizationPurchaseOption(productDetails: final productDetails) =>
         PurchaseParam(productDetails: productDetails),
     };
+    unawaited(_launchPurchase(attempt, purchaseParam));
+    // The deadline starts before the platform call: StoreKit 2 answers it only
+    // once the payment sheet closes, and it may never answer.
+    try {
+      return await _withinLimit(() => attempt.result.future, _purchaseTimeout);
+    } on TimeoutException {
+      const result = MonetizationActionResult.failure(_purchaseTimeoutMessage);
+      if (_releaseAttempt(attempt)) {
+        if (!attempt.launchFailed &&
+            !attempt.observedTransaction &&
+            attempt.productId != null) {
+          _timedOutAttemptsByProductId[attempt.productId!] = attempt;
+        }
+        attempt.result.complete(result);
+      }
+      return result;
+    }
+  }
+
+  Future<void> _launchPurchase(
+    _StoreAttempt attempt,
+    PurchaseParam purchaseParam,
+  ) async {
     var started = false;
     try {
       started = await _inAppPurchase.buyNonConsumable(
         purchaseParam: purchaseParam,
       );
-    } on PlatformException {
+    } on Exception {
       _diagnostics.warning('billing', 'purchase_launch_failed');
-    } finally {
-      // Release the pending attempt even if a programming error propagates.
-      if (!started) {
-        const result = MonetizationActionResult.failure(
-          'Could not start the purchase flow.',
-        );
-        _emit(_state.copyWith(isLoading: false, lastError: result.message));
-        _resolvePendingPurchase(result);
+    } on Object catch (error, stackTrace) {
+      attempt.launchFailed = true;
+      _clearTimedOutAttempt(attempt);
+      // Release the attempt, then let the programming error reach the caller.
+      if (_releaseAttempt(attempt, lastError: _purchaseLaunchFailedMessage)) {
+        attempt.result.completeError(error, stackTrace);
       }
+      return;
     }
-    if (!started) {
-      return completer.future;
+    if (started) {
+      attempt.storeCallCompleted = true;
+    } else if (!attempt.observedTransaction) {
+      attempt.launchFailed = true;
+      _clearTimedOutAttempt(attempt);
+      _resolveAttempt(
+        attempt,
+        const MonetizationActionResult.failure(_purchaseLaunchFailedMessage),
+        lastError: _purchaseLaunchFailedMessage,
+      );
     }
-    _pendingPurchaseFlowStarted = true;
+  }
 
-    return completer.future.timeout(
-      _purchaseTimeout,
-      onTimeout: () {
-        _pendingPurchaseResult = null;
-        _pendingOfferId = null;
-        _pendingPurchaseFlowStarted = false;
-        _pendingPurchaseObservedUpdate = false;
-        _restoreInFlight = false;
-        _restoreObservedPurchaseUpdate = false;
-        _emit(_state.copyWith(isLoading: false));
-        return const MonetizationActionResult.failure(
-          'The purchase is taking longer than expected. If it completed, try restoring purchases.',
-        );
-      },
-    );
+  void _clearTimedOutAttempt(_StoreAttempt attempt) {
+    final productId = attempt.productId;
+    if (productId != null &&
+        identical(_timedOutAttemptsByProductId[productId], attempt)) {
+      _timedOutAttemptsByProductId.remove(productId);
+    }
   }
 
   /// Restores previous purchases from the store.
@@ -470,87 +600,93 @@ class MonetizationService {
       );
     }
     await _tryRecoverStaleAndroidPurchaseAttempt();
-    if (_pendingPurchaseResult != null || _restoreInFlight) {
-      return const MonetizationActionResult.failure(
-        'Another purchase or restore is already in progress.',
-      );
+    if (_storeActionInProgress) {
+      return const MonetizationActionResult.failure(_actionInProgressMessage);
     }
     if (defaultTargetPlatform == TargetPlatform.android) {
       return _restoreAndroidPurchases();
     }
 
-    final completer = Completer<MonetizationActionResult>();
-    _pendingPurchaseResult = completer;
-    _pendingPurchaseFlowStarted = false;
-    _pendingPurchaseObservedUpdate = false;
-    _restoreInFlight = true;
-    _restoreObservedPurchaseUpdate = false;
+    final attempt = _StoreAttempt.restore();
+    _pendingAttempt = attempt;
     _emit(_state.copyWith(isLoading: true, lastError: null));
+    unawaited(_launchAppleRestore(attempt));
+    try {
+      return await _withinLimit(() => attempt.result.future, _restoreTimeout);
+    } on TimeoutException {
+      return _finishTimedOutRestore(attempt);
+    }
+  }
+
+  Future<void> _launchAppleRestore(_StoreAttempt attempt) async {
     try {
       await _inAppPurchase.restorePurchases();
     } on Object catch (error, stackTrace) {
       if (kDebugMode) {
         debugPrint('restorePurchases failed: $error\n$stackTrace');
       }
-      if (_pendingPurchaseResult == completer) {
-        const message = 'Could not restore purchases. Try again.';
-        _emit(_state.copyWith(isLoading: false, lastError: message));
-        _resolvePendingPurchase(
-          const MonetizationActionResult.failure(message),
-        );
-      }
-      return completer.future;
+      _diagnostics.warning('billing', 'restore_failed');
+      _failRestore(attempt);
+      return;
     }
+    attempt.storeCallCompleted = true;
 
     // StoreKit has finished the restore/sync by the time the call above
     // completes. A real subscription restore delivers its transaction through
-    // the purchase stream (which resolves [completer]). When there is nothing
+    // the purchase stream (which resolves [attempt]). When there is nothing
     // to restore, StoreKit1 emits an empty purchase list and StoreKit2 emits
     // nothing at all, so give any in-flight stream event a brief moment to be
     // processed and then finalize as "nothing to restore" instead of blocking
     // on the full restore timeout.
-    _scheduleEmptyRestoreFinalization(completer);
-
-    return completer.future.timeout(
-      _restoreTimeout,
-      onTimeout: () async {
-        await _finishRestoreWithoutPurchases(completer);
-        if (_pendingPurchaseResult == completer &&
-            _restoreObservedPurchaseUpdate) {
-          // A restored transaction arrived just before the deadline and its
-          // handler is still applying the entitlement. Let it resolve the
-          // restore instead of reporting "no purchase" for a device that is
-          // about to become Pro; only give up if the handler itself hangs.
-          await _purchaseHandlerChain.timeout(
-            _restoreEmptyResultGracePeriod,
-            onTimeout: () {},
-          );
-        }
-        if (_pendingPurchaseResult == completer) {
-          _emit(_state.copyWith(isLoading: false));
-          _resolvePendingPurchase(
-            const MonetizationActionResult.failure(
-              _noActiveStorePurchaseMessage,
-            ),
-          );
-        }
-        return completer.future;
-      },
-    );
+    _scheduleEmptyRestoreFinalization(attempt);
   }
 
-  void _scheduleEmptyRestoreFinalization(
-    Completer<MonetizationActionResult> completer,
-  ) {
-    if (_pendingPurchaseResult != completer) {
+  Future<MonetizationActionResult> _finishTimedOutRestore(
+    _StoreAttempt attempt,
+  ) async {
+    if (_disposed ||
+        (!attempt.storeCallCompleted && !attempt.observedTransaction)) {
+      // The store never answered, which says nothing about what it holds, so
+      // the cached entitlement stays.
+      _diagnostics.warning('billing', 'restore_timed_out');
+      _failRestore(attempt);
+      return attempt.result.future;
+    }
+    // Both waits go through the purchase handler queue. Bound them, so that a
+    // handler that hangs cannot keep the restore waiting.
+    await _finishRestoreWithoutPurchases(attempt)
+        .timeout(_restoreEmptyResultGracePeriod, onTimeout: () {});
+    if (identical(_pendingAttempt, attempt) && attempt.observedTransaction) {
+      // A restored transaction arrived just before the deadline and its
+      // handler is still applying the entitlement. Let it resolve the
+      // restore instead of reporting "no purchase" for a device that is
+      // about to become Pro; only give up if the handler itself hangs.
+      await _purchaseHandlerChain.timeout(
+        _restoreEmptyResultGracePeriod,
+        onTimeout: () {},
+      );
+    }
+    _resolveAttempt(
+      attempt,
+      const MonetizationActionResult.failure(_noActiveStorePurchaseMessage),
+    );
+    return attempt.result.future;
+  }
+
+  void _failRestore(_StoreAttempt attempt) => _resolveAttempt(
+    attempt,
+    const MonetizationActionResult.failure(_restoreFailedMessage),
+    lastError: _restoreFailedMessage,
+  );
+
+  void _scheduleEmptyRestoreFinalization(_StoreAttempt attempt) {
+    if (!identical(_pendingAttempt, attempt)) {
       return;
     }
     _restoreEmptyResultTimer?.cancel();
     _restoreEmptyResultTimer = Timer(_restoreEmptyResultGracePeriod, () {
       _restoreEmptyResultTimer = null;
-      if (_pendingPurchaseResult == completer) {
-        unawaited(_finishRestoreWithoutPurchases(completer));
-      }
+      unawaited(_finishRestoreWithoutPurchases(attempt));
     });
   }
 
@@ -560,27 +696,31 @@ class MonetizationService {
   /// unlock) and completes the pending action with the no-purchase message.
   /// No-ops if a purchase update was already observed so the normal
   /// purchase-handling path can resolve the restore instead.
-  Future<void> _finishRestoreWithoutPurchases(
-    Completer<MonetizationActionResult>? completer,
-  ) async {
-    if (completer == null ||
-        _pendingPurchaseResult != completer ||
-        completer.isCompleted ||
-        !_restoreInFlight ||
-        _restoreObservedPurchaseUpdate) {
+  Future<void> _finishRestoreWithoutPurchases(_StoreAttempt? attempt) async {
+    bool isWaitingForPurchases() =>
+        attempt != null &&
+        attempt.isRestore &&
+        identical(_pendingAttempt, attempt) &&
+        !attempt.observedTransaction;
+
+    if (attempt == null || !isWaitingForPurchases()) {
       return;
     }
     await _enqueuePurchaseHandler(() async {
-      if (_pendingPurchaseResult != completer ||
-          !_restoreInFlight ||
-          _restoreObservedPurchaseUpdate) {
+      if (!isWaitingForPurchases()) {
         return;
       }
-      await _clearCachedStoreEntitlement(preserveLifetime: true);
+      try {
+        await _clearCachedStoreEntitlement(preserveLifetime: true);
+      } on Object {
+        _diagnostics.warning('billing', 'entitlement_clear_failed');
+        _failRestore(attempt);
+        return;
+      }
       // Transactions arriving during clearing run next in the same queue.
-      if (_pendingPurchaseResult == completer &&
-          !_restoreObservedPurchaseUpdate) {
-        _resolvePendingPurchase(
+      if (isWaitingForPurchases()) {
+        _resolveAttempt(
+          attempt,
           const MonetizationActionResult.failure(_noActiveStorePurchaseMessage),
         );
       }
@@ -614,6 +754,11 @@ class MonetizationService {
   Future<void> dispose() async {
     _restoreEmptyResultTimer?.cancel();
     _restoreEmptyResultTimer = null;
+    _timedOutAttemptsByProductId.clear();
+    _disposed = true;
+    for (final abandon in _abandonStoreCalls.toList()) {
+      abandon();
+    }
     await _purchaseSubscription?.cancel();
     await _controller.close();
   }
@@ -628,44 +773,68 @@ class MonetizationService {
       // StoreKit1 emits an empty list when a restore finishes with no
       // transactions to restore. Resolve the pending restore right away
       // instead of waiting for the restore timeout to elapse.
-      unawaited(_finishRestoreWithoutPurchases(_pendingPurchaseResult));
+      unawaited(_finishRestoreWithoutPurchases(_pendingAttempt));
       return;
     }
     for (final purchase in purchases) {
       if (!MonetizationProductIds.allKnown.contains(purchase.productID)) {
         continue;
       }
-      if (_pendingPurchaseResult != null) {
-        _pendingPurchaseObservedUpdate = true;
-      }
+      // Claimed as the update arrives, so that a slow handler cannot resolve
+      // an attempt that started after it. Null when nothing is waiting for
+      // this purchase, such as a renewal or an already-owned transaction that
+      // arrives during a plan switch on a shared product ID.
+      final pending = _pendingAttempt;
+      final attempt = _attemptForPurchase(purchase);
+      attempt?.observedUpdate = true;
 
       switch (purchase.status) {
         case PurchaseStatus.pending:
-          _emit(_state.copyWith(isLoading: true, lastError: null));
+          // Without an attempt, nothing would ever clear the loading state.
+          if (attempt != null) {
+            _emit(_state.copyWith(isLoading: true, lastError: null));
+          }
           break;
         case PurchaseStatus.purchased:
         case PurchaseStatus.restored:
-          if (_restoreInFlight) {
-            _restoreObservedPurchaseUpdate = true;
-          }
+          attempt?.observedTransaction = true;
           if (_appleReconciliation != null) {
             _appleReconciliationObservedEntitlement = true;
           }
+          final timedOutAttempt = !_isActiveTransaction(purchase)
+              ? _timedOutAttemptsByProductId.remove(purchase.productID)
+              : null;
           unawaited(
-            _enqueuePurchaseHandler(() => _handleSuccessfulPurchase(purchase)),
+            _enqueuePurchaseHandler(
+              () => _handleSuccessfulPurchase(
+                purchase,
+                attempt,
+                timedOutAttempt: attempt == null ? timedOutAttempt : null,
+              ),
+            ),
           );
           break;
         case PurchaseStatus.error:
-          unawaited(_completePurchaseIfNeeded(purchase));
+          unawaited(_completeFailedPurchase(purchase));
+          if (attempt == null) {
+            _timedOutAttemptsByProductId.remove(purchase.productID);
+            if (pending != null) {
+              break;
+            }
+          }
           const failureMessage = 'Purchase failed. Try again.';
-          _emit(_state.copyWith(isLoading: false, lastError: failureMessage));
-          _resolvePendingPurchase(
+          _emit(_state.copyWith(lastError: failureMessage));
+          _resolveAttempt(
+            attempt,
             const MonetizationActionResult.failure(failureMessage),
           );
           break;
         case PurchaseStatus.canceled:
-          _emit(_state.copyWith(isLoading: false));
-          _resolvePendingPurchase(
+          if (attempt == null) {
+            _timedOutAttemptsByProductId.remove(purchase.productID);
+          }
+          _resolveAttempt(
+            attempt,
             const MonetizationActionResult.cancelled('Purchase cancelled.'),
           );
           break;
@@ -681,7 +850,11 @@ class MonetizationService {
     return next;
   }
 
-  Future<void> _handleSuccessfulPurchase(PurchaseDetails purchase) async {
+  Future<void> _handleSuccessfulPurchase(
+    PurchaseDetails purchase,
+    _StoreAttempt? attempt, {
+    _StoreAttempt? timedOutAttempt,
+  }) async {
     final isLifetime = MonetizationProductIds.isLifetime(purchase.productID);
     final successMessage = isLifetime
         ? (purchase.status == PurchaseStatus.restored
@@ -691,14 +864,23 @@ class MonetizationService {
     final result = await _applySuccessfulPurchase(
       purchase,
       successMessage: successMessage,
+      attempt: attempt,
+      timedOutAttempt: timedOutAttempt,
     );
-    _resolvePendingPurchase(result);
+    _resolveAttempt(attempt, result);
   }
 
+  /// Unlocks Pro for [purchase], which belongs to [attempt] when one is given.
+  ///
+  /// The loading state stays on while a different attempt is still waiting.
   Future<MonetizationActionResult> _applySuccessfulPurchase(
     PurchaseDetails purchase, {
     required String successMessage,
+    _StoreAttempt? attempt,
+    _StoreAttempt? timedOutAttempt,
   }) async {
+    bool isStillLoading() =>
+        _pendingAttempt != null && !identical(_pendingAttempt, attempt);
     try {
       if (!await _completePurchaseIfNeeded(purchase)) {
         throw StateError('Store rejected the purchase acknowledgement');
@@ -731,9 +913,11 @@ class MonetizationService {
       // "Current plan" / "Switch to ..." against a defunct sub offer.
       final activeOfferId = isLifetime
           ? null
-          : _pendingOfferId ??
-                _resolveOfferIdForPurchase(purchase) ??
-                _state.activeOfferId;
+          : _resolveOfferIdForPurchase(
+              purchase,
+              attempt,
+              timedOutAttempt: timedOutAttempt,
+            );
       if (activeOfferId != null) {
         await _settings.setString(
           SettingKeys.monetizationActiveOfferId,
@@ -746,9 +930,10 @@ class MonetizationService {
         SettingKeys.monetizationEntitlementUpdatedAt,
         timestamp.toUtc().toIso8601String(),
       );
+      _activePurchaseId = _normalizedPurchaseId(purchase.purchaseID);
       _emit(
         _state.copyWith(
-          isLoading: false,
+          isLoading: isStillLoading(),
           entitlements: const MonetizationEntitlements.pro(),
           activeProductId: purchase.productID,
           activeOfferId: activeOfferId,
@@ -758,11 +943,18 @@ class MonetizationService {
       );
       return MonetizationActionResult.success(successMessage);
     } on Object catch (error, stackTrace) {
+      if (timedOutAttempt != null) {
+        _timedOutAttemptsByProductId.putIfAbsent(
+          purchase.productID,
+          () => timedOutAttempt,
+        );
+      }
       const message = 'Could not finalize purchase. Try again.';
+      _diagnostics.warning('billing', 'purchase_finalize_failed');
       if (kDebugMode) {
         debugPrint('Failed to finalize purchase: $error\n$stackTrace');
       }
-      _emit(_state.copyWith(isLoading: false, lastError: message));
+      _emit(_state.copyWith(isLoading: isStillLoading(), lastError: message));
       return const MonetizationActionResult.failure(message);
     }
   }
@@ -770,6 +962,9 @@ class MonetizationService {
   /// Completes [purchase] when required and returns whether the store accepted
   /// it. Google Play reports its acknowledgement outcome through the
   /// platform-interface future; an unacknowledged purchase is refunded.
+  ///
+  /// Throws a [TimeoutException] when the store does not answer, since the
+  /// transactions queued behind this one would otherwise wait forever.
   Future<bool> _completePurchaseIfNeeded(PurchaseDetails purchase) async {
     if (!purchase.pendingCompletePurchase) {
       return true;
@@ -777,9 +972,17 @@ class MonetizationService {
     final Future<Object?> completion = _inAppPurchase.completePurchase(
       purchase,
     );
-    final result = await completion;
+    final result = await _withinLimit(() => completion, _purchaseTimeout);
     return result is! BillingResultWrapper ||
         result.responseCode == BillingResponse.ok;
+  }
+
+  Future<void> _completeFailedPurchase(PurchaseDetails purchase) async {
+    try {
+      await _completePurchaseIfNeeded(purchase);
+    } on Object {
+      _diagnostics.warning('billing', 'failed_purchase_completion_failed');
+    }
   }
 
   Future<void> _clearCachedStoreEntitlement({
@@ -793,6 +996,7 @@ class MonetizationService {
     await _settings.delete(SettingKeys.monetizationActiveProductId);
     await _settings.delete(SettingKeys.monetizationActiveOfferId);
     await _settings.delete(SettingKeys.monetizationEntitlementUpdatedAt);
+    _activePurchaseId = null;
     _emit(
       _state.copyWith(
         isLoading: false,
@@ -807,28 +1011,124 @@ class MonetizationService {
     );
   }
 
-  void _resolvePendingPurchase(MonetizationActionResult result) {
-    _restoreEmptyResultTimer?.cancel();
-    _restoreEmptyResultTimer = null;
-    final completer = _pendingPurchaseResult;
-    if (completer == null || completer.isCompleted) {
-      return;
+  /// Completes [attempt] with [result], unless it has already ended.
+  void _resolveAttempt(
+    _StoreAttempt? attempt,
+    MonetizationActionResult result, {
+    String? lastError,
+  }) {
+    if (attempt != null && _releaseAttempt(attempt, lastError: lastError)) {
+      attempt.result.complete(result);
     }
-    _pendingPurchaseResult = null;
-    _pendingOfferId = null;
-    _pendingPurchaseFlowStarted = false;
-    _pendingPurchaseObservedUpdate = false;
-    _restoreInFlight = false;
-    _restoreObservedPurchaseUpdate = false;
-    completer.complete(result);
   }
 
-  String? _resolveOfferIdForPurchase(PurchaseDetails purchase) {
+  /// Ends [attempt] without completing it, and returns whether it was still
+  /// the pending one. A late call for an earlier attempt changes nothing.
+  bool _releaseAttempt(_StoreAttempt attempt, {String? lastError}) {
+    if (!identical(_pendingAttempt, attempt)) {
+      return false;
+    }
+    _pendingAttempt = null;
+    _restoreEmptyResultTimer?.cancel();
+    _restoreEmptyResultTimer = null;
+    _emit(
+      _state.copyWith(
+        isLoading: false,
+        lastError: lastError ?? _state.lastError,
+      ),
+    );
+    return true;
+  }
+
+  /// The paywall offer that [purchase] pays for, or null when unknown.
+  ///
+  /// Google Play sells every plan as one product and does not say which plan
+  /// a transaction is for, so the plan is only known from the attempt that
+  /// bought it, a timed-out attempt waiting on that product, or what was
+  /// recorded for the same transaction before.
+  String? _resolveOfferIdForPurchase(
+    PurchaseDetails purchase,
+    _StoreAttempt? attempt, {
+    _StoreAttempt? timedOutAttempt,
+  }) {
+    final activeOfferId = _state.activeProductId == purchase.productID
+        ? _state.activeOfferId
+        : null;
+    if (activeOfferId != null && _isActiveTransaction(purchase)) {
+      return activeOfferId;
+    }
+    if (attempt?.productId == purchase.productID) {
+      return attempt?.offerId;
+    }
+    if (timedOutAttempt?.productId == purchase.productID) {
+      return timedOutAttempt?.offerId;
+    }
     final matches = _purchaseOptionsByOfferId.entries
         .where((entry) => entry.value.productDetails.id == purchase.productID)
         .map((entry) => entry.key)
         .toList(growable: false);
-    return matches.length == 1 ? matches.first : null;
+    return matches.length == 1 ? matches.first : activeOfferId;
+  }
+
+  _StoreAttempt? _attemptForPurchase(PurchaseDetails purchase) {
+    final pending = _pendingAttempt;
+    if (pending == null || !pending.accepts(purchase)) {
+      return null;
+    }
+    if (pending.isRestore) {
+      return pending;
+    }
+    final isTransactionStatus =
+        purchase.status == PurchaseStatus.purchased ||
+        purchase.status == PurchaseStatus.restored;
+    if (!isTransactionStatus) {
+      return pending;
+    }
+    if (_isActiveTransaction(purchase)) {
+      return null;
+    }
+    if (purchase.status == PurchaseStatus.restored &&
+        _isSwitchingOffersOnSameProduct(purchase, pending)) {
+      return null;
+    }
+    final timedOutOfferId =
+        _timedOutAttemptsByProductId[purchase.productID]?.offerId;
+    if (pending.offerId != null &&
+        timedOutOfferId != null &&
+        timedOutOfferId != pending.offerId) {
+      return null;
+    }
+    return pending;
+  }
+
+  bool _isSwitchingOffersOnSameProduct(
+    PurchaseDetails purchase,
+    _StoreAttempt attempt,
+  ) =>
+      _state.isProUnlocked &&
+      _state.activeProductId == purchase.productID &&
+      _state.activeOfferId != null &&
+      attempt.offerId != null &&
+      _state.activeOfferId != attempt.offerId;
+
+  String? _normalizedPurchaseId(String? purchaseId) =>
+      purchaseId == null || purchaseId.isEmpty ? null : purchaseId;
+
+  /// Whether [purchase] is the transaction that already unlocked Pro.
+  bool _isActiveTransaction(PurchaseDetails purchase) {
+    if (_state.activeProductId != purchase.productID) {
+      return false;
+    }
+    final incomingId = _normalizedPurchaseId(purchase.purchaseID);
+    final activeId = _activePurchaseId;
+    if (incomingId != null && activeId != null) {
+      return incomingId == activeId;
+    }
+    final purchasedAt = _parsePurchaseDate(purchase.transactionDate);
+    final activeSince = _state.entitlementUpdatedAt;
+    return purchasedAt != null &&
+        activeSince != null &&
+        purchasedAt.isAtSameMomentAs(activeSince);
   }
 
   void _emit(MonetizationState state) {
@@ -843,20 +1143,42 @@ class MonetizationService {
       _inAppPurchase
           .getPlatformAddition<InAppPurchaseAndroidPlatformAddition>();
 
+  /// Asks Google Play for the purchases it holds, or returns null when it
+  /// reports an error, throws or does not answer in time.
+  Future<QueryPurchaseDetailsResponse?> _queryPlayPurchases() async {
+    try {
+      final response = await _withinLimit(
+        () => _playBillingAddition.queryPastPurchases(),
+        _restoreTimeout,
+      );
+      if (response.error == null) {
+        return response;
+      }
+    } on Object catch (error, stackTrace) {
+      if (kDebugMode) {
+        debugPrint('queryPastPurchases failed: $error\n$stackTrace');
+      }
+    }
+    _diagnostics.warning('billing', 'play_purchase_query_failed');
+    return null;
+  }
+
   Future<MonetizationActionResult> _restoreAndroidPurchases() async {
-    _restoreInFlight = true;
+    _androidRestoreInFlight = true;
     _emit(_state.copyWith(isLoading: true, lastError: null));
     try {
-      final response = await _playBillingAddition.queryPastPurchases();
-      if (response.error != null) {
-        const message = 'Could not check Google Play purchases.';
-        _emit(_state.copyWith(isLoading: false, lastError: message));
-        return const MonetizationActionResult.failure(message);
+      final response = await _queryPlayPurchases();
+      if (response == null) {
+        _emit(_state.copyWith(lastError: _playCheckFailedMessage));
+        return const MonetizationActionResult.failure(_playCheckFailedMessage);
       }
 
       final (selected: selectedPurchase, :hasPending) =
           _selectAndroidEntitlement(response);
       if (selectedPurchase == null) {
+        if (!hasPending) {
+          _timedOutAttemptsByProductId.clear();
+        }
         await _clearCachedStoreEntitlement();
         return MonetizationActionResult.failure(
           hasPending
@@ -865,6 +1187,13 @@ class MonetizationService {
         );
       }
 
+      final isActive = _isActiveTransaction(selectedPurchase);
+      final timedOutAttempt = !isActive
+          ? _timedOutAttemptsByProductId.remove(selectedPurchase.productID)
+          : null;
+      if (isActive && !hasPending) {
+        _timedOutAttemptsByProductId.remove(selectedPurchase.productID);
+      }
       final isLifetime = MonetizationProductIds.isLifetime(
         selectedPurchase.productID,
       );
@@ -873,15 +1202,17 @@ class MonetizationService {
         successMessage: isLifetime
             ? 'Restored MonkeySSH Pro Lifetime.'
             : 'Restored MonkeySSH Pro subscription.',
+        timedOutAttempt: timedOutAttempt,
       );
     } finally {
-      _restoreInFlight = false;
+      _androidRestoreInFlight = false;
+      _emit(_state.copyWith(isLoading: false));
     }
   }
 
   Future<void> _reconcileAndroidStoreEntitlement() async {
-    final response = await _playBillingAddition.queryPastPurchases();
-    if (response.error != null) {
+    final response = await _queryPlayPurchases();
+    if (response == null) {
       return;
     }
     final selected = _selectAndroidEntitlement(response).selected;
@@ -890,6 +1221,7 @@ class MonetizationService {
       return;
     }
 
+    _activePurchaseId = _normalizedPurchaseId(selected.purchaseID);
     final isLifetime = MonetizationProductIds.isLifetime(selected.productID);
     if (_state.activeProductId == selected.productID &&
         (!isLifetime || _state.activeOfferId == null)) {
@@ -912,25 +1244,30 @@ class MonetizationService {
   }
 
   Future<void> _tryRecoverStaleAndroidPurchaseAttempt() async {
+    final attempt = _pendingAttempt;
     if (defaultTargetPlatform != TargetPlatform.android ||
-        _pendingPurchaseResult == null ||
-        _restoreInFlight ||
-        !_pendingPurchaseFlowStarted ||
-        _pendingPurchaseObservedUpdate) {
+        attempt == null ||
+        !attempt.storeCallCompleted ||
+        attempt.observedUpdate) {
       return;
     }
 
-    final response = await _playBillingAddition.queryPastPurchases();
-    if (response.error != null) {
+    final response = await _queryPlayPurchases();
+    if (response == null ||
+        !identical(_pendingAttempt, attempt) ||
+        attempt.observedUpdate) {
       return;
     }
 
     final (selected: selectedPurchase, :hasPending) = _selectAndroidEntitlement(
       response,
     );
-    if (selectedPurchase == null) {
-      _emit(_state.copyWith(isLoading: false, lastError: null));
-      _resolvePendingPurchase(
+    // Google Play also lists the plan the user already had. Finding only that
+    // one means the checkout for the new plan was dismissed.
+    if (selectedPurchase == null || _isActiveTransaction(selectedPurchase)) {
+      _emit(_state.copyWith(lastError: null));
+      _resolveAttempt(
+        attempt,
         hasPending
             ? const MonetizationActionResult.failure(
                 _pendingPlayPurchaseMessage,
@@ -940,6 +1277,7 @@ class MonetizationService {
       return;
     }
 
+    _timedOutAttemptsByProductId.remove(selectedPurchase.productID);
     final isLifetime = MonetizationProductIds.isLifetime(
       selectedPurchase.productID,
     );
@@ -948,8 +1286,9 @@ class MonetizationService {
       successMessage: isLifetime
           ? 'MonkeySSH Pro Lifetime activated.'
           : 'MonkeySSH Pro unlocked.',
+      attempt: attempt,
     );
-    _resolvePendingPurchase(result);
+    _resolveAttempt(attempt, result);
   }
 
   /// Picks the Play purchase that grants Pro: lifetime first, then the newest

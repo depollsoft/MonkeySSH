@@ -432,8 +432,10 @@ void registerDomainServicesMonetizationServiceTests() {
           SettingsService? store,
           DiagnosticsLogger? diagnostics,
           bool android = false,
+          Duration purchaseTimeout = const Duration(seconds: 60),
           Duration restoreTimeout = const Duration(seconds: 45),
           Duration restoreEmptyResultGracePeriod = const Duration(seconds: 2),
+          Duration catalogTimeout = const Duration(seconds: 30),
         }) {
           final service = MonetizationService(
             store ?? settings,
@@ -441,12 +443,695 @@ void registerDomainServicesMonetizationServiceTests() {
             inAppPurchase: inAppPurchase,
             androidPlatformAddition: android ? androidPlatformAddition : null,
             allowDebugUnlock: false,
+            purchaseTimeout: purchaseTimeout,
             restoreTimeout: restoreTimeout,
             restoreEmptyResultGracePeriod: restoreEmptyResultGracePeriod,
+            catalogTimeout: catalogTimeout,
           );
           addTearDown(service.dispose);
           return service;
         }
+
+        void useStore(TargetPlatform platform) {
+          debugDefaultTargetPlatformOverride = platform;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+          when(() => inAppPurchase.isAvailable()).thenAnswer((_) async => true);
+          when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
+            (_) async => ProductDetailsResponse(
+              productDetails: platform == TargetPlatform.android
+                  ? _androidCatalogDetails()
+                  : _appleCatalogDetails(),
+              notFoundIDs: const [],
+            ),
+          );
+        }
+
+        void stubBuy(Future<bool> Function() answer) => when(
+          () => inAppPurchase.buyNonConsumable(
+            purchaseParam: any(named: 'purchaseParam'),
+          ),
+        ).thenAnswer((_) => answer());
+
+        MockPurchaseDetails acceptedPurchase(
+          String productId, {
+          PurchaseStatus status = PurchaseStatus.purchased,
+          int time = 1712732400000,
+          String? purchaseId,
+        }) {
+          final purchase = _purchase(productId, status);
+          when(() => purchase.transactionDate).thenReturn('$time');
+          when(() => purchase.purchaseID).thenReturn(purchaseId);
+          when(() => inAppPurchase.completePurchase(purchase))
+              .thenAnswer((_) async {});
+          return purchase;
+        }
+
+        Future<void> cacheUnlock(String productId, {String? offerId}) async {
+          await settings.setBool(
+            SettingKeys.monetizationProUnlocked,
+            value: true,
+          );
+          await settings.setString(
+            SettingKeys.monetizationActiveProductId,
+            productId,
+          );
+          if (offerId != null) {
+            await settings.setString(
+              SettingKeys.monetizationActiveOfferId,
+              offerId,
+            );
+          }
+        }
+
+        String offerIdFor(
+          MonetizationService service,
+          MonetizationBillingPeriod period,
+        ) => service.currentState.offers
+            .firstWhere((offer) => offer.billingPeriod == period)
+            .id;
+
+        test('an unrelated restored plan unlocks Pro without ending a pending '
+            'purchase', () async {
+          useStore(TargetPlatform.iOS);
+          stubBuy(() async => true);
+          final service = buildService();
+          await service.initialize();
+
+          MonetizationActionResult? result;
+          final purchase = service
+              .purchaseOffer(MonetizationProductIds.iosAnnualProd)
+              .then((value) => result = value);
+          await Future<void>.delayed(Duration.zero);
+          purchaseController.add([
+            acceptedPurchase(
+              MonetizationProductIds.iosMonthlyProd,
+              status: PurchaseStatus.restored,
+            ),
+          ]);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+
+          expect(result, isNull);
+          expect(service.currentState.isLoading, isTrue);
+          expect(service.currentState.isProUnlocked, isTrue);
+          expect(
+            service.currentState.activeProductId,
+            MonetizationProductIds.iosMonthlyProd,
+          );
+          expect(
+            await settings.getString(SettingKeys.monetizationActiveOfferId),
+            MonetizationProductIds.iosMonthlyProd,
+          );
+
+          // Neither may a failure or a cancellation of the other plan end it.
+          purchaseController.add([
+            acceptedPurchase(
+              MonetizationProductIds.iosMonthlyProd,
+              status: PurchaseStatus.error,
+            ),
+            acceptedPurchase(
+              MonetizationProductIds.iosMonthlyProd,
+              status: PurchaseStatus.canceled,
+            ),
+          ]);
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          expect(result, isNull);
+          expect(service.currentState.isLoading, isTrue);
+          expect(service.currentState.lastError, isNull);
+
+          purchaseController.add([
+            acceptedPurchase(
+              MonetizationProductIds.iosAnnualProd,
+              time: 1712732500000,
+            ),
+          ]);
+          await purchase;
+
+          expect(result!.success, isTrue);
+          expect(service.currentState.isLoading, isFalse);
+          expect(
+            service.currentState.activeProductId,
+            MonetizationProductIds.iosAnnualProd,
+          );
+          expect(
+            service.currentState.activeOfferId,
+            MonetizationProductIds.iosAnnualProd,
+          );
+        });
+
+        test('a purchase the store never answers times out and permits a '
+            'retry', () async {
+          useStore(TargetPlatform.iOS);
+          final firstLaunch = Completer<bool>();
+          stubBuy(() => firstLaunch.future);
+          final service = buildService(
+            purchaseTimeout: const Duration(milliseconds: 500),
+          );
+          await service.initialize();
+
+          final timedOut = await service.purchaseOffer(
+            MonetizationProductIds.iosMonthlyProd,
+          );
+          expect(timedOut.success, isFalse);
+          expect(timedOut.message, contains('longer than expected'));
+          expect(service.currentState.isLoading, isFalse);
+
+          stubBuy(() async => true);
+          MonetizationActionResult? result;
+          final retry = service
+              .purchaseOffer(MonetizationProductIds.iosAnnualProd)
+              .then((value) => result = value);
+          await Future<void>.delayed(Duration.zero);
+          // The first launch now fails. It must not end the retry.
+          firstLaunch.complete(false);
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          expect(result, isNull);
+          expect(service.currentState.isLoading, isTrue);
+          expect(service.currentState.lastError, isNull);
+
+          purchaseController.add([
+            acceptedPurchase(MonetizationProductIds.iosAnnualProd),
+          ]);
+          await retry;
+          expect(result!.success, isTrue);
+          expect(service.currentState.isLoading, isFalse);
+        });
+
+        test('a slow handler cannot resolve an attempt made after its own '
+            'timed out', () async {
+          useStore(TargetPlatform.iOS);
+          stubBuy(() async => true);
+          final service = buildService(
+            purchaseTimeout: const Duration(milliseconds: 500),
+          );
+          await service.initialize();
+          final slow = acceptedPurchase(MonetizationProductIds.iosAnnualProd);
+          final completion = Completer<void>();
+          when(() => inAppPurchase.completePurchase(slow))
+              .thenAnswer((_) => completion.future);
+
+          final first = service.purchaseOffer(
+            MonetizationProductIds.iosAnnualProd,
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          purchaseController.add([slow]);
+          expect((await first).success, isFalse);
+
+          MonetizationActionResult? result;
+          final second = service
+              .purchaseOffer(MonetizationProductIds.iosAnnualProd)
+              .then((value) => result = value);
+          await Future<void>.delayed(Duration.zero);
+          completion.complete();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+
+          expect(service.currentState.isProUnlocked, isTrue);
+          expect(result, isNull);
+          expect(service.currentState.isLoading, isTrue);
+          await second;
+          expect(service.currentState.isLoading, isFalse);
+        });
+
+        test('a payment that turns pending after its attempt ended does not '
+            'block the store', () async {
+          useStore(TargetPlatform.iOS);
+          final service = buildService();
+          await service.initialize();
+          purchaseController.add([
+            _purchase(
+              MonetizationProductIds.iosAnnualProd,
+              PurchaseStatus.pending,
+            ),
+          ]);
+          await Future<void>.delayed(Duration.zero);
+          expect(service.currentState.isLoading, isFalse);
+        });
+
+        test('an Apple restore the store never answers keeps the cached unlock '
+            'and permits a retry', () async {
+          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+          await cacheUnlock(MonetizationProductIds.iosMonthlyProd);
+          when(() => inAppPurchase.restorePurchases())
+              .thenAnswer((_) => Completer<void>().future);
+          final service = buildService(
+            restoreTimeout: const Duration(milliseconds: 300),
+            restoreEmptyResultGracePeriod: const Duration(milliseconds: 20),
+          );
+
+          final timedOut = await service.restorePurchases();
+          expect(timedOut.success, isFalse);
+          expect(timedOut.message, 'Could not restore purchases. Try again.');
+          expect(service.currentState.isLoading, isFalse);
+          expect(service.currentState.isProUnlocked, isTrue);
+          expect(
+            await settings.getBool(SettingKeys.monetizationProUnlocked),
+            isTrue,
+          );
+
+          when(() => inAppPurchase.restorePurchases()).thenAnswer((_) async {
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.iosMonthlyProd,
+                status: PurchaseStatus.restored,
+              ),
+            ]);
+          });
+          expect((await service.restorePurchases()).success, isTrue);
+          expect(service.currentState.isLoading, isFalse);
+        });
+
+        for (final (name, answer)
+            in <(String, Future<QueryPurchaseDetailsResponse> Function())>[
+              (
+                'never answers',
+                () => Completer<QueryPurchaseDetailsResponse>().future,
+              ),
+              ('throws', () => throw PlatformException(code: 'ERROR')),
+              ('fails later', () async => throw StateError('Disconnected')),
+            ]) {
+          test('Google Play purchase query that $name keeps the cached unlock '
+              'and permits a retry', () async {
+            useStore(TargetPlatform.android);
+            await cacheUnlock(MonetizationProductIds.androidPro);
+            when(androidPlatformAddition.queryPastPurchases)
+                .thenAnswer((_) => answer());
+            final service = buildService(
+              android: true,
+              restoreTimeout: const Duration(milliseconds: 100),
+            );
+
+            // Startup reconciles through the same query.
+            await service.initialize();
+            expect(service.currentState.isProUnlocked, isTrue);
+
+            final failed = await service.restorePurchases();
+            expect(failed.success, isFalse);
+            expect(failed.message, 'Could not check Google Play purchases.');
+            expect(service.currentState.isLoading, isFalse);
+            expect(service.currentState.lastError, failed.message);
+            expect(service.currentState.isProUnlocked, isTrue);
+
+            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+              (_) async => QueryPurchaseDetailsResponse(
+                pastPurchases: [
+                  _androidPastPurchase(purchaseTimeMillis: 1712732400000),
+                ],
+              ),
+            );
+            expect((await service.restorePurchases()).success, isTrue);
+            expect(service.currentState.isLoading, isFalse);
+          });
+        }
+
+        test('a stale checkout survives a failing Google Play query', () async {
+          useStore(TargetPlatform.android);
+          stubBuy(() async => true);
+          when(androidPlatformAddition.queryPastPurchases)
+              .thenThrow(PlatformException(code: 'ERROR'));
+          final service = buildService(
+            android: true,
+            purchaseTimeout: const Duration(milliseconds: 300),
+          );
+          await service.initialize();
+          final offerId = offerIdFor(
+            service,
+            MonetizationBillingPeriod.monthly,
+          );
+
+          final first = service.purchaseOffer(offerId);
+          await Future<void>.delayed(Duration.zero);
+          expect(
+            (await service.purchaseOffer(offerId)).message,
+            'Another purchase or restore is already in progress.',
+          );
+          expect((await first).message, contains('longer than expected'));
+          expect(service.currentState.isLoading, isFalse);
+        });
+
+        test('dismissing a switch to another Google Play plan keeps the plan '
+            'already paid for', () async {
+          useStore(TargetPlatform.android);
+          stubBuy(() async => true);
+          when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+            (_) async => QueryPurchaseDetailsResponse(
+              pastPurchases: [
+                _androidPastPurchase(purchaseTimeMillis: 1712732400000),
+              ],
+            ),
+          );
+          final service = buildService(android: true);
+          await service.initialize();
+          final monthly = offerIdFor(
+            service,
+            MonetizationBillingPeriod.monthly,
+          );
+          final annual = offerIdFor(service, MonetizationBillingPeriod.annual);
+          final bought = service.purchaseOffer(monthly);
+          await Future<void>.delayed(Duration.zero);
+          purchaseController.add([
+            acceptedPurchase(MonetizationProductIds.androidPro),
+          ]);
+          expect((await bought).success, isTrue);
+
+          final dismissed = service.purchaseOffer(annual);
+          await Future<void>.delayed(Duration.zero);
+          final retry = service.purchaseOffer(annual);
+          expect((await dismissed).cancelled, isTrue);
+          expect(service.currentState.activeOfferId, monthly);
+
+          purchaseController.add([
+            acceptedPurchase(
+              MonetizationProductIds.androidPro,
+              time: 1712732500000,
+            ),
+          ]);
+          expect((await retry).success, isTrue);
+          expect(service.currentState.activeOfferId, annual);
+        });
+
+        test(
+          'an already-owned Google Play transaction does not resolve a pending '
+          'plan switch while still keeping entitlement intact',
+          () async {
+            useStore(TargetPlatform.android);
+            stubBuy(() async => true);
+            final service = buildService(android: true);
+            await service.initialize();
+            final monthly = offerIdFor(
+              service,
+              MonetizationBillingPeriod.monthly,
+            );
+            final annual = offerIdFor(
+              service,
+              MonetizationBillingPeriod.annual,
+            );
+
+            final initialPurchase = service.purchaseOffer(monthly);
+            await Future<void>.delayed(Duration.zero);
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                purchaseId: 'order-monthly',
+              ),
+            ]);
+            expect((await initialPurchase).success, isTrue);
+            expect(service.currentState.activeOfferId, monthly);
+
+            MonetizationActionResult? switchResult;
+            final switchAttempt = service
+                .purchaseOffer(annual)
+                .then((value) => switchResult = value);
+            await Future<void>.delayed(Duration.zero);
+
+            // Replay of the already-owned monthly transaction on the shared
+            // monkeyssh_pro product ID must not resolve the pending annual
+            // purchase, while still applying its entitlement update cleanly.
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                status: PurchaseStatus.restored,
+                purchaseId: 'order-monthly',
+              ),
+            ]);
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+
+            expect(switchResult, isNull);
+            expect(service.currentState.isLoading, isTrue);
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(
+              service.currentState.activeProductId,
+              MonetizationProductIds.androidPro,
+            );
+            expect(service.currentState.activeOfferId, monthly);
+            expect(
+              await settings.getString(SettingKeys.monetizationActiveOfferId),
+              monthly,
+            );
+
+            // Once the new annual transaction arrives, the pending switch
+            // completes and updates the active offer to annual.
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                time: 1712732500000,
+                purchaseId: 'order-annual',
+              ),
+            ]);
+            await switchAttempt;
+
+            expect(switchResult?.success, isTrue);
+            expect(service.currentState.isLoading, isFalse);
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(service.currentState.activeOfferId, annual);
+            expect(
+              await settings.getString(SettingKeys.monetizationActiveOfferId),
+              annual,
+            );
+          },
+        );
+
+        test(
+          'a timed-out Google Play purchase prevents an ambiguous switch to '
+          'another plan and attributes a late transaction to the original plan',
+          () async {
+            useStore(TargetPlatform.android);
+            stubBuy(() async => true);
+            final service = buildService(
+              android: true,
+              purchaseTimeout: const Duration(milliseconds: 150),
+            );
+            await service.initialize();
+            final monthly = offerIdFor(
+              service,
+              MonetizationBillingPeriod.monthly,
+            );
+            final annual = offerIdFor(
+              service,
+              MonetizationBillingPeriod.annual,
+            );
+
+            final timedOut = await service.purchaseOffer(monthly);
+            expect(timedOut.success, isFalse);
+            expect(timedOut.message, contains('longer than expected'));
+            expect(service.currentState.isLoading, isFalse);
+
+            // Starting a different offer on the shared monkeyssh_pro product
+            // before the timed-out monthly checkout reconciles must be blocked
+            // so a late monthly transaction cannot be recorded as annual.
+            final blockedSwitch = await service.purchaseOffer(annual);
+            expect(blockedSwitch.success, isFalse);
+            expect(blockedSwitch.message, contains('Restore purchases'));
+            expect(service.currentState.isLoading, isFalse);
+            verify(
+              () => inAppPurchase.buyNonConsumable(
+                purchaseParam: any(named: 'purchaseParam'),
+              ),
+            ).called(1);
+
+            // When the late monthly transaction arrives, it unlocks Pro and
+            // preserves monthly (never annual) as the active plan.
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                purchaseId: 'order-late-monthly',
+              ),
+            ]);
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(
+              service.currentState.activeProductId,
+              MonetizationProductIds.androidPro,
+            );
+            expect(service.currentState.activeOfferId, monthly);
+            expect(
+              await settings.getString(SettingKeys.monetizationActiveOfferId),
+              monthly,
+            );
+
+            // Once reconciled, switching to annual proceeds normally.
+            final annualSwitch = service.purchaseOffer(annual);
+            await Future<void>.delayed(Duration.zero);
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                time: 1712732500000,
+                purchaseId: 'order-annual',
+              ),
+            ]);
+            expect((await annualSwitch).success, isTrue);
+            expect(service.currentState.activeOfferId, annual);
+          },
+        );
+
+        test(
+          'restoring Google Play purchases reconciles a timed-out checkout and '
+          'permits choosing another plan when nothing is pending',
+          () async {
+            useStore(TargetPlatform.android);
+            stubBuy(() async => true);
+            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+              (_) async =>
+                  QueryPurchaseDetailsResponse(pastPurchases: const []),
+            );
+            final service = buildService(
+              android: true,
+              purchaseTimeout: const Duration(milliseconds: 150),
+            );
+            await service.initialize();
+            final monthly = offerIdFor(
+              service,
+              MonetizationBillingPeriod.monthly,
+            );
+            final annual = offerIdFor(
+              service,
+              MonetizationBillingPeriod.annual,
+            );
+
+            expect((await service.purchaseOffer(monthly)).success, isFalse);
+            expect((await service.purchaseOffer(annual)).success, isFalse);
+
+            final restore = await service.restorePurchases();
+            expect(restore.success, isFalse);
+
+            final annualRetry = service.purchaseOffer(annual);
+            await Future<void>.delayed(Duration.zero);
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                purchaseId: 'order-annual',
+              ),
+            ]);
+            expect((await annualRetry).success, isTrue);
+            expect(service.currentState.activeOfferId, annual);
+          },
+        );
+
+        test(
+          'restoring Google Play purchases preserves the timed-out plan when '
+          'the timed-out checkout completed',
+          () async {
+            useStore(TargetPlatform.android);
+            stubBuy(() async => true);
+            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+              (_) async => QueryPurchaseDetailsResponse(
+                pastPurchases: [
+                  _androidPastPurchase(purchaseTimeMillis: 1712732400000),
+                ],
+              ),
+            );
+            final service = buildService(
+              android: true,
+              purchaseTimeout: const Duration(milliseconds: 150),
+            );
+            await service.initialize();
+            final monthly = offerIdFor(
+              service,
+              MonetizationBillingPeriod.monthly,
+            );
+
+            expect((await service.purchaseOffer(monthly)).success, isFalse);
+
+            final restore = await service.restorePurchases();
+            expect(restore.success, isTrue);
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(service.currentState.activeOfferId, monthly);
+            expect(
+              await settings.getString(SettingKeys.monetizationActiveOfferId),
+              monthly,
+            );
+          },
+        );
+
+        test('disposal ends a waiting restore and keeps the cached '
+            'unlock', () async {
+          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+          await cacheUnlock(MonetizationProductIds.iosMonthlyProd);
+          when(() => inAppPurchase.restorePurchases()).thenAnswer((_) async {});
+          final service = buildService();
+          await service.initialize();
+
+          final restore = service.restorePurchases();
+          await Future<void>.delayed(Duration.zero);
+          await service.dispose();
+
+          expect((await restore).success, isFalse);
+          expect(
+            await settings.getBool(SettingKeys.monetizationProUnlocked),
+            isTrue,
+          );
+        });
+
+        test('a catalog request the store never answers stops loading and '
+            'permits a retry', () async {
+          useStore(TargetPlatform.iOS);
+          when(() => inAppPurchase.isAvailable())
+              .thenAnswer((_) => Completer<bool>().future);
+          final service = buildService(
+            catalogTimeout: const Duration(milliseconds: 100),
+          );
+
+          await service.initialize();
+          expect(service.currentState.isLoading, isFalse);
+          expect(
+            service.currentState.lastError,
+            'Could not load purchase options. Try again.',
+          );
+
+          when(() => inAppPurchase.isAvailable()).thenAnswer((_) async => true);
+          await service.refreshCatalog();
+          expect(service.currentState.offers, hasLength(2));
+          expect(service.currentState.lastError, isNull);
+        });
+
+        test(
+          'refreshCatalog handles PlatformException cleanly and publishes a '
+          'friendly error while allowing programming errors to propagate',
+          () async {
+            useStore(TargetPlatform.iOS);
+            final diagnostics = RecordingDiagnosticsLogger();
+            final service = buildService(diagnostics: diagnostics);
+            await service.initialize();
+
+            when(() => inAppPurchase.queryProductDetails(any())).thenThrow(
+              PlatformException(
+                code: 'storekit2_failed',
+                message: 'Temporary App Store error',
+              ),
+            );
+
+            await expectLater(service.refreshCatalog(), completes);
+            expect(service.currentState.isLoading, isFalse);
+            expect(
+              service.currentState.lastError,
+              'Could not load purchase options. Try again.',
+            );
+            expect(
+              diagnostics.events.any(
+                (entry) =>
+                    entry.category == 'billing' &&
+                    entry.message == 'catalog_load_failed',
+              ),
+              isTrue,
+            );
+
+            when(() => inAppPurchase.queryProductDetails(any()))
+                .thenThrow(StateError('Unexpected catalog bug'));
+            await expectLater(service.refreshCatalog(), throwsStateError);
+            expect(service.currentState.isLoading, isFalse);
+
+            when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
+              (_) async => ProductDetailsResponse(
+                productDetails: _appleCatalogDetails(),
+                notFoundIDs: const [],
+              ),
+            );
+            await service.refreshCatalog();
+            expect(service.currentState.offers, hasLength(2));
+            expect(service.currentState.lastError, isNull);
+          },
+        );
 
         test('initializes cached entitlements from settings', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
@@ -994,6 +1679,7 @@ void registerDomainServicesMonetizationServiceTests() {
                 .thenAnswer((_) async {});
 
             await expectLater(service.initialize(), throwsStateError);
+            expect(service.currentState.isLoading, isFalse);
             when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
               (_) async => ProductDetailsResponse(
                 productDetails: const [],
@@ -2214,6 +2900,21 @@ List<ProductDetails> _androidCatalogDetails() => [
       ],
     ),
   ),
+];
+
+List<ProductDetails> _appleCatalogDetails() => [
+  for (final (id, price) in [
+    (MonetizationProductIds.iosMonthlyProd, 5.0),
+    (MonetizationProductIds.iosAnnualProd, 50.0),
+  ])
+    ProductDetails(
+      id: id,
+      title: 'MonkeySSH Pro',
+      description: 'MonkeySSH Pro subscription',
+      price: '\$$price',
+      rawPrice: price,
+      currencyCode: 'USD',
+    ),
 ];
 
 GooglePlayPurchaseDetails _androidPastPurchase({

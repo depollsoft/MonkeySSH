@@ -53,6 +53,15 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
       if (!mounted) {
         return;
       }
+      final monetizationService = ref.read(monetizationServiceProvider);
+      final state =
+          ref.read(monetizationStateProvider).asData?.value ??
+          monetizationService.currentState;
+      if (!state.isLoading &&
+          state.offers.isEmpty &&
+          !state.isLifetimeUnlocked) {
+        unawaited(monetizationService.refreshCatalog());
+      }
       unawaited(
         ref
             .read(telemetryServiceProvider)
@@ -320,8 +329,11 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
             _SubscriptionLegalCard(
               onOpenPrivacyPolicy: () =>
                   _openLegalUrl(_privacyPolicyUri, 'the privacy policy'),
-              onOpenTermsOfUse: () =>
-                  _openLegalUrl(_termsOfUseUri, 'the Terms of Use'),
+              onOpenTermsOfUse:
+                  defaultTargetPlatform == TargetPlatform.iOS ||
+                      defaultTargetPlatform == TargetPlatform.macOS
+                  ? () => _openLegalUrl(_termsOfUseUri, 'the Terms of Use')
+                  : null,
             ),
             if (isLifetimeUnlocked) ...[
               const SizedBox(height: 20),
@@ -480,6 +492,22 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                         ),
                       ),
                     ],
+                    if (!isBusy &&
+                        !isLifetimeUnlocked &&
+                        state.offers.isEmpty &&
+                        state.billingAvailability !=
+                            MonetizationBillingAvailability.unsupported) ...[
+                      const SizedBox(height: 12),
+                      OutlinedButton.icon(
+                        onPressed: () => unawaited(
+                          ref
+                              .read(monetizationServiceProvider)
+                              .refreshCatalog(),
+                        ),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Retry'),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -528,11 +556,11 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
 class _SubscriptionLegalCard extends StatelessWidget {
   const _SubscriptionLegalCard({
     required this.onOpenPrivacyPolicy,
-    required this.onOpenTermsOfUse,
+    this.onOpenTermsOfUse,
   });
 
   final VoidCallback onOpenPrivacyPolicy;
-  final VoidCallback onOpenTermsOfUse;
+  final VoidCallback? onOpenTermsOfUse;
 
   @override
   Widget build(BuildContext context) {
@@ -571,11 +599,12 @@ class _SubscriptionLegalCard extends StatelessWidget {
                   icon: const Icon(Icons.privacy_tip_outlined),
                   label: const Text('Privacy Policy'),
                 ),
-                TextButton.icon(
-                  onPressed: onOpenTermsOfUse,
-                  icon: const Icon(Icons.description_outlined),
-                  label: const Text('Terms of Use (EULA)'),
-                ),
+                if (onOpenTermsOfUse != null)
+                  TextButton.icon(
+                    onPressed: onOpenTermsOfUse,
+                    icon: const Icon(Icons.description_outlined),
+                    label: const Text('Terms of Use (EULA)'),
+                  ),
               ],
             ),
           ],

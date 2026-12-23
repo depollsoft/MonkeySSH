@@ -191,6 +191,7 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
         cancel();
       },
       child: AlertDialog(
+        scrollable: true,
         title: Text(title),
         content: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 420),

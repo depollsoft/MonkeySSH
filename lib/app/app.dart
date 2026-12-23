@@ -12,6 +12,7 @@ import '../domain/services/acp_composer_draft_store.dart';
 import '../domain/services/acp_handoff_agent_discovery.dart';
 import '../domain/services/acp_handoff_service.dart';
 import '../domain/services/acp_lifecycle_service.dart';
+import '../domain/services/app_privacy_cover_service.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/background_ssh_service.dart';
 import '../domain/services/home_screen_shortcut_service.dart';
@@ -162,6 +163,7 @@ class _BackgroundLifecycleBridgeState
   _terminalNotificationTapSubscription;
   StreamSubscription<AcpNotificationPayload>? _acpNotificationTapSubscription;
   ProviderSubscription<AuthState>? _authStateSubscription;
+  ProviderSubscription<bool>? _appPrivacyCoverSubscription;
   ProviderSubscription<void>? _hostOrchestratorSyncSubscription;
   ProviderSubscription<void>? _nearbySyncSubscription;
   ProviderSubscription<AcpHandoffService>? _acpHandoffServiceSubscription;
@@ -283,6 +285,15 @@ class _BackgroundLifecycleBridgeState
           openHostsRestoreControllerProvider,
           (_, _) {},
         );
+    _appPrivacyCoverSubscription = ref.listenManual<bool>(
+      effectiveAppSwitcherPrivacyCoverProvider,
+      (_, enabled) {
+        unawaited(
+          ref.read(appPrivacyCoverServiceProvider).setEnabled(enabled: enabled),
+        );
+      },
+      fireImmediately: true,
+    );
     _removeExplicitAppCloseListener =
         BackgroundSshService.addExplicitAppCloseListener(() {
           if (!mounted) return;
@@ -306,6 +317,7 @@ class _BackgroundLifecycleBridgeState
     unawaited(_acpNotificationTapSubscription?.cancel());
     _removeExplicitAppCloseListener?.call();
     _authStateSubscription?.close();
+    _appPrivacyCoverSubscription?.close();
     _hostOrchestratorSyncSubscription?.close();
     _nearbySyncSubscription?.close();
     _acpHandoffServiceSubscription?.close();

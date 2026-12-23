@@ -81,6 +81,7 @@ class _RecordingSettings extends SettingsService {
   Completer<void>? keysGate;
   Completer<void>? writeGate;
   Object? readError;
+  String? failedWriteKey;
 
   @override
   Future<List<String>> getKeysWithPrefix(String prefix) async {
@@ -106,6 +107,7 @@ class _RecordingSettings extends SettingsService {
 
   @override
   Future<void> setString(String key, String value) {
+    if (key == failedWriteKey) throw StateError('destination write failed');
     written.add(key);
     return super.setString(key, value);
   }
@@ -943,6 +945,42 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
           expect((await store().open(setup)).draft.text, 'typed during setup');
         });
       });
+
+      test('a destination chips write failure rolls back the whole rekey', () async {
+        final drafts = store();
+        final original = AcpComposerDraftSnapshot(
+          text: 'original',
+          attachments: [_pastedText('paste')],
+        );
+        await drafts.save(_identity, original);
+        settings.failedWriteKey =
+            '${SettingKeys.acpComposerDraftChipsPrefix}${_otherIdentity.value}';
+        await drafts.move(_identity, _otherIdentity, original);
+
+        expect(drafts.peek(_identity)?.draft.text, 'original');
+        final reopened = await store().open(_identity);
+        expect(reopened.draft.text, 'original');
+        expect(reopened.draft.attachments, hasLength(1));
+        expect((await store().open(_otherIdentity)).draft.isEmpty, isTrue);
+      });
+
+      test(
+        'moving onto an unreadable destination preserves both drafts',
+        () async {
+          final drafts = store();
+          final original = AcpComposerDraftSnapshot(text: 'original');
+          await drafts.save(_identity, original);
+          await store().save(
+            _otherIdentity,
+            AcpComposerDraftSnapshot(text: 'target'),
+          );
+          settings.readError = StateError('read failed');
+          await drafts.move(_identity, _otherIdentity, original);
+          settings.readError = null;
+          expect((await store().open(_identity)).draft.text, 'original');
+          expect((await store().open(_otherIdentity)).draft.text, 'target');
+        },
+      );
 
       test('moving an unreadable draft to a new session id leaves its rows '
           'alone and keeps typed text in memory', () async {

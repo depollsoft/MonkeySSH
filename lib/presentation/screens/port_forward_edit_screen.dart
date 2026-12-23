@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
+import '../widgets/brand_error_state.dart';
 import '../widgets/host_port_forward_editor_sheet.dart';
 import '../widgets/system_vertical_bar.dart';
 
@@ -24,13 +27,23 @@ class PortForwardEditScreen extends ConsumerStatefulWidget {
 class _PortForwardEditScreenState extends ConsumerState<PortForwardEditScreen> {
   bool _isLoading = true;
   String? _loadError;
+  bool _canRetryLoad = false;
   PortForward? _existing;
   List<Host> _hosts = [];
 
   @override
   void initState() {
     super.initState();
-    _load();
+    unawaited(_load());
+  }
+
+  void _retryLoad() {
+    setState(() {
+      _isLoading = true;
+      _loadError = null;
+      _canRetryLoad = false;
+    });
+    unawaited(_load());
   }
 
   Future<void> _load() async {
@@ -41,10 +54,14 @@ class _PortForwardEditScreenState extends ConsumerState<PortForwardEditScreen> {
         _existing = await ref
             .read(portForwardRepositoryProvider)
             .getById(widget.portForwardId!);
-        if (_existing == null) _loadError = 'Port forward not found.';
+        if (_existing == null) {
+          _loadError = 'Port forward not found.';
+          _canRetryLoad = false;
+        }
       }
     } on Object {
       _loadError = 'Could not load port forward. Try again.';
+      _canRetryLoad = true;
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -67,7 +84,13 @@ class _PortForwardEditScreenState extends ConsumerState<PortForwardEditScreen> {
       child: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : _loadError != null
-          ? Center(child: Text(_loadError!))
+          ? BrandErrorState(
+              title: _canRetryLoad
+                  ? 'couldn’t load port forward'
+                  : 'port forward not found',
+              message: _loadError,
+              onRetry: _canRetryLoad ? _retryLoad : null,
+            )
           : PortForwardEditorForm(
               hosts: _hosts,
               existing: _existing,

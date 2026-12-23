@@ -801,13 +801,14 @@ void registerAppPushNotificationBridgeTests() {
         ).encode(),
       );
       // Raised over another connection to the same session.
-      const programNotice = TerminalNotificationPayload(
+      final programNotice = TerminalNotificationPayload(
         hostId: 4,
         connectionId: 22,
         notificationIdentifier: 'build',
         tmuxSessionName: 'main',
         tmuxWindowIndex: 2,
         tmuxWindowId: '@3',
+        processGeneration: currentNotificationProcessGeneration,
       );
       final program = DeliveredNotification.local(
         6,

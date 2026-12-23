@@ -11,6 +11,7 @@ import '../../domain/models/acp_content.dart';
 import '../../domain/models/mcp_ui.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/acp_json_rpc_connection.dart';
+import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/mcp_ui_sandbox.dart';
 import 'acp_chat_typography.dart';
@@ -163,6 +164,7 @@ class AcpMcpAppSurface extends StatefulWidget {
     this.onSizeChanged,
     this.onRequestDisplayMode,
     this.onRequestTeardown,
+    @visibleForTesting this.diagnostics,
     super.key,
   });
 
@@ -190,6 +192,10 @@ class AcpMcpAppSurface extends StatefulWidget {
 
   /// Called when the guest emits `ui/notifications/request-teardown`.
   final VoidCallback? onRequestTeardown;
+
+  /// Optional diagnostics logger override for tests.
+  @visibleForTesting
+  final DiagnosticsLogger? diagnostics;
 
   @override
   State<AcpMcpAppSurface> createState() => _AcpMcpAppSurfaceState();
@@ -402,6 +408,11 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
       widget.onPayloadLoaded?.call(loaded);
     } on Object catch (error) {
       if (!mounted || generation != _loadGeneration) return;
+      (widget.diagnostics ?? DiagnosticsLogService.instance).warning(
+        'acp.mcp_app',
+        'resource_load_failed',
+        fields: {'errorType': error.runtimeType},
+      );
       setState(() {
         _loading = false;
         _loadError = _safeLoadErrorMessage(error);
@@ -409,13 +420,8 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
     }
   }
 
-  String _safeLoadErrorMessage(Object error) {
-    final text = error.toString().trim();
-    if (text.isEmpty || text.length > 180) {
-      return 'Could not load this MCP App resource.';
-    }
-    return text;
-  }
+  String _safeLoadErrorMessage(Object error) =>
+      'Could not load this MCP App resource.';
 
   void _ensureBridgeInitialized(
     McpUiResourcePayload payload,

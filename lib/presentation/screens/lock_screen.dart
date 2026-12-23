@@ -149,7 +149,12 @@ class _LockScreenState extends ConsumerState<LockScreen> {
     final subtitle = switch ((isInitializing, showAuthMethodError)) {
       (true, _) => 'Checking your security settings…',
       (false, true) => 'Authentication data is unavailable or corrupted. The app will stay locked until authentication is ready.',
-      (false, false) => 'Enter your PIN to unlock',
+      (false, false) => switch (_authMethod) {
+        AuthMethod.biometric => 'Authenticate with biometrics to unlock',
+        AuthMethod.pin ||
+        AuthMethod.both ||
+        AuthMethod.none => 'Enter your PIN to unlock',
+      },
     };
 
     final brand = <Widget>[
@@ -231,6 +236,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                 height: 48,
               ),
               suffixIcon: IconButton(
+                tooltip: _showPin ? 'Hide PIN' : 'Show PIN',
                 icon: Icon(_showPin ? Icons.visibility_off : Icons.visibility),
                 onPressed: () => setState(() => _showPin = !_showPin),
               ),

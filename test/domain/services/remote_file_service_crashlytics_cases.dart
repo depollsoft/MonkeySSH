@@ -26,6 +26,9 @@ void registerRemoteFileServiceCrashlyticsTests() {
     setUp(() {
       sftp = MockSftpClient();
       file = _MockSftpFile();
+      when(() => sftp.stat('/upload', followLink: false))
+          .thenThrow(SftpStatusError(SftpStatusCode.noSuchFile, 'missing'));
+      when(() => sftp.remove('/upload')).thenAnswer((_) async {});
       when(() => sftp.open('/upload', mode: any(named: 'mode')))
           .thenAnswer((_) async => file);
       when(file.close).thenAnswer((_) async {});

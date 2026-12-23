@@ -253,11 +253,14 @@ class _StatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final foreground = prepared
+        ? colorScheme.onPrimaryContainer
+        : colorScheme.onSurfaceVariant;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
         color: prepared
-            ? colorScheme.primary.withAlpha(24)
+            ? colorScheme.primaryContainer
             : colorScheme.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
@@ -272,18 +275,13 @@ class _StatusPill extends StatelessWidget {
           Icon(
             prepared ? Icons.check_circle_outline : Icons.pending_outlined,
             size: 15,
-            color: prepared
-                ? colorScheme.primary
-                : colorScheme.onSurfaceVariant,
+            color: foreground,
           ),
           const SizedBox(width: 6),
           Text(
             prepared ? 'Loaded' : 'Not loaded',
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: prepared
-                  ? colorScheme.primary
-                  : colorScheme.onSurfaceVariant,
-            ),
+            style: Theme.of(context).textTheme.labelMedium
+                ?.copyWith(color: foreground),
           ),
         ],
       ),
@@ -362,11 +360,11 @@ class _DemoInstructionTile extends StatelessWidget {
     return ListTile(
       leading: CircleAvatar(
         radius: 14,
-        backgroundColor: colorScheme.primary.withAlpha(28),
+        backgroundColor: colorScheme.primaryContainer,
         child: Text(
           number,
           style: FluttyTheme.monoStyle.copyWith(
-            color: colorScheme.primary,
+            color: colorScheme.onPrimaryContainer,
             fontWeight: FontWeight.w700,
           ),
         ),

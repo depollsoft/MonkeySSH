@@ -1897,6 +1897,7 @@ class _HostRow extends ConsumerWidget {
     // uses its own ConsumerWidget ref instead of capturing the row's ref.
     final selection = await showModalBottomSheet<String>(
       context: context,
+      useSafeArea: true,
       builder: (context) => SafeArea(
         child: ListView.builder(
           shrinkWrap: true,
@@ -2525,6 +2526,12 @@ class _ConnectionChooserTile extends ConsumerWidget {
         isDark: theme.brightness == Brightness.dark,
       )),
     );
+    final liveConnection =
+        ref
+            .read(activeSessionsProvider.notifier)
+            .getActiveConnection(connectionId) ??
+        connection;
+    final livePreview = previewEntry.isStatus ? null : previewEntry.body;
     final createdAt = ref
         .read(activeSessionsProvider.notifier)
         .getSession(connectionId)
@@ -2554,20 +2561,20 @@ class _ConnectionChooserTile extends ConsumerWidget {
           fontSize: 12,
           color: theme.colorScheme.onSurfaceVariant,
         ),
-        preview: connection?.preview,
-        previewSnapshot: connection?.previewSnapshot,
-        nativeAcpPreviewSnapshot: connection?.nativeAcpPreviewSnapshot,
-        sessionTitle: connection?.sessionTitle,
-        windowTitle: connection?.windowTitle,
-        iconName: connection?.iconName,
-        workingDirectory: connection?.workingDirectory,
-        shellStatus: connection?.shellStatus,
-        lastExitCode: connection?.lastExitCode,
+        preview: livePreview,
+        previewSnapshot: previewEntry.previewSnapshot,
+        nativeAcpPreviewSnapshot: previewEntry.nativeAcpPreviewSnapshot,
+        sessionTitle: liveConnection?.sessionTitle,
+        windowTitle: liveConnection?.windowTitle,
+        iconName: liveConnection?.iconName,
+        workingDirectory: liveConnection?.workingDirectory,
+        shellStatus: liveConnection?.shellStatus,
+        lastExitCode: liveConnection?.lastExitCode,
         terminalTheme: previewEntry.terminalTheme,
       ),
-      isThreeLine: connection?.preview?.trim().isNotEmpty ?? false,
+      isThreeLine: livePreview != null,
       trailing: Text(
-        switch (connection?.state ?? SshConnectionState.disconnected) {
+        switch (liveConnection?.state ?? SshConnectionState.disconnected) {
           SshConnectionState.connected => 'Connected',
           SshConnectionState.connecting => 'Connecting',
           SshConnectionState.authenticating => 'Auth',
@@ -4085,11 +4092,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           ),
                           child: Row(
                             children: [
-                              const SizedBox(
-                                width: 12,
-                                height: 12,
-                                child: CircularProgressIndicator.adaptive(
-                                  strokeWidth: 2,
+                              const RepaintBoundary(
+                                child: SizedBox(
+                                  width: 12,
+                                  height: 12,
+                                  child: CircularProgressIndicator.adaptive(
+                                    strokeWidth: 2,
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 8),
@@ -4222,13 +4231,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                       Icon(
                         Icons.workspace_premium,
                         size: 12,
-                        color: theme.colorScheme.primary,
+                        color: theme.colorScheme.onPrimaryContainer,
                       ),
                       const Spacer(),
                       Text(
                         'Pro',
                         style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.primary,
+                          color: theme.colorScheme.onPrimaryContainer,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -4674,17 +4683,21 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             ),
           ),
           if (provider.isLoading && !provider.hasSessions)
-            const SizedBox(
-              width: 12,
-              height: 12,
-              child: CircularProgressIndicator.adaptive(strokeWidth: 2),
-            )
-          else ...[
-            if (provider.isLoading) ...[
-              const SizedBox(
+            const RepaintBoundary(
+              child: SizedBox(
                 width: 12,
                 height: 12,
                 child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+              ),
+            )
+          else ...[
+            if (provider.isLoading) ...[
+              const RepaintBoundary(
+                child: SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+                ),
               ),
               const SizedBox(width: 4),
             ],

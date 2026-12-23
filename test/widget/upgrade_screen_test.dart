@@ -75,6 +75,7 @@ void main() {
         debugUnlocked: false,
       );
       when(() => service.currentState).thenReturn(state);
+      when(service.refreshCatalog).thenAnswer((_) async {});
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
@@ -90,11 +91,20 @@ void main() {
     }
 
     for (final link in [
-      (button: 'Privacy Policy', label: 'the privacy policy'),
-      (button: 'Terms of Use (EULA)', label: 'the Terms of Use'),
+      (
+        button: 'Privacy Policy',
+        label: 'the privacy policy',
+        platform: TargetPlatform.android,
+      ),
+      (
+        button: 'Terms of Use (EULA)',
+        label: 'the Terms of Use',
+        platform: TargetPlatform.iOS,
+      ),
       (
         button: 'Manage subscription',
         label: 'the subscription management page',
+        platform: TargetPlatform.android,
       ),
     ]) {
       for (final throwsException in [false, true]) {
@@ -120,7 +130,7 @@ void main() {
             expect(find.text('Could not open ${link.label}.'), findsOneWidget);
             expect(tester.takeException(), isNull);
           },
-          variant: TargetPlatformVariant.only(TargetPlatform.android),
+          variant: TargetPlatformVariant.only(link.platform),
         );
       }
 
@@ -141,8 +151,35 @@ void main() {
 
         expect(launcher.launchedUrls, hasLength(1));
         expect(tester.takeException(), isNull);
-      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }, variant: TargetPlatformVariant.only(link.platform));
     }
+
+    testWidgets(
+      'omits Apple EULA link on non-Apple platforms',
+      (tester) async {
+        await showUpgrade(tester);
+        expect(find.text('Privacy Policy'), findsOneWidget);
+        expect(find.text('Terms of Use (EULA)'), findsNothing);
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.linux,
+        TargetPlatform.windows,
+      }),
+    );
+
+    testWidgets(
+      'shows Apple EULA link on Apple platforms',
+      (tester) async {
+        await showUpgrade(tester);
+        expect(find.text('Privacy Policy'), findsOneWidget);
+        expect(find.text('Terms of Use (EULA)'), findsOneWidget);
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.iOS,
+        TargetPlatform.macOS,
+      }),
+    );
 
     testWidgets(
       'management launches when the visibility query would return false',
@@ -178,6 +215,7 @@ void main() {
     );
 
     when(() => service.currentState).thenReturn(state);
+    when(service.refreshCatalog).thenAnswer((_) async {});
     _stubRestorePurchases(service);
     await tester.pumpWidget(
       ProviderScope(
@@ -252,7 +290,7 @@ void main() {
     expect(find.textContaining('auto-renewable'), findsOneWidget);
     expect(find.textContaining('renew every month'), findsOneWidget);
     expect(find.text('Privacy Policy'), findsOneWidget);
-    expect(find.text('Terms of Use (EULA)'), findsOneWidget);
+    expect(find.text('Terms of Use (EULA)'), findsNothing);
 
     await tester.scrollUntilVisible(find.text('Parallel native chats'), 300);
     await tester.pumpAndSettle();
@@ -759,6 +797,93 @@ void main() {
       expect(find.text('Switch to Monthly'), findsNothing);
       expect(find.text('Subscribe lifetime'), findsNothing);
       expect(find.text('Switch to Lifetime'), findsNothing);
+      verifyNever(service.refreshCatalog);
     },
   );
+
+  group('catalog refresh and retry', () {
+    testWidgets(
+      'refreshes catalog on mount when empty and renders Retry button',
+      (tester) async {
+        final service = MockMonetizationService();
+        const state = MonetizationState(
+          billingAvailability: MonetizationBillingAvailability.available,
+          entitlements: MonetizationEntitlements.free(),
+          offers: [],
+          debugUnlockAvailable: false,
+          debugUnlocked: false,
+          lastError: 'Could not reach the store.',
+        );
+        when(() => service.currentState).thenReturn(state);
+        when(service.refreshCatalog).thenAnswer((_) async {});
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              monetizationServiceProvider.overrideWithValue(service),
+              monetizationStateProvider.overrideWith(
+                (ref) => Stream.value(state),
+              ),
+            ],
+            child: const MaterialApp(home: UpgradeScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        verify(service.refreshCatalog).called(1);
+
+        final retryFinder = find.widgetWithText(OutlinedButton, 'Retry');
+        await tester.scrollUntilVisible(retryFinder, 300);
+        await tester.pumpAndSettle();
+        expect(retryFinder, findsOneWidget);
+
+        await tester.tap(retryFinder);
+        await tester.pump();
+        verify(service.refreshCatalog).called(1);
+      },
+    );
+
+    testWidgets('hides Retry button when billing is unsupported or loading', (
+      tester,
+    ) async {
+      for (final state in const [
+        MonetizationState(
+          billingAvailability: MonetizationBillingAvailability.unsupported,
+          entitlements: MonetizationEntitlements.free(),
+          offers: [],
+          debugUnlockAvailable: false,
+          debugUnlocked: false,
+        ),
+        MonetizationState(
+          billingAvailability: MonetizationBillingAvailability.available,
+          entitlements: MonetizationEntitlements.free(),
+          offers: [],
+          debugUnlockAvailable: false,
+          debugUnlocked: false,
+          isLoading: true,
+        ),
+      ]) {
+        final service = MockMonetizationService();
+        when(() => service.currentState).thenReturn(state);
+        when(service.refreshCatalog).thenAnswer((_) async {});
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              monetizationServiceProvider.overrideWithValue(service),
+              monetizationStateProvider.overrideWith(
+                (ref) => Stream.value(state),
+              ),
+            ],
+            child: const MaterialApp(home: UpgradeScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.fling(find.byType(ListView), const Offset(0, -1000), 1000);
+        await tester.pump();
+
+        expect(find.widgetWithText(OutlinedButton, 'Retry'), findsNothing);
+      }
+    });
+  });
 }

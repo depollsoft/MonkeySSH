@@ -755,7 +755,8 @@ class RemoteFileService {
   ///
   /// Keeps up to 2 MiB of SFTP writes continuously pipelined across stream
   /// chunks while reporting cumulative acknowledged bytes to [onProgress] in
-  /// offset order.
+  /// offset order. Existing files are replaced only after the staged upload
+  /// closes successfully. A single-use stream cannot fall back to truncation.
   Future<void> uploadStream({
     required SftpClient sftp,
     required String remotePath,
@@ -763,24 +764,14 @@ class RemoteFileService {
     bool applyPrivateMode = true,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
-  }) async {
-    final remoteFile = await sftp.open(
-      remotePath,
-      mode:
-          SftpFileOpenMode.write |
-          SftpFileOpenMode.create |
-          SftpFileOpenMode.truncate,
-    );
-    await _writeAndClose(
-      remoteFile,
-      stream,
-      onProgress,
-      beforeWrite: beforeWrite,
-    );
-    if (applyPrivateMode) {
-      await sftp.setStat(remotePath, SftpFileAttrs(mode: remoteUploadFileMode));
-    }
-  }
+  }) => _replaceFile(
+    sftp: sftp,
+    remotePath: remotePath,
+    stream: stream,
+    applyPrivateMode: applyPrivateMode,
+    beforeWrite: beforeWrite,
+    onProgress: onProgress,
+  );
 
   Future<void> _writeAndClose(
     SftpFile remoteFile,
@@ -1036,6 +1027,27 @@ class RemoteFileService {
     SftpFileMode? newFileMode,
     int? newFileGroupID,
     Future<void> Function()? beforeReplace,
+  }) => _replaceFile(
+    sftp: sftp,
+    remotePath: remotePath,
+    stream: Stream.value(bytes),
+    editorBytes: bytes,
+    newFileMode: newFileMode,
+    newFileGroupID: newFileGroupID,
+    beforeReplace: beforeReplace,
+  );
+
+  Future<void> _replaceFile({
+    required SftpClient sftp,
+    required String remotePath,
+    required Stream<List<int>> stream,
+    Uint8List? editorBytes,
+    SftpFileMode? newFileMode,
+    int? newFileGroupID,
+    Future<void> Function()? beforeReplace,
+    bool applyPrivateMode = false,
+    void Function()? beforeWrite,
+    FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     var target = remotePath;
     SftpFileAttrs? original;
@@ -1060,7 +1072,37 @@ class RemoteFileService {
       );
     }
     final isNewFile = original == null;
+    if (isNewFile && editorBytes == null) {
+      // Exclusive creation protects a file that appears after the stat.
+      final file = await sftp.open(
+        target,
+        mode:
+            SftpFileOpenMode.write |
+            SftpFileOpenMode.create |
+            SftpFileOpenMode.exclusive,
+      );
+      try {
+        await _writeAndClose(
+          file,
+          stream,
+          onProgress,
+          beforeWrite: beforeWrite,
+        );
+        if (applyPrivateMode) {
+          await sftp.setStat(target, SftpFileAttrs(mode: remoteUploadFileMode));
+        }
+      } on Object {
+        await _cleanUpQuietly(sftp.remove(target));
+        rethrow;
+      }
+      return;
+    }
     Future<void> writeInPlace() async {
+      if (editorBytes == null) {
+        throw const RemoteFileRefusedException(
+          'This host cannot safely replace the file.',
+        );
+      }
       await beforeReplace?.call();
       if (isNewFile && newFileMode != null) {
         // A new file is created exclusively and restricted on its handle
@@ -1093,14 +1135,16 @@ class RemoteFileService {
           await _cleanUpQuietly(sftp.remove(target));
           rethrow;
         }
-        return _writeAndClose(file, Stream<List<int>>.value(bytes), null);
+        return _writeAndClose(file, Stream.value(editorBytes), null);
       }
-      await uploadBytes(
-        sftp: sftp,
-        remotePath: target,
-        bytes: bytes,
-        applyPrivateMode: false,
+      final file = await sftp.open(
+        target,
+        mode:
+            SftpFileOpenMode.write |
+            SftpFileOpenMode.create |
+            SftpFileOpenMode.truncate,
       );
+      await _writeAndClose(file, Stream.value(editorBytes), null);
     }
 
     // The copy is made inside a fresh 0700 directory, so no other user can
@@ -1137,7 +1181,12 @@ class RemoteFileService {
             SftpFileOpenMode.exclusive,
       );
       temporaryExists = true;
-      await _writeAndClose(temporaryFile, Stream.value(bytes), null);
+      await _writeAndClose(
+        temporaryFile,
+        stream,
+        onProgress,
+        beforeWrite: beforeWrite,
+      );
       if (original != null) {
         try {
           if (original.userID != null && original.groupID != null) {
@@ -1146,11 +1195,9 @@ class RemoteFileService {
               SftpFileAttrs(userID: original.userID, groupID: original.groupID),
             );
           }
-          if (original.mode != null) {
-            await sftp.setStat(
-              temporaryPath,
-              SftpFileAttrs(mode: original.mode),
-            );
+          final mode = applyPrivateMode ? remoteUploadFileMode : original.mode;
+          if (mode != null) {
+            await sftp.setStat(temporaryPath, SftpFileAttrs(mode: mode));
           }
         } on SftpStatusError {
           return await writeInPlace();

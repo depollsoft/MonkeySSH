@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../domain/models/iterm_color_scheme.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
+import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/iterm_color_scheme_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import 'brand_error_state.dart';
@@ -134,6 +135,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
                     suffixIcon: _searchQuery.isNotEmpty
                         ? IconButton(
                             icon: const Icon(Icons.clear),
+                            tooltip: 'Clear search',
                             onPressed: _clearSearch,
                           )
                         : null,
@@ -523,6 +525,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
   void _handleCustomThemeLongPress(TerminalThemeData theme) {
     showModalBottomSheet<void>(
       context: context,
+      useSafeArea: true,
       requestFocus: terminalOverlayRouteRequestFocus(context),
       builder: (context) => SafeArea(
         child: Column(
@@ -573,11 +576,16 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('Deleted "${theme.name}"')));
     } on Object catch (error) {
+      DiagnosticsLogService.instance.warning(
+        'themes',
+        'delete_failed',
+        fields: {'errorType': error.runtimeType.toString()},
+      );
       if (!mounted) {
         return;
       }
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not delete "${theme.name}": $error')),
+        SnackBar(content: Text('Could not delete "${theme.name}". Try again.')),
       );
     }
   }
@@ -1202,6 +1210,7 @@ class _TerminalThemePickerBottomSheetState
                         const Spacer(),
                         IconButton(
                           icon: const Icon(Icons.close),
+                          tooltip: 'Close theme picker',
                           onPressed: () => Navigator.pop(context),
                         ),
                       ],

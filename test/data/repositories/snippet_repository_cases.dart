@@ -168,6 +168,44 @@ void registerSnippetRepositoryTests() {
         expect(snippet, isNull);
       });
 
+      for (final foreignKeys in ['ON', 'OFF']) {
+        test('delete detaches hosts but keeps their command, '
+            'foreign keys $foreignKeys', () async {
+          await db.customStatement('PRAGMA foreign_keys = $foreignKeys');
+          final ids = [
+            for (final name in ['Deleted', 'Kept'])
+              await repository.insert(
+                SnippetsCompanion.insert(name: name, command: 'tmux attach'),
+              ),
+          ];
+          for (final id in ids) {
+            await db
+                .into(db.hosts)
+                .insert(
+                  HostsCompanion.insert(
+                    label: 'Host $id',
+                    hostname: 'example.com',
+                    username: 'root',
+                    autoConnectCommand: const Value('tmux attach'),
+                    autoConnectSnippetId: Value(id),
+                  ),
+                );
+          }
+
+          expect(await repository.delete(ids.first), 1);
+
+          final hosts = await db.select(db.hosts).get();
+          expect(hosts.map((host) => host.autoConnectSnippetId), [
+            null,
+            ids.last,
+          ]);
+          expect(
+            hosts.map((host) => host.autoConnectCommand),
+            everyElement('tmux attach'),
+          );
+        });
+      }
+
       test('delete returns 0 when snippet not exists', () async {
         final deleted = await repository.delete(999);
         expect(deleted, 0);

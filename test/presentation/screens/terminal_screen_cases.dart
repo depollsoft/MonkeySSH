@@ -505,7 +505,10 @@ class _LifecycleSshSession extends SshSession {
   }
 }
 
-class _MockMonetizationService extends Mock implements MonetizationService {}
+class _MockMonetizationService extends Mock implements MonetizationService {
+  @override
+  Future<void> refreshCatalog() async {}
+}
 
 class _MockAgentManagementService extends Mock
     implements AgentManagementService {
@@ -610,6 +613,11 @@ class _FakeSshSession extends Fake implements SshSession {}
 
 /// A clipboard whose program reads or paste snapshot wait until [release].
 class _BlockingKittyClipboardPlatform implements KittyClipboardPlatform {
+  _BlockingKittyClipboardPlatform({this.image});
+
+  /// A PNG that the clipboard holds next to its text.
+  final Uint8List? image;
+
   Completer<void>? _readGate;
   Completer<void>? _snapshotGate;
 
@@ -640,7 +648,10 @@ class _BlockingKittyClipboardPlatform implements KittyClipboardPlatform {
   Future<KittyClipboardPasteRead> readPasteSnapshot() async {
     await _snapshotGate?.future;
     return KittyClipboardPasteRead.snapshot(
-      KittyClipboardSnapshot({'text/plain': utf8.encode('caption')}),
+      KittyClipboardSnapshot({
+        'image/png': ?image,
+        'text/plain': utf8.encode('caption'),
+      }),
     );
   }
 }
@@ -2976,11 +2987,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           const pasteboard = MethodChannel('pasteboard');
           tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
             pasteboard,
-            (call) async => switch (call.method) {
-              'files' => <String>[],
-              'image' => png,
-              _ => null,
-            },
+            (call) async => call.method == 'files' ? <String>[] : null,
           );
           addTearDown(() {
             tester.binding.defaultBinaryMessenger
@@ -2989,7 +2996,13 @@ void registerTerminalScreenTests({required int partIndex}) {
           });
           await pumpScreen(tester);
           await _settle(tester);
-          session.terminal!.write('\x1b[?2004;5522h');
+          // The pasteboard plugin reads images the way of the host the test
+          // runs on, and on Windows that is from a file.
+          session
+            ..kittyClipboard.platform = _BlockingKittyClipboardPlatform(
+              image: png,
+            )
+            ..terminal!.write('\x1b[?2004;5522h');
           shellWrites.clear();
 
           await tester.ensureVisible(findTooltip('Paste'));

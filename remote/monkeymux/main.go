@@ -1513,8 +1513,9 @@ type attachWriteGate struct {
 }
 
 type attachInputAction struct {
-	userInput      bool
-	bracketedPaste bool
+	pasteContinuation bool
+	userInput         bool
+	bracketedPaste    bool
 	// kittyClipboardReply marks an OSC 5522 reply for windowID, routed by its
 	// id rather than by the terminal-response tracking.
 	kittyClipboardReply bool
@@ -1573,6 +1574,7 @@ type attachClient struct {
 	prefixEnabled                         bool
 	prefixPending                         bool
 	confirmCloseID                        string
+	pasteWindowID                         string // guarded by inputMu, shared by fragments of one paste
 	inputMu                               sync.Mutex
 	activityMu                            sync.Mutex
 	terminalResponseUntil                 time.Time
@@ -8433,6 +8435,7 @@ func (c *attachClient) routeInputLocked(
 			c.renewTerminalResponseDeadlineLocked()
 		}
 		c.routeBracketedPasteInputLocked(data[:pasteLength], result)
+		result.actions[len(result.actions)-1].pasteContinuation = true
 		c.routePostPasteInputLocked(data[pasteLength:], result)
 		return
 	}
@@ -9802,11 +9805,7 @@ func (s *muxServer) runAttachInputActions(client *attachClient) {
 			continue
 		}
 		if action.userInput {
-			if s.handleAttachInputSerialized(
-				client,
-				action.data,
-				action.bracketedPaste,
-			) {
+			if s.handleAttachInputSerialized(client, action) {
 				client.close()
 				return
 			}
@@ -11906,6 +11905,11 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 			s.pendingFocusRefreshConn = nil
 		}
 	}
+	// The PTY is the only way to find a separate foreground job group.
+	var foregroundGroups map[*muxWindow]int
+	if runtime.GOOS != "windows" && window.proc != nil {
+		foregroundGroups = shutdownForegroundGroups([]*muxWindow{window})
+	}
 	s.retireWindowLocked(window)
 	if s.recovery != nil {
 		// Explicitly closing a window supersedes a recent process exit.
@@ -11978,6 +11982,9 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 	}
 	if windowPty != nil {
 		_ = window.closePty(windowPty)
+	}
+	if foregroundGroups != nil {
+		killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
 	}
 	startBackgroundBridgeWait()
 	return shouldShutdown, nil
@@ -14380,22 +14387,24 @@ func (s *muxServer) restorePendingTerminalQueries(
 	window.pendingTerminalQueries = restored
 }
 
-func (s *muxServer) handleAttachInputSerialized(
-	client *attachClient,
-	data []byte,
-	bracketedPaste bool,
-) bool {
+func (s *muxServer) handleAttachInputSerialized(client *attachClient, action attachInputAction) bool {
 	client.inputMu.Lock()
 	defer client.inputMu.Unlock()
-	if bracketedPaste {
-		// A held partial key precedes the paste.
-		if s.flushAttachKeyCarry(client) {
-			return true
+	if action.bracketedPaste {
+		// Resolve the target after earlier queued keys have selected their
+		// window. A retired ID fails the write without falling back to focus.
+		if !action.pasteContinuation {
+			if s.flushAttachKeyCarry(client) {
+				return true
+			}
+			s.mu.Lock()
+			client.pasteWindowID = s.activeID
+			s.mu.Unlock()
 		}
-		s.writeActiveFromAttachInput(data, true)
+		_ = s.writeWindowInput(client.pasteWindowID, action.data, true)
 		return false
 	}
-	return s.handleAttachInput(client, data)
+	return s.handleAttachInput(client, action.data)
 }
 
 func (s *muxServer) handleAttachInput(client *attachClient, data []byte) bool {

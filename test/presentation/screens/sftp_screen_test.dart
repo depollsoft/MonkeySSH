@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
@@ -14,7 +15,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/incoming_share_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -609,6 +612,16 @@ Future<_MockSftpClient> _pumpCrashlyticsBrowser(
   return sftp;
 }
 
+Future<void> _expectVideoCacheDeleted(WidgetTester tester, File file) async {
+  // Disposal starts asynchronous filesystem work outside the frame clock.
+  await tester.runAsync(() async {
+    for (var i = 0; i < 100 && file.existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  });
+  expect(file.existsSync(), isFalse);
+}
+
 void main() {
   setUpAll(() {
     registerFallbackValue(SftpFileOpenMode.read);
@@ -646,6 +659,62 @@ void main() {
       expect(find.text('Save copy'), findsOneWidget);
       expect(find.text('Open/Share'), findsOneWidget);
     });
+
+    for (final (name, theme) in [
+      ('light', FluttyTheme.light),
+      ('dark', FluttyTheme.dark),
+    ]) {
+      testWidgets('video preview labels are readable in the $name theme', (
+        tester,
+      ) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: buildRemoteVideoPreviewErrorForTesting(
+              fileName: 'demo.mp4',
+              remotePath: '/home/demo/demo.mp4',
+              localPath: 'build/sftp-video-preview-test/demo.mp4',
+              errorMessage: 'Unsupported codec',
+              sizeBytes: 42,
+              modifiedAt: DateTime.utc(2024, 1, 2, 3, 4, 5),
+              mimeType: 'video/mp4',
+            ),
+          ),
+        );
+
+        final card = tester
+            .widget<Material>(
+              find
+                  .descendant(
+                    of: find.byType(Card),
+                    matching: find.byType(Material),
+                  )
+                  .first,
+            )
+            .color!;
+        for (final label in [
+          'Path',
+          'Size',
+          'Modified',
+          'MIME',
+          'Cached copy',
+        ]) {
+          final text = tester.renderObject<RenderParagraph>(find.text(label));
+          expect(
+            contrastRatio(text.text.style!.color!, card),
+            greaterThanOrEqualTo(4.5),
+            reason: label,
+          );
+        }
+        expect(
+          tester
+                  .getRect(find.text('build/sftp-video-preview-test/demo.mp4'))
+                  .left -
+              tester.getRect(find.text('Cached copy')).right,
+          greaterThanOrEqualTo(8),
+        );
+      });
+    }
 
     testWidgets('video preview keeps clear of the iPhone Duo vertical bar', (
       tester,
@@ -2629,7 +2698,11 @@ void main() {
           );
         }
         await tester.pumpWidget(const SizedBox.shrink());
-        expect(cachedFile.existsSync(), destination == 'large-mobile');
+        if (destination == 'large-mobile') {
+          expect(cachedFile.existsSync(), isTrue);
+        } else {
+          await _expectVideoCacheDeleted(tester, cachedFile);
+        }
         if (destination == 'file') {
           expect(exportedFile.readAsBytesSync(), [1, 2, 3]);
         }
@@ -2721,7 +2794,7 @@ void main() {
             );
           }
           await tester.pumpWidget(const SizedBox.shrink());
-          expect(cachedFile.existsSync(), isFalse);
+          await _expectVideoCacheDeleted(tester, cachedFile);
         },
       );
     }
@@ -2841,12 +2914,9 @@ void main() {
         await tester.runAsync(() async {
           streamGate.complete();
           await exportFuture;
-          for (var i = 0; i < 100 && cachedFile.existsSync(); i++) {
-            await Future<void>.delayed(const Duration(milliseconds: 10));
-          }
         });
         expect(picker.streamSavedBytes, [9, 8, 7, 6]);
-        expect(cachedFile.existsSync(), isFalse);
+        await _expectVideoCacheDeleted(tester, cachedFile);
       },
     );
   });

@@ -4,6 +4,7 @@ import 'agent_usage_summary_cases.dart';
 import 'app_link_preset_sheet_cases.dart';
 import 'auth_setup_screen_cases.dart';
 import 'connection_window_status_cases.dart';
+import 'full_screen_video_cases.dart';
 import 'home_screen_attention_cases.dart';
 import 'host_agent_forwarding_section_cases.dart';
 import 'terminal_paste_upload_strip_cases.dart';
@@ -16,6 +17,7 @@ void main() {
   registerWidgetAppLinkPresetSheetTests();
   registerWidgetAuthSetupScreenTests();
   registerWidgetConnectionWindowStatusTests();
+  registerWidgetFullScreenVideoTests();
   registerWidgetHomeScreenAttentionTests();
   registerWidgetHostAgentForwardingSectionTests();
   registerWidgetTerminalPasteUploadStripTests();

@@ -378,7 +378,13 @@ class SecureTransferService {
             .get();
     final rawPortForwards = await _db.select(_db.portForwards).get();
     final exportedHostIds = hosts.map((host) => host.id).toSet();
+    final exportedKeyIds = keys.map((key) => key.id).toSet();
+    final exportedSnippetIds = snippets.map((snippet) => snippet.id).toSet();
     var removedJumpHostReferenceCount = 0;
+    // Deleting a key or snippet used to leave its id on the hosts that used
+    // it, and an import rejects a reference it cannot resolve.
+    var removedKeyReferenceCount = 0;
+    var removedSnippetReferenceCount = 0;
     final exportedHosts = hosts
         .map((host) {
           final hostData = Map<String, dynamic>.from(host.toJson())
@@ -388,6 +394,16 @@ class SecureTransferService {
             hostData['jumpHostId'] = null;
             removedJumpHostReferenceCount += 1;
           }
+          final keyId = host.keyId;
+          if (keyId != null && !exportedKeyIds.contains(keyId)) {
+            hostData['keyId'] = null;
+            removedKeyReferenceCount += 1;
+          }
+          final snippetId = host.autoConnectSnippetId;
+          if (snippetId != null && !exportedSnippetIds.contains(snippetId)) {
+            hostData['autoConnectSnippetId'] = null;
+            removedSnippetReferenceCount += 1;
+          }
           return hostData;
         })
         .toList(growable: false);
@@ -396,6 +412,20 @@ class SecureTransferService {
         'secure_transfer',
         'migration_export_jump_host_references_removed',
         fields: {'removedCount': removedJumpHostReferenceCount},
+      );
+    }
+    if (removedKeyReferenceCount > 0) {
+      _diagnosticsLogger.warning(
+        'secure_transfer',
+        'migration_export_key_references_removed',
+        fields: {'removedCount': removedKeyReferenceCount},
+      );
+    }
+    if (removedSnippetReferenceCount > 0) {
+      _diagnosticsLogger.warning(
+        'secure_transfer',
+        'migration_export_snippet_references_removed',
+        fields: {'removedCount': removedSnippetReferenceCount},
       );
     }
     final portForwards = rawPortForwards
@@ -633,6 +663,7 @@ class SecureTransferService {
             groupMapping: groupMapping,
             keyMapping: keyMapping,
             snippetMapping: snippetMapping,
+            launchPresetHostIds: _launchPresetHostIds(importedSettings),
             legacyAgentHandoffDefault: legacyAgentHandoffEnabled,
           );
           await _applyLegacyPushOptOuts(
@@ -899,6 +930,7 @@ class SecureTransferService {
     required Map<int, int> groupMapping,
     required Map<int, int> keyMapping,
     required Map<int, int> snippetMapping,
+    required Set<int> launchPresetHostIds,
     bool legacyAgentHandoffDefault = false,
   }) async {
     final idMapping = <int, int>{};
@@ -942,10 +974,14 @@ class SecureTransferService {
         }
       }
 
-      final requiresAutoConnectReview = importedAutoConnectRequiresReview(
-        command: autoConnectCommand,
-        snippetId: mappedSnippetId,
-      );
+      // A launch preset runs its own command on connect, arguments included,
+      // even when the host carries no auto-connect command.
+      final requiresAutoConnectReview =
+          launchPresetHostIds.contains(oldId) ||
+          importedAutoConnectRequiresReview(
+            command: autoConnectCommand,
+            snippetId: mappedSnippetId,
+          );
 
       final newId = await _hostRepository.insert(
         _importedHostCompanion(
@@ -989,6 +1025,16 @@ class SecureTransferService {
     }
 
     return idMapping;
+  }
+
+  /// The payload's own ids of the hosts that carry an agent launch preset.
+  Set<int> _launchPresetHostIds(Map<String, String> settings) {
+    final raw = settings[SettingKeys.agentLaunchPresets];
+    if (raw == null) return const {};
+    return _decodeHostScopedSettingValue(raw).keys
+        .map(int.tryParse)
+        .nonNulls
+        .toSet();
   }
 
   Future<Map<int, int>> _importSnippetFolders(
@@ -1168,13 +1214,8 @@ class SecureTransferService {
         continue;
       }
 
-      if (!importedKnownHost.lastSeen.isAfter(existingKnownHost.lastSeen)) {
-        continue;
-      }
-
-      await (_db.update(_db.knownHosts)
-            ..where((knownHost) => knownHost.id.equals(existingKnownHost.id)))
-          .write(importedKnownHost.toCompanion());
+      // The key this device trusts always wins a conflict. The payload's
+      // dates are not evidence that its key is the newer one.
     }
   }
 

@@ -12,13 +12,19 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
   bool _ownsClipboardSync(SshSession session, int generation) =>
       mounted &&
-      (generation == _clipboardSyncGeneration ||
+      ((generation == _clipboardSyncGeneration &&
+              !_wasBackgrounded &&
+              _terminalVisibility.onstage) ||
           generation == _departingClipboardGeneration) &&
       session.clipboardSharingEnabled &&
       identical(_activeSession(), session) &&
       _sessionController.isObservingSession(session);
 
   Future<void> _startSharedClipboardSync(SshSession session) async {
+    if (_wasBackgrounded || !_terminalVisibility.onstage) {
+      _stopSharedClipboardSync();
+      return;
+    }
     if (_remoteClipboardCatchUp != null) {
       // What it finds is news, but would be taken as known below.
       final generation = _clipboardSyncGeneration;
@@ -1925,6 +1931,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     final result = await showModalBottomSheet<KeyboardToolbarSnippet>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       requestFocus: terminalOverlayRouteRequestFocus(context),
       builder: (context) => DraggableScrollableSheet(
         maxChildSize: 0.8,

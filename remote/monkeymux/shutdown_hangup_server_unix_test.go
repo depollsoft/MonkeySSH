@@ -12,7 +12,17 @@ import (
 // through muxServer.close, which is what a helper replacement runs.
 func TestServerCloseKillsForegroundGroupThatIgnoresHangup(t *testing.T) {
 	t.Parallel()
+	checkHangupIgnoringWindow(t, false)
+}
+
+func TestIndividualCloseKillsForegroundGroupThatIgnoresHangup(t *testing.T) {
+	t.Parallel()
+	checkHangupIgnoringWindow(t, true)
+}
+
+func checkHangupIgnoringWindow(t *testing.T, individual bool) {
 	server := newMuxServer("shutdown-fg-group")
+	t.Cleanup(server.close)
 	window, err := server.createWindowWithStarter(
 		createWindowOptions{args: []string{"/bin/sh", "-c", `set -m; trap "" HUP; sleep 30`}},
 		startWindow,
@@ -37,7 +47,23 @@ func TestServerCloseKillsForegroundGroupThatIgnoresHangup(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	start := time.Now()
-	server.close()
+	if individual {
+		if _, err := server.closeWindow(window.id); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			server.windowWatchers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("window watchers survived individual close")
+		}
+	} else {
+		server.close()
+	}
 	elapsed := time.Since(start)
 	deadline := time.Now().Add(2 * time.Second)
 	for processIDAlive(group) && time.Now().Before(deadline) {

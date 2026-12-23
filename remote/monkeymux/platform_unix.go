@@ -185,6 +185,14 @@ func (p *unixProcess) Hangup() {
 }
 
 func (p *unixProcess) Kill() {
+	// A window watcher may already be reaping the process after Hangup.
+	// As in Hangup, avoid signalling a potentially reused group ID.
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
+	if p.reaping {
+		_ = p.cmd.Process.Kill()
+		return
+	}
 	killCommandProcessGroup(p.cmd)
 }
 

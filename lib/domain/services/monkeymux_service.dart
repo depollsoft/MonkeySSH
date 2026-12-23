@@ -3680,9 +3680,6 @@ class MonkeyMuxService
         session: session,
         sessionName: sessionName,
       );
-    if (state.agentMetadataPeriodicTimer != null) {
-      return;
-    }
     var delay = _agentSessionMetadataPeriodicRefreshInterval;
     if (delay >= const Duration(seconds: 5) &&
         state.agentMetadataUnchangedCount > 0) {
@@ -3693,45 +3690,57 @@ class MonkeyMuxService
       );
       delay = backedOff > maxDelay ? maxDelay : backedOff;
     }
-    state.agentMetadataPeriodicTimer = Timer(delay, () {
-      state.agentMetadataPeriodicTimer = null;
-      final refreshContext = state.agentMetadataPeriodicContext;
-      if (refreshContext == null) {
-        return;
-      }
-      final windows = state.windows;
-      if (state.observer == null ||
-          state.observer!.statusOnly ||
-          windows == null ||
-          _monkeyMuxAgentPanePids(windows).isEmpty) {
-        state.agentMetadataPeriodicContext = null;
-        return;
-      }
-      // Nobody sees the window bar while the app is backgrounded, so keep
-      // the host from running ps/lsof probes until it comes back.
-      if (_isAppBackgrounded()) {
-        _ensureAgentMetadataPeriodicRefresh(
-          refreshContext.session,
-          refreshContext.sessionName,
-          key,
-        );
-        return;
-      }
-      _scheduleAgentMetadataRefresh(
-        refreshContext.session,
-        refreshContext.sessionName,
-        key,
-        windows,
-        bypassFreshTtl: true,
-      );
-      // Reschedule the periodic timer with the updated backoff if the probe
-      // was skipped or completed.
-      _ensureAgentMetadataPeriodicRefresh(
-        refreshContext.session,
-        refreshContext.sessionName,
-        key,
-      );
-    });
+    if (state.agentMetadataPeriodicTimer?.interval == delay) return;
+    state.agentMetadataPeriodicTimer?.cancel();
+    state.agentMetadataPeriodicTimer = EngagementTimer(
+      interval: delay,
+      onTick: () {
+        final context = state.agentMetadataPeriodicContext;
+        final observer = state.observer;
+        final windows = state.windows;
+        if (!identical(_states[key], state) ||
+            context == null ||
+            observer == null ||
+            observer.statusOnly ||
+            windows == null ||
+            _monkeyMuxAgentPanePids(windows).isEmpty) {
+          state.cancelAgentMetadataPeriodicRefresh();
+          return;
+        }
+        if (!_isAppBackgrounded() && _agentsWereActive(state, windows)) {
+          _scheduleAgentMetadataRefresh(
+            context.session,
+            context.sessionName,
+            key,
+            windows,
+            bypassFreshTtl: true,
+          );
+        }
+      },
+    );
+  }
+
+  // Compare host activity stamps, but measure silence on the local clock.
+  // Older helpers without timestamps still need periodic probes.
+  bool _agentsWereActive(
+    _MonkeyMuxSessionState state,
+    List<TmuxWindow> windows,
+  ) {
+    final activity = {
+      for (final window in windows)
+        if (window.foregroundAgentTool != null)
+          (window.panePid, window.lastActivityEpochSeconds),
+    };
+    final now = clock.now();
+    final since = state.agentActivityAt;
+    if (since == null || !setEquals(activity, state.agentActivity)) {
+      state
+        ..agentActivity = activity
+        ..agentActivityAt = now;
+      return true;
+    }
+    return activity.any((window) => window.$2 == null) ||
+        now.difference(since).abs() <= const Duration(minutes: 2);
   }
 
   static ({bool accepted, bool changed, List<TmuxWindow>? displayed})
@@ -3933,7 +3942,9 @@ class _MonkeyMuxSessionState {
   List<TmuxWindow>? agentMetadataPendingWindows;
   bool agentMetadataPendingForced = false;
   DateTime? agentMetadataRefreshedAt;
-  Timer? agentMetadataPeriodicTimer;
+  EngagementTimer? agentMetadataPeriodicTimer;
+  Set<(int?, int?)> agentActivity = const {};
+  DateTime? agentActivityAt;
   ({SshSession session, String sessionName})? agentMetadataPeriodicContext;
   Object? runtimeToken;
   _AppReviewDemoMonkeyMuxState? appReviewDemo;
@@ -3942,6 +3953,8 @@ class _MonkeyMuxSessionState {
     agentMetadataPeriodicTimer?.cancel();
     agentMetadataPeriodicTimer = null;
     agentMetadataPeriodicContext = null;
+    agentActivity = const {};
+    agentActivityAt = null;
   }
 
   void _failLayoutMutationQueue() {

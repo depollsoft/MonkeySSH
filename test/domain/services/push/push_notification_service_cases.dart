@@ -3,14 +3,21 @@ import 'dart:convert';
 
 import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show appFlavor;
+import 'package:flutter/services.dart' show MethodChannel, appFlavor;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/repositories/key_repository.dart';
+import 'package:monkeyssh/data/repositories/known_hosts_repository.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -22,6 +29,8 @@ import 'package:monkeyssh/domain/services/push/push_notification_context.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/push/push_registration_outcome.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 
 import '../../../helpers/recording_diagnostics_logger.dart';
@@ -156,6 +165,99 @@ class _ThrowingSecretStore implements PushSecretStore {
 
   @override
   Future<void> write(String key, String value) async {}
+}
+
+class _MockHostRepository extends Mock implements HostRepository {}
+
+class _MockKeyRepository extends Mock implements KeyRepository {}
+
+class _MockKnownHostsRepository extends Mock implements KnownHostsRepository {}
+
+class _MockSshClient extends Mock implements SSHClient {}
+
+class _RecordingMonkeyMuxService extends Mock implements MonkeyMuxService {
+  final calls = <({int connectionId, String sessionName, String type})>[];
+
+  @override
+  Future<MonkeyMuxPushControlResult> runPushControl(
+    SshSession session,
+    String sessionName,
+    Map<String, Object?> command, {
+    SshExecPriority priority = SshExecPriority.normal,
+  }) async {
+    calls.add((
+      connectionId: session.connectionId,
+      sessionName: sessionName,
+      type: command['type']! as String,
+    ));
+    return const MonkeyMuxPushControlResult(ok: true);
+  }
+}
+
+class _FakePushSshService extends SshService {
+  _FakePushSshService({
+    required super.hostRepository,
+    required super.keyRepository,
+    required super.knownHostsRepository,
+  });
+
+  final Map<int, SshSession> _sessions = {};
+  int _nextId = 1;
+
+  @override
+  Map<int, SshSession> get sessions => Map.unmodifiable(_sessions);
+
+  @override
+  Iterable<SshSession> get allSessions => _sessions.values;
+
+  @override
+  SshSession? getSession(int connectionId) => _sessions[connectionId];
+
+  @override
+  Future<SshConnectionResult> connectToHost(
+    int hostId, {
+    ConnectionProgressCallback? onProgress,
+    bool useHostThemeOverrides = true,
+    SshConnectionCancellationToken? cancellationToken,
+  }) async {
+    final connectionId = _nextId++;
+    final client = _MockSshClient();
+    final done = Completer<void>();
+    when(() => client.done).thenAnswer((_) => done.future);
+    when(() => client.isClosed).thenReturn(false);
+    when(client.close).thenAnswer((_) async {
+      if (!done.isCompleted) done.complete();
+    });
+    when(client.disconnect).thenAnswer((_) async {
+      if (!done.isCompleted) done.complete();
+    });
+    _sessions[connectionId] = SshSession(
+      connectionId: connectionId,
+      hostId: hostId,
+      client: client,
+      config: SshConnectionConfig(
+        hostname: 'host-$hostId.example.com',
+        port: 22,
+        username: 'tester',
+      ),
+    );
+    return SshConnectionResult(success: true, connectionId: connectionId);
+  }
+
+  @override
+  Future<void> disconnect(int connectionId) async {
+    final session = _sessions.remove(connectionId);
+    await session?.close();
+  }
+
+  @override
+  Future<void> disconnectAll() async {
+    final active = _sessions.values.toList(growable: false);
+    _sessions.clear();
+    for (final session in active) {
+      await session.close();
+    }
+  }
 }
 
 class _FakeLink implements PushHostLink {
@@ -352,6 +454,8 @@ class _Harness {
 
   /// Makes reading the hosts' settings fail while set.
   bool hostSettingsFail = false;
+  int hostSettingsReads = 0;
+  int linkReads = 0;
   final hostChanges = StreamController<void>.broadcast();
   bool terminalNotifications = true;
   final context = _MemoryContextStore();
@@ -381,18 +485,22 @@ class _Harness {
       settingsServiceProvider.overrideWithValue(settings),
       diagnosticsLoggerProvider.overrideWithValue(logger),
       telemetryServiceProvider.overrideWithValue(telemetry),
-      pushHostLinksProvider.overrideWithValue(() => List.of(links)),
+      pushHostLinksProvider.overrideWithValue(() {
+        linkReads++;
+        return List.of(links);
+      }),
       pushHostIdsProvider.overrideWithValue(() async => hostIds()),
-      pushHostSettingsProvider.overrideWithValue(
-        () async => {
+      pushHostSettingsProvider.overrideWithValue(() async {
+        hostSettingsReads++;
+        return {
           if (hostSettingsFail) ...throw StateError('hosts unreadable'),
           for (final id in hostIds())
             id: (
               sessionName: hostSessions[id],
               prefs: hostPrefs[id] ?? const HostNotificationPrefs(),
             ),
-        },
-      ),
+        };
+      }),
       pushHostPushWriterProvider.overrideWithValue((
         hostId, {
         required enabled,
@@ -547,6 +655,37 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       },
     );
 
+    test(
+      'ten minutes without links runs no heartbeat or host queries',
+      () async {
+        await h.start();
+        expect(await h.controller.enable(), isNull);
+        await h.controller.syncNow();
+        expect(h.state.enabled, isTrue);
+
+        fakeAsync((async) {
+          h.hostSettingsReads = 0;
+          // Re-evaluate the timer inside the fake clock, and run an explicit
+          // sync to exercise the empty-link query path too.
+          h.controller.reportVisibility(foreground: false);
+          async.flushMicrotasks();
+          final reads = h.linkReads;
+          async.elapse(const Duration(minutes: 10));
+          expect(h.linkReads, reads);
+          expect(h.hostSettingsReads, 0);
+        });
+
+        final link = _FakeLink(connectionId: 10, hostId: 2);
+        h.links.add(link);
+        await h.controller.syncNow();
+        expect(h.state.linkedHostIds, contains(2));
+        expect(h.hostSettingsReads, greaterThan(0));
+        h.links.clear();
+        await h.controller.syncNow();
+        expect(h.state.linkedHostIds, isEmpty);
+      },
+    );
+
     test('the heartbeat slows once every reporting host accepts it', () async {
       final link = _FakeLink(connectionId: 10, hostId: 2)
         ..heartbeatSeconds = pushPresenceSlowHeartbeatLimit.inSeconds;
@@ -573,13 +712,9 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           expect(long.last.isActive, isFalse);
         }),
         zoneSpecification: ZoneSpecification(
-          createPeriodicTimer: (self, parent, zone, duration, callback) {
-            final timer = parent.createPeriodicTimer(zone, duration, callback);
-            if (duration == pushPresenceHeartbeatInterval) short.add(timer);
-            return timer;
-          },
           createTimer: (self, parent, zone, duration, callback) {
             final timer = parent.createTimer(zone, duration, callback);
+            if (duration == pushPresenceHeartbeatInterval) short.add(timer);
             if (duration == pushPresenceSlowHeartbeatInterval) long.add(timer);
             return timer;
           },
@@ -4557,6 +4692,137 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         const test = PushNavigationTarget(hostId: 2, kind: PushEventKind.test);
         expect(h.controller.shouldSuppressInForeground(test), isFalse);
       });
+    });
+
+    test('schedules sync and registers when MonkeyMux metadata attaches after connect', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const backgroundChannel = MethodChannel(
+        'xyz.depollsoft.monkeyssh/background_ssh',
+      );
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(backgroundChannel, (_) async => null);
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(backgroundChannel, null),
+      );
+
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final hostRepo = _MockHostRepository();
+      final keyRepo = _MockKeyRepository();
+      final knownHostsRepo = _MockKnownHostsRepository();
+      when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
+      final sshService = _FakePushSshService(
+        hostRepository: hostRepo,
+        keyRepository: keyRepo,
+        knownHostsRepository: knownHostsRepo,
+      );
+      final monkeyMux = _RecordingMonkeyMuxService();
+      final gateway = _FakeGateway();
+      addTearDown(gateway.close);
+      final secrets = _MemorySecretStore();
+      final hostChanges = StreamController<void>.broadcast();
+      addTearDown(hostChanges.close);
+      final settings = SettingsService(db);
+      final logger = RecordingDiagnosticsLogger();
+      final analytics = FakeTelemetryAnalyticsClient();
+      final telemetry = TelemetryService(
+        status: TelemetryServiceStatus.ready,
+        collectionEnabled: false,
+        diagnosticsLogger: logger,
+        analyticsClient: analytics,
+        crashReporter: FakeTelemetryCrashReporter(),
+      );
+      final context = _MemoryContextStore();
+
+      final container = ProviderContainer(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          hostRepositoryProvider.overrideWithValue(hostRepo),
+          keyRepositoryProvider.overrideWithValue(keyRepo),
+          knownHostsRepositoryProvider.overrideWithValue(knownHostsRepo),
+          sshServiceProvider.overrideWithValue(sshService),
+          monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
+          pushNotificationsAvailableProvider.overrideWithValue(true),
+          pushMessagingGatewayProvider.overrideWithValue(gateway),
+          pushDeviceStoreProvider.overrideWithValue(
+            PushDeviceStore(secrets: secrets),
+          ),
+          settingsServiceProvider.overrideWithValue(settings),
+          diagnosticsLoggerProvider.overrideWithValue(logger),
+          telemetryServiceProvider.overrideWithValue(telemetry),
+          pushHostIdsProvider.overrideWithValue(() async => [2]),
+          pushHostSettingsProvider.overrideWithValue(
+            () async => {
+              2: (sessionName: null, prefs: const HostNotificationPrefs()),
+            },
+          ),
+          pushHostPushWriterProvider.overrideWithValue(
+            (hostId, {required enabled}) async {},
+          ),
+          pushHostChangesProvider.overrideWithValue(() => hostChanges.stream),
+          pushTerminalNotificationsEnabledProvider.overrideWithValue(
+            () => true,
+          ),
+          pushNotificationChannelInstallerProvider.overrideWithValue(
+            () async {},
+          ),
+          pushNotificationContextStoreProvider.overrideWithValue(context),
+          pushHostLabelsProvider.overrideWithValue(() async => {2: 'host-2'}),
+          pushClockProvider.overrideWithValue(
+            () => DateTime.utc(2026, 10, 9, 12),
+          ),
+          pushLocalPresenceSupportedProvider.overrideWithValue(true),
+          pushLocalAlertListenerProvider.overrideWithValue((_) => false),
+          pushLocalBridgesProvider.overrideWithValue((_) => const <String>[]),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      Timer? heartbeat;
+      await runZoned(
+        () async {
+          final sessions = container.read(activeSessionsProvider.notifier);
+          final connected = await sessions.connect(2, forceNew: true);
+          final session = sessions.getSession(connected.connectionId!)!;
+          expect(session.remoteMuxBackend, isNull);
+          expect(session.remoteMuxSessionName, isNull);
+
+          // Start controller and enable push: initial sync sees 0 links and
+          // stops the heartbeat.
+          container.read(pushNotificationControllerProvider);
+          await pumpEventQueue();
+          await container
+              .read(pushNotificationControllerProvider.notifier)
+              .enable();
+          await pumpEventQueue();
+
+          expect(monkeyMux.calls, isEmpty);
+          expect(heartbeat?.isActive ?? false, isFalse);
+
+          // MonkeyMux detection finishes later with no lifecycle or
+          // navigation event.
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          await pumpEventQueue();
+
+          expect(
+            monkeyMux.calls.map((c) => (c.sessionName, c.type)),
+            contains(('work', 'push_register')),
+          );
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) {
+            final timer = parent.createTimer(zone, duration, callback);
+            if (duration == pushPresenceHeartbeatInterval ||
+                duration == pushPresenceSlowHeartbeatInterval) {
+              heartbeat = timer;
+            }
+            return timer;
+          },
+        ),
+      );
     });
   });
 }

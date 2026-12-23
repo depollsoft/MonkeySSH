@@ -351,6 +351,10 @@ void main() {
       await tester.pump();
 
       expect(find.byType(AlertDialog), findsOneWidget);
+      expect(
+        tester.widget<AlertDialog>(find.byType(AlertDialog)).scrollable,
+        isTrue,
+      );
 
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();

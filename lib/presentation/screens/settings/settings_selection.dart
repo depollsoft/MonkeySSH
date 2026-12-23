@@ -102,6 +102,9 @@ enum SettingsControl {
   /// Auto-lock timeout.
   autoLock,
 
+  /// Hide screen in app switcher.
+  privacyCover,
+
   /// Share analytics and crash reports.
   analytics,
 
