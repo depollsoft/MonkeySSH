@@ -10566,6 +10566,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           if (target.lastViewed &&
               (!window.isActive || window.nativeAcpSessionId != sessionId) &&
               _activeNativeAcpSessionKey == null &&
+              !_hasPendingNativeAcpNavigation &&
               !session.hasExplicitTerminalSelection) {
             _standInNavigationGeneration = _nativeAcpNavigationGeneration;
             _defaultMuxWindow = _DefaultMuxWindow(

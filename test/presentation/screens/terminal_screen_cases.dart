@@ -17678,12 +17678,28 @@ void registerTerminalScreenTests({required int partIndex}) {
             nativeAcpSessionId: 'other',
           );
 
+          final otherBridge = MonkeyMuxAcpBridgeMetadata(
+            id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            providerId: AcpBuiltinProviderIds.pi,
+            sessionId: 'other',
+            provider: 'Pi',
+            commandHash: 'hash',
+            state: MonkeyMuxAcpProviderState.running,
+            clientCount: 0,
+            pendingRequestCount: 0,
+            inFlightTurnCount: 0,
+            lastActivity: DateTime(2026),
+            startedAt: DateTime(2026),
+            nextSequence: 1,
+          );
+
           void setUpLast(
             LastViewedWindow? window, {
             String bridgeSessionId = 'conversation',
+            bool holdLookups = false,
           }) {
             setUpWindow(bridgeSessionId: bridgeSessionId);
-            manager.remoteBridgesGate.complete();
+            if (!holdLookups) manager.remoteBridgesGate.complete();
             store = LastViewedWindowStore(SettingsService(db));
             if (window != null) store.save(host.id, 'work', window);
             when(
@@ -17833,23 +17849,43 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(session.activeNativeAcpSessionKey, key);
 
             // Nobody chose the active chat, so the last one keeps its place.
-            manager.remoteBridges = [
-              ...manager.remoteBridges,
-              MonkeyMuxAcpBridgeMetadata(
-                id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-                providerId: AcpBuiltinProviderIds.pi,
-                sessionId: 'other',
-                provider: 'Pi',
-                commandHash: 'hash',
-                state: MonkeyMuxAcpProviderState.running,
-                clientCount: 0,
-                pendingRequestCount: 0,
-                inFlightTurnCount: 0,
-                lastActivity: DateTime(2026),
-                startedAt: DateTime(2026),
-                nextSequence: 1,
+            manager.remoteBridges = [...manager.remoteBridges, otherBridge];
+            await reconnect(tester);
+            expect(manager.reconnects.first.acpSessionId, 'other');
+          });
+
+          testWidgets('a chat chosen while the last one was being looked up', (
+            tester,
+          ) async {
+            setUpLast(
+              const LastViewedChat(
+                providerId: AcpBuiltinProviderIds.codex,
+                bridgeId: bridgeId,
+                acpSessionId: 'conversation',
               ),
-            ];
+              holdLookups: true,
+            );
+            windows = [shell, idleChat(), otherChat(isActive: false)];
+            final chosen = fakeAcpKey(
+              hostId: host.id,
+              providerId: AcpBuiltinProviderIds.pi,
+              bridgeId: otherBridge.id,
+              acpSessionId: 'other',
+            );
+            manager
+              ..remoteBridges = [...manager.remoteBridges, otherBridge]
+              ..reconnectSessionResult = AcpSessionLaunchStarted(chosen)
+              ..reconnectSessionState = fakeAcpSession(key: chosen);
+            await openPage(tester);
+            expect(manager.remoteBridgeLookups, 1);
+            await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+            await _settle(tester);
+            await tester.tap(find.byKey(const ValueKey('monkeymux-window-2')));
+            await _settle(tester);
+            manager.remoteBridgesGate.complete();
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, chosen);
+
             await reconnect(tester);
             expect(manager.reconnects.first.acpSessionId, 'other');
           });
