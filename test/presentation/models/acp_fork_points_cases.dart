@@ -232,12 +232,31 @@ void registerPresentationModelsAcpForkPointsTests() {
       expect(acpRewindCursors(builder.snapshot()), {prompt('u2'): 'own'});
     });
 
-    test('offers none when another cursor there only forks', () {
-      // `next` may be a later prompt's: the message shown first is not its.
-      _apply(builder, _cursor('cancelled', 'agent_message', 'a1', 'after'));
+    test('offers it beside the cursor agents put after every reply', () {
+      _apply(builder, _cursor('after:a1', 'agent_message', 'a1', 'after'));
       _apply(
         builder,
-        _cursor('next', 'agent_message', 'a1', 'after', rewind: true),
+        _cursor('before:u2', 'agent_message', 'a1', 'after', rewind: true),
+      );
+      _apply(builder, _cursor('after:a2', 'agent_message', 'a2', 'after'));
+      expect(acpRewindCursors(builder.snapshot()), {prompt('u2'): 'before:u2'});
+    });
+
+    test('offers none when the reply is followed by several messages', () {
+      // A slash command that said nothing gets no cursor, so the one after
+      // the last reply is that of the message below it.
+      _apply(builder, _chunk('user_message_chunk', 'u3', '/clear-cache'));
+      _apply(builder, {
+        'sessionUpdate': 'plan',
+        'entries': [
+          {'content': 'Step', 'priority': 'high', 'status': 'pending'},
+        ],
+      });
+      _apply(builder, _chunk('user_message_chunk', 'u4', 'Go on'));
+      _apply(builder, _chunk('agent_message_chunk', 'a4', 'Sure'));
+      _apply(
+        builder,
+        _cursor('before:u4', 'agent_message', 'a2', 'after', rewind: true),
       );
       expect(acpRewindCursors(builder.snapshot()), isEmpty);
     });

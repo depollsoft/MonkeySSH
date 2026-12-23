@@ -43,6 +43,7 @@ final class AcpCursorPlacement {
         _ => ('', null),
       };
       if (id == null || id.isEmpty) continue;
+      _anchors.add(i);
       _first.putIfAbsent((type, id), () => i);
       _last[(type, id)] = i;
     }
@@ -54,6 +55,7 @@ final class AcpCursorPlacement {
   // last.
   final _first = <(String, String), int>{};
   final _last = <(String, String), int>{};
+  final _anchors = <int>{};
 
   /// Index of the entry [anchor] names, or null when it has no place here.
   int? indexOf(AcpCursorAnchor anchor) {
@@ -67,6 +69,20 @@ final class AcpCursorPlacement {
       'after' => _last[key],
       _ => null,
     };
+  }
+
+  /// Whether another message of the user follows the one at [index] with
+  /// nothing between them that a cursor can be anchored to. A cursor before
+  /// either is then anchored after the same entry.
+  bool sharesAnchor(int index) {
+    for (var i = nextRootIndex(index); i != null; i = nextRootIndex(i)) {
+      final entry = _entries[i];
+      if (entry is AcpMessageEntry && entry.role == AcpMessageRole.user) {
+        return true;
+      }
+      if (_anchors.contains(i)) return false;
+    }
+    return false;
   }
 
   /// Index of the root-session entry right after [index], skipping a

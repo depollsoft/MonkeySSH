@@ -1,7 +1,6 @@
 import 'package:flutter/foundation.dart';
 
 import '../../domain/models/acp_cursor_placement.dart';
-import '../../domain/models/acp_session_cursors.dart';
 import '../../domain/models/acp_timeline.dart' as d;
 import 'acp_timeline_mapper.dart';
 
@@ -119,11 +118,12 @@ Map<String, List<AcpForkPoint>> acpForkPoints(d.AcpTimeline timeline) {
 ///
 /// That is a cursor that currently grants `rewind` and sits right before the
 /// message: anchored to it, or on ACP v1, where the agent may not have
-/// reported the message, after the entry it follows. Several v1 cursors can
-/// share that entry when a prompt got no output, and nothing tells which one
-/// belongs to which prompt, so none of them is offered, even when only one
-/// grants `rewind`. A message too large to be held in full is left out too:
-/// editing it would send it cut short.
+/// reported the message, after the entry it follows. When a prompt got no
+/// output, the next one follows the same entry, and nothing tells whose cursor
+/// it is, so none is offered. That can be a single one: agents announce none
+/// for a slash command. One that only forks says nothing about prompts: agents
+/// put one after every reply. A message too large to be held in full is left
+/// out too: editing it would send it cut short.
 Map<String, String> acpRewindCursors(d.AcpTimeline timeline) {
   final cursors = timeline.cursors;
   if (cursors.isEmpty) return const {};
@@ -133,10 +133,10 @@ Map<String, String> acpRewindCursors(d.AcpTimeline timeline) {
     userMessageAliases: timeline.userMessageAliases,
   );
   final own = <String, String>{};
-  final following = <String, List<AcpSessionCursor>>{};
+  final following = <String, Set<String>>{};
   for (final cursor in cursors.values) {
     final anchor = cursor.anchor;
-    if (anchor == null) continue;
+    if (!cursor.canRewind || anchor == null) continue;
     final cut = placement.cutFor(anchor);
     if (cut == null || cut >= entries.length) continue;
     final entry = entries[cut];
@@ -144,14 +144,15 @@ Map<String, String> acpRewindCursors(d.AcpTimeline timeline) {
     if ((entry as d.AcpMessageEntry).droppedSize > 0) continue;
     final id = acpPresentationEntryId(entry);
     if (anchor.isAfter) {
-      (following[id] ??= []).add(cursor);
-    } else if (cursor.canRewind) {
+      if (placement.sharesAnchor(cut)) continue;
+      (following[id] ??= {}).add(cursor.cursorId);
+    } else {
       own[id] = cursor.cursorId;
     }
   }
   return Map.unmodifiable({
     for (final MapEntry(:key, :value) in following.entries)
-      if (value case [final only] when only.canRewind) key: only.cursorId,
+      if (value.length == 1) key: value.single,
     ...own,
   });
 }
