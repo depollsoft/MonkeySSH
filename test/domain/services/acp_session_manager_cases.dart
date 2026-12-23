@@ -12304,6 +12304,61 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
       }
 
+      test('loads that lose their replay every time come to an end', () async {
+        final server = _FakeAcpServer(replayTextOnLoad: 'the end');
+        serve([
+          _FakeAcpServer(),
+          server,
+          _FakeAcpServer(replayTextOnLoad: 'the whole conversation'),
+        ]);
+        final key = await startCopilot();
+        await drop(key);
+        await reattach(key);
+        transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+
+        // The replay outruns the connection: each load loses it, and the
+        // bridge no longer has what was sent meanwhile.
+        var answer = Completer<void>();
+        server.loadAnswerGate = answer.future;
+        reportOverflow(key);
+        for (var load = 1; load <= 5; load++) {
+          await _waitUntil(
+            () => server.loadRequests.length >= load,
+            timeout: const Duration(milliseconds: 500),
+          );
+          if (server.loadRequests.length < load) break;
+          transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
+          transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+          reportOverflow(key);
+          await _pump();
+          final ended = answer;
+          answer = Completer<void>();
+          server.loadAnswerGate = answer.future;
+          ended.complete();
+        }
+        await _pump();
+
+        expect(server.loadRequests, hasLength(2));
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        await _waitUntil(() => state().promptStatus == AcpPromptStatus.idle);
+        expect(state().status, AcpConnectionStatus.ready);
+        expect(state().warning?.kind, AcpSessionErrorKind.replayOverflow);
+
+        // The chat stays usable, and a later reconnect does not start over.
+        transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
+        transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+        await manager.prompt(key, const [AcpTextContent('go on')]);
+        expect(server.loadRequests, hasLength(2));
+
+        // Reopening the chat tries again.
+        await drop(key);
+        await reattach(key);
+        await _waitUntil(
+          () => transcript(key).contains('the whole conversation'),
+        );
+        expect(state().warning, isNull);
+      });
+
       test('an agent that cannot load history is left alone', () async {
         serve([
           _FakeAcpServer(supportsLoad: false),

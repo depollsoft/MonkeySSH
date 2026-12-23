@@ -7964,6 +7964,22 @@ class _SessionController {
   /// that failed runs again only after a reattach or for a newly found gap.
   bool _historyGapTried = false;
 
+  /// How many history loads in a row lost part of their own replay, on this
+  /// attachment.
+  ///
+  /// The replay of a long conversation can be more than the bridge keeps, and
+  /// then a load that loses its connection finds a new gap every time. Loading
+  /// again without end kept such a chat flickering between reconnecting and
+  /// ready. Reopening the chat or restarting the agent tries afresh.
+  int _lossyHistoryLoads = 0;
+
+  /// One repeat covers a connection that dropped by chance.
+  static const _maxLossyHistoryLoads = 2;
+
+  /// Whether this copy has a gap and loading may still fill it.
+  bool get _historyGapFillable =>
+      _historyGap && _lossyHistoryLoads < _maxLossyHistoryLoads;
+
   /// The attachment this chat already loaded its history on.
   _BridgeAttachment? _historyLoadedOn;
 
@@ -9403,6 +9419,7 @@ class _SessionController {
   /// means session setup never has to clear what it just confirmed.
   void _acquireLease(_BridgeAttachment target) {
     _historyGapTried = false;
+    _lossyHistoryLoads = 0;
     if (!identical(_liveActivityAttachment, target)) {
       // The first lease is taken before any state exists.
       final previous = _liveActivityAttachment;
@@ -10632,7 +10649,7 @@ class _SessionController {
       if ((_needsInitialHistory ||
               _freshBridge ||
               attachment.skippedHistoricalReplay ||
-              _historyGap) &&
+              _historyGapFillable) &&
           caps.loadSession) {
         // The transport goes on saying it skipped its replay after the
         // history was loaded.
@@ -10840,8 +10857,21 @@ class _SessionController {
     _loadLostConnection = false;
     _loadMissedOutput = false;
     try {
-      return await _runHistoryLoad(sessionId, workspace, cancelled);
+      final result = await _runHistoryLoad(sessionId, workspace, cancelled);
+      if (!_loadMissedOutput) _lossyHistoryLoads = 0;
+      return result;
     } finally {
+      if (_loadMissedOutput) {
+        _lossyHistoryLoads++;
+        _diagnostics.info(
+          'acp.session',
+          'history_load_lossy',
+          fields: {
+            'count': _lossyHistoryLoads,
+            'willRetry': _lossyHistoryLoads < _maxLossyHistoryLoads,
+          },
+        );
+      }
       _historyLoadDone = null;
       done.complete();
     }
@@ -16630,7 +16660,7 @@ class _SessionController {
     _detachedTurnInFlight = true;
     _detachedTurnObservedIdle = false;
     _detachedTurnRefreshesSetup =
-        refreshSetup || (_historyGap && !_historyGapTried);
+        refreshSetup || (_historyGapFillable && !_historyGapTried);
     final generation = _detachedTurnMonitorGeneration;
     if (checkNow) {
       unawaited(_pollDetachedTurnStatus(generation));
@@ -16642,7 +16672,7 @@ class _SessionController {
   /// Whether this copy of the conversation has a gap that a load can still
   /// fill, and none is running. Session setup loads the history itself.
   bool get _historyGapOpen =>
-      _historyGap &&
+      _historyGapFillable &&
       !_historyGapTried &&
       _historyLoadDone == null &&
       !_disposed &&
