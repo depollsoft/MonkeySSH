@@ -11613,6 +11613,309 @@ void registerDomainServicesAcpSessionManagerTests() {
       );
     });
 
+    group('conversation across a lost connection', () {
+      void say(
+        _FakeAcpServer server,
+        String sessionId,
+        String id,
+        String text,
+      ) => server.pushUpdate(sessionId, {
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': id,
+        'content': {'type': 'text', 'text': text},
+      });
+
+      Future<AcpSessionLaunchResult> reattach(AcpSessionKey key) =>
+          manager.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          );
+
+      Future<void> drop(AcpSessionKey key) =>
+          manager.detachSession(key, reason: AcpDetachReason.connectionLost);
+
+      void reportOverflow(AcpSessionKey key) => connector
+          .errorsFor(key.bridgeId)
+          .add(
+            const MonkeyMuxAcpBridgeException(
+              MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+              'overflow',
+            ),
+          );
+
+      List<String> transcript(AcpSessionKey key) => [
+        for (final entry
+            in manager.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries
+                .whereType<AcpMessageEntry>())
+          entry.content.whereType<AcpTextContent>().map((b) => b.text).join(),
+      ];
+
+      // Answers each connection in turn; the last one serves the rest.
+      void serve(List<_FakeAcpServer> servers) {
+        var next = 0;
+        connector = _FakeConnector(
+          serverFactory: (_, _) =>
+              servers[next < servers.length ? next++ : servers.length - 1],
+        );
+        manager = buildManagerWith(connector);
+      }
+
+      test('keeps output still queued when the connection dropped', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        void push(int from, int to) {
+          for (var index = from; index < to; index++) {
+            say(server, key.acpSessionId, 'burst', '$index ');
+          }
+          connector.lastDeliveredSequences[key.bridgeId] = to;
+        }
+
+        // The first burst starts the pump, which yields partway. The second
+        // arrives behind it, as output held back while iOS slept does.
+        push(0, 200);
+        await Future<void>.delayed(Duration.zero);
+        push(200, 400);
+
+        await drop(key);
+        expect(await reattach(key), isA<AcpSessionLaunchStarted>());
+
+        // The bridge sends nothing up to this again.
+        expect(connector.connectionAcknowledgements[key.bridgeId], [0, 400]);
+        expect(transcript(key), [
+          List.generate(400, (index) => '$index ').join(),
+        ]);
+      });
+
+      test('asks again for output read after it stopped listening', () async {
+        final key = await startCopilot();
+        final server = connector.servers[key.bridgeId]!;
+        for (var index = 0; index < 1000; index++) {
+          say(server, key.acpSessionId, 'burst', '$index ');
+        }
+        connector.lastDeliveredSequences[key.bridgeId] = 1000;
+        final detaching = drop(key);
+        for (
+          var turn = 0;
+          turn < 50 &&
+              manager.state.byKeyValue(key.value)!.status !=
+                  AcpConnectionStatus.detached;
+          turn++
+        ) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        // The queue still drains, and the transport goes on reading what it
+        // had buffered.
+        expect(server.closed, isFalse);
+        connector.lastDeliveredSequences[key.bridgeId] = 1025;
+        await detaching;
+
+        expect(await reattach(key), isA<AcpSessionLaunchStarted>());
+        expect(connector.connectionAcknowledgements[key.bridgeId], [0, 1000]);
+      });
+
+      test('loads the history the bridge no longer had', () async {
+        serve([
+          _FakeAcpServer(),
+          _FakeAcpServer(replayTextOnLoad: 'the whole conversation'),
+        ]);
+        final key = await startCopilot();
+        say(connector.servers[key.bridgeId]!, key.acpSessionId, 'a', 'early');
+        connector.lastDeliveredSequences[key.bridgeId] = 1;
+        await _pump();
+        await drop(key);
+        await reattach(key);
+        final server = connector.servers[key.bridgeId]!;
+        expect(server.loadRequests, isEmpty);
+
+        reportOverflow(key);
+        await _waitUntil(
+          () => transcript(key).contains('the whole conversation'),
+        );
+
+        expect(server.loadRequests, [(key.acpSessionId, '/repo')]);
+        expect(transcript(key), ['the whole conversation']);
+        await _pump();
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.warning, isNull);
+        expect(state.status, AcpConnectionStatus.ready);
+        expect(state.promptStatus, AcpPromptStatus.idle);
+      });
+
+      test('waits for a running turn before it loads that history', () async {
+        serve([
+          _FakeAcpServer(),
+          _FakeAcpServer(replayTextOnLoad: 'the whole conversation'),
+        ]);
+        final key = await startCopilot();
+        await drop(key);
+        connector.bridgeStatusInFlightTurnCount = 1;
+        await reattach(key);
+        final server = connector.servers[key.bridgeId]!;
+        reportOverflow(key);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(server.loadRequests, isEmpty);
+
+        connector.bridgeStatusInFlightTurnCount = 0;
+        await _waitUntil(
+          () => transcript(key).contains('the whole conversation'),
+        );
+        expect(server.loadRequests, hasLength(1));
+      });
+
+      test('a gap found during a prompt waits for its turn to end', () async {
+        serve([
+          _FakeAcpServer(),
+          _FakeAcpServer(replayTextOnLoad: 'the whole conversation')
+            ..holdPrompts = true,
+        ]);
+        final key = await startCopilot();
+        await drop(key);
+        await reattach(key);
+        final server = connector.servers[key.bridgeId]!;
+        final sent = manager.prompt(key, const [AcpTextContent('go on')]);
+        await _waitUntil(() => server.heldPromptCount == 1);
+        reportOverflow(key);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(server.loadRequests, isEmpty);
+        expect(
+          manager.state.byKeyValue(key.value)!.promptStatus,
+          AcpPromptStatus.streaming,
+        );
+
+        server.completeNextPrompt();
+        expect((await sent).stopReason, AcpStopReason.endTurn);
+        await _waitUntil(
+          () => transcript(key).contains('the whole conversation'),
+        );
+        expect(server.loadRequests, hasLength(1));
+        await _waitUntil(
+          () =>
+              manager.state.byKeyValue(key.value)!.promptStatus ==
+              AcpPromptStatus.idle,
+        );
+        final next = manager.prompt(key, const [AcpTextContent('more')]);
+        await _waitUntil(() => server.heldPromptCount == 1);
+        server.completeNextPrompt();
+        expect((await next).stopReason, AcpStopReason.endTurn);
+      });
+
+      test('an agent that refuses the load keeps the session usable', () async {
+        serve([
+          _FakeAcpServer(),
+          _FakeAcpServer(loadErrorMessage: 'no such session'),
+        ]);
+        final key = await startCopilot();
+        say(connector.servers[key.bridgeId]!, key.acpSessionId, 'a', 'early');
+        await _pump();
+        await drop(key);
+        await reattach(key);
+        final server = connector.servers[key.bridgeId]!;
+        reportOverflow(key);
+        await _waitUntil(() => server.resumedIds.length > 1);
+        await _pump();
+
+        expect(server.loadRequests, hasLength(1));
+        expect(transcript(key), ['early']);
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.warning?.kind, AcpSessionErrorKind.replayOverflow);
+        expect(state.status, AcpConnectionStatus.ready);
+        expect(state.error, isNull);
+      });
+
+      test('an agent that cannot load history is left alone', () async {
+        serve([
+          _FakeAcpServer(supportsLoad: false),
+          _FakeAcpServer(supportsLoad: false),
+        ]);
+        final key = await startCopilot();
+        await drop(key);
+        await reattach(key);
+        final server = connector.servers[key.bridgeId]!;
+        final resumes = server.resumedIds.length;
+        reportOverflow(key);
+        await manager.prompt(key, const [AcpTextContent('go on')]);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+
+        expect(server.loadRequests, isEmpty);
+        expect(server.resumedIds, hasLength(resumes));
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.warning?.kind, AcpSessionErrorKind.replayOverflow);
+        expect(state.promptStatus, AcpPromptStatus.idle);
+      });
+
+      test('loads again when the connection dropped during a load', () async {
+        final gate = Completer<void>();
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+        });
+        serve([
+          _FakeAcpServer(),
+          _FakeAcpServer(
+            replayTextOnLoad: 'cut short',
+            loadResponseGate: gate.future,
+          ),
+          _FakeAcpServer(replayTextOnLoad: 'the whole conversation'),
+        ]);
+        final key = await startCopilot();
+        say(connector.servers[key.bridgeId]!, key.acpSessionId, 'a', 'early');
+        await _pump();
+        await drop(key);
+        await reattach(key);
+        final interrupted = connector.servers[key.bridgeId]!;
+        reportOverflow(key);
+        await _waitUntil(() => interrupted.loadRequests.isNotEmpty);
+        connector.lastDeliveredSequences[key.bridgeId] = 7;
+        await drop(key);
+        await _waitUntil(() => interrupted.closed);
+        await _pump();
+        expect(transcript(key), ['early']);
+
+        await reattach(key);
+        final server = connector.servers[key.bridgeId]!;
+        expect(server, isNot(same(interrupted)));
+        expect(server.loadRequests, hasLength(1));
+        expect(transcript(key), ['the whole conversation']);
+      });
+
+      test('loads what a shared connection delivered meanwhile', () async {
+        isPro = true;
+        serve([_FakeAcpServer(replayTextOnLoad: 'the whole conversation')]);
+        final key = await startCopilot();
+        final fork = await manager.forkSession(key);
+        expect(fork, isA<AcpSessionLaunchStarted>());
+        final server = connector.servers[key.bridgeId]!;
+        connector.lastDeliveredSequences[key.bridgeId] = 5;
+        await manager.detachSession(key);
+        // The fork keeps the connection, so this is not sent again.
+        say(server, key.acpSessionId, 'missed', 'missed');
+        connector.lastDeliveredSequences[key.bridgeId] = 6;
+        final loads = server.loadRequests.length;
+
+        await reattach(key);
+        expect(connector.connectionAcknowledgements[key.bridgeId], [0]);
+        expect(server.loadRequests, hasLength(loads + 1));
+        expect(transcript(key), ['the whole conversation']);
+      });
+
+      test('a reattach that missed nothing does not load', () async {
+        final key = await startCopilot();
+        say(connector.servers[key.bridgeId]!, key.acpSessionId, 'a', 'early');
+        connector.lastDeliveredSequences[key.bridgeId] = 1;
+        await _pump();
+        await drop(key);
+        await reattach(key);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(connector.servers[key.bridgeId]!.loadRequests, isEmpty);
+        expect(transcript(key), ['early']);
+      });
+    });
+
     group('attachment lease', () {
       test(
         'window close releases local sessions without a duplicate stop',

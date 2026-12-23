@@ -7890,6 +7890,11 @@ class _SessionController {
   // A new controller has no local prompts, even after a complete bridge replay:
   // providers can omit prompt echoes and return only setup from session/resume.
   bool _needsInitialHistory = false;
+
+  /// Whether output is missing from this copy of the conversation that the
+  /// bridge will not send again: it no longer had it, or a history load that
+  /// took it in ended early. Loading the conversation brings it back.
+  bool _historyGap = false;
   final Duration _detachedTurnPollInterval;
   AcpCopilotEventBridge? _copilotBridge;
   _TurnModelChange? _currentModelChange;
@@ -9205,7 +9210,11 @@ class _SessionController {
   /// which arrived during it, still has a turn in flight.
   Future<void> _followCrossedRemotePrompt() async {
     // Another of this client's turns may have started; it ends here too.
-    if (!_remotePromptCrossedOwnTurn || _promptActive) return;
+    if (_promptActive) return;
+    if (!_remotePromptCrossedOwnTurn) {
+      _fillHistoryGap();
+      return;
+    }
     _remotePromptCrossedOwnTurn = false;
     final crossedMessageId = _crossedRemotePromptMessageId;
     _crossedRemotePromptMessageId = null;
@@ -9242,6 +9251,7 @@ class _SessionController {
           ),
         );
       }
+      _fillHistoryGap();
       unawaited(_drainPromptQueue());
       return;
     }
@@ -9338,10 +9348,6 @@ class _SessionController {
   Future<bool> _releaseLease({bool permanent = false}) async {
     if (!_holdsAttachment) return false;
     _resetHandoffAttachmentState();
-    final deliveredSequence = attachment.lastDeliveredSequence;
-    if (deliveredSequence > _lastAcknowledgedBridgeSequence) {
-      _lastAcknowledgedBridgeSequence = deliveredSequence;
-    }
     _attachmentLease = null;
     return _manager._releaseAttachment(
       attachment,
@@ -10410,18 +10416,36 @@ class _SessionController {
       // A newly opened view needs the provider's stored conversation. A live
       // bridge replays provider output, which can omit user prompts, and a
       // successful session/resume can return just the current setup.
-      if ((_needsInitialHistory ||
-              _freshBridge ||
-              attachment.skippedHistoricalReplay) &&
-          caps.loadSession) {
+      final needsHistory =
+          _needsInitialHistory ||
+          _freshBridge ||
+          attachment.skippedHistoricalReplay;
+      if ((needsHistory || _historyGap) && caps.loadSession) {
+        final fillsGap = _historyGap;
         final historyLoad = Stopwatch()..start();
-        final result = await _loadExistingSession(
-          existingSessionId,
-          workspace,
-          cancelled,
-        );
+        AcpSessionSetupResult? result;
+        try {
+          result = await _loadExistingSession(
+            existingSessionId,
+            workspace,
+            cancelled,
+          );
+        } on AcpRemoteException catch (error) {
+          // The conversation is already on screen, only with a gap. An agent
+          // that refuses to load it again must not cost the user the session,
+          // and is not asked again after every turn.
+          if (needsHistory) rethrow;
+          _historyGap = false;
+          if (!caps.session.resume) rethrow;
+          _diagnostics.info(
+            'acp.session',
+            'history_gap_load_refused',
+            fields: {'errorCode': error.code},
+          );
+        }
         _checkSetupAuthorization(cancelled);
         _needsInitialHistory = false;
+        _historyGap = false;
         if (result != null) {
           if (result.meta['sessionLoadReady'] != 'replay_idle') {
             _loadedHistoryCleanly = true;
@@ -10435,6 +10459,7 @@ class _SessionController {
               'durationMs': historyLoad.elapsedMilliseconds,
               'freshBridge': _freshBridge,
               'skippedBridgeReplay': attachment.skippedHistoricalReplay,
+              'filledGap': fillsGap,
             },
           );
         } else {
@@ -10834,6 +10859,12 @@ class _SessionController {
       // handoff. Always release their buffers, but leave the prior transcript
       // intact when the handoff no longer owns this load.
       final revoked = cancelled?.call() == true;
+      if ((!loaded || historyLost || revoked) &&
+          (historyLost || hasHistory || (revoked && replayedTail.isNotEmpty))) {
+        // Output that arrived during the load goes with it, and counts as
+        // delivered.
+        _historyGap = true;
+      }
       if (!revoked && (!loaded || historyLost || !hasHistory)) {
         // The load did not bring the conversation: keep what the bridge
         // replayed.
@@ -10888,6 +10919,7 @@ class _SessionController {
           _state = _state.copyWith(clearHandoffContextResetAfterOrder: true);
         }
         _remoteToLocalUserMessageIds.clear();
+        if (hasHistory) _clearReplayOverflowWarning();
         _timelineBuilder = replayed
           ..retainPendingToolCalls({
             for (final request in _pendingPermissionRequests)
@@ -10924,6 +10956,13 @@ class _SessionController {
 
   void _clearHistoryUnavailableWarning() {
     if (_state.warning?.kind == AcpSessionErrorKind.historyUnavailable) {
+      _update((state) => state.copyWith(clearWarning: true));
+    }
+  }
+
+  /// The loaded conversation holds what the bridge no longer had.
+  void _clearReplayOverflowWarning() {
+    if (_state.warning?.kind == AcpSessionErrorKind.replayOverflow) {
       _update((state) => state.copyWith(clearWarning: true));
     }
   }
@@ -15950,6 +15989,11 @@ class _SessionController {
     final _BridgeAttachment target;
     if (existing != null && !existing.isTerminated) {
       target = existing;
+      // Another session here kept or reopened this connection. What it
+      // delivered while this one was detached does not come again.
+      if (existing.lastDeliveredSequence != _lastAcknowledgedBridgeSequence) {
+        _historyGap = true;
+      }
     } else {
       if (existing != null) {
         _manager._attachments.remove(bridgeKey.value);
@@ -16134,6 +16178,9 @@ class _SessionController {
       );
     } finally {
       _setupStatus = null;
+      // The handshake can end after the setup that ran alongside it, and
+      // report only then that the bridge no longer had everything.
+      _fillHistoryGap();
     }
   }
 
@@ -16144,9 +16191,32 @@ class _SessionController {
     _stopDetachedTurnMonitor();
     _detachedTurnInFlight = true;
     _detachedTurnObservedIdle = false;
-    _detachedTurnRefreshesSetup = refreshSetup;
+    _detachedTurnRefreshesSetup = refreshSetup || _historyGap;
     final generation = _detachedTurnMonitorGeneration;
     _scheduleDetachedTurnStatusPoll(generation);
+  }
+
+  /// Loads the conversation again when this copy of it has a gap.
+  ///
+  /// The monitor does it once no turn runs, and holds queued prompts until
+  /// then. Session setup loads the history itself. While this client's own
+  /// prompt runs nothing starts, for that turn could not end under the
+  /// monitor; its end calls this again.
+  void _fillHistoryGap() {
+    if (!_historyGap ||
+        _disposed ||
+        _promptActive ||
+        _setupStatus != null ||
+        !_holdsAttachment ||
+        !_state.attached ||
+        attachment.initialization?.agentCapabilities.loadSession != true) {
+      return;
+    }
+    if (_detachedTurnInFlight) {
+      _detachedTurnRefreshesSetup = true;
+    } else {
+      _startDetachedTurnMonitor();
+    }
   }
 
   void _scheduleDetachedTurnStatusPoll(int generation) {
@@ -16535,6 +16605,8 @@ class _SessionController {
         'replay_overflow',
         fields: {'attached': _state.attached},
       );
+      _historyGap = true;
+      _fillHistoryGap();
       return;
     }
     final kind = switch (error.kind) {
@@ -16648,6 +16720,16 @@ class _SessionController {
     _failPendingV2Turn(const AcpConnectionClosedException());
     _liveRootExecutionState = null;
     _appliedRootExecutionState = null;
+    // Updates reach the queue as the transport counts them delivered, so at
+    // this moment the queue holds all it counted and nothing else. Later the
+    // two part: the transport still reads what it has buffered, which nobody
+    // here takes in any more. The bridge sends that again after a reattach.
+    if (_updatesSub != null && _holdsAttachment) {
+      _lastAcknowledgedBridgeSequence = max(
+        _lastAcknowledgedBridgeSequence,
+        attachment.lastDeliveredSequence,
+      );
+    }
     await _updatesSub?.cancel();
     await _extensionNotificationsSub?.cancel();
     await _mcpUiToolEventsSub?.cancel();
@@ -16667,11 +16749,15 @@ class _SessionController {
     _backgroundWorkChangesSub = null;
     await _sessionSetupsSub?.cancel();
     _sessionSetupsSub = null;
-    final updatePump = _sessionUpdatePumpFuture;
-    if (updatePump != null) await updatePump;
+    // One pump applies only what was queued when it started. The bridge does
+    // not send the rest again.
+    while (_sessionUpdatePumpFuture != null) {
+      await _sessionUpdatePumpFuture;
+    }
     _pendingSessionUpdates.clear();
     _pendingBridgeSessionSetups.clear();
     _sessionUpdatesApplied = _sessionUpdatesEnqueued;
+    _appliedRootExecutionState = null;
     await _capabilityRequestsSub?.cancel();
     await _transportSub?.cancel();
     await _transportErrorSub?.cancel();
