@@ -19,7 +19,7 @@ Reviewers can explore the main app without an account, SSH server, or external a
 
 The offline demo uses an in-app local transport. It includes hosts, keys, snippets, SFTP files, port-forward rules, host themes, and local MonkeyMux windows. Reviewers can switch windows and create windows for Copilot CLI, Claude Code, OpenCode, Codex, Antigravity, SFTP, and shell workflows.
 
-Native agent windows normally connect through SSH and MonkeyMux to a supported coding agent installed and authenticated on the user's own server. The offline review demo does not contact those third-party agent services, so its panes use fixed sample content. The store screenshots and App Preview were captured separately from a live local SSH and MonkeyMux workspace with live Copilot CLI and Claude Code panes. Native-chat conversations use authenticated Copilot.
+Native agent windows normally connect through SSH and MonkeyMux to a supported coding agent installed and authenticated on the user's own server. The offline review demo does not contact those third-party agent services, so its panes use fixed sample content. The store screenshots and App Preview were captured separately in the real app, connected to a live local SSH and MonkeyMux workspace where Claude Code, Codex, Copilot CLI and OpenCode were working on a sample web shop. The headlines, notes and device frame around the screenshots were added afterwards.
 
 Agent Management (Pro) is opened from the terminal menu on a connected host. It runs npm, pipx, Homebrew, or the agent's own update command on the user's server over SSH to install, repair, or update coding agents. The offline demo does not install or update anything.
 

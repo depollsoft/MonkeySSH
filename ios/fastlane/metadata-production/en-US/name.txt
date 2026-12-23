@@ -1,1 +1,1 @@
-MonkeySSH
+MonkeySSH: AI Agent Terminal

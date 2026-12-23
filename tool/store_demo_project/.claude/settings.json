@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": ["Bash(npm test)", "Bash(npm test:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)"],
+    "ask": ["Bash(npm run deploy)", "Bash(npm run deploy:*)"],
+    "deny": ["Bash(cat:*)", "Bash(sed:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(tee:*)", "Bash(echo:*)", "Bash(printf:*)", "Bash(python3:*)", "Bash(perl:*)"]
+  }
+}

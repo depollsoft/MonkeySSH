@@ -12833,9 +12833,14 @@ class _SessionController {
             _manager._onControllerChanged(this);
           }
           yieldCount += 1;
+          // Only the updates applied here wait for one snapshot. A prompt that
+          // finishes during the pause has to show as idle by the time its
+          // caller hears of it.
+          _coalescingSessionUpdateNotifications = false;
           await Future<void>.delayed(
             _backgroundIngest ? _backgroundSessionUpdatePause : Duration.zero,
           );
+          _coalescingSessionUpdateNotifications = true;
         }
       }
       // Apply replay chronologically off-screen for protocol correctness, then

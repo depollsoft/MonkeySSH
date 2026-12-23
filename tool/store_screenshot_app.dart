@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -15,35 +16,32 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/app.dart';
 import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/app/router.dart';
+import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
-import 'package:monkeyssh/domain/models/acp_content.dart';
-import 'package:monkeyssh/domain/models/acp_protocol.dart';
-import 'package:monkeyssh/domain/models/acp_provider.dart';
-import 'package:monkeyssh/domain/models/acp_session_keys.dart';
-import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
-import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_key_prompt_handler_provider.dart';
 import 'package:monkeyssh/domain/services/host_key_verification.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/port_forward_browser_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
-import 'package:monkeyssh/presentation/screens/agent_management_screen.dart';
-import 'package:monkeyssh/presentation/screens/terminal_screen.dart'
-    show storeDemoImagePasteCompleter;
+import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart';
+import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
+import 'package:xterm/xterm.dart' show Terminal, TerminalKey;
 
 const _targetName = String.fromEnvironment('STORE_SCREENSHOT_TARGET');
-const _selectedScene = String.fromEnvironment('STORE_SCREENSHOT_SCENE');
+
+/// Comma-separated scenes to capture.
+const _selectedScenes = String.fromEnvironment('STORE_SCREENSHOT_SCENES');
 const _sshPort = int.fromEnvironment('STORE_SCREENSHOT_SSH_PORT');
 const _sshUsername = String.fromEnvironment('STORE_SCREENSHOT_SSH_USERNAME');
 const _sshPrivateKeyB64 = String.fromEnvironment(
@@ -60,37 +58,33 @@ const _workspacePath = String.fromEnvironment(
   'STORE_SCREENSHOT_WORKSPACE_PATH',
   defaultValue: '/Users/Shared/monkeyssh-release-workspace',
 );
-// A phone's code block shows about 40 characters a line; longer lines run
-// past its edge in the screenshot.
-const _nativeCopilotPrompt =
-    'Review this reconnect plan: keep the remote agent running, retry SSH with '
-    'backoff, then resume the same conversation. Give four short test cases '
-    'and a four-line retry example with lines under 40 characters. Keep the '
-    'reply under 90 words. Do not run tools, read files, or load skills.';
+// Window names scripts/store_demo_workspace.py gives the live workspace. The app
+// shows the title each agent gives its chat, so scenes look those up by name.
+const _fixWindow = 'Fix the bunch discount';
+const _deployWindow = 'Ship the discount fix';
+const _reviewWindow = 'Ask Codex for a review';
+const _vimWindow = 'vim';
+// The key of the bar that phones fold the window list into.
+const _windowBar = 'tmux-handle-bar';
+// The key of the folded tool calls of an answer.
+const _toolCalls = 'acp-tool-group-header';
+// How the key starts of the row that opens the work of another agent.
+const _handedOff = 'subagent-child';
+const _requiredWindows = {_fixWindow, _deployWindow, _reviewWindow, _vimWindow};
+const _previewForwardName = 'Banana Stand';
+// The dev server's port on the capture host.
+const _previewPort = int.fromEnvironment('STORE_SCREENSHOT_PREVIEW_PORT');
 const _themeMode = String.fromEnvironment(
   'STORE_SCREENSHOT_THEME_MODE',
   defaultValue: 'dark',
 );
-const _terminalThemeLightId = 'clean-white';
-const _terminalThemeDarkId = 'velvet';
 const _postReadyCaptureDelay = Duration(
   milliseconds: int.fromEnvironment(
     'STORE_SCREENSHOT_SCENE_HOLD_MS',
-    defaultValue: 6000,
+    defaultValue: 3000,
   ),
 );
 const _videoDemoMode = bool.fromEnvironment('STORE_SCREENSHOT_VIDEO_DEMO');
-const _lightDemoImageMode = bool.fromEnvironment(
-  'STORE_SCREENSHOT_LIGHT_DEMO_IMAGE',
-);
-const _lightDemoImageOutput = String.fromEnvironment(
-  'STORE_SCREENSHOT_LIGHT_DEMO_OUTPUT',
-);
-// Video-only prompts, always passed by scripts/generate_store_demo_videos.py.
-const _copilotPrompt = String.fromEnvironment(
-  'STORE_SCREENSHOT_COPILOT_PROMPT',
-);
-const _claudePrompt = String.fromEnvironment('STORE_SCREENSHOT_CLAUDE_PROMPT');
 const _fallbackOffer = MonetizationOffer(
   id: 'fallback',
   productId: 'store-screenshot-fallback',
@@ -122,33 +116,16 @@ class _NoOpLocalNotificationService extends LocalNotificationService {
   }) async {}
 }
 
-class _ScreenshotTarget {
-  const _ScreenshotTarget({required this.platform, required this.pathsByScene});
-
-  final TargetPlatform platform;
-  final List<List<String>> pathsByScene;
-}
-
-// Must match scripts/store_media.py. Readiness checks names, not a count that
-// could be satisfied by duplicate, unrelated, or native chat windows.
-const _requiredStoreAgentWindows = <String>{
-  'copilot',
-  'claude',
-  'codex',
-  'opencode',
-  'antigravity',
-  'pi',
-};
-
+// Product page order. Must match store/scenes.json.
 const _sceneNames = <String>[
-  'terminal_copilot',
-  'hosts',
-  'snippets',
-  'monkeymux_windows',
-  'sftp',
-  'terminal_claude',
-  'native_copilot',
-  'agent_management',
+  'chat',
+  'approval',
+  'handoff',
+  'windows',
+  'home',
+  'preview',
+  'terminal',
+  'trust',
 ];
 
 /// How the iPhone Duo is held for a capture, and the window it gives the app.
@@ -171,85 +148,32 @@ enum _DuoPose {
   final Axis? foldAxis;
 }
 
-class _DuoScene {
-  const _DuoScene(this.name, this.pose);
+// Must match store/scenes.json.
+const _duoPoseByScene = <String, _DuoPose>{
+  'chat': _DuoPose.open,
+  'approval': _DuoPose.closed,
+  'handoff': _DuoPose.open,
+  'windows': _DuoPose.book,
+  'home': _DuoPose.book,
+  'preview': _DuoPose.closed,
+  'terminal': _DuoPose.propped,
+  'trust': _DuoPose.closed,
+};
 
-  final String name;
-  final _DuoPose pose;
-}
-
-// Product page order. Must match DUO_SCREENSHOTS in
-// scripts/validate_store_screenshots.py.
-const _duoScenes = <_DuoScene>[
-  _DuoScene('duo_book_terminal', _DuoPose.book),
-  _DuoScene('duo_closed_terminal', _DuoPose.closed),
-  _DuoScene('duo_propped_terminal', _DuoPose.propped),
-  _DuoScene('duo_book_home', _DuoPose.book),
-  _DuoScene('duo_open_native', _DuoPose.open),
-  _DuoScene('duo_closed_windows', _DuoPose.closed),
-  _DuoScene('duo_closed_hosts', _DuoPose.closed),
-  _DuoScene('duo_closed_agent_management', _DuoPose.closed),
-];
-
-final _targets = <String, _ScreenshotTarget>{
-  'ios_phone': _ScreenshotTarget(
-    platform: TargetPlatform.iOS,
-    pathsByScene: [
-      for (var index = 1; index <= _sceneNames.length; index += 1)
-        ['ios/fastlane/screenshots/en-US/${index.toString().padLeft(2, '0')}_iphone_6_9.png'],
-    ],
-  ),
-  'ios_ipad': _ScreenshotTarget(
-    platform: TargetPlatform.iOS,
-    pathsByScene: [
-      for (var index = 1; index <= _sceneNames.length; index += 1)
-        ['ios/fastlane/screenshots/en-US/${index.toString().padLeft(2, '0')}_ipad_13.png'],
-    ],
-  ),
-  'ios_duo': _ScreenshotTarget(
-    platform: TargetPlatform.iOS,
-    pathsByScene: [
-      for (var index = 1; index <= _duoScenes.length; index += 1)
-        ['ios/fastlane/screenshots/en-US/${index.toString().padLeft(2, '0')}_iphone_duo.png'],
-    ],
-  ),
-  'android_phone': _ScreenshotTarget(
-    platform: TargetPlatform.android,
-    pathsByScene: [
-      for (var index = 1; index <= _sceneNames.length; index += 1)
-        [
-          'android/fastlane/metadata-production/android/en-US/images/phoneScreenshots/$index.png',
-          'android/fastlane/metadata-private/android/en-US/images/phoneScreenshots/$index.png',
-        ],
-    ],
-  ),
-  'android_7_tablet': _ScreenshotTarget(
-    platform: TargetPlatform.android,
-    pathsByScene: [
-      for (var index = 1; index <= _sceneNames.length; index += 1)
-        [
-          'android/fastlane/metadata-production/android/en-US/images/sevenInchScreenshots/$index.png',
-          'android/fastlane/metadata-private/android/en-US/images/sevenInchScreenshots/$index.png',
-        ],
-    ],
-  ),
-  'android_10_tablet': _ScreenshotTarget(
-    platform: TargetPlatform.android,
-    pathsByScene: [
-      for (var index = 1; index <= _sceneNames.length; index += 1)
-        [
-          'android/fastlane/metadata-production/android/en-US/images/tenInchScreenshots/$index.png',
-          'android/fastlane/metadata-private/android/en-US/images/tenInchScreenshots/$index.png',
-        ],
-    ],
-  ),
+const _targets = <String, TargetPlatform>{
+  'ios_phone': TargetPlatform.iOS,
+  'ios_ipad': TargetPlatform.iOS,
+  'ios_duo': TargetPlatform.iOS,
+  'android_phone': TargetPlatform.android,
+  'android_7_tablet': TargetPlatform.android,
+  'android_10_tablet': TargetPlatform.android,
 };
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  final target = _targets[_targetName];
-  if (target == null) {
+  final targetPlatform = _targets[_targetName];
+  if (targetPlatform == null) {
     stderr.writeln(
       'Unknown STORE_SCREENSHOT_TARGET "$_targetName". '
       'Expected one of: ${_targets.keys.join(', ')}',
@@ -280,14 +204,14 @@ Future<void> main() async {
   registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   registerFallbackValue(_fallbackOffer);
 
-  debugDefaultTargetPlatformOverride = target.platform;
+  debugDefaultTargetPlatformOverride = targetPlatform;
 
   final database = AppDatabase.forTesting(NativeDatabase.memory());
   final secrets = SecretEncryptionService.forTesting();
   final terminalHostId = await _seedDatabase(
     database,
     secrets,
-    target,
+    targetPlatform,
     muxSessionName,
   );
   final monetizationService = _createMonetizationService();
@@ -311,10 +235,7 @@ Future<void> main() async {
         ),
         sharedClipboardProvider.overrideWith((ref) async => false),
       ],
-      child: _StoreScreenshotFlow(
-        target: target,
-        terminalHostId: terminalHostId,
-      ),
+      child: _StoreScreenshotFlow(terminalHostId: terminalHostId),
     ),
   );
 }
@@ -355,14 +276,14 @@ MonetizationService _createMonetizationService() {
 Future<int> _seedDatabase(
   AppDatabase database,
   SecretEncryptionService secrets,
-  _ScreenshotTarget target,
+  TargetPlatform platform,
   String muxSessionName,
 ) async {
   final keyRepository = KeyRepository(database, secrets);
   final hostRepository = HostRepository(database, secrets);
   final privateKey = utf8.decode(base64Decode(_sshPrivateKeyB64));
   final publicKey = _placeholderPublicKeyFromPrivateKey(privateKey);
-  final hostname = target.platform == TargetPlatform.android
+  final hostname = platform == TargetPlatform.android
       ? '10.0.2.2'
       : '127.0.0.1';
 
@@ -380,265 +301,85 @@ Future<int> _seedDatabase(
 
   final keyId = await keyRepository.insert(
     SshKeysCompanion.insert(
-      name: 'Release workspace key',
+      name: 'Phone key',
       keyType: 'ed25519',
       publicKey: publicKey,
       privateKey: privateKey,
-      fingerprint: const Value('SHA256:release-workspace-key'),
-    ),
-  );
-  await keyRepository.insert(
-    SshKeysCompanion.insert(
-      name: 'Production deploy key',
-      keyType: 'ed25519',
-      publicKey: publicKey,
-      privateKey: privateKey,
-      fingerprint: const Value('SHA256:production-deploy'),
-    ),
-  );
-  await keyRepository.insert(
-    SshKeysCompanion.insert(
-      name: 'Build runner key',
-      keyType: 'rsa',
-      publicKey: publicKey,
-      privateKey: privateKey,
-      fingerprint: const Value('SHA256:build-runner'),
-    ),
-  );
-  await keyRepository.insert(
-    SshKeysCompanion.insert(
-      name: 'Emergency access key',
-      keyType: 'ecdsa',
-      publicKey: publicKey,
-      privateKey: privateKey,
-      fingerprint: const Value('SHA256:emergency-access'),
+      fingerprint: const Value('SHA256:phone-key'),
     ),
   );
 
-  final groupId = await database
-      .into(database.groups)
-      .insert(
-        GroupsCompanion.insert(
-          name: 'Agent Workspaces',
-          color: const Value('#00C9FF'),
-          icon: const Value('terminal'),
-        ),
-      );
+  // Only the first key logs in anywhere.
+  for (final (name, type, fingerprint) in const [
+    ('Staging deploys', 'ed25519', 'SHA256:staging-deploys'),
+    ('Raspberry Pi', 'ed25519', 'SHA256:raspberry-pi'),
+    ('That one old server', 'rsa', 'SHA256:old-server'),
+  ]) {
+    await keyRepository.insert(
+      SshKeysCompanion.insert(
+        name: name,
+        keyType: type,
+        publicKey: publicKey,
+        privateKey: privateKey,
+        fingerprint: Value(fingerprint),
+      ),
+    );
+  }
 
   final terminalHostId = await hostRepository.insert(
     HostsCompanion.insert(
-      label: 'Agent MonkeyMux',
+      label: 'Mac Studio',
       hostname: hostname,
       port: const Value(_sshPort),
       username: _sshUsername,
       keyId: Value(keyId),
-      groupId: Value(groupId),
       isFavorite: const Value(true),
-      color: const Value('#00C9FF'),
-      tags: const Value('agent,monkeymux,release'),
-      notes: const Value('Local release-demo workspace for store captures.'),
-      terminalThemeLightId: const Value(_terminalThemeLightId),
-      terminalThemeDarkId: const Value(_terminalThemeDarkId),
-      terminalFontFamily: const Value('monospace'),
       tmuxSessionName: Value(muxSessionName),
       tmuxWorkingDirectory: const Value(_workspacePath),
       remoteMuxBackend: Value(RemoteMuxBackend.monkeyMux.storageValue),
+      // The capture scripts open chats through the workspace's MCP tools
+      // between devices, and connecting applies this setting to the host.
+      agentOrchestrator: const Value(true),
+      agentHandoff: const Value(true),
       sortOrder: const Value(0),
     ),
   );
-
-  await hostRepository.insert(
-    HostsCompanion.insert(
-      label: 'Production bastion',
-      hostname: 'bastion.internal',
-      username: 'ops',
-      keyId: Value(keyId),
-      isFavorite: const Value(true),
-      color: const Value('#34C759'),
-      tags: const Value('prod,jump'),
-      sortOrder: const Value(1),
-    ),
-  );
-
-  await hostRepository.insert(
-    HostsCompanion.insert(
-      label: 'Build runner',
-      hostname: 'runner.internal',
-      username: 'ci',
-      keyId: Value(keyId),
-      color: const Value('#FF9500'),
-      tags: const Value('ci,logs'),
-      sortOrder: const Value(2),
-    ),
-  );
-
-  // Keep the first three hosts in the image shared with Copilot. Show a
-  // fuller project list in the dedicated Hosts and Duo workspace captures.
-  if (!_lightDemoImageMode) {
-    const projects = [
-      ('API staging', 'api', 'deploy'),
-      ('Docs preview', 'docs', 'web'),
-      ('Metrics', 'metrics', 'ops'),
-      ('Design system', 'design', 'web'),
-      ('Test database', 'db', 'dev'),
-      ('Log archive', 'logs', 'ops'),
-      ('Personal server', 'home', 'dev'),
-    ];
-    for (final (index, (label, host, user)) in projects.indexed) {
-      await hostRepository.insert(
-        HostsCompanion.insert(
-          label: label,
-          hostname: '$host.internal',
-          username: user,
-          keyId: Value(keyId),
-          sortOrder: Value(3 + index),
-        ),
-      );
-    }
+  const otherHosts = [
+    ('Staging', 'staging.internal', 'deploy'),
+    ('Build server', 'ci.internal', 'ci'),
+    ('Raspberry Pi', 'pi.local', 'pi'),
+    ('Home NAS', 'nas.local', 'admin'),
+    ('Database replica', 'db-2.internal', 'ops'),
+  ];
+  for (final (index, (label, host, user)) in otherHosts.indexed) {
+    await hostRepository.insert(
+      HostsCompanion.insert(
+        label: label,
+        hostname: host,
+        username: user,
+        keyId: Value(keyId),
+        sortOrder: Value(1 + index),
+      ),
+    );
   }
 
   await database
       .into(database.portForwards)
       .insert(
         PortForwardsCompanion.insert(
-          name: 'Preview server',
+          name: _previewForwardName,
           hostId: terminalHostId,
           forwardType: 'local',
           localPort: 5173,
           remoteHost: '127.0.0.1',
-          remotePort: 5173,
+          remotePort: _previewPort,
           autoStart: const Value(false),
         ),
       );
-  await database
-      .into(database.portForwards)
-      .insert(
-        PortForwardsCompanion.insert(
-          name: 'API dashboard',
-          hostId: terminalHostId,
-          forwardType: 'local',
-          localPort: 8080,
-          remoteHost: '127.0.0.1',
-          remotePort: 8080,
-        ),
-      );
-  await database
-      .into(database.portForwards)
-      .insert(
-        PortForwardsCompanion.insert(
-          name: 'Database tunnel',
-          hostId: terminalHostId,
-          forwardType: 'local',
-          localPort: 5432,
-          remoteHost: '127.0.0.1',
-          remotePort: 5432,
-          autoStart: const Value(false),
-        ),
-      );
-  await database
-      .into(database.portForwards)
-      .insert(
-        PortForwardsCompanion.insert(
-          name: 'Metrics dashboard',
-          hostId: terminalHostId,
-          forwardType: 'local',
-          localPort: 9090,
-          remoteHost: '127.0.0.1',
-          remotePort: 9090,
-        ),
-      );
-
-  final snippets = [
-    (
-      name: 'Resume Copilot',
-      command: 'copilot --continue',
-      description: 'Resume a Copilot CLI session in this MonkeyMux workspace.',
-      autoExecute: false,
-      usageCount: 18,
-    ),
-    (
-      name: 'Open Claude Code',
-      command: 'claude --bare --name Claude Code Workspace',
-      description: 'Start Claude Code in a dedicated remote agent window.',
-      autoExecute: false,
-      usageCount: 12,
-    ),
-    (
-      name: 'Attach MonkeyMux workspace',
-      command: 'monkeymux attach $muxSessionName',
-      description: 'Attach to the persistent remote agent workspace.',
-      autoExecute: true,
-      usageCount: 9,
-    ),
-    (
-      name: 'List agent windows',
-      command: 'monkeymux control --json $muxSessionName',
-      description: 'Inspect active Copilot, Claude, Codex, OpenCode, and Antigravity windows.',
-      autoExecute: false,
-      usageCount: 7,
-    ),
-    (
-      name: 'Open Antigravity review',
-      command: 'agy',
-      description: 'Start Antigravity in a new remote agent window.',
-      autoExecute: false,
-      usageCount: 6,
-    ),
-    (
-      name: 'Review project instructions',
-      command: 'cat .agents/monkeymux.md',
-      description: 'Check the instructions shared by agents in this folder.',
-      autoExecute: false,
-      usageCount: 5,
-    ),
-    (
-      name: 'Check working changes',
-      command: 'git diff --stat',
-      description: 'See which files changed during the last task.',
-      autoExecute: false,
-      usageCount: 5,
-    ),
-    (
-      name: 'Follow deploy logs',
-      command: 'tail -f logs/deploy.log',
-      description: 'Stream release logs after reconnecting.',
-      autoExecute: false,
-      usageCount: 5,
-    ),
-    (
-      name: 'Open preview tunnel',
-      command: 'ssh -L 5173:127.0.0.1:5173 preview',
-      description: 'Forward the preview server through SSH.',
-      autoExecute: false,
-      usageCount: 4,
-    ),
-  ];
-  for (final (index, snippet) in snippets.indexed) {
-    await database
-        .into(database.snippets)
-        .insert(
-          SnippetsCompanion.insert(
-            name: snippet.name,
-            command: snippet.command,
-            description: Value(snippet.description),
-            autoExecute: Value(snippet.autoExecute),
-            usageCount: Value(snippet.usageCount),
-            sortOrder: Value(index),
-          ),
-        );
-  }
 
   final settings = SettingsService(database);
   await settings.setString(SettingKeys.themeMode, _themeMode);
   await settings.setInt(SettingKeys.terminalFontSize, 13);
-  await settings.setString(
-    SettingKeys.defaultTerminalThemeLight,
-    _terminalThemeLightId,
-  );
-  await settings.setString(
-    SettingKeys.defaultTerminalThemeDark,
-    _terminalThemeDarkId,
-  );
   await settings.setBool(SettingKeys.terminalPathLinks, value: false);
   // The manager scene probes explicitly; background update timers add noise
   // while this capture flow navigates rapidly between routes.
@@ -657,12 +398,8 @@ String _placeholderPublicKeyFromPrivateKey(String privateKey) {
 }
 
 class _StoreScreenshotFlow extends ConsumerStatefulWidget {
-  const _StoreScreenshotFlow({
-    required this.target,
-    required this.terminalHostId,
-  });
+  const _StoreScreenshotFlow({required this.terminalHostId});
 
-  final _ScreenshotTarget target;
   final int terminalHostId;
 
   @override
@@ -673,8 +410,6 @@ class _StoreScreenshotFlow extends ConsumerStatefulWidget {
 class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   Future<void>? _flow;
   int? _connectionId;
-  Completer<void>? _demoImagePasteCompleter;
-  AcpSessionKey? _nativeCopilotKey;
 
   @override
   void initState() {
@@ -685,35 +420,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   @override
   void dispose() {
     unawaited(_flow?.catchError((_) {}));
-    if (_demoImagePasteCompleter != null &&
-        !_demoImagePasteCompleter!.isCompleted) {
-      _demoImagePasteCompleter!.completeError(
-        StateError('Store demo ended before image paste completed.'),
-      );
-    }
-    if (identical(storeDemoImagePasteCompleter, _demoImagePasteCompleter)) {
-      storeDemoImagePasteCompleter = null;
-    }
     super.dispose();
-  }
-
-  void _armDemoImagePasteWait() {
-    final completer = Completer<void>();
-    _demoImagePasteCompleter = completer;
-    storeDemoImagePasteCompleter = completer;
-  }
-
-  Future<void> _waitForDemoImagePaste() async {
-    final completer = _demoImagePasteCompleter;
-    if (completer == null) {
-      throw StateError('Demo image paste wait was not armed.');
-    }
-    await completer.future.timeout(
-      const Duration(seconds: 30),
-      onTimeout: () => throw TimeoutException(
-        'Timed out waiting for store demo image paste to finish.',
-      ),
-    );
   }
 
   @override
@@ -722,9 +429,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   Future<void> _runFlow() async {
     try {
       await _waitForApp();
-      if (_lightDemoImageMode) {
-        await _runLightDemoImageFlow();
-      } else if (_videoDemoMode) {
+      if (_videoDemoMode) {
         await _runVideoDemoFlow();
       } else if (_targetName == 'ios_duo') {
         await _runDuoScreenshotFlow();
@@ -743,227 +448,350 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     }
   }
 
-  /// Captures one light-mode hosts screenshot used as the Copilot CLI demo image.
-  Future<void> _runLightDemoImageFlow() async {
-    if (_lightDemoImageOutput.isEmpty) {
-      throw StateError('STORE_SCREENSHOT_LIGHT_DEMO_OUTPUT is required.');
-    }
-    // Hosts is a full-app light chrome surface, so it contrasts strongly when
-    // Copilot renders the PNG inside the dark terminal theme.
-    _go('/');
-    await Future<void>.delayed(const Duration(seconds: 3));
-    FocusManager.instance.primaryFocus?.unfocus();
-    await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
-    await Future<void>.delayed(const Duration(milliseconds: 500));
-    final payload = {
-      'scene': 'light_demo_hosts',
-      'index': 1,
-      'paths': [_lightDemoImageOutput],
-    };
-    debugPrintSynchronously('STORE_SCREENSHOT_READY ${jsonEncode(payload)}');
-    await Future<void>.delayed(const Duration(milliseconds: 2200));
-  }
-
   Future<void> _runScreenshotFlow() async {
-    final terminalHostId = widget.terminalHostId;
-    await _connect(terminalHostId);
-    // Warm the MonkeyMux control channel so the window switcher scene renders
-    // the full window list and Claude selection lands, even on slower devices.
+    await _connect(widget.terminalHostId);
     await _ensureMuxReady();
-
-    // A targeted Claude retry needs no native session or unrelated navigation.
-    if (_selectedScene == 'terminal_claude') {
-      await _selectClaudeWindow();
-      _go('/terminal/$terminalHostId?connectionId=$_connectionId');
-      await Future<void>.delayed(const Duration(seconds: 4));
-      await _announceScene(_sceneNames.indexOf(_selectedScene));
-      return;
+    for (final (index, scene) in _sceneNames.indexed) {
+      if (!_selectedScenes.split(',').contains(scene)) continue;
+      await _showScene(scene);
+      await _announce(scene: scene, index: index);
+      await _leaveScene();
     }
-
-    final nativeKey = await _ensureNativeCopilotSession();
-    _clearNativeFocus();
-    await _selectMonkeyMuxWindow('copilot');
-    _go('/terminal/$terminalHostId?connectionId=$_connectionId');
-    // Let the terminal paint the inline image after the first window resize.
-    await Future<void>.delayed(const Duration(seconds: 7));
-    await _announceScene(0);
-
-    _go('/');
-    await Future<void>.delayed(const Duration(seconds: 2));
-    await _announceScene(1);
-
-    _go('/snippets');
-    await Future<void>.delayed(const Duration(seconds: 2));
-    await _announceScene(2);
-
-    _go(
-      '/terminal/$terminalHostId?connectionId=$_connectionId'
-      '&expandTmux=1',
-    );
-    await Future<void>.delayed(const Duration(seconds: 4));
-    // Phone shows the beginning; tablets show the end of the same live list.
-    // Together the store screenshot set exposes every required agent family.
-    await _scrollMuxWindows(
-      toEnd: !{'ios_phone', 'android_phone'}.contains(_targetName),
-    );
-    await _announceScene(3);
-
-    _go(
-      '/sftp/$terminalHostId?connectionId=$_connectionId'
-      '&path=${Uri.encodeComponent(_workspacePath)}',
-    );
-    await Future<void>.delayed(const Duration(seconds: 2));
-    await _announceScene(4);
-
-    await _selectClaudeWindow();
-    _go('/terminal/$terminalHostId?connectionId=$_connectionId');
-    await Future<void>.delayed(const Duration(seconds: 4));
-    await _announceScene(5);
-
-    _focusNativeCopilot(nativeKey);
-    _go('/');
-    await Future<void>.delayed(const Duration(milliseconds: 500));
-    _go('/terminal/$terminalHostId?connectionId=$_connectionId');
-    await Future<void>.delayed(const Duration(seconds: 4));
-    await _announceScene(6);
-
-    await _openAgentManagement();
-    await _announceScene(7);
   }
 
-  /// Pushes Agent Management and waits for its live version probes.
-  Future<void> _openAgentManagement() async {
+  String get _terminalRoute =>
+      '/terminal/${widget.terminalHostId}?connectionId=$_connectionId';
+
+  /// Drives the app to [scene] the way a person would: by opening windows,
+  /// sheets and screens in the running app.
+  Future<void> _showScene(String scene) async {
+    switch (scene) {
+      case 'chat':
+        await _openWindow(_fixWindow);
+        await _expandToolCalls();
+      case 'approval':
+        await _openWindow(_deployWindow);
+      case 'handoff':
+        await _openWindow(_reviewWindow);
+      case 'windows':
+        await _openWindow(_fixWindow);
+        await _expandWindowList();
+      case 'home':
+        await _openWindow(_fixWindow);
+        _go('/');
+        await _waitForText('Continue where you left off');
+      case 'preview':
+        await _openPreview();
+      case 'terminal':
+        await _openWindow(_vimWindow);
+        _go('$_terminalRoute&showKeyboard=1');
+        await _settle(const Duration(seconds: 3));
+      case 'trust':
+        _go('/keys');
+        await _waitForText('Phone key');
+      default:
+        throw StateError('Unknown store scene $scene.');
+    }
+    await _settle(const Duration(seconds: 1));
+  }
+
+  /// Closes sheets, routes and the keyboard so the next scene starts clean.
+  Future<void> _leaveScene() async {
+    final navigator = appNavigatorKey.currentState;
+    navigator?.popUntil((route) => route is PageRoute<void> || route.isFirst);
+    await _hideKeyboard();
+    _go('/');
+    await _settle(const Duration(milliseconds: 800));
+  }
+
+  Future<void> _settle(Duration duration) => Future<void>.delayed(duration);
+
+  /// Shows the MonkeyMux window list. Phones fold it into a bar; wide screens
+  /// keep it beside the terminal.
+  Future<void> _expandWindowList() async {
+    _go(_terminalRoute);
+    await _waitFor('The window list', () => _find(key: _windowBar));
+    await _settle(const Duration(seconds: 1));
+    final title = await _windowTitle(_deployWindow);
+    if (_find(text: title) == null) await _tapAt(_find(key: _windowBar)!);
+    await _waitForText(title);
+    await _settle(const Duration(seconds: 1));
+  }
+
+  /// The title the app shows for a window of the workspace.
+  Future<String> _windowTitle(String name) async {
     final session = ref
         .read(activeSessionsProvider.notifier)
-        .getSession(_connectionId!);
-    if (session == null) {
-      throw StateError('SSH session not available for Agent Management.');
+        .getSession(_connectionId!)!;
+    for (var attempt = 1; ; attempt += 1) {
+      try {
+        final windows = await ref
+            .read(monkeyMuxServiceProvider)
+            .listWindows(session, _muxSessionName);
+        final window = windows.firstWhere((window) => window.name == name);
+        return window.agentSessionDisplayTitle ?? name;
+      } on TimeoutException {
+        // A host that also runs simulators and builds can answer late.
+        if (attempt == 5) rethrow;
+      }
     }
-    final refreshed = Completer<void>();
-    // Use the production screen and live SSH probes, never preview runtimes.
-    // Only inspect versions here; capture must not install or update local CLIs.
+  }
+
+  /// The extra keys belong to the terminal; chats read better without them.
+  Future<void> _showExtraKeys({required bool visible}) => ref
+      .read(showKeyboardToolbarNotifierProvider.notifier)
+      .setVisible(visible: visible);
+
+  /// Opens the named MonkeyMux window by tapping its row.
+  Future<void> _openWindow(String name) async {
+    await _showExtraKeys(visible: name == _vimWindow);
+    await _expandWindowList();
+    final title = await _windowTitle(name);
+    await _scrollTo(title);
+    await _tapText(title);
+    await _settle(const Duration(seconds: 4));
+  }
+
+  /// Opens the folded tool calls of a finished answer, and the first edit in
+  /// them.
+  Future<void> _expandToolCalls() async {
+    await _tapAt(
+      await _waitFor('The tool calls', () => _find(key: _toolCalls)),
+    );
+    await _settle(const Duration(seconds: 1));
+  }
+
+  /// Forwards the project's dev server and opens it in the in-app browser.
+  Future<void> _openPreview() async {
+    final session = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(_connectionId!)!;
+    final database = ref.read(databaseProvider);
+    final forward = await (database.select(
+      database.portForwards,
+    )..where((row) => row.name.equals(_previewForwardName))).getSingle();
+    if (!session.isPortForwardActive(forward.id) &&
+        !await session.startPortForward(forward)) {
+      throw StateError('The dev server forward did not start.');
+    }
+    final tunnel = session.activeTunnels.firstWhere(
+      (tunnel) => tunnel.portForwardId == forward.id,
+    );
     unawaited(
-      Navigator.of(appNavigatorKey.currentContext!).push<void>(
-        MaterialPageRoute<void>(
-          builder: (_) => AgentManagementScreen(
-            session: session,
-            onRuntimesRefreshed: (runtimes) {
-              if (refreshed.isCompleted) return;
-              final installed = runtimes.where(
-                (runtime) => runtime.installedVersion?.isNotEmpty ?? false,
-              );
-              if (installed.length < 2) {
-                refreshed.completeError(
-                  StateError('Agent Management did not detect live versions.'),
-                );
-              } else {
-                refreshed.complete();
-              }
-            },
-          ),
+      GoRouter.of(appNavigatorKey.currentContext!).pushNamed<void>(
+        Routes.portForwardBrowser,
+        extra: PortForwardBrowserLaunch(
+          tabs: [
+            PortForwardBrowserInitialTab(
+              uri: buildPortForwardBrowserUriForBind(
+                localHost: tunnel.browserHost!,
+                localPort: tunnel.browserPort!,
+              ),
+              sourceUri: buildPortForwardBrowserUriForBind(
+                localHost: tunnel.localHost,
+                localPort: tunnel.localPort,
+              ),
+              title: forward.name,
+            ),
+          ],
         ),
       ),
     );
-    await refreshed.future.timeout(const Duration(seconds: 120));
-    await Future<void>.delayed(const Duration(seconds: 2));
-    // Updates move to the top of the list. On short screens they can push
-    // one of the two featured CLIs below the fold.
-    if (_targetName == 'ios_duo' || _targetName == 'android_phone') {
-      final featured = <Element>[];
-      void collectRows(Element element) {
-        if (element.widget.key == const ValueKey('agent-runtime-cli:claude') ||
-            element.widget.key == const ValueKey('agent-runtime-cli:copilot')) {
-          featured.add(element);
-          return;
-        }
-        element.visitChildren(collectRows);
-      }
+    await _settle(const Duration(seconds: 6));
+  }
 
-      WidgetsBinding.instance.rootElement?.visitChildren(collectRows);
-      if (featured.length == 2) {
-        await Scrollable.ensureVisible(featured.first);
-        await Future<void>.delayed(const Duration(seconds: 1));
+  /// Every visible label, keyed widget and tooltip on screen, in logical
+  /// pixels, so the renderer can point at real widgets instead of fixed
+  /// coordinates.
+  Map<String, Object?> _collectMarks() {
+    final view = WidgetsBinding.instance.platformDispatcher.views.first;
+    final size = view.physicalSize / view.devicePixelRatio;
+    final screen = Offset.zero & size;
+    final texts = <List<Object>>[];
+    final keys = <List<Object>>[];
+    List<Object>? locate(Element element, String name) {
+      final box = element.renderObject;
+      if (box is! RenderBox || !box.hasSize || !box.attached) return null;
+      final rect = MatrixUtils.transformRect(
+        box.getTransformTo(null),
+        Offset.zero & box.size,
+      );
+      if (!rect.overlaps(screen) || rect.isEmpty) return null;
+      double round(double value) => (value * 10).roundToDouble() / 10;
+      return [
+        name,
+        round(rect.left),
+        round(rect.top),
+        round(rect.width),
+        round(rect.height),
+      ];
+    }
+
+    void visit(Element element) {
+      final widget = element.widget;
+      final text = switch (widget) {
+        RichText(:final text) => text.toPlainText(includePlaceholders: false),
+        EditableText(:final controller) => controller.text,
+        _ => '',
+      }.trim();
+      if (text.isNotEmpty) {
+        final found = locate(element, text);
+        if (found != null) texts.add(found);
       }
+      final key = switch (widget) {
+        Tooltip(:final message?) => 'tooltip:$message',
+        Widget(key: ValueKey<String>(:final value)) => value,
+        _ => null,
+      };
+      if (key != null) {
+        final found = locate(element, key);
+        if (found != null) keys.add(found);
+      }
+      if (element case StatefulElement(
+        state: MonkeyTerminalViewState(:final globalCursorRect),
+      )) {
+        keys.add([
+          'terminal-cursor',
+          globalCursorRect.left,
+          globalCursorRect.top,
+          globalCursorRect.width,
+          globalCursorRect.height,
+        ]);
+      }
+      element.debugVisitOnstageChildren(visit);
+    }
+
+    WidgetsBinding.instance.rootElement?.debugVisitOnstageChildren(visit);
+    return {
+      'width': size.width,
+      'height': size.height,
+      'texts': texts,
+      'keys': keys,
+    };
+  }
+
+  /// The center of the frontmost widget on screen with this label or key.
+  Offset? _find({String? text, String? key, bool contains = false}) {
+    final wanted = text ?? key!;
+    final marks = _collectMarks()[text == null ? 'keys' : 'texts']!;
+    for (final [label, left, top, width, height]
+        in (marks as List<List<Object>>).reversed) {
+      if (contains ? (label as String).contains(wanted) : label == wanted) {
+        return Offset(
+          (left as double) + (width as double) / 2,
+          (top as double) + (height as double) / 2,
+        );
+      }
+    }
+    return null;
+  }
+
+  Future<Offset> _waitFor(String what, Offset? Function() find) async {
+    final deadline = DateTime.now().add(const Duration(seconds: 40));
+    while (DateTime.now().isBefore(deadline)) {
+      if (find() case final position?) return position;
+      await _settle(const Duration(milliseconds: 250));
+    }
+    throw TimeoutException('$what never appeared on screen.');
+  }
+
+  Future<Offset> _waitForText(String text, {bool contains = false}) =>
+      _waitFor('"$text"', () => _find(text: text, contains: contains));
+
+  Future<void> _tapText(String text, {bool contains = false}) async =>
+      _tapAt(await _waitForText(text, contains: contains));
+
+  /// Taps through the normal gesture pipeline.
+  Future<void> _tapAt(Offset position) async {
+    final viewId =
+        WidgetsBinding.instance.platformDispatcher.views.first.viewId;
+    final pointer = _nextPointer += 1;
+    if (_clipScene != null) {
+      _showTouch(position);
+      await _settle(const Duration(milliseconds: 250));
+    }
+    GestureBinding.instance.handlePointerEvent(
+      PointerDownEvent(pointer: pointer, position: position, viewId: viewId),
+    );
+    await _settle(const Duration(milliseconds: 60));
+    GestureBinding.instance.handlePointerEvent(
+      PointerUpEvent(pointer: pointer, position: position, viewId: viewId),
+    );
+    _hit();
+    await _settle(const Duration(milliseconds: 400));
+  }
+
+  /// Scrolls a list so that it shows [text]. The window list opens at the
+  /// current window, and the extra keys or a propped-up iPhone Duo can leave it
+  /// too little room for the others.
+  Future<void> _scrollTo(String text) async {
+    Element? found;
+    void visit(Element element) {
+      if (element.widget case RichText(text: final span)
+          when span.toPlainText(includePlaceholders: false).trim() == text) {
+        found = element;
+      }
+      element.debugVisitOnstageChildren(visit);
+    }
+
+    WidgetsBinding.instance.rootElement?.debugVisitOnstageChildren(visit);
+    if (found case final row?) {
+      await Scrollable.ensureVisible(row, alignment: 0.5);
+      await _settle(const Duration(milliseconds: 300));
+    }
+  }
+
+  /// Prints one capture request, preceded by the on-screen widget positions.
+  Future<void> _announce({
+    required String scene,
+    required int index,
+    String? pose,
+  }) async {
+    if (scene != 'terminal') FocusManager.instance.primaryFocus?.unfocus();
+    await _settle(const Duration(milliseconds: 300));
+    _sendMarks();
+    debugPrintSynchronously(
+      'STORE_SCREENSHOT_READY ${jsonEncode({'scene': scene, 'index': index + 1, 'pose': ?pose})}',
+    );
+    await Future<void>.delayed(_postReadyCaptureDelay);
+  }
+
+  /// Prints the on-screen widget positions. Logs cut long lines, so they travel
+  /// in numbered parts.
+  void _sendMarks() {
+    final data = base64Encode(
+      gzip.encode(utf8.encode(jsonEncode(_collectMarks()))),
+    );
+    const chunk = 600;
+    final count = (data.length / chunk).ceil();
+    for (var part = 0; part < count; part += 1) {
+      final end = (part + 1) * chunk;
+      debugPrintSynchronously(
+        'STORE_SCREENSHOT_MARKS ${jsonEncode({'part': part, 'of': count, 'data': data.substring(part * chunk, end > data.length ? data.length : end)})}',
+      );
     }
   }
 
   /// Captures the iPhone Duo set, grouped by pose so the hinge moves as
-  /// little as possible: open, book, propped, then closed, which ends on
-  /// Agent Management because its route stays pushed.
+  /// little as possible.
   Future<void> _runDuoScreenshotFlow() async {
-    final terminalHostId = widget.terminalHostId;
-    await _connect(terminalHostId);
+    await _connect(widget.terminalHostId);
     await _ensureMuxReady();
-    final base = '/terminal/$terminalHostId?connectionId=$_connectionId';
-
-    if (_duoSceneSelected('duo_open_native')) {
-      final nativeKey = await _ensureNativeCopilotSession();
-      _focusNativeCopilot(nativeKey);
-      _go(base);
-      await _setDuoPose(_DuoPose.open);
-      await Future<void>.delayed(const Duration(seconds: 2));
-      await _announceDuoScene('duo_open_native');
-      _clearNativeFocus();
-      // The terminal shows the native chat until it is rebuilt.
-      _go('/');
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-    }
-
-    if (_duoSceneSelected('duo_book_terminal') ||
-        _duoSceneSelected('duo_propped_terminal')) {
-      await _selectClaudeWindow();
-    }
-    if (_duoSceneSelected('duo_book_terminal')) {
-      _go(base);
-      await _setDuoPose(_DuoPose.book);
-      await Future<void>.delayed(const Duration(seconds: 3));
-      await _announceDuoScene('duo_book_terminal');
-    }
-    if (_duoSceneSelected('duo_book_home')) {
-      _go('/');
-      await _setDuoPose(_DuoPose.book);
-      await Future<void>.delayed(const Duration(seconds: 2));
-      await _announceDuoScene('duo_book_home');
-    }
-    if (_duoSceneSelected('duo_propped_terminal')) {
-      _go(base);
-      await _setDuoPose(_DuoPose.propped);
-      await Future<void>.delayed(const Duration(seconds: 3));
-      await _announceDuoScene('duo_propped_terminal');
-    }
-
-    if (_duoSceneSelected('duo_closed_terminal')) {
-      await _selectMonkeyMuxWindow('copilot');
-      _go(base);
-      await _setDuoPose(_DuoPose.closed);
-      await Future<void>.delayed(const Duration(seconds: 3));
-      await _announceDuoScene('duo_closed_terminal');
-    }
-    if (_duoSceneSelected('duo_closed_windows')) {
-      _go('$base&expandTmux=1');
-      await _setDuoPose(_DuoPose.closed);
-      await Future<void>.delayed(const Duration(seconds: 4));
-      await _scrollMuxWindows(toEnd: false);
-      await _announceDuoScene('duo_closed_windows');
-    }
-    if (_duoSceneSelected('duo_closed_hosts')) {
-      _go('/');
-      await _setDuoPose(_DuoPose.closed);
-      await Future<void>.delayed(const Duration(seconds: 2));
-      await _announceDuoScene('duo_closed_hosts');
-    }
-    if (_duoSceneSelected('duo_closed_agent_management')) {
-      _go(base);
-      await _setDuoPose(_DuoPose.closed);
-      // Let the route change land first: it would drop a route pushed above.
-      await Future<void>.delayed(const Duration(seconds: 2));
-      await _openAgentManagement();
-      await _announceDuoScene('duo_closed_agent_management');
+    final scenes = _duoPoseByScene.keys.toList(growable: false);
+    for (final pose in _DuoPose.values) {
+      for (final (index, scene) in scenes.indexed) {
+        if (_duoPoseByScene[scene] != pose) continue;
+        if (!_selectedScenes.split(',').contains(scene)) continue;
+        await _setDuoPose(pose);
+        await _showScene(scene);
+        // Navigating can rebuild the window, and the hinge or rotation can
+        // still change after the pose was first reached.
+        await _setDuoPose(pose);
+        await _announce(scene: scene, index: index, pose: pose.name);
+        await _leaveScene();
+      }
     }
   }
-
-  bool _duoSceneSelected(String name) =>
-      _selectedScene.isEmpty || _selectedScene == name;
 
   /// Asks the capture driver to move the hinge, then waits until the app's
   /// window holds that pose. The driver sets one of Device Hub's presets;
@@ -1050,28 +878,6 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
         '$features';
   }
 
-  Future<void> _announceDuoScene(String name) async {
-    final index = _duoScenes.indexWhere((scene) => scene.name == name);
-    final scene = _duoScenes[index];
-    // Navigating can rebuild the window, and the hinge or rotation can still
-    // change after the pose was first reached.
-    await _setDuoPose(scene.pose);
-    if (!_duoPoseReached(scene.pose)) {
-      throw StateError(
-        '$name needs the ${scene.pose.name} pose: ${_duoWindowDescription()}',
-      );
-    }
-    FocusManager.instance.primaryFocus?.unfocus();
-    final payload = {
-      'scene': name,
-      'index': index + 1,
-      'pose': scene.pose.name,
-      'paths': widget.target.pathsByScene[index],
-    };
-    debugPrintSynchronously('STORE_SCREENSHOT_READY ${jsonEncode(payload)}');
-    await Future<void>.delayed(_postReadyCaptureDelay);
-  }
-
   Future<void> _runVideoDemoFlow() async {
     final terminalHostId = widget.terminalHostId;
     await _connect(terminalHostId);
@@ -1091,208 +897,179 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
         .watchWindowChanges(session, _muxSessionName)
         .listen((_) {});
     try {
-      await _runVideoDemoScenes(terminalHostId);
+      await _runVideoDemoScenes();
     } finally {
       await subscription.cancel();
     }
   }
 
-  Future<void> _runVideoDemoScenes(int terminalHostId) async {
-    final base = '/terminal/$terminalHostId?connectionId=$_connectionId';
+  /// Must match VIDEO_SCENES in scripts/store_media.py, which also says how long
+  /// each scene is in the videos and on which beat of the music its last tap
+  /// lands. Only the clips reach the videos, so the app can take its time to
+  /// load things between them.
+  Future<void> _runVideoDemoScenes() async {
+    final deploy = await _windowTitle(_deployWindow);
+    await _openWindow(_fixWindow);
+    await _syncRecording();
 
-    // Beat 1: a real Copilot ACP session in the embedded native agent window.
-    final nativeKey = await _ensureNativeCopilotSession();
-    // Native focus is local to this device. Set up the shared terminal
-    // before recording so the handoff need not wait on a control request
-    // while the native route is being disposed.
-    await _selectClaudeWindow();
-    _focusNativeCopilot(nativeKey);
-    _go(base);
-    // Let the first native chat restore its history before recording.
-    await Future<void>.delayed(const Duration(seconds: 12));
-    _emitBeat(1); // Recording starts on the first beat marker.
-    await Future<void>.delayed(const Duration(milliseconds: 2200));
+    await _clip('chat', () async {
+      await _settle(const Duration(milliseconds: 1500));
+      _beat('asked');
+      await _settle(const Duration(milliseconds: 1500));
+      await _tapAt(_find(key: _toolCalls)!);
+      _beat('fixed');
+      await _settle(const Duration(milliseconds: 3000));
+    });
 
-    // Beat 2: Claude Code remains available as a full terminal agent.
-    _go('/');
-    await Future<void>.delayed(const Duration(milliseconds: 350));
-    _clearNativeFocus();
-    _emitBeat(2);
-    _go('$base&showKeyboard=1');
-    await Future<void>.delayed(const Duration(milliseconds: 650));
-    await _typePrompt(_claudePrompt);
-    await _hideKeyboard();
-    await Future<void>.delayed(const Duration(milliseconds: 2400));
+    await _openWindow(_reviewWindow);
+    await _clip('handoff', () async {
+      await _settle(const Duration(milliseconds: 800));
+      _beat('passed');
+      await _settle(const Duration(milliseconds: 2400));
+      await _tapAt(_find(key: _handedOff, contains: true)!);
+      await _settle(const Duration(milliseconds: 1500));
+    });
+    appNavigatorKey.currentState!.pop();
+    await _settle(const Duration(seconds: 1));
 
-    // Beat 3: show the MonkeyMux window list, then open OpenCode in the same
-    // persistent SSH workspace before moving to the next captioned beat.
-    _emitBeat(3);
-    _go('$base&expandTmux=1');
-    await _scrollMuxWindows(toEnd: false);
-    await Future<void>.delayed(const Duration(milliseconds: 2600));
-    await _scrollMuxWindows(toEnd: true);
-    await Future<void>.delayed(const Duration(milliseconds: 1200));
-    await _selectMonkeyMuxWindow('opencode');
-    _go(base);
-    await _hideKeyboard();
-    await Future<void>.delayed(const Duration(milliseconds: 1600));
+    // From the last chat, the list would open without the one that waits.
+    await _openWindow(_fixWindow);
+    await _clip('windows', () async {
+      await _settle(const Duration(milliseconds: 800));
+      // Phones fold the list into a bar, as in _expandWindowList.
+      if (_find(text: deploy) == null) await _tapAt(_find(key: _windowBar)!);
+      _beat('list');
+      await _settle(const Duration(milliseconds: 2200));
+      await _tapText(deploy);
+      await _settle(const Duration(milliseconds: 800));
+    });
 
-    // Beat 4: paste a real screenshot into Copilot CLI and wait until the
-    // inline image has finished uploading and rendering.
-    await _selectMonkeyMuxWindow('copilot');
-    _emitBeat(4);
-    _armDemoImagePasteWait();
-    _go('$base&pasteDemoImage=1');
-    await _hideKeyboard();
-    await _waitForDemoImagePaste();
-    await Future<void>.delayed(const Duration(milliseconds: 700));
+    await _waitForText('Yes');
+    await _settle(const Duration(seconds: 3));
+    await _clip('approval', () async {
+      await _settle(const Duration(milliseconds: 1400));
+      _beat('asked');
+      await _settle(const Duration(milliseconds: 2900));
+      await _tapText('Yes');
+      _beat('shipped');
+      await _settle(const Duration(milliseconds: 2400));
+    });
 
-    // Beat 5: prompt Copilot against the pasted screenshot.
-    _emitBeat(5);
-    _go('$base&showKeyboard=1');
-    await Future<void>.delayed(const Duration(milliseconds: 650));
-    await _typePrompt(_copilotPrompt);
-    await _hideKeyboard();
-    await Future<void>.delayed(const Duration(seconds: 7));
+    await _openWindow(_vimWindow);
+    _go('$_terminalRoute&showKeyboard=1');
+    await _settle(const Duration(seconds: 3));
+    final terminal = _terminalOnScreen();
+    await _clip('terminal', () async {
+      await _settle(const Duration(milliseconds: 1400));
+      _beat('stuck');
+      await _settle(const Duration(milliseconds: 1500));
+      await _tapText('Esc');
+      for (final key in [':', 'q', '!']) {
+        terminal.textInput(key);
+        await _settle(const Duration(milliseconds: 240));
+      }
+      terminal.keyInput(TerminalKey.enter);
+      _hit();
+      await _settle(const Duration(milliseconds: 400));
+      _beat('free');
+      await _settle(const Duration(milliseconds: 2200));
+    });
+    await _leaveScene();
+
+    await _openPreview();
+    await _clip('preview', () async {
+      await _settle(const Duration(milliseconds: 1800));
+      _beat('fixed');
+      await _settle(const Duration(milliseconds: 3400));
+    });
+    // Recorders write a frame when the next one comes, so without another one
+    // the video would lack the page.
+    await _leaveScene();
   }
 
-  Future<AcpSessionKey> _ensureNativeCopilotSession() async {
-    final existing = _nativeCopilotKey;
-    if (existing != null) return existing;
-    final manager = ref.read(acpSessionManagerProvider);
-    final result = await manager.startNewSession(
-      hostId: widget.terminalHostId,
-      providerId: AcpBuiltinProviderIds.copilotCli,
-      cwd: _workspacePath,
-      providerLabelOverride: 'Copilot CLI · Native',
+  /// Flashes a color the app never shows and says so, which tells how far the
+  /// clock of the recording is from the app's messages.
+  Future<void> _syncRecording() async {
+    debugPrintSynchronously('STORE_SCREENSHOT_ROLL');
+    await _settle(const Duration(seconds: 4));
+    final flash = OverlayEntry(
+      builder: (_) => const ColoredBox(color: Color(0xFFFF00FF)),
     );
-    final key = switch (result) {
-      AcpSessionLaunchStarted(:final key) => key,
-      AcpSessionLaunchFailed(:final error) => throw StateError(
-        'Native Copilot session failed: ${error.message}',
-      ),
-      AcpSessionLaunchBlocked() => throw StateError(
-        'Native Copilot session was blocked.',
-      ),
-    };
-    await _selectNativeCopilotModel(manager, key);
-    await manager
-        .prompt(key, const [AcpTextContent(_nativeCopilotPrompt)])
-        .timeout(const Duration(seconds: 90));
-    final replyText = _nativeCopilotAgentText(
-      manager.state.byKeyValue(key.value),
+    appNavigatorKey.currentState!.overlay!.insert(flash);
+    await WidgetsBinding.instance.endOfFrame;
+    debugPrintSynchronously('STORE_SCREENSHOT_SYNC');
+    await _settle(const Duration(milliseconds: 600));
+    flash.remove();
+    await _settle(const Duration(seconds: 1));
+  }
+
+  Terminal _terminalOnScreen() {
+    Terminal? found;
+    void visit(Element element) {
+      final widget = element.widget;
+      if (widget is MonkeyTerminalView) found = widget.terminal;
+      element.debugVisitOnstageChildren(visit);
+    }
+
+    WidgetsBinding.instance.rootElement?.debugVisitOnstageChildren(visit);
+    return found ?? (throw StateError('No terminal is on screen.'));
+  }
+
+  String? _clipScene;
+
+  /// Tells the recorder what it can use: from the first marker to the second.
+  Future<void> _clip(String scene, Future<void> Function() action) async {
+    debugPrintSynchronously(
+      'STORE_SCREENSHOT_READY ${jsonEncode({'scene': scene})}',
     );
-    if (replyText.trim().length < 40) {
-      throw StateError(
-        'Native Copilot prompt completed without a visible assistant reply '
-        '(length=${replyText.trim().length}).',
+    _clipScene = scene;
+    await action();
+    _clipScene = null;
+    debugPrintSynchronously(
+      'STORE_SCREENSHOT_CUT ${jsonEncode({'scene': scene})}',
+    );
+  }
+
+  /// Says that the screen is ready for the notes the renderer has for [name].
+  void _beat(String name) {
+    _sendMarks();
+    debugPrintSynchronously(
+      'STORE_SCREENSHOT_BEAT ${jsonEncode({'scene': _clipScene, 'beat': name})}',
+    );
+  }
+
+  /// Says that something was pressed, which ends the notes of the last beat.
+  void _hit() {
+    if (_clipScene case final scene?) {
+      debugPrintSynchronously(
+        'STORE_SCREENSHOT_HIT ${jsonEncode({'scene': scene})}',
       );
     }
-    _nativeCopilotKey = key;
-    return key;
   }
 
-  /// Explicitly locks a direct Sonnet model on the ACP session.
-  ///
-  /// Copilot ACP initially advertises `claude-sonnet-*` as `currentValue` in
-  /// `session/new` before applying user config / admin-managed overrides to
-  /// `auto` on the first turn, and `auto` can end a turn after reasoning tokens
-  /// with no visible text. Calling `setConfigOption` unconditionally pins the
-  /// chosen model before sending the prompt.
-  Future<void> _selectNativeCopilotModel(
-    AcpSessionManager manager,
-    AcpSessionKey key,
-  ) async {
-    final session = manager.state.byKeyValue(key.value);
-    if (session == null) return;
-    for (final option in session.configOptions) {
-      if (option is! AcpSelectConfigOption) continue;
-      if (option.id != 'model' && option.category != 'model') continue;
-      final candidateIds = <String>[
-        for (final item in option.options) item.value,
-        for (final group in option.groups)
-          for (final item in group.options) item.value,
-      ];
-      final preferred = _pickNativeCopilotModelId(candidateIds);
-      if (preferred != null) {
-        await manager
-            .setConfigOption(key, configId: option.id, value: preferred)
-            .timeout(const Duration(seconds: 20));
-      }
-      return;
-    }
-    final modelState = session.modelState;
-    if (modelState == null) return;
-    final preferred = _pickNativeCopilotModelId([
-      for (final model in modelState.availableModels) model.id,
-    ]);
-    if (preferred != null) {
-      await manager
-          .setModel(key, preferred)
-          .timeout(const Duration(seconds: 20));
-    }
-  }
-
-  String? _pickNativeCopilotModelId(List<String> modelIds) {
-    final direct = modelIds
-        .where((id) => id.isNotEmpty && id != 'auto' && !id.contains('/'))
-        .toList(growable: false);
-    for (final id in direct) {
-      if (id.startsWith('claude-sonnet-')) return id;
-    }
-    for (final id in direct) {
-      if (id.startsWith('claude-')) return id;
-    }
-    return direct.isNotEmpty ? direct.first : null;
-  }
-
-  String _nativeCopilotAgentText(AcpSessionState? session) {
-    if (session == null) return '';
-    final buffer = StringBuffer();
-    for (final entry in session.timeline.entries) {
-      if (entry is! AcpMessageEntry || entry.role != AcpMessageRole.agent) {
-        continue;
-      }
-      for (final block in entry.content) {
-        if (block is AcpTextContent) {
-          buffer.write(block.text);
-        }
-      }
-    }
-    return buffer.toString();
-  }
-
-  void _focusNativeCopilot(AcpSessionKey key) {
-    final connectionId = _connectionId;
-    if (connectionId == null) {
-      throw StateError('SSH connection is unavailable for native Copilot.');
-    }
-    ref
-        .read(activeSessionsProvider.notifier)
-        .updateSessionNativeAcpFocus(
-          connectionId,
-          key: key,
-          displayTitle: 'Copilot CLI · Native',
-        );
-  }
-
-  void _clearNativeFocus() {
-    final connectionId = _connectionId;
-    if (connectionId == null) return;
-    final sessions = ref.read(activeSessionsProvider.notifier);
-    // Match the Connections tab when returning to a terminal window.
-    sessions.getSession(connectionId)
-      ?..hasExplicitTerminalSelection = true
-      ..setTerminalParsingPaused(paused: false);
-    sessions.updateSessionNativeAcpFocus(connectionId, key: null);
-  }
-
-  /// Emits an ordered promo beat marker. The compositor records the wall-clock
-  /// offset of each beat (relative to beat 1, when recording starts) so the
-  /// caption track stays synced to what is actually on screen.
-  void _emitBeat(int beat) {
-    debugPrintSynchronously(
-      'STORE_SCREENSHOT_READY ${jsonEncode({'beat': beat})}',
+  /// Shows viewers of a video where the app was tapped.
+  void _showTouch(Offset position) {
+    const size = 44.0;
+    final entry = OverlayEntry(
+      builder: (_) => Positioned(
+        left: position.dx - size / 2,
+        top: position.dy - size / 2,
+        child: IgnorePointer(
+          child: Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: const Color(0x66FFFFFF),
+              border: Border.all(color: const Color(0xB3FFFFFF), width: 2),
+            ),
+          ),
+        ),
+      ),
+    );
+    appNavigatorKey.currentState!.overlay!.insert(entry);
+    unawaited(
+      _settle(const Duration(milliseconds: 450)).then((_) => entry.remove()),
     );
   }
 
@@ -1309,7 +1086,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     final muxService = ref.read(monkeyMuxServiceProvider);
     final deadline = DateTime.now().add(const Duration(seconds: 30));
     var windowCount = 0;
-    var missing = _requiredStoreAgentWindows;
+    var missing = _requiredWindows;
     String? lastError;
     while (DateTime.now().isBefore(deadline)) {
       try {
@@ -1318,8 +1095,8 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
             .timeout(const Duration(seconds: 8));
         final names = windows.map((window) => window.name).toSet();
         windowCount = windows.length;
-        missing = _requiredStoreAgentWindows.difference(names);
-        if (names.containsAll(_requiredStoreAgentWindows)) {
+        missing = _requiredWindows.difference(names);
+        if (names.containsAll(_requiredWindows)) {
           await Future<void>.delayed(const Duration(milliseconds: 400));
           return;
         }
@@ -1340,47 +1117,13 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     );
   }
 
-  Future<void> _scrollMuxWindows({required bool toEnd}) async {
-    final deadline = DateTime.now().add(const Duration(seconds: 8));
-    while (DateTime.now().isBefore(deadline)) {
-      ScrollableState? list;
-      void findScrollable(Element element) {
-        if (element is StatefulElement && element.state is ScrollableState) {
-          list = element.state as ScrollableState;
-          return;
-        }
-        element.visitChildren(findScrollable);
-      }
-
-      void findList(Element element) {
-        if (element.widget.key == const ValueKey('tmux-window-list')) {
-          element.visitChildren(findScrollable);
-          return;
-        }
-        element.visitChildren(findList);
-      }
-
-      WidgetsBinding.instance.rootElement?.visitChildren(findList);
-      final position = list?.position;
-      if (position != null && position.hasContentDimensions) {
-        await position.animateTo(
-          toEnd ? position.maxScrollExtent : position.minScrollExtent,
-          duration: const Duration(milliseconds: 600),
-          curve: Curves.easeInOut,
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 400));
-        return;
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    }
-    throw TimeoutException('Live MonkeyMux window list is unavailable.');
-  }
-
   Future<void> _hideKeyboard() async {
     FocusManager.instance.primaryFocus?.unfocus();
     await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
     await Future<void>.delayed(const Duration(milliseconds: 450));
   }
+
+  var _nextPointer = 900;
 
   Future<void> _connect(int terminalHostId) async {
     if (_connectionId != null) {
@@ -1395,77 +1138,11 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     _connectionId = result.connectionId;
   }
 
-  Future<void> _selectClaudeWindow() async {
-    await _selectMonkeyMuxWindow('claude');
-  }
-
-  Future<void> _selectMonkeyMuxWindow(String windowName) async {
-    final session = ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(_connectionId!);
-    if (session == null) {
-      throw StateError('SSH session not available for store demo.');
-    }
-    final mux = ref.read(monkeyMuxServiceProvider);
-    final windows = await mux
-        .listWindows(session, _muxSessionName)
-        .timeout(const Duration(seconds: 30));
-    // Agent additions/removals change indices. Resolve the live named window
-    // so screenshots and video beats cannot silently land on another agent.
-    final window = windows.singleWhere((window) => window.name == windowName);
-    await mux
-        .selectWindow(session, _muxSessionName, window.index)
-        .timeout(const Duration(seconds: 30));
-  }
-
   Future<void> _waitForApp() async {
     while (appNavigatorKey.currentContext == null) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
     await Future<void>.delayed(const Duration(seconds: 2));
-  }
-
-  Future<void> _announceScene(int index) async {
-    if (_selectedScene.isNotEmpty && _sceneNames[index] != _selectedScene) {
-      return;
-    }
-    FocusManager.instance.primaryFocus?.unfocus();
-    final payload = {
-      'scene': _sceneNames[index],
-      'index': index + 1,
-      'paths': widget.target.pathsByScene[index],
-    };
-    debugPrintSynchronously('STORE_SCREENSHOT_READY ${jsonEncode(payload)}');
-    await Future<void>.delayed(_postReadyCaptureDelay);
-  }
-
-  Future<void> _typePrompt(String prompt) async {
-    final deadline = DateTime.now().add(const Duration(seconds: 12));
-    var terminal = ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(_connectionId!)
-        ?.terminal;
-    while (terminal?.onOutput == null && DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-      terminal = ref
-          .read(activeSessionsProvider.notifier)
-          .getSession(_connectionId!)
-          ?.terminal;
-    }
-    final onOutput = terminal?.onOutput;
-    if (onOutput == null) {
-      throw StateError('Terminal input is not ready for store demo prompt.');
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 120));
-    for (final rune in prompt.runes) {
-      onOutput(String.fromCharCode(rune));
-      await Future<void>.delayed(const Duration(milliseconds: 24));
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 120));
-    onOutput('\r');
-    // Keep this short so the caller can hide the keyboard quickly; the live
-    // agent response is then revealed (keyboard-free) during the beat hold.
-    await Future<void>.delayed(const Duration(milliseconds: 600));
   }
 
   void _go(String location) {

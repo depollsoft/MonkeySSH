@@ -25,6 +25,8 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 
+import '../../helpers/acp_test_fakes.dart';
+
 const _rewound = (error: null, mayHaveRemoved: true);
 
 /// The rewind failed, and the history is known to be as it was.
@@ -369,7 +371,7 @@ class _HistoryLoad implements AcpHistoryLoad {
   Future<void> finish() async {}
 }
 
-Future<void> _pump() => Future<void>.delayed(const Duration(milliseconds: 20));
+Future<void> _pump() => pumpAcpEventLoop();
 
 Map<String, Object?> _suggestions(List<String> texts) => {
   'sessionUpdate': 'prompt_suggestions_update',

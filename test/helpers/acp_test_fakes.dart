@@ -7,6 +7,7 @@ import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 
@@ -46,8 +47,12 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
 );
 
 /// Yields briefly so async ACP message streams and listeners flush.
-Future<void> pumpAcpEventLoop() =>
-    Future<void>.delayed(const Duration(milliseconds: 20));
+Future<void> pumpAcpEventLoop() async {
+  await Future<void>.delayed(const Duration(milliseconds: 20));
+  // By now every update has arrived, but the manager may hold back streamed
+  // text a little longer.
+  await Future<void>.delayed(AcpSessionManager.defaultStreamCoalesceInterval);
+}
 
 /// Configurable in-memory [AcpTransport] for ACP client/manager tests.
 class FakeAcpTransport implements AcpTransport {

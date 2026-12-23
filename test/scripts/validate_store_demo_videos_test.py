@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import validate_store_demo_videos as videos
+from store_media import SCENES as SCENE_COPY
 
 SCENES = '[metadata@scenes @ 0x1] lavfi.scene_score=0.2\n'
 
@@ -25,7 +26,7 @@ class VideoValidationTest(unittest.TestCase):
                 probe.assert_not_called()
 
     def test_one_probe_and_scan_per_target_and_required_audio(self):
-        for platform, has_audio, probes, scans in (('all', True, 5, 5), ('all', False, 5, 0), ('android', False, 2, 2)):
+        for platform, has_audio, probes, scans in (('all', True, 5, 5), ('all', False, 5, 0), ('android', False, 2, 0)):
             calls = []
             def run(command, **kwargs):
                 calls.append(command)
@@ -55,17 +56,14 @@ class VideoValidationTest(unittest.TestCase):
         cases = [
             ('[blackdetect@full @ 0x1] black_duration:1.0', 4, 0, None),
             ('[blackdetect@full @ 0x1] black_duration:0.6\n[blackdetect@full @ 0x1] black_duration:0.5', 4, 0, 'near-black'),
-            ('[freezedetect@full @ 0x1] freeze_start: 0', 4, 0, None),
-            ('[freezedetect@full @ 0x1] freeze_start: 0', 4, 2, 'frozen/static'),
             ('[freezedetect@live @ 0x1] freeze_duration: 2', 4, 2, None),
             ('[freezedetect@live @ 0x1] freeze_duration: 19.4', 4, 0, None),
             ('[freezedetect@live @ 0x1] freeze_duration: 19.41', 4, 0, 'live app region is frozen'),
-            ('[freezedetect@full @ 0x1] freeze_duration: 20', 4, 0, None),
             ('[freezedetect@live @ 0x1] freeze_start: 0', 4, 0, 'live app region is frozen'),
             ('[freezedetect@live @ 0x1] freeze_start: 0\n[freezedetect@live @ 0x1] freeze_end: 2\n[freezedetect@live @ 0x1] freeze_duration: 2', 4, 0, None),
-            ('[metadata@other @ 0x1] lavfi.scene_score=0.9', 3, 0, 'only changes 3'),
+            ('[metadata@other @ 0x1] lavfi.scene_score=0.9', 1, 0, 'only changes 1'),
             ('', 0, 0, 'only changes 0'),
-            ('', 4, 0, None),
+            ('', 2, 0, None),
         ]
         for log, scenes, target, error in cases:
             with self.subTest(log=log, scenes=scenes, target=target), \
@@ -77,14 +75,14 @@ class VideoValidationTest(unittest.TestCase):
                 cmd = run.call_args.args[0]
                 self.assertEqual(cmd[cmd.index('-hwaccel') + 1], 'none')
                 graph = cmd[cmd.index('-filter_complex') + 1]
-                for threshold in ('blackdetect@full=d=0.4:pic_th=0.98', 'freezedetect@full=n=0.003:d=2.0',
-                                  'freezedetect@live=n=0.003:d=1.0', "select='gt(scene,0.10)'"):
+                for threshold in ('blackdetect@full=d=0.4:pic_th=0.98', 'freezedetect@live=n=0.003:d=1.0',
+                                  "select='gt(scene,0.10)'", videos.TARGETS[target].live_crop):
                     self.assertIn(threshold, graph)
 
     def test_video_ocr_requires_every_sample_and_rejects_bad_content(self):
         info = videos.VideoInfo(886, 1920, 20, True)
-        for content, error in ((None, 'OCR did not return text'), ('Close app', 'Android system error dialog'),
-                               ('/Users/depoll', 'private local path'), ('sk-ant-', 'visible API key')):
+        for content, error in ((None, 'OCR did not return text'), ('Close app', 'a system error'),
+                               ('/Users/depoll', 'a home directory'), ('sk-ant-', 'an API key')):
             with self.subTest(content=content), \
                  patch.object(videos.platform, 'system', return_value='Darwin'), \
                  patch.object(videos.shutil, 'which', return_value='swift'), \
@@ -128,22 +126,18 @@ class VideoValidationTest(unittest.TestCase):
             self.assertEqual(result[frames[0]], result[frames[1]])
             self.assertEqual(result[frames[15]], 'text:unique-15')
 
+    def test_each_video_shows_every_headline_in_order_and_alone(self):
+        pages = [*(SCENE_COPY[scene] for scene in videos.VIDEO_SCENES), videos.SIGN_OFF]
+        whole = [page['headline'].replace('\n', ' ') for page in pages]
+        videos._require_headlines(Path('/phone.mov'), ['', *whole, whole[-1]], pages)
+        for name, frames, problem in (
+            ('missing', whole[:-1], 'never shows the sign-off'),
+            ('out of order', whole[::-1], 'never shows the'),
+            ('ghosting', [*whole, whole[1] + whole[2]], 'handoff and windows at once'),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, problem):
+                videos._require_headlines(Path('/phone.mov'), frames, pages)
 
-    def test_each_video_requires_the_full_agent_family(self):
-        from store_media import AGENT_LABELS
-        paths = [Path('/phone.mov'), Path('/tablet.mov')]
-        info = videos.VideoInfo(886, 1920, 20, True)
-        for missing in (False, True):
-            def ocr(frames):
-                return {frame: ' '.join(AGENT_LABELS[:-1] if missing and frame.name.startswith('tablet-') else AGENT_LABELS)
-                        for frame in frames}
-            with self.subTest(missing=missing), \
-                 patch.object(videos.platform, 'system', return_value='Darwin'), \
-                 patch.object(videos.shutil, 'which', return_value='swift'), \
-                 patch.object(videos.subprocess, 'run', return_value=Mock(stdout='')), \
-                 patch.object(videos, '_ocr_texts', side_effect=ocr):
-                if missing:
-                    with self.assertRaisesRegex(ValueError, 'tablet.mov.*Pi'):
-                        videos._validate_sampled_ocr_content('ffmpeg', dict.fromkeys(paths, info))
-                else:
-                    videos._validate_sampled_ocr_content('ffmpeg', dict.fromkeys(paths, info))
+
+if __name__ == '__main__':
+    unittest.main()

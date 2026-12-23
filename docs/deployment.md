@@ -367,56 +367,12 @@ Edit committed listing copy and metadata will sync on the next release deploy, o
 Android `icon.png` files are auto-regenerated from `assets/icons/monkeyssh_icon*.png` during deploy/metadata-sync workflows, so marketplace icons stay aligned with the app icon assets.
 Google Play text limits still apply to the repository files: `title.txt` must stay within 30 characters, `short_description.txt` within 80 characters, and `full_description.txt` within 4000 characters. You can validate them locally with `python3 scripts/validate_play_store_metadata.py`.
 App Store text limits can be validated locally with `python3 scripts/validate_app_store_metadata.py`.
-Store screenshots can be regenerated locally with `python3 scripts/generate_store_screenshots.py` after installing Pillow (`python3 -m pip install Pillow`). The generator starts a temporary local `sshd` and uniquely named MonkeyMux workspace, boots the normal MonkeySSH app on iOS simulators and an Android emulator with release-demo data, drives real app navigation through a real Copilot ACP conversation in the embedded native agent window, a real Copilot CLI terminal, hosts, snippets, the MonkeyMux window selector with the current supported agent family, SFTP, and a real Claude Code terminal, then captures native device screenshots into the Fastlane folders. The generator fails instead of substituting mock screenshots if the real SSH/MonkeyMux workspace cannot be created.
-Each device gets eight screenshots. iPhone Duo gets its own eight, which App Store Connect requires from April 2027 for apps built with the iOS 27.1 SDK and which earn the product page's iPhone Duo badge. They show the vertical bar on the outer display and the book, propped and open layouts on the inner one, with the simulator's hinge really moved, by `hingectl` or through Device Hub (see `AGENTS.md`). The final two of the standard set show a real native chat and Agent Management with live remote version checks. Only entirely Pro-only features get screenshot badges. Agent Management has a Pro caption below the complete app image, without covering controls. Native chat is available free, so it uses the full unbadged capture. The screenshot entrypoint grants demo Pro access only, with purchases disabled. Agent Management waits for real SSH probes and never installs or updates the developer's CLIs. The existing `STORE_SCREENSHOT_REDACT_IDENTITIES` flag hides private executable directories in the manager while preserving real version numbers and install sources. Uncaptioned originals for badged scenes stay under `build/store-screenshots/raw/` for inspection.
 
-The screenshot generator places short captions above the full app view. The iPhone Duo poses stay at native size except for Agent Management, the only scene with a Pro badge. Check the uncaptioned originals under `build/store-screenshots/raw/` when reviewing a captioned scene.
+`python3 scripts/generate_store_screenshots.py` and `python3 scripts/generate_store_demo_videos.py` make the screenshots and videos from the real app, with real agents working on a small demo project over SSH. [store-assets-prompt.md](store-assets-prompt.md) explains the scenes, the copy, the capture host and the options. Each device gets eight screenshots. iPhone Duo gets its own eight, which App Store Connect requires from April 2027 for apps built with the iOS 27.1 SDK and which earn the product page's iPhone Duo badge.
 
-If a Copilot connector needs a separate sign-in and leaves an error in the image-review pane, set `STORE_SCREENSHOT_COPILOT_EXCLUDE_MCPS` to a comma-separated list of those server names before recording screenshots and videos. The generator passes the exclusions only to its temporary Copilot CLI pane. It leaves your saved connector configuration unchanged.
+For a screenshot-only refresh, download the current archive first to keep the videos, then publish without `--generate` so the archive does not overwrite the new captures. Omit `--sync` when preparing a PR rather than updating live listings. The publisher also uploads `monkeyssh-agent-workspace.png`, the README gallery, made from the first three iPhone pages; `python3 scripts/generate_store_screenshots.py --gallery-only` makes it alone.
 
-Run the caption and scene-contract regression checks with `python3 -m unittest discover -s test/scripts -p 'store_screenshots_test.py'` on macOS with Pillow installed. For a screenshot-only refresh, download the current archive before generation to preserve existing videos, then publish without `--generate` so the archive restore does not overwrite the new captures. Omit `--sync` when preparing a PR rather than updating live listings. The publisher also regenerates and uploads `monkeyssh-agent-workspace.png`, the release-hosted README gallery, from the current iPhone native-chat and Agent Management captures. To preview that composition without launching the app, run `python3 scripts/generate_store_screenshots.py --gallery-only`. To replace only a failed scene while preserving validated captures, use `python3 scripts/generate_store_screenshots.py both --scene terminal_claude` or another registered scene name. This still captures the real app and live SSH workspace; it is not a mock or image-only fallback. Set `ANDROID_SERIAL` to a dedicated emulator when other projects are running locally. Android capture checks the foreground activity and fails rather than saving another app's screen.
-
-Before capture, run `python3 scripts/generate_store_screenshots.py --check-environment`.
-Both generators require real Copilot CLI, Claude Code, Codex, OpenCode,
-Antigravity, Cursor Agent, and Pi executables on PATH. Hermes and OpenClaw
-are optional: when absent, their panes are omitted without placeholders.
-Missing tools stop the run before temporary SSH sessions or simulator changes.
-Exited agent panes also fail capture; no shell or printed-transcript fallback
-is used. Configure the capture host beforehand, including any required logins
-and the OpenClaw gateway if OpenClaw is installed. The generators never install or update those tools.
-
-OpenCode runs with a temporary home and system theme. When supported, capture
-uses `--standalone` to avoid conflicts with an existing background service.
-For an authenticated OpenCode 2 capture, export credentials into a protected
-temporary file and set `STORE_SCREENSHOT_OPENCODE_MODEL` to an available
-`provider/model`. For example, with an authenticated OpenAI integration:
-
-```bash
-(
-  set -e
-  umask 077
-  capture_auth="$(mktemp -t monkeyssh-opencode-auth)"
-  trap 'rm -f "$capture_auth"' EXIT
-  opencode auth export openai > "$capture_auth"
-  export STORE_SCREENSHOT_OPENCODE_AUTH_FILE="$capture_auth"
-  export STORE_SCREENSHOT_OPENCODE_MODEL=openai/gpt-6.1-sol
-  python3 scripts/generate_store_screenshots.py both
-  python3 scripts/generate_store_demo_videos.py both
-)
-```
-
-The redirect keeps the credential export out of terminal output. The generators
-import credentials through stdin into the temporary capture home, outside the
-published media, and remove that home when capture ends. The trap deletes the
-exported file when the subshell exits, including on failure.
-
-The MonkeyMux screenshot scene shows the start of the live list on phones and
-the end on tablets. Videos scroll through both ends. OCR validation requires
-all seven required agent labels across each platform's screenshots and within every
-video, including a standalone Pi label so Copilot cannot satisfy that check.
-
-Generated screenshot counts, dimensions, and OCR content can be validated locally on macOS with `python3 scripts/validate_store_screenshots.py` after installing Pillow.
-Short product demo videos can be recorded with `python3 scripts/generate_store_demo_videos.py [ios|android|both]` and validated with `python3 scripts/validate_store_demo_videos.py [ios|android|all]`. The video generator reuses the real screenshot capture environment, records native simulator/emulator screen video while the app opens a real Copilot ACP conversation in the embedded native agent window, then walks Claude Code, the MonkeyMux window switcher, OpenCode, a real image paste into Copilot CLI, and a Copilot prompt against that screenshot, then composes that single recording into store-compliant deliverables. Copilot screenshot/video scenes must show the CLI displaying the image inline; the harness must not enable streamer mode or rename sessions to placeholders. App Store **app previews** are full-screen native captures at the exact device slot resolution — `ios/fastlane/app-previews/en-US/iphone_67_1.mov` (886x1920) and `ipad_pro_3gen_129_1.mov` (1200x1600) — with fading caption overlays and a silent audio track, because App Store Connect validates resolution at upload. The **Google Play preview** is a 16:9 landscape branded promo at `store/demo-videos/google-play/monkeyssh-google-play-promo.mp4` (1920x1080); Google Play videos are externally hosted, so this MP4 is uploaded to YouTube and referenced by URL in Play Console rather than synced by Fastlane. The portrait branded canvas is kept for ads under `store/demo-videos/ads/`. The validator enforces per-slot resolution, 15-30s duration, H.264, an audio track on the Apple previews, and that the live app region advances through scenes.
+`scripts/validate_store_screenshots.py` and `scripts/validate_store_demo_videos.py` check sizes, duration, audio and movement, and read the text on macOS to confirm that every scene shows its own headline and app content and nothing private.
 
 After generation, **do not commit the binaries**. Publish them instead:
 
