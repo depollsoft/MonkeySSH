@@ -2082,6 +2082,15 @@ if(!$__flResolved){$__flResolved='cmd'}
           error: error,
           stackTrace: stackTrace,
         ).then((_) async {
+          if (generation == _shellGeneration &&
+              identical(_shell, shell) &&
+              _hasPendingShellStreamEof()) {
+            await _awaitShellStreamsEofAfterBackpressure();
+            if (generation == _shellGeneration && identical(_shell, shell)) {
+              _flushPendingShellOutput(drainAll: true);
+              _drainTerminalParseBacklogNow();
+            }
+          }
           if (generation == _shellGeneration && identical(_shell, shell)) {
             // Queued broadcast events still reach current listeners. A paused
             // screen must not hold up the next channel negotiation, and any
@@ -2097,7 +2106,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     Object? error,
     StackTrace? stackTrace,
   }) async {
-    if (_hasPendingShellStreamEof()) {
+    if (_hasPendingBackpressureStreamEof()) {
       await _awaitShellStreamsEofAfterBackpressure();
     }
     if (generation != _shellGeneration || !identical(_shell, completedShell)) {
