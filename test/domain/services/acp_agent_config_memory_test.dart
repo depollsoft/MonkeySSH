@@ -1,0 +1,1605 @@
+import 'dart:async';
+
+import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/repositories/key_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/commands/duplicate_host_command.dart';
+import 'package:monkeyssh/domain/models/acp_agent_config_preferences.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
+import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+
+import '../../helpers/acp_test_fakes.dart';
+
+const _defaultConfigOptions = <Map<String, Object?>>[
+  {
+    'id': 'effort',
+    'name': 'Effort',
+    'category': 'thought_level',
+    'type': 'select',
+    'currentValue': 'medium',
+    'options': [
+      {'value': 'low', 'name': 'Low'},
+      {'value': 'medium', 'name': 'Medium'},
+      {'value': 'high', 'name': 'High'},
+    ],
+  },
+  {
+    'id': 'model',
+    'name': 'Model',
+    'category': 'model',
+    'type': 'select',
+    'currentValue': 'sonnet',
+    'options': [
+      {'value': 'sonnet', 'name': 'Sonnet'},
+      {'value': 'opus', 'name': 'Opus'},
+    ],
+  },
+  {'id': 'fast', 'name': 'Fast mode', 'type': 'boolean', 'currentValue': false},
+];
+
+List<Map<String, Object?>> _applyOptionChange(
+  List<Map<String, Object?>> current,
+  String configId,
+  Object value,
+) => [
+  for (final option in current)
+    if (option['id'] == configId)
+      {...option, 'currentValue': value}
+    else
+      option,
+];
+
+void main() {
+  group('AcpAgentConfigPreferences', () {
+    test('round-trips JSON and ignores malformed values', () {
+      final prefs = AcpAgentConfigPreferences(
+        configOptions: const {'model': 'opus', 'effort': 'high', 'fast': true},
+        legacyModelId: 'claude-opus-4-6',
+        legacyModeId: 'code',
+        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+      );
+      expect(AcpAgentConfigPreferences.fromJson(prefs.toJson()), prefs);
+
+      final parsed = AcpAgentConfigPreferences.fromJson(const <String, Object?>{
+        'configOptions': <Object?, Object?>{
+          '': 'empty-key',
+          'model': 'opus',
+          'bad': 42,
+          'fast': false,
+        },
+        'legacyModelId': '',
+        'legacyModeId': 123,
+        'permissionPolicy': 'not_a_policy',
+      });
+      expect(parsed.configOptions, {'model': 'opus', 'fast': false});
+      expect(parsed.legacyModelId, isNull);
+      expect(parsed.legacyModeId, isNull);
+      expect(parsed.permissionPolicy, isNull);
+      expect(AcpAgentConfigPreferences.fromJson('not-a-map').isEmpty, isTrue);
+    });
+
+    test('orders model options first when applying and merging', () {
+      final parsed = [
+        for (final raw in _defaultConfigOptions)
+          AcpSessionConfigOption.fromJson(raw),
+      ];
+      expect(orderAcpConfigOptionsForApply(parsed).map((o) => o.id).toList(), [
+        'model',
+        'effort',
+        'fast',
+      ]);
+
+      final merged = mergeAcpInitialConfigOptions(
+        saved: const {'effort': 'high', 'model': 'opus', 'fast': true},
+        explicit: const {'effort': 'low'},
+      );
+      expect(merged.entries.map((e) => (e.key, e.value)).toList(), [
+        ('model', 'opus'),
+        ('effort', 'low'),
+        ('fast', true),
+      ]);
+
+      // Non-literal explicit model selector IDs still sort ahead of saved
+      // effort.
+      final nonLiteralModel = mergeAcpInitialConfigOptions(
+        saved: const {'effort': 'max'},
+        explicit: const {'selected_model': 'opus'},
+        explicitModelOptionIds: const {'selected_model'},
+      );
+      expect(nonLiteralModel.entries.map((e) => (e.key, e.value)).toList(), [
+        ('selected_model', 'opus'),
+        ('effort', 'max'),
+      ]);
+
+      // Pure explicit picks keep their original order untouched.
+      final explicitOnly = mergeAcpInitialConfigOptions(
+        saved: const {},
+        explicit: const {'effort': 'high', 'model': 'opus'},
+      );
+      expect(explicitOnly.entries.map((e) => (e.key, e.value)).toList(), [
+        ('effort', 'high'),
+        ('model', 'opus'),
+      ]);
+    });
+  });
+
+  group('AcpAgentConfigStore and host lifecycle', () {
+    late AppDatabase db;
+    late SettingsService settings;
+    late AcpAgentConfigStore store;
+    late HostRepository hostRepository;
+
+    setUp(() {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      settings = SettingsService(db);
+      store = AcpAgentConfigStore(settings);
+      hostRepository = HostRepository(db, SecretEncryptionService.forTesting());
+    });
+
+    tearDown(() async {
+      await db.close();
+    });
+
+    test(
+      'isolates preferences per host and agent and preserves option order',
+      () async {
+        await store.saveConfigOption(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          configId: 'effort',
+          value: 'high',
+          optionOrder: const ['model', 'effort', 'fast'],
+        );
+        await store.saveConfigOption(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          configId: 'model',
+          value: 'opus',
+          optionOrder: const ['model', 'effort', 'fast'],
+        );
+        await store.saveConfigOption(
+          1,
+          AcpBuiltinProviderIds.codex,
+          configId: 'model',
+          value: 'gpt-5-codex',
+        );
+        await store.saveLegacyModel(
+          2,
+          AcpBuiltinProviderIds.claudeAgent,
+          'haiku',
+        );
+        await store.saveLegacyMode(
+          2,
+          AcpBuiltinProviderIds.claudeAgent,
+          'high',
+        );
+
+        final host1Claude = await store.read(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+        );
+        expect(
+          host1Claude.configOptions.entries
+              .map((e) => (e.key, e.value))
+              .toList(),
+          [('model', 'opus'), ('effort', 'high')],
+        );
+        expect(
+          (await store.read(1, AcpBuiltinProviderIds.codex)).configOptions,
+          {'model': 'gpt-5-codex'},
+        );
+
+        final host2Claude = await store.read(
+          2,
+          AcpBuiltinProviderIds.claudeAgent,
+        );
+        expect(host2Claude.configOptions, isEmpty);
+        expect(host2Claude.legacyModelId, 'haiku');
+        expect(host2Claude.legacyModeId, 'high');
+      },
+    );
+
+    test(
+      'HostRepository.delete removes saved agent config for deleted host only',
+      () async {
+        final hostA = await hostRepository.insert(
+          HostsCompanion.insert(
+            label: 'Host A',
+            hostname: 'a.example.com',
+            username: 'dev',
+          ),
+        );
+        final hostB = await hostRepository.insert(
+          HostsCompanion.insert(
+            label: 'Host B',
+            hostname: 'b.example.com',
+            username: 'dev',
+          ),
+        );
+
+        await store.saveConfigOption(
+          hostA,
+          AcpBuiltinProviderIds.claudeAgent,
+          configId: 'model',
+          value: 'opus',
+        );
+        await store.saveConfigOption(
+          hostB,
+          AcpBuiltinProviderIds.claudeAgent,
+          configId: 'model',
+          value: 'sonnet',
+        );
+
+        await hostRepository.delete(hostA);
+
+        expect(
+          (await store.read(hostA, AcpBuiltinProviderIds.claudeAgent)).isEmpty,
+          isTrue,
+        );
+        expect(
+          (await store.read(
+            hostB,
+            AcpBuiltinProviderIds.claudeAgent,
+          )).configOptions,
+          {'model': 'sonnet'},
+        );
+      },
+    );
+
+    test('DuplicateHostCommand copies remembered agent config', () async {
+      final sourceId = await hostRepository.insert(
+        HostsCompanion.insert(
+          label: 'Primary',
+          hostname: 'primary.example.com',
+          username: 'dev',
+        ),
+      );
+      await store.saveConfigOptions(
+        sourceId,
+        AcpBuiltinProviderIds.claudeAgent,
+        const {'model': 'opus', 'effort': 'high'},
+      );
+
+      final command = DuplicateHostCommand(
+        db: db,
+        hostRepository: hostRepository,
+        presetService: AgentLaunchPresetService(settings),
+        cliPreferencesService: HostCliLaunchPreferencesService(settings),
+        agentConfigStore: store,
+      );
+      final source = (await hostRepository.getById(sourceId))!;
+      final duplicateId = await command.execute(source);
+
+      expect(
+        (await store.read(
+          duplicateId,
+          AcpBuiltinProviderIds.claudeAgent,
+        )).configOptions,
+        {'model': 'opus', 'effort': 'high'},
+      );
+    });
+
+    test('SecureTransferService remaps remembered agent config on migration import', () async {
+      final sourceHostId = await hostRepository.insert(
+        HostsCompanion.insert(
+          label: 'Exported host',
+          hostname: 'export.example.com',
+          username: 'dev',
+        ),
+      );
+      await store.saveConfigOptions(
+        sourceHostId,
+        AcpBuiltinProviderIds.claudeAgent,
+        const {'selected_model': 'opus', 'effort': 'high', 'sandbox': 'ask'},
+        optionOrder: const ['selected_model', 'effort', 'sandbox'],
+        permissionOptionIds: const {'sandbox'},
+      );
+
+      final sourceSecrets = SecretEncryptionService.forTesting();
+      final sourceTransfer = SecureTransferService(
+        db,
+        KeyRepository(db, sourceSecrets),
+        hostRepository,
+      );
+      final data = await sourceTransfer.createMigrationData();
+
+      final targetDb = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(targetDb.close);
+      final targetSecrets = SecretEncryptionService.forTesting();
+      final targetHostRepo = HostRepository(targetDb, targetSecrets);
+      // Pre-insert an existing host so imported host gets a different id.
+      await targetHostRepo.insert(
+        HostsCompanion.insert(
+          label: 'Existing host',
+          hostname: 'existing.example.com',
+          username: 'dev',
+        ),
+      );
+      final targetTransfer = SecureTransferService(
+        targetDb,
+        KeyRepository(targetDb, targetSecrets),
+        targetHostRepo,
+      );
+      await targetTransfer.importMigrationData(
+        data: data,
+        mode: MigrationImportMode.merge,
+      );
+
+      final targetHosts = await targetHostRepo.getAll();
+      final importedHost = targetHosts.firstWhere(
+        (h) => h.hostname == 'export.example.com',
+      );
+      expect(importedHost.id, isNot(sourceHostId));
+      final targetStore = AcpAgentConfigStore(SettingsService(targetDb));
+      final importedPrefs = await targetStore.read(
+        importedHost.id,
+        AcpBuiltinProviderIds.claudeAgent,
+      );
+      expect(
+        importedPrefs.configOptions.entries
+            .map((e) => (e.key, e.value))
+            .toList(),
+        [('selected_model', 'opus'), ('effort', 'high'), ('sandbox', 'ask')],
+      );
+      expect(importedPrefs.permissionOptionIds, {'sandbox'});
+    });
+  });
+
+  group('AcpSessionManager config memory', () {
+    late AppDatabase db;
+    late SettingsService settings;
+    late AcpAgentConfigStore configStore;
+    late AcpRecentSessionsService recents;
+
+    setUp(() {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      settings = SettingsService(db);
+      configStore = AcpAgentConfigStore(settings);
+      recents = AcpRecentSessionsService(settings);
+    });
+
+    tearDown(() async {
+      await db.close();
+    });
+
+    AcpSessionManager buildManager(FakeAcpBridgeConnector connector) {
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: recents,
+        agentConfig: configStore,
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      addTearDown(manager.dispose);
+      return manager;
+    }
+
+    Future<AcpSessionKey> startNew(
+      AcpSessionManager manager, {
+      int hostId = 1,
+      String providerId = AcpBuiltinProviderIds.claudeAgent,
+      bool autoApprovePermissions = false,
+      AcpPermissionPolicy? permissionPolicy,
+      AcpSessionWorkspaceOptions? workspace,
+      ValueChanged<AcpSessionKey>? onSessionPublished,
+    }) async {
+      final result = await manager.startNewSession(
+        hostId: hostId,
+        providerId: providerId,
+        cwd: '~',
+        autoApprovePermissions: autoApprovePermissions,
+        permissionPolicy: permissionPolicy,
+        workspace: workspace,
+        onSessionPublished: onSessionPublished,
+      );
+      expect(result, isA<AcpSessionLaunchStarted>());
+      return (result as AcpSessionLaunchStarted).key;
+    }
+
+    test(
+      'remembers and restores configOptions in model-first order on agents '
+      'without session/options, unlocking model-dependent effort choices',
+      () async {
+        final sessionOptions = <String, List<Map<String, Object?>>>{};
+        final calls = <(String bridgeId, String configId, Object value)>[];
+        var nextSession = 0;
+
+        List<Map<String, Object?>> optionsForModel(
+          String model, {
+          String effort = 'medium',
+          bool fast = false,
+        }) => [
+          {
+            'id': 'effort',
+            'name': 'Effort',
+            'category': 'thought_level',
+            'type': 'select',
+            'currentValue': effort,
+            'options': [
+              {'value': 'low', 'name': 'Low'},
+              {'value': 'medium', 'name': 'Medium'},
+              if (model == 'opus') {'value': 'max', 'name': 'Max'},
+            ],
+          },
+          {
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'type': 'select',
+            'currentValue': model,
+            'options': [
+              {'value': 'sonnet', 'name': 'Sonnet'},
+              {'value': 'opus', 'name': 'Opus'},
+            ],
+          },
+          {
+            'id': 'fast',
+            'name': 'Fast mode',
+            'type': 'boolean',
+            'currentValue': fast,
+          },
+        ];
+
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, bridgeId, _, {required takeOver}) =>
+              FakeAcpTransport(
+                onRequest: (transport, id, method, params) {
+                  if (method == 'session/new') {
+                    final sessionId = 'session-${++nextSession}';
+                    final initial = optionsForModel('sonnet');
+                    sessionOptions[sessionId] = initial;
+                    transport.reply(id, {
+                      'sessionId': sessionId,
+                      'configOptions': initial,
+                    });
+                    return true;
+                  }
+                  if (method == 'session/set_config_option') {
+                    final sessionId = params['sessionId']! as String;
+                    final configId = params['configId']! as String;
+                    final value = params['value']!;
+                    calls.add((bridgeId, configId, value));
+                    final current = sessionOptions[sessionId]!;
+                    final curModel =
+                        current.firstWhere(
+                              (o) => o['id'] == 'model',
+                            )['currentValue']!
+                            as String;
+                    final curEffort =
+                        current.firstWhere(
+                              (o) => o['id'] == 'effort',
+                            )['currentValue']!
+                            as String;
+                    final curFast =
+                        current.firstWhere(
+                              (o) => o['id'] == 'fast',
+                            )['currentValue']!
+                            as bool;
+                    final updated = optionsForModel(
+                      configId == 'model' ? value as String : curModel,
+                      effort: configId == 'effort'
+                          ? value as String
+                          : curEffort,
+                      fast: configId == 'fast' ? value as bool : curFast,
+                    );
+                    sessionOptions[sessionId] = updated;
+                    transport.reply(id, {'configOptions': updated});
+                    return true;
+                  }
+                  return false;
+                },
+              ),
+        );
+        final manager = buildManager(connector);
+
+        // First session: user picks opus, then max effort, then fast mode.
+        final firstKey = await startNew(manager);
+        await manager.setConfigOption(
+          firstKey,
+          configId: 'model',
+          value: 'opus',
+        );
+        await manager.setConfigOption(
+          firstKey,
+          configId: 'effort',
+          value: 'max',
+        );
+        await manager.setConfigOption(firstKey, configId: 'fast', value: true);
+
+        calls.clear();
+
+        // Second session on same host and provider restores all three,
+        // applying model before effort so 'max' becomes valid.
+        final secondKey = await startNew(manager);
+        expect(calls, [
+          (secondKey.bridgeId, 'model', 'opus'),
+          (secondKey.bridgeId, 'effort', 'max'),
+          (secondKey.bridgeId, 'fast', true),
+        ]);
+        final secondState = manager.state.byKeyValue(secondKey.value)!;
+        expect(
+          (secondState.configOptions.firstWhere(
+            (o) => o.id == 'model',
+          ) as AcpSelectConfigOption).currentValue,
+          'opus',
+        );
+        expect(
+          (secondState.configOptions.firstWhere(
+            (o) => o.id == 'effort',
+          ) as AcpSelectConfigOption).currentValue,
+          'max',
+        );
+        expect(
+          (secondState.configOptions.firstWhere(
+            (o) => o.id == 'fast',
+          ) as AcpBooleanConfigOption).currentValue,
+          isTrue,
+        );
+
+        // Different host and different agent on host 1 stay isolated.
+        calls.clear();
+        await startNew(manager, hostId: 2);
+        await startNew(manager, providerId: AcpBuiltinProviderIds.codex);
+        expect(calls, isEmpty);
+      },
+    );
+
+    test(
+      'applies remembered config before draining prompts queued during setup',
+      () async {
+        await configStore.saveConfigOption(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          configId: 'model',
+          value: 'opus',
+        );
+        final order = <String>[];
+        final releaseNew = Completer<void>();
+        final promptSent = Completer<void>();
+
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) async {
+              if (method == 'session/new') {
+                await releaseNew.future;
+                order.add('session/new');
+                transport.reply(id, {
+                  'sessionId': 's-1',
+                  'configOptions': _defaultConfigOptions,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                order.add('set:${params['configId']}=${params['value']}');
+                transport.reply(id, {
+                  'configOptions': _applyOptionChange(
+                    _defaultConfigOptions,
+                    params['configId']! as String,
+                    params['value']!,
+                  ),
+                });
+                return true;
+              }
+              if (method == 'session/prompt') {
+                order.add('session/prompt');
+                transport.reply(id, {'stopReason': 'end_turn'});
+                if (!promptSent.isCompleted) promptSent.complete();
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+
+        final published = Completer<AcpSessionKey>();
+        final launch = startNew(
+          manager,
+          onSessionPublished: (key) {
+            if (!published.isCompleted) published.complete(key);
+          },
+        );
+        final provisionalKey = await published.future;
+        unawaited(manager.prompt(provisionalKey, [const AcpTextContent('hi')]));
+        await pumpAcpEventLoop();
+
+        releaseNew.complete();
+        await launch;
+        await promptSent.future;
+
+        expect(order, ['session/new', 'set:model=opus', 'session/prompt']);
+      },
+    );
+
+    test('skips stale saved values and survives option apply errors', () async {
+      await configStore.saveConfigOptions(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        const {
+          'model': 'removed-model',
+          'effort': 'high',
+          'fast': true,
+          'unknown-opt': 'x',
+        },
+      );
+      final attempted = <String>[];
+
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 's-1',
+                'configOptions': _defaultConfigOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final configId = params['configId']! as String;
+              attempted.add(configId);
+              if (configId == 'effort') {
+                transport.replyError(id, -32602, 'Invalid effort');
+                return true;
+              }
+              transport.reply(id, {
+                'configOptions': _applyOptionChange(
+                  _defaultConfigOptions,
+                  configId,
+                  params['value']!,
+                ),
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      final key = await startNew(manager);
+
+      expect(attempted, ['effort', 'fast']);
+      final session = manager.state.byKeyValue(key.value)!;
+      expect(
+        (session.configOptions.firstWhere(
+          (o) => o.id == 'fast',
+        ) as AcpBooleanConfigOption).currentValue,
+        isTrue,
+      );
+      expect(session.warning, isNull);
+    });
+
+    test('sends remembered options on session/new when session/options is '
+        'supported, lets explicit picks override, and does not warn for stale '
+        'remembered values', () async {
+      await configStore.saveConfigOptions(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        const {'effort': 'high', 'model': 'opus', 'stale': 'gone'},
+      );
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          agentCapabilities: const {
+            'loadSession': true,
+            'sessionCapabilities': {'options': <String, Object?>{}},
+          },
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              // Applies model + effort, ignores stale.
+              transport.reply(id, {
+                'sessionId': 's-1',
+                'configOptions': [
+                  {..._defaultConfigOptions[0], 'currentValue': 'low'},
+                  {..._defaultConfigOptions[1], 'currentValue': 'opus'},
+                  _defaultConfigOptions[2],
+                ],
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      final key = await startNew(
+        manager,
+        workspace: AcpSessionWorkspaceOptions(
+          initialConfigOptions: const {'effort': 'low'},
+        ),
+      );
+
+      final transport = connector.transports[key.bridgeId]!;
+      final sent = transport.paramsFor('session/new').single;
+      expect(sent['configOptions'], [
+        {'configId': 'model', 'value': 'opus'},
+        {'configId': 'effort', 'value': 'low'},
+        {'configId': 'stale', 'value': 'gone'},
+      ]);
+      // No post-new set_config_option RPCs when session/options is supported.
+      expect(transport.paramsFor('session/set_config_option'), isEmpty);
+      // Stale remembered option does not trigger a user-facing warning.
+      expect(manager.state.byKeyValue(key.value)!.warning, isNull);
+    });
+
+    test('remembers and restores legacy setModel and setMode', () async {
+      final legacyCalls = <(String method, String sessionId, String value)>[];
+      var nextSession = 0;
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'legacy-${++nextSession}',
+                'models': {
+                  'currentModelId': 'gpt-5',
+                  'availableModels': [
+                    {'modelId': 'gpt-5', 'name': 'GPT-5'},
+                    {'modelId': 'gpt-5-codex', 'name': 'GPT-5 Codex'},
+                  ],
+                },
+                'modes': {
+                  'currentModeId': 'medium',
+                  'availableModes': [
+                    {'id': 'low', 'name': 'Low'},
+                    {'id': 'medium', 'name': 'Medium'},
+                    {'id': 'high', 'name': 'High'},
+                  ],
+                },
+              });
+              return true;
+            }
+            if (method == 'session/set_model' || method == 'session/set_mode') {
+              legacyCalls.add((
+                method,
+                params['sessionId']! as String,
+                (params['modelId'] ?? params['modeId'])! as String,
+              ));
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+
+      final firstKey = await startNew(
+        manager,
+        providerId: AcpBuiltinProviderIds.codex,
+      );
+      await manager.setModel(firstKey, 'gpt-5-codex');
+      await manager.setMode(firstKey, 'high');
+
+      legacyCalls.clear();
+
+      final secondKey = await startNew(
+        manager,
+        providerId: AcpBuiltinProviderIds.codex,
+      );
+      expect(legacyCalls, [
+        ('session/set_model', 'legacy-2', 'gpt-5-codex'),
+        ('session/set_mode', 'legacy-2', 'high'),
+      ]);
+      final secondState = manager.state.byKeyValue(secondKey.value)!;
+      expect(secondState.modelState?.currentModelId, 'gpt-5-codex');
+      expect(secondState.modeState?.currentModeId, 'high');
+    });
+
+    test(
+      'does not overwrite resumed or forked sessions with saved config',
+      () async {
+        await configStore.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'effort': 'high'},
+        );
+        final setCalls = <String>[];
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            agentCapabilities: const {
+              'loadSession': true,
+              'sessionCapabilities': {'fork': <String, Object?>{}},
+            },
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/load') {
+                transport.reply(id, {'configOptions': _defaultConfigOptions});
+                return true;
+              }
+              if (method == 'session/fork') {
+                transport.reply(id, {
+                  'sessionId': 'forked-1',
+                  'configOptions': _defaultConfigOptions,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                setCalls.add(params['configId']! as String);
+                transport.reply(id, {'configOptions': _defaultConfigOptions});
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+
+        final resumed = await manager.resumeProviderSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          acpSessionId: 'existing-1',
+          cwd: '~',
+        );
+        expect(resumed, isA<AcpSessionLaunchStarted>());
+        final resumedKey = (resumed as AcpSessionLaunchStarted).key;
+        expect(setCalls, isEmpty);
+
+        final forked = await manager.forkSession(resumedKey);
+        expect(forked, isA<AcpSessionLaunchStarted>());
+        expect(setCalls, isEmpty);
+      },
+    );
+
+    test('flushes early config_option_update before restoring remembered config', () async {
+      await configStore.saveConfigOption(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        configId: 'model',
+        value: 'opus',
+      );
+      final setCalls = <(String, Object)>[];
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              // Emits config_option_update before/alongside session/new reply,
+              // while session/new itself omits configOptions.
+              transport
+                ..notify('session/update', {
+                  'sessionId': 's-early',
+                  'update': {
+                    'sessionUpdate': 'config_option_update',
+                    'configOptions': _defaultConfigOptions,
+                  },
+                })
+                ..reply(id, {'sessionId': 's-early'});
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final configId = params['configId']! as String;
+              final value = params['value']!;
+              setCalls.add((configId, value));
+              transport.reply(id, {
+                'configOptions': _applyOptionChange(
+                  _defaultConfigOptions,
+                  configId,
+                  value,
+                ),
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+
+      final key = await startNew(manager);
+      expect(setCalls, [('model', 'opus')]);
+      final model =
+          manager.state
+                  .byKeyValue(key.value)!
+                  .configOptions
+                  .firstWhere((o) => o.id == 'model')
+              as AcpSelectConfigOption;
+      expect(model.currentValue, 'opus');
+    });
+
+    test('does not remember a config option the idle agent refused', () async {
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 's-1',
+                'configOptions': _defaultConfigOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              // Agent keeps sonnet instead of opus while idle.
+              transport.reply(id, {'configOptions': _defaultConfigOptions});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      final key = await startNew(manager);
+
+      await manager.setConfigOption(key, configId: 'model', value: 'opus');
+      expect(
+        (await configStore.read(1, AcpBuiltinProviderIds.claudeAgent)).isEmpty,
+        isTrue,
+      );
+    });
+
+    test(
+      'remembers local permissionPolicy per host and agent without overriding '
+      'host YOLO mode or explicit overrides',
+      () async {
+        var nextSession = 0;
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {'sessionId': 'perm-${++nextSession}'});
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+
+        final firstKey = await startNew(manager);
+        expect(
+          manager.state.byKeyValue(firstKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+
+        await manager.setPermissionPolicy(
+          firstKey,
+          AcpPermissionPolicy.autoAcceptEdits,
+        );
+
+        // Next window on host 1 (host YOLO off) restores autoAcceptEdits.
+        final secondKey = await startNew(manager);
+        expect(
+          manager.state.byKeyValue(secondKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.autoAcceptEdits,
+        );
+
+        // Different host and different agent stay at default ask.
+        final otherHostKey = await startNew(manager, hostId: 2);
+        expect(
+          manager.state.byKeyValue(otherHostKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+        final otherAgentKey = await startNew(
+          manager,
+          providerId: AcpBuiltinProviderIds.codex,
+        );
+        expect(
+          manager.state.byKeyValue(otherAgentKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+
+        // When host YOLO mode is on, do not override it with remembered
+        // autoAcceptEdits (or ask).
+        final yoloHostKey = await startNew(
+          manager,
+          autoApprovePermissions: true,
+        );
+        expect(
+          manager.state.byKeyValue(yoloHostKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.yolo,
+        );
+
+        // Explicit permissionPolicy override (e.g. handoff) wins over saved.
+        final explicitKey = await startNew(
+          manager,
+          permissionPolicy: AcpPermissionPolicy.ask,
+        );
+        expect(
+          manager.state.byKeyValue(explicitKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+      },
+    );
+
+    test('remembers agent permission configOptions when host YOLO is off, and '
+        'does not override them when host YOLO is on', () async {
+      const optionsWithPermission = <Map<String, Object?>>[
+        ..._defaultConfigOptions,
+        {
+          'id': 'approval_policy',
+          'name': 'Approval',
+          'category': 'permissions',
+          'type': 'select',
+          'currentValue': 'yolo',
+          'options': [
+            {'value': 'ask', 'name': 'Ask'},
+            {'value': 'yolo', 'name': 'YOLO'},
+          ],
+        },
+      ];
+
+      final postNewCalls = <(String configId, Object value)>[];
+      var nextSession = 0;
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 's-${++nextSession}',
+                'configOptions': optionsWithPermission,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final configId = params['configId']! as String;
+              final value = params['value']!;
+              postNewCalls.add((configId, value));
+              transport.reply(id, {
+                'configOptions': _applyOptionChange(
+                  optionsWithPermission,
+                  configId,
+                  value,
+                ),
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+
+      await configStore.saveConfigOptions(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        const {'model': 'opus', 'approval_policy': 'ask'},
+      );
+
+      // Host YOLO on: model restores, saved permission option is skipped.
+      await startNew(manager, autoApprovePermissions: true);
+      expect(postNewCalls, [('model', 'opus')]);
+
+      // Host YOLO off: both model and saved permission option restore.
+      postNewCalls.clear();
+      await startNew(manager);
+      expect(postNewCalls, [('model', 'opus'), ('approval_policy', 'ask')]);
+
+      // Same behavior on agents advertising session/options, including a
+      // permission option whose ID ('sandbox') does not contain 'permission'
+      // but whose category is 'permissions'.
+      const optionsWithSandbox = <Map<String, Object?>>[
+        ..._defaultConfigOptions,
+        {
+          'id': 'sandbox',
+          'name': 'Sandbox',
+          'category': 'permissions',
+          'type': 'select',
+          'currentValue': 'yolo',
+          'options': [
+            {'value': 'ask', 'name': 'Ask'},
+            {'value': 'yolo', 'name': 'YOLO'},
+          ],
+        },
+      ];
+      await configStore.saveConfigOptions(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        const {'model': 'opus', 'sandbox': 'ask'},
+        permissionOptionIds: const {'sandbox'},
+      );
+      final optionsConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          agentCapabilities: const {
+            'loadSession': true,
+            'sessionCapabilities': {'options': <String, Object?>{}},
+          },
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'opt-${++nextSession}',
+                'configOptions': optionsWithSandbox,
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final optionsManager = buildManager(optionsConnector);
+      final yoloKey = await startNew(
+        optionsManager,
+        autoApprovePermissions: true,
+      );
+      expect(
+        optionsConnector.transports[yoloKey.bridgeId]!
+            .paramsFor('session/new')
+            .single['configOptions'],
+        [
+          {'configId': 'model', 'value': 'opus'},
+        ],
+      );
+
+      final normalKey = await startNew(optionsManager);
+      expect(
+        optionsConnector.transports[normalKey.bridgeId]!
+            .paramsFor('session/new')
+            .single['configOptions'],
+        [
+          {'configId': 'model', 'value': 'opus'},
+          {'configId': 'approval_policy', 'value': 'ask'},
+          {'configId': 'sandbox', 'value': 'ask'},
+        ],
+      );
+    });
+
+    test('persists only agent-confirmed explicit session/new picks, including '
+        'default resets', () async {
+      await configStore.saveConfigOption(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        configId: 'model',
+        value: 'opus',
+      );
+      var failNext = true;
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          agentCapabilities: const {
+            'loadSession': true,
+            'sessionCapabilities': {'options': <String, Object?>{}},
+          },
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              if (failNext) {
+                failNext = false;
+                transport.replyError(id, -32000, 'auth required');
+                return true;
+              }
+              // Confirms model reset to default 'sonnet', ignores 'fast'.
+              transport.reply(id, {
+                'sessionId': 's-confirmed',
+                'configOptions': _defaultConfigOptions,
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+
+      // Failed launch does not overwrite saved 'opus'.
+      final failed = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '~',
+        workspace: AcpSessionWorkspaceOptions(
+          initialConfigOptions: const {'model': 'sonnet', 'fast': true},
+        ),
+      );
+      expect(failed, isA<AcpSessionLaunchFailed>());
+      expect(
+        (await configStore.read(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+        )).configOptions['model'],
+        'opus',
+      );
+
+      // Confirmed launch saves 'sonnet' reset and drops ignored 'fast'.
+      await startNew(
+        manager,
+        workspace: AcpSessionWorkspaceOptions(
+          initialConfigOptions: const {'model': 'sonnet', 'fast': true},
+        ),
+      );
+      final saved = await configStore.read(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+      );
+      expect(saved.configOptions, {'model': 'sonnet'});
+    });
+
+    test('does not save empty setConfigOption reply when authoritative update '
+        'kept the old value', () async {
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 's-empty-reply',
+                'configOptions': _defaultConfigOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              // Agent emits authoritative update keeping 'sonnet' and sends
+              // an empty RPC reply.
+              transport
+                ..notify('session/update', {
+                  'sessionId': 's-empty-reply',
+                  'update': {
+                    'sessionUpdate': 'config_option_update',
+                    'configOptions': _defaultConfigOptions,
+                  },
+                })
+                ..reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      final key = await startNew(manager);
+      await manager.setConfigOption(key, configId: 'model', value: 'opus');
+      expect(
+        (await configStore.read(1, AcpBuiltinProviderIds.claudeAgent)).isEmpty,
+        isTrue,
+      );
+    });
+
+    test(
+      'restores legacy model before generic configOptions so unlocked effort '
+      'choices apply',
+      () async {
+        final calls = <String>[];
+        await configStore.saveLegacyModel(
+          1,
+          AcpBuiltinProviderIds.codex,
+          'gpt-5-pro',
+        );
+        await configStore.saveConfigOption(
+          1,
+          AcpBuiltinProviderIds.codex,
+          configId: 'effort',
+          value: 'max',
+        );
+        List<Map<String, Object?>> effortOptions({
+          required bool allowMax,
+          String current = 'medium',
+        }) => [
+          {
+            'id': 'effort',
+            'name': 'Effort',
+            'category': 'thought_level',
+            'type': 'select',
+            'currentValue': current,
+            'options': [
+              {'value': 'medium', 'name': 'Medium'},
+              if (allowMax) {'value': 'max', 'name': 'Max'},
+            ],
+          },
+        ];
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'hybrid-1',
+                  'models': {
+                    'currentModelId': 'gpt-5',
+                    'availableModels': [
+                      {'modelId': 'gpt-5', 'name': 'GPT-5'},
+                      {'modelId': 'gpt-5-pro', 'name': 'GPT-5 Pro'},
+                    ],
+                  },
+                  'configOptions': effortOptions(allowMax: false),
+                });
+                return true;
+              }
+              if (method == 'session/set_model') {
+                calls.add('set_model:${params['modelId']}');
+                transport
+                  ..notify('session/update', {
+                    'sessionId': 'hybrid-1',
+                    'update': {
+                      'sessionUpdate': 'config_option_update',
+                      'configOptions': effortOptions(allowMax: true),
+                    },
+                  })
+                  ..reply(id, const <String, Object?>{});
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                calls.add(
+                  'set_config:${params['configId']}=${params['value']}',
+                );
+                transport.reply(id, {
+                  'configOptions': effortOptions(
+                    allowMax: true,
+                    current: params['value']! as String,
+                  ),
+                });
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+        await startNew(manager, providerId: AcpBuiltinProviderIds.codex);
+        expect(calls, ['set_model:gpt-5-pro', 'set_config:effort=max']);
+      },
+    );
+
+    test('suppresses legacy mode only when a matching generic mode or effort '
+        'option exists', () async {
+      final modeCalls = <String>[];
+      await configStore.saveLegacyMode(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        'plan',
+      );
+      await configStore.saveLegacyMode(1, AcpBuiltinProviderIds.codex, 'high');
+      var nextSession = 0;
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              if (++nextSession == 1) {
+                // Generic option has category 'mode' but is actually a
+                // permission selector: must NOT suppress legacy Plan mode.
+                transport.reply(id, {
+                  'sessionId': 'claude-mode',
+                  'configOptions': [
+                    {
+                      'id': 'approval_mode',
+                      'name': 'Approval',
+                      'category': 'mode',
+                      'type': 'select',
+                      'currentValue': 'ask',
+                      'options': [
+                        {'value': 'ask', 'name': 'Ask'},
+                        {'value': 'yolo', 'name': 'YOLO'},
+                      ],
+                    },
+                  ],
+                  'modes': {
+                    'currentModeId': 'build',
+                    'availableModes': [
+                      {'id': 'build', 'name': 'Build'},
+                      {'id': 'plan', 'name': 'Plan'},
+                    ],
+                  },
+                });
+              } else {
+                // Generic effort option MUST suppress legacy effort mode.
+                transport.reply(id, {
+                  'sessionId': 'codex-mode',
+                  'configOptions': [
+                    {
+                      'id': 'effort',
+                      'name': 'Effort',
+                      'category': 'thought_level',
+                      'type': 'select',
+                      'currentValue': 'medium',
+                      'options': [
+                        {'value': 'medium', 'name': 'Medium'},
+                        {'value': 'high', 'name': 'High'},
+                      ],
+                    },
+                  ],
+                  'modes': {
+                    'currentModeId': 'medium',
+                    'availableModes': [
+                      {'id': 'low', 'name': 'Low'},
+                      {'id': 'medium', 'name': 'Medium'},
+                      {'id': 'high', 'name': 'High'},
+                    ],
+                  },
+                });
+              }
+              return true;
+            }
+            if (method == 'session/set_mode') {
+              modeCalls.add('${params['sessionId']}:${params['modeId']}');
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      await startNew(manager);
+      await startNew(manager, providerId: AcpBuiltinProviderIds.codex);
+      expect(modeCalls, ['claude-mode:plan']);
+    });
+
+    test(
+      'preserves host YOLO protection when restarting an empty session',
+      () async {
+        const optionsWithSandbox = <Map<String, Object?>>[
+          ..._defaultConfigOptions,
+          {
+            'id': 'sandbox',
+            'name': 'Sandbox',
+            'category': 'permissions',
+            'type': 'select',
+            'currentValue': 'yolo',
+            'options': [
+              {'value': 'ask', 'name': 'Ask'},
+              {'value': 'yolo', 'name': 'YOLO'},
+            ],
+          },
+        ];
+        await configStore.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'sandbox': 'ask'},
+          permissionOptionIds: const {'sandbox'},
+        );
+        final setCalls = <String>[];
+        var nextSession = 0;
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'restart-${++nextSession}',
+                  'configOptions': optionsWithSandbox,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                setCalls.add('${params['configId']}=${params['value']}');
+                transport.reply(id, {
+                  'configOptions': _applyOptionChange(
+                    optionsWithSandbox,
+                    params['configId']! as String,
+                    params['value']!,
+                  ),
+                });
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+        final key = await startNew(manager, autoApprovePermissions: true);
+        expect(setCalls, ['model=opus']);
+
+        setCalls.clear();
+        final restarted = await manager.restartSession(key);
+        expect(restarted, isA<AcpSessionLaunchStarted>());
+        expect(setCalls, ['model=opus']);
+      },
+    );
+
+    test(
+      'skips saved permissionOptionIds on YOLO host even when new session '
+      'omits category, and clears one-time initialConfigOptions on restart',
+      () async {
+        const optionsWithoutCategory = <Map<String, Object?>>[
+          ..._defaultConfigOptions,
+          {
+            'id': 'sandbox',
+            'name': 'Sandbox',
+            'type': 'select',
+            'currentValue': 'yolo',
+            'options': [
+              {'value': 'ask', 'name': 'Ask'},
+              {'value': 'yolo', 'name': 'YOLO'},
+            ],
+          },
+        ];
+        await configStore.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'sandbox': 'ask'},
+          permissionOptionIds: const {'sandbox'},
+        );
+        final setCalls = <String>[];
+        final newPayloads = <Object?>[];
+        var nextSession = 0;
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            agentCapabilities: const {
+              'loadSession': true,
+              'sessionCapabilities': {'options': <String, Object?>{}},
+            },
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                newPayloads.add(params['configOptions']);
+                var opts = optionsWithoutCategory;
+                final sent = params['configOptions'];
+                if (sent is List) {
+                  for (final entry in sent.whereType<Map>()) {
+                    opts = _applyOptionChange(
+                      opts,
+                      entry['configId']! as String,
+                      entry['value']!,
+                    );
+                  }
+                }
+                transport.reply(id, {
+                  'sessionId': 's-${++nextSession}',
+                  'configOptions': opts,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                setCalls.add('${params['configId']}=${params['value']}');
+                transport.reply(id, {
+                  'configOptions': _applyOptionChange(
+                    optionsWithoutCategory,
+                    params['configId']! as String,
+                    params['value']!,
+                  ),
+                });
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+
+        final key = await startNew(
+          manager,
+          autoApprovePermissions: true,
+          workspace: AcpSessionWorkspaceOptions(
+            initialConfigOptions: const {'model': 'sonnet'},
+          ),
+        );
+        await manager.setConfigOption(key, configId: 'model', value: 'opus');
+        newPayloads.clear();
+        setCalls.clear();
+
+        final restarted = await manager.restartSession(key);
+        expect(restarted, isA<AcpSessionLaunchStarted>());
+        expect(newPayloads.single, [
+          {'configId': 'model', 'value': 'opus'},
+        ]);
+        expect(setCalls, isEmpty);
+      },
+    );
+  });
+}

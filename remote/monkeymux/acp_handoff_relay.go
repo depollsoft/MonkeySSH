@@ -64,6 +64,9 @@ type handoffRelayedRequest struct {
 	childID    json.RawMessage
 	childKey   string
 	permission bool
+	// withdrawn is set when it was taken back, which can be before clients
+	// were sent it.
+	withdrawn bool
 }
 
 func handoffRelaysUpdate(params json.RawMessage) bool {
@@ -97,6 +100,10 @@ func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, 
 	task.announcing.Lock()
 	defer task.announcing.Unlock()
 	s.mu.Lock()
+	if task.forgotten {
+		s.mu.Unlock()
+		return
+	}
 	reported := map[string]string{"state": "idle", "stopReason": "end_turn"}
 	switch {
 	case task.status == handoffTaskRunning && len(task.relayed) > 0:
@@ -315,9 +322,11 @@ func (s *handoffBridgeState) relay(b *acpBridge, task *handoffTask, frame acpHos
 		modelChanged := s.observeHandoffSessionUpdate(task, frame.envelope.Params)
 		if handoffRelaysUpdate(frame.envelope.Params) {
 			s.mu.Lock()
-			own := task.childSession
+			own, forgotten := task.childSession, task.forgotten
 			s.mu.Unlock()
-			b.hostPublishLive(handoffShowAs(frame.data, own, task.shown))
+			if !forgotten {
+				b.hostPublishLive(handoffShowAs(frame.data, own, task.shown))
+			}
 		}
 		if modelChanged {
 			go s.announce(b, task, false)
@@ -332,10 +341,10 @@ func (s *handoffBridgeState) relayRequest(b *acpBridge, task *handoffTask, frame
 		return
 	}
 	s.mu.Lock()
-	own := task.childSession
+	own, forgotten := task.childSession, task.forgotten
 	s.mu.Unlock()
 	var fields map[string]json.RawMessage
-	if (!permission && method != acpElicitationMethod) ||
+	if forgotten || (!permission && method != acpElicitationMethod) ||
 		json.Unmarshal(handoffShowAs(frame.data, own, task.shown), &fields) != nil {
 		handoffRefuseRequest(task.child, frame.envelope.ID, permission)
 		return
@@ -376,27 +385,54 @@ func (s *handoffBridgeState) relayRequest(b *acpBridge, task *handoffTask, frame
 		}
 	}
 	s.mu.Lock()
-	s.nextRelay++
-	rawID, _ := json.Marshal(fmt.Sprintf("%s%d", acpHostRelayIDPrefix, s.nextRelay))
-	key := acpRequestKey(rawID)
-	task.relayed[key] = handoffRelayedRequest{
-		childID:    frame.envelope.ID,
-		childKey:   acpRequestKey(frame.envelope.ID),
-		permission: permission,
-	}
-	s.mu.Unlock()
-	fields["id"] = rawID
-	data, err := json.Marshal(fields)
-	b.addHostRoute(key, func(response json.RawMessage) { s.answerRelayed(b, task, key, response) })
-	if err != nil || !b.hostPublishLive(data) {
-		b.dropHostRoute(key)
-		s.mu.Lock()
-		delete(task.relayed, key)
+	if task.forgotten {
 		s.mu.Unlock()
 		handoffRefuseRequest(task.child, frame.envelope.ID, permission)
 		return
 	}
+	s.nextRelay++
+	rawID, _ := json.Marshal(fmt.Sprintf("%s%d", acpHostRelayIDPrefix, s.nextRelay))
+	key := acpRequestKey(rawID)
+	request := &handoffRelayedRequest{
+		childID:    frame.envelope.ID,
+		childKey:   acpRequestKey(frame.envelope.ID),
+		permission: permission,
+	}
+	task.relayed[key] = request
+	s.mu.Unlock()
+	fields["id"] = rawID
+	data, err := json.Marshal(fields)
+	b.addHostRoute(key, func(response json.RawMessage) { s.answerRelayed(b, task, key, response) })
+	published := err == nil && b.hostPublishLive(data)
+	s.mu.Lock()
+	withdrawn := request.withdrawn
+	if !published {
+		delete(task.relayed, key)
+	}
+	s.mu.Unlock()
+	if withdrawn {
+		// Its provider has its answer. Clients may have been told that the
+		// request is gone before they got it.
+		b.withdrawHostRequest(key)
+		return
+	}
+	if !published {
+		b.dropHostRoute(key)
+		handoffRefuseRequest(task.child, frame.envelope.ID, permission)
+		return
+	}
 	s.announce(b, task, false)
+}
+
+// withdrawHostRequest tells clients that a request the bridge published
+// under key needs no answer any more.
+func (b *acpBridge) withdrawHostRequest(key string) {
+	b.dropHostRoute(key)
+	b.hostPublish(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  acpCancelRequestMethod,
+		"params":  map[string]any{"requestId": json.RawMessage(key)},
+	})
 }
 
 // answerRelayed carries a client's answer back to the provider that asked.
@@ -427,27 +463,23 @@ func (s *handoffBridgeState) answerRelayed(b *acpBridge, task *handoffTask, key 
 func (s *handoffBridgeState) withdrawRequests(b *acpBridge, task *handoffTask, childKey string, answer bool) {
 	type withdrawn struct {
 		key     string
-		request handoffRelayedRequest
+		request *handoffRelayedRequest
 	}
 	var requests []withdrawn
 	s.mu.Lock()
 	for key, request := range task.relayed {
 		if childKey == "" || request.childKey == childKey {
+			request.withdrawn = true
 			requests = append(requests, withdrawn{key, request})
 			delete(task.relayed, key)
 		}
 	}
 	s.mu.Unlock()
 	for _, entry := range requests {
-		b.dropHostRoute(entry.key)
 		if answer {
 			handoffRefuseRequest(task.child, entry.request.childID, entry.request.permission)
 		}
-		b.hostPublish(map[string]any{
-			"jsonrpc": "2.0",
-			"method":  acpCancelRequestMethod,
-			"params":  map[string]any{"requestId": json.RawMessage(entry.key)},
-		})
+		b.withdrawHostRequest(entry.key)
 	}
 	if len(requests) > 0 {
 		go s.announce(b, task, false)

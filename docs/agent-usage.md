@@ -11,7 +11,9 @@ are account allowances, not usage attributed to an individual conversation.
 Overlapping usage requests for the same installed rows and executable paths
 share one in-flight check, including retryable failures. Changed selections wait
 for the active check and then request their own results. Cached usage is reused
-only for the same SSH session and agent executable path. ACP adapters do not request usage.
+only for the same SSH session and agent executable path. Agent Management does not
+ask ACP adapters for usage. A native chat does, see
+[Limits an agent reports in its chat](#limits-an-agent-reports-in-its-chat).
 
 Every supported agent has a reader:
 
@@ -190,6 +192,26 @@ usage even after dismissal and with usage rings disabled. Usage rings alone cann
 trigger it. Plain terminal panes have no structured prompt failure to match,
 so the app leaves their output alone. Agent Management remains available.
 
+## Limits an agent reports in its chat
+
+An ACP agent that advertises `quota` (an unstable draft of the protocol; Claude
+Code with `claude-agent-acp` and Codex with `codex-acp` do) tells its chat the
+account's limits. The app asks with `quota/status` when a session becomes ready,
+after sign-in or sign-out and after a reconnect. The agent sends
+`quota/status_update` when the figures change, so nothing polls.
+
+- **Usage limits** in the chat's menu lists every pool and meter as the agent
+  names them, with a link to the provider's page when it is an `https` address.
+  It appears once the agent reports a limit. It is part of the free chat, like
+  the agent's own `/usage`.
+- A turn that ends with `Quota exceeded` (`-32003`) says which limit was reached
+  and when it resets, in the time of this device, as far as the agent told.
+- An agent that answers `quota/status` with an error has no known limits, and
+  the menu entry goes away.
+
+The figures stay in memory with the session. They never reach diagnostics or
+telemetry, which only count pools.
+
 ## MonkeyMux usage rings · Pro
 
 Claude Code, Codex, Muse Code, Antigravity, Grok Build, and Pi can show remaining account
@@ -224,7 +246,11 @@ rings and stops polling without overwriting the preference.
 A visible, connected, foreground icon requests only its agent's quotas. The
 initial path/version probe targets that CLI and never fetches upstream version
 metadata or installs anything. Claude and Pi refresh normally every ten minutes;
-other agents use five minutes. Refreshes honor the shared cache and longer provider
+other agents use five minutes. While a native chat on the same host has reported
+the Claude or Codex account's limits within that time, the rings use its figures
+and skip the read. A report without the account-wide windows the last read had, or
+from before a redeemed reset, is not used.
+Refreshes honor the shared cache and longer provider
 cooldowns, with a bounded refresh at a reported reset only when not throttled.
 Hiding the bar, covering the terminal route, disabling rings, disconnecting, or
 backgrounding the app stops scheduled checks. Already-started requests remain

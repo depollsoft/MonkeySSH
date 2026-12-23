@@ -942,10 +942,12 @@ final class AcpClientCapabilityService {
   /// for adapters that predate the stable capability.
   AcpClientCapabilities get capabilities => AcpClientCapabilities(
     sessionActivity: true,
-    // The chat offers suggestions above the composer and forks at cursors
-    // from the transcript (session state and timeline track both).
+    // The chat offers suggestions above the composer, and forks at cursors
+    // and rewinds to them from the transcript (session state and timeline
+    // track them).
     promptSuggestions: true,
     cursors: true,
+    rewind: true,
     terminalAuth: true,
     meta: const <String, Object?>{
       'steering': <String, Object?>{'supported': true},
@@ -982,6 +984,7 @@ final class AcpClientCapabilityService {
       sessionActivity: attended.sessionActivity,
       promptSuggestions: attended.promptSuggestions,
       cursors: attended.cursors,
+      rewind: attended.rewind,
       booleanConfigOptions: attended.booleanConfigOptions,
       terminalAuth: attended.terminalAuth,
       elicitationForm: attended.elicitationForm,

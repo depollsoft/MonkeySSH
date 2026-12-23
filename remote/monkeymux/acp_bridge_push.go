@@ -17,6 +17,7 @@ const (
 	acpPermissionRequestMethod       = "session/request_permission"
 	acpElicitationMethod             = "elicitation/create"
 	acpPromptMethod                  = "session/prompt"
+	acpRewindMethod                  = "session/rewind"
 	acpPushKindPermission            = "permission"
 	acpPushKindInput                 = "input"
 	acpMaxObservedMessageSessions    = 64

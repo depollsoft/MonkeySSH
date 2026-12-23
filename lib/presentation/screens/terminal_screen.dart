@@ -134,6 +134,7 @@ import '../widgets/acp_native_starting_view.dart';
 import '../widgets/acp_new_session_sheet.dart';
 import '../widgets/acp_ongoing_activity_bar.dart'
     show buildAcpActivitySummarySpan;
+import '../widgets/acp_prompt_rail.dart' show AcpPromptRail;
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_tool_chrome.dart' show AcpCardMetrics;
 import '../widgets/agent_forwarding_indicator.dart';
@@ -15993,12 +15994,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // the bottom page.
     final showsProppedControls =
         verticalBar == null && terminalFoldLayout == TerminalFoldLayout.propped;
+    // Held like a book, a bar on the left edge is on the navigator's page.
+    final verticalBarBesideContent =
+        verticalBar != null &&
+        (terminalFoldLayout != TerminalFoldLayout.book ||
+            verticalBar.edge == SystemVerticalBarEdge.right);
     // The controls standing as keys outside the title bar, or null when the
     // title bar holds them all.
     final keyControls = verticalBar != null
         ? resolveTerminalVerticalBarControls(
             available: keyControlsAvailable,
-            capacity: verticalBarItemCapacity(verticalBarColumn!),
+            capacity: resolveTerminalVerticalBarCapacity(
+              column: verticalBarColumn!,
+              available: keyControlsAvailable,
+              // A chat's prompt rail stands in the bar between the keys,
+              // clear of the conversation. The room is kept while any chat
+              // shows, so the keys do not move as the controls come and go.
+              reservedExtent: showsNativeAgent && verticalBarBesideContent
+                  ? AcpPromptRail.minHeight
+                  : 0,
+            ),
           )
         : showsProppedControls
         ? resolveTerminalVerticalBarControls(
@@ -16377,10 +16392,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ),
     );
     final verticalBarFreeBand =
-        verticalBar == null ||
-            (_isTmuxBarExpanded && isTmuxBarOverlay) ||
-            (terminalFoldLayout == TerminalFoldLayout.book &&
-                verticalBar.edge != SystemVerticalBarEdge.right)
+        !verticalBarBesideContent || (_isTmuxBarExpanded && isTmuxBarOverlay)
         ? null
         : resolveVerticalBarFreeBand(
             verticalBarColumn!,

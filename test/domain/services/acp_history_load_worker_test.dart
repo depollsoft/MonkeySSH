@@ -573,6 +573,27 @@ void main() {
       );
     });
 
+    test('leaves a subagent that a rewind removed to the controller', () {
+      final removed = {
+        ..._subagent('kid'),
+        '_meta': {
+          'monkeyssh': {'removed': true},
+        },
+      };
+      for (final children in [
+        const <String, String>{},
+        const {'kid': _session},
+      ]) {
+        _sequence = 0;
+        final absorber = _absorber(children: children);
+        final items = <Object>[];
+        absorber.addWireText(_hello() + _frame(_update(removed)), items);
+        expect(absorber.childQuery, isNull);
+        expect(absorber.timeline.isEmpty, isTrue);
+        expect(_passed(items).last['sequence'], 1);
+      }
+    });
+
     test('applies a historical announcement as the transport delivers it', () {
       final announcement = {
         ..._subagent('kid'),

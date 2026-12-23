@@ -169,6 +169,9 @@ func (b *acpBridge) rootSessionIDLocked(sessionID string) string {
 	if index, ok := b.childIndex[sessionID]; ok && b.childAssociations[index].root != "" {
 		return b.childAssociations[index].root
 	}
+	if child := b.rewoundChildren[sessionID]; child.root != "" {
+		return child.root
+	}
 	return sessionID
 }
 

@@ -250,7 +250,13 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   final announced = <String, Map<String, Object?>>{};
   final announcedRecords = <String, d.AcpActivityRecord>{};
   final announcedParentScope = <String, String?>{};
+  final messageIds = <({String? scope, String id}), String>{};
   for (final child in domainEntries.whereType<d.AcpActivityRecord>()) {
+    if (child.kind == 'message') {
+      messageIds[(scope: child.scope, id: child.id)] = acpPresentationEntryId(
+        child,
+      );
+    }
     if (child.kind != 'child') continue;
     announced[child.id] = child.fields;
     announcedRecords[child.id] = child;
@@ -348,6 +354,7 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
         participants: participants,
         announcedParentScope: announcedParentScope,
         rootSessionId: state.key.acpSessionId,
+        messageIds: messageIds,
       ),
       d.AcpToolCallEntry()
           when entry.content.any((item) => item is d.AcpToolSessionReference) ||
@@ -620,6 +627,7 @@ AcpTimelineEntry? _mapActivity(
   Map<String, String> participants = const {},
   Map<String, String?> announcedParentScope = const {},
   String? rootSessionId,
+  Map<({String? scope, String id}), String> messageIds = const {},
 }) {
   final id = acpPresentationEntryId(record);
   final parent = record.scope == null ? null : d.acpChildGroup(record.scope!);
@@ -723,7 +731,39 @@ AcpTimelineEntry? _mapActivity(
         ? null
         : _mapMessage(record.body, streaming: false)
               as AcpAssistantMessageEntry?,
+    linkedMessage: record.kind == 'message'
+        ? _linkedMessage(record, rootSessionId, participants, messageIds)
+        : null,
   );
+}
+
+/// Finds a message's row in the subagent at its other end. There is none
+/// while the agent has not linked the two, once that row left the transcript,
+/// or when the other end is the main chat, which is a Back away.
+AcpLinkedMessage? _linkedMessage(
+  d.AcpActivityRecord record,
+  String? rootSessionId,
+  Map<String, String> participants,
+  Map<({String? scope, String id}), String> messageIds,
+) {
+  final fields = record.fields;
+  final here = record.scope ?? rootSessionId;
+  // Each end names the other's copy: a sender the recipient's, and back.
+  for (final (session, message) in [
+    (fields['recipientSessionId'], fields['recipientMessageId']),
+    (fields['senderSessionId'], fields['senderMessageId']),
+  ]) {
+    if (session is! String || message is! String) continue;
+    if (session == here || session == rootSessionId) continue;
+    final entryId = messageIds[(scope: session, id: message)];
+    if (entryId == null) continue;
+    return AcpLinkedMessage(
+      groupId: d.acpChildGroup(session),
+      entryId: entryId,
+      sessionName: participants[session] ?? 'Subagent',
+    );
+  }
+  return null;
 }
 
 // A transcript can replay a tool that was running when the session ended.
@@ -2889,7 +2929,39 @@ AcpResourceRef _resourceLinkRef(d.AcpResourceLinkContent block) =>
       name: block.title ?? block.name,
       mimeType: block.mimeType,
       sizeBytes: block.size,
+      icons: _resourceIcons(block.extensions['icons']),
     );
+
+/// The most characters of a `data:` icon the chat draws.
+const _maxResourceIconChars = 64 * 1024;
+
+final _resourceIconPattern = RegExp(
+  '^data:image/(png|jpeg|gif|webp);base64,',
+  caseSensitive: false,
+);
+
+/// Keeps the inline bitmap icons of a resource link.
+///
+/// An icon can also be an `https:` address. The chat never fetches images from
+/// the web by itself, which would tell their host who reads the chat and when,
+/// so those links keep the usual icon.
+List<AcpResourceIcon> _resourceIcons(Object? icons) {
+  if (icons is! List) return const [];
+  return [
+    for (final icon in icons.take(8))
+      if (icon case {'src': final String src}
+          when src.length <= _maxResourceIconChars &&
+              _resourceIconPattern.hasMatch(src))
+        (
+          image: AcpImageContent(uri: src),
+          dark: switch (icon['theme']) {
+            'dark' => true,
+            'light' => false,
+            _ => null,
+          },
+        ),
+  ];
+}
 
 /// Maps an embedded resource, keeping a bounded copy of its text so it can be
 /// read in the app even when its URI is not a path the client can open.
@@ -4098,6 +4170,7 @@ AcpStatusEntry? _mapFatalStatus(d.AcpSessionState state) {
     return AcpStatusEntry(
       id: 'status-error',
       message: error.message,
+      limit: error.limit,
       severity: _severityForError(error.kind),
     );
   }

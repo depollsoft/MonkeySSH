@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../../domain/models/acp_cursor_placement.dart';
 import '../../domain/models/acp_timeline.dart' as d;
 import 'acp_timeline_mapper.dart';
 
@@ -57,38 +58,11 @@ final class AcpForkPoint {
 Map<String, List<AcpForkPoint>> acpForkPoints(d.AcpTimeline timeline) {
   final cursors = timeline.cursors;
   if (cursors.isEmpty) return const {};
-  // Index each root entity by anchor type and id. A message id can recur;
-  // `before` uses the first entry with it, `after` the last.
-  final first = <(String, String), d.AcpTimelineEntry>{};
-  final last = <(String, String), d.AcpTimelineEntry>{};
-  void index(String type, String? id, d.AcpTimelineEntry entry) {
-    if (id == null || id.isEmpty) return;
-    first.putIfAbsent((type, id), () => entry);
-    last[(type, id)] = entry;
-  }
-
-  for (final entry in timeline.entries) {
-    switch (entry) {
-      case d.AcpMessageEntry(parentToolCallId: null, :final messageId):
-        index(
-          switch (entry.role) {
-            d.AcpMessageRole.user => 'user_message',
-            d.AcpMessageRole.agent => 'agent_message',
-            d.AcpMessageRole.thought => 'agent_thought',
-          },
-          messageId,
-          entry,
-        );
-      case d.AcpToolCallEntry(parentToolCallId: null, :final toolCallId):
-        index('tool_call', toolCallId, entry);
-      case d.AcpActivityRecord(scope: null, kind: 'compaction', :final id):
-        index('compaction', id, entry);
-      case d.AcpActivityRecord(scope: null, kind: 'message', :final id):
-        index('session_message', id, entry);
-      default:
-        break;
-    }
-  }
+  final entries = timeline.entries;
+  final placement = AcpCursorPlacement(
+    entries,
+    userMessageAliases: timeline.userMessageAliases,
+  );
 
   final bySide = <String, Map<AcpForkSide, AcpForkPoint>>{};
   for (final cursor in cursors.values) {
@@ -107,22 +81,18 @@ Map<String, List<AcpForkPoint>> acpForkPoints(d.AcpTimeline timeline) {
       _ => null,
     };
     if (side == null || noun == null) continue;
-    final key = (anchor.type, anchor.entityId);
-    final entry = side == AcpForkSide.before ? first[key] : last[key];
-    if (entry == null) continue;
-    (bySide[acpPresentationEntryId(entry)] ??= {})[side] = AcpForkPoint(
-      cursorId: cursor.cursorId,
-      side: side,
-      noun: noun,
-    );
+    final index = placement.indexOf(anchor);
+    if (index == null) continue;
+    (bySide[acpPresentationEntryId(entries[index])] ??= {})[side] =
+        AcpForkPoint(cursorId: cursor.cursorId, side: side, noun: noun);
     // The transcript offers forks only on messages and thoughts. A point
     // after a tool call or compaction is the same position as before the
     // user's message that directly follows it, so it is offered there too.
     if (side == AcpForkSide.after &&
         (anchor.type == 'tool_call' || anchor.type == 'compaction')) {
-      final next = _nextRootEntry(timeline.entries, entry);
-      if (next case d.AcpMessageEntry(role: d.AcpMessageRole.user)) {
-        (bySide[acpPresentationEntryId(next)] ??= {}).putIfAbsent(
+      final next = placement.nextRootIndex(index);
+      if (next != null && _isUserMessage(entries[next])) {
+        (bySide[acpPresentationEntryId(entries[next])] ??= {}).putIfAbsent(
           AcpForkSide.before,
           () => AcpForkPoint(
             cursorId: cursor.cursorId,
@@ -142,22 +112,52 @@ Map<String, List<AcpForkPoint>> acpForkPoints(d.AcpTimeline timeline) {
   };
 }
 
-/// The root-session entry right after [entry], skipping a subagent's nested
-/// output, which is not on the root timeline.
-d.AcpTimelineEntry? _nextRootEntry(
-  List<d.AcpTimelineEntry> entries,
-  d.AcpTimelineEntry entry,
-) {
-  final index = entries.indexOf(entry);
-  if (index < 0) return null;
-  for (final next in entries.skip(index + 1)) {
-    final nested = switch (next) {
-      d.AcpMessageEntry(:final parentToolCallId) ||
-      d.AcpToolCallEntry(:final parentToolCallId) => parentToolCallId != null,
-      d.AcpActivityRecord(:final scope) => scope != null,
-      d.AcpModelChangeEntry() || d.AcpQuestionResponseEntry() => true,
-    };
-    if (!nested) return next;
+/// The cursor to rewind to for editing each of the user's messages in
+/// [timeline], keyed by the message's presentation entry id
+/// ([acpPresentationEntryId]).
+///
+/// That is a cursor that currently grants `rewind` and sits right before the
+/// message: anchored to it, or on ACP v1, where the agent may not have
+/// reported the message, after the entry it follows. When a prompt got no
+/// output, the next one follows the same entry, and nothing tells whose cursor
+/// it is, so none is offered. That can be a single one: agents announce none
+/// for a slash command. One that only forks says nothing about prompts: agents
+/// put one after every reply. A message too large to be held in full is left
+/// out too: editing it would send it cut short.
+Map<String, String> acpRewindCursors(d.AcpTimeline timeline) {
+  final cursors = timeline.cursors;
+  if (cursors.isEmpty) return const {};
+  final entries = timeline.entries;
+  final placement = AcpCursorPlacement(
+    entries,
+    userMessageAliases: timeline.userMessageAliases,
+  );
+  final own = <String, String>{};
+  final following = <String, Set<String>>{};
+  for (final cursor in cursors.values) {
+    final anchor = cursor.anchor;
+    if (!cursor.canRewind || anchor == null) continue;
+    final cut = placement.cutFor(anchor);
+    if (cut == null || cut >= entries.length) continue;
+    final entry = entries[cut];
+    if (!_isUserMessage(entry)) continue;
+    if ((entry as d.AcpMessageEntry).droppedSize > 0) continue;
+    final id = acpPresentationEntryId(entry);
+    if (anchor.isAfter) {
+      if (placement.sharesAnchor(cut)) continue;
+      (following[id] ??= {}).add(cursor.cursorId);
+    } else {
+      own[id] = cursor.cursorId;
+    }
   }
-  return null;
+  return Map.unmodifiable({
+    for (final MapEntry(:key, :value) in following.entries)
+      if (value.length == 1) key: value.single,
+    ...own,
+  });
 }
+
+bool _isUserMessage(d.AcpTimelineEntry entry) =>
+    entry is d.AcpMessageEntry &&
+    entry.role == d.AcpMessageRole.user &&
+    entry.parentToolCallId == null;

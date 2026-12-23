@@ -15,6 +15,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
@@ -92,8 +93,10 @@ class _ConnectedSessions extends ActiveSessionsNotifier {
 /// Opens the new-session sheet for host 1 with Claude selected.
 Future<void> _openNewSessionSheet(
   WidgetTester tester,
-  FakeAcpSessionManager manager,
-) async {
+  FakeAcpSessionManager manager, {
+  SettingsService? settings,
+  bool startInYoloMode = false,
+}) async {
   final ssh = MockSshService();
   final presets = MockAgentLaunchPresetService();
   final launchPreferences = MockHostCliLaunchPreferencesService();
@@ -101,13 +104,16 @@ Future<void> _openNewSessionSheet(
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   when(() => ssh.getSession(any())).thenReturn(null);
   when(presets.getAllPresets).thenAnswer((_) async => {});
-  when(() => launchPreferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
+  when(() => launchPreferences.getPreferencesForHost(any())).thenAnswer(
+    (_) async => HostCliLaunchPreferences(startInYoloMode: startInYoloMode),
+  );
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
         acpSessionManagerProvider.overrideWithValue(manager),
-        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+        settingsServiceProvider.overrideWithValue(
+          settings ?? MemorySettingsService(),
+        ),
         activeSessionsProvider.overrideWith(_ConnectedSessions.new),
         sshServiceProvider.overrideWithValue(ssh),
         agentLaunchPresetServiceProvider.overrideWithValue(presets),
@@ -565,6 +571,128 @@ void registerWidgetAcpSessionMetaTests() {
           manager.newSessionOptionsQueries.map((query) => query.providerId),
           [AcpBuiltinProviderIds.claudeAgent, AcpBuiltinProviderIds.codex],
         );
+      });
+
+      testWidgets('pre-populates remembered settings and sends explicit '
+          'default resets in launch options', (tester) async {
+        final settings = MemorySettingsService();
+        final store = AcpAgentConfigStore(settings);
+        await store.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'effort': 'max'},
+        );
+        // Default model (Sonnet) only lists Medium/High effort; 'max' belongs
+        // to the remembered model (Opus).
+        final optionsWithModelDependentEffort = AcpSessionOptions(
+          configOptions: [
+            ..._options.configOptions,
+            const AcpSelectConfigOption(
+              id: 'effort',
+              name: 'Effort',
+              category: 'thought_level',
+              currentValue: 'medium',
+              options: [
+                AcpConfigValue(value: 'medium', name: 'Medium'),
+                AcpConfigValue(value: 'high', name: 'High'),
+              ],
+            ),
+          ],
+        );
+        final manager = FakeAcpSessionManager()
+          ..newSessionOptionsResult = optionsWithModelDependentEffort
+          ..startNewSessionResult = AcpSessionLaunchStarted(_claudeKey);
+        addTearDown(manager.dispose);
+        await _openNewSessionSheet(tester, manager, settings: settings);
+
+        // Remembered model is shown immediately in the summary.
+        expect(find.text(' · Opus'), findsOneWidget);
+
+        final toggle = find.byKey(
+          const ValueKey('acp-new-session-options-toggle'),
+        );
+        await tester.ensureVisible(toggle);
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+
+        // Remembered model-dependent effort ('max') stays visible while Opus
+        // is selected.
+        expect(find.text('max'), findsOneWidget);
+
+        // Switching model back to the agent default (Sonnet) stops displaying
+        // 'max' (which Sonnet does not offer) and emits a reset to 'medium'
+        // along with 'model': 'sonnet' in initialConfigOptions.
+        final model = find.widgetWithText(ListTile, 'Model');
+        await tester.ensureVisible(model);
+        await tester.tap(model);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Sonnet'));
+        await tester.pumpAndSettle();
+        expect(find.text('max'), findsNothing);
+        expect(find.text('Medium'), findsOneWidget);
+
+        final start = find.widgetWithText(FilledButton, 'Start session');
+        await tester.ensureVisible(start);
+        await tester.tap(start);
+        await tester.pumpAndSettle();
+
+        final sent = manager.startWorkspaces.single!.initialConfigOptions;
+        expect(sent, {'model': 'sonnet', 'effort': 'medium'});
+        expect(manager.startWorkspaces.single!.initialConfigModelOptionIds, {
+          'model',
+        });
+        // Sheet does not pre-write storage before AcpSessionManager confirms
+        // the launch on session/new.
+        final saved = await store.read(1, AcpBuiltinProviderIds.claudeAgent);
+        expect(saved.configOptions, {'model': 'opus', 'effort': 'max'});
+      });
+
+      testWidgets('does not pre-fill saved permission options when host YOLO '
+          'mode is enabled', (tester) async {
+        final settings = MemorySettingsService();
+        final store = AcpAgentConfigStore(settings);
+        await store.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'approval_policy': 'ask'},
+        );
+        final optionsWithPermission = AcpSessionOptions(
+          configOptions: [
+            ..._options.configOptions,
+            const AcpSelectConfigOption(
+              id: 'approval_policy',
+              name: 'Approval',
+              category: 'permissions',
+              currentValue: 'yolo',
+              options: [
+                AcpConfigValue(value: 'ask', name: 'Ask'),
+                AcpConfigValue(value: 'yolo', name: 'YOLO'),
+              ],
+            ),
+          ],
+        );
+        final manager = FakeAcpSessionManager()
+          ..newSessionOptionsResult = optionsWithPermission
+          ..startNewSessionResult = AcpSessionLaunchStarted(_claudeKey);
+        addTearDown(manager.dispose);
+        await _openNewSessionSheet(
+          tester,
+          manager,
+          settings: settings,
+          startInYoloMode: true,
+        );
+
+        // Model is pre-filled from saved config.
+        expect(find.text(' · Opus'), findsOneWidget);
+        final toggle = find.byKey(
+          const ValueKey('acp-new-session-options-toggle'),
+        );
+        await tester.ensureVisible(toggle);
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        // Permission option keeps host YOLO default rather than saved Ask.
+        expect(find.text('YOLO'), findsOneWidget);
+        expect(find.text('Ask'), findsNothing);
       });
 
       testWidgets('nothing shows without a running agent, and a failure says '

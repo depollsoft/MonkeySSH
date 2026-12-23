@@ -674,7 +674,9 @@ void registerDomainModelsAcpTimelineTests() {
       test(
         'does not suppress unrelated user updates after non-echoed turns',
         () {
-          final builder = AcpTimelineBuilder();
+          final builder = AcpTimelineBuilder(
+            limits: const AcpTimelineLimits(maxEntries: 500),
+          );
           for (var turn = 0; turn < 600; turn++) {
             builder
               ..appendLocalUserPrompt([AcpTextContent('prompt-$turn')])
@@ -1043,6 +1045,21 @@ void registerDomainModelsAcpTimelineTests() {
     });
 
     group('AcpTimelineBuilder bounded memory', () {
+      test('a long tool-heavy chat keeps its first prompt', () {
+        final builder = AcpTimelineBuilder()
+          ..appendLocalUserPrompt(const [AcpTextContent('the first prompt')]);
+        for (var index = 0; index < 1500; index++) {
+          builder.apply(
+            AcpToolCallUpdate(toolCallId: 'tool-$index', isInitial: true),
+            createSnapshot: false,
+          );
+        }
+        final timeline = builder.snapshot();
+        expect(timeline.entries, hasLength(1501));
+        expect(timeline.entries.first, isA<AcpMessageEntry>());
+        expect(timeline.overflowed, isFalse);
+      });
+
       test('drops the oldest entries once maxEntries is exceeded', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(maxEntries: 3),

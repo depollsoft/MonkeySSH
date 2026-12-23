@@ -14,6 +14,7 @@ import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../domain/models/acp_elicitation_questions.dart';
+import '../../domain/models/acp_quota.dart';
 import '../../domain/models/mcp_ui.dart';
 
 /// Streaming lifecycle of a piece of assistant content.
@@ -458,6 +459,29 @@ final class AcpUsageEntry extends AcpTimelineEntry {
   List<Object?> get props => [id, usage];
 }
 
+/// The row of a message between sessions in the other session's transcript.
+@immutable
+class AcpLinkedMessage extends Equatable {
+  /// Creates a link to [entryId] in the subagent transcript [groupId].
+  const AcpLinkedMessage({
+    required this.groupId,
+    required this.entryId,
+    required this.sessionName,
+  });
+
+  /// The [AcpSubagentTranscriptEntry.launchToolCallId] of the other session.
+  final String groupId;
+
+  /// The [AcpTimelineEntry.id] of the row there.
+  final String entryId;
+
+  /// What the chat calls the other session.
+  final String sessionName;
+
+  @override
+  List<Object?> get props => [groupId, entryId, sessionName];
+}
+
 /// A status, stop-reason, or error entry.
 final class AcpStatusEntry extends AcpTimelineEntry {
   /// Creates a status entry.
@@ -471,6 +495,8 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     this.body,
     this.severity = AcpStatusSeverity.info,
     this.detail,
+    this.limit,
+    this.linkedMessage,
     this.stop = AcpSubagentStop.unavailable,
   });
 
@@ -498,6 +524,13 @@ final class AcpStatusEntry extends AcpTimelineEntry {
   /// Optional secondary detail line.
   final String? detail;
 
+  /// The usage limit this error is about, when the agent reported one.
+  final AcpReachedLimit? limit;
+
+  /// Where a subagent's transcript holds this message, when the agent linked
+  /// the two.
+  final AcpLinkedMessage? linkedMessage;
+
   @override
   List<Object?> get props => [
     id,
@@ -505,6 +538,8 @@ final class AcpStatusEntry extends AcpTimelineEntry {
     message,
     severity,
     detail,
+    limit,
+    linkedMessage,
     groupId,
     subagentStatus,
     subagentDescription,
@@ -754,6 +789,10 @@ class AcpAudioClip extends Equatable {
   List<Object?> get props => [data, mimeType, sizeBytes, label];
 }
 
+/// An icon an agent sent with a resource link, and whether it was drawn for a
+/// dark background. A null [dark] suits both.
+typedef AcpResourceIcon = ({AcpImageContent image, bool? dark});
+
 /// A reference to a file or resource, rendered as a chip.
 @immutable
 class AcpResourceRef extends Equatable {
@@ -764,6 +803,7 @@ class AcpResourceRef extends Equatable {
     this.mimeType,
     this.sizeBytes,
     this.text,
+    this.icons = const [],
   });
 
   /// The resource URI or path.
@@ -782,6 +822,20 @@ class AcpResourceRef extends Equatable {
   /// contents inline instead of a link. Viewable without opening [uri].
   final String? text;
 
+  /// Icons for this resource, all of them inline images.
+  final List<AcpResourceIcon> icons;
+
+  /// The icon to draw on a [dark] or light background, or null when the agent
+  /// sent none for it.
+  AcpImageContent? iconFor({required bool dark}) {
+    AcpImageContent? any;
+    for (final icon in icons) {
+      if (icon.dark == dark) return icon.image;
+      if (icon.dark == null) any ??= icon.image;
+    }
+    return any;
+  }
+
   /// The name to display for this resource.
   String get displayName {
     final explicit = name;
@@ -795,7 +849,7 @@ class AcpResourceRef extends Equatable {
   }
 
   @override
-  List<Object?> get props => [uri, name, mimeType, sizeBytes, text];
+  List<Object?> get props => [uri, name, mimeType, sizeBytes, text, icons];
 }
 
 /// Lifecycle status of an ACP tool call.

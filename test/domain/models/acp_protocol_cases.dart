@@ -624,6 +624,21 @@ void registerAcpProtocolTests() {
       });
     });
 
+    test('advertises rewind on both protocol versions', () {
+      const capabilities = AcpClientCapabilities(
+        booleanConfigOptions: false,
+        rewind: true,
+      );
+      const session = {
+        'session': {'rewind': <String, Object?>{}},
+      };
+      expect(
+        capabilities.toJson(),
+        containsPair('session', session['session']),
+      );
+      expect(capabilities.toV2Json(), session);
+    });
+
     test('parses prompt suggestions, keeping only text and links', () {
       final update = AcpSessionUpdate.fromJson({
         'sessionUpdate': 'prompt_suggestions_update',

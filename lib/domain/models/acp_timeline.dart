@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../services/acp_v2_terminal_decoder.dart';
 import 'acp_attachment.dart';
 import 'acp_content.dart';
+import 'acp_cursor_placement.dart';
 import 'acp_elicitation_questions.dart';
 import 'acp_json.dart';
 import 'acp_session_cursors.dart';
@@ -34,7 +35,7 @@ const int kAcpToolStreamedOutputMaxChars = 64 * 1024;
 final class AcpTimelineLimits {
   /// Creates timeline limits.
   const AcpTimelineLimits({
-    this.maxEntries = 500,
+    this.maxEntries = 2000,
     this.maxEntryBytes = 1024 * 1024,
     this.maxRetainedImageBytes = kAcpAttachmentImageDisplayMaxBytes,
     this.maxRetainedAudioBytes = kAcpAttachmentAudioMaxBytes,
@@ -45,6 +46,10 @@ final class AcpTimelineLimits {
        assert(maxRetainedMcpUiBytes >= 0);
 
   /// Maximum retained timeline entries. Oldest entries are dropped first.
+  ///
+  /// Every tool call is an entry, so a long chat holds many more than it has
+  /// prompts. Each update walks all entries to draw the chat, which keeps this
+  /// from being much higher; [maxTotalBytes] bounds the memory.
   final int maxEntries;
 
   /// Maximum approximate bytes retained for a single entry's content.
@@ -1280,6 +1285,7 @@ final class AcpTimeline {
     this.overflowed = false,
     this.source,
     this.cursors = const AcpSessionCursors.empty(),
+    this.userMessageAliases = const {},
     Map<String, AcpChildLabel> childLabels = const {},
     Map<String, AcpChildRuntime> childRuntimes = const {},
     Map<String, AcpDisplayTerminal> terminals = const {},
@@ -1297,6 +1303,7 @@ final class AcpTimeline {
       overflowed = false,
       source = null,
       cursors = const AcpSessionCursors.empty(),
+      userMessageAliases = const <String, String>{},
       childLabels = const <String, AcpChildLabel>{},
       childRuntimes = const <String, AcpChildRuntime>{},
       terminals = const <String, AcpDisplayTerminal>{},
@@ -1323,6 +1330,11 @@ final class AcpTimeline {
   /// The root session's cursors, anchored to [entries]. A replay that
   /// rebuilds the timeline rebuilds them too.
   final AcpSessionCursors cursors;
+
+  /// The id the agent gave each prompt sent from here, mapped to the local id
+  /// its entry keeps, so [cursors] can be placed on it. Empty while there are
+  /// no cursors.
+  final Map<String, String> userMessageAliases;
 
   /// Latest `title` and `description` seen for each child session announced in
   /// this timeline, retained even after its launch record is trimmed.
@@ -1353,6 +1365,10 @@ final class AcpTimeline {
       other is AcpTimeline &&
           overflowed == other.overflowed &&
           cursors == other.cursors &&
+          const MapEquality<String, String>().equals(
+            userMessageAliases,
+            other.userMessageAliases,
+          ) &&
           legacyPlanUpdateSequence == other.legacyPlanUpdateSequence &&
           const ListEquality<AcpTimelineEntry>().equals(
             entries,
@@ -3133,6 +3149,9 @@ class AcpTimelineBuilder {
       case final AcpCursorUpdate cursor when childSessionId == null:
         if (!_cursors.apply(cursor)) return null;
         return createSnapshot ? snapshot() : null;
+      case AcpSessionRewoundUpdate(:final cursorId) when childSessionId == null:
+        if (!_rewindTo(cursorId)) return null;
+        return createSnapshot ? snapshot() : null;
       // Root v1 plans live on AcpSessionState.plan rather than as timeline
       // entries, so apply() still returns null, while recording their update
       // sequence against the shared activity counter so newer v2 plan_update
@@ -3150,6 +3169,7 @@ class AcpTimelineBuilder {
       case AcpUsageUpdate():
       case AcpPromptSuggestionsUpdate():
       case AcpCursorUpdate():
+      case AcpSessionRewoundUpdate():
       case AcpStateUpdate():
       case AcpReplayCompleteUpdate():
       case AcpUnknownSessionUpdate():
@@ -3265,6 +3285,9 @@ class AcpTimelineBuilder {
     overflowed: _overflowed,
     source: _source,
     cursors: _cursors.snapshot(),
+    userMessageAliases: _cursors.snapshot().isEmpty
+        ? const {}
+        : _userMessageAliases(),
     childLabels: _childLabels,
     childRuntimes: _childRuntimes,
     terminals: {
@@ -3273,6 +3296,102 @@ class AcpTimelineBuilder {
     },
     legacyPlanUpdateSequence: _legacyPlanUpdateSequence,
   );
+
+  Map<String, String> _userMessageAliases() => {
+    for (final MapEntry(:key, :value) in _echoedRemoteUserMessages.entries)
+      key: value.localMessageId,
+    for (final MapEntry(:key, :value) in _authoritativeRemoteIdsByLocal.entries)
+      value: key,
+  };
+
+  /// Whether a rewind to [cursorId] can tell which entries to remove: the
+  /// agent announced the cursor, and its anchor is on this timeline.
+  bool canPlaceCursor(String cursorId) {
+    final anchor = _cursors.snapshot()[cursorId]?.anchor;
+    return anchor != null &&
+        AcpCursorPlacement(
+              _entries,
+              userMessageAliases: _userMessageAliases(),
+            ).indexOf(anchor) !=
+            null;
+  }
+
+  /// Removes what follows [cursorId], as `session_rewound` reports it, and
+  /// the cursors that went with it. Returns whether the cursor had a place.
+  ///
+  /// Output of a subagent that the remaining history started stays with it,
+  /// and so does the plan, which is not part of the history. Prompts still
+  /// waiting in the queue were never part of it either.
+  bool _rewindTo(String cursorId) {
+    final anchor = _cursors.snapshot()[cursorId]?.anchor;
+    if (anchor == null) return false;
+    final aliases = _userMessageAliases();
+    final entries = List<AcpTimelineEntry>.of(_entries);
+    final before = AcpCursorPlacement(entries, userMessageAliases: aliases);
+    final cut = before.cutFor(anchor);
+    if (cut == null) return false;
+
+    final keptTools = <String>{};
+    final keptChildren = <String>{};
+    bool ownerKept(String? parent) {
+      if (parent == null) return false;
+      final child = acpChildSessionId(parent);
+      return child == null
+          ? keptTools.contains(parent)
+          : keptChildren.contains(child);
+    }
+
+    final removedMessages = <String>[];
+    _entries.clear();
+    for (var i = 0; i < entries.length; i++) {
+      final entry = entries[i];
+      final keep =
+          i < cut ||
+          switch (entry) {
+            AcpMessageEntry(:final parentToolCallId) ||
+            AcpToolCallEntry(:final parentToolCallId) ||
+            AcpQuestionResponseEntry(
+              :final parentToolCallId,
+            ) => ownerKept(parentToolCallId),
+            AcpActivityRecord(:final scope, :final kind) =>
+              scope == null ? kind == 'plan' : keptChildren.contains(scope),
+            AcpModelChangeEntry() => false,
+          };
+      if (keep) {
+        _entries.add(entry);
+        if (entry is AcpToolCallEntry) keptTools.add(entry.toolCallId);
+        if (entry is AcpActivityRecord && entry.kind == 'child') {
+          keptChildren.add(entry.id);
+        }
+        continue;
+      }
+      _totalBytes -= approximateTimelineEntryBytes(entry);
+      if (entry is AcpMessageEntry) {
+        if (entry.messageId case final id?) removedMessages.add(id);
+      } else if (entry is AcpActivityRecord && entry.kind == 'child') {
+        _markChildEvicted(entry.id);
+      }
+    }
+    _openMessages.remove(null);
+    _rebuildIndexes();
+    for (final id in removedMessages) {
+      _forgetSteerEcho(id, enforceLimits: false);
+      _forgetEchoedRemoteUserMessageIds(id);
+    }
+    _clearPendingUserEcho();
+    _ambiguousReplayEcho = null;
+    _turnStartOrder = _nextOrder;
+
+    final after = AcpCursorPlacement(_entries, userMessageAliases: aliases);
+    _cursors.removeWhere((cursor) {
+      if (cursor.cursorId == cursorId) return true;
+      final anchor = cursor.anchor;
+      return anchor != null &&
+          before.indexOf(anchor) != null &&
+          after.indexOf(anchor) == null;
+    });
+    return true;
+  }
 
   /// Keeps replies sent during a load whose replay we did not adopt.
   void retainQuestionResponsesFrom(AcpTimelineBuilder loading) {
@@ -3574,6 +3693,9 @@ class AcpTimelineBuilder {
         'description',
         'senderSessionId',
         'recipientSessionId',
+        // The same message's row in the other session's transcript.
+        'senderMessageId',
+        'recipientMessageId',
       ]) {
         if (wire.containsKey(key)) fields[key] = wire[key];
       }

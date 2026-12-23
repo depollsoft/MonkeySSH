@@ -95,7 +95,8 @@ class AgentUsageWindow {
   /// Remaining balance when the provider reports no total allowance.
   final double? remaining;
 
-  /// Unit for monetary figures, currently USD only.
+  /// Unit of the amounts: a currency code such as USD, or a word such as
+  /// `credits`.
   final String? unit;
 }
 
