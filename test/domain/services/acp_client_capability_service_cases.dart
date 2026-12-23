@@ -2291,8 +2291,13 @@ final class _ModePreservingSftp implements SftpClient {
   final appliedModes = <SftpFileMode?>[];
 
   @override
-  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async =>
-      SftpFileAttrs(mode: _existingMode);
+  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
+    if (path == '/workspace/script') {
+      return SftpFileAttrs(mode: _existingMode);
+    }
+    // ignore: only_throw_errors
+    throw SftpStatusError(SftpStatusCode.noSuchFile, 'not found');
+  }
 
   @override
   Future<SftpFile> open(

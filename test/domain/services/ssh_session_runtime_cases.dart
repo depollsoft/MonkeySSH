@@ -92,6 +92,32 @@ void registerDomainServicesSshSessionRuntimeTests() {
 
       tearDown(() => session.closeShell(waitForStreams: false));
 
+      test(
+        'a completed shell without a screen listener is never reused',
+        () async {
+          final done = Completer<void>();
+          final next = MockSessionWithChannel();
+          when(() => client.isClosed).thenReturn(false);
+          when(() => shell.done).thenAnswer((_) => done.future);
+          when(() => next.stdout).thenAnswer((_) => const Stream.empty());
+          when(() => next.stderr).thenAnswer((_) => const Stream.empty());
+          when(() => next.done).thenAnswer((_) => Completer<void>().future);
+          var opens = 0;
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => opens++ == 0 ? shell : next);
+
+          Future<SSHSession> open() =>
+              session.getShell(requestPty: false, command: 'attach');
+          expect(await open(), same(shell));
+          done.complete();
+          await pumpEventQueue();
+          expect(session.resumableShell, isNull);
+          verify(shell.close).called(1);
+          expect(await Future.wait([open(), open()]), [same(next), same(next)]);
+          expect(opens, 2);
+        },
+      );
+
       test('ordinary getters share one pending channel negotiation', () async {
         final opening = Completer<SSHSession>();
         when(() => client.execute(any(), pty: any(named: 'pty')))

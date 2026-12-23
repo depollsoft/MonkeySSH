@@ -48,6 +48,7 @@ class AcpComposerDraftPersistence {
   AcpComposerDraftIdentity _identity;
   AppLifecycleListener? _lifecycle;
   Timer? _saveTimer;
+  Future<void>? _moving;
   AcpOpenedComposerDraft? _pendingRestore;
   var _started = false;
   var _applyingRestore = false;
@@ -167,9 +168,8 @@ class AcpComposerDraftPersistence {
         return;
       }
       // A resumed session may come back under a new ACP session id. The
-      // draft moves with it, written under the new id at once and before
-      // the old rows are deleted.
-      unawaited(_store.move(_identity, identity, draft));
+      // Store both key changes together and let flush await the commit.
+      _moving = _store.move(_identity, identity, draft);
       _identity = identity;
     }
     if (!_controller.isEditingQueuedPrompt) {
@@ -236,7 +236,7 @@ class AcpComposerDraftPersistence {
     _saveTimer?.cancel();
     _saveTimer = null;
     if (!_dirty || !_ready) {
-      return Future<void>.value();
+      return _moving ?? Future<void>.value();
     }
     _dirty = false;
     // Snapshot synchronously: the controller may be disposed right after.

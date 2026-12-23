@@ -152,13 +152,19 @@ class _TransferService extends RemoteFileService {
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     uploads.add(remotePath);
-    // Opening for upload creates or truncates the destination.
-    (sftp as _HostSftp).files[remotePath] = 0;
-    await onProgress?.call(1);
-    await uploadGate?.future;
-    // ignore: only_throw_errors, dartssh2 models protocol errors this way.
-    if (failAfterGate case final failure?) throw failure;
-    await onProgress?.call(2);
+    final host = sftp as _HostSftp;
+    final created = !host.files.containsKey(remotePath);
+    if (created) host.files[remotePath] = 0;
+    try {
+      await onProgress?.call(1);
+      await uploadGate?.future;
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      if (failAfterGate case final failure?) throw failure;
+      await onProgress?.call(2);
+    } on Object {
+      if (created) await host.remove(remotePath);
+      rethrow;
+    }
     completedUploads.add(remotePath);
   }
 }
@@ -1601,7 +1607,7 @@ void main() {
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
 
-    // Not "cancelled": the file may now hold part of the new contents.
+    // The failure to publish is reported even after Cancel.
     expect(sftp.removed, isEmpty);
     expect(find.text('Upload cancelled'), findsNothing);
     expect(

@@ -10,10 +10,17 @@ import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
+import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
+import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 
 import '../helpers/mocks.dart';
 
 class _MockBuildContext extends Mock implements BuildContext {}
+
+class _UnlockedAuthStateNotifier extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.notConfigured;
+}
 
 void registerRouterTests() {
   group('router', () {
@@ -325,6 +332,96 @@ void registerRouterTests() {
           expect(open(7).initiallyShowShell, isFalse);
           expect(open(8, extra: target).initiallyShowShell, isFalse);
           expect(open(7, extra: target).initiallyShowShell, isTrue);
+        },
+      );
+
+      test('terminal route drops preferred connectionId when processGeneration is stale', () {
+        final router = container.read(routerProvider);
+        final route = router.configuration.routes
+            .whereType<GoRoute>()
+            .singleWhere((r) => r.name == Routes.terminal);
+        const staleTarget = TerminalNotificationPayload(
+          hostId: 1,
+          connectionId: 7,
+          processGeneration: 'stale-generation',
+        );
+
+        final stale = _terminalScreenFor(
+          router: router,
+          route: route,
+          uri: Uri.parse(
+            '/terminal/1?connectionId=7&processGeneration=stale-generation',
+          ),
+          extra: staleTarget,
+        );
+        expect(stale.hostId, 1);
+        expect(stale.connectionId, isNull);
+        expect(stale.initiallyShowShell, isFalse);
+
+        final current = _terminalScreenFor(
+          router: router,
+          route: route,
+          uri: Uri.parse(
+            '/terminal/1?connectionId=7'
+            '&processGeneration=$currentNotificationProcessGeneration',
+          ),
+          extra: TerminalNotificationPayload(
+            hostId: 1,
+            connectionId: 7,
+            processGeneration: currentNotificationProcessGeneration,
+          ),
+        );
+        expect(current.connectionId, 7);
+        expect(current.initiallyShowShell, isTrue);
+      });
+
+      testWidgets(
+        'fallback routes render VerticalBarAppBar, BrandErrorState, and Return to Home',
+        (tester) async {
+          final unlockedContainer = ProviderContainer(
+            overrides: [
+              authServiceProvider.overrideWithValue(authService),
+              authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
+            ],
+          );
+          addTearDown(unlockedContainer.dispose);
+          final router = unlockedContainer.read(routerProvider);
+          await tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: unlockedContainer,
+              child: MaterialApp.router(routerConfig: router),
+            ),
+          );
+          for (final (location, expectedTitle) in const [
+            ('/sftp/not-an-id', 'Invalid Host'),
+            ('/agents/chat', 'Invalid Agent Session'),
+            ('/port-forwards/browser', 'Invalid Browser URL'),
+            ('/terminal/not-an-id', 'Invalid Host'),
+          ]) {
+            router.go(location);
+            await tester.pumpAndSettle();
+
+            expect(
+              find.byType(VerticalBarAppBar),
+              findsOneWidget,
+              reason: location,
+            );
+            expect(
+              find.byType(BrandErrorState),
+              findsOneWidget,
+              reason: location,
+            );
+            expect(
+              find.text('Return to Home'),
+              findsOneWidget,
+              reason: location,
+            );
+            expect(
+              find.text(expectedTitle),
+              findsAtLeastNWidgets(1),
+              reason: location,
+            );
+          }
         },
       );
 

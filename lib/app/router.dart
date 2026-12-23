@@ -33,6 +33,7 @@ import '../presentation/screens/ssh_config_import_screen.dart';
 import '../presentation/screens/terminal_screen.dart';
 import '../presentation/screens/upgrade_screen.dart';
 import '../presentation/widgets/brand_error_state.dart';
+import '../presentation/widgets/system_vertical_bar.dart';
 import 'app_link_handler.dart';
 import 'keyboard_dismiss_route_observer.dart';
 import 'routes.dart';
@@ -156,8 +157,9 @@ final routerProvider = Provider<GoRouter>((ref) {
           if (hostId == null) {
             return _buildSlideUpPage<String>(
               state: state,
-              child: const Scaffold(
-                body: Center(child: Text('Invalid host ID')),
+              child: const _RouteFallbackScreen(
+                title: 'Invalid Host',
+                message: 'Choose a saved host on Home to browse files.',
               ),
             );
           }
@@ -205,8 +207,9 @@ final routerProvider = Provider<GoRouter>((ref) {
               acpSessionId == null) {
             return _buildSlideUpPage<void>(
               state: state,
-              child: const Scaffold(
-                body: Center(child: Text('Invalid agent session')),
+              child: const _RouteFallbackScreen(
+                title: 'Invalid Agent Session',
+                message: 'Choose an agent session on Home to open it.',
               ),
             );
           }
@@ -261,10 +264,9 @@ final routerProvider = Provider<GoRouter>((ref) {
           if (!isPortForwardBrowserSupported()) {
             return _buildSlideUpPage<String>(
               state: state,
-              child: const Scaffold(
-                body: Center(
-                  child: Text('In-app browser is not supported here.'),
-                ),
+              child: const _RouteFallbackScreen(
+                title: 'Browser Unavailable',
+                message: 'In-app browser is not supported here.',
               ),
             );
           }
@@ -283,8 +285,9 @@ final routerProvider = Provider<GoRouter>((ref) {
           if (launch == null) {
             return _buildSlideUpPage<String>(
               state: state,
-              child: const Scaffold(
-                body: Center(child: Text('Invalid port-forward browser URL')),
+              child: const _RouteFallbackScreen(
+                title: 'Invalid Browser URL',
+                message: 'Open a valid port-forward URL to browse it.',
               ),
             );
           }
@@ -370,22 +373,25 @@ HomeScreenTab _homeScreenTabFromRoute(String? tab) => switch (tab) {
   _ => HomeScreenTab.hosts,
 };
 
-class _UnavailableContinuation extends StatelessWidget {
-  const _UnavailableContinuation();
+class _RouteFallbackScreen extends StatelessWidget {
+  const _RouteFallbackScreen({required this.title, required this.message});
+
+  final String title;
+  final String message;
 
   @override
   Widget build(BuildContext context) => Scaffold(
+    appBar: VerticalBarAppBar(AppBar(title: Text(title))),
     body: SafeArea(
+      top: false,
+      bottom: false,
       child: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(vertical: 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const BrandErrorState(
-                title: 'Session Unavailable',
-                message: 'Choose a session on Home to reconnect.',
-              ),
+              BrandErrorState(title: title, message: message),
               const SizedBox(height: 16),
               FilledButton(
                 onPressed: () => context.go('/'),
@@ -396,6 +402,16 @@ class _UnavailableContinuation extends StatelessWidget {
         ),
       ),
     ),
+  );
+}
+
+class _UnavailableContinuation extends StatelessWidget {
+  const _UnavailableContinuation();
+
+  @override
+  Widget build(BuildContext context) => const _RouteFallbackScreen(
+    title: 'Session Unavailable',
+    message: 'Choose a session on Home to reconnect.',
   );
 }
 
@@ -420,9 +436,15 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           : const _UnavailableContinuation(),
     );
   }
-  final connectionId = int.tryParse(
+  final connectionProcessGeneration =
+      state.uri.queryParameters[notificationProcessGenerationQueryKey];
+  final rawConnectionId = int.tryParse(
     state.uri.queryParameters['connectionId'] ?? '',
   );
+  final connectionId =
+      isCurrentNotificationProcessGeneration(connectionProcessGeneration)
+      ? rawConnectionId
+      : null;
   final initialTmuxSessionName = state.uri.queryParameters['tmuxSession'];
   final initialTmuxWindowIndex = int.tryParse(
     state.uri.queryParameters['tmuxWindow'] ?? '',
@@ -440,7 +462,10 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
   if (hostId == null) {
     return _buildTerminalPage(
       state: state,
-      child: const Scaffold(body: Center(child: Text('Invalid host ID'))),
+      child: const _RouteFallbackScreen(
+        title: 'Invalid Host',
+        message: 'Choose a saved host on Home to connect.',
+      ),
     );
   }
   final providerId = state.uri.queryParameters[acpAgentChatProviderQueryKey];
@@ -477,6 +502,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
   final initiallyShowShell =
       extra is TerminalNotificationPayload &&
       extra.hostId == hostId &&
+      isCurrentNotificationProcessGeneration(extra.processGeneration) &&
+      connectionId != null &&
       extra.connectionId == connectionId &&
       extra.tmuxWindowIndex == null;
   final initialRequest = extra is AcpRequestFocus ? extra : null;
@@ -487,6 +514,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
         Object.hash(
           hostId,
           connectionId,
+          connectionProcessGeneration,
           initialTmuxSessionName,
           initialTmuxWindowIndex,
           initialTmuxWindowId,
@@ -507,6 +535,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       ),
       hostId: hostId,
       connectionId: connectionId,
+      connectionProcessGeneration: connectionProcessGeneration,
       initialNativeAcpSessionKey: initialNativeAcpSessionKey,
       initiallyShowShell: initiallyShowShell,
       initialRequest: initialRequest,

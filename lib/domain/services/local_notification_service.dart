@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -123,6 +124,35 @@ const _disableNotificationsForStoreScreenshots = bool.fromEnvironment(
 /// Separator between the context parts of a notification subtitle.
 const notificationSubtitleSeparator = ' · ';
 
+/// Query parameter carrying the process generation for persisted
+/// notification connection references.
+const notificationProcessGenerationQueryKey = 'processGeneration';
+
+final String _currentNotificationProcessGeneration =
+    _createNotificationProcessGeneration();
+
+String _createNotificationProcessGeneration() {
+  final random = Random.secure();
+  final high = random.nextInt(1 << 32).toRadixString(16).padLeft(8, '0');
+  final low = random.nextInt(1 << 32).toRadixString(16).padLeft(8, '0');
+  return '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-'
+      '$high$low';
+}
+
+/// Process-scoped identifier embedded in persisted notification payloads that
+/// reference a process-local SSH `connectionId`.
+String get currentNotificationProcessGeneration =>
+    _currentNotificationProcessGeneration;
+
+/// Returns whether [processGeneration] matches this process run, or is absent
+/// (legacy or in-process payloads without a persisted generation).
+bool isCurrentNotificationProcessGeneration(String? processGeneration) {
+  if (processGeneration == null) return true;
+  final trimmed = processGeneration.trim();
+  if (trimmed.isEmpty) return false;
+  return trimmed == _currentNotificationProcessGeneration;
+}
+
 /// Joins the context shown under a notification title so the user can tell
 /// where a tap will land before tapping.
 ///
@@ -159,6 +189,7 @@ class TmuxAlertNotificationPayload {
     required this.tmuxSessionName,
     required this.windowIndex,
     this.windowId,
+    this.processGeneration,
   });
 
   static const _type = 'tmux-alert';
@@ -179,6 +210,20 @@ class TmuxAlertNotificationPayload {
   /// Stable tmux window ID that needs attention, when available.
   final String? windowId;
 
+  /// Process generation that allocated [connectionId], when persisted.
+  final String? processGeneration;
+
+  /// Returns a copy stamped with [generation].
+  TmuxAlertNotificationPayload withProcessGeneration(String generation) =>
+      TmuxAlertNotificationPayload(
+        hostId: hostId,
+        connectionId: connectionId,
+        tmuxSessionName: tmuxSessionName,
+        windowIndex: windowIndex,
+        windowId: windowId,
+        processGeneration: generation,
+      );
+
   /// Encodes this payload for the notification plugin.
   String encode() => jsonEncode(<String, Object>{
     'type': _type,
@@ -188,6 +233,7 @@ class TmuxAlertNotificationPayload {
     'tmuxSessionName': tmuxSessionName,
     'windowIndex': windowIndex,
     'windowId': ?windowId,
+    'processGeneration': ?processGeneration,
   });
 
   /// Decodes a notification payload, returning `null` for other payload types.
@@ -207,6 +253,7 @@ class TmuxAlertNotificationPayload {
       final tmuxSessionName = decoded['tmuxSessionName'];
       final windowIndex = decoded['windowIndex'];
       final windowId = decoded['windowId'];
+      final rawProcessGeneration = decoded['processGeneration'];
       final stableWindowId = windowId is String && isValidTmuxWindowId(windowId)
           ? windowId
           : null;
@@ -215,7 +262,8 @@ class TmuxAlertNotificationPayload {
           tmuxSessionName is! String ||
           tmuxSessionName.trim().isEmpty ||
           windowIndex is! int ||
-          (windowId != null && stableWindowId == null)) {
+          (windowId != null && stableWindowId == null) ||
+          (rawProcessGeneration != null && rawProcessGeneration is! String)) {
         return null;
       }
       return TmuxAlertNotificationPayload(
@@ -224,6 +272,7 @@ class TmuxAlertNotificationPayload {
         tmuxSessionName: tmuxSessionName,
         windowIndex: windowIndex,
         windowId: stableWindowId,
+        processGeneration: (rawProcessGeneration as String?)?.trim(),
       );
     } on FormatException {
       return null;
@@ -238,24 +287,37 @@ class TmuxAlertNotificationPayload {
           connectionId == other.connectionId &&
           tmuxSessionName == other.tmuxSessionName &&
           windowIndex == other.windowIndex &&
-          windowId == other.windowId;
+          windowId == other.windowId &&
+          processGeneration == other.processGeneration;
 
   @override
-  int get hashCode =>
-      Object.hash(hostId, connectionId, tmuxSessionName, windowIndex, windowId);
+  int get hashCode => Object.hash(
+    hostId,
+    connectionId,
+    tmuxSessionName,
+    windowIndex,
+    windowId,
+    processGeneration,
+  );
 }
 
 /// Builds the terminal route location for a tmux alert notification tap.
-String buildTmuxAlertTerminalLocation(TmuxAlertNotificationPayload payload) =>
-    Uri(
-      path: '/terminal/${payload.hostId}',
-      queryParameters: <String, String>{
-        'connectionId': '${payload.connectionId}',
-        'tmuxSession': payload.tmuxSessionName,
-        'tmuxWindow': '${payload.windowIndex}',
-        if (payload.windowId != null) 'tmuxWindowId': payload.windowId!,
-      },
-    ).toString();
+String buildTmuxAlertTerminalLocation(TmuxAlertNotificationPayload payload) {
+  final matchesGeneration = isCurrentNotificationProcessGeneration(
+    payload.processGeneration,
+  );
+  return Uri(
+    path: '/terminal/${payload.hostId}',
+    queryParameters: <String, String>{
+      if (matchesGeneration) 'connectionId': '${payload.connectionId}',
+      if (matchesGeneration && payload.processGeneration != null)
+        notificationProcessGenerationQueryKey: payload.processGeneration!,
+      'tmuxSession': payload.tmuxSessionName,
+      'tmuxWindow': '${payload.windowIndex}',
+      if (payload.windowId != null) 'tmuxWindowId': payload.windowId!,
+    },
+  ).toString();
+}
 
 /// Payload attached to a terminal desktop notification (OSC 9 / 777 / 99).
 @immutable
@@ -271,6 +333,7 @@ class TerminalNotificationPayload {
     this.tmuxSessionName,
     this.tmuxWindowIndex,
     this.tmuxWindowId,
+    this.processGeneration,
   });
 
   static const _type = 'terminal-notification';
@@ -307,6 +370,24 @@ class TerminalNotificationPayload {
   /// Stable ID (for example `@7`) of the foreground window, when reported.
   final String? tmuxWindowId;
 
+  /// Process generation that allocated [connectionId], when persisted.
+  final String? processGeneration;
+
+  /// Returns a copy stamped with [generation].
+  TerminalNotificationPayload withProcessGeneration(String generation) =>
+      TerminalNotificationPayload(
+        hostId: hostId,
+        connectionId: connectionId,
+        platformNotificationId: platformNotificationId,
+        notificationIdentifier: notificationIdentifier,
+        reportsActivation: reportsActivation,
+        focusOnActivation: focusOnActivation,
+        tmuxSessionName: tmuxSessionName,
+        tmuxWindowIndex: tmuxWindowIndex,
+        tmuxWindowId: tmuxWindowId,
+        processGeneration: generation,
+      );
+
   /// Encodes this payload for the notification plugin.
   String encode() => jsonEncode(<String, Object>{
     'type': _type,
@@ -320,6 +401,7 @@ class TerminalNotificationPayload {
     'tmuxSessionName': ?tmuxSessionName,
     'tmuxWindowIndex': ?tmuxWindowIndex,
     'tmuxWindowId': ?tmuxWindowId,
+    'processGeneration': ?processGeneration,
   });
 
   /// Decodes current payloads and navigation-only version 1 payloads.
@@ -343,12 +425,14 @@ class TerminalNotificationPayload {
       final tmuxSessionName = decoded['tmuxSessionName'];
       final tmuxWindowIndex = decoded['tmuxWindowIndex'];
       final tmuxWindowId = decoded['tmuxWindowId'];
+      final rawProcessGeneration = decoded['processGeneration'];
       if (hostId is! int ||
           connectionId is! int ||
           (platformNotificationId != null && platformNotificationId is! int) ||
           (identifier != null && identifier is! String) ||
           (reportsActivation != null && reportsActivation is! bool) ||
-          (focusOnActivation != null && focusOnActivation is! bool)) {
+          (focusOnActivation != null && focusOnActivation is! bool) ||
+          (rawProcessGeneration != null && rawProcessGeneration is! String)) {
         return null;
       }
       // The window fields are optional routing context, so wrong-typed or
@@ -374,6 +458,7 @@ class TerminalNotificationPayload {
         tmuxWindowId: windowId != null && isValidTmuxWindowId(windowId)
             ? windowId
             : null,
+        processGeneration: (rawProcessGeneration as String?)?.trim(),
       );
     } on FormatException {
       return null;
@@ -392,7 +477,8 @@ class TerminalNotificationPayload {
           focusOnActivation == other.focusOnActivation &&
           tmuxSessionName == other.tmuxSessionName &&
           tmuxWindowIndex == other.tmuxWindowIndex &&
-          tmuxWindowId == other.tmuxWindowId;
+          tmuxWindowId == other.tmuxWindowId &&
+          processGeneration == other.processGeneration;
 
   @override
   int get hashCode => Object.hash(
@@ -405,6 +491,7 @@ class TerminalNotificationPayload {
     tmuxSessionName,
     tmuxWindowIndex,
     tmuxWindowId,
+    processGeneration,
   );
 }
 
@@ -624,6 +711,9 @@ final windowNotificationSlots = WindowNotificationSlots();
 /// the tap focuses that window instead of whichever window is active later.
 /// Without window context the tap falls back to session-level navigation.
 String buildTerminalNotificationLocation(TerminalNotificationPayload payload) {
+  final matchesGeneration = isCurrentNotificationProcessGeneration(
+    payload.processGeneration,
+  );
   final tmuxSessionName = payload.tmuxSessionName?.trim();
   final tmuxWindowIndex = payload.tmuxWindowIndex;
   final tmuxWindowId = payload.tmuxWindowId;
@@ -635,7 +725,9 @@ String buildTerminalNotificationLocation(TerminalNotificationPayload payload) {
   return Uri(
     path: '/terminal/${payload.hostId}',
     queryParameters: <String, String>{
-      'connectionId': '${payload.connectionId}',
+      if (matchesGeneration) 'connectionId': '${payload.connectionId}',
+      if (matchesGeneration && payload.processGeneration != null)
+        notificationProcessGenerationQueryKey: payload.processGeneration!,
       if (hasWindowTarget) 'tmuxSession': tmuxSessionName,
       if (hasWindowTarget) 'tmuxWindow': '$tmuxWindowIndex',
       if (hasWindowTarget &&
@@ -1103,11 +1195,14 @@ class LocalNotificationService {
             timeout: timeout,
             subtitle: subtitle,
           );
+    final stampedPayload = payload.processGeneration != null
+        ? payload
+        : payload.withProcessGeneration(currentNotificationProcessGeneration);
     return _showNotification(
       notificationId: notificationId,
       title: title,
       body: body,
-      payload: payload.encode(),
+      payload: stampedPayload.encode(),
       event: _windowAlert(
         hostId: payload.hostId,
         connectionId: payload.connectionId,
@@ -1133,25 +1228,30 @@ class LocalNotificationService {
     TerminalNotificationUrgency urgency = TerminalNotificationUrgency.normal,
     TerminalNotificationSound sound = TerminalNotificationSound.silent,
     Duration? timeout,
-  }) => _showNotification(
-    notificationId: notificationId,
-    title: title,
-    body: body,
-    payload: payload.encode(),
-    event: _windowAlert(
-      hostId: payload.hostId,
-      connectionId: payload.connectionId,
-      sessionName: payload.tmuxSessionName,
-      windowId: payload.tmuxWindowId,
-    ),
-    allowSound: sound == TerminalNotificationSound.system,
-    details: buildTerminalNotificationDetails(
-      urgency: urgency,
-      sound: sound,
-      timeout: timeout,
-      subtitle: subtitle,
-    ),
-  );
+  }) {
+    final stampedPayload = payload.processGeneration != null
+        ? payload
+        : payload.withProcessGeneration(currentNotificationProcessGeneration);
+    return _showNotification(
+      notificationId: notificationId,
+      title: title,
+      body: body,
+      payload: stampedPayload.encode(),
+      event: _windowAlert(
+        hostId: payload.hostId,
+        connectionId: payload.connectionId,
+        sessionName: payload.tmuxSessionName,
+        windowId: payload.tmuxWindowId,
+      ),
+      allowSound: sound == TerminalNotificationSound.system,
+      details: buildTerminalNotificationDetails(
+        urgency: urgency,
+        sound: sound,
+        timeout: timeout,
+        subtitle: subtitle,
+      ),
+    );
+  }
 
   /// Clears a terminal desktop notification by its local identifier.
   Future<void> clearTerminalNotification(int notificationId) =>

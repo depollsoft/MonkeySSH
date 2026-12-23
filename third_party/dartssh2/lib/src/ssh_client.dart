@@ -322,7 +322,7 @@ class SSHClient {
   Future<void> get done => _transport.done;
 
   /// true if the connection is closed normally or due to an error.
-  bool get isClosed => _transport.isClosed;
+  bool get isClosed => _transport.isClosed || _transportClosed;
 
   SSHClient(
     this.socket, {
@@ -455,6 +455,10 @@ class SSHClient {
 
   final _remoteForwards = <SSHRemoteForward>{};
 
+  final _pendingRemoteForwardCancellations = <SSHRemoteForward, Future<bool>>{};
+
+  var _transportClosed = false;
+
   Future<void>? _inFlightKeepAlivePing;
 
   /// Returns the currently outstanding keepalive probe future, or starts a new
@@ -580,24 +584,97 @@ class SSHClient {
   }
 
   /// Cancel a previous request to forward connections to a port on the other
-  /// side. Returns [true] if successful, [false] otherwise.
+  /// side. Returns [true] if the server accepted cancellation, or [false] if
+  /// the server rejected it, the forward is no longer registered, or the
+  /// transport closed.
+  ///
+  /// Waits for the server's global-request reply up to [timeout] when given.
   /// See also: [forwardRemote].
-  Future<bool> cancelForwardRemote(SSHRemoteForward forward) async {
-    await _authenticated.future;
+  Future<bool> cancelForwardRemote(
+    SSHRemoteForward forward, {
+    Duration? timeout,
+  }) async {
+    final existing = _pendingRemoteForwardCancellations[forward];
+    if (existing != null) {
+      return timeout == null ? existing : existing.timeout(timeout);
+    }
 
-    if (!_remoteForwards.remove(forward)) return false;
+    if (!_remoteForwards.contains(forward)) {
+      forward._closeConnections();
+      return false;
+    }
 
-    final reply = await _sendGlobalRequest(
-      SSH_Message_Global_Request.cancelTcpipForward(
-        bindAddress: forward.host,
-        bindPort: forward.port,
-      ),
+    if (isClosed || _transportClosed) {
+      _remoteForwards.remove(forward);
+      forward._closeConnections();
+      return false;
+    }
+
+    final cancellation = _cancelForwardRemoteInternal(forward);
+    _pendingRemoteForwardCancellations[forward] = cancellation;
+    // Consume late errors and clean up the in-flight map without creating an
+    // unhandled derived error future (unlike `whenComplete`).
+    cancellation.then<void>(
+      (_) {
+        if (identical(
+          _pendingRemoteForwardCancellations[forward],
+          cancellation,
+        )) {
+          _pendingRemoteForwardCancellations.remove(forward);
+        }
+      },
+      onError: (Object _, StackTrace __) {
+        if (identical(
+          _pendingRemoteForwardCancellations[forward],
+          cancellation,
+        )) {
+          _pendingRemoteForwardCancellations.remove(forward);
+        }
+      },
     );
+
+    return timeout == null ? cancellation : cancellation.timeout(timeout);
+  }
+
+  Future<bool> _cancelForwardRemoteInternal(SSHRemoteForward forward) async {
+    final SSHMessage reply;
+    try {
+      await _authenticated.future;
+      if (!_remoteForwards.contains(forward)) {
+        forward._closeConnections();
+        return false;
+      }
+      if (isClosed || _transportClosed) {
+        _remoteForwards.remove(forward);
+        forward._closeConnections();
+        return false;
+      }
+      reply = await _sendGlobalRequest(
+        SSH_Message_Global_Request.cancelTcpipForward(
+          bindAddress: forward.host,
+          bindPort: forward.port,
+        ),
+      );
+    } on SSHError {
+      if (isClosed || _transportClosed) {
+        _remoteForwards.remove(forward);
+        forward._closeConnections();
+        return false;
+      }
+      rethrow;
+    }
 
     if (reply is SSH_Message_Request_Failure) {
       return false;
     }
+    if (reply is! SSH_Message_Request_Success) {
+      throw SSHStateError(
+        'Unexpected reply to cancel-tcpip-forward request: $reply',
+      );
+    }
 
+    _remoteForwards.remove(forward);
+    forward._closeConnections();
     return true;
   }
 
@@ -1121,6 +1198,7 @@ class SSHClient {
 
   void _handleTransportClosed(SSHError? error, [StackTrace? stackTrace]) {
     printDebug?.call('SSHClient._onTransportClosed');
+    _transportClosed = true;
     _handshakeTimeoutTimer?.cancel();
     _handshakeTimeoutTimer = null;
     _authTimeoutTimer?.cancel();
@@ -1136,6 +1214,11 @@ class SSHClient {
 
     final terminalError = error ?? SSHStateError('SSH connection closed');
     _terminatePendingOperations(terminalError, stackTrace);
+
+    for (final forward in _remoteForwards.toList(growable: false)) {
+      forward._closeConnections();
+    }
+    _remoteForwards.clear();
 
     try {
       _closeChannels(terminalError, stackTrace);
@@ -1528,7 +1611,7 @@ class SSHClient {
 
     final remoteForward = _findRemoteForward(message.host!, message.port!);
 
-    if (remoteForward == null) {
+    if (remoteForward == null || remoteForward._connections.isClosed) {
       printDebug?.call('unknown remote forward: $message');
       final reply = SSH_Message_Channel_Open_Failure(
         recipientChannel: message.senderChannel,
@@ -2155,13 +2238,19 @@ class SSHClientTestHooks {
 }
 
 class SSHRemoteForward {
+  static final _liveForwards = Expando<SSHRemoteForward>(
+    'SSHRemoteForward.live',
+  );
+
   final String host;
 
   final int port;
 
   final SSHRemoteConnectionFilter? filter;
 
-  SSHRemoteForward(this._client, this.host, this.port, this.filter);
+  SSHRemoteForward(this._client, this.host, this.port, this.filter) {
+    _liveForwards[this] = this;
+  }
 
   final SSHClient _client;
 
@@ -2169,13 +2258,50 @@ class SSHRemoteForward {
 
   Stream<SSHForwardChannel> get connections => _connections.stream;
 
+  void _closeConnections() {
+    if (!_connections.isClosed) {
+      unawaited(_connections.close());
+    }
+  }
+
+  /// Cancels this reverse forward on the server and waits for the server's
+  /// global-request reply, bounded by [timeout] when given.
+  ///
+  /// Returns `true` if the server accepted cancellation, or `false` if the
+  /// server rejected it, the forward was already cancelled, or the transport
+  /// closed.
+  Future<bool> cancel({Duration? timeout}) =>
+      _client.cancelForwardRemote(this, timeout: timeout);
+
   void close() {
-    _connections.close();
-    _client.cancelForwardRemote(this);
+    _closeConnections();
+    unawaited(
+      _client
+          .cancelForwardRemote(this)
+          .then<void>((_) {}, onError: (Object _, StackTrace __) {}),
+    );
   }
 
   @override
   String toString() => '$runtimeType($host:$port)';
+}
+
+/// Awaitable cancellation helpers on [SSHRemoteForward] that do not break
+/// external `implements SSHRemoteForward` mocks/fakes which only stub
+/// [SSHRemoteForward.close].
+extension SSHRemoteForwardCancellation on SSHRemoteForward {
+  /// Cancels this reverse forward, awaiting the server's reply on live
+  /// forwards (bounded by [timeout]) and falling back to [close] on test mocks.
+  Future<bool> cancelBounded({
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final live = SSHRemoteForward._liveForwards[this];
+    if (live != null) {
+      return live.cancel(timeout: timeout);
+    }
+    close();
+    return true;
+  }
 }
 
 /// Liveness helpers on [SSHClient] that do not break external

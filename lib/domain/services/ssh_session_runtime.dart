@@ -24,6 +24,7 @@ class _SshSessionRuntime {
   bool _isReplacingShell = false;
   int _shellGeneration = 0;
   Future<void>? _shellReplacement;
+  Future<void>? _completedShellDrain;
   void Function(String)? _runtimeTerminalOutputHandler;
   final List<int> _pendingReplacementInput = [];
   Timer? _previewRefreshTimer;
@@ -314,6 +315,10 @@ if(!$__flResolved){$__flResolved='cmd'}
     if (shellReplacement != null) {
       await shellReplacement;
     }
+    // The screen may have stopped listening before this channel ended.
+    // Let its final output reach the old terminal before detaching the pipes.
+    final drain = _completedShellDrain;
+    if (drain != null) await drain;
     if (forceNew) {
       await closeShell();
     } else {
@@ -651,6 +656,7 @@ if(!$__flResolved){$__flResolved='cmd'}
 
   Future<void> _closeShell({required bool waitForStreams}) async {
     _openShellId = null;
+    _completedShellDrain = null;
     _shellGeneration += 1;
     _shellOpening = null;
     _returnToLoginShell = false;
@@ -911,14 +917,9 @@ if(!$__flResolved){$__flResolved='cmd'}
           );
           return;
         }
-        if (isCurrentShell && _hasPendingBackpressureStreamEof()) {
-          unawaited(_drainCompletedShellAndEmitDone(shell, _shellGeneration));
-          return;
-        }
         if (isCurrentShell) {
-          _drainTerminalParseBacklogNow();
+          _retireCompletedShell(shell);
         }
-        _emitShellDone(shell);
       },
       onError: (Object error, StackTrace stackTrace) {
         DiagnosticsLogService.instance.error(
@@ -933,12 +934,11 @@ if(!$__flResolved){$__flResolved='cmd'}
           error,
           operation: 'shell_done',
         );
-        if (identical(_shell, shell)) _openShellId = null;
-        final doneController = _shellDoneController;
-        if (identical(_shell, shell) &&
-            doneController != null &&
-            !doneController.isClosed) {
-          doneController.addError(error, stackTrace);
+        if (identical(_shell, shell)) {
+          _openShellId = null;
+          _drainingCompletedShell = true;
+          _syncShellOutputBackpressure();
+          _retireCompletedShell(shell, error: error, stackTrace: stackTrace);
         }
       },
     );
@@ -1056,7 +1056,7 @@ if(!$__flResolved){$__flResolved='cmd'}
       );
       _isReplacingShell = false;
       _pendingReplacementInput.clear();
-      _emitShellDone(completedShell);
+      _retireCompletedShell(completedShell);
       return;
     }
     final replacementShell = loginShell;
@@ -2050,17 +2050,49 @@ if(!$__flResolved){$__flResolved='cmd'}
     ]).timeout(const Duration(milliseconds: 250), onTimeout: () => const []);
   }
 
+  void _retireCompletedShell(
+    SSHSession shell, {
+    Object? error,
+    StackTrace? stackTrace,
+  }) {
+    final generation = _shellGeneration;
+    _completedShellDrain =
+        _drainCompletedShellAndEmitDone(
+          shell,
+          generation,
+          error: error,
+          stackTrace: stackTrace,
+        ).then((_) async {
+          if (generation == _shellGeneration && identical(_shell, shell)) {
+            // Queued broadcast events still reach current listeners. A paused
+            // screen must not hold up the next channel negotiation.
+            await closeShell(waitForStreams: false);
+          }
+        });
+  }
+
   Future<void> _drainCompletedShellAndEmitDone(
     SSHSession completedShell,
-    int generation,
-  ) async {
-    await _awaitShellStreamsEofAfterBackpressure();
+    int generation, {
+    Object? error,
+    StackTrace? stackTrace,
+  }) async {
+    if (_hasPendingBackpressureStreamEof()) {
+      await _awaitShellStreamsEofAfterBackpressure();
+    }
     if (generation != _shellGeneration || !identical(_shell, completedShell)) {
       return;
     }
     _flushPendingShellOutput(drainAll: true);
     _drainTerminalParseBacklogNow();
-    _emitShellDone(completedShell);
+    if (error == null) {
+      _emitShellDone(completedShell);
+    } else {
+      final controller = _shellDoneController;
+      if (controller != null && !controller.isClosed) {
+        controller.addError(error, stackTrace);
+      }
+    }
   }
 
   void _syncShellOutputBackpressure() {

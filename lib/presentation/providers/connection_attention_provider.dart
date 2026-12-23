@@ -1398,6 +1398,23 @@ final _recentInboxKeys = FutureProvider.autoDispose<List<AcpSessionKey>>((
   return [for (final session in recent) session.key];
 });
 
+/// Value-equal snapshot of connected SSH connection IDs so
+/// [waitingOnYouProvider] ignores unrelated [activeSessionsProvider] refreshes.
+@immutable
+final class _ConnectedConnectionIds {
+  const _ConnectedConnectionIds(this.ids);
+
+  final List<int> ids;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _ConnectedConnectionIds && listEquals(ids, other.ids);
+
+  @override
+  int get hashCode => Object.hashAll(ids);
+}
+
 /// Native decisions and explicitly blocked terminals across connected hosts.
 ///
 /// Watching this starts [connectionBridgeMetadataProvider] polling.
@@ -1413,14 +1430,20 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   final sessions =
       ref.read(acpSessionManagerStateProvider).asData?.value.sessions ??
       manager.state.sessions;
-  final states = ref.watch(activeSessionsProvider);
+  final connectedIds = ref.watch(
+    activeSessionsProvider.select(
+      (states) => _ConnectedConnectionIds([
+        for (final entry in states.entries)
+          if (entry.value == SshConnectionState.connected) entry.key,
+      ]),
+    ),
+  );
   final activeSessions = ref.read(activeSessionsProvider.notifier);
   final connections = {
-    for (final entry in states.entries)
-      if (entry.value == SshConnectionState.connected)
-        if (activeSessions.getSession(entry.key) case final session?
-            when !session.isClosing)
-          entry.key: session,
+    for (final connectionId in connectedIds.ids)
+      if (activeSessions.getSession(connectionId) case final session?
+          when !session.isClosing)
+        connectionId: session,
   };
   final connectedHosts = {
     for (final session in connections.values) session.hostId,

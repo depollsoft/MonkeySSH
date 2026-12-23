@@ -609,6 +609,16 @@ Future<_MockSftpClient> _pumpCrashlyticsBrowser(
   return sftp;
 }
 
+Future<void> _expectVideoCacheDeleted(WidgetTester tester, File file) async {
+  // Disposal starts asynchronous filesystem work outside the frame clock.
+  await tester.runAsync(() async {
+    for (var i = 0; i < 100 && file.existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  });
+  expect(file.existsSync(), isFalse);
+}
+
 void main() {
   setUpAll(() {
     registerFallbackValue(SftpFileOpenMode.read);
@@ -2629,7 +2639,11 @@ void main() {
           );
         }
         await tester.pumpWidget(const SizedBox.shrink());
-        expect(cachedFile.existsSync(), destination == 'large-mobile');
+        if (destination == 'large-mobile') {
+          expect(cachedFile.existsSync(), isTrue);
+        } else {
+          await _expectVideoCacheDeleted(tester, cachedFile);
+        }
         if (destination == 'file') {
           expect(exportedFile.readAsBytesSync(), [1, 2, 3]);
         }
@@ -2721,7 +2735,7 @@ void main() {
             );
           }
           await tester.pumpWidget(const SizedBox.shrink());
-          expect(cachedFile.existsSync(), isFalse);
+          await _expectVideoCacheDeleted(tester, cachedFile);
         },
       );
     }
@@ -2841,12 +2855,9 @@ void main() {
         await tester.runAsync(() async {
           streamGate.complete();
           await exportFuture;
-          for (var i = 0; i < 100 && cachedFile.existsSync(); i++) {
-            await Future<void>.delayed(const Duration(milliseconds: 10));
-          }
         });
         expect(picker.streamSavedBytes, [9, 8, 7, 6]);
-        expect(cachedFile.existsSync(), isFalse);
+        await _expectVideoCacheDeleted(tester, cachedFile);
       },
     );
   });

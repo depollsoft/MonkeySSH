@@ -55,7 +55,14 @@ void registerDomainServicesLocalNotificationServiceTests() {
                     if (missingPlugin) throw MissingPluginException();
                     expect(
                       call.arguments,
-                      containsPair('payload', payload.encode()),
+                      containsPair(
+                        'payload',
+                        payload
+                            .withProcessGeneration(
+                              currentNotificationProcessGeneration,
+                            )
+                            .encode(),
+                      ),
                     );
                     expect(call.arguments, containsPair('id', 42));
                   }
@@ -632,6 +639,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
             tmuxSessionName: 'work',
             windowIndex: 5,
             windowId: '@9',
+            processGeneration: 'gen-1',
           );
 
           expect(
@@ -683,6 +691,42 @@ void registerDomainServicesLocalNotificationServiceTests() {
           );
         },
       );
+
+      test('buildTmuxAlertTerminalLocation omits connectionId on stale process generation', () {
+        final staleLocation = buildTmuxAlertTerminalLocation(
+          const TmuxAlertNotificationPayload(
+            hostId: 12,
+            connectionId: 1,
+            tmuxSessionName: 'work',
+            windowIndex: 5,
+            windowId: '@9',
+            processGeneration: 'previous-process-gen',
+          ),
+        );
+
+        expect(
+          staleLocation,
+          '/terminal/12?tmuxSession=work&tmuxWindow=5&tmuxWindowId=%409',
+        );
+
+        final currentLocation = buildTmuxAlertTerminalLocation(
+          TmuxAlertNotificationPayload(
+            hostId: 12,
+            connectionId: 1,
+            tmuxSessionName: 'work',
+            windowIndex: 5,
+            windowId: '@9',
+            processGeneration: currentNotificationProcessGeneration,
+          ),
+        );
+        final parsed = Uri.parse(currentLocation);
+        expect(parsed.path, '/terminal/12');
+        expect(parsed.queryParameters['connectionId'], '1');
+        expect(
+          parsed.queryParameters[notificationProcessGenerationQueryKey],
+          currentNotificationProcessGeneration,
+        );
+      });
 
       group('TerminalNotificationPayload', () {
         test('round-trips terminal notification routing fields', () {
@@ -980,6 +1024,24 @@ void registerDomainServicesLocalNotificationServiceTests() {
           expect(location, '/terminal/7?connectionId=21');
         },
       );
+
+      test('buildTerminalNotificationLocation omits connectionId on stale process generation', () {
+        final staleLocation = buildTerminalNotificationLocation(
+          const TerminalNotificationPayload(
+            hostId: 7,
+            connectionId: 1,
+            tmuxSessionName: 'work',
+            tmuxWindowIndex: 3,
+            tmuxWindowId: '@9',
+            processGeneration: 'stale-gen',
+          ),
+        );
+
+        expect(
+          staleLocation,
+          '/terminal/7?tmuxSession=work&tmuxWindow=3&tmuxWindowId=%409',
+        );
+      });
 
       group('AcpNotificationPayload', () {
         test('round-trips completion, permission, and write fields', () {
