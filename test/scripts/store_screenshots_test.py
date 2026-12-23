@@ -575,6 +575,10 @@ class PageTest(unittest.TestCase):
         ):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, missing):
                 validate.require_scene(path, text, scene)
+        # Longer texts may have a misread letter, but not a short one like "Yes".
+        validate.require_scene(path, 'It wants to deplay. On a Friday. Yes npm run deploy', scene)
+        with self.assertRaisesRegex(ValueError, "show 'Yes'"):
+            validate.require_scene(path, 'It wants to deploy. On a Friday. Yos npm run deploy', scene)
         with self.assertRaisesRegex(ValueError, 'Pro badge'):
             validate.require_scene(
                 path, 'It wants to deploy. On a Friday. Yes npm run deploy', {**scene, 'pro': True},

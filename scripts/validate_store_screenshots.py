@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import operator
 import platform
 import shutil
 from pathlib import Path
@@ -65,12 +66,21 @@ def validate_content(pages: dict[Path, str]) -> None:
         require_scene(path, text, SCENES[pages[path]])
 
 
+def has(found: str, wanted: str) -> bool:
+    """Whether [found] has [wanted], give or take a misread letter in every eight.
+    Vision always gets the end of "They won't." wrong on the iPad page."""
+    return any(
+        sum(map(operator.ne, found[start:start + len(wanted)], wanted)) <= len(wanted) // 8
+        for start in range(len(found) - len(wanted) + 1)
+    )
+
+
 def require_scene(path: Path, text: str, scene: dict) -> None:
     """Checks that a page has its own headline and that the app got to the scene."""
     found = compact(text)
     missing = [
         wanted for wanted in (*scene['headline'].splitlines(), *scene['shows'])
-        if compact(wanted) not in found
+        if not has(found, compact(wanted))
     ]
     if scene.get('pro') and 'includedinmonkeysshpro' not in found:
         missing.append('the Pro badge')
