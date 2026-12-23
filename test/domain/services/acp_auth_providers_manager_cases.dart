@@ -63,6 +63,9 @@ class _Agent {
   /// Sent as an update right before each answer to `quota/status`.
   Map<String, Object?>? quotaUpdate;
 
+  /// Collects the ids of `quota/status` requests instead of answering them.
+  List<Object?>? heldQuotaRequests;
+
   /// When set, `session/prompt` fails with this error.
   Map<String, Object?>? promptError;
 
@@ -120,6 +123,9 @@ class _Agent {
           case 'session/new':
             if (!failSessionNewWithAuthRequired) return false;
             transport.replyError(id, -32000, 'Authentication required');
+            return true;
+          case 'quota/status' when heldQuotaRequests != null:
+            heldQuotaRequests!.add(id);
             return true;
           case 'quota/status':
             if (quotaUpdate case final update?) {
@@ -372,6 +378,41 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         connector.stateControllers.last
           ..add(transport(MonkeyMuxAcpTransportStatus.reconnecting))
           ..add(transport(MonkeyMuxAcpTransportStatus.connected));
+        await pumpAcpEventLoop();
+        expect(usedOf(manager, key), 30);
+      });
+
+      test('are read again when the transport went down during a '
+          'read', () async {
+        final agent = _Agent(quota: plan(10));
+        final connector = agent.connector();
+        final manager = build(connector);
+        final key = await start(manager);
+        await pumpAcpEventLoop();
+        final held = agent.heldQuotaRequests = [];
+        final reading = manager.refreshQuota(key);
+        await pumpAcpEventLoop();
+        for (final status in [
+          MonkeyMuxAcpTransportStatus.reconnecting,
+          MonkeyMuxAcpTransportStatus.connected,
+        ]) {
+          connector.stateControllers.last.add(
+            MonkeyMuxAcpTransportState(
+              status: status,
+              bridgeId: key.bridgeId,
+              lastDeliveredSequence: 0,
+            ),
+          );
+        }
+        await pumpAcpEventLoop();
+        expect(held, hasLength(1));
+
+        // The bridge replays the answer. An update after it was dropped.
+        agent
+          ..heldQuotaRequests = null
+          ..quota = plan(30);
+        connector.transports[key.bridgeId]!.reply(held.single, plan(20));
+        await reading;
         await pumpAcpEventLoop();
         expect(usedOf(manager, key), 30);
       });

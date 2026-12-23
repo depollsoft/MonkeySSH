@@ -162,7 +162,8 @@ final class AcpQuotaPool extends Equatable {
       for (final meter in AcpJson.objectList(
         json['meters'],
         AcpQuotaMeter.fromJson,
-      ).take(_maxMeters))
+        limit: _maxMeters,
+      ))
         if (meter.id.isNotEmpty) meter,
     ]),
   );
@@ -224,7 +225,8 @@ final class AcpQuotaSnapshot extends Equatable {
         for (final pool in AcpJson.objectList(
           json['pools'],
           AcpQuotaPool.fromJson,
-        ).take(_maxPools))
+          limit: _maxPools,
+        ))
           if (pool.id.isNotEmpty) pool,
       ]),
     );

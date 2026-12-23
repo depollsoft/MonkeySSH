@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_quota.dart';
 import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
@@ -53,6 +55,25 @@ final _claude = _parse([
   },
 ]);
 
+/// Counts how many of its items are read.
+class _CountedList extends ListBase<Object?> {
+  _CountedList(this.length, this._item);
+
+  @override
+  int length;
+  final Object? Function(int index) _item;
+  int reads = 0;
+
+  @override
+  Object? operator [](int index) {
+    reads++;
+    return _item(index);
+  }
+
+  @override
+  void operator []=(int index, Object? value) => throw UnsupportedError('');
+}
+
 /// Registers tests for the usage limits an agent reports.
 void registerDomainModelsAcpQuotaTests() {
   group('AcpQuotaSnapshot', () {
@@ -82,6 +103,22 @@ void registerDomainModelsAcpQuotaTests() {
       expect(window.usedPercent, isNull);
       expect(empty.toUsageWindow('empty').usedPercent, isNull);
       expect(empty.resetsAt, isNull);
+    });
+
+    test('reads no more pools and meters than it keeps', () {
+      final meters = _CountedList(
+        5000,
+        (i) => {'meterId': 'meter-$i', 'usedPercent': 1},
+      );
+      final pools = _CountedList(
+        5000,
+        (i) => {'poolId': 'pool-$i', if (i == 0) 'meters': meters},
+      );
+      final snapshot = _parse(pools);
+      expect(snapshot.pools, hasLength(32));
+      expect(snapshot.pools.first.meters, hasLength(16));
+      expect(pools.reads, lessThan(40));
+      expect(meters.reads, lessThan(40));
     });
 
     test('is not made from anything without a list of pools', () {

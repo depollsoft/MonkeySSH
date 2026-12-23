@@ -130,6 +130,13 @@ final class AcpQuotaTracker {
     return true;
   }
 
+  /// Asks again once the transport is back. A query sent before it went down
+  /// may still be answered, but updates sent after that answer were dropped.
+  Future<void> _refreshAfterRecovery() async {
+    await _refresh;
+    if (!_recovering) await refresh();
+  }
+
   void _onTransportState(MonkeyMuxAcpTransportState state) {
     switch (state.status) {
       case MonkeyMuxAcpTransportStatus.reconnecting:
@@ -137,7 +144,7 @@ final class AcpQuotaTracker {
       case MonkeyMuxAcpTransportStatus.connected:
         if (!_recovering) return;
         _recovering = false;
-        unawaited(refresh());
+        unawaited(_refreshAfterRecovery());
       case MonkeyMuxAcpTransportStatus.connecting:
       case MonkeyMuxAcpTransportStatus.providerExited:
       case MonkeyMuxAcpTransportStatus.failed:
