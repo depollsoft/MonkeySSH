@@ -263,10 +263,11 @@ class DemoChats:
         self._directory = directory
         self._workspace = workspace
         self._sessions: set[tuple[str, str]] = set()
-        self._started = time.time()
+        self._started: float | None = None
 
     def start(self) -> None:
         """Opens every chat and waits until each shows what it should."""
+        self._started = time.time()
         self._open(FIX_CHAT)
         with ThreadPoolExecutor() as pool:
             # list() raises the first failure.
@@ -396,6 +397,9 @@ class DemoChats:
         The project folder is this run's alone, so every chat about it is too.
         That covers the ones nobody asked for, like those of a helper.
         """
+        if self._started is None:
+            # Without a chat of this run, the folder may be somebody else's.
+            return
         home = Path.home()
         # OpenCode keeps its sessions in a database, so those stay.
         found = [

@@ -64,7 +64,7 @@ STORE_PAGES: dict[str, tuple[tuple[int, int], tuple[str, ...]]] = {
 
 # What must not be in anything a store shows.
 PRIVATE_CONTENT = {
-    'a home directory': re.compile(r'/Users/(?!Shared)\w|/home/\w|/private/var/folders', re.IGNORECASE),
+    'a home directory': re.compile(r'/Users/(?!Shared(?![\w-]))\w|/home/\w|/private/var/folders', re.IGNORECASE),
     'an API key': re.compile(r'ANTHROPIC_API_KEY|OPENAI_API_KEY|sk-ant-', re.IGNORECASE),
     'an account name': re.compile(
         rf'\b(?:depoll|{re.escape(getpass.getuser())})@|Account\s+(?:settings|details|email|plan|billing)',

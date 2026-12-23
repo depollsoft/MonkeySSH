@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -586,8 +587,8 @@ class PageTest(unittest.TestCase):
 
     def test_private_content_is_refused(self):
         store_media.reject_private_content('page', '/Users/Shared/banana-stand dev@mac-studio.local')
-        for text in ('/Users/someone/project', 'depoll@127.0.0.1', 'sk-ant-abc',
-                     "MonkeySSH isn't responding", 'Would Like to Send You Notifications'):
+        for text in ('/Users/someone/project', '/Users/SharedAlice/project', 'depoll@127.0.0.1',
+                     'sk-ant-abc', "MonkeySSH isn't responding", 'Would Like to Send You Notifications'):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'page appears to show'):
                 store_media.reject_private_content('page', text)
 
@@ -862,7 +863,7 @@ class DemoWorkspaceTest(unittest.TestCase):
             folder.mkdir(parents=True)
         chats = workspace.DemoChats(Path('/monkeymux'), {}, shop)
         # The clock of a file system can be a little behind.
-        chats._started -= 30
+        started = time.time() - 30
         chats._sessions = {('claude', 'mine'), ('copilot', 'mine'), ('opencode', 'mine')}
 
         def rollout(name, cwd):
@@ -880,8 +881,12 @@ class DemoWorkspaceTest(unittest.TestCase):
         kept += [rollout('other', '/work'), rollout('before', str(shop)), codex / 'rollout-odd.jsonl']
         kept[-1].write_text('not JSON')
         for path in (kept[0], kept[3]):
-            os.utime(path, (chats._started - 60, chats._started - 60))
+            os.utime(path, (started - 60, started - 60))
         with patch.object(workspace.Path, 'home', return_value=self.folder):
+            # A capture that refuses to start has no chats, but the folder may.
+            chats.remove_transcripts()
+            self.assertTrue(all(path.exists() for path in (*removed, *kept)))
+            chats._started = started
             chats.remove_transcripts()
             self.assertEqual([path for path in (*removed, *kept) if path.exists()], kept)
             kept[0].unlink()
