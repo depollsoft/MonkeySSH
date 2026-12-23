@@ -739,6 +739,7 @@ func (s *handoffBridgeState) delegate(
 		turn:                    1,
 		relayed:                 map[string]*handoffRelayedRequest{},
 		settled:                 make(chan struct{}),
+		waiters:                 1, // this call, from before the agent can finish
 	}
 	s.tasks = append(s.tasks, task)
 	forgotten := s.trimTasksLocked()
@@ -878,6 +879,9 @@ func (s *handoffBridgeState) status(
 ) handoffCallOutcome {
 	s.mu.Lock()
 	task := s.findLocked(session, taskID)
+	if task != nil {
+		task.waiters++
+	}
 	s.mu.Unlock()
 	if task == nil {
 		return handoffUnknownTask
@@ -945,6 +949,7 @@ func (s *handoffBridgeState) send(
 		task.requestedModel = opts.model
 	}
 	task.settled = make(chan struct{})
+	task.waiters++ // this call, from before the agent can finish
 	turn := task.turn
 	s.mu.Unlock()
 	if opts.timeout > 0 {
@@ -1034,6 +1039,11 @@ func (s *handoffBridgeState) parentStopped(b *acpBridge, session string) {
 // waitForResult returns the answer carrying the task's result when its
 // current turn has ended, waiting up to wait for that. A task that starts
 // waiting on the user ends the wait, since nothing the caller does helps.
+//
+// The caller has already added itself to task.waiters. A call that starts a
+// turn does so before the turn starts: an agent that finished in between
+// would find nobody waiting, and its result would arrive twice, as the answer
+// and as a new message.
 func (s *handoffBridgeState) waitForResult(
 	ctx context.Context,
 	task *handoffTask,
@@ -1041,7 +1051,6 @@ func (s *handoffBridgeState) waitForResult(
 ) (handoffCallOutcome, bool) {
 	s.mu.Lock()
 	settled := task.settled
-	task.waiters++
 	s.mu.Unlock()
 	if wait > 0 {
 		deadline := time.NewTimer(wait)
