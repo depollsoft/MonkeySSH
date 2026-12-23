@@ -9727,6 +9727,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             content: Text('The native agent window is no longer available.'),
           ),
         );
+        // The chat closed while this device was away. A plain connection
+        // would now open the active window, so do the same.
+        if (!_pendingNativeTargetFromNotification && !widget.openedFromLink) {
+          _defaultMuxWindow = _DefaultMuxWindow(_nativeAcpNavigationGeneration);
+          _openDefaultNativeWindow(session, windows);
+        }
       }
       return;
     }

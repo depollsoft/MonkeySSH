@@ -17893,6 +17893,26 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             );
           });
+
+          testWidgets('the active chat when its target closed in between', (
+            tester,
+          ) async {
+            setUpLast(null);
+            windows = [idleShell, chat()];
+            await pumpScreen(
+              tester,
+              tmuxService: tmux,
+              monkeyMuxService: mux,
+              acpSessionManager: manager,
+              initialNativeAcpSessionKey: fakeAcpKey(
+                hostId: host.id,
+                bridgeId: 'cccccccccccccccccccccccccccccccc',
+                acpSessionId: 'closed',
+              ),
+            );
+            await _settle(tester);
+            expect(session.activeNativeAcpSessionKey, key);
+          });
         });
 
         testWidgets('a host link cannot restart a missing bridge', (
