@@ -11,6 +11,11 @@ Keep your agents in line
 - Short on staff? Start any agent installed on your machine from the window list. No interview needed.
 - Queue the next task, steer the current one, or attach a photo of the bug. The controls depend on the agent.
 
+Make Claude manage Codex
+
+- Ask one agent to give work to another. Codex reviews Claude's fix inside Claude's chat, with a transcript you can open and a Stop button. If it wants to run something, you still get asked. This option is called Agent handoff. It is in beta, and off until you turn it on.
+- Or change agents halfway. Pick a name under "Hand off to", and that agent takes over with the conversation so far. No standup needed.
+
 "Works on my machine." Prove it.
 
 - Open your dev server in the built-in browser over SSH and try what the agent built. No public URL needed.
