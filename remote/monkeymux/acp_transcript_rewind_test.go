@@ -584,3 +584,58 @@ func TestHandoffTaskOfARewoundCallIsForgotten(t *testing.T) {
 		t.Fatalf("subagents = %s", got)
 	}
 }
+
+// A request of a removed task that waited to be shown while the chat loaded
+// does not stay open once it is.
+func TestHandoffRequestShownAfterItsTaskWasForgottenIsWithdrawn(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"Review calc.py"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	shown := rig.shown("t1")
+	state := rig.parent.ensureHandoffState()
+	state.mu.Lock()
+	task := state.tasks[0]
+	state.mu.Unlock()
+
+	rig.parent.mu.Lock()
+	rig.parent.loadingSessions = map[string]string{"load-1": "parent-1"}
+	rig.parent.mu.Unlock()
+	// This waits for the load.
+	go child.publish(`{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"child-1","toolCall":{"toolCallId":"tc-1","title":"Run"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}`)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		state.mu.Lock()
+		waiting := len(task.relayed)
+		state.mu.Unlock()
+		if waiting == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the request was not taken")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	state.forgetRewound(rig.parent, map[string]bool{shown: true})
+	select {
+	case <-child.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the agent got no answer")
+	}
+	rig.parent.mu.Lock()
+	delete(rig.parent.loadingSessions, "load-1")
+	rig.parent.mu.Unlock()
+
+	_ = rig.frame(func(data string) bool { return strings.Contains(data, acpPermissionRequestMethod) })
+	_ = rig.frame(func(data string) bool {
+		return strings.Contains(data, acpCancelRequestMethod) && strings.Contains(data, acpHostRelayIDPrefix)
+	})
+	rig.parent.mu.Lock()
+	routes, pending := len(rig.parent.hostRoutes), len(rig.parent.pendingRequests)
+	rig.parent.mu.Unlock()
+	if routes != 0 || pending != 0 {
+		t.Fatalf("routes = %d, pending = %d, want none", routes, pending)
+	}
+}

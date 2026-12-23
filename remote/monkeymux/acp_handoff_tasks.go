@@ -123,7 +123,7 @@ type handoffTask struct {
 	forgotten bool
 	// relayed holds the agent's requests that wait for a client's answer,
 	// by the id this bridge published them under.
-	relayed map[string]handoffRelayedRequest
+	relayed map[string]*handoffRelayedRequest
 	status  handoffTaskStatus
 	result  string
 	turn    int
@@ -737,7 +737,7 @@ func (s *handoffBridgeState) delegate(
 		requireApprovalOverride: requireApprovalOverride,
 		requestedModel:          opts.model,
 		turn:                    1,
-		relayed:                 map[string]handoffRelayedRequest{},
+		relayed:                 map[string]*handoffRelayedRequest{},
 		settled:                 make(chan struct{}),
 	}
 	s.tasks = append(s.tasks, task)
