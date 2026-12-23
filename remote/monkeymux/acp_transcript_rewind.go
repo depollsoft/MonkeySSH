@@ -321,6 +321,10 @@ func (b *acpBridge) heardFromRewoundChildLocked(sessionID string) bool {
 // client gives up on one after a minute.
 const acpRewindMaxWait = 90 * time.Second
 
+// acpRewindLoadWait is how long a device that opens a chat is kept waiting
+// for another device's rewind of it.
+const acpRewindLoadWait = 10 * time.Second
+
 type acpRewindRequest struct {
 	sessionID string
 	since     time.Time
@@ -330,6 +334,12 @@ var (
 	errAcpSessionRewinding = errors.New(
 		"This chat is going back to an earlier message. Send your message again in a moment.")
 	errAcpSessionWorking = errors.New("The agent is working. Wait for it to finish, then try again.")
+	// A load and a rewind of the same chat are kept apart. While a load
+	// replays, its device alone is sent what arrives, and what it replays
+	// cannot be told from what the rewind removes.
+	errAcpLoadDuringRewind = errors.New(
+		"This chat is going back to an earlier message. Open it again in a moment.")
+	errAcpRewindDuringLoad = errors.New("This chat is loading on a device. Try again in a moment.")
 )
 
 // rewindInFlightLocked reports whether the agent was asked to rewind
@@ -338,6 +348,18 @@ func (b *acpBridge) rewindInFlightLocked(sessionID string) bool {
 	b.releaseStaleRewindsLocked()
 	for _, rewind := range b.rewindRequests {
 		if rewind.sessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+// treeRewindingLocked reports whether the agent was asked to rewind sessionID,
+// a session above it or one below it, and has not answered.
+func (b *acpBridge) treeRewindingLocked(sessionID string) bool {
+	b.releaseStaleRewindsLocked()
+	for _, rewind := range b.rewindRequests {
+		if b.sameSessionTreeLocked(rewind.sessionID, sessionID) {
 			return true
 		}
 	}
@@ -404,7 +426,7 @@ func (b *acpBridge) notePromptInFlightLocked(method, id, session string) {
 // admitRewindLocked registers a client's session/rewind, or refuses it while
 // a prompt is on its way to the agent or running, or the agent has not said
 // whether it takes a steer: another device may have sent one that the device
-// asking has not heard of.
+// asking has not heard of. It also waits for a load of the chat to end.
 func (b *acpBridge) admitRewindLocked(id, sessionID string) error {
 	if b.promptInFlightLocked(sessionID) || b.hostTurns[sessionID] != nil ||
 		b.rewindInFlightLocked(sessionID) {
@@ -415,6 +437,11 @@ func (b *acpBridge) admitRewindLocked(id, sessionID string) error {
 			if session == sessionID {
 				return errAcpSessionWorking
 			}
+		}
+	}
+	for _, loading := range b.loadingSessions {
+		if b.sameSessionTreeLocked(loading, sessionID) {
+			return errAcpRewindDuringLoad
 		}
 	}
 	if b.rewindRequests == nil {

@@ -383,6 +383,50 @@ func TestAcpRewindKeepsPromptsOfOtherDevicesOut(t *testing.T) {
 	}
 }
 
+// What a load replays goes to the device that asked, so a rewind at the same
+// time would pass the others by.
+func TestAcpRewindAndLoadOfOneChatTakeTurns(t *testing.T) {
+	t.Parallel()
+	for name, load := range map[string]string{
+		"load":   `{"jsonrpc":"2.0","id":"load-1","method":"session/load","params":{"sessionId":"s","cwd":"/tmp"}}`,
+		"resume": `{"jsonrpc":"2.0","id":"load-1","method":"session/resume","params":{"sessionId":"s","cwd":"/tmp","replayFrom":{"type":"start"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bridge, lines := newCancelTestBridge(t)
+			ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+			iphone, _, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+
+			// The phone opens the chat while the tablet rewinds it: it waits.
+			sendTestClientInput(t, ipad, testRewindInput)
+			if line := nextProviderLine(t, lines); line != testRewindInput {
+				t.Fatalf("provider input = %s, want the rewind", line)
+			}
+			sendTestClientInput(t, iphone, load)
+			expectNoProviderLine(t, lines)
+			publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"rewind-1","result":{}}`)
+			if message := readTestAcpFrame(t, ipadReader, ipad); !strings.Contains(string(message.Data), `"rewind-1"`) {
+				t.Fatalf("iPad got %s, want its rewind answered", message.Data)
+			}
+			if line := nextProviderLine(t, lines); !strings.Contains(line, `"load-1"`) {
+				t.Fatalf("provider input = %s, want the load", line)
+			}
+
+			// While it loads, a rewind is refused.
+			sendTestClientInput(t, ipad, testRewindInput)
+			expectNoProviderLine(t, lines)
+			if message := readTestAcpFrame(t, ipadReader, ipad); !strings.Contains(string(message.Data), "loading") {
+				t.Fatalf("iPad got %s, want the rewind refused", message.Data)
+			}
+			publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"load-1","result":{}}`)
+			sendTestClientInput(t, ipad, testRewindInput)
+			if line := nextProviderLine(t, lines); line != testRewindInput {
+				t.Fatalf("provider input = %s, want the rewind", line)
+			}
+		})
+	}
+}
+
 // A rewind the agent never answers holds the queue for a while, not for good.
 func TestAcpRewindWithoutAnAnswerLetsTheQueueGoOn(t *testing.T) {
 	t.Parallel()

@@ -2489,6 +2489,11 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		b.mu.Unlock()
 		return "", false, errAcpSessionStartBusy
 	}
+	if clientID != "" && isAcpReplayingLoadRequest(envelope.method, envelope.Params) &&
+		b.treeRewindingLocked(acpSessionID(envelope.Params)) {
+		b.mu.Unlock()
+		return "", false, errAcpLoadDuringRewind
+	}
 	if envelope.method == acpRewindMethod {
 		if err := b.admitRewindLocked(id, acpSessionID(envelope.Params)); err != nil {
 			b.mu.Unlock()
@@ -4216,6 +4221,11 @@ func (b *acpBridge) forwardInputFromClient(
 	providerData := data
 	var rollbackMcpServers func()
 	requestID, trackedRequest, admissionErr := b.trackClientRequestFromClient(clientID, envelope)
+	for giveUp := time.Now().Add(acpRewindLoadWait); errors.Is(admissionErr, errAcpLoadDuringRewind) &&
+		time.Now().Before(giveUp); {
+		time.Sleep(acpHostIdlePoll)
+		requestID, trackedRequest, admissionErr = b.trackClientRequestFromClient(clientID, envelope)
+	}
 	if admissionErr != nil {
 		b.mu.Lock()
 		client := b.clients[clientID]
