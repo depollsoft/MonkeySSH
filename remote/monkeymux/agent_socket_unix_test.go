@@ -43,7 +43,7 @@ func dialAgentName(t *testing.T, path string) string {
 		t.Fatalf("dial %s: %v", path, err)
 	}
 	defer conn.Close()
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(testHangGuard))
 	line, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil {
 		t.Fatalf("read from %s: %v", path, err)

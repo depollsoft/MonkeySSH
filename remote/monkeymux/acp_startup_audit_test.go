@@ -60,7 +60,7 @@ func TestServeAcpBridgeStartupFailureStopsProvider(t *testing.T) {
 			}
 			select {
 			case <-bridge.providerOutputDone:
-			case <-time.After(time.Second):
+			case <-time.After(testHangGuard):
 				t.Fatal("failed startup left the provider output reader running")
 			}
 			if state := bridge.snapshot().State; state != "stopped" {

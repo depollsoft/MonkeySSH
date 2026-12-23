@@ -62,7 +62,7 @@ func TestCodexSessionGateWaitsForHeldFileWindows(t *testing.T) {
 			}
 			select {
 			case <-done:
-			case <-time.After(time.Second):
+			case <-time.After(testHangGuard):
 				t.Fatal("gate did not notice released lock")
 			}
 			if codexSessionLockHeld(path) {

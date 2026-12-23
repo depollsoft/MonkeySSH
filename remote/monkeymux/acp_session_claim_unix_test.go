@@ -285,7 +285,7 @@ func assertClaimWaitsForProvider(t *testing.T, bridge *acpBridge, socket, sessio
 	// servedDone closes after both operations.
 	select {
 	case <-bridge.servedDone:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("bridge did not finish cleanup after provider shutdown")
 	}
 	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {

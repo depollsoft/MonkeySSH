@@ -59,7 +59,7 @@ func TestCodexShutdownWindowsShareBudget(t *testing.T) {
 				t.Fatal("windows got separate teardown budgets")
 			}
 			deadline = current
-		case <-time.After(time.Second):
+		case <-time.After(testHangGuard):
 			t.Fatal("teardown waited for one window before starting the next")
 		}
 	}

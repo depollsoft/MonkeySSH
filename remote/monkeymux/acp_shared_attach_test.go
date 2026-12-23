@@ -817,7 +817,7 @@ func TestAcpSharedAttachReapsADeviceThatWentSilent(t *testing.T) {
 	readSharedPassive(t, iphoneReader, iphone, 2)
 	waitForSharedClients(t, bridge, 1)
 	assertPrimary(t, bridge, "iPhone")
-	_ = ipad.SetReadDeadline(time.Now().Add(time.Second))
+	_ = ipad.SetReadDeadline(time.Now().Add(testHangGuard))
 	if _, err := readAcpWireFrame(ipadReader); err == nil {
 		t.Fatal("the silent device's connection stayed open")
 	}

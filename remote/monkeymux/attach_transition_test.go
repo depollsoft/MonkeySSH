@@ -83,7 +83,7 @@ func TestAttachWaitsForForwardingBeforePublishingRequestedViewport(
 
 	select {
 	case <-attached:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("attach did not finish after forwarding settled")
 	}
 
@@ -156,7 +156,7 @@ func TestAttachBarrierLetsIncompleteOutputReachGroundBeforeReplay(t *testing.T) 
 
 	select {
 	case <-attached:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("attach barrier did not release after parser reached ground")
 	}
 	got := conn.String()
@@ -206,7 +206,7 @@ func TestAttachBarrierDoesNotHoldResizeLockWhileWaiting(t *testing.T) {
 	server.mu.Unlock()
 	select {
 	case <-attached:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("attach did not finish after forwarding settled")
 	}
 }
@@ -279,7 +279,7 @@ func TestAttachBarrierAbortsWhenServerCloses(t *testing.T) {
 	server.mu.Unlock()
 	select {
 	case <-attached:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("attach did not abort after server closed")
 	}
 	server.mu.Lock()
@@ -340,7 +340,7 @@ func TestAttachTransitionLockReleasesWhileClientRemainsConnected(t *testing.T) {
 	}()
 	select {
 	case <-secondAttached:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("second attach blocked behind connected first client")
 	}
 }

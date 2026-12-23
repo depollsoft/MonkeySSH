@@ -47,7 +47,7 @@ func TestUnixPtyCloseUnblocksReadAfterIoctls(t *testing.T) {
 		if readErr == nil {
 			t.Fatal("Read returned nil error after Close")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("Read remained blocked after unixPty.Close() following ResizePixels/foregroundProcessGroup")
 	}
 }

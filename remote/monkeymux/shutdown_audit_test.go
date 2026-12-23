@@ -72,7 +72,7 @@ func TestWriteWindowInputDoesNotHoldServerLockDuringWrite(t *testing.T) {
 	}()
 	select {
 	case <-locked:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("blocked PTY write prevented window shutdown from taking the server lock")
 	}
 	// Release the write without closing release twice in the deferred cleanup.
@@ -94,7 +94,7 @@ func TestAcpAttachAfterStopDoesNotRegisterClient(t *testing.T) {
 	}()
 	// Model a socket accepted before stop whose hello arrives afterward.
 	bridge.stop()
-	_ = peer.SetDeadline(time.Now().Add(time.Second))
+	_ = peer.SetDeadline(time.Now().Add(testHangGuard))
 	if err := writeAcpWireFrame(peer, acpWireMessage{Version: acpBridgeProtocolVersion, Type: "hello"}); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestAcpAttachAfterStopDoesNotRegisterClient(t *testing.T) {
 	_ = peer.Close()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Error("late attach handler did not exit")
 	}
 }

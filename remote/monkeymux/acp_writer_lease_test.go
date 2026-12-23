@@ -282,7 +282,7 @@ func TestAcpWriterLeaseDisconnectsDisplacedLegacyWriter(t *testing.T) {
 	}
 	// A client that cannot read a lease frame is disconnected instead, so it
 	// reattaches and reports the writer held elsewhere as it always has.
-	_ = legacy.SetReadDeadline(time.Now().Add(time.Second))
+	_ = legacy.SetReadDeadline(time.Now().Add(testHangGuard))
 	if _, err := legacyReader.ReadByte(); !errors.Is(err, io.EOF) &&
 		!errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("displaced legacy writer read = %v, want closed", err)
@@ -372,7 +372,7 @@ func TestAcpWriterLeaseClosesDisplacedWriterThatStoppedReading(t *testing.T) {
 
 	select {
 	case <-ipad.done:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("displaced writer that stopped reading was never closed")
 	}
 }
@@ -672,7 +672,7 @@ func TestAcpWriterLeaseNoticeAlwaysCarriesTheCount(t *testing.T) {
 
 	ipad, ipadReader, _ := attachLeaseClient(t, bridge, "iPad", testTokenIPad, false)
 	attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, true)
-	_ = ipad.SetReadDeadline(time.Now().Add(time.Second))
+	_ = ipad.SetReadDeadline(time.Now().Add(testHangGuard))
 	raw, err := ipadReader.ReadBytes('\n')
 	if err != nil {
 		t.Fatal(err)

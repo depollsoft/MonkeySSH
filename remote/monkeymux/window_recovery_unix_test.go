@@ -478,7 +478,7 @@ func TestWindowRecoveryAbortRetainsClaimUntilReaped(t *testing.T) {
 	}()
 	select {
 	case <-aborted:
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		bridge.providerReapMu.Unlock()
 		t.Fatal("abort blocked startup")
 	}

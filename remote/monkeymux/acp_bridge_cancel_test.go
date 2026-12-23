@@ -44,7 +44,7 @@ func nextProviderLine(t *testing.T, lines <-chan string) string {
 			t.Fatal("provider input closed")
 		}
 		return line
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("bridge did not write to the provider")
 		return ""
 	}
@@ -360,7 +360,7 @@ func readTestAcpFrame(
 	conn net.Conn,
 ) acpWireMessage {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(testHangGuard))
 	message, err := readAcpWireFrame(reader)
 	if err != nil {
 		t.Fatal(err)
@@ -398,7 +398,7 @@ func TestAcpCancellationFloodWithoutReadsFailsProvider(t *testing.T) {
 		if err == nil {
 			t.Fatal("write to a failed provider succeeded")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("write to a failed provider blocked")
 	}
 }
