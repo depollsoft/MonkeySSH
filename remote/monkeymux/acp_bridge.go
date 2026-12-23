@@ -3159,6 +3159,12 @@ func (b *acpBridge) publishRouted(
 		}
 	}
 	retainedChild := b.retainChildLocked(child)
+	if child != nil && !retainedChild {
+		if _, removed := b.rewoundChildren[child.Update.Child]; removed {
+			data = markAcpChildRemoved(data)
+			messageBytes = len(data) + acpReplayEventOverheadBytes
+		}
+	}
 	if pendingID != "" &&
 		(b.pendingReplayEvents >= acpPendingReplayMaxEvents ||
 			b.pendingReplayBytes+messageBytes > b.maxPendingReplayBytes()) {

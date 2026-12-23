@@ -1110,6 +1110,50 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       );
     }
 
+    test('a chat opened since shows no subagent a rewind removed', () async {
+      final agent = _Agent();
+      final manager = build(_Connector(() => agent)..bridges.add('bridge'));
+      final launched = await manager.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        bridgeId: 'bridge',
+        acpSessionId: 'stored',
+        cwd: '/repo',
+      );
+      final key = (launched as AcpSessionLaunchStarted).key;
+      for (final (child, removed) in [('gone', true), ('new', false)]) {
+        agent
+          ..push('stored', {
+            'sessionUpdate': 'subagent_update',
+            'sessionId': child,
+            'title': child,
+            'state': {'state': 'idle', 'stopReason': 'cancelled'},
+            if (removed)
+              '_meta': {
+                'monkeyssh': {'removed': true},
+              },
+          })
+          ..push(child, {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'from-$child',
+            'content': {'type': 'text', 'text': 'Late'},
+          });
+      }
+      await _pump();
+      final state = manager.state.byKeyValue(key.value)!;
+      expect(state.childStates.keys, ['new']);
+      expect(
+        [
+          for (final entry in state.timeline.entries)
+            if (entry is AcpActivityRecord)
+              entry.id
+            else if (entry is AcpMessageEntry)
+              entry.messageId,
+        ],
+        ['new', 'from-new'],
+      );
+    });
+
     test('times live messages and leaves loaded history untimed', () async {
       final time = DateTime(2026, 11, 29, 21, 42);
       final replaying = _Connector(

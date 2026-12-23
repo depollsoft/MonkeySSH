@@ -11720,6 +11720,7 @@ class _SessionController {
     if (notification.update case AcpActivityUpdate(
       kind: 'subagent_update',
       :final fields,
+      :final isOfRemovedSubagent,
     )) {
       final child = AcpJson.identifier(fields, 'sessionId');
       if (child == null) return;
@@ -11732,7 +11733,10 @@ class _SessionController {
         return;
       }
       final historical = _isActivelyLoadingSession;
-      if (historical) {
+      if (isOfRemovedSubagent) {
+        _rememberRewoundChildren({child});
+        _childrenBackInLoad?.remove(child);
+      } else if (historical) {
         if (_rewoundChildren.contains(child)) _childrenBackInLoad?.add(child);
       } else if (_isRewoundChild(notification.sessionId)) {
         _rememberRewoundChildren({child});

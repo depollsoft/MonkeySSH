@@ -318,6 +318,32 @@ func (b *acpBridge) rememberRewoundChildLocked(child, parent, root string) {
 	delete(b.hostAutoApproveBySession, quietest)
 }
 
+// markAcpChildRemoved adds to an announcement of a subagent that a rewind
+// removed it. A device that joined after the rewind cannot know, and would
+// show it again. The announcement still goes out, since one that the subagent
+// stopped settles what it asked.
+func markAcpChildRemoved(data json.RawMessage) json.RawMessage {
+	return setAcpField(data, json.RawMessage("true"), "params", "update", "_meta", "monkeyssh", "removed")
+}
+
+// setAcpField returns the object raw with value at path, making the objects
+// on the way that are missing.
+func setAcpField(raw, value json.RawMessage, path ...string) json.RawMessage {
+	if len(path) == 0 {
+		return value
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	fields[path[0]] = setAcpField(fields[path[0]], value, path[1:]...)
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
 // childParentLocked names the session that started sessionID, or nothing when
 // it is not a subagent's session.
 func (b *acpBridge) childParentLocked(sessionID string) string {

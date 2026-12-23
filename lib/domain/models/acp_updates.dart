@@ -369,6 +369,12 @@ final class AcpActivityUpdate extends AcpSessionUpdate {
 
   /// Snapshot or patch as delivered by the agent.
   final AcpJsonMap fields;
+
+  /// Whether MonkeyMux says that a rewind removed the subagent this
+  /// announces. The chat it was launched in may have been opened since.
+  bool get isOfRemovedSubagent =>
+      kind == 'subagent_update' &&
+      AcpJson.object(meta['monkeyssh'])?['removed'] == true;
   @override
   String get kind => fields['sessionUpdate']! as String;
   @override

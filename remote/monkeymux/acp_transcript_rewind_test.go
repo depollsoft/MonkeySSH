@@ -193,8 +193,23 @@ func TestAcpTranscriptRewindForgetsTheSubagentsItRemoves(t *testing.T) {
 	}
 	bridge.mu.Unlock()
 
-	// What a removed subagent still sends does not bring it back.
+	// What a removed subagent still sends does not bring it back, and says
+	// so to a device that joined since.
+	sent := func(index int) string {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		return string(bridge.replay[index].message.Data)
+	}
+	late := len(bridge.replay)
 	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "gone", `{"state":"idle","stopReason":"cancelled"}`)))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "kept", `{"state":"running"}`)))
+	const mark = `"_meta":{"monkeyssh":{"removed":true}}`
+	if got := sent(late); !strings.Contains(got, mark) || !strings.Contains(got, `"stopReason":"cancelled"`) {
+		t.Fatalf("a removed subagent was announced as %s", got)
+	}
+	if got := sent(late + 1); strings.Contains(got, "removed") {
+		t.Fatalf("a kept subagent was announced as %s", got)
+	}
 	publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("gone", "agent_message_chunk", "gone-2", "late"))
 	child("nested", "later")
 	if got := rewindTestChildren(bridge); got != want {
