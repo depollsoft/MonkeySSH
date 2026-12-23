@@ -23,9 +23,11 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcut_scope.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
+import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
+import '../helpers/prompt_rail.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
@@ -468,23 +470,75 @@ void registerAgentChatTranscriptToolsTests() {
       expect(find.byType(AcpComposer), findsOneWidget);
     });
 
-    testWidgets('jump to latest stays hidden while search is open', (
-      tester,
-    ) async {
+    // In the margin a touch on the rail also stops the transcript under it. In
+    // a gutter the fling runs on until the jump takes over.
+    for (final (layout, width) in [('margin', 390.0), ('gutter', 2400.0)]) {
+      for (final reduceMotion in [false, true]) {
+        testWidgets('the latest line in the $layout follows again out of a '
+            'fling${reduceMotion ? ', at once with reduced motion' : ''}', (
+          tester,
+        ) async {
+          final size = Size(width, 800);
+          tester.view
+            ..physicalSize = size
+            ..devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          await tester.pumpWidget(
+            _chat(
+              FakeAcpSessionManager(sessions: [_longSession()]),
+              media: MediaQueryData(
+                size: size,
+                disableAnimations: reduceMotion,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final thread = find.byType(AcpMessageThread);
+          expect(
+            tester.widget<AcpPromptRail>(find.byType(AcpPromptRail)).dragOnly,
+            layout == 'margin',
+          );
+          final position = tester
+              .widget<AcpMessageThread>(thread)
+              .controller!
+              .position;
+          await tester.fling(thread, const Offset(0, 300), 4000);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(position.isScrollingNotifier.value, isTrue);
+          expect(position.extentAfter, greaterThan(100));
+
+          await tester.tapAt(latestLine(tester));
+          await tester.pump();
+          if (reduceMotion) expect(position.extentAfter, lessThan(1));
+          await tester.pumpAndSettle();
+          expect(position.extentAfter, lessThan(1));
+          expect(tester.widget<AcpMessageThread>(thread).followTail, isTrue);
+          await tester.pump(const Duration(seconds: 4));
+        });
+      }
+    }
+
+    testWidgets('the prompt rail makes way for search', (tester) async {
       await tester.pumpWidget(
         _chat(FakeAcpSessionManager(sessions: [_longSession()])),
       );
       await tester.pumpAndSettle();
       await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
       await tester.pumpAndSettle();
-      expect(findTooltip('Jump to latest'), findsOneWidget);
+      expect(promptRail.hitTestable(), findsOneWidget);
 
+      // Neither the scroll just before nor one while searching keeps it up.
       await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
-      expect(findTooltip('Jump to latest'), findsNothing);
+      expect(promptRail, findsNothing);
+      await tester.drag(find.byType(AcpMessageThread), const Offset(0, 60));
+      await tester.pumpAndSettle();
+      expect(promptRail, findsNothing);
+
       await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
-      expect(findTooltip('Jump to latest'), findsOneWidget);
+      expect(promptRail.hitTestable(), findsOneWidget);
     });
 
     testWidgets('search waits for the session instead of opening later', (

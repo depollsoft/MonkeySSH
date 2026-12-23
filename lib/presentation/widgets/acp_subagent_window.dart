@@ -55,7 +55,7 @@ class AcpSubagentWindow extends ConsumerStatefulWidget {
   final Widget Function(
     List<AcpTimelineEntry>,
     bool followTail,
-    VoidCallback pauseFollowing,
+    ValueChanged<bool> setFollowing,
   )
   buildThread;
 
@@ -149,7 +149,7 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
             child: widget.buildThread(
               agent.windowEntries,
               _followTail,
-              () => _setFollowing(false),
+              _setFollowing,
             ),
           );
 
