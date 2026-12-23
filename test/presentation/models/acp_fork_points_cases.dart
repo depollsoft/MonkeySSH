@@ -232,6 +232,16 @@ void registerPresentationModelsAcpForkPointsTests() {
       expect(acpRewindCursors(builder.snapshot()), {prompt('u2'): 'own'});
     });
 
+    test('offers none when another cursor there only forks', () {
+      // `next` may be a later prompt's: the message shown first is not its.
+      _apply(builder, _cursor('cancelled', 'agent_message', 'a1', 'after'));
+      _apply(
+        builder,
+        _cursor('next', 'agent_message', 'a1', 'after', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot()), isEmpty);
+    });
+
     test('leaves out cursors that only fork or end the chat', () {
       _apply(builder, _cursor('fork', 'user_message', 'u2', 'before'));
       _apply(

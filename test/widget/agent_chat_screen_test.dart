@@ -3393,6 +3393,80 @@ void main() {
     },
   );
 
+  testWidgets('a chat going back to an earlier message cannot be handed off', (
+    tester,
+  ) async {
+    final timeline = AcpTimelineBuilder();
+    for (final update in <Map<String, Object?>>[
+      {
+        'sessionUpdate': 'user_message',
+        'messageId': 'u1',
+        'content': [
+          {'type': 'text', 'text': 'Refactor the parser'},
+        ],
+      },
+      {
+        'sessionUpdate': 'cursor_update',
+        'cursorId': 'before:u1',
+        'anchor': {
+          'type': 'user_message',
+          'messageId': 'u1',
+          'position': 'before',
+        },
+        'capabilities': {'rewind': <String, Object?>{}},
+      },
+    ]) {
+      timeline.apply(AcpSessionUpdate.fromJson(update));
+    }
+    final rewind = Completer<AcpRewindResult>();
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          timeline: timeline.snapshot(),
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              currentValue: 'sonnet',
+              category: 'model',
+              options: [
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                AcpConfigValue(value: 'opus', name: 'Opus'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    )..onRewind = () => rewind.future;
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(
+      _wrap(manager, overrides: _handoffOverrides(manager, _handoffAgents)),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> expectHandoff(Matcher matcher) async {
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      expect(find.text('Opus'), findsOneWidget);
+      expect(find.text('Hand off to'), matcher);
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).first);
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Edit message'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
+    await tester.pumpAndSettle();
+    await _openComposer(tester);
+    await expectHandoff(findsNothing);
+
+    rewind.complete((error: null, mayHaveRemoved: false));
+    await tester.pumpAndSettle();
+    await expectHandoff(findsOneWidget);
+  });
+
   testWidgets('selector captions stay legible on every terminal theme', (
     tester,
   ) async {

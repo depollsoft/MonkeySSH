@@ -521,6 +521,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   bool _hostedActivityChipSyncScheduled = false;
   ModalBottomSheetRoute<void>? _ongoingActivitySheetRoute;
   bool _restartingSession = false;
+
+  /// Whether this chat is being replaced, restarted or taken back. Each holds
+  /// the composer's sending until it is done, so only one may run at a time.
+  bool get _sessionChanging =>
+      _handingOffTo != null ||
+      _resumingSessionTitle != null ||
+      _restartingSession ||
+      _rewinding;
   String? _installedAgentVersion;
   String? _dismissedOutdatedOfferKey;
   StreamSubscription<({int connectionId, Map<String, String?> versions})>?
@@ -1852,9 +1860,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       setMode: (value) => manager.setMode(_key, value),
       setPermissionPolicy: (policy) =>
           manager.setPermissionPolicy(_key, policy),
-      switchAgents: _handingOffTo == null && _resumingSessionTitle == null
-          ? _switchAgents
-          : const <AcpHandoffAgent>[],
+      switchAgents: _sessionChanging
+          ? const <AcpHandoffAgent>[]
+          : _switchAgents,
       switchAgent: _handOffTo,
       sendPrompt: (text) async {
         final result = await manager.prompt(_key, [AcpTextContent(text)]);
@@ -3037,9 +3045,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     !hasVisiblePendingCard &&
                                     !hasTerminalDisconnect &&
                                     session.remoteWriter == null &&
-                                    _resumingSessionTitle == null &&
-                                    _handingOffTo == null &&
-                                    !_restartingSession)
+                                    !_sessionChanging)
                               Padding(
                                 padding: EdgeInsets.fromLTRB(
                                   gutter + FluttyTheme.spacingSm,
@@ -5340,7 +5346,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// grants `rewind`, while this device can send and nothing is running or
   /// waiting.
   Map<String, String> _rewindCursorsOf(AcpSessionState session) {
-    if (_rewinding ||
+    if (_sessionChanging ||
         !session.attached ||
         session.status != AcpConnectionStatus.ready ||
         session.promptStatus != AcpPromptStatus.idle ||
@@ -5358,7 +5364,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// Takes the chat back to before a sent message and puts its text in the
   /// composer, once the user agrees to lose what came after it.
   Future<void> _editSentMessage(AcpEditAction edit) async {
-    if (_rewinding ||
+    if (_sessionChanging ||
         !_composer.isEditable ||
         _composer.sendingPaused ||
         _composer.isEditingQueuedPrompt) {
@@ -5390,7 +5396,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         ],
       ),
     );
-    if (!(confirmed ?? false) || !mounted || _key != key || _rewinding) return;
+    if (!(confirmed ?? false) ||
+        !mounted ||
+        _key != key ||
+        _sessionChanging ||
+        composer.sendingPaused) {
+      return;
+    }
     setState(() => _rewinding = true);
     composer.sendingPaused = true;
     final AcpRewindResult result;
@@ -5587,9 +5599,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Future<void> _handOffTo(AcpHandoffAgent agent) async {
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
-    if (!_switchAgents.contains(agent) ||
-        session == null ||
-        _handingOffTo != null) {
+    if (!_switchAgents.contains(agent) || session == null || _sessionChanging) {
       return;
     }
     if (session.promptStatus != AcpPromptStatus.idle ||
@@ -5830,7 +5840,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// Restarts the live agent process and resumes the current ACP session so it
   /// picks up the currently installed version on the host.
   Future<void> _restartSession() async {
-    if (_restartingSession || _resumingSessionTitle != null) return;
+    if (_sessionChanging) return;
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
     if (session == null) return;
@@ -5974,7 +5984,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// Lets the user pick one of this agent's stored sessions and loads it
   /// into this chat, keeping the same agent process and window.
   Future<void> _resumeStoredSession() async {
-    if (_resumingSessionTitle != null) return;
+    if (_sessionChanging) return;
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
     if (session == null) return;
@@ -6019,7 +6029,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       onUnarchiveSession: pickerConfig.onUnarchiveSession,
       canArchiveSession: pickerConfig.canArchiveSession,
     );
-    if (!mounted || selected == null) return;
+    if (!mounted || selected == null || _sessionChanging) return;
     await _loadStoredSession(selected);
   }
 
