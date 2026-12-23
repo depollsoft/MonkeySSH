@@ -2047,6 +2047,10 @@ if(!$__flResolved){$__flResolved='cmd'}
     if (!_shellHadBackpressurePause) {
       return false;
     }
+    return _hasPendingShellStreamEof();
+  }
+
+  bool _hasPendingShellStreamEof() {
     final stdoutDone = _shellStdoutDone;
     final stderrDone = _shellStderrDone;
     return (stdoutDone != null && !stdoutDone.isCompleted) ||
@@ -2093,7 +2097,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     Object? error,
     StackTrace? stackTrace,
   }) async {
-    if (_hasPendingBackpressureStreamEof()) {
+    if (_hasPendingShellStreamEof()) {
       await _awaitShellStreamsEofAfterBackpressure();
     }
     if (generation != _shellGeneration || !identical(_shell, completedShell)) {

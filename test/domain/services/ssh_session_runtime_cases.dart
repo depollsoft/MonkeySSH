@@ -124,6 +124,36 @@ void registerDomainServicesSshSessionRuntimeTests() {
         expect(terminalBefore.buffer.getText(), contains('reopened-ok'));
       });
 
+      test(
+        'completed shell drains trailing stdout after done before retiring',
+        () async {
+          final done = Completer<void>();
+          final stdoutController = StreamController<Uint8List>();
+          when(() => client.isClosed).thenReturn(false);
+          when(() => shell.stdout).thenAnswer((_) => stdoutController.stream);
+          when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
+          when(() => shell.done).thenAnswer((_) => done.future);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => shell);
+
+          final terminal = session.getOrCreateTerminal();
+          expect(
+            await session.getShell(requestPty: false, command: 'attach'),
+            same(shell),
+          );
+
+          done.complete();
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          stdoutController.add(Uint8List.fromList('final-line\r\n'.codeUnits));
+          await stdoutController.close();
+          await pumpEventQueue();
+
+          expect(terminal.buffer.getText(), contains('final-line'));
+          expect(session.resumableShell, isNull);
+          verify(shell.close).called(1);
+        },
+      );
+
       test('ordinary getters share one pending channel negotiation', () async {
         final opening = Completer<SSHSession>();
         when(() => client.execute(any(), pty: any(named: 'pty')))
