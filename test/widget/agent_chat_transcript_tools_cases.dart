@@ -65,11 +65,11 @@ AcpSessionState _session() => fakeAcpSession(
   ),
 );
 
-AcpSessionState _longSession() => fakeAcpSession(
+AcpSessionState _longSession({int messages = 40}) => fakeAcpSession(
   title: 'Long hunt',
   timeline: AcpTimeline(
     entries: [
-      for (var i = 0; i < 40; i++)
+      for (var i = 0; i < messages; i++)
         AcpMessageEntry(
           order: i,
           role: i.isEven ? AcpMessageRole.user : AcpMessageRole.agent,
@@ -554,6 +554,47 @@ void registerAgentChatTranscriptToolsTests() {
       await tester.pump(const Duration(seconds: 4));
       expect(promptRailRests(tester), isTrue);
     });
+
+    testWidgets('the prompt rail fades once a fling has stopped', (
+      tester,
+    ) async {
+      const size = Size(2400, 800);
+      tester.view
+        ..physicalSize = size
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _chat(
+          FakeAcpSessionManager(sessions: [_longSession(messages: 400)]),
+          media: const MediaQueryData(size: size),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final thread = find.byType(AcpMessageThread);
+      final position = tester
+          .widget<AcpMessageThread>(thread)
+          .controller!
+          .position;
+      await tester.fling(thread, const Offset(0, 300), 8000);
+      var flung = Duration.zero;
+      const step = Duration(milliseconds: 50);
+      while (position.isScrollingNotifier.value) {
+        expect(
+          promptRailShows(tester),
+          isTrue,
+          reason: '$flung into the fling',
+        );
+        await tester.pump(step);
+        flung += step;
+      }
+      // Longer than the rail stays up after a scroll.
+      expect(flung, greaterThan(const Duration(seconds: 3)));
+
+      await tester.pump(const Duration(milliseconds: 2800));
+      expect(promptRailShows(tester), isTrue);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(promptRailRests(tester), isTrue);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('the prompt rail makes way for search', (tester) async {
       await tester.pumpWidget(

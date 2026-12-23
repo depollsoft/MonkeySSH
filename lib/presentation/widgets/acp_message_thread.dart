@@ -500,6 +500,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// The entry whose corner shows its actions; at most one at a time.
   String? _expandedCorner;
   int? _firstVisibleEntryIndex;
+  final _userScroll = AcpTranscriptScrollTracker();
   Timer? _promptNavigationHideTimer;
   bool _promptNavigationVisible = false;
   bool _scrolls = false;
@@ -2010,9 +2011,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       setState(() => _promptNavigationVisible = true);
     }
     _promptNavigationHideTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted && _promptNavigationVisible) {
-        setState(() => _promptNavigationVisible = false);
+      if (!mounted || !_promptNavigationVisible) return;
+      if (_userScroll.isUserScrolling &&
+          _controller.hasClients &&
+          _controller.position.isScrollingNotifier.value) {
+        // A held drag or a long fling. Its end starts the wait again.
+        _showPromptNavigation();
+        return;
       }
+      setState(() => _promptNavigationVisible = false);
     });
   }
 
@@ -2045,6 +2052,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         });
       }
       _setTargetAtViewportTop(false);
+      _showPromptNavigation();
+    }
+    final wasUserScrolling = _userScroll.isUserScrolling;
+    _userScroll.followTailAfter(notification);
+    if (wasUserScrolling && !_userScroll.isUserScrolling) {
       _showPromptNavigation();
     }
     return false;
