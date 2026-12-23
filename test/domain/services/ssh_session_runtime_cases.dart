@@ -119,6 +119,7 @@ void registerDomainServicesSshSessionRuntimeTests() {
         expect(opens, 2);
         expect(session.terminal, same(terminalBefore));
         nextStdout.add(Uint8List.fromList('reopened-ok\r\n'.codeUnits));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
         await pumpEventQueue();
         expect(terminalBefore.buffer.getText(), contains('reopened-ok'));
       });

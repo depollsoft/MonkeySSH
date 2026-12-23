@@ -1922,6 +1922,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     _terminalParseOffset = 0;
     _discardSynchronizedOutputHold();
     _lastTerminalParseNotifyAtMs = null;
+    _lastShellOutputFlushAt = null;
     _terminalOutputDecoder.reset();
     // Insert mode belongs to the program on the old channel; the next one
     // starts in replace mode.
