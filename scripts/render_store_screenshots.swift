@@ -357,6 +357,10 @@ struct Placement {
 
 /// The icon's monkey, drawn so its eyes can change. It takes a square of the icon's 1024 units.
 struct Monkey: View {
+    /// These stand on the baseline, which is too low for an eye. The underscore goes where the icon has it, level
+    /// with the foot of the prompt, and the dot level with a dash.
+    private static let raised: [String: CGFloat] = ["_": 50, ".": 63]
+
     let eyes: [String]
     let look: Look
     let size: CGFloat
@@ -377,7 +381,7 @@ struct Monkey: View {
         .overlay {
             ForEach(Array(eyes.enumerated()), id: \.offset) { index, eye in
                 Text(eye).font(Font(Typeface.mono.font(270 * unit, weight: 800) as CTFont)).foregroundStyle(look.eyes)
-                    .position(x: (index == 0 ? 386 : 638) * unit, y: 470 * unit)
+                    .position(x: (index == 0 ? 386 : 638) * unit, y: (470 - Self.raised[eye, default: 0]) * unit)
             }
         }
         .frame(width: size, height: size)
