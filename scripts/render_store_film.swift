@@ -107,10 +107,9 @@ struct Projector {
         format = Format(device: film.layout, canvas: canvas, capture: video, video: true)
         place = format.placement(video)
         for scene in film.scenes {
-            let card = fullScreen ? self.card(scene.copy) : nil
             remarks.append(try scene.beats.map {
                 try Composer(device: film.layout, capture: Capture($0.raw), format: format, place: place)
-                    .remarks(scene.copy.scene, $0.name, card: card)
+                    .remarks(scene.copy.scene, $0.name)
             })
         }
     }
@@ -261,8 +260,8 @@ struct Projector {
                                                   detail: format.detail, width: width - inset * 2, detailWidth: width - inset * 2))
         let height = words.fittingSize.height + inset * 1.8
         let bottom: CGFloat = tablet ? ["approval": 0.72][copy.scene] ?? 0.95
-            : ["windows": 0.4, "approval": 0.655, "trust": 0.87][copy.scene] ?? 0.968
-        let middle = canvas.width * (tablet && !["preview", "terminal", "trust"].contains(copy.scene) ? 0.655 : 0.5)
+            : ["windows": 0.4, "approval": 0.655][copy.scene] ?? 0.968
+        let middle = canvas.width * (tablet && !["preview", "terminal"].contains(copy.scene) ? 0.655 : 0.5)
         return CGRect(x: middle - width / 2, y: canvas.height * bottom - height, width: width, height: height)
     }
 }
@@ -355,7 +354,7 @@ struct SignOffPage: View {
 
 extension Composer {
     /// The notes of a moment in a video, which has the whole screen to show and maybe a card to avoid.
-    func remarks(_ scene: String, _ beat: String, card: CGRect?) throws -> [Remark] {
+    func remarks(_ scene: String, _ beat: String) throws -> [Remark] {
         switch "\(scene)/\(beat)" {
         case "chat/asked":
             let prompt = place(try capture.text("Six bananas"))
@@ -366,6 +365,15 @@ extension Composer {
             let result = place(capture.text(above: usage) ?? usage)
             return [remark("Found it. Fixed it. Tested it.", at: CGPoint(x: result.minX + note * 6, y: result.maxY + note * 3.3),
                            to: CGPoint(x: result.minX + note * 3, y: result.maxY + note * 0.1), bend: 0.6)]
+        case "handoff/passed":
+            let codex = place(try capture.text("Codex ·")), usage = try capture.text("context", last: true)
+            let result = place(capture.text(above: usage) ?? usage)
+            return [
+                remark("Did the actual work", at: CGPoint(x: screen.maxX - note * 5.4, y: codex.minY - note * 3),
+                       to: CGPoint(x: codex.minX + codex.height * 7.8, y: codex.midY), bend: -1),
+                remark("Wrote the status update", at: CGPoint(x: result.minX + note * 6, y: result.maxY + note * 3.3),
+                       to: CGPoint(x: result.minX + note * 3, y: result.maxY + note * 0.1), bend: 0.6),
+            ]
         case "windows/list":
             let waiting = place(try capture.text("waiting"))
             guard let idle = capture.all("idle").map({ place($0) }).last(where: { $0.maxY < screen.maxY - note * 3 }) else {
@@ -410,13 +418,6 @@ extension Composer {
             // The deploy folds up when it is done, so only its first line stays put.
             return [remark("Bold move", at: CGPoint(x: deploy.minX + note * 10, y: deploy.maxY + note * 4),
                            to: CGPoint(x: deploy.minX + deploy.height * 3, y: deploy.maxY + note * 0.1), bend: 0.8)]
-        case "preview/fixed":
-            // A web page has no marks, but only the discount is this green.
-            guard let discount = capture.area(red: 0x1F, green: 0x7A, blue: 0x4D).map({ place($0) }) else {
-                throw Problem("The shop on the preview page shows no discount")
-            }
-            return [remark("Told you\nit was fixed", at: CGPoint(x: discount.minX - note * 4.3, y: discount.midY + note * 0.6),
-                           to: CGPoint(x: discount.minX - note * 0.5, y: discount.midY), bend: 0.3)]
         case "terminal/stuck":
             let escape = place(try capture.text("Esc"))
             return [remark("Look what we found", at: CGPoint(x: escape.midX + note * 7, y: escape.midY - note * 5.6),
@@ -427,14 +428,13 @@ extension Composer {
             }
             return [remark("No reboot required", at: CGPoint(x: cursor.maxX + note * 7, y: cursor.midY + note * 4),
                            to: CGPoint(x: cursor.maxX + note * 0.5, y: cursor.midY), bend: 1)]
-        case "trust/facts":
-            let top = place(try capture.text("RSA")).maxY + note * 3
-            let end = card.map { $0.minY - note * 4 } ?? screen.maxY - note * 4
-            let row = min(note * 3.6, (end - top) / 2)
-            return Self.facts.prefix(3).enumerated().map { index, fact in
-                Remark(text: fact.0, center: CGPoint(x: screen.midX + screen.width * fact.1, y: top + CGFloat(index) * row),
-                       size: note * 1.15, line: format.line, angle: fact.2)
+        case "preview/fixed":
+            // A web page has no marks, but only the discount is this green.
+            guard let discount = capture.area(red: 0x1F, green: 0x7A, blue: 0x4D).map({ place($0) }) else {
+                throw Problem("The shop on the preview page shows no discount")
             }
+            return [remark("Told you\nit was fixed", at: CGPoint(x: discount.minX - note * 4.3, y: discount.midY + note * 0.6),
+                           to: CGPoint(x: discount.minX - note * 0.5, y: discount.midY), bend: 0.3)]
         default:
             throw Problem("No notes are designed for \(beat) of the scene \(scene)")
         }

@@ -12,9 +12,9 @@ The listing is for people who run coding agents and are not always at their desk
 | --- | --- |
 | `chat` | A finished native chat: the request, the tool calls and the answer |
 | `approval` | An agent that waits for permission to deploy |
+| `handoff` | A Claude Code chat that gave Codex a review, and what came back |
 | `windows` | The window list with the state of each agent |
 | `home` | The home screen with a waiting request and the way back into the last chat |
-| `hire` | The list of agents to start in a new window |
 | `preview` | The project's dev server in the in-app browser, over SSH |
 | `terminal` | Vim with the extra keys |
 | `trust` | SSH keys, with what the app does not do |
@@ -23,7 +23,7 @@ The listing is for people who run coding agents and are not always at their desk
 
 ## How the media is made
 
-Everything inside a device frame is the real app. `scripts/store_demo_workspace.py` starts a private `sshd` and a MonkeyMux workspace, copies the small shop in `tool/store_demo_project`, and gives real agents real work on it: Claude Code finds and fixes a planted bug, a second Claude Code chat asks to deploy, a third runs a load test, and Codex, Copilot CLI and OpenCode answer questions. `tool/store_screenshot_app.dart` runs the normal app with seeded hosts and keys and taps its way to each scene. The workspace has its own runtime directory, so a capture never touches the MonkeyMux workspaces or settings of the person running it. If the workspace cannot start, the capture fails. Do not replace it with mockups.
+Everything inside a device frame is the real app. `scripts/store_demo_workspace.py` starts a private `sshd` and a MonkeyMux workspace, copies the small shop in `tool/store_demo_project`, and gives real agents real work on it: Claude Code finds and fixes a planted bug, a second Claude Code chat asks to deploy, a third runs a load test, a fourth has Codex review the fix as its subagent, and Codex, Copilot CLI and OpenCode answer questions. `tool/store_screenshot_app.dart` runs the normal app with seeded hosts and keys and taps its way to each scene. The workspace has its own runtime directory, so a capture never touches the MonkeyMux workspaces or settings of the person running it. If the workspace cannot start, the capture fails. Do not replace it with mockups.
 
 The app sends the position of every label and keyed widget with each capture. `scripts/render_store_screenshots.swift` then draws the page: the device frame, the headline, the mascot, and the notes that point at parts of the app. Notes look up their target by text, so they follow layout changes, and rendering fails when a target is gone. The iPad runs with larger system text (`ios_text_size`), because the app would look tiny on a store page otherwise.
 

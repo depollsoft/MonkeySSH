@@ -133,7 +133,7 @@ class VideoValidationTest(unittest.TestCase):
         for name, frames, problem in (
             ('missing', whole[:-1], 'never shows the sign-off'),
             ('out of order', whole[::-1], 'never shows the'),
-            ('ghosting', [*whole, whole[1] + whole[2]], 'windows and approval at once'),
+            ('ghosting', [*whole, whole[1] + whole[2]], 'handoff and windows at once'),
         ):
             with self.subTest(name), self.assertRaisesRegex(ValueError, problem):
                 videos._require_headlines(Path('/phone.mov'), frames, pages)

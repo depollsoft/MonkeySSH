@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -54,6 +55,7 @@ CLAUDE_CODE_SESSION_MARKERS = frozenset({
 # tool/store_screenshot_app.dart. MonkeySSH shows the title each agent gives its
 # own chat instead of these.
 FIX_WINDOW = 'Fix the bunch discount'
+REVIEW_WINDOW = 'Ask Codex for a review'
 DEPLOY_WINDOW = 'Ship the discount fix'
 VIM_WINDOW = 'vim'
 DEV_SERVER_WINDOW = 'dev server'
@@ -74,7 +76,17 @@ class AgentChat:
     # A word in the title of the tool call that a blocked chat asks about, in
     # lower case.
     asks: str | None = None
+    # Another agent that this one can hand work to, inside its own chat, as
+    # MonkeyMux wants to hear about it: see handoffAgent in
+    # remote/monkeymux/acp_handoff.go.
+    helper: dict[str, str] | None = None
 
+
+CODEX = {
+    'id': 'codex', 'label': 'Codex', 'providerId': 'builtin:codex-acp',
+    'command': 'CODEX_PATH="$(command -v codex)" NO_BROWSER=1 TERM_PROGRAM=MonkeySSH '
+               'exec codex-acp',
+}
 
 # Its answer is the hero shot, and the other chats rely on its change.
 FIX_CHAT = AgentChat(
@@ -88,6 +100,12 @@ DEPLOY_CHAT = AgentChat(
     DEPLOY_WINDOW, 'claude',
     'The tests pass. Ship the bunch discount fix: run `npm run deploy`.',
     'blocked', mode='default', model='sonnet', asks='deploy',
+)
+# Claude Code gives Codex the review, and Codex works inside this chat.
+REVIEW_CHAT = AgentChat(
+    REVIEW_WINDOW, 'claude',
+    'Get Codex to review the bunch discount fix. Is it safe to ship?',
+    'idle', mode='auto', model='sonnet', helper=CODEX,
 )
 OTHER_CHATS = (
     AgentChat(
@@ -114,6 +132,7 @@ OTHER_CHATS = (
         'Answer in the chat and change nothing.',
         'idle',
     ),
+    REVIEW_CHAT,
 )
 
 # Top to bottom in the window list, so a phone shows the agents, and the one
@@ -244,6 +263,7 @@ class DemoChats:
         self._directory = directory
         self._workspace = workspace
         self._sessions: set[tuple[str, str]] = set()
+        self._started = time.time()
 
     def start(self) -> None:
         """Opens every chat and waits until each shows what it should."""
@@ -288,27 +308,70 @@ class DemoChats:
     def _open(self, chat: AgentChat) -> None:
         with MonkeyMuxTools(self._executable, self._env) as tools:
             for attempt in range(4):
-                tools.call(
+                created = tools.call(
                     'create_window', workspace=self._workspace, kind='acp',
                     agent=chat.agent, name=chat.name, cwd=str(self._directory),
                     mode=chat.mode, model=chat.model, orchestrator_mcp=False,
-                    prompt=chat.prompt,
+                    prompt=None if chat.helper else chat.prompt,
                 )
+                if chat.helper:
+                    self._start_with_helper(tools, chat, created['window'])
                 window = self._wait_for(tools, chat)
-                asked = window['status'] == 'blocked' and self._last_tool(tools, window)
-                if window['status'] == chat.status and (not asked or chat.asks in asked.lower()):
+                problem = self._problem(tools, chat, window)
+                if problem is None:
                     print(f'{chat.agent} chat "{chat.name}" is {chat.status}.')
                     return
-                if chat.asks is None or attempt == 3:
-                    raise RuntimeError(f'"{chat.name}" asked for permission: {asked}.')
+                if attempt == 3:
+                    raise RuntimeError(f'"{chat.name}" {problem}.')
                 # Now and then the agent wants to run the tests again first.
                 tools.call('close_window', workspace=self._workspace, window=window['id'])
 
-    def _last_tool(self, tools: MonkeyMuxTools, window: dict) -> str:
-        """The title of the last tool call. The pending request may not have one."""
+    def _start_with_helper(self, tools: MonkeyMuxTools, chat: AgentChat, window: dict) -> None:
+        """Asks an agent that can hand work to the chat's helper.
+
+        MonkeySSH gives chats those tools on a host with Agent handoff on. An
+        agent gets its tools with a session, so this starts another one in place
+        of the one `create_window` made.
+        """
+        with AcpBridge(self._executable, window['acp']['bridgeId'], self._env) as bridge:
+            bridge.request('monkeyssh/handoff/configure', {
+                'enabled': True, 'autoApprove': False, 'agents': [chat.helper],
+                # What the helper hears about its client.
+                'initialize': {
+                    'protocolVersion': 1, 'clientCapabilities': {'terminal': False},
+                    'clientInfo': {'name': 'store-capture', 'version': '1'},
+                },
+            })
+            bridge.request('session/new', {
+                'cwd': str(self._directory),
+                # MonkeyMux puts its own server in the place of this entry.
+                'mcpServers': [{
+                    'name': 'monkeyssh', 'command': 'monkeymux:agent-handoff',
+                    'args': ['store-capture'], 'env': [],
+                }],
+            })
+        tools.call(
+            'configure_window', workspace=self._workspace, window=window['id'],
+            mode=chat.mode, model=chat.model,
+        )
+        tools.call(
+            'send_prompt', workspace=self._workspace, window=window['id'], text=chat.prompt,
+        )
+
+    def _problem(self, tools: MonkeyMuxTools, chat: AgentChat, window: dict) -> str | None:
+        """Why a chat that stopped is not what the capture needs."""
         read = tools.call('read_window', workspace=self._workspace, window=window['id'])
-        titles = [item.get('title') for item in read['transcript'] if item['role'] == 'tool']
-        return next(filter(None, reversed(titles)), 'something without a title')
+        if window['status'] == 'blocked':
+            # The title of the last tool call. The pending request may not have one.
+            titles = [item.get('title') for item in read['transcript'] if item['role'] == 'tool']
+            asked = next(filter(None, reversed(titles)), 'something without a title')
+            if chat.asks is None or chat.asks not in asked.lower():
+                return f'asked for permission: {asked}'
+        if chat.helper and not any(
+            agent['title'].startswith(chat.helper['label']) for agent in read.get('subagents') or ()
+        ):
+            return f'did not hand the work to {chat.helper["label"]}'
+        return None
 
     def _wait_for(self, tools: MonkeyMuxTools, chat: AgentChat) -> dict:
         """The window of a chat that got where it should, or that asks for permission."""
@@ -328,29 +391,33 @@ class DemoChats:
         )
 
     def remove_transcripts(self) -> None:
-        """Deletes this run's chats from the capture host's agent histories."""
+        """Deletes this run's chats from the capture host's agent histories.
+
+        The project folder is this run's alone, so every chat about it is too.
+        That covers the ones nobody asked for, like those of a helper.
+        """
         home = Path.home()
-        for agent, session in self._sessions:
-            if agent == 'claude':
-                projects = home / '.claude/projects'
-                found = [*projects.glob(f'*/{session}.jsonl'), *projects.glob(f'*/{session}')]
-            elif agent == 'codex':
-                found = list((home / '.codex/sessions').glob(f'*/*/*/rollout-*-{session}.jsonl'))
-            elif agent == 'copilot':
-                found = [home / '.copilot/session-state' / session]
-            else:
-                # OpenCode keeps its sessions in a database.
+        # OpenCode keeps its sessions in a database, so those stay.
+        found = [
+            home / '.copilot/session-state' / session
+            for agent, session in self._sessions if agent == 'copilot'
+        ]
+        projects = home / '.claude/projects' / re.sub('[^A-Za-z0-9]', '-', str(self._directory))
+        found += projects.glob('*')
+        found += (
+            path for path in (home / '.codex/sessions').glob('*/*/*/rollout-*.jsonl')
+            if path.stat().st_mtime >= self._started and _codex_directory(path) == self._directory
+        )
+        for path in found:
+            if not path.exists() or path.stat().st_mtime < self._started:
                 continue
-            for path in found:
-                if path.is_dir():
-                    shutil.rmtree(path, ignore_errors=True)
-                else:
-                    path.unlink(missing_ok=True)
-            if agent == 'claude' and found:
-                # Claude Code also leaves an empty folder per project.
-                for folder in (found[0].parent / 'memory', found[0].parent):
-                    if folder.is_dir() and not any(folder.iterdir()):
-                        folder.rmdir()
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink()
+        # Claude Code also leaves an empty folder per project.
+        if projects.is_dir() and not any(projects.iterdir()):
+            projects.rmdir()
         self._sessions.clear()
 
 
@@ -579,6 +646,46 @@ class StoreDemo:
             control.request(type='select_window', windowId=ids[FIX_WINDOW])
 
 
+class AcpBridge:
+    """A client for one native chat, as MonkeySSH is one."""
+
+    def __init__(self, executable: Path, bridge: str, env: dict[str, str]) -> None:
+        self._process = subprocess.Popen(
+            [str(executable), 'acp', 'attach', bridge], env=env, text=True, bufsize=1,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        # Ends the reads below if the agent stops answering.
+        self._deadline = threading.Timer(60, self._process.kill)
+        self._deadline.start()
+        self._send(type='hello')
+
+    def __enter__(self) -> AcpBridge:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._deadline.cancel()
+        self._process.kill()
+        self._process.wait(timeout=5)
+
+    def _send(self, **frame: object) -> None:
+        assert self._process.stdin is not None
+        self._process.stdin.write(json.dumps({'version': 1, **frame}) + '\n')
+
+    def request(self, method: str, params: dict) -> dict:
+        self._send(type='input', data={
+            'jsonrpc': '2.0', 'id': method, 'method': method, 'params': params,
+        })
+        assert self._process.stdout is not None
+        for line in self._process.stdout:
+            frame = json.loads(line)
+            answer = frame.get('data') or {}
+            if frame['type'] == 'error' or answer.get('id') == method and 'error' in answer:
+                raise RuntimeError(f'{method} failed: {line.strip()}')
+            if answer.get('id') == method:
+                return answer['result']
+        raise RuntimeError(f'The chat closed its connection during {method}.')
+
+
 class MonkeyMuxControl:
     """A client for `monkeymux control`, which can move and select windows."""
 
@@ -614,6 +721,15 @@ class MonkeyMuxControl:
                 raise RuntimeError(f'MonkeyMux {message["type"]} failed: {response["error"]}')
             return response
         raise RuntimeError(f'MonkeyMux did not answer {message["type"]}.')
+
+
+def _codex_directory(session: Path) -> Path | None:
+    """The folder a Codex session worked in, which its first line has."""
+    with session.open() as lines:
+        try:
+            return Path(json.loads(lines.readline())['payload']['cwd'])
+        except (ValueError, KeyError, TypeError):
+            return None
 
 
 def monkeymux_environment(runtime: Path) -> dict[str, str]:

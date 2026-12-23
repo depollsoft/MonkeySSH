@@ -11,4 +11,5 @@ Say nothing while you work. Reply once, at the end, in at most three short sente
 Read and edit files with your file tools, not with shell commands.
 Run one plain command at a time from this folder.
 Release notes are two short lines for customers. Answer with them in the chat; do not create a file.
-Do not load skills, start subagents or search the web for work in this folder.
+Do not load skills, start subagents of your own or search the web for work in this folder.
+When the user names another agent, give it the work with the `delegate_task` tool of the `monkeyssh` MCP server, with a two-sentence task and a summary of at most four words. Then end your turn; the answer comes to you.

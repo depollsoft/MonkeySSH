@@ -13,7 +13,7 @@
 2. **Open a project.** Launch a coding agent in a MonkeyMux window. Choose native chat to read tool calls and review changes, or use the terminal for the full CLI.
 3. **Keep working across devices.** Leave the agent running on the host. Reconnect to the same window, follow the conversation from another device, or browse the project's files over SFTP.
 
-[![Three MonkeySSH screens on iPhone: a finished agent chat, an agent asking to deploy, and the list of running agents](https://github.com/depollsoft/MonkeySSH/releases/download/store-assets/monkeyssh-agent-workspace.png)](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets)
+[![Three MonkeySSH screens on iPhone: a finished agent chat, an agent asking to deploy, and Claude Code getting a review from Codex](https://github.com/depollsoft/MonkeySSH/releases/download/store-assets/monkeyssh-agent-workspace.png)](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets)
 
 One connected native chat is free, and [MonkeySSH Pro](#monkeyssh-pro) adds more at once. [See screenshots and videos for iPhone, iPhone Duo, iPad, and Android](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets).
 

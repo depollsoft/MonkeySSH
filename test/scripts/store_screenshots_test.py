@@ -549,8 +549,9 @@ class PageTest(unittest.TestCase):
                 capture.render_pages(capture.TARGETS['android_phone'], ['home'])
                 with self.assertRaisesRegex(RuntimeError, 'no android_phone capture of chat'):
                     capture.render_pages(capture.TARGETS['android_phone'], ['chat'])
+            number = list(store_media.SCENES).index('home') + 1
             for variant in ('production', 'private'):
-                page = root / f'android/fastlane/metadata-{variant}/android/en-US/images/phoneScreenshots/4.png'
+                page = root / f'android/fastlane/metadata-{variant}/android/en-US/images/phoneScreenshots/{number}.png'
                 self.assertEqual(page.read_text(), 'page')
 
     def test_gallery_shows_the_first_three_phone_pages(self):
@@ -821,23 +822,68 @@ class DemoWorkspaceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'no such workspace'):
             chats.windows(tools)
 
-    def test_transcripts_of_this_run_are_removed_and_others_stay(self):
-        project = self.folder / '.claude/projects/-shop'
-        (project / 'memory').mkdir(parents=True)
-        (project / 'mine.jsonl').touch()
-        other = self.folder / '.claude/projects/-work/other.jsonl'
-        other.parent.mkdir()
-        other.touch()
-        session = self.folder / '.copilot/session-state/mine'
-        session.mkdir(parents=True)
-        (session / 'events.jsonl').touch()
+    def test_another_agent_gets_the_work_or_the_chat_starts_again(self):
+        window = {'id': '@1', 'status': 'idle', 'acp': {'bridgeId': 'b1', 'completedTurns': 1}}
         chats = workspace.DemoChats(Path('/monkeymux'), {}, self.folder)
+        # Claude Code can also have a plugin of its own that runs Codex.
+        helpers = iter([[{'title': 'codex-rescue'}], None, [{'title': 'Codex · Review the fix'}]])
+        with patch.object(workspace, 'MonkeyMuxTools') as tools, \
+             patch.object(workspace, 'AcpBridge') as bridge, \
+             patch.object(chats, 'windows', return_value={workspace.REVIEW_WINDOW: window}):
+            call = tools.return_value.__enter__.return_value.call
+            call.side_effect = lambda tool, **_: {
+                'create_window': {'window': window},
+                'read_window': {'transcript': []},
+            }.get(tool, {}) | ({'subagents': next(helpers)} if tool == 'read_window' else {})
+            chats._open(workspace.REVIEW_CHAT)
+        used = [entry.args[0] for entry in call.call_args_list]
+        self.assertEqual(used.count('create_window'), 3)
+        self.assertEqual(used.count('close_window'), 2)
+        created = next(entry for entry in call.call_args_list if entry.args[0] == 'create_window')
+        self.assertIsNone(created.kwargs['prompt'])
+        # The tools only reach a session that starts after MonkeyMux knows the helper.
+        (configure, config), (start, session) = (
+            entry.args for entry in bridge.return_value.__enter__.return_value.request.call_args_list[:2])
+        self.assertEqual((configure, start), ('monkeyssh/handoff/configure', 'session/new'))
+        self.assertEqual([agent['id'] for agent in config['agents']], ['codex'])
+        self.assertFalse(config['autoApprove'])
+        self.assertEqual(session['mcpServers'][0]['command'], 'monkeymux:agent-handoff')
+
+    def test_transcripts_of_this_run_are_removed_and_others_stay(self):
+        shop = Path('/Users/Shared/shop')
+        project = self.folder / '.claude/projects/-Users-Shared-shop'
+        codex = self.folder / '.codex/sessions/2026/12/23'
+        copilot = self.folder / '.copilot/session-state/mine'
+        for folder in (project / 'memory', project / 'session', copilot, codex):
+            folder.mkdir(parents=True)
+        chats = workspace.DemoChats(Path('/monkeymux'), {}, shop)
+        # The clock of a file system can be a little behind.
+        chats._started -= 30
         chats._sessions = {('claude', 'mine'), ('copilot', 'mine'), ('opencode', 'mine')}
+
+        def rollout(name, cwd):
+            path = codex / f'rollout-{name}.jsonl'
+            path.write_text(json.dumps({'type': 'session_meta', 'payload': {'cwd': cwd}}) + '\n{}\n')
+            return path
+
+        # Nobody told the capture about the chat of a helper.
+        removed = [project / 'mine.jsonl', project / 'session/helper.jsonl', copilot / 'events.jsonl']
+        kept = [project / 'before.jsonl', self.folder / '.claude/projects/-work/other.jsonl']
+        kept[1].parent.mkdir()
+        for path in (*removed, *kept):
+            path.touch()
+        removed.append(rollout('helper', str(shop)))
+        kept += [rollout('other', '/work'), rollout('before', str(shop)), codex / 'rollout-odd.jsonl']
+        kept[-1].write_text('not JSON')
+        for path in (kept[0], kept[3]):
+            os.utime(path, (chats._started - 60, chats._started - 60))
         with patch.object(workspace.Path, 'home', return_value=self.folder):
             chats.remove_transcripts()
+            self.assertEqual([path for path in (*removed, *kept) if path.exists()], kept)
+            kept[0].unlink()
+            chats.remove_transcripts()
         self.assertFalse(project.exists())
-        self.assertFalse(session.exists())
-        self.assertTrue(other.exists())
+        self.assertFalse(copilot.exists())
 
     def test_helper_is_replaced_without_touching_the_running_one(self):
         executable = self.folder / 'monkeymux'

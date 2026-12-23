@@ -18,11 +18,20 @@
     "shows": ["npm run deploy", "Yes"]
   },
   {
+    "name": "handoff",
+    "headline": "Make Claude\nmanage Codex",
+    "detail": "One agent hands work to another, right in your chat.",
+    "eyes": ["¬", "¬"],
+    "ground": "night",
+    "duoPose": "open",
+    "shows": ["Get Codex to review", "Codex"]
+  },
+  {
     "name": "windows",
     "headline": "Who's working.\nWho's slacking.",
     "detail": "Every agent and terminal on the machine, with its status.",
     "eyes": ["-", "."],
-    "ground": "night",
+    "ground": "teal",
     "duoPose": "book",
     "shows": ["banana-stand", "waiting"]
   },
@@ -31,18 +40,9 @@
     "headline": "Go to lunch.\nThey won't.",
     "detail": "Close the app. Your agents run on your own machine.",
     "eyes": ["^", "^"],
-    "ground": "teal",
+    "ground": "green",
     "duoPose": "book",
     "shows": ["Continue where you left off"]
-  },
-  {
-    "name": "hire",
-    "headline": "Hire another agent.\nSkip the interview.",
-    "detail": "Any agent on your machine, started from your {device}.",
-    "eyes": ["+", "1"],
-    "ground": "green",
-    "duoPose": "open",
-    "shows": ["New window", "Claude Code", "Codex"]
   },
   {
     "name": "preview",

@@ -175,17 +175,6 @@ struct Capture {
 
     func all(_ label: String) -> [CGRect] { texts.filter { $0.0 == label }.map(\.1) }
 
-    /// The texts below an area that start at the same edge as another.
-    func column(of first: CGRect, below area: CGRect) -> [CGRect] {
-        texts.map(\.1).filter { abs($0.minX - first.minX) < 2 && $0.minY > area.maxY }
-    }
-
-    /// The next text in the same row.
-    func text(after area: CGRect) -> CGRect? {
-        texts.map(\.1).filter { $0.midY > area.minY && $0.midY < area.maxY && $0.minX >= area.maxX }
-            .min { $0.minX < $1.minX }
-    }
-
     /// Where the first row of text below an area starts, not counting text further left than `edge`.
     func text(below area: CGRect, from edge: CGFloat) -> CGRect? {
         let below = texts.map(\.1).filter { $0.minY >= area.maxY && $0.minX >= edge }
@@ -520,22 +509,19 @@ struct Pointer: View {
 struct Remark: View {
     let text: String
     let center: CGPoint
-    var target: CGPoint?
-    var bend: CGFloat = 0
+    let target: CGPoint
+    let bend: CGFloat
     let size: CGFloat
     let line: CGFloat
-    var angle = 0.0
     /// 0: not there yet. 1: there. 2: gone again.
     var stage: CGFloat = 1
 
     var body: some View {
         let left = max(0, stage - 1), scale = stage < 1 ? overshoot(ramp(stage, 0, 0.55)) : 1 - left
-        if let target {
-            Pointer(from: center, to: target, bend: bend, width: line,
-                    drawn: stage < 1 ? ramp(stage, 0.25, 0.7) : 1 - left,
-                    ring: stage < 1 ? overshoot(ramp(stage, 0.6, 1)) : 1 - left)
-        }
-        Note(text: text, size: size).rotationEffect(.degrees(angle)).scaleEffect(max(0.001, scale)).position(center)
+        Pointer(from: center, to: target, bend: bend, width: line,
+                drawn: stage < 1 ? ramp(stage, 0.25, 0.7) : 1 - left,
+                ring: stage < 1 ? overshoot(ramp(stage, 0.6, 1)) : 1 - left)
+        Note(text: text, size: size).scaleEffect(max(0.001, scale)).position(center)
     }
 }
 
@@ -719,9 +705,9 @@ struct Composer {
         switch scene {
         case "chat": return try chat()
         case "approval": return try approval()
+        case "handoff": return try handoff()
         case "windows": return try windows()
         case "home": return try home()
-        case "hire": return try hire()
         case "preview": return try preview()
         case "terminal": return try terminal()
         case "trust": return try trust()
@@ -773,6 +759,26 @@ struct Composer {
         })
     }
 
+    private func handoff() throws -> AnyView {
+        let codex = try capture.text("Codex ·"), usage = try capture.text("context", last: true)
+        guard let row = capture.widget(around: codex, prefix: "subagent-child"), let answer = capture.text(above: usage) else {
+            throw Problem("The handoff page shows no work of another agent")
+        }
+        let gap = place(row), result = place(answer)
+        let (view, at) = lift(row, width: gap.width * 1.1, center: CGPoint(x: gap.midX, y: gap.midY))
+        let name = at(codex), model = CGPoint(x: name.minX + name.height * 7.8, y: name.midY)
+        // A wide row has room for the note. On a phone it goes over the tool calls, whose names are for machines.
+        let work = "Did the actual work", beside = at(row).maxX - model.x > Note.extent(work, note).width + note * 4.5
+        return AnyView(ZStack(alignment: .topLeading) {
+            view
+            remark(work, at: beside ? CGPoint(x: (model.x + at(row).maxX) / 2 - note * 0.6, y: at(row).midY)
+                       : CGPoint(x: at(row).maxX - note * 5.4, y: at(row).minY - note * 1.3),
+                   to: model, bend: beside ? 0 : -1)
+            remark("Wrote the status update", at: CGPoint(x: result.midX + note * 1.5, y: result.maxY + note * 3.6),
+                   to: CGPoint(x: result.minX + result.width * (beside ? 0.62 : 0.36), y: result.maxY + note * 0.1), bend: 0.6)
+        })
+    }
+
     private func windows() throws -> AnyView {
         let waiting = place(try capture.text("waiting"))
         let idle = capture.all("idle").map { place($0) }.last { $0.maxY < canvas.maxY - note * 3 }
@@ -812,36 +818,6 @@ struct Composer {
                    bend: beside ? 0.3 : 1.2)
             remark("Your seat's still warm", at: CGPoint(x: min(screen.maxX - note * 5, resume.maxX + note * 5), y: resume.maxY + note * 3.4),
                    to: CGPoint(x: resume.maxX + note * 0.5, y: resume.midY), bend: 0.8)
-        })
-    }
-
-    private func hire() throws -> AnyView {
-        let title = try capture.text("New window", last: true), first = try capture.text("Claude Code", last: true)
-        // The list of agents starts below the title. Its last row may be cut off by the edge of the screen.
-        let rows = capture.column(of: first, below: title)
-        guard rows.count > 2, let end = rows.last(where: { $0.maxY + first.height * 1.5 < capture.size.height }) else {
-            throw Problem("The new window page shows no list of agents")
-        }
-        let edge = (first.minX - title.minX) / 2
-        let list = CGRect(x: title.minX - edge, y: title.minY - edge,
-                          width: (capture.text(after: first) ?? first).maxX - title.minX + edge * 2,
-                          height: end.maxY - title.minY + edge * 2)
-        let gap = place(list)
-        // On a tablet the list is narrower than the screen and can grow more.
-        let width = min(screen.width * 1.04, gap.width * 1.3)
-        let (view, at) = lift(list, width: width, center: CGPoint(
-            x: gap.midX, y: canvas.maxY - note * 2 - gap.height * width / gap.width / 2))
-        // Agents' names are left-aligned in their rows.
-        let codex = at(try capture.text("Codex", last: true))
-        return AnyView(ZStack(alignment: .topLeading) {
-            // The list left the app, so the app has a gap where it was.
-            Rectangle().fill(capture.color(at: CGPoint(x: list.midX, y: list.minY - edge * 2.5)))
-                .frame(width: gap.width + note * 2.4, height: screen.maxY - gap.minY + note)
-                .position(x: gap.midX, y: (screen.maxY + gap.minY) / 2)
-                .mask(Rectangle().frame(width: screen.width, height: canvas.height).position(x: screen.midX, y: canvas.midY))
-            view
-            remark("They all say they're senior", at: CGPoint(x: at(list).maxX - note * 6, y: at(title).midY),
-                   to: CGPoint(x: codex.minX + codex.height * 2.8, y: codex.midY), bend: 1)
         })
     }
 

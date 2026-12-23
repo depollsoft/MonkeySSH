@@ -62,12 +62,15 @@ const _workspacePath = String.fromEnvironment(
 // shows the title each agent gives its chat, so scenes look those up by name.
 const _fixWindow = 'Fix the bunch discount';
 const _deployWindow = 'Ship the discount fix';
+const _reviewWindow = 'Ask Codex for a review';
 const _vimWindow = 'vim';
 // The key of the bar that phones fold the window list into.
 const _windowBar = 'tmux-handle-bar';
 // The key of the folded tool calls of an answer.
 const _toolCalls = 'acp-tool-group-header';
-const _requiredWindows = {_fixWindow, _deployWindow, _vimWindow};
+// How the key starts of the row that opens the work of another agent.
+const _handedOff = 'subagent-child';
+const _requiredWindows = {_fixWindow, _deployWindow, _reviewWindow, _vimWindow};
 const _previewForwardName = 'Banana Stand';
 // The dev server's port on the capture host.
 const _previewPort = int.fromEnvironment('STORE_SCREENSHOT_PREVIEW_PORT');
@@ -117,9 +120,9 @@ class _NoOpLocalNotificationService extends LocalNotificationService {
 const _sceneNames = <String>[
   'chat',
   'approval',
+  'handoff',
   'windows',
   'home',
-  'hire',
   'preview',
   'terminal',
   'trust',
@@ -149,9 +152,9 @@ enum _DuoPose {
 const _duoPoseByScene = <String, _DuoPose>{
   'chat': _DuoPose.open,
   'approval': _DuoPose.closed,
+  'handoff': _DuoPose.open,
   'windows': _DuoPose.book,
   'home': _DuoPose.book,
-  'hire': _DuoPose.open,
   'preview': _DuoPose.closed,
   'terminal': _DuoPose.propped,
   'trust': _DuoPose.closed,
@@ -337,6 +340,7 @@ Future<int> _seedDatabase(
       // The capture scripts open chats through the workspace's MCP tools
       // between devices, and connecting applies this setting to the host.
       agentOrchestrator: const Value(true),
+      agentHandoff: const Value(true),
       sortOrder: const Value(0),
     ),
   );
@@ -467,6 +471,8 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
         await _expandToolCalls();
       case 'approval':
         await _openWindow(_deployWindow);
+      case 'handoff':
+        await _openWindow(_reviewWindow);
       case 'windows':
         await _openWindow(_fixWindow);
         await _expandWindowList();
@@ -474,9 +480,6 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
         await _openWindow(_fixWindow);
         _go('/');
         await _waitForText('Continue where you left off');
-      case 'hire':
-        await _openWindow(_fixWindow);
-        await _openAgentPicker();
       case 'preview':
         await _openPreview();
       case 'terminal':
@@ -544,22 +547,9 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     await _showExtraKeys(visible: name == _vimWindow);
     await _expandWindowList();
     final title = await _windowTitle(name);
-    if (_find(text: title) == null) {
-      // A propped-up iPhone Duo shows only the first rows.
-      await _scrollToEnd(await _waitForText(await _windowTitle(_deployWindow)));
-    }
+    await _scrollTo(title);
     await _tapText(title);
     await _settle(const Duration(seconds: 4));
-  }
-
-  /// Opens the list of agents to start in a new window.
-  Future<void> _openAgentPicker() async {
-    await _expandWindowList();
-    // The row is the last one, and a phone does not show the whole list.
-    await _scrollToEnd(await _waitForText(await _windowTitle(_deployWindow)));
-    await _tapText('New window');
-    await _waitForText('Codex');
-    await _settle(const Duration(seconds: 1));
   }
 
   /// Opens the folded tool calls of a finished answer, and the first edit in
@@ -731,16 +721,24 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     await _settle(const Duration(milliseconds: 400));
   }
 
-  /// Scrolls the list at [position] to its end, as a mouse wheel would.
-  Future<void> _scrollToEnd(Offset position) async {
-    GestureBinding.instance.handlePointerEvent(
-      PointerScrollEvent(
-        viewId: WidgetsBinding.instance.platformDispatcher.views.first.viewId,
-        position: position,
-        scrollDelta: const Offset(0, 10000),
-      ),
-    );
-    await _settle(const Duration(milliseconds: 600));
+  /// Scrolls a list so that it shows [text]. The window list opens at the
+  /// current window, and the extra keys or a propped-up iPhone Duo can leave it
+  /// too little room for the others.
+  Future<void> _scrollTo(String text) async {
+    Element? found;
+    void visit(Element element) {
+      if (element.widget case RichText(text: final span)
+          when span.toPlainText(includePlaceholders: false).trim() == text) {
+        found = element;
+      }
+      element.debugVisitOnstageChildren(visit);
+    }
+
+    WidgetsBinding.instance.rootElement?.debugVisitOnstageChildren(visit);
+    if (found case final row?) {
+      await Scrollable.ensureVisible(row, alignment: 0.5);
+      await _settle(const Duration(milliseconds: 300));
+    }
   }
 
   /// Prints one capture request, preceded by the on-screen widget positions.
@@ -923,6 +921,19 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
       await _settle(const Duration(milliseconds: 3000));
     });
 
+    await _openWindow(_reviewWindow);
+    await _clip('handoff', () async {
+      await _settle(const Duration(milliseconds: 800));
+      _beat('passed');
+      await _settle(const Duration(milliseconds: 2400));
+      await _tapAt(_find(key: _handedOff, contains: true)!);
+      await _settle(const Duration(milliseconds: 1500));
+    });
+    appNavigatorKey.currentState!.pop();
+    await _settle(const Duration(seconds: 1));
+
+    // From the last chat, the list would open without the one that waits.
+    await _openWindow(_fixWindow);
     await _clip('windows', () async {
       await _settle(const Duration(milliseconds: 800));
       // Phones fold the list into a bar, as in _expandWindowList.
@@ -943,14 +954,6 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
       _beat('shipped');
       await _settle(const Duration(milliseconds: 2400));
     });
-
-    await _openPreview();
-    await _clip('preview', () async {
-      await _settle(const Duration(milliseconds: 1800));
-      _beat('fixed');
-      await _settle(const Duration(milliseconds: 3400));
-    });
-    await _leaveScene();
 
     await _openWindow(_vimWindow);
     _go('$_terminalRoute&showKeyboard=1');
@@ -973,13 +976,11 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     });
     await _leaveScene();
 
-    _go('/keys');
-    await _waitForText('Phone key');
-    await _settle(const Duration(seconds: 1));
-    await _clip('trust', () async {
-      await _settle(const Duration(milliseconds: 1500));
-      _beat('facts');
-      await _settle(const Duration(milliseconds: 4000));
+    await _openPreview();
+    await _clip('preview', () async {
+      await _settle(const Duration(milliseconds: 1800));
+      _beat('fixed');
+      await _settle(const Duration(milliseconds: 3400));
     });
   }
 

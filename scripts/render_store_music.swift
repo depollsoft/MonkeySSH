@@ -341,7 +341,7 @@ struct Song {
             if groove[place] < 99 { slap(28 + groove[place], time, 0.5) }
             let second = bar % 2 == 1
             if [3, 6, 11].contains(place) { stab(second ? [57, 61, 64, 67] : [55, 59, 62, 64], time, 0.36, 0.13) }
-            if step >= Int(scene("windows").start * 4) {
+            if step >= Int(score.scenes[1].start * 4) {
                 let riff = [76, 0, 0, 79, 0, 0, 81, 0, 79, 0, 76, 0, 74, 0, 0, 0]
                 if riff[place] > 0 { pluck(riff[place], time, 0.42) }
             }

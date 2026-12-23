@@ -36,11 +36,11 @@ def _android_pages(folder: str) -> tuple[str, ...]:
 # tapped. Lengths are whole bars of four beats, so scenes change on a downbeat.
 VIDEO_SCENES = {
     'chat': (12, 6),
+    'handoff': (8, 6),
     'windows': (8, 6.5),
     'approval': (12, 8),
-    'preview': (8, 3),
     'terminal': (12, 8),
-    'trust': (8, 2),
+    'preview': (8, 3),
 }
 # Seconds. The first scene lasts past second 5, whose frame the App Store shows
 # before a preview plays.
