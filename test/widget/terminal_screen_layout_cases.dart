@@ -248,19 +248,16 @@ void registerTerminalScreenLayoutTests() {
               column: Rect.fromLTWH(396, 0, 44, height),
               available: all,
               reservedExtent: reserved,
-              minimumReservedExtent: 96,
             );
 
         expect(fit(380, 0), 7);
         // Each key takes 44 pt and an 8 pt gap out of what is left.
-        expect(fit(380, 162), 4);
-        expect(fit(470, 162), 5);
-        expect(fit(3 * 52 + 162, 162), 3);
-        // The keyboard, menu and Back keys never make way: the page makes do
-        // with less beside them, or goes without.
-        expect(fit(3 * 52 + 96, 162), 3);
-        expect(fit(3 * 52 + 95, 162), 4);
-        expect(fit(106, 162), 2);
+        expect(fit(380, 70), 5);
+        expect(fit(292, 70), 4);
+        expect(fit(3 * 52 + 70, 70), 3);
+        // The keyboard, menu and Back keys never make way.
+        expect(fit(3 * 52 + 69, 70), 4);
+        expect(fit(106, 70), 2);
       });
 
       test('terminal title subtitle names a program title once', () {

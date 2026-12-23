@@ -128,16 +128,13 @@ import '../widgets/acp_composer.dart';
 import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_diff.dart' show legibleDiffColor;
 import '../widgets/acp_launch_routes.dart';
-import '../widgets/acp_message_thread.dart'
-    show
-        kAcpMessageThreadPadding,
-        kAcpVerticalBarScrollControlsHeight,
-        kAcpVerticalBarScrollControlsMinHeight;
+import '../widgets/acp_message_thread.dart' show kAcpMessageThreadPadding;
 import '../widgets/acp_native_badge.dart';
 import '../widgets/acp_native_starting_view.dart';
 import '../widgets/acp_new_session_sheet.dart';
 import '../widgets/acp_ongoing_activity_bar.dart'
     show buildAcpActivitySummarySpan;
+import '../widgets/acp_prompt_rail.dart' show AcpPromptRail;
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_tool_chrome.dart' show AcpCardMetrics;
 import '../widgets/agent_forwarding_indicator.dart';
@@ -15864,13 +15861,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             capacity: resolveTerminalVerticalBarCapacity(
               column: verticalBarColumn!,
               available: keyControlsAvailable,
-              // A chat's scroll controls stand in the bar between the keys,
+              // A chat's prompt rail stands in the bar between the keys,
               // clear of the conversation. The room is kept while any chat
               // shows, so the keys do not move as the controls come and go.
               reservedExtent: showsNativeAgent && verticalBarBesideContent
-                  ? kAcpVerticalBarScrollControlsHeight
+                  ? AcpPromptRail.minHeight
                   : 0,
-              minimumReservedExtent: kAcpVerticalBarScrollControlsMinHeight,
             ),
           )
         : showsProppedControls

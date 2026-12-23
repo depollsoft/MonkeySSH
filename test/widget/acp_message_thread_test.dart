@@ -454,7 +454,7 @@ void main() {
         // In the margin at the edge, a touch over the text.
         isA<Rect>()
             .having((rect) => rect.right, 'right', 380)
-            .having((rect) => rect.width, 'width', 24),
+            .having((rect) => rect.width, 'width', 28),
       );
       expect(tester.takeException(), isNull);
     });
@@ -501,7 +501,7 @@ void main() {
         expect(navRect.center.dx, closeTo(freeBand.center.dx, 0.01));
         expect(navRect.center.dy, closeTo(freeBand.center.dy, 0.01));
         expect(navRect.width, verticalBarItemExtent);
-        expect(navRect.height, AcpPromptRail.minHeight);
+        expect(navRect.height, AcpPromptRail.heightFor(2, freeBand.height));
 
         await jumpToPromptStop(tester, 0);
         await tester.pumpAndSettle();

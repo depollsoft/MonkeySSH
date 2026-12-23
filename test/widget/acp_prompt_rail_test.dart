@@ -66,6 +66,10 @@ void main() {
     );
   }
 
+  /// Where the [slot]th dot from the top of the strip is.
+  Offset dot(WidgetTester tester, int slot) =>
+      tester.getRect(promptRail).topCenter + Offset(0, 10 + (slot + 0.5) * 8);
+
   testWidgets('names each message under the finger and jumps on release', (
     tester,
   ) async {
@@ -87,10 +91,7 @@ void main() {
     expect(find.textContaining('message text'), findsNothing);
 
     final rect = tester.getRect(promptRail);
-    // The first dot of six 8 pt apart, centred.
-    final gesture = await tester.startGesture(
-      rect.center - const Offset(0, 20),
-    );
+    final gesture = await tester.startGesture(dot(tester, 0));
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('message text 0'), findsOneWidget);
     expect(find.text('1 of 6'), findsOneWidget);
@@ -122,32 +123,67 @@ void main() {
     expect(find.text('1 of 200'), findsOneWidget);
     await gesture.moveTo(Offset(tester.getCenter(promptRail).dx, 560));
     await tester.pump();
-    expect(find.text('200 of 200'), findsOneWidget);
+    expect(find.text('Latest'), findsOneWidget);
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(selected, [199]);
+    expect(selected, [200]);
 
     gesture = await tester.startGesture(tester.getCenter(promptRail));
     await gesture.moveTo(Offset(tester.getCenter(promptRail).dx, 40));
     await gesture.up();
-    expect(selected, [199, 0]);
+    expect(selected, [200, 0]);
   });
 
-  testWidgets('a touch the system takes away jumps nowhere', (tester) async {
-    await pumpRail(tester, count: 6);
-    final gesture = await tester.startGesture(tester.getCenter(promptRail));
-    await gesture.moveBy(const Offset(0, 16));
-    await tester.pump();
-    expect(find.textContaining('message text'), findsOneWidget);
-    await gesture.cancel();
-    await tester.pump();
-    expect(selected, isEmpty);
-    expect(find.textContaining('message text'), findsNothing);
-  });
+  for (final dragOnly in [false, true]) {
+    testWidgets('a touch the system takes away jumps nowhere '
+        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
+      await pumpRail(tester, count: 6, dragOnly: dragOnly);
+      final gesture = await tester.startGesture(dot(tester, 0));
+      await gesture.moveBy(const Offset(0, 24));
+      await gesture.moveBy(const Offset(0, 8));
+      await tester.pump();
+      expect(find.textContaining('message text'), findsOneWidget);
+      await gesture.cancel();
+      await tester.pump();
+      expect(selected, isEmpty);
+      expect(find.textContaining('message text'), findsNothing);
+    });
+
+    testWidgets('a tap on the line jumps to the latest '
+        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
+      await pumpRail(tester, count: 6, dragOnly: dragOnly);
+      await tester.tapAt(latestLine(tester));
+      await tester.pump();
+      expect(selected, [6]);
+      expect(behindTaps, 0);
+    });
+
+    testWidgets('a mouse clicks to the message it was shown '
+        '(${dragOnly ? 'over the text' : 'in a gutter'})', (tester) async {
+      // More messages than dots, so pointing must not move the window.
+      await pumpRail(tester, count: 20, dragOnly: dragOnly);
+      final last = dot(tester, 8);
+      expect(last.dy, lessThan(latestLine(tester).dy));
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: Offset.zero);
+      await mouse.moveTo(last);
+      await tester.pumpAndSettle();
+      expect(find.text('message text 8'), findsOneWidget);
+      await mouse.down(last);
+      await mouse.up();
+      await tester.pumpAndSettle();
+      expect(selected, [8]);
+      expect(behindTaps, 0);
+      await mouse.moveTo(Offset.zero);
+      await tester.pump();
+      expect(find.textContaining('message text'), findsNothing);
+    });
+  }
 
   testWidgets('over the text only a drag moves it', (tester) async {
     await pumpRail(tester, count: 6, dragOnly: true);
-    await tester.tapAt(tester.getCenter(promptRail));
+    await tester.tapAt(dot(tester, 3));
     await tester.pump();
     expect(behindTaps, 1);
     expect(selected, isEmpty);
@@ -165,26 +201,6 @@ void main() {
     expect(selected, isEmpty);
   });
 
-  testWidgets('a mouse names the message it is over and clicks to it', (
-    tester,
-  ) async {
-    await pumpRail(tester, count: 6);
-    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-    addTearDown(mouse.removePointer);
-    await mouse.addPointer(location: Offset.zero);
-    await mouse.moveTo(tester.getCenter(promptRail) + const Offset(0, 20));
-    await tester.pump();
-    expect(find.text('message text 5'), findsOneWidget);
-
-    await mouse.down(tester.getCenter(promptRail) + const Offset(0, 20));
-    await mouse.up();
-    await tester.pump();
-    expect(selected, [5]);
-    await mouse.moveTo(Offset.zero);
-    await tester.pump();
-    expect(find.textContaining('message text'), findsNothing);
-  });
-
   testWidgets('the arrow keys step while it has focus', (tester) async {
     await pumpRail(tester, count: 3, current: 1, visible: false);
     Focus.of(tester.element(promptRail)).requestFocus();
@@ -196,7 +212,8 @@ void main() {
     await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
-    expect(selected, [2, 1]);
+    // Down to the last message, on to the latest, and back.
+    expect(selected, [2, 3, 2]);
   });
 
   testWidgets('a screen reader steps through the messages', (tester) async {
@@ -217,6 +234,13 @@ void main() {
     await tester.pump();
     expect(selected, [1]);
     expect(node, isSemantics(hasIncreaseAction: true, hasDecreaseAction: true));
+    // Past the last message is the newest end of the chat.
+    for (var step = 0; step < 2; step += 1) {
+      tester.semantics.increase(node);
+      await tester.pump();
+    }
+    expect(selected, [1, 2, 3]);
+    expect(node, isSemantics(value: 'Latest', hasIncreaseAction: false));
     semantics.dispose();
   });
 }

@@ -26,6 +26,7 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
+import '../helpers/prompt_rail.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
@@ -468,7 +469,7 @@ void registerAgentChatTranscriptToolsTests() {
       expect(find.byType(AcpComposer), findsOneWidget);
     });
 
-    testWidgets('jump to latest stays hidden while search is open', (
+    testWidgets('the way back to the latest rests while search is open', (
       tester,
     ) async {
       await tester.pumpWidget(
@@ -477,14 +478,14 @@ void registerAgentChatTranscriptToolsTests() {
       await tester.pumpAndSettle();
       await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
       await tester.pumpAndSettle();
-      expect(findTooltip('Jump to latest'), findsOneWidget);
+      expect(chatOffersLatest(tester), isTrue);
 
       await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
-      expect(findTooltip('Jump to latest'), findsNothing);
+      expect(chatOffersLatest(tester), isFalse);
       await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
-      expect(findTooltip('Jump to latest'), findsOneWidget);
+      expect(chatOffersLatest(tester), isTrue);
     });
 
     testWidgets('search waits for the session instead of opening later', (

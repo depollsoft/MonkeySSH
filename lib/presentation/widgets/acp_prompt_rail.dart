@@ -1,19 +1,21 @@
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart' show DragStartBehavior;
+import 'package:flutter/gestures.dart'
+    show DragStartBehavior, PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 
-/// The user's messages in a chat as a strip of dots, one per message, that
-/// scrubs through them.
+/// The user's messages in a chat as a strip of dots, one per message, over a
+/// short line for the newest end of the chat.
 ///
 /// Dragging along the strip names the message under the finger beside it and
 /// ticks from one to the next; letting go jumps there. The drag may run on
 /// past the strip's ends. A strip with more messages than it has room for
-/// shows a window of them, with smaller dots where it goes on.
+/// shows a window of them, with smaller dots where it goes on. A tap on the
+/// line jumps to the latest.
 ///
 /// VoiceOver and the arrow keys step from message to message.
 class AcpPromptRail extends StatefulWidget {
@@ -25,24 +27,23 @@ class AcpPromptRail extends StatefulWidget {
     required this.onSelected,
     required this.onActiveChanged,
     required this.visible,
-    this.capsule = false,
     this.dragOnly = false,
     this.dotInset,
     this.labelOnRight = false,
     super.key,
   }) : assert(count > 0, 'A strip needs at least one stop.'),
-       assert(current >= 0 && current < count, 'current must be a stop.');
+       assert(current >= 0 && current <= count, 'current must be a stop.');
 
   /// How many messages the strip stands for.
   final int count;
 
-  /// The message being read.
+  /// The message being read, or [count] at the newest end of the chat.
   final int current;
 
   /// The text that names a message.
   final String Function(int index) labelAt;
 
-  /// Called with the message to jump to.
+  /// Called with the message to jump to, or [count] for the latest.
   final ValueChanged<int> onSelected;
 
   /// Called with whether the strip is in use, so its owner keeps it shown.
@@ -51,12 +52,9 @@ class AcpPromptRail extends StatefulWidget {
   /// Whether the strip shows. It fades between the two.
   final bool visible;
 
-  /// Whether the dots sit in a capsule like the vertical bar's keys, or
-  /// directly on the page.
-  final bool capsule;
-
-  /// Whether only a drag moves the strip, leaving taps to what is below it.
-  /// For a strip that reaches over the page's content.
+  /// Whether a finger moves the strip only by dragging, leaving taps on the
+  /// dots to what is below them. For a strip that reaches over the page's
+  /// content. The line still takes a tap, and a mouse still clicks.
   final bool dragOnly;
 
   /// The dots' distance from the right edge. They are centred without it.
@@ -66,24 +64,28 @@ class AcpPromptRail extends StatefulWidget {
   final bool labelOnRight;
 
   /// The most the strip grows to, however many messages there are.
-  static const double maxHeight = 160;
+  static const double maxHeight = 184;
 
-  /// The least height the strip keeps, which is a touch target's.
-  static const double minHeight = 44;
+  /// The least room the strip is worth showing in: three dots and the line.
+  static const double minHeight = _topPadding + 3 * _pitch + _endExtent;
 
   static const double _pitch = 8;
-  static const double _endPadding = 10;
+  static const double _topPadding = 10;
+
+  /// The room below the dots that takes a tap for the latest. The line stands
+  /// at its top, close to the dots.
+  static const double _endExtent = 36;
+  static const double _lineInset = 8;
 
   /// How many dots a strip [height] tall shows.
   static int _capacityFor(double height) =>
-      math.max(1, ((height - 2 * _endPadding) / _pitch).floor());
+      math.max(1, ((height - _topPadding - _endExtent) / _pitch).floor());
 
   /// The height of a strip of [count] dots given [available] room.
-  static double heightFor(int count, double available) => math.max(
-    minHeight,
-    math.min(count, _capacityFor(math.min(available, maxHeight))) * _pitch +
-        2 * _endPadding,
-  );
+  static double heightFor(int count, double available) =>
+      math.min(count, _capacityFor(math.min(available, maxHeight))) * _pitch +
+      _topPadding +
+      _endExtent;
 
   @override
   State<AcpPromptRail> createState() => _AcpPromptRailState();
@@ -107,10 +109,10 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
   // The first message in the strip's window.
   int _windowStart = 0;
 
-  /// The message the strip points at: the one under the finger or the mouse,
-  /// or else the one being read.
+  /// The stop the strip points at: the one under the finger or the mouse, or
+  /// else the one being read.
   int get _pointed =>
-      (_scrub?.index ?? _hovered ?? widget.current).clamp(0, widget.count - 1);
+      (_scrub?.index ?? _hovered ?? widget.current).clamp(0, widget.count);
 
   void _update(VoidCallback change) {
     setState(change);
@@ -123,18 +125,20 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
   /// Moves the window as little as needed to show [index] short of its small
   /// end dots.
   void _showInWindow(int index, int capacity) {
+    final shown = math.min(index, widget.count - 1);
     final margin = math.min(2, (capacity - 1) ~/ 2);
     final last = math.max(0, widget.count - capacity);
     _windowStart = _windowStart
-        .clamp(index - (capacity - 1 - margin), index - margin)
+        .clamp(shown - (capacity - 1 - margin), shown - margin)
         .clamp(0, last);
   }
 
   int _indexAt(double y, double height) {
     final visible = math.min(widget.count, AcpPromptRail._capacityFor(height));
-    final top = (height - visible * AcpPromptRail._pitch) / 2;
-    final slot = ((y - top) / AcpPromptRail._pitch).floor();
-    return _windowStart + slot.clamp(0, visible - 1);
+    final slot = ((y - AcpPromptRail._topPadding) / AcpPromptRail._pitch)
+        .floor();
+    if (slot >= visible) return widget.count;
+    return _windowStart + math.max(0, slot);
   }
 
   void _startScrub(DragStartDetails details) {
@@ -156,7 +160,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
         stepUp: step(y - screenMargin, origin),
         stepDown: step(
           MediaQuery.sizeOf(context).height - screenMargin - y,
-          widget.count - 1 - origin,
+          widget.count - origin,
         ),
         index: origin,
       ),
@@ -168,7 +172,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
     if (scrub == null) return;
     final travel = details.globalPosition.dy - scrub.originY;
     final stops = travel / (travel < 0 ? scrub.stepUp : scrub.stepDown);
-    final index = (scrub.origin + stops.round()).clamp(0, widget.count - 1);
+    final index = (scrub.origin + stops.round()).clamp(0, widget.count);
     if (index == scrub.index) return;
     HapticFeedback.selectionClick();
     _update(
@@ -202,7 +206,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
 
   void _step(int by) {
     final index = widget.current + by;
-    if (index >= 0 && index < widget.count) widget.onSelected(index);
+    if (index >= 0 && index <= widget.count) widget.onSelected(index);
   }
 
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
@@ -219,14 +223,17 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
 
   String _position(int index) => '${index + 1} of ${widget.count}';
 
-  String _semanticValue(int index) =>
-      'Message ${_position(index)}: ${widget.labelAt(index)}';
+  static const String _latest = 'Latest';
+
+  String _semanticValue(int index) => index == widget.count
+      ? _latest
+      : 'Message ${_position(index)}: ${widget.labelAt(index)}';
 
   @override
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final current = widget.current;
-    final hasNext = current < widget.count - 1;
+    final hasNext = current < widget.count;
     final hasPrevious = current > 0;
     final shown = widget.visible || _active;
     return Semantics(
@@ -273,14 +280,16 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
     final capacity = AcpPromptRail._capacityFor(size.height);
     final visible = math.min(widget.count, capacity);
     final pointed = _pointed;
-    _showInWindow(pointed, visible);
-    final background = widget.capsule
-        ? scheme.surfaceContainerHighest
-        : scheme.surface;
+    // The window holds still under a mouse, so a click picks the message the
+    // mouse was shown.
+    _showInWindow(_scrub?.index ?? widget.current, visible);
     final showsLabel = _scrub != null || _hovered != null || _focused;
-    final top = (size.height - visible * AcpPromptRail._pitch) / 2;
+    final toLatest = pointed == widget.count;
     final pointedY =
-        top + (pointed - _windowStart + 0.5) * AcpPromptRail._pitch;
+        AcpPromptRail._topPadding +
+        (toLatest
+            ? visible * AcpPromptRail._pitch + AcpPromptRail._lineInset
+            : (pointed - _windowStart + 0.5) * AcpPromptRail._pitch);
 
     Widget strip = TweenAnimationBuilder<_RailFrame>(
       tween: _RailFrameTween(
@@ -299,36 +308,45 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
           centerX: size.width - (widget.dotInset ?? size.width / 2),
           color: legibleColor(
             scheme.onSurfaceVariant,
-            background: background,
+            background: scheme.surface,
             minimumContrast: 3,
           ),
           pointedColor: legibleColor(
             scheme.primary,
-            background: background,
+            background: scheme.surface,
             minimumContrast: 3,
           ),
         ),
       ),
     );
-    if (widget.capsule) {
-      strip = DecoratedBox(
-        decoration: ShapeDecoration(
-          color: background,
-          shape: StadiumBorder(
-            side: BorderSide(color: _focused ? scheme.primary : scheme.outline),
+    if (widget.dragOnly) {
+      strip = Stack(
+        children: [
+          strip,
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: AcpPromptRail._endExtent,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              excludeFromSemantics: true,
+              onTap: () => widget.onSelected(widget.count),
+            ),
           ),
-        ),
-        child: strip,
+        ],
       );
     }
+    final behavior = widget.dragOnly
+        ? HitTestBehavior.translucent
+        : HitTestBehavior.opaque;
     strip = Listener(
+      behavior: behavior,
       // The system taking the touch away is not letting go of a message. This
       // runs before the drag hears of it and ends.
       onPointerCancel: (_) => _endScrub(jump: false),
       child: GestureDetector(
-        behavior: widget.dragOnly
-            ? HitTestBehavior.translucent
-            : HitTestBehavior.opaque,
+        behavior: behavior,
         dragStartBehavior: DragStartBehavior.down,
         excludeFromSemantics: true,
         // With nothing else under it to claim the touch, the drag starts as
@@ -339,17 +357,27 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
         child: strip,
       ),
     );
-    if (!widget.dragOnly) {
-      strip = MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onHover: (event) {
-          final index = _indexAt(event.localPosition.dy, size.height);
-          if (index != _hovered) _update(() => _hovered = index);
-        },
-        onExit: (_) => _update(() => _hovered = null),
+    if (widget.dragOnly) {
+      strip = GestureDetector(
+        behavior: behavior,
+        supportedDevices: const {PointerDeviceKind.mouse},
+        excludeFromSemantics: true,
+        onTapUp: (details) =>
+            widget.onSelected(_indexAt(details.localPosition.dy, size.height)),
         child: strip,
       );
     }
+    strip = MouseRegion(
+      cursor: SystemMouseCursors.click,
+      opaque: !widget.dragOnly,
+      hitTestBehavior: behavior,
+      onHover: (event) {
+        final index = _indexAt(event.localPosition.dy, size.height);
+        if (index != _hovered) _update(() => _hovered = index);
+      },
+      onExit: (_) => _update(() => _hovered = null),
+      child: strip,
+    );
     const labelGap = 8.0;
     return Stack(
       clipBehavior: Clip.none,
@@ -364,8 +392,8 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
               translation: const Offset(0, -0.5),
               child: IgnorePointer(
                 child: _RailLabel(
-                  position: _position(pointed),
-                  text: widget.labelAt(pointed),
+                  position: toLatest ? null : _position(pointed),
+                  text: toLatest ? _latest : widget.labelAt(pointed),
                 ),
               ),
             ),
@@ -379,7 +407,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
 class _RailLabel extends StatelessWidget {
   const _RailLabel({required this.position, required this.text});
 
-  final String position;
+  final String? position;
   final String text;
 
   @override
@@ -414,16 +442,18 @@ class _RailLabel extends StatelessWidget {
                   height: 1.3,
                 ),
               ),
-              const SizedBox(height: 2),
-              Text(
-                position,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: legibleColor(
-                    scheme.onSurfaceVariant,
-                    background: fill,
+              if (position case final position?) ...[
+                const SizedBox(height: 2),
+                Text(
+                  position,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: legibleColor(
+                      scheme.onSurfaceVariant,
+                      background: fill,
+                    ),
                   ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -469,6 +499,7 @@ class _RailPainter extends CustomPainter {
 
   static const double _dot = 4.5;
   static const double _pointedDot = 8;
+  static const double _lineWidth = 14;
 
   /// How large the dot [slot] places in from an end of the window is, when
   /// [beyond] messages lie past that end.
@@ -481,7 +512,7 @@ class _RailPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final top = (size.height - visible * AcpPromptRail._pitch) / 2;
+    const top = AcpPromptRail._topPadding;
     final paint = Paint()..isAntiAlias = true;
     final end = frame.start + visible - 1;
     for (
@@ -502,6 +533,23 @@ class _RailPainter extends CustomPainter {
         paint..color = Color.lerp(color, pointedColor, emphasis)!,
       );
     }
+    final emphasis = math.max<double>(0, 1 - (count - frame.pointed).abs());
+    final thickness = 2.5 + 1.5 * emphasis;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(
+          center: Offset(
+            centerX,
+            top + visible * AcpPromptRail._pitch + AcpPromptRail._lineInset,
+          ),
+          // Short of the edge in the transcript's margin.
+          width: math.min(_lineWidth, 2 * (size.width - centerX) - 2),
+          height: thickness,
+        ),
+        Radius.circular(thickness / 2),
+      ),
+      paint..color = Color.lerp(color, pointedColor, emphasis)!,
+    );
   }
 
   // The gesture detector around the dots takes the touches. A painter that

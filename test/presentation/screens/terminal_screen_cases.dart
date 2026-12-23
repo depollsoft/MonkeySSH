@@ -24724,7 +24724,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       /// Opens a long native chat in the terminal screen, beside [verticalBar],
-      /// and scrolls it up so both of its scroll controls show. A [pushed]
+      /// and scrolls it up so its prompt rail shows. A [pushed]
       /// screen has a Back key.
       Future<void> pumpScrolledDuoChat(
         WidgetTester tester, {
@@ -24848,7 +24848,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             edge: SystemVerticalBarEdge.right,
             itemColumn: Rect.fromLTRB(396, 264, 440, 644),
           ),
-          folded: ['Browse files'],
+          folded: <String>[],
         ),
         (
           name: 'the outer display turned with the bar on the left',
@@ -24858,7 +24858,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             edge: SystemVerticalBarEdge.left,
             itemColumn: Rect.fromLTRB(26, 82, 70, 432),
           ),
-          folded: ['Browse files', 'Hide extra keys'],
+          folded: <String>[],
         ),
         (
           name: 'the outer display turned with the bar on the right',
@@ -24868,12 +24868,22 @@ void registerTerminalScreenTests({required int partIndex}) {
             edge: SystemVerticalBarEdge.right,
             itemColumn: Rect.fromLTRB(608, 2, 652, 384),
           ),
-          folded: ['Browse files'],
+          folded: <String>[],
+        ),
+        (
+          name: 'the outer display turned, under a Live Activity',
+          size: const Size(678, 466),
+          padding: const FakeViewPadding(left: 84, bottom: 21),
+          bar: const SystemVerticalBar(
+            edge: SystemVerticalBarEdge.left,
+            itemColumn: Rect.fromLTRB(26, 172, 70, 432),
+          ),
+          folded: ['Browse files', 'Hide extra keys'],
         ),
       ]) {
         testWidgets(
-          'folds keys into the menu to keep native chat scroll controls in the '
-          'vertical bar on $name',
+          'keeps the native chat prompt rail between the vertical bar keys on '
+          '$name',
           (tester) async {
             tester.view
               ..physicalSize = size
@@ -24883,17 +24893,17 @@ void registerTerminalScreenTests({required int partIndex}) {
             addTearDown(tester.view.reset);
             await pumpScrolledDuoChat(tester, verticalBar: bar, pushed: true);
 
-            // The bar reads Back, the scroll controls, then the kept keys,
-            // each clear of the next.
+            // The bar reads Back, the rail, then the kept keys, each clear of
+            // the next, with Back at the top.
             final column = [
               tester.getRect(findTooltip('Back')),
               tester.getRect(
                 find.byKey(const ValueKey('acp-user-prompt-navigation')),
               ),
-              tester.getRect(findTooltip('Jump to latest')),
               tester.getRect(findTooltip('Show menu')),
               tester.getRect(findTooltip('Show system keyboard')),
             ];
+            expect(column.first.top, bar.itemColumn.top);
             for (final (index, rect) in column.indexed) {
               expect(rect.center.dx, closeTo(bar.itemColumn.center.dx, 0.01));
               if (index == 0) continue;
@@ -24934,7 +24944,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       }
 
       testWidgets(
-        'places embedded native chat scroll controls in the right vertical bar '
+        'places the embedded native chat prompt rail in the right vertical bar '
         'on iPhone Duo book layout and falls back when the keyboard opens',
         (tester) async {
           useFoldedDisplay(
@@ -24954,53 +24964,39 @@ void registerTerminalScreenTests({required int partIndex}) {
 
           final threadRect = tester.getRect(find.byType(AcpMessageThread));
           final filesRect = tester.getRect(findTooltip('Browse files'));
-          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
-          final navRect = tester.getRect(
-            find.byKey(const ValueKey('acp-user-prompt-navigation')),
-          );
+          final navRect = tester.getRect(promptRail);
 
-          // Both scroll controls sit in the right vertical bar above the rail's
-          // trailing keys, clear of the chat content.
-          expect(jumpRect.left, greaterThanOrEqualTo(threadRect.right));
+          // The prompt rail sits in the right vertical bar above the trailing
+          // keys, clear of the chat content.
           expect(navRect.left, greaterThanOrEqualTo(threadRect.right));
-          expect(
-            jumpRect.center.dx,
-            closeTo(innerVerticalBar.itemColumn.center.dx, 0.01),
-          );
           expect(
             navRect.center.dx,
             closeTo(innerVerticalBar.itemColumn.center.dx, 0.01),
           );
           expect(
-            jumpRect.bottom + verticalBarItemGap,
+            navRect.bottom + verticalBarItemGap,
             lessThanOrEqualTo(filesRect.top),
           );
-          expect(
-            navRect.bottom + verticalBarItemGap,
-            lessThanOrEqualTo(jumpRect.top),
-          );
 
-          // Opening the keyboard shrinks the vertical bar. The rail shortens
-          // while there is room for both controls beside the kept keys.
+          // Opening the keyboard shrinks the vertical bar, and the rail with it
+          // while there is room beside the kept keys.
           tester.view.viewInsets = const FakeViewPadding(bottom: 300);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 250));
-          expect(
-            tester.getRect(findTooltip('Jump to latest')).center.dx,
-            closeTo(innerVerticalBar.itemColumn.center.dx, 0.01),
-          );
+          expect(tester.getRect(promptRail).center.dx, navRect.center.dx);
           expect(tester.getSize(promptRail).height, lessThan(navRect.height));
 
-          // A taller keyboard leaves no such room, so they fall back into the
-          // chat pane instead of colliding with rail keys.
+          // A taller keyboard leaves no such room. The rail moves into the
+          // chat's margin, or gives up a chat too short for it.
           tester.view.viewInsets = const FakeViewPadding(bottom: 380);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 250));
-
-          final fallbackJumpRect = tester.getRect(
-            findTooltip('Jump to latest'),
-          );
-          expect(fallbackJumpRect.right, lessThan(951 - 84));
+          for (final element in promptRail.evaluate()) {
+            expect(
+              tester.getRect(find.byWidget(element.widget)).right,
+              lessThanOrEqualTo(951 - 84),
+            );
+          }
           await tester.pump(const Duration(seconds: 4));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),

@@ -89,6 +89,7 @@ import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
+import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
@@ -6270,7 +6271,7 @@ void main() {
 
     expect(position.pixels, lessThan(40));
     expect(find.text('take me back to this prompt'), findsOneWidget);
-    expect(findTooltip('Jump to latest'), findsOneWidget);
+    expect(chatOffersLatest(tester), isTrue);
   });
 
   testWidgets('user scrolling up is not overridden by streaming updates', (
@@ -6347,7 +6348,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(position.pixels, closeTo(userPosition, 1));
-    expect(findTooltip('Jump to latest'), findsOneWidget);
+    expect(chatOffersLatest(tester), isTrue);
   });
 
   group('the keyboard pushes the transcript up', () {
@@ -6416,7 +6417,7 @@ void main() {
         final position = await pumpChat(tester, inset, embedded: embedded);
         await tester.drag(find.byType(AcpMessageThread), const Offset(0, 40));
         await tester.pumpAndSettle();
-        expect(findTooltip('Jump to latest'), findsOneWidget);
+        expect(chatOffersLatest(tester), isTrue);
         final fromEnd = position.maxScrollExtent - position.pixels;
         expect(fromEnd, greaterThan(10));
 
@@ -6594,7 +6595,7 @@ void main() {
       restoredPosition.maxScrollExtent,
     );
     expect(restoredPosition.pixels, closeTo(clampedOffset, 1));
-    expect(findTooltip('Jump to latest'), findsOneWidget);
+    expect(chatOffersLatest(tester), isTrue);
   });
 
   testWidgets(
@@ -6750,8 +6751,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
     await tester.pump(const Duration(milliseconds: 300));
-    // None of the messages are the user's, so there are no dots to jump by.
-    await tester.tap(findTooltip('Scroll to top'));
+    await jumpToChatStart(tester);
     await tester.pumpAndSettle();
     expect(position().pixels, closeTo(position().minScrollExtent, 1));
     expect(retained?.targetAtTop, isTrue);
@@ -7817,7 +7817,7 @@ void main() {
           );
 
           // Scrolling up moves newer entries down behind the floating controls
-          // and keeps Jump to latest clear above the activity expander.
+          // and keeps the prompt rail clear above the activity expander.
           await tester.drag(
             find.byType(CustomScrollView),
             const Offset(0, 120),
@@ -7825,31 +7825,21 @@ void main() {
           await tester.pumpAndSettle();
 
           expect(tester.getRect(newest).bottom, greaterThan(activityRect.top));
-          final jump = findTooltip('Jump to latest');
           expect(
             overlayHeight(),
             initialHeight,
-            reason: 'The floating arrow must not make the composer taller.',
+            reason: 'The prompt rail must not make the composer taller.',
           );
-          expect(find.text('Jump to latest'), findsNothing);
-          expect(
-            find.descendant(
-              of: jump,
-              matching: find.byIcon(Icons.arrow_downward),
-            ),
-            findsOneWidget,
-          );
-          final jumpRect = tester.getRect(jump);
-          expect(jumpRect.size.shortestSide, greaterThanOrEqualTo(48));
-          expect(jumpRect.center.dx, greaterThan(composerRect.center.dx));
-          final surface = tester.getRect(
-            find.byKey(const ValueKey('acp-composer-surface')),
-          );
-          expect(jumpRect.right, closeTo(surface.right, .5));
-          expect(jumpRect.bottom, lessThan(activityRect.top));
-          await tester.tap(findTooltip('Jump to latest'));
+          expect(chatOffersLatest(tester), isTrue);
+          final railRect = tester.getRect(promptRail);
+          expect(railRect.center.dx, greaterThan(composerRect.center.dx));
+          expect(railRect.bottom, lessThan(activityRect.top));
+          // The way back stays up while the reader is away from the latest.
+          await tester.pump(const Duration(seconds: 4));
+          expect(promptRailShows(tester), isTrue);
+          await tester.tapAt(latestLine(tester));
           await tester.pumpAndSettle();
-          expect(findTooltip('Jump to latest'), findsNothing);
+          expect(chatOffersLatest(tester), isFalse);
           expect(
             tester.getRect(newest).bottom,
             lessThanOrEqualTo(activityRect.top),
@@ -8070,21 +8060,17 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Hidden tool output 24'), findsNothing);
 
-        // Both scroll controls share the gutter beside the reading column.
-        final jump = tester.getRect(findTooltip('Jump to latest'));
-        final navigation = tester.getRect(
-          find.byKey(const ValueKey('acp-user-prompt-navigation')),
-        );
-        expect(jump.left, greaterThan(composerSurface.right));
-        expect(jump.center.dx, closeTo(navigation.center.dx, .01));
+        // The prompt rail stands in the gutter beside the reading column.
+        final rail = tester.getRect(promptRail);
+        expect(rail.left, greaterThan(composerSurface.right));
 
-        // The exposed transcript next to the arrow is still interactive.
+        // The exposed transcript next to it is still interactive.
         position.jumpTo(
-          position.pixels + tester.getCenter(hiddenTool).dy - jump.center.dy,
+          position.pixels + tester.getCenter(hiddenTool).dy - rail.center.dy,
         );
         await tester.pump();
-        expect(tester.getCenter(hiddenTool).dx, lessThan(jump.left));
-        expect(tester.getCenter(hiddenTool).dy, closeTo(jump.center.dy, 1));
+        expect(tester.getCenter(hiddenTool).dx, lessThan(rail.left));
+        expect(tester.getCenter(hiddenTool).dy, closeTo(rail.center.dy, 1));
         await tester.tap(hiddenTool);
         await tester.pumpAndSettle();
         expect(
@@ -9307,8 +9293,8 @@ void main() {
       );
 
       testWidgets(
-        'places both jump-to-latest and prompt navigation in the vertical bar '
-        'gutter without overlapping content',
+        'places the prompt rail in the vertical bar gutter without overlapping '
+        'content',
         (tester) async {
           const outerDisplay = Size(466, 678);
           // Matches outer portrait with Back leading and 4 trailing keys.
@@ -9342,44 +9328,29 @@ void main() {
           await tester.pump(const Duration(milliseconds: 250));
 
           final threadRect = tester.getRect(find.byType(AcpMessageThread));
-          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
           final navRect = tester.getRect(
             find.byKey(const ValueKey('acp-user-prompt-navigation')),
           );
 
-          expect(jumpRect.left, greaterThanOrEqualTo(threadRect.right));
           expect(navRect.left, greaterThanOrEqualTo(threadRect.right));
-          expect(jumpRect.center.dx, closeTo(freeBand.center.dx, 0.01));
           expect(navRect.center.dx, closeTo(freeBand.center.dx, 0.01));
-          expect(jumpRect.bottom, closeTo(freeBand.bottom, 0.01));
-          expect(
-            navRect.bottom + verticalBarItemGap,
-            lessThanOrEqualTo(jumpRect.top),
-          );
           expect(navRect.top, greaterThanOrEqualTo(freeBand.top));
+          expect(navRect.bottom, lessThanOrEqualTo(freeBand.bottom));
 
-          // Tapping Jump to latest scrolls back to bottom and keeps the prompt
-          // navigation steady instead of shifting it vertically.
-          final navTopBefore = navRect.top;
-          await tester.tap(findTooltip('Jump to latest'));
+          // The line scrolls back to the bottom and the rail holds still.
+          expect(chatOffersLatest(tester), isTrue);
+          await tester.tapAt(latestLine(tester));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 300));
-          expect(findTooltip('Jump to latest'), findsNothing);
-          expect(
-            tester
-                .getRect(
-                  find.byKey(const ValueKey('acp-user-prompt-navigation')),
-                )
-                .top,
-            closeTo(navTopBefore, 0.01),
-          );
+          expect(chatOffersLatest(tester), isFalse);
+          expect(tester.getRect(promptRail), navRect);
           await tester.pump(const Duration(seconds: 4));
         },
       );
 
       testWidgets(
-        'keeps jump-to-latest in a tight vertical bar and falls back prompt '
-        'navigation inside the viewport',
+        'keeps the prompt rail in a tight vertical bar and moves it into the '
+        'margin of a chat whose bar has no room',
         (tester) async {
           const outerLandscape = Size(678, 466);
           const tightBand = Rect.fromLTRB(26, 134, 70, 224);
@@ -9389,9 +9360,9 @@ void main() {
           final manager = FakeAcpSessionManager(sessions: [longSession()]);
           addTearDown(manager.dispose);
 
-          await tester.pumpWidget(
+          Future<void> pumpChat(Rect freeBand) => tester.pumpWidget(
             VerticalBarRailSpaceScope(
-              freeBand: tightBand,
+              freeBand: freeBand,
               child: _wrap(
                 manager,
                 size: outerLandscape,
@@ -9400,6 +9371,7 @@ void main() {
               ),
             ),
           );
+          await pumpChat(tightBand);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 300));
           await tester.pump();
@@ -9412,21 +9384,25 @@ void main() {
           await tester.pump(const Duration(milliseconds: 250));
 
           final threadRect = tester.getRect(find.byType(AcpMessageThread));
-          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
           final navRect = tester.getRect(
             find.byKey(const ValueKey('acp-user-prompt-navigation')),
           );
 
-          expect(jumpRect.center.dx, closeTo(tightBand.center.dx, 0.01));
-          expect(jumpRect.right, lessThanOrEqualTo(threadRect.left));
-          expect(navRect.right, lessThanOrEqualTo(threadRect.right));
+          expect(navRect.center.dx, closeTo(tightBand.center.dx, 0.01));
+          expect(navRect.right, lessThanOrEqualTo(threadRect.left));
+          expect(navRect.height, lessThanOrEqualTo(tightBand.height));
+
+          await pumpChat(const Rect.fromLTRB(26, 134, 70, 194));
+          final inMargin = tester.getRect(promptRail);
+          expect(inMargin.right, lessThanOrEqualTo(threadRect.right));
+          expect(inMargin.left, greaterThan(threadRect.center.dx));
           await tester.pump(const Duration(seconds: 4));
         },
       );
 
       testWidgets(
-        'standalone chat places scroll controls in its VerticalBarAppBar '
-        'free band',
+        'standalone chat places the prompt rail in its VerticalBarAppBar free '
+        'band',
         (tester) async {
           const innerWide = Size(951, 669);
           const innerBar = SystemVerticalBar(
@@ -9461,26 +9437,17 @@ void main() {
           await tester.pump(const Duration(milliseconds: 250));
 
           final searchRect = tester.getRect(findTooltip('Search chat'));
-          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
           final navRect = tester.getRect(
             find.byKey(const ValueKey('acp-user-prompt-navigation')),
           );
 
           expect(
-            jumpRect.center.dx,
-            closeTo(innerBar.itemColumn.center.dx, 0.01),
-          );
-          expect(
             navRect.center.dx,
             closeTo(innerBar.itemColumn.center.dx, 0.01),
           );
           expect(
-            jumpRect.bottom + verticalBarItemGap,
-            lessThanOrEqualTo(searchRect.top),
-          );
-          expect(
             navRect.bottom + verticalBarItemGap,
-            lessThanOrEqualTo(jumpRect.top),
+            lessThanOrEqualTo(searchRect.top),
           );
           await tester.pump(const Duration(seconds: 4));
         },
