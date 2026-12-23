@@ -273,6 +273,7 @@ class AcpMessageThread extends StatefulWidget {
     this.onCopyCode,
     this.onOpenLocation,
     this.followTail = false,
+    this.showsPromptRail = true,
     this.awayFromLatest = false,
     this.onJumpToLatest,
     this.searchFocus,
@@ -376,11 +377,16 @@ class AcpMessageThread extends StatefulWidget {
   /// the newest output while earlier history scrolls in continuously upward.
   final bool followTail;
 
+  /// Whether scrolling brings up the prompt rail. Off while something else,
+  /// such as search, steers the scroll position.
+  final bool showsPromptRail;
+
   /// Whether the reader has left the newest messages. The prompt rail stays up
   /// meanwhile, since its line is the way back.
   final bool awayFromLatest;
 
-  /// Returns to the newest messages. Without it the thread scrolls to its end.
+  /// Called as the thread scrolls back to the newest messages, so its owner
+  /// follows them again.
   final VoidCallback? onJumpToLatest;
 
   /// The active transcript search match, revealed and highlighted.
@@ -1909,10 +1915,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _searchRevealGeneration++;
     _searchRevealSeeking = false;
     setState(() => _heldPromptStop = null);
-    if (widget.onJumpToLatest case final onJumpToLatest?) {
-      onJumpToLatest();
-      return;
-    }
+    widget.onJumpToLatest?.call();
     _setTargetAtViewportTop(false);
     unawaited(
       _controller.animateTo(
@@ -3382,7 +3385,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 final gutterBand = widget.shrinkWrap
                     ? null
                     : VerticalBarRailSpaceScope.maybeOf(context);
-                final hasRail = _scrolls && _promptStops.isNotEmpty;
+                final hasRail =
+                    widget.showsPromptRail &&
+                    _scrolls &&
+                    _promptStops.isNotEmpty;
                 final railInVerticalBar =
                     gutterBand != null &&
                     gutterBand.width >= verticalBarItemExtent &&

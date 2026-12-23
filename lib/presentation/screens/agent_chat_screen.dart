@@ -1764,20 +1764,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     });
   }
 
-  void _jumpToLatest() {
-    if (!_scroll.hasClients) {
-      return;
-    }
-    setState(() {
-      _autoScroll = true;
-      _awayFromLatest = false;
-    });
-    _scroll.animateTo(
-      _scroll.position.maxScrollExtent,
-      duration: const Duration(milliseconds: 200),
-      curve: Curves.easeOutCubic,
-    );
-  }
+  void _handleJumpToLatest() => setState(() {
+    _autoScroll = true;
+    _awayFromLatest = false;
+  });
 
   AcpComposerAttachmentActions _attachmentActions(AcpSessionState session) {
     final connectionId = _currentConnectionId();
@@ -3655,8 +3645,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 bottomOverlayInset: bottomInset,
                 followTail: _autoScroll,
                 // Search steers the scroll position while it is open.
-                awayFromLatest: _awayFromLatest && !_search.isOpen,
-                onJumpToLatest: _jumpToLatest,
+                showsPromptRail: !_search.isOpen,
+                awayFromLatest: _awayFromLatest,
+                onJumpToLatest: _handleJumpToLatest,
                 searchFocus: _summaryFocus(
                   entries,
                   _search.isOpen
@@ -3833,31 +3824,32 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         fallbackAgentProviderId: selected.agentProviderId,
         fallbackModelLabel: selected.modelLabel,
         initiallyFollowTail: windowFocus == null,
-        buildThread: (conversation, followTail, pauseFollowing) =>
-            _withChatZoom(
-              AcpTerminalOutputScope(
-                resolver: subagentResolver,
-                forSession: subagentForSession,
-                child: Builder(
-                  builder: (context) => AcpMessageThread(
-                    entries: conversation,
-                    maxContentWidth: acpReadingMeasure(context),
-                    followTail: followTail,
-                    onStickyPromptTap: pauseFollowing,
-                    searchFocus: windowFocus,
-                    onOpenSubagent: _openSubagent,
-                    imageResolver: _resolveChatImage,
-                    onTapImage: _openImageViewer,
-                    onTapLink: subagentTapLink,
-                    onOpenResource: subagentOpenResource,
-                    onOpenLocation: subagentOpenLocation,
-                    onCopyCode: _copyCode,
-                    onCopyResource: _copyResource,
-                    mcpAppActions: mcpActions,
-                  ),
-                ),
+        buildThread: (conversation, followTail, setFollowing) => _withChatZoom(
+          AcpTerminalOutputScope(
+            resolver: subagentResolver,
+            forSession: subagentForSession,
+            child: Builder(
+              builder: (context) => AcpMessageThread(
+                entries: conversation,
+                maxContentWidth: acpReadingMeasure(context),
+                followTail: followTail,
+                awayFromLatest: !followTail,
+                onJumpToLatest: () => setFollowing(true),
+                onStickyPromptTap: () => setFollowing(false),
+                searchFocus: windowFocus,
+                onOpenSubagent: _openSubagent,
+                imageResolver: _resolveChatImage,
+                onTapImage: _openImageViewer,
+                onTapLink: subagentTapLink,
+                onOpenResource: subagentOpenResource,
+                onOpenLocation: subagentOpenLocation,
+                onCopyCode: _copyCode,
+                onCopyResource: _copyResource,
+                mcpAppActions: mcpActions,
               ),
             ),
+          ),
+        ),
       ),
     );
     _subagentRoutes.add(route);

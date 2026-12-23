@@ -113,6 +113,21 @@ void main() {
     expect(find.textContaining('message text'), findsNothing);
   });
 
+  testWidgets('a drag onto the line below the last message is the latest', (
+    tester,
+  ) async {
+    await pumpRail(tester, count: 6);
+    for (final slot in [0, 5]) {
+      final gesture = await tester.startGesture(dot(tester, slot));
+      await gesture.moveTo(latestLine(tester));
+      await tester.pump();
+      expect(find.text('Latest'), findsOneWidget);
+      await gesture.up();
+      await tester.pumpAndSettle();
+    }
+    expect(selected, [6, 6]);
+  });
+
   testWidgets('one drag reaches every message of a long chat', (tester) async {
     await pumpRail(tester, count: 200, current: 100);
     expect(tester.getSize(promptRail).height, lessThanOrEqualTo(120));

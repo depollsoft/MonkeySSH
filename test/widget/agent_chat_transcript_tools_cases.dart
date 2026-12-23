@@ -469,23 +469,26 @@ void registerAgentChatTranscriptToolsTests() {
       expect(find.byType(AcpComposer), findsOneWidget);
     });
 
-    testWidgets('the way back to the latest rests while search is open', (
-      tester,
-    ) async {
+    testWidgets('the prompt rail makes way for search', (tester) async {
       await tester.pumpWidget(
         _chat(FakeAcpSessionManager(sessions: [_longSession()])),
       );
       await tester.pumpAndSettle();
       await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
       await tester.pumpAndSettle();
-      expect(chatOffersLatest(tester), isTrue);
+      expect(promptRail.hitTestable(), findsOneWidget);
 
+      // Neither the scroll just before nor one while searching keeps it up.
       await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();
-      expect(chatOffersLatest(tester), isFalse);
+      expect(promptRail, findsNothing);
+      await tester.drag(find.byType(AcpMessageThread), const Offset(0, 60));
+      await tester.pumpAndSettle();
+      expect(promptRail, findsNothing);
+
       await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
-      expect(chatOffersLatest(tester), isTrue);
+      expect(promptRail.hitTestable(), findsOneWidget);
     });
 
     testWidgets('search waits for the session instead of opening later', (

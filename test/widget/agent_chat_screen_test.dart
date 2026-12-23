@@ -1104,6 +1104,69 @@ void main() {
     },
   );
 
+  testWidgets('a subagent window follows again from the latest line', (
+    tester,
+  ) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final timeline = AcpTimelineBuilder();
+    void add(Map<String, Object?> update, [String? child]) {
+      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
+    }
+
+    void reply(int index) => add({
+      'sessionUpdate': 'agent_message_chunk',
+      'messageId': 'reply-$index',
+      'content': {
+        'type': 'text',
+        'text': 'Finding $index\n\n${'It holds up on review. ' * 12}',
+      },
+    }, 'scout');
+
+    add({
+      'sessionUpdate': 'subagent_update',
+      'sessionId': 'scout',
+      'title': 'Reconnect review',
+    });
+    for (var index = 0; index < 20; index += 1) {
+      reply(index);
+    }
+    final session = fakeAcpSession(timeline: timeline.snapshot());
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Reconnect review'));
+    await tester.pumpAndSettle();
+    final position = Scrollable.of(
+      tester.element(find.textContaining('Finding 19')),
+    ).position;
+    expect(position.extentAfter, lessThan(1));
+
+    await tester.drag(find.byType(AcpMessageThread), const Offset(0, 500));
+    await tester.pumpAndSettle();
+    // The way back outlasts the scroll that brought it up.
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(position.extentAfter, greaterThan(300));
+    expect(promptRailShows(tester), isTrue);
+
+    await tester.tapAt(latestLine(tester));
+    await tester.pumpAndSettle();
+    expect(position.extentAfter, lessThan(1));
+
+    reply(20);
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [session.copyWith(timeline: timeline.snapshot())],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Finding 20'), findsOneWidget);
+    expect(position.extentAfter, lessThan(1));
+    await tester.pump(const Duration(seconds: 4));
+  });
+
   testWidgets('a session link opens its subagent and Stop reaches the '
       'manager', (tester) async {
     FluttyTheme.debugUseSystemFonts = true;
