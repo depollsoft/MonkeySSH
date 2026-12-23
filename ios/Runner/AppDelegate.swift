@@ -36,6 +36,7 @@ import UserNotifications
     qos: .utility
   )
   private var keyboardVisible = false
+  private let keyboardPanelRefresher = KeyboardPanelRefresher()
   private var pendingTransferPayload: String?
 
   /// Background task identifier used to request a brief grace period

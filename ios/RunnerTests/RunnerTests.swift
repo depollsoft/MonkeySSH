@@ -303,3 +303,101 @@ final class LocationPromptQueueTests: XCTestCase {
     XCTAssertEqual(authorizationRequests, 2)
   }
 }
+
+@MainActor
+final class KeyboardPanelRefresherTests: XCTestCase {
+  private let short = CGRect(x: 0, y: 420, width: 951, height: 249)
+  private let banded = CGRect(x: 0, y: 383, width: 951, height: 286)
+  private var reloads = 0
+
+  private func post(_ name: Notification.Name, frame: CGRect? = nil) {
+    NotificationCenter.default.post(
+      name: name, object: nil,
+      userInfo: frame.map { [UIResponder.keyboardFrameEndUserInfoKey: $0] }
+    )
+  }
+
+  private func settle() async {
+    try? await Task.sleep(nanoseconds: 80_000_000)
+  }
+
+  private func makeRefresher(
+    reloading succeeds: Bool = true, reloadWindow: TimeInterval = 10
+  ) -> KeyboardPanelRefresher {
+    KeyboardPanelRefresher(delay: 0.02, reloadWindow: reloadWindow) { [weak self] in
+      self?.reloads += 1
+      return succeeds
+    }
+  }
+
+  func testReloadsOncePerSettledFrameAndNotForItsOwnNotifications() async {
+    let refresher = makeRefresher()
+    post(UIResponder.keyboardDidShowNotification, frame: short)
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: banded)
+    await settle()
+    XCTAssertEqual(reloads, 1)
+
+    // The reload announces the frame it started from, then the corrected one.
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: banded)
+    await settle()
+    XCTAssertEqual(reloads, 1)
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: short)
+    await settle()
+    post(UIResponder.keyboardDidShowNotification, frame: short)
+    await settle()
+    XCTAssertEqual(reloads, 2)
+    withExtendedLifetime(refresher) {}
+  }
+
+  func testInputModeChangeAndActivationReloadAnUnchangedFrame() async {
+    let refresher = makeRefresher()
+    post(UIResponder.keyboardDidShowNotification, frame: banded)
+    await settle()
+    post(UITextInputMode.currentInputModeDidChangeNotification)
+    await settle()
+    post(UIApplication.didBecomeActiveNotification)
+    await settle()
+    XCTAssertEqual(reloads, 3)
+    withExtendedLifetime(refresher) {}
+  }
+
+  func testDoesNothingWithoutAKeyboard() async {
+    let refresher = makeRefresher()
+    post(UIApplication.didBecomeActiveNotification)
+    await settle()
+    post(UIResponder.keyboardDidShowNotification, frame: banded)
+    post(UIResponder.keyboardDidHideNotification)
+    await settle()
+    post(UITextInputMode.currentInputModeDidChangeNotification)
+    await settle()
+    XCTAssertEqual(reloads, 0)
+    withExtendedLifetime(refresher) {}
+  }
+
+  func testSkippedReloadIsRetriedForTheSameFrame() async {
+    let refresher = makeRefresher(reloading: false)
+    post(UIResponder.keyboardDidShowNotification, frame: banded)
+    await settle()
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: banded)
+    await settle()
+    XCTAssertEqual(reloads, 2)
+    withExtendedLifetime(refresher) {}
+  }
+
+  func testPostponesReloadsForAKeyboardThatKeepsResizing() async {
+    let refresher = makeRefresher(reloadWindow: 1.5)
+    for step in 0..<(KeyboardPanelRefresher.maxReloads + 3) {
+      post(
+        UIResponder.keyboardDidChangeFrameNotification,
+        frame: short.insetBy(dx: 0, dy: CGFloat(step))
+      )
+      await settle()
+    }
+    XCTAssertEqual(reloads, KeyboardPanelRefresher.maxReloads)
+
+    // The last frame is still pending, so it reloads once the window passes.
+    try? await Task.sleep(nanoseconds: 1_600_000_000)
+    XCTAssertEqual(reloads, KeyboardPanelRefresher.maxReloads + 1)
+    withExtendedLifetime(refresher) {}
+  }
+}
