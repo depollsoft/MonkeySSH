@@ -648,13 +648,25 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   /// Close only the interactive shell channel while keeping the SSH client.
-  Future<void> closeShell({bool waitForStreams = true}) =>
-      _shellClosing ??= _closeShell(waitForStreams: waitForStreams)
-          .whenComplete(() {
-            _shellClosing = null;
-          });
+  ///
+  /// Pass [resetTerminal] as `false` when retiring an ended channel in place
+  /// so a screen that already captured [terminal] stays bound to the same
+  /// instance when the replacement channel opens.
+  Future<void> closeShell({
+    bool waitForStreams = true,
+    bool resetTerminal = true,
+  }) => _shellClosing ??=
+      _closeShell(
+        waitForStreams: waitForStreams,
+        resetTerminal: resetTerminal,
+      ).whenComplete(() {
+        _shellClosing = null;
+      });
 
-  Future<void> _closeShell({required bool waitForStreams}) async {
+  Future<void> _closeShell({
+    required bool waitForStreams,
+    required bool resetTerminal,
+  }) async {
     _openShellId = null;
     _completedShellDrain = null;
     _shellGeneration += 1;
@@ -748,8 +760,10 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
     _runtimeTerminalOutputHandler = null;
     _resetShellChannelState();
-    _terminalWindowMetrics = null;
-    _terminal = null;
+    if (resetTerminal) {
+      _terminalWindowMetrics = null;
+      _terminal = null;
+    }
     DiagnosticsLogService.instance.info(
       'ssh.shell',
       'close_complete',
@@ -2065,8 +2079,9 @@ if(!$__flResolved){$__flResolved='cmd'}
         ).then((_) async {
           if (generation == _shellGeneration && identical(_shell, shell)) {
             // Queued broadcast events still reach current listeners. A paused
-            // screen must not hold up the next channel negotiation.
-            await closeShell(waitForStreams: false);
+            // screen must not hold up the next channel negotiation, and any
+            // screen that already captured `terminal` keeps that instance.
+            await closeShell(waitForStreams: false, resetTerminal: false);
           }
         });
   }

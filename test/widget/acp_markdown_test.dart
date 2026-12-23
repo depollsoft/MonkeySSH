@@ -2,6 +2,7 @@
 
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -763,6 +764,66 @@ void main() {
       }
       expect(find.text('Trailing word two three'), findsOneWidget);
       expect(find.textContaining('Paragraph 0:'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'invalidates cached prefix when nested, escaped, or multiline reference definitions arrive',
+    (tester) async {
+      final styleSheet = MarkdownStyleSheet();
+      final tapped = <String>[];
+
+      Future<void> pumpData(String data) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMarkdownBody(
+              data: data,
+              styleSheet: styleSheet,
+              blockInputs: 'stable',
+              onTapLink: (_, href, _) {
+                if (href != null) tapped.add(href);
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      for (final (prefix, definition, expectedHref) in const [
+        ('[docs]\n\nBody\n\n', '> [docs]: /docs', '/docs'),
+        (
+          r'[a\]b]'
+              '\n\nBody\n\n',
+          r'[a\]b]: /escaped',
+          '/escaped',
+        ),
+        ('[foo\nbar]\n\nBody\n\n', '[foo\nbar]: /multi', '/multi'),
+      ]) {
+        expect(findFinalizedMarkdownPrefixLength('$prefix$definition'), 0);
+        await pumpData(prefix);
+        await pumpData('$prefix$definition');
+        // Re-parsing the full chunk resolves the link recognizer on the first
+        // paragraph instead of keeping stale plain text from the frozen prefix.
+        final richTexts = tester.widgetList<RichText>(
+          find.descendant(
+            of: find.byType(AcpMarkdownBody),
+            matching: find.byType(RichText),
+          ),
+        );
+        var hasTapLink = false;
+        for (final rt in richTexts) {
+          rt.text.visitChildren((span) {
+            if (span is TextSpan && span.recognizer is TapGestureRecognizer) {
+              (span.recognizer! as TapGestureRecognizer).onTap?.call();
+              hasTapLink = true;
+            }
+            return true;
+          });
+        }
+        expect(hasTapLink, isTrue, reason: 'Expected link for $expectedHref');
+        expect(tapped, contains(expectedHref));
+        tapped.clear();
+      }
     },
   );
 }

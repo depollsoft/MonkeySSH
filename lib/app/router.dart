@@ -381,7 +381,7 @@ class _RouteFallbackScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: VerticalBarAppBar(AppBar(title: Text(title))),
+    appBar: VerticalBarAppBar(AppBar()),
     body: SafeArea(
       top: false,
       bottom: false,

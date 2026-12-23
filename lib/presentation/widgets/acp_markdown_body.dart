@@ -44,10 +44,10 @@ class AcpMarkdownBody extends MarkdownBody {
       build(context, children);
 }
 
-final _referenceDefinitionPattern = RegExp(
-  r'^[ ]{0,3}\[[^\]\r\n]+\]:',
-  multiLine: true,
-);
+// Conservatively catches top-level, blockquote/list-nested, escaped-bracket,
+// and multiline link/footnote reference definitions before splitting or reusing
+// cached blocks.
+bool _mayContainReferenceDefinition(String text) => text.contains(']:');
 final _openingFencePattern = RegExp(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$');
 final _listMarkerPattern = RegExp(r'^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)');
 final _partialOrderedListMarkerPattern = RegExp(r'^[ ]{0,3}\d{1,9}$');
@@ -162,7 +162,7 @@ bool _startsIndependentTopLevelBlock(
 /// footnote reference definitions that may affect earlier or later blocks.
 @visibleForTesting
 int findFinalizedMarkdownPrefixLength(String data) {
-  if (data.isEmpty || _referenceDefinitionPattern.hasMatch(data)) {
+  if (data.isEmpty || _mayContainReferenceDefinition(data)) {
     return 0;
   }
 
@@ -381,7 +381,7 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
         keepsBlocks &&
         _finalizedPrefix.isNotEmpty &&
         data.startsWith(_finalizedPrefix) &&
-        !_referenceDefinitionPattern.hasMatch(
+        !_mayContainReferenceDefinition(
           data.substring(_finalizedPrefix.length),
         );
 
