@@ -1,6 +1,7 @@
 import 'dart:collection';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/models/terminal_theme.dart';
@@ -51,44 +52,39 @@ abstract final class FluttyTheme {
   /// Large border radius.
   static const double radiusLg = 16;
 
-  static ThemeData? _cachedLight;
-  static bool? _cachedLightSystemFonts;
-  static ThemeData? _cachedDark;
-  static bool? _cachedDarkSystemFonts;
+  /// The app's own themes. A theme keeps the platform it was built for, which
+  /// only changes in tests, so the platform is part of the key.
+  static final _themeCache =
+      <
+        ({Brightness brightness, bool systemFonts, TargetPlatform platform}),
+        ThemeData
+      >{};
   static final LinkedHashMap<
-    ({TerminalThemeData theme, Brightness brightness, bool systemFonts}),
+    ({
+      TerminalThemeData theme,
+      Brightness brightness,
+      bool systemFonts,
+      TargetPlatform platform,
+    }),
     ThemeData
   >
-  _terminalThemeCache =
-      LinkedHashMap<
-        ({TerminalThemeData theme, Brightness brightness, bool systemFonts}),
-        ThemeData
-      >();
+  _terminalThemeCache = LinkedHashMap();
   static const int _terminalThemeCacheLimit = 16;
 
   /// Light theme.
-  static ThemeData get light {
-    final cached = _cachedLight;
-    if (cached != null && _cachedLightSystemFonts == debugUseSystemFonts) {
-      return cached;
-    }
-    final built = _buildTheme(Brightness.light);
-    _cachedLight = built;
-    _cachedLightSystemFonts = debugUseSystemFonts;
-    return built;
-  }
+  static ThemeData get light => _cachedTheme(Brightness.light);
 
   /// Dark theme.
-  static ThemeData get dark {
-    final cached = _cachedDark;
-    if (cached != null && _cachedDarkSystemFonts == debugUseSystemFonts) {
-      return cached;
-    }
-    final built = _buildTheme(Brightness.dark);
-    _cachedDark = built;
-    _cachedDarkSystemFonts = debugUseSystemFonts;
-    return built;
-  }
+  static ThemeData get dark => _cachedTheme(Brightness.dark);
+
+  static ThemeData _cachedTheme(Brightness brightness) =>
+      _themeCache[(
+        brightness: brightness,
+        systemFonts: debugUseSystemFonts,
+        platform: defaultTargetPlatform,
+      )] ??= _buildTheme(
+        brightness,
+      );
 
   /// Uses system text styles instead of bundled fonts when true.
   ///
@@ -106,6 +102,7 @@ abstract final class FluttyTheme {
       theme: terminalTheme,
       brightness: brightness,
       systemFonts: debugUseSystemFonts,
+      platform: defaultTargetPlatform,
     );
     final cached = _terminalThemeCache.remove(key);
     if (cached != null) {

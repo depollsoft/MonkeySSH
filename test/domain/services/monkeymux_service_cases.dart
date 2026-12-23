@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/user_engagement.dart';
 
+import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 
@@ -4228,7 +4229,7 @@ exit 17
             final result = await Process.run(
               '/bin/sh',
               ['-c', command],
-              environment: {'HOME': home.path},
+              environment: {'HOME': home.path, ...hostScriptShell},
             );
             expect(result.exitCode, 0);
             return _buildOutputSession(result.stdout as String);
@@ -4383,7 +4384,7 @@ exit 17
               final result = await Process.run(
                 '/bin/sh',
                 ['-c', command],
-                environment: {'HOME': home.path},
+                environment: {'HOME': home.path, ...hostScriptShell},
               );
               return _buildOutputSession(
                 result.stdout as String,
@@ -4435,7 +4436,7 @@ exit 17
               final result = await Process.run(
                 '/bin/sh',
                 ['-c', command],
-                environment: {'HOME': home.path},
+                environment: {'HOME': home.path, ...hostScriptShell},
               );
               return _buildOutputSession(
                 result.stdout as String,

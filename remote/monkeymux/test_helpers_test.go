@@ -13,6 +13,12 @@ import (
 	"time"
 )
 
+// testHangGuard bounds a wait for something the test itself set off. It is
+// generous, because on a loaded CI runner a goroutine can go without the CPU
+// for more than a second. Do not use it to show that something is not held
+// up: a product timeout such as socketTimeout would end the hold within it.
+const testHangGuard = 5 * time.Second
+
 type recordingConn struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

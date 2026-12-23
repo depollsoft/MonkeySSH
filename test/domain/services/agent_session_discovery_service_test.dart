@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_connection_backend_service.dart';
 
+import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
@@ -3480,7 +3481,11 @@ branch refs/heads/main
           final result = await Process.run(
             'bash',
             ['-c', command],
-            environment: {'HOME': root.path, 'PATH': '/usr/bin:/bin'},
+            environment: {
+              'HOME': root.path,
+              'PATH': '/usr/bin:/bin',
+              ...hostScriptShell,
+            },
             includeParentEnvironment: false,
           );
           snapshotChars = (result.stdout as String).length;
@@ -3549,7 +3554,11 @@ branch refs/heads/main
         final result = await Process.run(
           'bash',
           ['-c', command],
-          environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+          environment: {
+            'HOME': home.path,
+            'PATH': '/usr/bin:/bin',
+            ...hostScriptShell,
+          },
           includeParentEnvironment: false,
         );
         final stdout = result.stdout as String;
@@ -3857,7 +3866,11 @@ branch refs/heads/main
           final result = await Process.run(
             'bash',
             ['-c', command],
-            environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+            environment: {
+              'HOME': home.path,
+              'PATH': '/usr/bin:/bin',
+              ...hostScriptShell,
+            },
             includeParentEnvironment: false,
           );
           return _buildExecSession(stdout: result.stdout as String);
@@ -4860,6 +4873,7 @@ HEAD b
           environment: {
             'HOME': root.path,
             'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
+            ...hostScriptShell,
           },
           includeParentEnvironment: false,
         );
@@ -5142,7 +5156,11 @@ HEAD b
           final result = await Process.run(
             'bash',
             ['-c', command],
-            environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+            environment: {
+              'HOME': home.path,
+              'PATH': '/usr/bin:/bin',
+              ...hostScriptShell,
+            },
             includeParentEnvironment: false,
           );
           return _buildExecSession(stdout: result.stdout as String);
@@ -5212,6 +5230,7 @@ HEAD b
             environment: {
               'HOME': home.path,
               'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
+              ...hostScriptShell,
             },
             includeParentEnvironment: false,
           );
@@ -5271,6 +5290,7 @@ HEAD b
           environment: {
             'HOME': home.path,
             'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
+            ...hostScriptShell,
           },
           includeParentEnvironment: false,
         );
@@ -6706,7 +6726,11 @@ branch refs/heads/main
         final result = await Process.run(
           '/bin/sh',
           ['-c', command],
-          environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+          environment: {
+            'HOME': home.path,
+            'PATH': '/usr/bin:/bin',
+            ...hostScriptShell,
+          },
           includeParentEnvironment: false,
         );
         final stdout = result.stdout as String;
@@ -6800,7 +6824,11 @@ branch refs/heads/main
         final result = await Process.run(
           '/bin/sh',
           ['-c', command],
-          environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+          environment: {
+            'HOME': home.path,
+            'PATH': '/usr/bin:/bin',
+            ...hostScriptShell,
+          },
           includeParentEnvironment: false,
         );
         return _buildExecSession(stdout: result.stdout as String);
@@ -6940,7 +6968,11 @@ branch refs/heads/main
           final result = await Process.run(
             '/bin/sh',
             ['-c', command],
-            environment: {'HOME': home.path, 'PATH': '/usr/bin:/bin'},
+            environment: {
+              'HOME': home.path,
+              'PATH': '/usr/bin:/bin',
+              ...hostScriptShell,
+            },
             includeParentEnvironment: false,
           );
           return _buildExecSession(stdout: result.stdout as String);

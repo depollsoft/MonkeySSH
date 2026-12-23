@@ -410,6 +410,16 @@ List<String> _listedNames(WidgetTester tester, Iterable<String> candidates) {
   return [for (final (name, _) in shown) name];
 }
 
+/// Waits until the page has emptied [temp], which it does on the real disk
+/// after it has shown the result.
+Future<void> _waitForCleanup(WidgetTester tester, Directory temp) =>
+    tester.runAsync(() async {
+      for (var i = 0; i < 200 && temp.listSync().isNotEmpty; i++) {
+        await tester.pump();
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+
 Future<void> _selectFiles(WidgetTester tester, List<String> names) async {
   if (findTooltip('Show filter bar').evaluate().isNotEmpty) {
     await _openFilter(tester);
@@ -929,6 +939,7 @@ void main() {
       });
       expect(find.text('Downloaded 2 files'), findsOneWidget);
       // Staging folder is cleaned up once files are written into SAF.
+      await _waitForCleanup(tester, temp);
       expect(temp.listSync(), isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -1083,6 +1094,7 @@ void main() {
       expect(picker.streamSavedNames, ['archive.tar.gz']);
       expect(picker.streamSavedLengths, [largeSize]);
       expect(find.text('Downloaded "archive.tar.gz"'), findsOneWidget);
+      await _waitForCleanup(tester, temp);
       expect(temp.listSync(), isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -1193,6 +1205,7 @@ void main() {
         ),
         findsOneWidget,
       );
+      await _waitForCleanup(tester, temp);
       expect(temp.listSync(), isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
     },

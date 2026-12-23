@@ -5,6 +5,7 @@ import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
+import '../../helpers/host_script_shell.dart';
 import '../../helpers/powershell_test_helpers.dart';
 
 void main() {
@@ -144,7 +145,11 @@ echo '{"version":"1.2.3"}'
     final result = await Process.run(
       '/bin/sh',
       [file.path],
-      environment: {'HOME': root.path, 'PATH': '${root.path}:/usr/bin:/bin'},
+      environment: {
+        'HOME': root.path,
+        'PATH': '${root.path}:/usr/bin:/bin',
+        ...hostScriptShell,
+      },
       includeParentEnvironment: false,
     ).timeout(const Duration(seconds: 20));
     expect(result.exitCode, 0, reason: '${result.stderr}');

@@ -44,7 +44,7 @@ func nextProviderLine(t *testing.T, lines <-chan string) string {
 			t.Fatal("provider input closed")
 		}
 		return line
-	case <-time.After(time.Second):
+	case <-time.After(testHangGuard):
 		t.Fatal("bridge did not write to the provider")
 		return ""
 	}
@@ -352,7 +352,7 @@ func TestParseAcpProviderOutputRecognizesOnlyCancelNotifications(t *testing.T) {
 	}
 }
 
-// readTestAcpFrame reads the next bridge frame, failing after a second. It
+// readTestAcpFrame reads the next bridge frame, failing if none comes. It
 // lives in this untagged file because the Windows build vets these tests too.
 func readTestAcpFrame(
 	t *testing.T,
@@ -360,7 +360,7 @@ func readTestAcpFrame(
 	conn net.Conn,
 ) acpWireMessage {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(testHangGuard))
 	message, err := readAcpWireFrame(reader)
 	if err != nil {
 		t.Fatal(err)

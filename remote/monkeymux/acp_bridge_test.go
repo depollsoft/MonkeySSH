@@ -2183,7 +2183,7 @@ func TestAcpConcurrentProviderWritesKeepFramesIntact(t *testing.T) {
 	for _, payload := range payloads {
 		go func() { writerDone <- bridge.writeProvider(payload) }()
 	}
-	peer.SetReadDeadline(time.Now().Add(time.Second))
+	peer.SetReadDeadline(time.Now().Add(testHangGuard))
 	reader := bufio.NewReader(peer)
 	seen := make(map[string]bool)
 	for range payloads {
@@ -2202,7 +2202,7 @@ func TestAcpConcurrentProviderWritesKeepFramesIntact(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(testHangGuard):
 			t.Fatal("provider write did not finish")
 		}
 	}

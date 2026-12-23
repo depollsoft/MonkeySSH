@@ -1159,8 +1159,9 @@ func TestHandoffTurnTimeoutSeconds(t *testing.T) {
 		child.ignoreCancel = true
 		rig := newHandoffTestRig(t, handoffTestConfig, child)
 
+		// Long enough that the cancel below always comes before the timeout.
 		if text, isErr := rig.call("delegate_task",
-			`{"agent":"codex","task":"Stubborn work","summary":"Stubborn","timeout_seconds":2}`); isErr {
+			`{"agent":"codex","task":"Stubborn work","summary":"Stubborn","timeout_seconds":20}`); isErr {
 			t.Fatalf("delegate_task = %q", text)
 		}
 		_ = handoffTestPrompt(t, child)

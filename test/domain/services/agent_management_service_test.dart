@@ -29,6 +29,7 @@ import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
+import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
@@ -2043,7 +2044,11 @@ esac
       final result = await Process.run(
         shell,
         [script.path],
-        environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+        environment: {
+          'HOME': root.path,
+          'PATH': '${bin.path}:/usr/bin:/bin',
+          ...hostScriptShell,
+        },
         includeParentEnvironment: false,
       );
       expect(result.exitCode, 0, reason: '${result.stderr}');
@@ -2093,6 +2098,7 @@ esac
         'HOME': root.path,
         'PATH': '${bin.path}:/usr/bin:/bin',
         'NPM_CONFIG_REGISTRY': 'https://npm.internal.example',
+        ...hostScriptShell,
       },
       includeParentEnvironment: false,
     );
@@ -2115,7 +2121,11 @@ esac
     final npmFallback = await Process.run(
       'bash',
       [script.path],
-      environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+      environment: {
+        'HOME': root.path,
+        'PATH': '${bin.path}:/usr/bin:/bin',
+        ...hostScriptShell,
+      },
       includeParentEnvironment: false,
     );
     final npmFallbackSnapshots = parseAgentMetadataProbeOutput(
@@ -2137,7 +2147,11 @@ esac
     final offline = await Process.run(
       'bash',
       [script.path],
-      environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+      environment: {
+        'HOME': root.path,
+        'PATH': '${bin.path}:/usr/bin:/bin',
+        ...hostScriptShell,
+      },
       includeParentEnvironment: false,
     );
     final offlineSnapshots = parseAgentMetadataProbeOutput(
@@ -2195,7 +2209,11 @@ esac
       final result = await Process.run(
         shell,
         [script.path],
-        environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+        environment: {
+          'HOME': root.path,
+          'PATH': '${bin.path}:/usr/bin:/bin',
+          ...hostScriptShell,
+        },
         includeParentEnvironment: false,
       );
       expect(result.exitCode, 0, reason: '${result.stderr}');
@@ -2273,7 +2291,11 @@ esac
         final result = await Process.run(
           shell,
           [script.path],
-          environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+          environment: {
+            'HOME': root.path,
+            'PATH': '${bin.path}:/usr/bin:/bin',
+            ...hostScriptShell,
+          },
           includeParentEnvironment: false,
         );
         expect(result.exitCode, 0, reason: '${result.stderr}');
@@ -2362,6 +2384,7 @@ EOF
     // run the real installer, so stop before running anything.
     expect(command, isNot(contains(r'$HOME/.grok/bin')));
     final script = File('${root.path}/install.sh')..writeAsStringSync(command);
+    final isolatedZsh = await createIsolatedZsh(fakes);
     const hostBrewScan =
         'for d in /opt/homebrew/bin /usr/local/bin; do '
         r'[ -x "$d/brew" ] && [ -w "$d" ] && [ ! -e "$d/pi" ] && '
@@ -2385,7 +2408,8 @@ EOF
         [script.path],
         environment: {
           'HOME': home,
-          'SHELL': shell,
+          // The real zsh would put /usr/bin, and so the real curl, first.
+          'SHELL': shell == '/bin/zsh' ? isolatedZsh : shell,
           'PATH': [
             ...brewDirs.map((dir) => dir.path),
             fakes.path,
@@ -2511,7 +2535,11 @@ EOF
       final result = await Process.run(
         shell,
         [probe.path],
-        environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+        environment: {
+          'HOME': root.path,
+          'PATH': '${bin.path}:/usr/bin:/bin',
+          ...hostScriptShell,
+        },
         includeParentEnvironment: false,
       );
       expect(result.exitCode, 0, reason: '${result.stderr}');
@@ -2552,7 +2580,11 @@ EOF
     final result = await Process.run(
       'bash',
       [probe.path],
-      environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+      environment: {
+        'HOME': root.path,
+        'PATH': '${bin.path}:/usr/bin:/bin',
+        ...hostScriptShell,
+      },
       includeParentEnvironment: false,
     );
     expect(result.exitCode, 0, reason: '${result.stderr}');
@@ -2607,6 +2639,7 @@ EOF
       environment: {
         'HOME': root.path,
         'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+        ...hostScriptShell,
       },
       includeParentEnvironment: false,
     );
@@ -2632,6 +2665,7 @@ EOF
       environment: {
         'HOME': root.path,
         'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
+        ...hostScriptShell,
       },
       includeParentEnvironment: false,
     );
@@ -3616,6 +3650,7 @@ EOF
               'HOME': root.path,
               'PATH': '/usr/bin:/bin',
               'TMPDIR': root.path,
+              ...hostScriptShell,
             };
             final before = await Process.run(shell, [
               probe.path,
@@ -3641,7 +3676,7 @@ EOF
           final refused = await Process.run(
             'bash',
             [script.path],
-            environment: {'HOME': root.path},
+            environment: {'HOME': root.path, ...hostScriptShell},
           );
           expect(refused.exitCode, isNot(0));
         },
@@ -4531,6 +4566,7 @@ EOF
               'HOME': root.path,
               'PATH': '${bin.path}:/usr/bin:/bin',
               'TMPDIR': root.path,
+              ...hostScriptShell,
             },
           );
           stopwatch.stop();
@@ -5898,7 +5934,11 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final batchResult = await Process.run(
         'bash',
         [batchScript.path],
-        environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+        environment: {
+          'HOME': root.path,
+          'PATH': '${bin.path}:/usr/bin:/bin',
+          ...hostScriptShell,
+        },
         includeParentEnvironment: false,
       );
       expect(batchResult.exitCode, 0, reason: '${batchResult.stderr}');
@@ -5919,7 +5959,11 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final metaResult = await Process.run(
         'bash',
         [metaScript.path],
-        environment: {'HOME': root.path, 'PATH': '${bin.path}:/usr/bin:/bin'},
+        environment: {
+          'HOME': root.path,
+          'PATH': '${bin.path}:/usr/bin:/bin',
+          ...hostScriptShell,
+        },
         includeParentEnvironment: false,
       );
       expect(metaResult.exitCode, 0, reason: '${metaResult.stderr}');
@@ -5989,6 +6033,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
             environment: {
               'HOME': root.path,
               'PATH': '${bin.path}:/usr/bin:/bin',
+              ...hostScriptShell,
             },
             includeParentEnvironment: false,
           );
@@ -6017,6 +6062,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               'HOME': root.path,
               'PATH': '${bin.path}:/usr/bin:/bin',
               'NPM_CONFIG_REGISTRY': 'https://npm.internal.example/',
+              ...hostScriptShell,
             },
             includeParentEnvironment: false,
           );
