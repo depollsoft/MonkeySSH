@@ -102,21 +102,19 @@ typedef _Scrub = ({
 
 class _AcpPromptRailState extends State<AcpPromptRail> {
   _Scrub? _scrub;
-  int? _hovered;
+
+  // Where the mouse is over the strip. What it points at follows from this, so
+  // a click picks the message shown even if the dots moved under the mouse.
+  double? _hoverY;
   bool _focused = false;
   bool _active = false;
 
   // The first message in the strip's window.
   int _windowStart = 0;
 
-  /// The stop the strip points at: the one under the finger or the mouse, or
-  /// else the one being read.
-  int get _pointed =>
-      (_scrub?.index ?? _hovered ?? widget.current).clamp(0, widget.count);
-
   void _update(VoidCallback change) {
     setState(change);
-    final active = _scrub != null || _hovered != null || _focused;
+    final active = _scrub != null || _hoverY != null || _focused;
     if (active == _active) return;
     _active = active;
     widget.onActiveChanged(active);
@@ -170,6 +168,8 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
   void _moveScrub(DragUpdateDetails details) {
     final scrub = _scrub;
     if (scrub == null) return;
+    // A pressed mouse sends no hovers.
+    if (_hoverY != null) _hoverY = details.localPosition.dy;
     final travel = details.globalPosition.dy - scrub.originY;
     final stops = travel / (travel < 0 ? scrub.stepUp : scrub.stepDown);
     final index = (scrub.origin + stops.round()).clamp(0, widget.count);
@@ -198,10 +198,10 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
   }
 
   void _endScrub({required bool jump}) {
-    if (_scrub == null) return;
-    final index = _pointed;
+    final scrub = _scrub;
+    if (scrub == null) return;
     _update(() => _scrub = null);
-    if (jump) widget.onSelected(index);
+    if (jump) widget.onSelected(math.min(scrub.index, widget.count));
   }
 
   void _step(int by) {
@@ -279,11 +279,15 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
     final scheme = Theme.of(context).colorScheme;
     final capacity = AcpPromptRail._capacityFor(size.height);
     final visible = math.min(widget.count, capacity);
-    final pointed = _pointed;
-    // The window holds still under a mouse, so a click picks the message the
-    // mouse was shown.
+    // Pointing with a mouse leaves the window where it is.
     _showInWindow(_scrub?.index ?? widget.current, visible);
-    final showsLabel = _scrub != null || _hovered != null || _focused;
+    final hoverY = _hoverY;
+    final pointed = math.min(
+      _scrub?.index ??
+          (hoverY == null ? widget.current : _indexAt(hoverY, size.height)),
+      widget.count,
+    );
+    final showsLabel = _scrub != null || hoverY != null || _focused;
     final toLatest = pointed == widget.count;
     final pointedY =
         AcpPromptRail._topPadding +
@@ -372,10 +376,16 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
       opaque: !widget.dragOnly,
       hitTestBehavior: behavior,
       onHover: (event) {
-        final index = _indexAt(event.localPosition.dy, size.height);
-        if (index != _hovered) _update(() => _hovered = index);
+        final y = event.localPosition.dy;
+        final last = _hoverY;
+        if (last != null &&
+            _indexAt(y, size.height) == _indexAt(last, size.height)) {
+          _hoverY = y;
+        } else {
+          _update(() => _hoverY = y);
+        }
       },
-      onExit: (_) => _update(() => _hovered = null),
+      onExit: (_) => _update(() => _hoverY = null),
       child: strip,
     );
     const labelGap = 8.0;

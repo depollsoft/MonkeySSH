@@ -508,7 +508,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   // one stays current until something else scrolls the chat, since a prompt
   // near the end cannot reach the top of the viewport.
   List<int> _promptStops = const [];
-  int? _heldPromptStop;
+
+  // The entry the prompt rail jumped to, marked as the one being read until
+  // the reader scrolls. Its id survives older entries being trimmed.
+  String? _heldPromptStop;
   bool _stickyUpdateScheduled = false;
   bool _tailAnchorScheduled = false;
   bool _userOwnsScrollPosition = false;
@@ -1881,7 +1884,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// of the viewport, or the one past them at the newest end of the chat.
   int _currentPromptStop() {
     if (_heldPromptStop case final held?) {
-      final stop = _promptStops.indexOf(held);
+      final stop = _promptStops.indexWhere(
+        (entry) => widget.entries[entry].id == held,
+      );
       if (stop >= 0) return stop;
     }
     if (_atEnd) return _promptStops.length;
@@ -2039,7 +2044,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     // A newer jump takes over from one still seeking its prompt.
     final generation = ++_searchRevealGeneration;
     _searchRevealSeeking = false;
-    setState(() => _heldPromptStop = entryIndex);
+    setState(
+      () => _heldPromptStop = widget.entries.elementAtOrNull(entryIndex)?.id,
+    );
     unawaited(
       _scrollEntryIntoView(
         entryIndex,
@@ -2057,7 +2064,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _userOwnsScrollPosition = true;
     setState(() {
       _awaitingInitialTailJump = false;
-      _heldPromptStop = 0;
+      _heldPromptStop = widget.entries.firstOrNull?.id;
     });
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (!_hasEarlierChildren) {
@@ -3219,7 +3226,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         railVisible,
         _currentPromptStop(),
         _promptStops.length,
-        _promptStops.last,
+        // Trimmed history can put other messages at the same stops.
+        widget.entries[_promptStops.first].id,
+        widget.entries[_promptStops.last].id,
         dragOnly,
         dotInset,
         labelOnRight,

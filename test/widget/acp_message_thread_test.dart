@@ -3393,6 +3393,62 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets('the prompt rail keeps its message as history is trimmed', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    // Three prompts from [first] on: each step drops the oldest and adds one.
+    Future<void> pumpFrom(int first) => tester.pumpWidget(
+      wrap(
+        SizedBox(
+          width: 320,
+          height: 240,
+          child: AcpMessageThread(
+            controller: controller,
+            entries: [
+              for (var n = first; n < first + 3; n += 1) ...[
+                AcpUserPromptEntry(
+                  id: 'prompt-$n',
+                  parts: [AcpTextPart('prompt number $n')],
+                ),
+                AcpAssistantMessageEntry(
+                  id: 'answer-$n',
+                  markdown: List.generate(
+                    20,
+                    (line) => 'answer $n line $line',
+                  ).join('\n\n'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+    final rail = find.semantics.byLabel('Your messages');
+    await pumpFrom(1);
+    await tester.pump();
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
+    await tester.pumpAndSettle();
+    await jumpToPromptStop(tester, 1);
+    await tester.pumpAndSettle();
+    expect(rail, isSemantics(value: 'Message 2 of 3: prompt number 2'));
+
+    await pumpFrom(2);
+    await tester.pumpAndSettle();
+    expect(rail, isSemantics(value: 'Message 1 of 3: prompt number 2'));
+
+    // At the start of the chat, the first dot names the next message as soon as
+    // its own is gone.
+    controller.jumpTo(controller.position.minScrollExtent);
+    await tester.pumpAndSettle();
+    await pumpFrom(3);
+    expect(rail, isSemantics(value: 'Message 1 of 3: prompt number 3'));
+    await tester.pump(const Duration(seconds: 4));
+    semantics.dispose();
+  });
+
   testWidgets('animates prompt jumps in their scroll direction', (
     tester,
   ) async {

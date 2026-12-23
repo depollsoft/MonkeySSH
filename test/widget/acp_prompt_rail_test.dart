@@ -189,6 +189,19 @@ void main() {
       await mouse.up();
       await tester.pumpAndSettle();
       expect(selected, [8]);
+
+      // Reading that message moved the dots under the mouse, which now names
+      // the one it is over. Another click picks that one.
+      final named = [
+        for (var index = 0; index < 20; index += 1)
+          if (find.text('message text $index').evaluate().isNotEmpty) index,
+      ];
+      expect(named, hasLength(1));
+      expect(named.single, isNot(8));
+      await mouse.down(last);
+      await mouse.up();
+      await tester.pumpAndSettle();
+      expect(selected, [8, ...named]);
       expect(behindTaps, 0);
       await mouse.moveTo(Offset.zero);
       await tester.pump();
