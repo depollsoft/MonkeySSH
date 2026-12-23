@@ -106,7 +106,22 @@ const double kAcpThreadPromptNavigationMinHeight = 160;
 /// Height of the prompt navigation capsule when placed in the system vertical
 /// bar: three 44 pt keys separated by two 1 pt dividers.
 const double kAcpVerticalBarPromptNavigationHeight =
-    3 * verticalBarItemExtent + 2;
+    3 * verticalBarItemExtent + _promptNavigationDividersHeight;
+
+/// Least height of the prompt navigation capsule in the vertical bar. Where
+/// the bar is short its keys give up some height, down to 36 pt, before the
+/// capsule leaves the bar for the transcript.
+const double kAcpVerticalBarPromptNavigationMinHeight =
+    3 * 36 + _promptNavigationDividersHeight;
+
+/// Least room in the vertical bar that holds both chat scroll controls: the
+/// prompt navigation above the Jump to latest key.
+const double kAcpVerticalBarScrollControlsMinHeight =
+    kAcpVerticalBarPromptNavigationMinHeight +
+    verticalBarItemGap +
+    verticalBarItemExtent;
+
+const double _promptNavigationDividersHeight = 2;
 
 /// Characters of transcript prose a line holds at most on a wide screen.
 /// Transcripts mix prose with code, diffs and tool output, so they read
@@ -3133,14 +3148,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _builtEarlierSemanticCount = earlierSemanticCount;
     final semanticChildCount = earlierSemanticCount + _forwardChildren.length;
     final direction = Directionality.of(context);
-    Widget promptNavigation({required bool inVerticalBar}) =>
+    Widget promptNavigation({double? verticalBarHeight}) =>
         _promptNavigationMemo(
           (
             _promptNavigationVisible,
             _awayFromTop,
             previousPromptIndex,
             nextPromptIndex,
-            inVerticalBar,
+            verticalBarHeight,
           ),
           () => _UserPromptNavigation(
             visible: _promptNavigationVisible,
@@ -3150,7 +3165,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             onTop: _scrollToTop,
             onPrevious: () => _navigateToPrompt(previousPromptIndex),
             onNext: () => _navigateToPrompt(nextPromptIndex),
-            inVerticalBar: inVerticalBar,
+            verticalBarHeight: verticalBarHeight,
           ),
         );
     final threadContent = AcpImageActions(
@@ -3305,7 +3320,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 final navigationInGutter =
                     gutterBand != null &&
                     gutterBand.width >= verticalBarItemExtent &&
-                    gutterBand.height >= kAcpVerticalBarPromptNavigationHeight;
+                    gutterBand.height >=
+                        kAcpVerticalBarPromptNavigationMinHeight;
+                final gutterNavigationHeight = math.min(
+                  gutterBand?.height ?? 0,
+                  kAcpVerticalBarPromptNavigationHeight,
+                );
                 final hasNavigation = userPromptCount > 1 || _awayFromTop;
                 final stickyPromptFits =
                     height >= kAcpThreadStickyPromptMinHeight;
@@ -3336,12 +3356,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                               gutterBand.center.dx - verticalBarItemExtent / 2,
                           width: verticalBarItemExtent,
                           top:
-                              gutterBand.center.dy -
-                              kAcpVerticalBarPromptNavigationHeight / 2,
-                          height: kAcpVerticalBarPromptNavigationHeight,
+                              gutterBand.center.dy - gutterNavigationHeight / 2,
+                          height: gutterNavigationHeight,
                           child: Material(
                             type: MaterialType.transparency,
-                            child: promptNavigation(inVerticalBar: true),
+                            child: promptNavigation(
+                              verticalBarHeight: gutterNavigationHeight,
+                            ),
                           ),
                         ),
                         child: const SizedBox.shrink(),
@@ -3359,7 +3380,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                             padding: EdgeInsets.only(
                               right: acpScrollControlRightInset(gutter),
                             ),
-                            child: promptNavigation(inVerticalBar: false),
+                            child: promptNavigation(),
                           ),
                         ),
                       ),
@@ -3463,7 +3484,7 @@ class _UserPromptNavigation extends StatelessWidget {
     required this.onTop,
     required this.onPrevious,
     required this.onNext,
-    this.inVerticalBar = false,
+    this.verticalBarHeight,
   });
 
   final bool visible;
@@ -3473,15 +3494,23 @@ class _UserPromptNavigation extends StatelessWidget {
   final VoidCallback onTop;
   final VoidCallback onPrevious;
   final VoidCallback onNext;
-  final bool inVerticalBar;
+
+  /// The capsule's height in the system vertical bar, or null when it floats
+  /// over the transcript.
+  final double? verticalBarHeight;
 
   @override
   Widget build(BuildContext context) {
+    final verticalBarHeight = this.verticalBarHeight;
+    final inVerticalBar = verticalBarHeight != null;
     final scheme = Theme.of(context).colorScheme;
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    final slotDimension = inVerticalBar
-        ? verticalBarItemExtent
-        : kMinInteractiveDimension;
+    final slotSize = verticalBarHeight == null
+        ? const Size.square(kMinInteractiveDimension)
+        : Size(
+            verticalBarItemExtent,
+            (verticalBarHeight - _promptNavigationDividersHeight) / 3,
+          );
     final dividerWidth = inVerticalBar ? 24.0 : 28.0;
     return AnimatedOpacity(
       key: const ValueKey('acp-user-prompt-navigation'),
@@ -3511,7 +3540,7 @@ class _UserPromptNavigation extends StatelessWidget {
                 _UserPromptNavigationButtonSlot(
                   key: const ValueKey('acp-scroll-to-top-slot'),
                   visible: topEnabled,
-                  dimension: slotDimension,
+                  size: slotSize,
                   inVerticalBar: inVerticalBar,
                   buttonKey: const ValueKey('acp-scroll-to-top'),
                   tooltip: 'Scroll to top',
@@ -3525,7 +3554,7 @@ class _UserPromptNavigation extends StatelessWidget {
                 _UserPromptNavigationButtonSlot(
                   key: const ValueKey('acp-previous-user-message-slot'),
                   visible: previousEnabled,
-                  dimension: slotDimension,
+                  size: slotSize,
                   inVerticalBar: inVerticalBar,
                   buttonKey: const ValueKey('acp-previous-user-message'),
                   tooltip: 'Previous user message',
@@ -3539,7 +3568,7 @@ class _UserPromptNavigation extends StatelessWidget {
                 _UserPromptNavigationButtonSlot(
                   key: const ValueKey('acp-next-user-message-slot'),
                   visible: nextEnabled,
-                  dimension: slotDimension,
+                  size: slotSize,
                   inVerticalBar: inVerticalBar,
                   buttonKey: const ValueKey('acp-next-user-message'),
                   tooltip: 'Next user message',
@@ -3558,7 +3587,7 @@ class _UserPromptNavigation extends StatelessWidget {
 class _UserPromptNavigationButtonSlot extends StatelessWidget {
   const _UserPromptNavigationButtonSlot({
     required this.visible,
-    required this.dimension,
+    required this.size,
     required this.inVerticalBar,
     required this.buttonKey,
     required this.tooltip,
@@ -3568,7 +3597,7 @@ class _UserPromptNavigationButtonSlot extends StatelessWidget {
   });
 
   final bool visible;
-  final double dimension;
+  final Size size;
   final bool inVerticalBar;
   final Key buttonKey;
   final String tooltip;
@@ -3576,8 +3605,8 @@ class _UserPromptNavigationButtonSlot extends StatelessWidget {
   final Widget icon;
 
   @override
-  Widget build(BuildContext context) => SizedBox.square(
-    dimension: dimension,
+  Widget build(BuildContext context) => SizedBox.fromSize(
+    size: size,
     child: visible
         ? IconButton(
             key: buttonKey,
@@ -3585,18 +3614,15 @@ class _UserPromptNavigationButtonSlot extends StatelessWidget {
             onPressed: onPressed,
             style: inVerticalBar
                 ? IconButton.styleFrom(
-                    fixedSize: Size.square(dimension),
-                    minimumSize: Size.square(dimension),
-                    maximumSize: Size.square(dimension),
+                    fixedSize: size,
+                    minimumSize: size,
+                    maximumSize: size,
                     padding: EdgeInsets.zero,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     foregroundColor: Theme.of(context).colorScheme.onSurface,
                   )
                 : null,
-            constraints: BoxConstraints.tightFor(
-              width: dimension,
-              height: dimension,
-            ),
+            constraints: BoxConstraints.tight(size),
             padding: EdgeInsets.zero,
             icon: icon,
           )

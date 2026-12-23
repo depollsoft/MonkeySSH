@@ -25,6 +25,7 @@ import '../../models/app_platform_file.dart';
 import '../../widgets/display_fold.dart';
 import '../../widgets/monkey_terminal_view.dart';
 import '../../widgets/system_bottom_inset.dart';
+import '../../widgets/system_vertical_bar.dart';
 import '../../widgets/terminal_selection_text.dart' as terminal_selection_text;
 
 /// Minimum tmux handle touch target used by the collapsed window bar.
@@ -792,6 +793,33 @@ Set<TerminalVerticalBarControl> resolveTerminalVerticalBarControls({
         .where((control) => control != TerminalVerticalBarControl.menu)
         .take(capacity - 1),
   };
+}
+
+/// How many of the [available] controls the vertical bar's [column] holds when
+/// the page wants [reservedExtent] of it free for controls of its own, such as
+/// a chat's scroll controls.
+///
+/// The controls listed last in [TerminalVerticalBarControl] move to the menu to
+/// make that room. The keyboard, menu and Back keys do not: when the room
+/// would cost one of those, as while the keyboard covers the bar's lower part,
+/// nothing is held back and the page places its controls elsewhere.
+int resolveTerminalVerticalBarCapacity({
+  required Rect column,
+  required Set<TerminalVerticalBarControl> available,
+  double reservedExtent = 0,
+}) {
+  final capacity = verticalBarItemCapacity(column);
+  if (reservedExtent <= 0) return capacity;
+  final remaining =
+      ((column.height - reservedExtent) /
+              (verticalBarItemExtent + verticalBarItemGap))
+          .floor();
+  final kept = available.intersection(const {
+    TerminalVerticalBarControl.keyboard,
+    TerminalVerticalBarControl.menu,
+    TerminalVerticalBarControl.back,
+  }).length;
+  return remaining < kept ? capacity : min(capacity, remaining);
 }
 
 /// How the connection screen splits across a fold, such as iPhone Duo's.

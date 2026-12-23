@@ -508,6 +508,63 @@ void main() {
     );
 
     testWidgets(
+      'shortens prompt navigation to keep it in a short vertical bar band',
+      (tester) async {
+        const windowSize = Size(466, 678);
+        const freeBand = Rect.fromLTRB(396, 264, 440, 384);
+        final controller = ScrollController();
+        addTearDown(controller.dispose);
+        await tester.binding.setSurfaceSize(windowSize);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.light,
+            home: VerticalBarRailSpaceScope(
+              freeBand: freeBand,
+              child: Scaffold(
+                body: Padding(
+                  padding: const EdgeInsets.only(right: 84),
+                  child: AcpMessageThread(
+                    entries: entries,
+                    controller: controller,
+                    maxContentWidth: 400,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(
+          tester.getRect(
+            find.byKey(const ValueKey('acp-user-prompt-navigation')),
+          ),
+          freeBand,
+        );
+        final top = tester.getRect(
+          find.byKey(const ValueKey('acp-scroll-to-top-slot')),
+        );
+        final next = tester.getRect(
+          find.byKey(const ValueKey('acp-next-user-message-slot')),
+        );
+        expect(top.top, freeBand.top);
+        expect(next.bottom, closeTo(freeBand.bottom, 0.01));
+        expect(top.height, greaterThanOrEqualTo(36));
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.byKey(const ValueKey('acp-scroll-to-top')));
+        await tester.pumpAndSettle();
+        expect(controller.offset, closeTo(0, 1));
+        await tester.pump(const Duration(seconds: 4));
+      },
+    );
+
+    testWidgets(
       'keeps prompt navigation inside the viewport when the vertical bar band '
       'is too short',
       (tester) async {

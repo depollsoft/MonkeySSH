@@ -241,6 +241,25 @@ void registerTerminalScreenLayoutTests() {
         );
       });
 
+      test('vertical bar gives up keys for room a page reserves', () {
+        const all = {...TerminalVerticalBarControl.values};
+        int fit(double height, double reserved) =>
+            resolveTerminalVerticalBarCapacity(
+              column: Rect.fromLTWH(396, 0, 44, height),
+              available: all,
+              reservedExtent: reserved,
+            );
+
+        expect(fit(380, 0), 7);
+        // Each key takes 44 pt and an 8 pt gap out of what is left.
+        expect(fit(380, 162), 4);
+        expect(fit(470, 162), 5);
+        expect(fit(3 * 52 + 162, 162), 3);
+        // The keyboard, menu and Back keys never make way.
+        expect(fit(3 * 52 + 161, 162), 6);
+        expect(fit(106, 162), 2);
+      });
+
       test('terminal title subtitle names a program title once', () {
         expect(
           formatTerminalTitleSubtitle(

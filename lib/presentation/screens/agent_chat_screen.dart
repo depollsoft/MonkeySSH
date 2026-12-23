@@ -3611,12 +3611,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final jumpInVerticalBar = showsJumpToLatest && jumpFitsInVerticalBar;
     Rect? threadVerticalBarFreeBand;
     if (verticalBarFreeBand != null) {
-      const combinedHeight =
-          kAcpVerticalBarPromptNavigationHeight +
-          verticalBarItemGap +
-          verticalBarItemExtent;
       final reserveJumpSlot =
-          jumpInVerticalBar || verticalBarFreeBand.height >= combinedHeight;
+          jumpInVerticalBar ||
+          verticalBarFreeBand.height >= kAcpVerticalBarScrollControlsMinHeight;
       if (!reserveJumpSlot) {
         threadVerticalBarFreeBand = verticalBarFreeBand;
       } else {

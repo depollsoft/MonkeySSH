@@ -128,7 +128,8 @@ import '../widgets/acp_composer.dart';
 import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_diff.dart' show legibleDiffColor;
 import '../widgets/acp_launch_routes.dart';
-import '../widgets/acp_message_thread.dart' show kAcpMessageThreadPadding;
+import '../widgets/acp_message_thread.dart'
+    show kAcpMessageThreadPadding, kAcpVerticalBarScrollControlsMinHeight;
 import '../widgets/acp_native_badge.dart';
 import '../widgets/acp_native_starting_view.dart';
 import '../widgets/acp_new_session_sheet.dart';
@@ -15847,12 +15848,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // the bottom page.
     final showsProppedControls =
         verticalBar == null && terminalFoldLayout == TerminalFoldLayout.propped;
+    // Held like a book, a bar on the left edge is on the navigator's page.
+    final verticalBarBesideContent =
+        verticalBar != null &&
+        (terminalFoldLayout != TerminalFoldLayout.book ||
+            verticalBar.edge == SystemVerticalBarEdge.right);
     // The controls standing as keys outside the title bar, or null when the
     // title bar holds them all.
     final keyControls = verticalBar != null
         ? resolveTerminalVerticalBarControls(
             available: keyControlsAvailable,
-            capacity: verticalBarItemCapacity(verticalBarColumn!),
+            capacity: resolveTerminalVerticalBarCapacity(
+              column: verticalBarColumn!,
+              available: keyControlsAvailable,
+              // A chat's scroll controls stand in the bar between the keys,
+              // clear of the conversation. The room is kept while any chat
+              // shows, so the keys do not move as the controls come and go.
+              reservedExtent: showsNativeAgent && verticalBarBesideContent
+                  ? kAcpVerticalBarScrollControlsMinHeight
+                  : 0,
+            ),
           )
         : showsProppedControls
         ? resolveTerminalVerticalBarControls(
@@ -16231,10 +16246,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ),
     );
     final verticalBarFreeBand =
-        verticalBar == null ||
-            (_isTmuxBarExpanded && isTmuxBarOverlay) ||
-            (terminalFoldLayout == TerminalFoldLayout.book &&
-                verticalBar.edge != SystemVerticalBarEdge.right)
+        !verticalBarBesideContent || (_isTmuxBarExpanded && isTmuxBarOverlay)
         ? null
         : resolveVerticalBarFreeBand(
             verticalBarColumn!,
