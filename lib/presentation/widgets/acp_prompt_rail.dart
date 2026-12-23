@@ -6,7 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
-import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/models/terminal_theme.dart'
+    show contrastRatio, legibleColor;
 
 /// The user's messages in a chat as a strip of dots, one per message, over a
 /// short line for the newest end of the chat.
@@ -70,9 +71,6 @@ class AcpPromptRail extends StatefulWidget {
 
   /// The least room the strip is worth showing in: three dots and the line.
   static const double minHeight = _topPadding + 3 * _pitch + _endExtent;
-
-  /// How strongly a strip in room of its own shows at rest.
-  static const double _restingOpacity = 0.5;
 
   static const double _pitch = 8;
   static const double _topPadding = 10;
@@ -256,11 +254,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
           onFocusChange: (focused) => _update(() => _focused = focused),
           child: AnimatedOpacity(
             key: const ValueKey('acp-user-prompt-navigation'),
-            opacity: prominent
-                ? 1
-                : hidden
-                ? 0
-                : AcpPromptRail._restingOpacity,
+            opacity: hidden ? 0 : 1,
             duration: reduceMotion
                 ? Duration.zero
                 : const Duration(milliseconds: 160),
@@ -271,6 +265,7 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
                 builder: (context, constraints) => _buildStrip(
                   context,
                   constraints.biggest,
+                  prominent: prominent,
                   reduceMotion: reduceMotion,
                 ),
               ),
@@ -284,9 +279,21 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
   Widget _buildStrip(
     BuildContext context,
     Size size, {
+    required bool prominent,
     required bool reduceMotion,
   }) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final background = theme.scaffoldBackgroundColor;
+    Color legible(Color color) => legibleColor(
+      color,
+      background: background,
+      minimumContrast: _minimumContrast,
+    );
+    final color = legible(scheme.onSurfaceVariant);
+    final pointedColor = legible(scheme.primary);
+    final restingColor = _faded(color, background);
+    final restingPointedColor = _faded(pointedColor, background);
     final capacity = AcpPromptRail._capacityFor(size.height);
     final visible = math.min(widget.count, capacity);
     // Pointing with a mouse leaves the window where it is.
@@ -307,7 +314,12 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
 
     Widget strip = TweenAnimationBuilder<_RailFrame>(
       tween: _RailFrameTween(
-        end: (start: _windowStart.toDouble(), pointed: pointed.toDouble()),
+        end: (
+          start: _windowStart.toDouble(),
+          pointed: pointed.toDouble(),
+          // A strip on its way out of sight keeps its colors.
+          strength: prominent || widget.overContent ? 1 : 0,
+        ),
       ),
       duration: reduceMotion
           ? Duration.zero
@@ -320,16 +332,12 @@ class _AcpPromptRailState extends State<AcpPromptRail> {
           count: widget.count,
           visible: visible,
           centerX: size.width - (widget.dotInset ?? size.width / 2),
-          color: legibleColor(
-            scheme.onSurfaceVariant,
-            background: scheme.surface,
-            minimumContrast: 3,
-          ),
-          pointedColor: legibleColor(
-            scheme.primary,
-            background: scheme.surface,
-            minimumContrast: 3,
-          ),
+          color: Color.lerp(restingColor, color, frame.strength)!,
+          pointedColor: Color.lerp(
+            restingPointedColor,
+            pointedColor,
+            frame.strength,
+          )!,
         ),
       ),
     );
@@ -482,9 +490,21 @@ class _RailLabel extends StatelessWidget {
   }
 }
 
+/// The least contrast a control keeps, at rest too, since it still works.
+const double _minimumContrast = 3;
+
+/// [color] faded halfway into [background], or as far as it stays legible.
+Color _faded(Color color, Color background) {
+  for (var share = 10; share < 20; share += 1) {
+    final faded = Color.lerp(background, color, share / 20)!;
+    if (contrastRatio(faded, background) >= _minimumContrast) return faded;
+  }
+  return color;
+}
+
 /// The first message in the window and the one pointed at, which fall between
-/// two while the strip animates.
-typedef _RailFrame = ({double start, double pointed});
+/// two while the strip animates, and how far the strip is from rest.
+typedef _RailFrame = ({double start, double pointed, double strength});
 
 class _RailFrameTween extends Tween<_RailFrame> {
   _RailFrameTween({super.end});
@@ -496,6 +516,7 @@ class _RailFrameTween extends Tween<_RailFrame> {
     return (
       start: begin.start + (end.start - begin.start) * t,
       pointed: begin.pointed + (end.pointed - begin.pointed) * t,
+      strength: begin.strength + (end.strength - begin.strength) * t,
     );
   }
 }

@@ -1,8 +1,11 @@
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
 
 import '../helpers/prompt_rail.dart';
@@ -24,12 +27,13 @@ void main() {
     bool prominent = true,
     bool overContent = false,
     double room = 120,
+    ThemeData? theme,
   }) async {
     var reading = current;
     var active = false;
     await tester.pumpWidget(
       MaterialApp(
-        theme: FluttyTheme.dark,
+        theme: theme ?? FluttyTheme.dark,
         home: Scaffold(
           body: StatefulBuilder(
             builder: (context, setState) => Stack(
@@ -53,7 +57,9 @@ void main() {
                       selected.add(index);
                       reading = index;
                     }),
-                    onActiveChanged: (value) => active = value,
+                    onActiveChanged: (value) {
+                      if (context.mounted) setState(() => active = value);
+                    },
                     prominent: prominent || active,
                     overContent: overContent,
                   ),
@@ -250,6 +256,52 @@ void main() {
     expect(selected, [2, 6]);
     expect(behindTaps, 0);
   });
+
+  for (final (name, theme) in [
+    ('dark', FluttyTheme.dark),
+    ('light', FluttyTheme.light),
+  ]) {
+    testWidgets('fades at rest but stays legible in the $name theme', (
+      tester,
+    ) async {
+      // The contrast of the least visible of the other dots and the line, and
+      // of the dot for the message being read.
+      ({double others, double current}) contrast() {
+        final colors = <Color>[];
+        expect(
+          find.descendant(of: promptRail, matching: find.byType(CustomPaint)),
+          paints..everything((method, arguments) {
+            if (method == #drawCircle || method == #drawRRect) {
+              colors.add((arguments.last as Paint).color);
+            }
+            return true;
+          }),
+        );
+        expect(colors, hasLength(7));
+        final contrasts = [
+          for (final color in colors)
+            contrastRatio(color, theme.scaffoldBackgroundColor),
+        ];
+        final current = contrasts.removeAt(2);
+        return (others: contrasts.reduce(math.min), current: current);
+      }
+
+      await pumpRail(tester, count: 6, current: 2, theme: theme);
+      await tester.pumpAndSettle();
+      final full = contrast();
+      await pumpRail(
+        tester,
+        count: 6,
+        current: 2,
+        prominent: false,
+        theme: theme,
+      );
+      await tester.pumpAndSettle();
+      final resting = contrast();
+      expect(resting.others, inInclusiveRange(3, full.others * 0.7));
+      expect(resting.current, inInclusiveRange(3, full.current));
+    });
+  }
 
   testWidgets('the arrow keys step while it has focus', (tester) async {
     await pumpRail(tester, count: 3, current: 1, prominent: false);
