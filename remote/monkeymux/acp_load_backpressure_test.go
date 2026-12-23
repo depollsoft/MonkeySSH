@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -54,11 +55,40 @@ func TestAcpHistoryLoadWaitsForASlowClient(t *testing.T) {
 	go writeLoadReplay(output, count)
 	go bridge.readProviderOutput(stdout)
 
+	expectLoadFrames(t, client, conn, count)
+}
+
+// The conversation of an agent the chat handed work to is replayed from the
+// bridge's transcript, in one go, when the load reaches it.
+func TestAcpHostChildReplayWaitsForASlowClient(t *testing.T) {
+	t.Parallel()
+	const count = 5 * acpClientLiveQueueCapacity
+	bridge := newTestAcpBridge()
+	bridge.clientWriteTimeout = 10 * time.Second
+	bridge.hostChildren = map[string]bool{"child": true}
+	for i := range count {
+		bridge.transcript.entries = append(bridge.transcript.entries, &acpTranscriptEntry{
+			sessionID: "child",
+			kind:      "agent_message_chunk",
+			data: json.RawMessage(fmt.Sprintf(
+				`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%d"}}}}`, i)),
+		})
+	}
+	client, conn := newLoadBackpressureClient(t, bridge)
+
+	go bridge.replayHostChild("n:1", "child")
+
+	expectLoadFrames(t, client, conn, count)
+}
+
+// expectLoadFrames reads count frames, pausing long enough on the way for
+// everything there is to be written, and expects the client to stay attached.
+func expectLoadFrames(t *testing.T, client *acpBridgeClient, conn net.Conn, count uint64) {
+	t.Helper()
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	reader := bufio.NewReader(conn)
 	for want := uint64(1); want <= count; want++ {
 		if want == 100 {
-			// Long enough for the agent to write everything it has.
 			time.Sleep(2 * time.Second)
 		}
 		frame, err := readAcpWireFrame(reader)

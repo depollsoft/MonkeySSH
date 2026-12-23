@@ -1113,6 +1113,7 @@ func (b *acpBridge) replayHostChild(loadID string, child string) {
 	frames := b.hostChildFramesLocked(child)
 	b.mu.Unlock()
 	for _, frame := range frames {
+		b.waitForLoadClients()
 		b.publish("output", frame, "", nil)
 	}
 }

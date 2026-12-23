@@ -1633,8 +1633,9 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 	}
 }
 
-// waitForLoadClients holds back the provider's next frame while a history load
-// runs and an attached client has yet to take what is queued for it.
+// waitForLoadClients holds back the next frame of a conversation being replayed
+// while a history load runs and an attached client has yet to take what is
+// queued for it. It runs on the reader of the provider's output, without b.mu.
 //
 // A load replays a whole conversation as fast as the agent can write, tens of
 // thousands of frames that can exceed the retained replay. A client that fell
