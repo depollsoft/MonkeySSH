@@ -1,10 +1,12 @@
+1.0, code name Baboon. The monkey didn't grow up.
+
 What's new in this beta
 
 - Share a screenshot, file, link or text into an agent's draft.
 - Edit a message you already sent to Claude Code or Codex.
 - Drag the strip of dots to find any message you sent.
 - Sync hosts and keys between your devices on one network (Pro).
-- Pick alerts per host, or mute a chatty one.
+- Pick alerts per host, or mute one.
 - Play SFTP videos full screen.
 
 What's fixed

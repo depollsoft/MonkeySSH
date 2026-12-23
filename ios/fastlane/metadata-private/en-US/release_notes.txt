@@ -1,3 +1,5 @@
+This is MonkeySSH 1.0, code name Baboon. The version number grew up. The monkey didn't.
+
 What's new in this beta
 
 - Share a screenshot, file, link or text from another app into an agent's draft. In the share sheet, tap Save on this device, then open MonkeySSH. Nothing goes out until you tap Send.

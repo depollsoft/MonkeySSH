@@ -1,3 +1,5 @@
+1.0, code name Baboon. The monkey didn't grow up.
+
 What's new
 
 - Share a screenshot, file, link or text into an agent's draft.
