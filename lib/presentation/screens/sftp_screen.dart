@@ -76,9 +76,6 @@ const _videoPreviewCacheDirectoryName = 'monkeyssh-sftp-video-preview';
 // a large video doesn't rebuild the modal on every chunk and starve the UI.
 const _videoPreviewProgressByteInterval = 512 * 1024;
 const _videoPreviewProgressInterval = Duration(milliseconds: 50);
-const _redactStoreScreenshotIdentities = bool.fromEnvironment(
-  'STORE_SCREENSHOT_REDACT_IDENTITIES',
-);
 
 enum _LocalFileExport { cancelled, saved, shared }
 
@@ -613,9 +610,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       _sftp = sftp;
       pendingSftp = null;
-      _hostLabel = _redactStoreScreenshotIdentities
-          ? 'local-demo'
-          : session.config.hostLabel ?? session.config.hostname;
+      _hostLabel = session.config.hostLabel ?? session.config.hostname;
       _fallbackDirectoryPath = normalizeSftpAbsolutePath(initialPath) ?? '/';
       _homeDirectoryPath ??= _fallbackDirectoryPath;
       _connectionStartDirectoryPath ??= _fallbackDirectoryPath;
@@ -1948,10 +1943,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           CheckedPopupMenuItem(
             checked: location == _currentPath,
             value: () => unawaited(_navigateTo(location)),
-            child: Text(
-              _displaySftpPath(location),
-              style: FluttyTheme.monoStyle,
-            ),
+            child: Text(location, style: FluttyTheme.monoStyle),
           ),
       ],
     ],
@@ -1959,9 +1951,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   Widget _buildBreadcrumbs() {
     final breadcrumbItems = buildSftpBreadcrumbItems(_currentPath);
-    final displayParts = buildSftpBreadcrumbItems(
-      _displaySftpPath(_currentPath),
-    ).map((item) => item.label).toList();
     final theme = Theme.of(context);
 
     return Container(
@@ -2014,12 +2003,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                         ),
                         padding: const EdgeInsets.symmetric(horizontal: 6),
                         child: Text(
-                          _displaySftpBreadcrumbPart(
-                            breadcrumbItems[i].label,
-                            displayParts: displayParts,
-                            index: i,
-                            isLast: i == breadcrumbItems.length - 1,
-                          ),
+                          breadcrumbItems[i].label,
                           style: FluttyTheme.monoStyle.copyWith(
                             fontWeight: i == breadcrumbItems.length - 1
                                 ? FontWeight.w600
@@ -2040,28 +2024,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         ],
       ),
     );
-  }
-
-  String _displaySftpPath(String remotePath) {
-    if (!_redactStoreScreenshotIdentities || remotePath == '/') {
-      return remotePath;
-    }
-    return '/release-workspace';
-  }
-
-  String _displaySftpBreadcrumbPart(
-    String realPart, {
-    required List<String> displayParts,
-    required int index,
-    required bool isLast,
-  }) {
-    if (!_redactStoreScreenshotIdentities) {
-      return realPart;
-    }
-    if (isLast && displayParts.isNotEmpty) {
-      return displayParts.last;
-    }
-    return '...';
   }
 
   Widget _buildFileList() {
@@ -2478,7 +2440,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final targetDirectory = _currentPath;
     final action = await showSftpAddActionSheet(
       context,
-      directoryPath: _displaySftpPath(targetDirectory),
+      directoryPath: targetDirectory,
     );
     if (!mounted ||
         action == null ||
@@ -2505,7 +2467,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final targetDirectory = _currentPath;
     final result = await showSftpCreateFileSheet(
       context,
-      directoryPath: _displaySftpPath(targetDirectory),
+      directoryPath: targetDirectory,
       existingEntries: _files,
       showHidden: _viewSettings.showHidden,
       onVerify: (fileName) => _verifyNewRemoteFileName(
@@ -3012,7 +2974,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       _showMessage('Reconnect before uploading this file.');
       return;
     }
-    final config = _redactStoreScreenshotIdentities ? null : session.config;
+    final config = session.config;
     final host = share.destination?.hostLabel ?? _hostLabel;
     final request = _directoryRequest;
     final reviewRoute = ModalRoute.of(source);
@@ -3027,12 +2989,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           children: [
             if (host != null)
               Text(host, style: Theme.of(context).textTheme.titleMedium),
-            if (config != null)
-              ShareEndpoint(
-                username: config.username,
-                hostname: config.hostname,
-                portNumber: config.port,
-              ),
+            ShareEndpoint(
+              username: config.username,
+              hostname: config.hostname,
+              portNumber: config.port,
+            ),
             const Divider(height: FluttyTheme.spacingLg),
             Text(
               displayPath,

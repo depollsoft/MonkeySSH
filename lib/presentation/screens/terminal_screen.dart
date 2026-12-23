@@ -23,6 +23,7 @@ import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 import '../../app/app_metadata.dart';
 import '../../app/routes.dart';
+import '../../app/store_capture.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
@@ -215,30 +216,6 @@ bool _isHomeTheOnlyRoute(GoRouter router) {
       delegate.currentConfiguration.isNotEmpty &&
       router.state.uri.path == '/';
 }
-
-const _redactStoreScreenshotIdentities = bool.fromEnvironment(
-  'STORE_SCREENSHOT_REDACT_IDENTITIES',
-);
-const _hideStoreScreenshotKeyboardToolbar = bool.fromEnvironment(
-  'STORE_SCREENSHOT_HIDE_KEYBOARD_TOOLBAR',
-);
-const _storeDemoImageB64 = String.fromEnvironment(
-  'STORE_SCREENSHOT_DEMO_IMAGE_B64',
-);
-const _storeDemoImageFallbackB64 =
-    'iVBORw0KGgoAAAANSUhEUgAAACAAAAAUCAIAAABj86gYAAABL0lEQVR42mMUCZjGQEvAwsLCTA8LHi9PprrRspFzUXygGLuAiqbfX5wAMRlhAdlhdbvxGoShWq+FGjjUsOB67WVkmzSbdalpweXKC5j26bYbUNMH2JINioFMLCzMMKuYcaE7a1qxiuOyANlAwhbcWNHEwMBwY0UTppTlZEs00y0nW5JmwZUl9XDNV5bUYypQj3wBV2A73QbZczA27jg4M6cSTeTCghqTlHY499m+lQwMDOqRL6ScwhkYGFhYsEQGTh9gmg63lYWF+dm+lRDT4TY927cSLXrwBdGJGWV40smjXctwiRNlwZEpxbiMllIykFIywGP3vW2LCVhwYEIBHtOJyQe3Ni3AacGenlzyHI4Grq2bq26diG7Bjo4sShyOCS6tmsXCwswYM+PM0K7RANQPWfSOBI5gAAAAAElFTkSuQmCC';
-final _storeDemoClipboardImageBytes = base64Decode(
-  _storeDemoImageB64.isNotEmpty
-      ? _storeDemoImageB64
-      : _storeDemoImageFallbackB64,
-);
-
-/// Armed by the store video harness before a `pasteDemoImage=1` navigation.
-///
-/// Completed when the demo clipboard image has been uploaded and its remote
-/// path inserted into the terminal, so the harness can wait instead of racing
-/// a fixed delay.
-Completer<void>? storeDemoImagePasteCompleter;
 
 /// Whether a completed MonkeyMux startup should return to a usable login shell.
 @visibleForTesting
@@ -733,10 +710,6 @@ class _PortForwardBrowserOption {
   final PortForwardBrowserTabGroup group;
 }
 
-class _StoreDemoAutoConfirmDialogState {
-  bool open = true;
-}
-
 enum _NativeAcpLaunchPhase { resolvingAdapter, startingSession }
 
 @immutable
@@ -843,7 +816,6 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.startPresetAgent = false,
     this.initiallyExpandTmuxWindows = false,
     this.initiallyShowKeyboard = false,
-    this.pasteDemoImage = false,
     super.key,
   });
 
@@ -916,9 +888,6 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// Whether the terminal should show the system keyboard after opening.
   final bool initiallyShowKeyboard;
-
-  /// Whether to paste the store-demo image after opening the terminal.
-  final bool pasteDemoImage;
 
   @override
   ConsumerState<TerminalScreen> createState() => _TerminalScreenState();
@@ -1061,7 +1030,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   final _pinchPreviewNotifier =
       ValueNotifier<({double scale, double fontSize})?>(null);
   bool _shouldFollowLiveOutput = true;
-  bool _didPasteDemoImage = false;
 
   /// Whether a preset launch is creating its git worktree, which can take
   /// from seconds to minutes; the terminal says so while it does.
@@ -2479,15 +2447,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
       },
     );
-    _showKeyboardToolbar =
-        !_hideStoreScreenshotKeyboardToolbar &&
-        ref.read(showKeyboardToolbarNotifierProvider);
+    _showKeyboardToolbar = ref.read(showKeyboardToolbarNotifierProvider);
     _showKeyboardToolbarSubscription = ref.listenManual<bool>(
       showKeyboardToolbarNotifierProvider,
       (previous, next) {
-        if (_hideStoreScreenshotKeyboardToolbar ||
-            !mounted ||
-            _showKeyboardToolbar == next) {
+        if (!mounted || _showKeyboardToolbar == next) {
           return;
         }
         setState(() {
@@ -5030,7 +4994,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _restoreTerminalFocus(
       forceShowSystemKeyboard: widget.initiallyShowKeyboard,
     );
-    _maybePasteStoreDemoImage();
   }
 
   void _clearInitialMonkeyMuxWindowWait() {
@@ -7209,11 +7172,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             builder: (context) => PopScope<bool>(
               canPop: false,
               child: MonkeyMuxRecoveryDialog(
-                hostLabel: _redactStoreScreenshotIdentities
-                    ? 'local-demo'
-                    : _host?.label ??
-                          session.config.hostLabel ??
-                          session.config.hostname,
+                hostLabel:
+                    _host?.label ??
+                    session.config.hostLabel ??
+                    session.config.hostname,
                 sessionName: sessionName,
                 offer: offer,
               ),
@@ -15807,12 +15769,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final isConnectedThroughJumpHost =
         connectionState == SshConnectionState.connected &&
         (_observedSession ?? activeSession)?.config.jumpHost != null;
+    final endpoint = switch (_host) {
+      final host? => displayHostEndpoint(
+        username: host.username,
+        hostname: host.hostname,
+        port: host.port,
+      ),
+      null => null,
+    };
     final connectionIdentity = formatTerminalConnectionIdentity(
-      username: _redactStoreScreenshotIdentities ? 'store' : _host?.username,
-      hostname: _redactStoreScreenshotIdentities
-          ? 'local-demo'
-          : _host?.hostname,
-      port: _redactStoreScreenshotIdentities ? null : _host?.port,
+      username: endpoint?.username,
+      hostname: endpoint?.hostname,
+      port: endpoint?.port,
       connectionId: _connectionId,
     );
     String titleSubtitle() => formatTerminalTitleSubtitle(
@@ -16800,13 +16768,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           .logKeyboardToolbarToggled(enabled: nextValue),
     );
     setState(() => _showKeyboardToolbar = nextValue);
-    if (!_hideStoreScreenshotKeyboardToolbar) {
-      unawaited(
-        ref
-            .read(showKeyboardToolbarNotifierProvider.notifier)
-            .setVisible(visible: nextValue),
-      );
-    }
+    unawaited(
+      ref
+          .read(showKeyboardToolbarNotifierProvider.notifier)
+          .setVisible(visible: nextValue),
+    );
     if (shouldRestoreSystemKeyboard) {
       if (_activeNativeAcpSessionKey != null) {
         _nativeComposerFocusController.showKeyboard();
@@ -18576,11 +18542,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       MaterialPageRoute<void>(
         builder: (context) => AgentManagementScreen(
           session: session,
-          hostLabel: _redactStoreScreenshotIdentities
-              ? 'local-demo'
-              : _host?.label ??
-                    session.config.hostLabel ??
-                    session.config.hostname,
+          hostLabel:
+              _host?.label ??
+              session.config.hostLabel ??
+              session.config.hostname,
           onRuntimesRefreshed: (runtimes) =>
               _syncAgentUpdateStatus(session, runtimes),
           onProvidersRefreshed: () {

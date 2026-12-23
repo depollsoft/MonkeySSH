@@ -89,7 +89,7 @@ extension _SftpDocuments on _SftpScreenState {
       return _DocumentWorkspace(
         folder: _SiblingList(
           key: ValueKey(path),
-          directory: _displaySftpPath(path),
+          directory: path,
           // The pane has its own filter. Keep the browser's sort and
           // hidden-file settings without pre-filtering its search results.
           files: _filesForFilter(''),

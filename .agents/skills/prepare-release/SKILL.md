@@ -138,9 +138,10 @@ Skip if `--skip-copy` or `--media-only`.
 
 Update only when needed:
 
-- iOS: `ios/fastlane/metadata-*/en-US/{name,subtitle,description,keywords,release_notes,privacy_url,support_url}.txt`
+- iOS: `ios/fastlane/metadata-*/en-US/{name,subtitle,promotional_text,description,keywords,release_notes,privacy_url,support_url}.txt`
 - Android: `android/fastlane/metadata-*/android/en-US/{title,short_description,full_description}.txt` and `changelogs/default.txt`
-- Keep production and private/beta aligned; preserve distinct names (`MonkeySSH` vs `MonkeySSH β`) and beta wording
+- Keep production and private/beta aligned; preserve distinct names (`MonkeySSH: AI Agent Terminal` vs `MonkeySSH β`) and beta wording
+- Keep the voice fun and just a little edgy: a joke, then the plain benefit. See `docs/store-assets-prompt.md`
 - Release notes should be concrete and user-facing, not a raw commit dump
 - Do **not** hand-edit generated Play `icon.png` (CI regenerates from `assets/icons/`)
 
@@ -172,11 +173,9 @@ xcrun simctl list devices available | head
 adb devices
 ```
 
-The shared preflight requires Copilot CLI, Claude Code, Codex, OpenCode,
-Antigravity, and Pi on PATH. Hermes and OpenClaw are optional;
-omit their panes when absent, without placeholders. Configure any
-required logins and, if installed, the OpenClaw gateway on the capture host beforehand.
-Missing tools or exited panes are errors, never reasons to create placeholders.
+The preflight requires `claude`, `codex`, `copilot` and `opencode` on PATH. Sign in
+to each on the capture host beforehand. Missing tools are errors, never reasons to
+create placeholders.
 
 `--check-environment` for `ios` or `both` also checks the iPhone Duo setup.
 With `hingectl` installed it only boots the iPhone Duo simulator, and the
@@ -201,9 +200,8 @@ python3 scripts/generate_store_demo_videos.py "$platform"
 Quality bar (fail the run if violated — see `docs/store-assets-prompt.md`):
 
 - Real app + live temporary SSH/MonkeyMux workspace
-- Copilot scenes show an image inline (no streamer mode / placeholder session renames)
-- MonkeyMux selector shows current agent family: Copilot CLI, Claude Code, Codex, OpenCode, Antigravity, Pi, plus Hermes and OpenClaw when installed
-- No port-forward/subscription/checkout as primary scenes unless product direction changed
+- Headlines, details and notes match what the app does today; copy lives in `store/scenes.json`
+- Notes point at the right widget and cover nothing that matters. Open every page; the validators cannot see this
 - No secrets, local private paths, API keys, crash dialogs, empty shells
 - iPhone Duo shots come from the real hinge poses (no resized windows or injected folds)
 

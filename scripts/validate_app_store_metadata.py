@@ -14,6 +14,7 @@ TEXT_LIMITS = {
     'name.txt': 30,
     'subtitle.txt': 30,
     'keywords.txt': 100,
+    'promotional_text.txt': 170,
     'description.txt': 4000,
     'release_notes.txt': 4000,
 }

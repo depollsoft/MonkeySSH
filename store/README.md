@@ -1,5 +1,8 @@
 # Store media
 
+`scenes.json` holds the copy and look of every store screenshot page and video
+caption. See [docs/store-assets-prompt.md](../docs/store-assets-prompt.md).
+
 Regenerated store screenshots, App Preview videos, and demo videos are **not
 tracked in git**.
 

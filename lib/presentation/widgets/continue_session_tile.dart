@@ -25,25 +25,22 @@ class ContinueSessionTile extends ConsumerWidget {
       return const SizedBox.shrink();
     }
     final chat = row.target.chat;
-    const redact = bool.fromEnvironment('STORE_SCREENSHOT_REDACT_IDENTITIES');
     final label = row.choose
         ? 'Open connections'
         : chat == null
         ? 'Terminal'
-        : redact
-        ? 'Agent chat'
         : '${acpAppDefinedProviderLabel(chat.providerId) ?? 'Agent'} chat';
     final title = row.choose
         ? 'Choose a connection'
         : 'Continue where you left off';
-    final number = row.choose || redact ? null : row.number;
+    final number = row.choose ? null : row.number;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final muted = legibleColor(
       colors.onSurfaceVariant,
       background: theme.scaffoldBackgroundColor,
     );
-    final host = redact ? 'Saved host' : row.hostLabel;
+    final host = row.hostLabel;
     void activate() {
       if (ModalRoute.isCurrentOf(context) == false ||
           ref.read(continueSessionProvider) != row) {

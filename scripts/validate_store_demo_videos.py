@@ -15,20 +15,14 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from store_media import ROOT, _ocr_texts, display_path, float_or_none, require_agent_family
+from store_media import (
+    ROOT, SCENES, SIGN_OFF, VIDEO_SCENES, _ocr_texts, compact, display_path, float_or_none,
+    reject_private_content,
+)
 
 SAMPLES_PER_SECOND = 2
 MAX_OCR_WORKERS = 4
 MIN_FRAMES_FOR_PARALLEL_OCR = 8
-BAD_VIDEO_OCR_PATTERNS = {
-    'placeholder agent pane': re.compile(r'agent session ready|CLI \(demo\)', re.IGNORECASE),
-    'Android system error dialog': re.compile(
-        r"Pixel Launcher|isn[’']t responding|not responding|Close app",
-        re.IGNORECASE,
-    ),
-    'private local path': re.compile(r'/Users/depoll|/private/var/folders', re.IGNORECASE),
-    'visible API key': re.compile(r'ANTHROPIC_API_KEY|sk-ant-', re.IGNORECASE),
-}
 
 
 @dataclass(frozen=True)
@@ -39,14 +33,17 @@ class VideoTarget:
     size: tuple[int, int]
     live_crop: str
     slot: str
-    requires_audio: bool = False
-    animated_bg: bool = True
+    # App Store Connect takes previews of 15 to 30 seconds. The others end on the
+    # app's name.
+    max_duration: float = 33
+    signs_off: bool = True
 
 
-# Crop expressions isolating the live app region for motion/progression checks.
+# Parts of the picture that show the app; see Format in
+# scripts/render_store_screenshots.swift.
 _APP_PREVIEW_CROP = 'crop=iw*0.62:ih*0.40:iw*0.19:ih*0.30'
-_PORTRAIT_ADS_CROP = 'crop=iw*0.58:ih*0.46:iw*0.21:ih*0.31'
-_LANDSCAPE_CROP = 'crop=iw*0.20:ih*0.62:iw*0.066:ih*0.19'
+_PORTRAIT_ADS_CROP = 'crop=iw*0.50:ih*0.46:iw*0.25:ih*0.38'
+_LANDSCAPE_CROP = 'crop=iw*0.24:ih*0.60:iw*0.67:ih*0.30'
 
 TARGETS = [
     VideoTarget(
@@ -56,8 +53,8 @@ TARGETS = [
         size=(886, 1920),
         live_crop=_APP_PREVIEW_CROP,
         slot='App Store iPhone 6.9" app preview',
-        requires_audio=True,
-        animated_bg=False,
+        max_duration=30,
+        signs_off=False,
     ),
     VideoTarget(
         name='ipad_app_preview',
@@ -66,8 +63,8 @@ TARGETS = [
         size=(1200, 1600),
         live_crop=_APP_PREVIEW_CROP,
         slot='App Store iPad 13" app preview',
-        requires_audio=True,
-        animated_bg=False,
+        max_duration=30,
+        signs_off=False,
     ),
     VideoTarget(
         name='google_play_promo',
@@ -122,13 +119,13 @@ def main() -> None:
             path=path,
             expected_size=target.size,
             min_duration=args.min_duration,
-            max_duration=args.max_duration,
+            max_duration=target.max_duration,
             info=infos[path],
         )
-        if target.requires_audio and not infos[path].has_audio:
+        if not infos[path].has_audio:
             raise ValueError(
                 f'{display_path(path)} ({target.slot}) has no audio track; '
-                'App Store app previews require an audio track',
+                'App Store Connect refuses previews without one',
             )
         _validate_dynamics(ffmpeg, path, target=target, info=infos[path])
     _validate_sampled_ocr_content(ffmpeg, infos)
@@ -150,12 +147,6 @@ def _parse_args() -> argparse.Namespace:
         type=float,
         default=15,
         help='Minimum acceptable duration in seconds.',
-    )
-    parser.add_argument(
-        '--max-duration',
-        type=float,
-        default=30,
-        help='Maximum acceptable duration in seconds.',
     )
     return parser.parse_args()
 
@@ -201,8 +192,7 @@ def _validate_dynamics(
             ffmpeg, '-hide_banner', '-nostats', '-hwaccel', 'none', '-i', str(path),
             '-filter_complex',
             '[0:v:0]split[full][live];'
-            '[full]blackdetect@full=d=0.4:pic_th=0.98,'
-            'freezedetect@full=n=0.003:d=2.0[full_out];'
+            '[full]blackdetect@full=d=0.4:pic_th=0.98[full_out];'
             f'[live]{target.live_crop},freezedetect@live=n=0.003:d=1.0,'
             "select='gt(scene,0.10)',"
             'metadata@scenes=print:key=lavfi.scene_score,nullsink',
@@ -223,12 +213,6 @@ def _validate_dynamics(
         raise ValueError(
             f'{display_path(path)} contains {black_total:.1f}s of near-black '
             'frames; the screen capture likely failed — regenerate the demo video',
-        )
-    # Native previews hold still during scene reads; branded backdrops animate.
-    if target.animated_bg and 'freeze_start' in full:
-        raise ValueError(
-            f'{display_path(path)} contains a frozen/static segment of 2s or '
-            'more; the promotional animation is missing — regenerate the demo video',
         )
     frozen = sum(
         float(value)
@@ -252,7 +236,9 @@ def _validate_dynamics(
         'metadata@scenes ' in line and 'lavfi.scene_score=' in line
         for line in result.stderr.splitlines()
     )
-    if scene_changes < 4:
+    # Dark screens look alike to this filter, but the light page of the dev server
+    # always comes and goes.
+    if scene_changes < 2:
         raise ValueError(
             f'{display_path(path)} live app region only changes '
             f'{scene_changes} time(s); the device capture likely stalled on '
@@ -334,22 +320,46 @@ def _validate_sampled_ocr_content(ffmpeg: str, infos: dict[Path, VideoInfo]) -> 
             frames_by_video[video_path] = frames
 
         texts = _ocr_unique_frames(frame_paths)
-        for frame_path, text in texts.items():
-            for label, pattern in BAD_VIDEO_OCR_PATTERNS.items():
-                if pattern.search(text):
-                    raise ValueError(
-                        f'{frame_path.name} appears to contain {label}; '
-                        'regenerate store-quality demo videos before syncing assets',
-                    )
         for video_path, frames in frames_by_video.items():
-            require_agent_family(
-                ' '.join(texts[frame] for frame in frames), str(video_path),
+            for frame in frames:
+                reject_private_content(frame.name, texts[frame])
+            signs_off = any(
+                video_path == ROOT / target.rel_path and target.signs_off for target in TARGETS
+            )
+            _require_headlines(
+                video_path, [texts[frame] for frame in frames],
+                [SCENES[scene] for scene in VIDEO_SCENES] + [SIGN_OFF] * signs_off,
             )
 
 
+def _require_headlines(path: Path, frames: list[str], pages: list[dict]) -> None:
+    """Checks that the copy of every page shows, in order and never with another."""
+    found = [compact(text) for text in frames]
+    headlines = {
+        page.get('name', page.get('scene')): [compact(line) for line in page['headline'].splitlines()]
+        for page in pages
+    }
+    position = 0
+    for name, lines in headlines.items():
+        position = next(
+            (index for index in range(position, len(found))
+             if all(line in found[index] for line in lines)),
+            -1,
+        )
+        if position < 0:
+            raise ValueError(f'{display_path(path)} never shows the {name} headline')
+    for text in found:
+        # The app itself can show its name, which is all the sign-off says.
+        mixed = [
+            name for name, lines in headlines.items()
+            if len(lines) > 1 and all(line in text for line in lines)
+        ]
+        if len(mixed) > 1:
+            raise ValueError(f'{display_path(path)} shows the headlines of {" and ".join(mixed)} at once')
+
+
 def _sample_count(duration: float) -> int:
-    # The navigator scrolls during a short beat. Sparse percentage samples can
-    # miss either end of its agent list, so inspect frames every half second.
+    # Often enough to see a headline while it is fully there.
     return max(1, int(duration * SAMPLES_PER_SECOND))
 
 
