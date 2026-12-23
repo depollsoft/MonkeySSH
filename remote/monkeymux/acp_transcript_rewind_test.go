@@ -326,6 +326,31 @@ func TestAcpTranscriptRewindSplitsARecurringReplyAtAnEchoedPrompt(t *testing.T) 
 	}
 }
 
+// A load that fails brings nothing back, also not a removed subagent whose
+// announcement it had replayed.
+func TestAcpTranscriptFailedLoadLeavesRemovedSubagentsGone(t *testing.T) {
+	bridge := newTestAcpBridge()
+	publishTranscriptTest(t, bridge, rewindTestMessage("user_message", "u1", "first"))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "kept", "")))
+	publishTranscriptTest(t, bridge, rewindTestMessage("user_message", "u2", "second"))
+	publishTranscriptTest(t, bridge, rewindTestCursor("c2", `{"type":"user_message","messageId":"u2","position":"before"}`))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "gone", `{"state":"running"}`)))
+	publishTranscriptTest(t, bridge, rewindTestRewound("c2"))
+
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"root"}}`)
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "kept", "")))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "gone", "")))
+	publishTranscriptTest(t, bridge, string(subagentUpdate("gone", "below", "")))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"no"}}`)
+
+	publishTranscriptTest(t, bridge, string(subagentUpdate("root", "gone", `{"state":"running"}`)))
+	publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("gone", "agent_message_chunk", "m1", "late"))
+	publishTranscriptTest(t, bridge, transcriptTestSessionUpdate("below", "agent_message_chunk", "m2", "late"))
+	if got, want := rewindTestChildren(bridge), "kept root:user_message"; got != want {
+		t.Fatalf("after the failed load = %s, want %s", got, want)
+	}
+}
+
 // A load replays a subagent's announcement later than it first arrived, so
 // the subagent takes its place in the history the load brought.
 func TestAcpTranscriptRewindPlacesSubagentsWhereALoadPutThem(t *testing.T) {

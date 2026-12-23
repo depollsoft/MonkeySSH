@@ -2352,6 +2352,12 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		}
 		// The agent's own history still has it.
 		delete(b.rewoundChildren, child.Update.Child)
+		if load := b.transcript.loads[child.discoveredInLoad]; load != nil {
+			if load.returned == nil {
+				load.returned = make(map[string]bool)
+			}
+			load.returned[child.Update.Child] = true
+		}
 	}
 	root := child.Parent
 	if index, ok := b.childIndex[child.Parent]; ok {

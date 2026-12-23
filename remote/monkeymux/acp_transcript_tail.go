@@ -101,6 +101,9 @@ type acpTranscriptLoad struct {
 	// newSession is a session/new, which starts an empty conversation.
 	newSession    bool
 	sawTranscript bool
+	// returned holds the children a rewind had removed that this load lists.
+	// They go again if it fails.
+	returned map[string]bool
 }
 
 func (t *acpTranscriptState) internSession(sessionID string) string {
@@ -256,6 +259,9 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 		// A failed load's partial replay is not the conversation.
 		b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
 			return entry.load == load
+		})
+		b.forgetChildrenLocked(func(child *acpChildAssociation) bool {
+			return load.returned[child.Update.Child]
 		})
 		return
 	}
