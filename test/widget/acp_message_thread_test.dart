@@ -3400,32 +3400,33 @@ void main() {
     final controller = ScrollController();
     addTearDown(controller.dispose);
     // Three prompts from [first] on: each step drops the oldest and adds one.
-    Future<void> pumpFrom(int first) => tester.pumpWidget(
-      wrap(
-        SizedBox(
-          width: 320,
-          height: 240,
-          child: AcpMessageThread(
-            controller: controller,
-            entries: [
-              for (var n = first; n < first + 3; n += 1) ...[
-                AcpUserPromptEntry(
-                  id: 'prompt-$n',
-                  parts: [AcpTextPart('prompt number $n')],
-                ),
-                AcpAssistantMessageEntry(
-                  id: 'answer-$n',
-                  markdown: List.generate(
-                    20,
-                    (line) => 'answer $n line $line',
-                  ).join('\n\n'),
-                ),
-              ],
-            ],
+    Future<void> pumpFrom(int first, {String text = 'prompt number'}) =>
+        tester.pumpWidget(
+          wrap(
+            SizedBox(
+              width: 320,
+              height: 240,
+              child: AcpMessageThread(
+                controller: controller,
+                entries: [
+                  for (var n = first; n < first + 3; n += 1) ...[
+                    AcpUserPromptEntry(
+                      id: 'prompt-$n',
+                      parts: [AcpTextPart('$text $n')],
+                    ),
+                    AcpAssistantMessageEntry(
+                      id: 'answer-$n',
+                      markdown: List.generate(
+                        20,
+                        (line) => 'answer $n line $line',
+                      ).join('\n\n'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
-        ),
-      ),
-    );
+        );
     final rail = find.semantics.byLabel('Your messages');
     await pumpFrom(1);
     await tester.pump();
@@ -3438,6 +3439,10 @@ void main() {
     await pumpFrom(2);
     await tester.pumpAndSettle();
     expect(rail, isSemantics(value: 'Message 1 of 3: prompt number 2'));
+
+    // A message can change in place.
+    await pumpFrom(2, text: 'reworded prompt');
+    expect(rail, isSemantics(value: 'Message 1 of 3: reworded prompt 2'));
 
     // At the start of the chat, the first dot names the next message as soon as
     // its own is gone.

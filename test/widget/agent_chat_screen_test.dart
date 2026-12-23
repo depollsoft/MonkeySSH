@@ -1164,6 +1164,18 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Finding 20'), findsOneWidget);
     expect(position.extentAfter, lessThan(1));
+
+    // A tap that cuts a fling short follows too.
+    final thread = find.byType(AcpMessageThread);
+    await tester.fling(thread, const Offset(0, 300), 4000);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(position.isScrollingNotifier.value, isTrue);
+    expect(position.extentAfter, greaterThan(300));
+    await tester.tapAt(latestLine(tester));
+    await tester.pumpAndSettle();
+    expect(position.extentAfter, lessThan(1));
+    expect(tester.widget<AcpMessageThread>(thread).followTail, isTrue);
     await tester.pump(const Duration(seconds: 4));
   });
 

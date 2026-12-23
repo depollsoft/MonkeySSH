@@ -1901,6 +1901,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       };
 
   void _selectPromptStop(int stop) {
+    if (!_controller.hasClients) return;
+    // Ends a fling as the reader's own scroll. Left running, it would end with
+    // the jump and pass for the reader stopping short of the latest.
+    final position = _controller.position;
+    if (position.isScrollingNotifier.value) position.jumpTo(position.pixels);
     if (stop >= _promptStops.length) {
       _scrollToLatest();
       return;
@@ -1922,9 +1927,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     setState(() => _heldPromptStop = null);
     widget.onJumpToLatest?.call();
     _setTargetAtViewportTop(false);
+    final destination = _controller.position.maxScrollExtent;
+    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
+      _controller.jumpTo(destination);
+      return;
+    }
     unawaited(
       _controller.animateTo(
-        _controller.position.maxScrollExtent,
+        destination,
         duration: const Duration(milliseconds: 200),
         curve: Curves.easeOutCubic,
       ),
@@ -3217,6 +3227,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final semanticChildCount = earlierSemanticCount + _forwardChildren.length;
     final direction = Directionality.of(context);
     final railVisible = _promptNavigationVisible || widget.awayFromLatest;
+    final currentStop = _currentPromptStop();
+    String? stopLabel(int stop) =>
+        stop < 0 || stop >= _promptStops.length ? null : _promptStopLabel(stop);
     Widget promptRail({
       bool dragOnly = false,
       double? dotInset,
@@ -3224,8 +3237,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }) => _promptRailMemo(
       (
         railVisible,
-        _currentPromptStop(),
+        currentStop,
         _promptStops.length,
+        // What a screen reader is told, which a message still arriving changes.
+        stopLabel(currentStop - 1),
+        stopLabel(currentStop),
+        stopLabel(currentStop + 1),
         // Trimmed history can put other messages at the same stops.
         widget.entries[_promptStops.first].id,
         widget.entries[_promptStops.last].id,
@@ -3236,7 +3253,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       () => AcpPromptRail(
         visible: railVisible,
         count: _promptStops.length,
-        current: _currentPromptStop(),
+        current: currentStop,
         labelAt: _promptStopLabel,
         onSelected: _selectPromptStop,
         onActiveChanged: _handlePromptRailActive,
@@ -3448,12 +3465,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                             child: railInMargin
                                 ? promptRail(
                                     dragOnly: true,
-                                    dotInset: math.min(
-                                      _marginPromptRailWidth / 2,
-                                      (gutter +
-                                              kAcpMessageThreadPadding.right) /
-                                          2,
-                                    ),
+                                    // Midway between the text and the edge or
+                                    // the scrollbar.
+                                    dotInset:
+                                        ((gutter +
+                                                    kAcpMessageThreadPadding
+                                                        .right -
+                                                    _promptRailMargin(
+                                                      context,
+                                                    )) /
+                                                2)
+                                            .clamp(
+                                              4,
+                                              _marginPromptRailWidth / 2,
+                                            ),
                                   )
                                 : promptRail(),
                           ),
