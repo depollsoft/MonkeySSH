@@ -2446,6 +2446,81 @@ void main() {
       await manager.dispose();
     });
 
+    test('a finished prompt is idle even while its last updates are applied', () async {
+      // Enough updates that the session applies them over several turns of the
+      // event loop, and the turn ends in between.
+      const messages = 60;
+      String line(Map<String, Object?> update) =>
+          '${jsonEncode(<String, Object?>{
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {'sessionId': 'v2-sess-1', 'update': update},
+          })}\n';
+      // One read from the network can hold all of them.
+      final burst = [
+        line({'sessionUpdate': 'state_update', 'state': 'running'}),
+        for (var index = 0; index < messages; index++)
+          line({
+            'sessionUpdate': 'agent_message',
+            'messageId': 'msg-$index',
+            'content': [
+              {'type': 'text', 'text': 'Step $index'},
+            ],
+          }),
+        line({
+          'sessionUpdate': 'state_update',
+          'state': 'idle',
+          'stopReason': 'end_turn',
+        }),
+      ].join();
+      final connector = _FakeConnector(
+        serverFactory: (bridgeId, providerId) => _ScriptedAcpServer(
+          onRequest: (server, id, method, params) {
+            switch (method) {
+              case 'initialize':
+                return {
+                  'protocolVersion': 2,
+                  'info': {'name': 'v2-agent', 'version': '2.0.0'},
+                  'capabilities': {'session': <String, Object?>{}},
+                };
+              case 'session/new':
+                return {'sessionId': 'v2-sess-1'};
+              case 'session/prompt':
+                Timer.run(
+                  () => server._incomingToClient.add(utf8.encode(burst)),
+                );
+                return {'messageId': 'user-msg-1'};
+              default:
+                return <String, Object?>{};
+            }
+          },
+        ),
+      );
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _InMemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+      final launched = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/workspace',
+      );
+      final key = (launched as AcpSessionLaunchStarted).key;
+
+      await manager.prompt(key, const [AcpTextContent('Run tests')]);
+
+      final settled = manager.state.byKeyValue(key.value)!;
+      expect(settled.promptStatus, AcpPromptStatus.idle);
+      expect(
+        settled.timeline.entries.whereType<AcpMessageEntry>().where(
+          (entry) => entry.messageId?.startsWith('msg-') ?? false,
+        ),
+        hasLength(messages),
+      );
+    });
+
     test('Review fixes — UUID idempotency keys, sanitized retry diagnostics, and preserved permissionPolicy on start/resume/reconnect', () async {
       final diagnostics = _CapturingDiagnostics();
       late _ScriptedAcpServer activeServer;
