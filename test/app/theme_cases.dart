@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -24,6 +25,23 @@ void registerThemeTests() {
     });
 
     group('FluttyTheme', () {
+      test('themes follow the platform even when already built', () {
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+          debugDefaultTargetPlatformOverride = platform;
+          expect(FluttyTheme.light.platform, platform);
+          expect(FluttyTheme.dark.platform, platform);
+          expect(
+            FluttyTheme.fromTerminalTheme(
+              TerminalThemes.all.first,
+              brightness: Brightness.dark,
+            ).platform,
+            platform,
+          );
+          expect(FluttyTheme.light, same(FluttyTheme.light));
+        }
+      });
+
       for (final allowRuntimeFetching in [false, true]) {
         testWidgets(
           'uses bundled fonts with runtime fetching $allowRuntimeFetching',
