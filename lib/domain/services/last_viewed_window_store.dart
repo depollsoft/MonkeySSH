@@ -114,6 +114,7 @@ class LastViewedWindowStore {
   final SettingsService _settings;
   final _writes = SerialTaskQueue();
   final _saved = <String, String>{};
+  final _standIns = <String, String>{};
 
   static const _prefix = SettingKeys.lastViewedWindowPrefix;
 
@@ -148,12 +149,32 @@ class LastViewedWindowStore {
   }
 
   /// Remembers [window] for [workspace], unless it already is.
-  void save(int hostId, String workspace, LastViewedWindow window) {
+  ///
+  /// A [standIn] opened by itself because the remembered window could not be.
+  /// It is not remembered, on this connection or a later one, until the user
+  /// has chosen a different window in between.
+  void save(
+    int hostId,
+    String workspace,
+    LastViewedWindow window, {
+    bool standIn = false,
+  }) {
     final key = '$_prefix${jsonEncode([hostId, workspace])}';
     final value = jsonEncode(window._toJson());
+    if (standIn) _standIns[key] = value;
+    if (_standIns[key] == value) return;
+    _standIns.remove(key);
     if (_saved[key] == value) return;
     _saved[key] = value;
-    _writes.run(() => _settings.setString(key, value)).ignore();
+    _writes
+        .run(
+          () => _settings.setString(key, value),
+          onError: (_, _) {
+            // Let the next save of this window try again.
+            if (_saved[key] == value) _saved.remove(key);
+          },
+        )
+        .ignore();
   }
 }
 

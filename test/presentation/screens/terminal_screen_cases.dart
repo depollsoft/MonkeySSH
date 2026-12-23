@@ -17828,10 +17828,30 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             );
             windows = [idleShell, chat(), otherChat(isActive: false)];
-            await open(tester);
-            await _settle(tester);
+            await openPage(tester);
             expect(manager.reconnects.single.acpSessionId, 'conversation');
             expect(session.activeNativeAcpSessionKey, key);
+
+            // Nobody chose the active chat, so the last one keeps its place.
+            manager.remoteBridges = [
+              ...manager.remoteBridges,
+              MonkeyMuxAcpBridgeMetadata(
+                id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                providerId: AcpBuiltinProviderIds.pi,
+                sessionId: 'other',
+                provider: 'Pi',
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.running,
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 1,
+              ),
+            ];
+            await reconnect(tester);
+            expect(manager.reconnects.first.acpSessionId, 'other');
           });
 
           testWidgets('a failed open does not forget the chat', (tester) async {

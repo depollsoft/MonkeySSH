@@ -6,6 +6,18 @@ import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/last_viewed_window_store.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
+class _FlakySettings extends SettingsService {
+  _FlakySettings(super.db);
+
+  int failures = 0;
+
+  @override
+  Future<void> setString(String key, String value) {
+    if (failures-- > 0) throw StateError('disk full');
+    return super.setString(key, value);
+  }
+}
+
 void main() {
   const bridge = '3123456789abcdef0123456789abcdef';
   const restartedBridge = '0123456789abcdef0123456789abcdef';
@@ -80,6 +92,28 @@ void main() {
       await settings.setString('$prefix[1,', '{"window":"@1"}');
       await settings.setString('$prefix[1,"ok"]', '{"window":"@1"}');
       expect((await LastViewedWindowStore(settings).load(1)).keys, {'ok'});
+    });
+
+    test('a failed write is tried again', () async {
+      final flaky = _FlakySettings(db)..failures = 1;
+      final store = LastViewedWindowStore(flaky)..save(1, 'work', chat);
+      expect(await store.load(1), isEmpty);
+      store.save(1, 'work', chat);
+      expect((await store.load(1))['work'], isA<LastViewedChat>());
+    });
+
+    test('a stand-in is remembered only once it is chosen again', () async {
+      const terminal = LastViewedTerminal('@1');
+      final store = LastViewedWindowStore(settings)
+        ..save(1, 'work', terminal)
+        ..save(1, 'work', chat, standIn: true)
+        // The same chat after leaving the screen or losing the connection.
+        ..save(1, 'work', chat);
+      expect((await store.load(1))['work'], isA<LastViewedTerminal>());
+      store
+        ..save(1, 'work', terminal)
+        ..save(1, 'work', chat);
+      expect((await store.load(1))['work'], isA<LastViewedChat>());
     });
 
     test('an unreadable database never blocks a connection', () async {

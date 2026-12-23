@@ -1128,6 +1128,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   _pendingRestoreReport;
   Timer? _initialMonkeyMuxWindowWait;
   _DefaultMuxWindow? _defaultMuxWindow;
+
+  /// Navigation generation of a window opened in place of the one shown last,
+  /// which could not be. Any choice the user makes moves past it.
+  int? _standInNavigationGeneration;
   _PendingMonkeyMuxServerReplacement? _pendingMonkeyMuxServerReplacement;
   MonkeyMuxForcedReloadRequest? _forcedMonkeyMuxReloadRequest;
   Future<void>? _monkeyMuxServerReplacementRecovery;
@@ -10563,6 +10567,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               (!window.isActive || window.nativeAcpSessionId != sessionId) &&
               _activeNativeAcpSessionKey == null &&
               !session.hasExplicitTerminalSelection) {
+            _standInNavigationGeneration = _nativeAcpNavigationGeneration;
             _defaultMuxWindow = _DefaultMuxWindow(
               _nativeAcpNavigationGeneration,
             );
