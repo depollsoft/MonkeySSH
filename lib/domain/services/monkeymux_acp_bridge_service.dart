@@ -2914,7 +2914,9 @@ final class MonkeyMuxAcpTransport
   Future<void> _pumpWireInput() async {
     try {
       while (!_closed && !_terminalFailure) {
-        final turn = Stopwatch()..start();
+        // Timed on the clock its pauses run on, so that a test in fake time
+        // never pauses because the machine was slow.
+        final turn = clock.stopwatch()..start();
         final timeBudget = backgroundIngest
             ? _backgroundWireInputTimeBudget
             : _wireInputTimeBudget;
@@ -3238,7 +3240,7 @@ final class MonkeyMuxAcpTransport
     load.pumping = true;
     try {
       while (load.items.isNotEmpty && !_closed && !_terminalFailure) {
-        final turn = Stopwatch()..start();
+        final turn = clock.stopwatch()..start();
         final timeBudget = backgroundIngest
             ? _backgroundWireInputTimeBudget
             : _wireInputTimeBudget;
