@@ -17,8 +17,12 @@ func newLoadBackpressureClient(t *testing.T, bridge *acpBridge) (*acpBridgeClien
 		_ = serverConn.Close()
 		_ = clientConn.Close()
 	})
+	id, err := newAcpBridgeID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := &acpBridgeClient{
-		id:        "loading-client",
+		id:        id,
 		conn:      serverConn,
 		send:      make(chan acpWireMessage, acpClientLiveQueueCapacity),
 		done:      make(chan struct{}),
@@ -143,6 +147,41 @@ func TestAcpHistoryLoadGoesOnWithoutAStalledClient(t *testing.T) {
 				t.Fatalf("published %d frames, want %d", got, count)
 			}
 		})
+	}
+}
+
+// Several stalled clients hold the agent no longer than one does.
+func TestAcpHistoryLoadExpiresStalledClientsTogether(t *testing.T) {
+	t.Parallel()
+	const stall = time.Second
+	bridge := newTestAcpBridge()
+	bridge.clientWriteTimeout = time.Minute
+	bridge.loadClientStall = stall
+	var clients []*acpBridgeClient
+	for range 4 {
+		client, _ := newLoadBackpressureClient(t, bridge)
+		clients = append(clients, client)
+	}
+	update := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}`)
+	for _, client := range clients {
+		for len(client.send) < acpLoadQueueHighWater {
+			if !bridge.publish("output", update, "", nil) {
+				t.Fatal("publish failed")
+			}
+		}
+	}
+
+	started := time.Now()
+	bridge.waitForLoadClients(update)
+	if waited := time.Since(started); waited >= 3*stall {
+		t.Fatalf("four stalled clients held the agent for %v, want about %v", waited, stall)
+	}
+	for _, client := range clients {
+		select {
+		case <-client.done:
+		default:
+			t.Fatal("a stalled client is still attached")
+		}
 	}
 }
 

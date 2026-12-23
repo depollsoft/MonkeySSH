@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -268,7 +269,9 @@ type acpBridgeClient struct {
 	done     chan struct{}
 	doneOnce sync.Once
 	// room is signalled when a frame leaves send; see waitForLoadClients.
-	room chan struct{}
+	// lastTaken is when that last happened, in Unix nanoseconds.
+	room      chan struct{}
+	lastTaken atomic.Int64
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
@@ -319,6 +322,7 @@ func (c *acpBridgeClient) cancel() {
 }
 
 func (c *acpBridgeClient) noteRoom() {
+	c.lastTaken.Store(time.Now().UnixNano())
 	select {
 	case c.room <- struct{}{}:
 	default:
@@ -1656,6 +1660,7 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	if stall <= 0 {
 		stall = acpLoadClientStall
 	}
+	started := time.Now()
 	checked := false
 	for {
 		var behind *acpBridgeClient
@@ -1681,7 +1686,13 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 			}
 			checked = true
 		}
-		timer := time.NewTimer(stall)
+		// Every client's time runs from the start of this wait, so that
+		// several stalled ones hold the agent no longer than one.
+		since := started
+		if taken := time.Unix(0, behind.lastTaken.Load()); taken.After(since) {
+			since = taken
+		}
+		timer := time.NewTimer(time.Until(since.Add(stall)))
 		select {
 		case <-behind.room:
 		case <-behind.done:
