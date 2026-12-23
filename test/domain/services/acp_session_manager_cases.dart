@@ -12077,6 +12077,65 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(loads(), 2);
       });
 
+      test('a load left behind brings no subagent back', () async {
+        isPro = true;
+        final server = _FakeAcpServer();
+        serve([server]);
+        final key = await startCopilot();
+        expect(await manager.forkSession(key), isA<AcpSessionLaunchStarted>());
+        const launch = {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'gone',
+          'state': {'state': 'running'},
+        };
+        say(server, key.acpSessionId, 'a', 'early');
+        server
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'cursor_update',
+            'cursorId': 'c1',
+            'anchor': {
+              'type': 'agent_message',
+              'messageId': 'a',
+              'position': 'after',
+            },
+            'capabilities': {'rewind': <String, Object?>{}},
+          })
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'b',
+            'content': {'type': 'text', 'text': 'removed'},
+          })
+          ..pushUpdate(key.acpSessionId, launch)
+          ..pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'session_rewound',
+            'cursorId': 'c1',
+          });
+        await _pump();
+        expect(transcript(key), ['early']);
+
+        final gate = Completer<void>();
+        server.loadResponseGate = gate.future;
+        reportOverflow(key);
+        await _waitUntil(() => server.loadRequests.isNotEmpty);
+        server.pushUpdate(key.acpSessionId, launch);
+        await _pump();
+        // The fork keeps the connection, and with it the load.
+        await manager.detachSession(key);
+
+        server
+          ..loadResponseGate = null
+          ..loadErrorMessage = 'no such session';
+        final reattaching = reattach(key);
+        await _pump();
+        say(server, 'gone', 'g', 'stray');
+        await _pump();
+        gate.complete();
+        expect(await reattaching, isA<AcpSessionLaunchStarted>());
+        await _pump();
+        expect(transcript(key), ['early']);
+        expect(manager.state.byKeyValue(key.value)!.childStates, isEmpty);
+      });
+
       group('a load left behind that has no answer', () {
         late _FakeAcpServer server;
         late AcpSessionKey key;

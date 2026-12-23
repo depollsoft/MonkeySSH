@@ -11236,14 +11236,7 @@ class _SessionController {
       }
       replayedTail.clear();
       _loadingTimelineBuilder = null;
-      if (_childrenBackInLoad case final back? when back.isNotEmpty) {
-        // The load was discarded. What these subagents sent since its answer
-        // was taken for live state of a subagent that is back.
-        final gone = _withDescendants(back);
-        _rememberRewoundChildren(gone);
-        _state = _withoutChildren(_state, gone);
-      }
-      _childrenBackInLoad = null;
+      _discardChildrenBackInLoad();
       _loadingChildLabels = null;
       _deferredLoadLabelFields = null;
       // An abandoned load let go of the publication when it was abandoned.
@@ -11261,6 +11254,17 @@ class _SessionController {
     if (_state.warning?.kind == AcpSessionErrorKind.historyUnavailable) {
       _update((state) => state.copyWith(clearWarning: true));
     }
+  }
+
+  /// Takes the subagents that a discarded load listed for removed again.
+  /// What they sent since its answer was taken for live state.
+  void _discardChildrenBackInLoad() {
+    final back = _childrenBackInLoad;
+    _childrenBackInLoad = null;
+    if (back == null || back.isEmpty) return;
+    final gone = _withDescendants(back);
+    _rememberRewoundChildren(gone);
+    _state = _withoutChildren(_state, gone);
   }
 
   /// The loaded conversation holds what the bridge no longer had.
@@ -17263,6 +17267,7 @@ class _SessionController {
       _deferredLoadLabelFields = null;
       _historyLoadLateWrites = null;
       _onLoadReplayActivity = null;
+      _discardChildrenBackInLoad();
       _finishHistoryReplayPublication();
     }
     _pendingSessionUpdates.clear();
