@@ -7,6 +7,35 @@ import (
 	"time"
 )
 
+func TestSplitPasteStaysWithOriginalWindow(t *testing.T) {
+	for _, closeFirst := range []bool{false, true} {
+		s := newMuxServer("paste")
+		first, second := &recordingPty{}, &recordingPty{}
+		s.windows = []*muxWindow{{id: "@1", pty: first}, {id: "@2", pty: second}}
+		s.activeID = "@1"
+		client := &attachClient{}
+		send := func(chunk string) {
+			for _, action := range client.routeInput([]byte(chunk)).actions {
+				s.handleAttachInputSerialized(client, action)
+			}
+		}
+		const start = "\x1b[200~first"
+		send(start)
+		s.activeID = "@2"
+		want := start
+		if closeFirst {
+			s.windows = s.windows[1:]
+		} else {
+			want += "second\x1b[201~"
+		}
+		send("second\x1b[20")
+		send("1~key\x1b[200~next\x1b[201~")
+		if first.String() != want || second.String() != "key\x1b[200~next\x1b[201~" {
+			t.Fatalf("closed=%v: got first %q, second %q", closeFirst, first.String(), second.String())
+		}
+	}
+}
+
 func TestEncodeTerminalResponsesForWin32InputMode(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
