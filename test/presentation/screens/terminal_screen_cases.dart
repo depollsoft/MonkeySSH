@@ -17890,47 +17890,53 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(manager.reconnects.first.acpSessionId, 'other');
           });
 
-          testWidgets('the active chat after detaching from a restarted one', (
-            tester,
-          ) async {
-            const retiredBridgeId = '0123456789abcdef0123456789abcdef';
-            setUpLast(
-              const LastViewedChat(
-                providerId: AcpBuiltinProviderIds.codex,
-                bridgeId: retiredBridgeId,
-                acpSessionId: 'conversation',
-              ),
-            );
-            windows = [
-              TmuxWindow(
-                index: 1,
-                id: '@1',
-                name: 'Codex',
-                isActive: false,
-                nativeAcpProviderId: key.providerId,
-                nativeAcpBridgeId: bridgeId,
-                nativeAcpPreviousBridgeIds: const [retiredBridgeId],
-                nativeAcpSessionId: key.acpSessionId,
-              ),
-              otherChat(),
-            ];
-            manager
-              ..remoteBridges = [...manager.remoteBridges, otherBridge]
-              ..emit(
-                AcpSessionManagerState(
-                  sessions: [
-                    fakeAcpSession(key: key).copyWith(
-                      status: AcpConnectionStatus.detached,
-                      attached: false,
-                      detachReason: AcpDetachReason.user,
+          for (final reason in [
+            AcpDetachReason.user,
+            AcpDetachReason.authLock,
+          ]) {
+            testWidgets(
+              'the active chat after a ${reason.name} detach from a restarted one',
+              (tester) async {
+                const retiredBridgeId = '0123456789abcdef0123456789abcdef';
+                setUpLast(
+                  const LastViewedChat(
+                    providerId: AcpBuiltinProviderIds.codex,
+                    bridgeId: retiredBridgeId,
+                    acpSessionId: 'conversation',
+                  ),
+                );
+                windows = [
+                  TmuxWindow(
+                    index: 1,
+                    id: '@1',
+                    name: 'Codex',
+                    isActive: false,
+                    nativeAcpProviderId: key.providerId,
+                    nativeAcpBridgeId: bridgeId,
+                    nativeAcpPreviousBridgeIds: const [retiredBridgeId],
+                    nativeAcpSessionId: key.acpSessionId,
+                  ),
+                  otherChat(),
+                ];
+                manager
+                  ..remoteBridges = [...manager.remoteBridges, otherBridge]
+                  ..emit(
+                    AcpSessionManagerState(
+                      sessions: [
+                        fakeAcpSession(key: key).copyWith(
+                          status: AcpConnectionStatus.detached,
+                          attached: false,
+                          detachReason: reason,
+                        ),
+                      ],
                     ),
-                  ],
-                ),
-              );
-            await open(tester);
-            await _settle(tester);
-            expect(manager.reconnects.single.acpSessionId, 'other');
-          });
+                  );
+                await open(tester);
+                await _settle(tester);
+                expect(manager.reconnects.single.acpSessionId, 'other');
+              },
+            );
+          }
 
           testWidgets('a failed open does not forget the chat', (tester) async {
             setUpLast(

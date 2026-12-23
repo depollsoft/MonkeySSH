@@ -10554,6 +10554,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       final tracked = manager.state.byKeyValue(key.value);
       if (tracked?.status == AcpConnectionStatus.detached &&
           tracked?.detachReason != AcpDetachReason.connectionLost) {
+        if (target.lastViewed &&
+            _settleForActiveWindow(session, window, sessionId)) {
+          _openDefaultNativeWindow(session, windows);
+        }
         return;
       }
     }
@@ -10567,17 +10571,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (!mounted || !identical(choice, _defaultMuxWindow)) return;
         if (!choice.pending) {
           _defaultMuxWindow = null;
-          // The chat shown last could not be opened. Unless the user has moved
-          // on, settle for the window a first connection would open.
           if (target.lastViewed &&
-              (!window.isActive || window.nativeAcpSessionId != sessionId) &&
-              _activeNativeAcpSessionKey == null &&
-              !_hasPendingNativeAcpNavigation &&
-              !session.hasExplicitTerminalSelection) {
-            _standInNavigationGeneration = _nativeAcpNavigationGeneration;
-            _defaultMuxWindow = _DefaultMuxWindow(
-              _nativeAcpNavigationGeneration,
-            );
+              _settleForActiveWindow(session, window, sessionId)) {
             _resumeDefaultNativeWindow();
           }
         } else if (!identical(windows, _terminalMuxWindows)) {
@@ -10586,6 +10581,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
       }),
     );
+  }
+
+  // The chat shown last, [sessionId] in [window], did not open. Unless the
+  // user has moved on, settle for the window a first connection would open.
+  // Returns false when that is the same chat, or no longer wanted.
+  bool _settleForActiveWindow(
+    SshSession session,
+    TmuxWindow window,
+    String? sessionId,
+  ) {
+    if ((window.isActive && window.nativeAcpSessionId == sessionId) ||
+        _activeNativeAcpSessionKey != null ||
+        _hasPendingNativeAcpNavigation ||
+        session.hasExplicitTerminalSelection) {
+      return false;
+    }
+    _standInNavigationGeneration = _nativeAcpNavigationGeneration;
+    _defaultMuxWindow = _DefaultMuxWindow(_nativeAcpNavigationGeneration);
+    return true;
   }
 
   bool get _canOpenDefaultWindow =>
