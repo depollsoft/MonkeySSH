@@ -584,9 +584,9 @@ class SSHClient {
   }
 
   /// Cancel a previous request to forward connections to a port on the other
-  /// side. Returns [true] if the server accepted cancellation, or [false] if
-  /// the server rejected it, the forward is no longer registered, or the
-  /// transport closed.
+  /// side. Returns [true] if the server accepted cancellation (or if this
+  /// forward was already cancelled on the server), or [false] if the server
+  /// rejected it, the forward is not registered, or the transport closed.
   ///
   /// Waits for the server's global-request reply up to [timeout] when given.
   /// See also: [forwardRemote].
@@ -597,6 +597,11 @@ class SSHClient {
     final existing = _pendingRemoteForwardCancellations[forward];
     if (existing != null) {
       return timeout == null ? existing : existing.timeout(timeout);
+    }
+
+    if (forward._cancelled) {
+      forward._closeConnections();
+      return true;
     }
 
     if (!_remoteForwards.contains(forward)) {
@@ -640,6 +645,10 @@ class SSHClient {
     final SSHMessage reply;
     try {
       await _authenticated.future;
+      if (forward._cancelled) {
+        forward._closeConnections();
+        return true;
+      }
       if (!_remoteForwards.contains(forward)) {
         forward._closeConnections();
         return false;
@@ -673,6 +682,7 @@ class SSHClient {
       );
     }
 
+    forward._cancelled = true;
     _remoteForwards.remove(forward);
     forward._closeConnections();
     return true;
@@ -1753,7 +1763,10 @@ class SSHClient {
   /// Finds a remote forward that matches the given host and port.
   SSHRemoteForward? _findRemoteForward(String host, int port) {
     final result = _remoteForwards.where(
-      (forward) => forward.host == host && forward.port == port,
+      (forward) =>
+          forward.host == host &&
+          forward.port == port &&
+          !forward._connections.isClosed,
     );
     return result.isEmpty ? null : result.first;
   }
@@ -2254,6 +2267,8 @@ class SSHRemoteForward {
 
   final SSHClient _client;
 
+  var _cancelled = false;
+
   final _connections = StreamController<SSHForwardChannel>();
 
   Stream<SSHForwardChannel> get connections => _connections.stream;
@@ -2267,9 +2282,9 @@ class SSHRemoteForward {
   /// Cancels this reverse forward on the server and waits for the server's
   /// global-request reply, bounded by [timeout] when given.
   ///
-  /// Returns `true` if the server accepted cancellation, or `false` if the
-  /// server rejected it, the forward was already cancelled, or the transport
-  /// closed.
+  /// Returns `true` if the server accepted cancellation (or if this forward
+  /// was already cancelled on the server), or `false` if the server rejected
+  /// it, the forward is not registered, or the transport closed.
   Future<bool> cancel({Duration? timeout}) =>
       _client.cancelForwardRemote(this, timeout: timeout);
 
@@ -2292,15 +2307,51 @@ class SSHRemoteForward {
 extension SSHRemoteForwardCancellation on SSHRemoteForward {
   /// Cancels this reverse forward, awaiting the server's reply on live
   /// forwards (bounded by [timeout]) and falling back to [close] on test mocks.
+  ///
+  /// When [timeout] elapses before the server replies, [onLateCancel] is
+  /// invoked if the underlying cancellation later succeeds.
   Future<bool> cancelBounded({
     Duration timeout = const Duration(seconds: 5),
+    void Function()? onLateCancel,
   }) async {
     final live = SSHRemoteForward._liveForwards[this];
     if (live != null) {
-      return live.cancel(timeout: timeout);
+      final cancellation = live._client.cancelForwardRemote(live);
+      // Consume late errors so an abandoned timed-out cancellation never
+      // surfaces an unhandled async error.
+      unawaited(
+        cancellation.then<void>(
+          (_) {},
+          onError: (Object _, StackTrace __) {},
+        ),
+      );
+      try {
+        return await cancellation.timeout(timeout);
+      } on TimeoutException {
+        if (onLateCancel != null) {
+          unawaited(
+            cancellation.then<void>(
+              (cancelled) {
+                if (cancelled) {
+                  onLateCancel();
+                }
+              },
+              onError: (Object _, StackTrace __) {},
+            ),
+          );
+        }
+        rethrow;
+      }
     }
     close();
     return true;
+  }
+
+  /// Closes the local incoming-connection stream without sending another
+  /// server cancellation request, so any incoming forwarded channels are
+  /// rejected locally.
+  void closeLocal() {
+    SSHRemoteForward._liveForwards[this]?._closeConnections();
   }
 }
 

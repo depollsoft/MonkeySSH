@@ -648,6 +648,55 @@ void registerDomainServicesLocalNotificationServiceTests() {
           );
         });
 
+        test('decodes legacy payloads without processGeneration as stale', () {
+          for (final raw in [
+            jsonEncode({
+              'type': 'tmux-alert',
+              'version': 1,
+              'hostId': 12,
+              'connectionId': 1,
+              'tmuxSessionName': 'work',
+              'windowIndex': 5,
+              'windowId': '@9',
+            }),
+            jsonEncode({
+              'type': 'tmux-alert',
+              'version': 1,
+              'hostId': 12,
+              'connectionId': 1,
+              'tmuxSessionName': 'work',
+              'windowIndex': 5,
+              'windowId': '@9',
+              'processGeneration': '   ',
+            }),
+            jsonEncode({
+              'type': 'tmux-alert',
+              'version': 1,
+              'hostId': 12,
+              'connectionId': 1,
+              'tmuxSessionName': 'work',
+              'windowIndex': 5,
+              'windowId': '@9',
+              'processGeneration': 42,
+            }),
+          ]) {
+            final decoded = TmuxAlertNotificationPayload.decode(raw);
+            expect(decoded, isNotNull);
+            expect(
+              decoded!.processGeneration,
+              legacyMissingNotificationProcessGeneration,
+            );
+            expect(
+              isCurrentNotificationProcessGeneration(decoded.processGeneration),
+              isFalse,
+            );
+            expect(
+              buildTmuxAlertTerminalLocation(decoded),
+              '/terminal/12?tmuxSession=work&tmuxWindow=5&tmuxWindowId=%409',
+            );
+          }
+        });
+
         test('ignores malformed and unrelated payloads', () {
           expect(TmuxAlertNotificationPayload.decode(null), isNull);
           expect(TmuxAlertNotificationPayload.decode('not json'), isNull);
@@ -737,6 +786,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
             notificationIdentifier: 'build',
             reportsActivation: true,
             focusOnActivation: false,
+            processGeneration: 'gen-1',
           );
 
           expect(TerminalNotificationPayload.decode(payload.encode()), payload);
@@ -749,34 +799,101 @@ void registerDomainServicesLocalNotificationServiceTests() {
             tmuxSessionName: 'work',
             tmuxWindowIndex: 3,
             tmuxWindowId: '@9',
+            processGeneration: 'gen-1',
           );
 
           expect(TerminalNotificationPayload.decode(payload.encode()), payload);
         });
 
-        test('decodes legacy navigation-only payloads', () {
-          expect(
-            TerminalNotificationPayload.decode(
-              '{"type":"terminal-notification","version":1,'
-              '"hostId":7,"connectionId":21}',
-            ),
-            const TerminalNotificationPayload(hostId: 7, connectionId: 21),
+        test('decodes legacy navigation-only payloads as stale', () {
+          final decoded = TerminalNotificationPayload.decode(
+            '{"type":"terminal-notification","version":1,'
+            '"hostId":7,"connectionId":1}',
           );
+          expect(
+            decoded,
+            const TerminalNotificationPayload(
+              hostId: 7,
+              connectionId: 1,
+              processGeneration: legacyMissingNotificationProcessGeneration,
+            ),
+          );
+          expect(
+            isCurrentNotificationProcessGeneration(decoded!.processGeneration),
+            isFalse,
+          );
+          expect(buildTerminalNotificationLocation(decoded), '/terminal/7');
         });
 
-        test('decodes version 3 payloads without window context', () {
+        test('decodes version 3 payloads without window context as stale', () {
+          final decoded = TerminalNotificationPayload.decode(
+            '{"type":"terminal-notification","version":3,'
+            '"hostId":7,"connectionId":21,'
+            '"platformNotificationId":4321,'
+            '"reportsActivation":false,"focusOnActivation":true}',
+          );
           expect(
-            TerminalNotificationPayload.decode(
-              '{"type":"terminal-notification","version":3,'
-              '"hostId":7,"connectionId":21,'
-              '"platformNotificationId":4321,'
-              '"reportsActivation":false,"focusOnActivation":true}',
-            ),
+            decoded,
             const TerminalNotificationPayload(
               hostId: 7,
               connectionId: 21,
               platformNotificationId: 4321,
+              processGeneration: legacyMissingNotificationProcessGeneration,
             ),
+          );
+          expect(
+            isCurrentNotificationProcessGeneration(decoded!.processGeneration),
+            isFalse,
+          );
+        });
+
+        test('decodes blank or non-string processGeneration as stale while keeping in-process null current', () {
+          for (final raw in [
+            jsonEncode({
+              'type': 'terminal-notification',
+              'version': 4,
+              'hostId': 7,
+              'connectionId': 1,
+              'reportsActivation': true,
+              'processGeneration': '  ',
+            }),
+            jsonEncode({
+              'type': 'terminal-notification',
+              'version': 4,
+              'hostId': 7,
+              'connectionId': 1,
+              'reportsActivation': true,
+              'processGeneration': 123,
+            }),
+          ]) {
+            final decoded = TerminalNotificationPayload.decode(raw);
+            expect(decoded, isNotNull);
+            expect(
+              decoded!.processGeneration,
+              legacyMissingNotificationProcessGeneration,
+            );
+            expect(
+              isCurrentNotificationProcessGeneration(decoded.processGeneration),
+              isFalse,
+            );
+            expect(buildTerminalNotificationLocation(decoded), '/terminal/7');
+          }
+
+          // Trusted in-process payloads without a persisted generation stay
+          // current and keep connectionId.
+          const inProcess = TerminalNotificationPayload(
+            hostId: 7,
+            connectionId: 1,
+            reportsActivation: true,
+          );
+          expect(inProcess.processGeneration, isNull);
+          expect(
+            isCurrentNotificationProcessGeneration(inProcess.processGeneration),
+            isTrue,
+          );
+          expect(
+            buildTerminalNotificationLocation(inProcess),
+            '/terminal/7?connectionId=1',
           );
         });
 
@@ -803,7 +920,11 @@ void registerDomainServicesLocalNotificationServiceTests() {
                 'tmuxWindowId': 'not-a-window-id',
               }),
             ),
-            const TerminalNotificationPayload(hostId: 7, connectionId: 21),
+            const TerminalNotificationPayload(
+              hostId: 7,
+              connectionId: 21,
+              processGeneration: legacyMissingNotificationProcessGeneration,
+            ),
           );
         });
 
@@ -822,7 +943,11 @@ void registerDomainServicesLocalNotificationServiceTests() {
                   'tmuxWindowId': true,
                 }),
               ),
-              const TerminalNotificationPayload(hostId: 7, connectionId: 21),
+              const TerminalNotificationPayload(
+                hostId: 7,
+                connectionId: 21,
+                processGeneration: legacyMissingNotificationProcessGeneration,
+              ),
             );
           },
         );

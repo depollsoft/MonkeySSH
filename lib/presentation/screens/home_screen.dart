@@ -2527,6 +2527,12 @@ class _ConnectionChooserTile extends ConsumerWidget {
         isDark: theme.brightness == Brightness.dark,
       )),
     );
+    final liveConnection =
+        ref
+            .read(activeSessionsProvider.notifier)
+            .getActiveConnection(connectionId) ??
+        connection;
+    final livePreview = previewEntry.isStatus ? null : previewEntry.body;
     final createdAt = ref
         .read(activeSessionsProvider.notifier)
         .getSession(connectionId)
@@ -2553,20 +2559,20 @@ class _ConnectionChooserTile extends ConsumerWidget {
           fontSize: 12,
           color: theme.colorScheme.onSurfaceVariant,
         ),
-        preview: connection?.preview,
-        previewSnapshot: connection?.previewSnapshot,
-        nativeAcpPreviewSnapshot: connection?.nativeAcpPreviewSnapshot,
-        sessionTitle: connection?.sessionTitle,
-        windowTitle: connection?.windowTitle,
-        iconName: connection?.iconName,
-        workingDirectory: connection?.workingDirectory,
-        shellStatus: connection?.shellStatus,
-        lastExitCode: connection?.lastExitCode,
+        preview: livePreview,
+        previewSnapshot: previewEntry.previewSnapshot,
+        nativeAcpPreviewSnapshot: previewEntry.nativeAcpPreviewSnapshot,
+        sessionTitle: liveConnection?.sessionTitle,
+        windowTitle: liveConnection?.windowTitle,
+        iconName: liveConnection?.iconName,
+        workingDirectory: liveConnection?.workingDirectory,
+        shellStatus: liveConnection?.shellStatus,
+        lastExitCode: liveConnection?.lastExitCode,
         terminalTheme: previewEntry.terminalTheme,
       ),
-      isThreeLine: connection?.preview?.trim().isNotEmpty ?? false,
+      isThreeLine: livePreview != null,
       trailing: Text(
-        switch (connection?.state ?? SshConnectionState.disconnected) {
+        switch (liveConnection?.state ?? SshConnectionState.disconnected) {
           SshConnectionState.connected => 'Connected',
           SshConnectionState.connecting => 'Connecting',
           SshConnectionState.authenticating => 'Auth',

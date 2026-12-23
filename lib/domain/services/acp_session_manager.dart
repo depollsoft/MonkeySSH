@@ -5896,8 +5896,8 @@ class AcpSessionManager {
     _emit();
   }
 
-  void _enforceGlobalTimelineMemoryBudget({String? exemptKeyValue}) {
-    if (_disposed || _maxDetachedTimelineBytes < 0) return;
+  bool _enforceGlobalTimelineMemoryBudget({String? exemptKeyValue}) {
+    if (_disposed || _maxDetachedTimelineBytes < 0) return false;
     final candidates = <_SessionController>[];
     var detachedBytes = 0;
     for (final controller in _controllers.values) {
@@ -5914,7 +5914,7 @@ class AcpSessionManager {
       }
     }
     if (detachedBytes <= _maxDetachedTimelineBytes || candidates.isEmpty) {
-      return;
+      return false;
     }
     candidates.sort((a, b) {
       final viewed = a.lastViewedAt.compareTo(b.lastViewedAt);
@@ -5948,7 +5948,9 @@ class AcpSessionManager {
           'budgetBytes': _maxDetachedTimelineBytes,
         },
       );
+      return true;
     }
+    return false;
   }
 
   void _emit() {
@@ -7957,8 +7959,34 @@ class _SessionController {
     required String? selectedKeyValue,
     String? exemptKeyValue,
   }) {
-    if (_disposed || _state.attached) return false;
-    if (_loadingTimelineBuilder != null || _isActivelyLoadingSession) {
+    if (_disposed || _state.attached || _holdsAttachment) return false;
+    if (_state.status != AcpConnectionStatus.detached || isHeldElsewhere) {
+      return false;
+    }
+    if (_loadingTimelineBuilder != null ||
+        _isActivelyLoadingSession ||
+        _historyLoadDone != null) {
+      return false;
+    }
+    // Never evict sessions with an active/in-flight turn or pending approval
+    // tool context.
+    if (_isPromptOpen ||
+        _pendingV2Turn != null ||
+        _pendingV2SteerTurn != null ||
+        _pendingPermissionRequests.isNotEmpty) {
+      return false;
+    }
+    // Only evict sessions whose conversation history can be cleanly reloaded
+    // via `session/load` when reopened.
+    if (_key.acpSessionId.isEmpty ||
+        _historyRestoreUnavailable ||
+        !(_knownInitialization?.agentCapabilities.loadSession ?? false) ||
+        canFallbackToFreshSessionOnMissing) {
+      return false;
+    }
+    // Exclude sessions sharing an active bridge attachment with another live
+    // attached controller.
+    if (_manager._liveAttachment(_key.bridge) != null) {
       return false;
     }
     final keyValue = _state.key.value;
@@ -7969,13 +7997,46 @@ class _SessionController {
   }
 
   bool _trimDetachedTimelineForMemoryBudget() {
-    if (_disposed || _state.attached || _state.timeline.entries.isEmpty) {
+    if (_disposed ||
+        _state.attached ||
+        _holdsAttachment ||
+        _state.timeline.entries.isEmpty) {
       return false;
     }
-    final queued = _state.timeline.queuedPrompts;
-    _timelineBuilder = AcpTimelineBuilder(clock: _clock);
+    final pendingMessageIds = <String>{
+      for (final prompt in _promptQueue) prompt.localMessageId,
+      for (final queued in _state.timeline.queuedPrompts) ?queued.messageId,
+    };
+    // Preserve overflow state directly inside the replacement builder before
+    // publishing its snapshot, while keeping normal limits for future appends.
+    final overflowMarker =
+        AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxEntryBytes: 0),
+          clock: _clock,
+        )..appendQuestionResponse(const [
+          (question: 'x', answer: null, note: null),
+        ]);
+    _timelineBuilder = AcpTimelineBuilder(clock: _clock)
+      ..retainConversationIfEmpty(overflowMarker)
+      ..retainPendingPromptsFrom(
+        _timelineBuilder,
+        pendingMessageIds: pendingMessageIds,
+      );
+    // Reset replay cursor and require full history recovery on reopen (even if
+    // the provider also supports `session/resume`, if a turn is active on
+    // reopen, or if a sibling opens a shared attachment in the meantime).
+    _lastAcknowledgedBridgeSequence = 0;
+    _needsInitialHistory = true;
+    _historyGap = true;
+    _historyGapTried = false;
+    _historyLoadedOn = null;
+    _loadedHistoryCleanly = false;
+    _startedEmptyWithoutHistory = false;
+    _remoteToLocalUserMessageIds.clear();
+    _mergedPermissionToolCalls.clear();
     _state = _state.copyWith(
-      timeline: AcpTimeline(queuedPrompts: queued, overflowed: true),
+      timeline: _timelineBuilder.snapshot(),
+      clearHandoffContextResetAfterOrder: true,
     );
     _commitPublishedState();
     return true;
@@ -16434,6 +16495,9 @@ class _SessionController {
       'detached',
       fields: {'bridgeReleased': closed},
     );
+    if (!_disposed && _manager._enforceGlobalTimelineMemoryBudget()) {
+      _manager._emit();
+    }
   }
 
   /// Closes only the local attachment and stream subscriptions while keeping
@@ -17570,7 +17634,8 @@ class _SessionController {
         (_state.promptStatus == AcpPromptStatus.idle &&
             previousPromptStatus != AcpPromptStatus.idle) ||
         (_state.error != null && _state.error != previousError) ||
-        _state.status != previousStatus;
+        (_state.status != previousStatus &&
+            _state.status != AcpConnectionStatus.detached);
     if (isUrgentTransition &&
         (_sessionUpdateCoalesceTimer != null ||
             _pendingSessionUpdates.isNotEmpty) &&

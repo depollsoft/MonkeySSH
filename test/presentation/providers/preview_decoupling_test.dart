@@ -260,4 +260,102 @@ void main() {
     expect(idleActiveConnRecomputations, 0);
     expect(idlePreviewRecomputations, 0);
   });
+
+  test('connectionPreviewProvider does not resurrect cleared nullable fields from cached metadata', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final monetizationService = _MockMonetizationService();
+    final freeState = MonetizationState.initial(debugUnlockAvailable: false);
+    when(() => monetizationService.currentState).thenReturn(freeState);
+    final hostRepo = _MockHostRepository();
+    final keyRepo = _MockKeyRepository();
+    final knownHostsRepo = _MockKnownHostsRepository();
+    when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
+    final fakeSshService = _FakeSshService(
+      hostRepository: hostRepo,
+      keyRepository: keyRepo,
+      knownHostsRepository: knownHostsRepo,
+    );
+    final fakeAcpManager = FakeAcpSessionManager();
+
+    final container = ProviderContainer(
+      overrides: [
+        databaseProvider.overrideWithValue(db),
+        hostRepositoryProvider.overrideWithValue(hostRepo),
+        keyRepositoryProvider.overrideWithValue(keyRepo),
+        knownHostsRepositoryProvider.overrideWithValue(knownHostsRepo),
+        sshServiceProvider.overrideWithValue(fakeSshService),
+        monetizationServiceProvider.overrideWithValue(monetizationService),
+        acpSessionManagerProvider.overrideWithValue(fakeAcpManager),
+        acpSessionManagerStateProvider.overrideWith(
+          (ref) => Stream<AcpSessionManagerState>.value(fakeAcpManager.state),
+        ),
+        allHostsProvider.overrideWith((ref) => Stream.value(const <Host>[])),
+        allTerminalThemesProvider.overrideWith(
+          (ref) => Future.value(TerminalThemes.all),
+        ),
+        terminalThemeSettingsProvider.overrideWith(
+          _StaticTerminalThemeSettingsNotifier.new,
+        ),
+        monetizationStateProvider.overrideWith(
+          (ref) => Stream.value(freeState),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final notifier = container.read(activeSessionsProvider.notifier);
+    final result = await notifier.connect(1, forceNew: true);
+    final connId = result.connectionId!;
+    final session = notifier.getSession(connId)!;
+    // Populate nullable metadata (windowTitle + OSC 11 background color) and
+    // force activeConnectionProvider to cache those non-null values.
+    final terminal = session.getOrCreateTerminal()
+      ..write('\x1b]2;Build Runner\x07\x1b]11;rgb:22/33/44\x07');
+    // Force activeConnectionProvider snapshot refresh while title & OSC color
+    // are populated (simulate an unrelated activeSessionsProvider update).
+    notifier.updateSessionFontSize(connId, 15);
+
+    final previewArgs = (
+      connectionId: connId,
+      lightThemeId: null,
+      darkThemeId: null,
+      isDark: true,
+    );
+    final subPreview = container.listen(
+      connectionPreviewProvider(previewArgs),
+      (_, _) {},
+    );
+    addTearDown(subPreview.close);
+    await pumpEventQueue();
+
+    final cachedConn = container.read(activeConnectionProvider(connId));
+    expect(cachedConn?.windowTitle, 'Build Runner');
+    expect(cachedConn?.terminalColorOverrides?.background, isNotNull);
+
+    final beforeClear = container.read(connectionPreviewProvider(previewArgs));
+    expect(beforeClear.title, 'Connection #$connId • Build Runner');
+    expect(beforeClear.terminalTheme?.background, const Color(0xFF223344));
+
+    // Now clear windowTitle and OSC color overrides on the live session.
+    // This bumps connectionPreviewRevisionProvider without refreshing
+    // activeConnectionProvider.
+    terminal.write('\x1b]2;\x07\x1b]111\x07');
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    await pumpEventQueue();
+
+    // Cached activeConnectionProvider still holds the stale non-null metadata.
+    expect(
+      container.read(activeConnectionProvider(connId))?.windowTitle,
+      'Build Runner',
+    );
+
+    // Live connectionPreviewProvider must NOT resurrect the cleared fields.
+    final afterClear = container.read(connectionPreviewProvider(previewArgs));
+    expect(afterClear.title, 'Connection #$connId');
+    expect(
+      afterClear.terminalTheme?.background,
+      isNot(const Color(0xFF223344)),
+    );
+  });
 }

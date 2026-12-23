@@ -128,6 +128,13 @@ const notificationSubtitleSeparator = ' · ';
 /// notification connection references.
 const notificationProcessGenerationQueryKey = 'processGeneration';
 
+/// Sentinel generation assigned when decoding a persisted notification payload
+/// that omits, blanks, or mis-types `processGeneration` (for example,
+/// notifications persisted before process generations existed), so they are
+/// treated as stale while `null` remains available for trusted in-process
+/// callers.
+const legacyMissingNotificationProcessGeneration = 'legacy-missing-generation';
+
 final String _currentNotificationProcessGeneration =
     _createNotificationProcessGeneration();
 
@@ -144,13 +151,21 @@ String _createNotificationProcessGeneration() {
 String get currentNotificationProcessGeneration =>
     _currentNotificationProcessGeneration;
 
-/// Returns whether [processGeneration] matches this process run, or is absent
-/// (legacy or in-process payloads without a persisted generation).
+/// Returns whether [processGeneration] matches this process run, or is `null`
+/// (trusted in-process callers without a persisted generation).
 bool isCurrentNotificationProcessGeneration(String? processGeneration) {
   if (processGeneration == null) return true;
   final trimmed = processGeneration.trim();
   if (trimmed.isEmpty) return false;
   return trimmed == _currentNotificationProcessGeneration;
+}
+
+String _decodePersistedProcessGeneration(Object? raw) {
+  if (raw is String) {
+    final trimmed = raw.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+  }
+  return legacyMissingNotificationProcessGeneration;
 }
 
 /// Joins the context shown under a notification title so the user can tell
@@ -262,8 +277,7 @@ class TmuxAlertNotificationPayload {
           tmuxSessionName is! String ||
           tmuxSessionName.trim().isEmpty ||
           windowIndex is! int ||
-          (windowId != null && stableWindowId == null) ||
-          (rawProcessGeneration != null && rawProcessGeneration is! String)) {
+          (windowId != null && stableWindowId == null)) {
         return null;
       }
       return TmuxAlertNotificationPayload(
@@ -272,7 +286,9 @@ class TmuxAlertNotificationPayload {
         tmuxSessionName: tmuxSessionName,
         windowIndex: windowIndex,
         windowId: stableWindowId,
-        processGeneration: (rawProcessGeneration as String?)?.trim(),
+        processGeneration: _decodePersistedProcessGeneration(
+          rawProcessGeneration,
+        ),
       );
     } on FormatException {
       return null;
@@ -431,8 +447,7 @@ class TerminalNotificationPayload {
           (platformNotificationId != null && platformNotificationId is! int) ||
           (identifier != null && identifier is! String) ||
           (reportsActivation != null && reportsActivation is! bool) ||
-          (focusOnActivation != null && focusOnActivation is! bool) ||
-          (rawProcessGeneration != null && rawProcessGeneration is! String)) {
+          (focusOnActivation != null && focusOnActivation is! bool)) {
         return null;
       }
       // The window fields are optional routing context, so wrong-typed or
@@ -458,7 +473,9 @@ class TerminalNotificationPayload {
         tmuxWindowId: windowId != null && isValidTmuxWindowId(windowId)
             ? windowId
             : null,
-        processGeneration: (rawProcessGeneration as String?)?.trim(),
+        processGeneration: _decodePersistedProcessGeneration(
+          rawProcessGeneration,
+        ),
       );
     } on FormatException {
       return null;
@@ -722,19 +739,20 @@ String buildTerminalNotificationLocation(TerminalNotificationPayload payload) {
       tmuxSessionName.isNotEmpty &&
       tmuxWindowIndex != null &&
       tmuxWindowIndex >= 0;
+  final queryParameters = <String, String>{
+    if (matchesGeneration) 'connectionId': '${payload.connectionId}',
+    if (matchesGeneration && payload.processGeneration != null)
+      notificationProcessGenerationQueryKey: payload.processGeneration!,
+    if (hasWindowTarget) 'tmuxSession': tmuxSessionName,
+    if (hasWindowTarget) 'tmuxWindow': '$tmuxWindowIndex',
+    if (hasWindowTarget &&
+        tmuxWindowId != null &&
+        isValidTmuxWindowId(tmuxWindowId))
+      'tmuxWindowId': tmuxWindowId,
+  };
   return Uri(
     path: '/terminal/${payload.hostId}',
-    queryParameters: <String, String>{
-      if (matchesGeneration) 'connectionId': '${payload.connectionId}',
-      if (matchesGeneration && payload.processGeneration != null)
-        notificationProcessGenerationQueryKey: payload.processGeneration!,
-      if (hasWindowTarget) 'tmuxSession': tmuxSessionName,
-      if (hasWindowTarget) 'tmuxWindow': '$tmuxWindowIndex',
-      if (hasWindowTarget &&
-          tmuxWindowId != null &&
-          isValidTmuxWindowId(tmuxWindowId))
-        'tmuxWindowId': tmuxWindowId,
-    },
+    queryParameters: queryParameters.isEmpty ? null : queryParameters,
   ).toString();
 }
 

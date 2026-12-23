@@ -50,6 +50,26 @@ final _referenceDefinitionPattern = RegExp(
 );
 final _openingFencePattern = RegExp(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$');
 final _listMarkerPattern = RegExp(r'^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)');
+final _partialOrderedListMarkerPattern = RegExp(r'^[ ]{0,3}\d{1,9}$');
+final _htmlType1StartPattern = RegExp(
+  r'^<(?:pre|script|style|textarea)(?:\s|>|$)',
+  caseSensitive: false,
+);
+final _htmlType1EndPattern = RegExp(
+  '</(?:pre|script|style|textarea)>',
+  caseSensitive: false,
+);
+final _htmlDeclarationStartPattern = RegExp('^<![A-Za-z]');
+final _htmlCdataStartPattern = RegExp(r'^<!\[CDATA\[', caseSensitive: false);
+
+enum _HtmlBlockKind {
+  type1,
+  comment,
+  processingInstruction,
+  declaration,
+  cdata,
+  blankLineTerminated,
+}
 
 (String, int)? _matchOpeningFence(String line) {
   final match = _openingFencePattern.firstMatch(line);
@@ -84,19 +104,40 @@ bool _isClosingFence(String line, String fenceChar, int minLength) {
   return true;
 }
 
-bool _startsHtmlBlock(String line) {
+_HtmlBlockKind? _matchHtmlBlockStart(String line) {
   var index = 0;
   var spaces = 0;
   while (index < line.length && line.codeUnitAt(index) == 0x20 && spaces < 3) {
     index++;
     spaces++;
   }
-  return index < line.length && line.codeUnitAt(index) == 0x3C; // '<'
+  if (index >= line.length || line.codeUnitAt(index) != 0x3C) return null;
+  final rest = index == 0 ? line : line.substring(index);
+  if (rest.startsWith('<!--')) return _HtmlBlockKind.comment;
+  if (rest.startsWith('<?')) return _HtmlBlockKind.processingInstruction;
+  if (_htmlCdataStartPattern.hasMatch(rest)) return _HtmlBlockKind.cdata;
+  if (_htmlDeclarationStartPattern.hasMatch(rest)) {
+    return _HtmlBlockKind.declaration;
+  }
+  if (_htmlType1StartPattern.hasMatch(rest)) return _HtmlBlockKind.type1;
+  return _HtmlBlockKind.blankLineTerminated;
 }
+
+bool _endsHtmlBlock(String line, _HtmlBlockKind kind) => switch (kind) {
+  _HtmlBlockKind.type1 => _htmlType1EndPattern.hasMatch(line),
+  _HtmlBlockKind.comment => line.contains('-->'),
+  _HtmlBlockKind.processingInstruction => line.contains('?>'),
+  _HtmlBlockKind.declaration => line.contains('>'),
+  _HtmlBlockKind.cdata => line.contains(']]>'),
+  _HtmlBlockKind.blankLineTerminated => line.trim().isEmpty,
+};
 
 /// Whether [line] begins an independent top-level block that cannot continue a
 /// preceding loose list, blockquote, indented code block, or HTML block.
-bool _startsIndependentTopLevelBlock(String line) {
+bool _startsIndependentTopLevelBlock(
+  String line, {
+  bool isIncompleteTrailingLine = false,
+}) {
   if (line.isEmpty) return false;
   final first = line.codeUnitAt(0);
   // Leading whitespace could continue a loose list item or indented code block.
@@ -105,6 +146,12 @@ bool _startsIndependentTopLevelBlock(String line) {
   if (first == 0x3E || first == 0x3C) return false;
   // List marker could continue a preceding loose list.
   if (_listMarkerPattern.hasMatch(line)) return false;
+  // An incomplete trailing numeric prefix (e.g. `2`) can still become an
+  // ordered-list marker (`2. item`) when subsequent chunks arrive.
+  if (isIncompleteTrailingLine &&
+      _partialOrderedListMarkerPattern.hasMatch(line)) {
+    return false;
+  }
   return true;
 }
 
@@ -119,6 +166,7 @@ int findFinalizedMarkdownPrefixLength(String data) {
     return 0;
   }
 
+  final endsWithNewline = data.endsWith('\n');
   final lineContents = <String>[];
   final lineEndOffsets = <int>[];
   var offset = 0;
@@ -147,7 +195,7 @@ int findFinalizedMarkdownPrefixLength(String data) {
 
   String? fenceChar;
   var fenceLength = 0;
-  var inHtmlBlock = false;
+  _HtmlBlockKind? htmlBlock;
   var sawNonBlankBefore = false;
   var lastBlankEndOffset = 0;
   var lastSafeSplitOffset = 0;
@@ -165,9 +213,20 @@ int findFinalizedMarkdownPrefixLength(String data) {
       continue;
     }
 
-    if (inHtmlBlock) {
-      if (trimmed.isEmpty) {
-        inHtmlBlock = false;
+    if (htmlBlock != null) {
+      if (htmlBlock == _HtmlBlockKind.blankLineTerminated) {
+        if (trimmed.isEmpty) {
+          htmlBlock = null;
+          if (sawNonBlankBefore) {
+            lastBlankEndOffset = lineEndOffsets[i];
+          }
+        } else {
+          sawNonBlankBefore = true;
+        }
+        continue;
+      }
+      if (_endsHtmlBlock(line, htmlBlock)) {
+        htmlBlock = null;
       }
       sawNonBlankBefore = true;
       continue;
@@ -181,7 +240,12 @@ int findFinalizedMarkdownPrefixLength(String data) {
     }
 
     if (lastBlankEndOffset > 0) {
-      if (_startsIndependentTopLevelBlock(line)) {
+      final isIncompleteTrailingLine =
+          i == lineContents.length - 1 && !endsWithNewline;
+      if (_startsIndependentTopLevelBlock(
+        line,
+        isIncompleteTrailingLine: isIncompleteTrailingLine,
+      )) {
         lastSafeSplitOffset = lastBlankEndOffset;
       }
       lastBlankEndOffset = 0;
@@ -195,8 +259,11 @@ int findFinalizedMarkdownPrefixLength(String data) {
       continue;
     }
 
-    if (_startsHtmlBlock(line)) {
-      inHtmlBlock = true;
+    final htmlStart = _matchHtmlBlockStart(line);
+    if (htmlStart != null &&
+        (htmlStart == _HtmlBlockKind.blankLineTerminated ||
+            !_endsHtmlBlock(line, htmlStart))) {
+      htmlBlock = htmlStart;
     }
     sawNonBlankBefore = true;
   }

@@ -211,32 +211,76 @@ Set<int> pushRegistrantConnections(
   return {for (final link in best.values) link.connectionId};
 }
 
+typedef _PushLinkSignature = ({
+  int connectionId,
+  int hostId,
+  String sessionName,
+});
+
+final _pushHostLinkChanges = Expando<Stream<void>>('pushHostLinkChanges');
+
 /// Lists the live MonkeyMux attachments push can reach right now.
 final pushHostLinksProvider = Provider<List<PushHostLink> Function()>((ref) {
   final sshService = ref.watch(sshServiceProvider);
   final monkeyMux = ref.watch(monkeyMuxServiceProvider);
-  // Wake the controller when membership changes, even between heartbeats.
-  // Session previews and terminal output do not change the links.
+  List<_PushLinkSignature> readLinkSignature() {
+    final entries = <_PushLinkSignature>[
+      for (final session in sshService.allSessions)
+        if (session.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+            (session.remoteMuxSessionName?.trim().isNotEmpty ?? false) &&
+            !isAppReviewDemoSession(session))
+          (
+            connectionId: session.connectionId,
+            hostId: session.hostId,
+            sessionName: session.remoteMuxSessionName!.trim(),
+          ),
+    ]..sort((a, b) => a.connectionId.compareTo(b.connectionId));
+    return entries;
+  }
+
+  final changes = StreamController<void>.broadcast();
+  var lastSignature = readLinkSignature();
+  void notifyLinksChanged() {
+    if (!ref.mounted || changes.isClosed) return;
+    changes.add(null);
+  }
+
+  void syncIfLinksChanged() {
+    final next = readLinkSignature();
+    if (listEquals(lastSignature, next)) return;
+    lastSignature = next;
+    notifyLinksChanged();
+  }
+
+  // Wake the controller when membership or MonkeyMux attachment metadata
+  // changes, even between heartbeats. Session previews and terminal output do
+  // not change the links.
   final sessions = ref.watch(activeSessionsProvider.notifier);
-  ref.onDispose(
-    sessions.addLifecycleListener((event) {
-      if (event is ActiveSessionConnectedEvent ||
-          event is ActiveSessionDisconnectedEvent ||
-          event is ActiveSessionsClearedEvent) {
-        scheduleMicrotask(() {
-          if (!ref.mounted) return;
-          ref.read(pushNotificationControllerProvider.notifier).scheduleSync();
-        });
-      }
-    }),
+  final removeLifecycleListener = sessions.addLifecycleListener((event) {
+    if (event is ActiveSessionConnectedEvent ||
+        event is ActiveSessionDisconnectedEvent ||
+        event is ActiveSessionsClearedEvent) {
+      lastSignature = readLinkSignature();
+      notifyLinksChanged();
+    }
+  });
+  final removeMuxListener = sessions.addMuxAttachmentListener(
+    syncIfLinksChanged,
   );
-  return () => [
+  ref.onDispose(() {
+    removeLifecycleListener();
+    removeMuxListener();
+    unawaited(changes.close());
+  });
+  List<PushHostLink> readLinks() => [
     for (final session in sshService.allSessions)
       if (session.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
           (session.remoteMuxSessionName?.trim().isNotEmpty ?? false) &&
           !isAppReviewDemoSession(session))
         _SshPushHostLink(session, monkeyMux),
   ];
+  _pushHostLinkChanges[readLinks] = changes.stream;
+  return readLinks;
 });
 
 /// Creates the Android channels pushes are shown on. Safe to call again; it
@@ -528,6 +572,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   // acknowledged yet.
   final _raisedEvents = <_LinkKey, Map<String, DateTime>>{};
   StreamSubscription<String>? _registrations;
+  StreamSubscription<void>? _linkChanges;
   bool _disposed = false;
   DateTime? _retryFcmCheckAt;
   int _checkFailures = 0;
@@ -586,9 +631,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       _heartbeat?.cancel();
       unawaited(_registrations?.cancel());
       unawaited(_hostChanges?.cancel());
+      unawaited(_linkChanges?.cancel());
     });
     if (available) {
       Future.microtask(_load);
+      _linkChanges = _pushHostLinkChanges[_links]?.listen((_) {
+        scheduleSync();
+      });
       // A host's settings change in its edit screen as well as here.
       _hostChanges = ref.watch(pushHostChangesProvider)().listen((_) {
         // A renamed or deleted host changes what its notifications say.

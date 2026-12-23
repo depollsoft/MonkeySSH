@@ -357,6 +357,8 @@ class MainActivity : FlutterFragmentActivity() {
         SshServiceChannelHandler.detachActivity(this)
         pairingPrivacyChannel?.setMethodCallHandler(null)
         pairingPrivacyChannel = null
+        appPrivacyChannel?.setMethodCallHandler(null)
+        appPrivacyChannel = null
         clipboardMethodChannel?.setMethodCallHandler(null)
         clipboardMethodChannel = null
         transferMethodChannel?.setMethodCallHandler(null)

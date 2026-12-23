@@ -510,7 +510,215 @@ void main() {
       const withRef = '[docs]\n\nSecond\n\n[docs]: https://example.com';
       expect(findFinalizedMarkdownPrefixLength(withRef), 0);
     });
+
+    test(
+      'keeps partial numeric ordered-list markers unfrozen until complete',
+      () {
+        // Partial trailing numeric lines could still become an ordered-list
+        // continuation (`2. second`), so the prior item must stay unfrozen.
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n2'), 0);
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n2.'), 0);
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n2)'), 0);
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n2. second'), 0);
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n123456789'), 0);
+
+        // Once a newline closes the plain numeric line, it can no longer become
+        // an ordered-list marker.
+        const completedNumericLine = '1. first\n\n2\n';
+        expect(
+          completedNumericLine.substring(
+            0,
+            findFinalizedMarkdownPrefixLength(completedNumericLine),
+          ),
+          '1. first\n\n',
+        );
+
+        // Once followed by an independent paragraph, the entire ordered list
+        // freezes together.
+        const closedOrderedList = '1. first\n\n2. second\n\nAfter list';
+        final split = findFinalizedMarkdownPrefixLength(closedOrderedList);
+        expect(
+          closedOrderedList.substring(0, split),
+          '1. first\n\n2. second\n\n',
+        );
+        expect(closedOrderedList.substring(split), 'After list');
+      },
+    );
+
+    test('never splits inside HTML comments or raw HTML blocks', () {
+      const comment = '<!--\nfirst\n\nsecond\n\nthird\n-->';
+      expect(findFinalizedMarkdownPrefixLength(comment), 0);
+      expect(
+        findFinalizedMarkdownPrefixLength('<!--\nfirst\n\nsecond\n\nthird'),
+        0,
+      );
+
+      const commentThenParagraph = '$comment\n\nAfter comment';
+      final commentSplit = findFinalizedMarkdownPrefixLength(
+        commentThenParagraph,
+      );
+      expect(commentThenParagraph.substring(0, commentSplit), '$comment\n\n');
+      expect(commentThenParagraph.substring(commentSplit), 'After comment');
+
+      const preBlock = '<pre>\na\n\nb\n\nc\n</pre>';
+      expect(findFinalizedMarkdownPrefixLength(preBlock), 0);
+      const preThenParagraph = '$preBlock\n\nAfter pre';
+      final preSplit = findFinalizedMarkdownPrefixLength(preThenParagraph);
+      expect(preThenParagraph.substring(0, preSplit), '$preBlock\n\n');
+
+      const scriptBlock = '<script>\na\n\nb\n</script>';
+      expect(findFinalizedMarkdownPrefixLength(scriptBlock), 0);
+      expect(findFinalizedMarkdownPrefixLength('<style>\na\n\nb\n</style>'), 0);
+      expect(
+        findFinalizedMarkdownPrefixLength('<textarea>\na\n\nb\n</textarea>'),
+        0,
+      );
+      expect(findFinalizedMarkdownPrefixLength('<?xml\na\n\nb\n?>'), 0);
+      expect(findFinalizedMarkdownPrefixLength('<!DOCTYPE\na\n\nb\n>'), 0);
+      expect(findFinalizedMarkdownPrefixLength('<![CDATA[\na\n\nb\n]]>'), 0);
+    });
   });
+
+  testWidgets(
+    'AcpMarkdownBody streaming ordered list across blank line matches single-pass parse',
+    (tester) async {
+      final styleSheet = MarkdownStyleSheet();
+      final streamedSlices = <String>[];
+
+      Future<void> pumpStream(String data) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMarkdownBody(
+              data: data,
+              styleSheet: styleSheet,
+              blockInputs: 'stable',
+              debugOnParse: streamedSlices.add,
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      await pumpStream('1. first\n\n2');
+      expect(streamedSlices, ['1. first\n\n2']);
+      await pumpStream('1. first\n\n2. second');
+      expect(streamedSlices.last, '1. first\n\n2. second');
+
+      final streamedColumn = tester.widget<Column>(
+        find
+            .descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(Column),
+            )
+            .first,
+      );
+      final streamedChildCount = streamedColumn.children.length;
+      final streamedTexts = tester
+          .widgetList<RichText>(
+            find.descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(RichText),
+            ),
+          )
+          .map((w) => w.text.toPlainText())
+          .toList();
+
+      // Compare against a fresh single-pass parse of the same markdown.
+      await tester.pumpWidget(
+        wrap(
+          AcpMarkdownBody(
+            key: const ValueKey('single-pass'),
+            data: '1. first\n\n2. second',
+            styleSheet: styleSheet,
+            blockInputs: 'stable',
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final singlePassColumn = tester.widget<Column>(
+        find
+            .descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(Column),
+            )
+            .first,
+      );
+      final singlePassTexts = tester
+          .widgetList<RichText>(
+            find.descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(RichText),
+            ),
+          )
+          .map((w) => w.text.toPlainText())
+          .toList();
+
+      expect(streamedChildCount, singlePassColumn.children.length);
+      expect(streamedTexts, singlePassTexts);
+    },
+  );
+
+  testWidgets(
+    'AcpMarkdownBody streaming multi-paragraph HTML comment matches single-pass parse',
+    (tester) async {
+      final styleSheet = MarkdownStyleSheet();
+      const fullComment = '<!--\nfirst\n\nsecond\n\nthird\n-->';
+      final streamedSlices = <String>[];
+
+      Future<void> pumpStream(String data) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMarkdownBody(
+              data: data,
+              styleSheet: styleSheet,
+              blockInputs: 'stable',
+              debugOnParse: streamedSlices.add,
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      await pumpStream('<!--\nfirst\n\nsecond\n\nthird');
+      await pumpStream(fullComment);
+      expect(streamedSlices.last, fullComment);
+
+      final streamedTexts = tester
+          .widgetList<RichText>(
+            find.descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(RichText),
+            ),
+          )
+          .map((w) => w.text.toPlainText())
+          .toList();
+
+      await tester.pumpWidget(
+        wrap(
+          AcpMarkdownBody(
+            key: const ValueKey('single-pass-comment'),
+            data: fullComment,
+            styleSheet: styleSheet,
+            blockInputs: 'stable',
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final singlePassTexts = tester
+          .widgetList<RichText>(
+            find.descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(RichText),
+            ),
+          )
+          .map((w) => w.text.toPlainText())
+          .toList();
+
+      expect(streamedTexts, singlePassTexts);
+    },
+  );
 
   testWidgets(
     'AcpMarkdownBody caches finalized prefixes and only parses the trailing open block while streaming',

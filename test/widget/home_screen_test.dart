@@ -229,6 +229,15 @@ class _MutableActiveSessionsNotifier extends ActiveSessionsNotifier {
       );
     state = {...state};
   }
+
+  /// Updates the live preview metadata for [connection] and bumps only its
+  /// preview revision without replacing [activeSessionsProvider.state].
+  void updatePreviewOnly(ActiveConnection connection) {
+    _connections[connection.connectionId] = connection;
+    ref
+        .read(connectionPreviewRevisionProvider.notifier)
+        .bump(connection.connectionId);
+  }
 }
 
 class _RecordingTerminalPage extends StatefulWidget {
@@ -2406,6 +2415,95 @@ void main() {
       expect(find.byType(BottomSheet), findsNothing);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      'connection chooser renders live preview updates without activeSessionsProvider rebuilds',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final host = _buildHost(id: 1, label: 'Alpha', sortOrder: 0);
+        final sessions = _MutableActiveSessionsNotifier(
+          initialConnections: [
+            _buildActiveConnection(
+              connectionId: 1,
+              hostId: 1,
+              state: SshConnectionState.connected,
+              preview: 'initial output line',
+              windowTitle: 'Initial Title',
+            ),
+            _buildActiveConnection(
+              connectionId: 2,
+              hostId: 1,
+              state: SshConnectionState.connected,
+              preview: 'second shell',
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          buildMobileHomeScreen(
+            db: db,
+            overrides: [
+              activeSessionsProvider.overrideWith(() => sessions),
+              allHostsProvider.overrideWith((ref) => Stream.value([host])),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Alpha'));
+        await tester.pumpAndSettle();
+        expect(find.byType(BottomSheet), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('initial output line'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('Active: Initial Title'),
+          ),
+          findsOneWidget,
+        );
+
+        // Simulate a decoupled live preview tick (bumps preview revision only).
+        sessions.updatePreviewOnly(
+          _buildActiveConnection(
+            connectionId: 1,
+            hostId: 1,
+            state: SshConnectionState.connected,
+            preview: 'live updated output',
+            windowTitle: 'Updated Title',
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('live updated output'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('initial output line'),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('Active: Updated Title'),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
 
     testWidgets(
       'connection chooser scrolls to old connections on a short viewport',

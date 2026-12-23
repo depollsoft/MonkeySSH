@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -172,6 +174,37 @@ void main() {
         platformResolver: () => TargetPlatform.android,
       );
       await expectLater(service.setEnabled(enabled: true), completes);
+    });
+
+    test('serializes in-flight disable followed by enable so native protection ends enabled', () async {
+      final calls = <bool>[];
+      final disableCompleter = Completer<bool>();
+      final disableStarted = Completer<void>();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) {
+            final enabled = call.arguments as bool;
+            calls.add(enabled);
+            if (!enabled && !disableStarted.isCompleted) {
+              disableStarted.complete();
+              return disableCompleter.future;
+            }
+            return Future<bool>.value(true);
+          });
+
+      final service = AppPrivacyCoverService(
+        channel: channel,
+        platformResolver: () => TargetPlatform.android,
+      );
+      await service.setEnabled(enabled: true);
+
+      final disableFuture = service.setEnabled(enabled: false);
+      await disableStarted.future;
+
+      final reenableFuture = service.setEnabled(enabled: true);
+      disableCompleter.complete(true);
+      await Future.wait([disableFuture, reenableFuture]);
+
+      expect(calls, [true, false, true]);
     });
   });
 }

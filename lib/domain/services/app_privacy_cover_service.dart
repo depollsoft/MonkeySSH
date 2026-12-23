@@ -58,10 +58,17 @@ class AppPrivacyCoverService {
   final MethodChannel _channel;
   final TargetPlatform Function() _platformResolver;
   bool? _lastSentEnabled;
+  Future<void> _pendingUpdate = Future<void>.value();
 
   /// Updates the native app-switcher privacy cover state if supported on this
   /// platform.
-  Future<void> setEnabled({required bool enabled}) async {
+  Future<void> setEnabled({required bool enabled}) {
+    final next = _pendingUpdate.then((_) => _applyEnabled(enabled));
+    _pendingUpdate = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _applyEnabled(bool enabled) async {
     if (!supportsAppSwitcherPrivacyCover(_platformResolver())) {
       return;
     }

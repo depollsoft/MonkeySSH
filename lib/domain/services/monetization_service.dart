@@ -113,6 +113,7 @@ class MonetizationService {
 
   StreamSubscription<List<PurchaseDetails>>? _purchaseSubscription;
   _StoreAttempt? _pendingAttempt;
+  String? _activePurchaseId;
   // Android restores query Google Play directly instead of waiting for the
   // purchase stream, so they need no [_StoreAttempt].
   bool _androidRestoreInFlight = false;
@@ -349,7 +350,7 @@ class MonetizationService {
           lastError: _catalogFailedMessage,
         ),
       );
-      if (error is! TimeoutException) {
+      if (error is! Exception) {
         rethrow;
       }
     }
@@ -741,11 +742,10 @@ class MonetizationService {
       }
       // Claimed as the update arrives, so that a slow handler cannot resolve
       // an attempt that started after it. Null when nothing is waiting for
-      // this product, such as a renewal that arrives during another purchase.
+      // this purchase, such as a renewal or an already-owned transaction that
+      // arrives during a plan switch on a shared product ID.
       final pending = _pendingAttempt;
-      final attempt = pending != null && pending.accepts(purchase)
-          ? pending
-          : null;
+      final attempt = _attemptForPurchase(purchase);
       attempt?.observedUpdate = true;
 
       switch (purchase.status) {
@@ -870,6 +870,7 @@ class MonetizationService {
         SettingKeys.monetizationEntitlementUpdatedAt,
         timestamp.toUtc().toIso8601String(),
       );
+      _activePurchaseId = _normalizedPurchaseId(purchase.purchaseID);
       _emit(
         _state.copyWith(
           isLoading: isStillLoading(),
@@ -929,6 +930,7 @@ class MonetizationService {
     await _settings.delete(SettingKeys.monetizationActiveProductId);
     await _settings.delete(SettingKeys.monetizationActiveOfferId);
     await _settings.delete(SettingKeys.monetizationEntitlementUpdatedAt);
+    _activePurchaseId = null;
     _emit(
       _state.copyWith(
         isLoading: false,
@@ -997,12 +999,62 @@ class MonetizationService {
     return matches.length == 1 ? matches.first : activeOfferId;
   }
 
+  _StoreAttempt? _attemptForPurchase(PurchaseDetails purchase) {
+    final pending = _pendingAttempt;
+    if (pending == null || !pending.accepts(purchase)) {
+      return null;
+    }
+    if (pending.isRestore) {
+      return pending;
+    }
+    final isTransactionStatus =
+        purchase.status == PurchaseStatus.purchased ||
+        purchase.status == PurchaseStatus.restored;
+    if (!isTransactionStatus) {
+      return pending;
+    }
+    if (_isActiveTransaction(purchase)) {
+      return null;
+    }
+    if (purchase.status == PurchaseStatus.restored &&
+        _isSwitchingOffersOnSameProduct(purchase, pending)) {
+      return null;
+    }
+    final resolvedOfferId = _resolveOfferIdForPurchase(purchase, pending);
+    if (pending.offerId != null &&
+        resolvedOfferId != null &&
+        resolvedOfferId != pending.offerId) {
+      return null;
+    }
+    return pending;
+  }
+
+  bool _isSwitchingOffersOnSameProduct(
+    PurchaseDetails purchase,
+    _StoreAttempt attempt,
+  ) =>
+      _state.isProUnlocked &&
+      _state.activeProductId == purchase.productID &&
+      _state.activeOfferId != null &&
+      attempt.offerId != null &&
+      _state.activeOfferId != attempt.offerId;
+
+  String? _normalizedPurchaseId(String? purchaseId) =>
+      purchaseId == null || purchaseId.isEmpty ? null : purchaseId;
+
   /// Whether [purchase] is the transaction that already unlocked Pro.
   bool _isActiveTransaction(PurchaseDetails purchase) {
+    if (_state.activeProductId != purchase.productID) {
+      return false;
+    }
+    final incomingId = _normalizedPurchaseId(purchase.purchaseID);
+    final activeId = _activePurchaseId;
+    if (incomingId != null && activeId != null) {
+      return incomingId == activeId;
+    }
     final purchasedAt = _parsePurchaseDate(purchase.transactionDate);
     final activeSince = _state.entitlementUpdatedAt;
-    return _state.activeProductId == purchase.productID &&
-        purchasedAt != null &&
+    return purchasedAt != null &&
         activeSince != null &&
         purchasedAt.isAtSameMomentAs(activeSince);
   }
@@ -1086,6 +1138,7 @@ class MonetizationService {
       return;
     }
 
+    _activePurchaseId = _normalizedPurchaseId(selected.purchaseID);
     final isLifetime = MonetizationProductIds.isLifetime(selected.productID);
     if (_state.activeProductId == selected.productID &&
         (!isLifetime || _state.activeOfferId == null)) {

@@ -476,9 +476,11 @@ void registerDomainServicesMonetizationServiceTests() {
           String productId, {
           PurchaseStatus status = PurchaseStatus.purchased,
           int time = 1712732400000,
+          String? purchaseId,
         }) {
           final purchase = _purchase(productId, status);
           when(() => purchase.transactionDate).thenReturn('$time');
+          when(() => purchase.purchaseID).thenReturn(purchaseId);
           when(() => inAppPurchase.completePurchase(purchase))
               .thenAnswer((_) async {});
           return purchase;
@@ -807,6 +809,87 @@ void registerDomainServicesMonetizationServiceTests() {
           expect(service.currentState.activeOfferId, annual);
         });
 
+        test(
+          'an already-owned Google Play transaction does not resolve a pending '
+          'plan switch while still keeping entitlement intact',
+          () async {
+            useStore(TargetPlatform.android);
+            stubBuy(() async => true);
+            final service = buildService(android: true);
+            await service.initialize();
+            final monthly = offerIdFor(
+              service,
+              MonetizationBillingPeriod.monthly,
+            );
+            final annual = offerIdFor(
+              service,
+              MonetizationBillingPeriod.annual,
+            );
+
+            final initialPurchase = service.purchaseOffer(monthly);
+            await Future<void>.delayed(Duration.zero);
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                purchaseId: 'order-monthly',
+              ),
+            ]);
+            expect((await initialPurchase).success, isTrue);
+            expect(service.currentState.activeOfferId, monthly);
+
+            MonetizationActionResult? switchResult;
+            final switchAttempt = service
+                .purchaseOffer(annual)
+                .then((value) => switchResult = value);
+            await Future<void>.delayed(Duration.zero);
+
+            // Replay of the already-owned monthly transaction on the shared
+            // monkeyssh_pro product ID must not resolve the pending annual
+            // purchase, while still applying its entitlement update cleanly.
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                status: PurchaseStatus.restored,
+                purchaseId: 'order-monthly',
+              ),
+            ]);
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+
+            expect(switchResult, isNull);
+            expect(service.currentState.isLoading, isTrue);
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(
+              service.currentState.activeProductId,
+              MonetizationProductIds.androidPro,
+            );
+            expect(service.currentState.activeOfferId, monthly);
+            expect(
+              await settings.getString(SettingKeys.monetizationActiveOfferId),
+              monthly,
+            );
+
+            // Once the new annual transaction arrives, the pending switch
+            // completes and updates the active offer to annual.
+            purchaseController.add([
+              acceptedPurchase(
+                MonetizationProductIds.androidPro,
+                time: 1712732500000,
+                purchaseId: 'order-annual',
+              ),
+            ]);
+            await switchAttempt;
+
+            expect(switchResult?.success, isTrue);
+            expect(service.currentState.isLoading, isFalse);
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(service.currentState.activeOfferId, annual);
+            expect(
+              await settings.getString(SettingKeys.monetizationActiveOfferId),
+              annual,
+            );
+          },
+        );
+
         test('disposal ends a waiting restore and keeps the cached '
             'unlock', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
@@ -848,6 +931,54 @@ void registerDomainServicesMonetizationServiceTests() {
           expect(service.currentState.offers, hasLength(2));
           expect(service.currentState.lastError, isNull);
         });
+
+        test(
+          'refreshCatalog handles PlatformException cleanly and publishes a '
+          'friendly error while allowing programming errors to propagate',
+          () async {
+            useStore(TargetPlatform.iOS);
+            final diagnostics = RecordingDiagnosticsLogger();
+            final service = buildService(diagnostics: diagnostics);
+            await service.initialize();
+
+            when(() => inAppPurchase.queryProductDetails(any())).thenThrow(
+              PlatformException(
+                code: 'storekit2_failed',
+                message: 'Temporary App Store error',
+              ),
+            );
+
+            await expectLater(service.refreshCatalog(), completes);
+            expect(service.currentState.isLoading, isFalse);
+            expect(
+              service.currentState.lastError,
+              'Could not load purchase options. Try again.',
+            );
+            expect(
+              diagnostics.events.any(
+                (entry) =>
+                    entry.category == 'billing' &&
+                    entry.message == 'catalog_load_failed',
+              ),
+              isTrue,
+            );
+
+            when(() => inAppPurchase.queryProductDetails(any()))
+                .thenThrow(StateError('Unexpected catalog bug'));
+            await expectLater(service.refreshCatalog(), throwsStateError);
+            expect(service.currentState.isLoading, isFalse);
+
+            when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
+              (_) async => ProductDetailsResponse(
+                productDetails: _appleCatalogDetails(),
+                notFoundIDs: const [],
+              ),
+            );
+            await service.refreshCatalog();
+            expect(service.currentState.offers, hasLength(2));
+            expect(service.currentState.lastError, isNull);
+          },
+        );
 
         test('initializes cached entitlements from settings', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
