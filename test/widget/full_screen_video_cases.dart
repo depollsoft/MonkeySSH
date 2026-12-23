@@ -361,8 +361,14 @@ void registerWidgetFullScreenVideoTests() {
       await _enterFullScreen(tester);
       final exit = findTooltip('Exit full screen');
 
-      // Nothing hides the controls of a paused video.
+      // The controls of a paused video stay until a tap clears the frame.
       await tester.pump(const Duration(seconds: 10));
+      expect(exit, findsOneWidget);
+      await tester.tapAt(const Offset(200, 100));
+      await tester.pumpAndSettle();
+      expect(exit, findsNothing);
+      await tester.tapAt(const Offset(200, 100));
+      await tester.pumpAndSettle();
       expect(exit, findsOneWidget);
 
       await tester.tap(findTooltip('Play'));
@@ -398,6 +404,11 @@ void registerWidgetFullScreenVideoTests() {
       await tester.pump(const Duration(seconds: 10));
       expect(find.byType(Slider), findsOneWidget);
       expect(harness.controller.value.position, isNot(Duration.zero));
+
+      // Not even a tap with a second finger takes the bar away.
+      await tester.tapAt(const Offset(200, 100), pointer: 9);
+      await tester.pumpAndSettle();
+      expect(find.byType(Slider), findsOneWidget);
 
       await drag.up();
       await tester.pump(const Duration(seconds: 3));

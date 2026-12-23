@@ -378,7 +378,11 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     _scheduleHide();
   }
 
+  /// Hides the controls, on a tap even while the video is paused: that is how
+  /// to see the whole of a still frame.
   void _hideControls() {
+    // A second finger must not take the seek bar from under the first.
+    if (_seeking) return;
     _hideTimer?.cancel();
     // A control may hold the keyboard focus; take it back before it goes.
     if (_focusNode.hasFocus) _focusNode.requestFocus();
