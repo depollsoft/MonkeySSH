@@ -15361,6 +15361,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         context: context,
         requestFocus: terminalOverlayRouteRequestFocus(context),
         isScrollControlled: true,
+        useSafeArea: true,
         showDragHandle: true,
         builder: (context) {
           final theme = Theme.of(context);

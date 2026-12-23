@@ -2003,6 +2003,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     final result = await showModalBottomSheet<KeyboardToolbarSnippet>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       requestFocus: terminalOverlayRouteRequestFocus(context),
       builder: (context) => DraggableScrollableSheet(
         maxChildSize: 0.8,

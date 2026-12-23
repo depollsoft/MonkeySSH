@@ -2268,6 +2268,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }) => showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     showDragHandle: true,
     builder: (sheetContext) => AcpResourceTextSheet(
       resource: resource,
@@ -4297,6 +4298,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         unawaited(
           showModalBottomSheet<void>(
             context: context,
+            useSafeArea: true,
             showDragHandle: true,
             builder: (_) => SafeArea(
               child: SingleChildScrollView(

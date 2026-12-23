@@ -375,6 +375,7 @@ Future<void> showSftpBrowserViewOptions(
   showDragHandle: true,
   // Sized to its options, scrolling only when the screen is too short.
   isScrollControlled: true,
+  useSafeArea: true,
   builder: (context) =>
       _SftpBrowserViewOptionsSheet(initial: settings, onChanged: onChanged),
 );

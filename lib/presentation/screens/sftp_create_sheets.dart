@@ -54,6 +54,7 @@ Future<SftpAddAction?> showSftpAddActionSheet(
   context: context,
   showDragHandle: true,
   isScrollControlled: true,
+  useSafeArea: true,
   builder: (context) => _SftpAddActionSheet(directoryPath: directoryPath),
 );
 
@@ -74,6 +75,7 @@ Future<SftpCreateFileResult?> showSftpCreateFileSheet(
   context: context,
   showDragHandle: true,
   isScrollControlled: true,
+  useSafeArea: true,
   builder: (context) => _SftpCreateFileSheet(
     directoryPath: directoryPath,
     existingEntries: existingEntries,

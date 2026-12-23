@@ -53,6 +53,7 @@ Future<TerminalCommandBlockAction?> showTerminalCommandBlockActionSheet(
 }) => showModalBottomSheet<TerminalCommandBlockAction>(
   context: context,
   isScrollControlled: true,
+  useSafeArea: true,
   showDragHandle: true,
   builder: (sheetContext) => _TerminalCommandBlockActionSheet(
     block: block,
@@ -70,6 +71,7 @@ Future<TerminalCommandBlock?> showTerminalCommandBlocksListSheet(
 }) => showModalBottomSheet<TerminalCommandBlock>(
   context: context,
   isScrollControlled: true,
+  useSafeArea: true,
   showDragHandle: true,
   builder: (sheetContext) => _TerminalCommandBlocksListSheet(blocks: blocks),
 );
@@ -83,6 +85,7 @@ Future<TerminalEscalationTarget?> showTerminalEscalationTargetSheet(
 }) => showModalBottomSheet<TerminalEscalationTarget>(
   context: context,
   isScrollControlled: true,
+  useSafeArea: true,
   showDragHandle: true,
   builder: (sheetContext) => _TerminalEscalationTargetSheet(
     activeSessions: activeSessions,
