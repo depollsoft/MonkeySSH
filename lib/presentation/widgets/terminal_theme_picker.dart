@@ -525,6 +525,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
   void _handleCustomThemeLongPress(TerminalThemeData theme) {
     showModalBottomSheet<void>(
       context: context,
+      useSafeArea: true,
       requestFocus: terminalOverlayRouteRequestFocus(context),
       builder: (context) => SafeArea(
         child: Column(

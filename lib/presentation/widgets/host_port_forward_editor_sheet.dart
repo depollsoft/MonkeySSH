@@ -30,6 +30,7 @@ Future<HostPortForwardEditorResult?> showHostPortForwardEditorSheet({
 }) => showModalBottomSheet<HostPortForwardEditorResult>(
   context: context,
   isScrollControlled: true,
+  useSafeArea: true,
   isDismissible: false,
   enableDrag: false,
   requestFocus: requestFocus,

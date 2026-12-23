@@ -167,6 +167,7 @@ Future<void> showAgentForwardingDetailsSheet({
   context: context,
   showDragHandle: true,
   isScrollControlled: true,
+  useSafeArea: true,
   builder: (context) => _AgentForwardingDetails(forwarding: forwarding),
 );
 

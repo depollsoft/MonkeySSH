@@ -1112,6 +1112,7 @@ class _PortForwardBrowserScreenState
     final isImage = captureType == BrowserMediaCaptureType.image;
     return showModalBottomSheet<_BrowserFileSource>(
       context: context,
+      useSafeArea: true,
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,

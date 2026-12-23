@@ -1900,6 +1900,7 @@ class _HostRow extends ConsumerWidget {
     // uses its own ConsumerWidget ref instead of capturing the row's ref.
     final selection = await showModalBottomSheet<String>(
       context: context,
+      useSafeArea: true,
       builder: (context) => SafeArea(
         child: ListView.builder(
           shrinkWrap: true,

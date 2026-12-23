@@ -684,6 +684,7 @@ Future<void> showMcpUiResourceSourceSheet(
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     showDragHandle: true,
     builder: (sheetContext) =>
         AcpResourceTextSheet(resource: ref, text: sourceText),

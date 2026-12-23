@@ -100,6 +100,7 @@ Future<void> showKeyboardShortcutsSheet(BuildContext context) =>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       showDragHandle: true,
       builder: (context) => const KeyboardShortcutsSheet(),
     );

@@ -2318,6 +2318,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       context: context,
       // Sized to its options, scrolling only when the screen is too short.
       isScrollControlled: true,
+      useSafeArea: true,
       builder: (context) => SafeArea(
         child: SingleChildScrollView(
           child: Column(

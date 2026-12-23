@@ -292,6 +292,7 @@ class _RemoteMarkdownViewerScreenState
     final index = await showModalBottomSheet<int>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       showDragHandle: true,
       builder: (context) =>
           _ContentsSheet(headings: headings, currentIndex: current),
