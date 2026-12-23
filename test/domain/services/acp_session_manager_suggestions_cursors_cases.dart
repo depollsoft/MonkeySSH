@@ -845,6 +845,68 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         expect(state.notices, isEmpty);
       });
 
+      test(
+        'forgets the subagents it removes, even one still running',
+        () async {
+          void launch(String child, {String? from}) =>
+              agent.push(from ?? key.acpSessionId, {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': child,
+                'title': child,
+                'state': {'state': 'running'},
+              });
+          void work(String child) => agent
+            ..push(child, {
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'm-$child',
+              'content': {'type': 'text', 'text': 'from $child'},
+            })
+            ..push(child, {
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'tool-$child',
+              'title': 'Search',
+              'status': 'in_progress',
+            });
+          Set<String> shown() {
+            final state = v2.state.byKeyValue(key.value)!;
+            return {
+              ...state.childStates.keys,
+              for (final tool in state.liveTools.values) tool.sessionId,
+              for (final entry in state.timeline.entries)
+                if (entry case AcpActivityRecord(kind: 'child', :final id)) id,
+              for (final entry in state.timeline.entries)
+                if (entry case AcpMessageEntry(:final parentToolCallId?))
+                  ?acpChildSessionId(parentToolCallId),
+            };
+          }
+
+          launch('kept');
+          work('kept');
+          await _pump();
+          await send('third');
+          launch('gone');
+          work('gone');
+          launch('below', from: 'gone');
+          work('below');
+          await _pump();
+          expect(shown(), {'kept', 'gone', 'below'});
+
+          expect(await v2.rewindSession(key, 'before:u3'), _rewound);
+          await _pump();
+          expect(shown(), {'kept'});
+
+          // They do not know that they were removed.
+          launch('gone');
+          work('gone');
+          launch('later', from: 'below');
+          work('later');
+          work('kept');
+          await _pump();
+          expect(shown(), {'kept'});
+          expect(messages(), isNot(contains('from gone')));
+        },
+      );
+
       test('says so when it cannot tell what was removed', () async {
         agent.push(key.acpSessionId, {
           'sessionUpdate': 'session_rewound',

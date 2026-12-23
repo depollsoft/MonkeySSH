@@ -7794,6 +7794,11 @@ class _SessionController {
         AcpJson.object(fields['_meta'])?['monkeyssh'],
       )?['permissionPolicy'] ==
       'ask';
+
+  /// Subagents launched by history that a rewind removed. One can still be
+  /// running. Its requests are shown, since it waits for the answer, but
+  /// nothing else brings it back unless a load does.
+  final _rewoundChildren = <String>{};
   final _childLabels = <String, AcpChildLabel>{};
   Map<String, AcpChildLabel>? _loadingChildLabels;
   Map<String, ({bool needsTitle, bool needsDescription})>?
@@ -11611,6 +11616,18 @@ class _SessionController {
         return;
       }
       final historical = _isActivelyLoadingSession;
+      if (historical) {
+        _rewoundChildren.remove(child);
+      } else if (_rewoundChildren.contains(notification.sessionId)) {
+        _rememberRewoundChildren({child});
+      }
+      if (_rewoundChildren.contains(child)) {
+        final reported = AcpJson.objectField(fields, 'state');
+        if (!notification.isReplay && reported?['state'] == 'idle') {
+          _settleIdleChildRequests(child, reported, receivedRequests);
+        }
+        return;
+      }
       if (fields.containsKey('title') || fields.containsKey('description')) {
         if (historical) {
           final target = _loadingChildLabels;
@@ -11666,15 +11683,8 @@ class _SessionController {
         }
         final reported = AcpJson.objectField(fields, 'state');
         final state = reported?['state'];
-        if (state == 'idle' && child.startsWith(kAcpCopilotTaskSessionPrefix)) {
-          attachment.capabilityService?.clearTrackedToolCalls(child);
-        }
-        if (state == 'idle' && reported?['stopReason'] == 'cancelled') {
-          attachment.client.cancelBufferedSessionRequests(
-            child,
-            through: receivedRequests ?? attachment.client.receivedRequestCount,
-          );
-          unawaited(attachment.capabilityService?.cancelSessionRequests(child));
+        if (state == 'idle') {
+          _settleIdleChildRequests(child, reported, receivedRequests);
         }
         final idleUsage = state == 'idle'
             ? AcpTokenUsage.tryFromJson(reported?['usage'])
@@ -11752,7 +11762,9 @@ class _SessionController {
       }
     }
     if (notification.update case final AcpToolCallUpdate update
-        when !notification.isReplay && !_isActivelyLoadingSession) {
+        when !notification.isReplay &&
+            !_isActivelyLoadingSession &&
+            !_rewoundChildren.contains(notification.sessionId)) {
       _recordLiveTool(notification.sessionId, update);
     }
     if (notification.sessionId == _key.acpSessionId &&
@@ -12038,6 +12050,49 @@ class _SessionController {
     target.remove(child);
     if (target.length >= 256) target.remove(target.keys.first);
     target[child] = label;
+  }
+
+  /// Withdraws what a subagent still asked once it stopped.
+  void _settleIdleChildRequests(
+    String child,
+    AcpJsonMap? reported,
+    int? receivedRequests,
+  ) {
+    if (child.startsWith(kAcpCopilotTaskSessionPrefix)) {
+      attachment.capabilityService?.clearTrackedToolCalls(child);
+    }
+    if (reported?['stopReason'] == 'cancelled') {
+      attachment.client.cancelBufferedSessionRequests(
+        child,
+        through: receivedRequests ?? attachment.client.receivedRequestCount,
+      );
+      unawaited(attachment.capabilityService?.cancelSessionRequests(child));
+    }
+  }
+
+  void _rememberRewoundChildren(Set<String> children) {
+    _rewoundChildren.addAll(children);
+    while (_rewoundChildren.length > 256) {
+      _rewoundChildren.remove(_rewoundChildren.first);
+    }
+  }
+
+  Set<String> _childrenInTimeline() => {
+    for (final entry in _timelineBuilder.snapshot().entries)
+      if (entry is AcpActivityRecord && entry.kind == 'child') entry.id,
+  };
+
+  /// [children] and every subagent below them.
+  Set<String> _withDescendants(Set<String> children) {
+    final all = {...children};
+    if (all.isEmpty) return all;
+    for (var grew = true; grew;) {
+      grew = false;
+      for (final MapEntry(key: child, value: parent) in _childParents.entries) {
+        if (all.contains(parent) && all.add(child)) grew = true;
+      }
+    }
+    return all;
   }
 
   static bool _isChildWorking(String status) =>
@@ -12397,17 +12452,17 @@ class _SessionController {
     bool toTimeline = true,
   }) {
     final update = notification.update;
-    // Asked before the timeline drops the cursor along with the history.
-    final rewoundOutOfSight =
+    // Sent before the rewind that removed the subagent was applied.
+    if (_rewoundChildren.contains(notification.sessionId)) return;
+    final rewinds =
         update is AcpSessionRewoundUpdate &&
         notification.sessionId == _key.acpSessionId &&
-        _historicalNotifications[notification] != true &&
-        !_timelineBuilder.canPlaceCursor(update.cursorId);
-    if (update is AcpSessionRewoundUpdate &&
-        notification.sessionId == _key.acpSessionId &&
-        _historicalNotifications[notification] != true) {
-      _rewoundCursorId = update.cursorId;
-    }
+        _historicalNotifications[notification] != true;
+    // Asked before the timeline drops the cursor along with the history.
+    final rewoundOutOfSight =
+        rewinds && !_timelineBuilder.canPlaceCursor(update.cursorId);
+    if (rewinds) _rewoundCursorId = update.cursorId;
+    final childrenBefore = rewinds ? _childrenInTimeline() : const <String>{};
     if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
       // anything else written here, so the list stays short.
@@ -12433,6 +12488,10 @@ class _SessionController {
         _loadingTimelineBuilder ?? _timelineBuilder,
       );
     }
+    final rewoundChildren = childrenBefore.isEmpty
+        ? childrenBefore
+        : _withDescendants(childrenBefore.difference(_childrenInTimeline()));
+    if (rewoundChildren.isNotEmpty) _rememberRewoundChildren(rewoundChildren);
     if (!notification.isReplay && !_isActivelyLoadingSession) {
       final isChild = notification.sessionId != _key.acpSessionId;
       final safeProviderId = isAcpAppDefinedProviderId(_key.providerId)
@@ -12615,6 +12674,19 @@ class _SessionController {
               notices: rewoundOutOfSight
                   ? _enqueueNotice(next.notices, _rewoundOutOfSightNotice)
                   : null,
+              childStates: rewoundChildren.isEmpty
+                  ? null
+                  : (Map.of(next.childStates)
+                      ..removeWhere((id, _) => rewoundChildren.contains(id))),
+              childUsages: rewoundChildren.isEmpty
+                  ? null
+                  : (Map.of(next.childUsages)
+                      ..removeWhere((id, _) => rewoundChildren.contains(id))),
+              liveTools: rewoundChildren.isEmpty
+                  ? null
+                  : (Map.of(next.liveTools)..removeWhere(
+                      (_, tool) => rewoundChildren.contains(tool.sessionId),
+                    )),
             );
             if (rewoundOutOfSight) {
               _diagnostics.warning('acp.session', 'rewind_not_placed');
