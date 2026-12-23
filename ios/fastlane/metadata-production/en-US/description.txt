@@ -9,7 +9,7 @@ Keep your agents in line
 - See who is working, who is waiting and who is slacking on every connected host.
 - Get a notification when an agent finishes or needs a decision, even with the app closed. You choose which hosts may bother you.
 - Short on staff? Start any agent installed on your machine from the window list. No interview needed.
-- Queue the next task, steer the current one, or attach a photo of the bug. The controls depend on the agent.
+- Queue the next task, steer the current one, or share a screenshot of the bug from another app. The controls depend on the agent.
 
 Make Claude manage Codex
 
@@ -35,7 +35,7 @@ A full terminal, too
 
 Your keys are none of our business
 
-- There is no account. SSH goes straight from the app to your machine, and your hosts, keys and settings stay on your device. Lock them with a PIN or biometrics.
+- There is no account. SSH goes straight from the app to your machine, and your hosts, keys and settings stay on your devices. Lock them with a PIN or biometrics.
 - Analytics and crash reports are off until you turn them on. They exclude commands, terminal output, paths, host names, user names, clipboard contents and credentials.
 - Push notifications are off by default too. Their details are encrypted, so only your device can read them.
 - MonkeySSH is open source under the MIT license. Go snoop: https://github.com/depollsoft/MonkeySSH
@@ -44,7 +44,7 @@ What is free, and what isn't
 
 SSH, the terminal, SFTP, one connected native chat, and the choice between native and terminal agent windows are free.
 
-MonkeySSH Pro is for people with too many agents. It adds parallel native chats with instant switching and session forks, launch presets and recent-session discovery, Agent Management and usage rings for supported agents, SSH agent forwarding, auto-connect automation, encrypted transfers and migration packages, and host-specific themes.
+MonkeySSH Pro is for people with too many agents. It adds parallel native chats with instant switching and session forks, launch presets and recent-session discovery, Agent Management and usage rings for supported agents, SSH agent forwarding, auto-connect automation, nearby sync between your devices, encrypted transfers and migration packages, and host-specific themes.
 
 You need a machine you can reach over SSH, with the agents you want installed and signed in. Agent names belong to their owners, who have not endorsed this monkey.
 
