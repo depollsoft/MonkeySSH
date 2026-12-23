@@ -4744,6 +4744,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	now := b.clock()
 	// A held turn also ends when its last working child goes quiet.
 	b.settleHeldTurnsLocked(now)
+	b.releaseStaleRewindsLocked()
 	info := acpBridgeInfo{
 		ID:              b.id,
 		ProviderID:      b.providerID,
@@ -4784,6 +4785,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.releaseStaleRewindsLocked()
 	return len(b.clients) == 0 && len(b.pendingRequests) == 0 &&
 		len(b.inFlightTurns) == 0 && len(b.push.activeTurns) == 0 && b.activeSubagentCountLocked(now) == 0 &&
 		now.Sub(b.lastActivity) >= acpIdleTimeout
@@ -4812,6 +4814,7 @@ func (b *acpBridge) hasKnownSessionLocked(sessionID string) bool {
 
 func (b *acpBridge) busyReasonLocked(now time.Time) string {
 	b.settleHeldTurnsLocked(now)
+	b.releaseStaleRewindsLocked()
 	if len(b.inFlightTurns) > 0 || len(b.push.activeTurns) > 0 {
 		return "native ACP chat is still responding"
 	}

@@ -299,6 +299,31 @@ func TestAcpRewindKeepsPromptsOfOtherDevicesOut(t *testing.T) {
 	}
 }
 
+// A rewind the agent never answers holds the queue for a while, not for good.
+func TestAcpRewindWithoutAnAnswerLetsTheQueueGoOn(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	clock := newTestLeaseClock(bridge)
+	ipad := attachQueueClient(t, bridge, "iPad", testTokenIPad, "s")
+	ipad.expectQueue("s", "")
+	iphone := attachQueueClient(t, bridge, "iPhone", testTokenIPhone, "s")
+	iphone.expectQueue("s", "")
+
+	sendTestClientInput(t, ipad.conn, testRewindInput)
+	nextProviderLine(t, lines)
+	if reason := iphone.add("s", "q1", "run the tests"); reason != "" {
+		t.Fatalf("add refused: %s", reason)
+	}
+	expectNoProviderLine(t, lines)
+
+	clock.Advance(acpRewindMaxWait)
+	requestID := nextQueuedSend(t, lines, "s", "run the tests")
+	endTestTurn(t, bridge, requestID)
+	if info := bridge.snapshot(); info.InFlightTurn != 0 {
+		t.Fatalf("in flight = %d, want the rewind forgotten", info.InFlightTurn)
+	}
+}
+
 func TestAcpRewindOfOneSessionLeavesOthersAlone(t *testing.T) {
 	bridge := newTestAcpBridge()
 	trackTranscriptTestRequest(t, bridge, testRewindInput)

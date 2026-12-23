@@ -302,13 +302,31 @@ var (
 // rewindInFlightLocked reports whether the agent was asked to rewind
 // sessionID and has not answered.
 func (b *acpBridge) rewindInFlightLocked(sessionID string) bool {
-	now := b.clock()
+	b.releaseStaleRewindsLocked()
 	for _, rewind := range b.rewindRequests {
-		if rewind.sessionID == sessionID && now.Sub(rewind.since) < acpRewindMaxWait {
+		if rewind.sessionID == sessionID {
 			return true
 		}
 	}
 	return false
+}
+
+// releaseStaleRewindsLocked stops counting a rewind the agent never answered
+// as in flight, so that it holds up neither prompts nor the queue, and does
+// not make the chat look busy.
+func (b *acpBridge) releaseStaleRewindsLocked() {
+	if len(b.rewindRequests) == 0 {
+		return
+	}
+	now := b.clock()
+	for id, rewind := range b.rewindRequests {
+		if now.Sub(rewind.since) < acpRewindMaxWait {
+			continue
+		}
+		delete(b.rewindRequests, id)
+		delete(b.inFlightTurns, id)
+		delete(b.inFlightSessions, id)
+	}
 }
 
 // admitPrompt counts a prompt or a steer a client sends as in flight, or
