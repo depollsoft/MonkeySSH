@@ -50,6 +50,10 @@ const (
 	// drains the retained replay, which it reads from the bridge's own event
 	// slice rather than a copy.
 	acpClientLiveQueueCapacity = 1024 + 4
+	// While a history load runs, the provider's output is read only as fast as
+	// the clients take it: past this many queued frames the reader waits. The
+	// rest of the queue is for frames that do not come from the provider.
+	acpLoadQueueHighWater = acpClientLiveQueueCapacity / 2
 	// Provider requests the bridge answered as cancelled, remembered so a
 	// late client response is not forwarded as a second answer.
 	acpCancelledRequestMemory = 1024
@@ -259,6 +263,8 @@ type acpBridgeClient struct {
 	send     chan acpWireMessage
 	done     chan struct{}
 	doneOnce sync.Once
+	// room is signalled when a frame leaves send; see waitForLoadClients.
+	room chan struct{}
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
@@ -306,6 +312,13 @@ func (c *acpBridgeClient) cancel() {
 		close(c.done)
 		_ = c.conn.Close()
 	})
+}
+
+func (c *acpBridgeClient) noteRoom() {
+	select {
+	case c.room <- struct{}{}:
+	default:
+	}
 }
 
 type acpBridge struct {
@@ -1620,12 +1633,47 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 	}
 }
 
+// waitForLoadClients holds back the provider's next frame while a history load
+// runs and an attached client has yet to take what is queued for it.
+//
+// A load replays a whole conversation as fast as the agent can write, tens of
+// thousands of frames that can exceed the retained replay. A client that fell
+// behind used to be detached, and by the time it was back the bridge no longer
+// had the output it missed, so it had to load again, with the same result.
+//
+// A client that takes nothing cannot hold the agent for long: its writer's
+// deadline detaches it. Outside a load the agent never waits for a client.
+func (b *acpBridge) waitForLoadClients() {
+	for {
+		var behind *acpBridgeClient
+		b.mu.Lock()
+		if len(b.loadingSessions) > 0 {
+			for _, client := range b.clients {
+				if len(client.send) >= acpLoadQueueHighWater {
+					behind = client
+					break
+				}
+			}
+		}
+		b.mu.Unlock()
+		if behind == nil {
+			return
+		}
+		select {
+		case <-behind.room:
+		case <-behind.done:
+		case <-behind.displaced:
+		}
+	}
+}
+
 func (b *acpBridge) readProviderOutput(stdout io.Reader) {
 	reader := bufio.NewReader(stdout)
 	for {
 		raw, err := readBoundedAcpLine(reader)
 		if len(raw) > 0 {
 			if json.Valid(raw) {
+				b.waitForLoadClients()
 				if !b.publish("output", raw, "", nil) {
 					b.failProviderProtocol()
 					return
@@ -3805,6 +3853,7 @@ func (b *acpBridge) handleAttach(
 		conn:           conn,
 		send:           make(chan acpWireMessage, acpClientLiveQueueCapacity),
 		done:           make(chan struct{}),
+		room:           make(chan struct{}, 1),
 		label:          lease.label,
 		token:          lease.token,
 		leaseAware:     lease.aware,
@@ -4444,6 +4493,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 			writeLeaseNotice(client)
 			return
 		case message = <-client.send:
+			client.noteRoom()
 		}
 		if err := writeAcpWireFrame(bw, message); err != nil {
 			b.detachClient(client.id)
@@ -4471,6 +4521,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 				case <-client.displaced:
 					displaced = true
 				case next := <-client.send:
+					client.noteRoom()
 					if err := writeAcpWireFrame(bw, next); err != nil {
 						b.detachClient(client.id)
 						return
