@@ -64,12 +64,16 @@ final class AcpSessionWorkspaceOptions {
     List<String>? mcpServerIds,
     List<String> additionalDirectories = const <String>[],
     Map<String, Object> initialConfigOptions = const <String, Object>{},
+    Set<String> initialConfigModelOptionIds = const <String>{},
   }) : mcpServerIds = mcpServerIds == null
            ? null
            : List<String>.unmodifiable(mcpServerIds),
        additionalDirectories = List<String>.unmodifiable(additionalDirectories),
        initialConfigOptions = Map<String, Object>.unmodifiable(
          initialConfigOptions,
+       ),
+       initialConfigModelOptionIds = Set<String>.unmodifiable(
+         initialConfigModelOptionIds,
        );
 
   /// User-authored instructions to apply on session setup.
@@ -93,6 +97,11 @@ final class AcpSessionWorkspaceOptions {
   /// them, and only to an agent that advertises `sessionCapabilities.options`.
   final Map<String, Object> initialConfigOptions;
 
+  /// Option ids from [initialConfigOptions] known to be model selectors (even
+  /// when their id is not literally `model`), so merging with saved options
+  /// always applies the model before dependent options such as effort.
+  final Set<String> initialConfigModelOptionIds;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -110,6 +119,10 @@ final class AcpSessionWorkspaceOptions {
           const ListEquality<Object>().equals(
             _flatConfigEntries(initialConfigOptions),
             _flatConfigEntries(other.initialConfigOptions),
+          ) &&
+          setEquals(
+            initialConfigModelOptionIds,
+            other.initialConfigModelOptionIds,
           );
 
   @override
@@ -121,6 +134,7 @@ final class AcpSessionWorkspaceOptions {
         : const ListEquality<String>().hash(mcpServerIds),
     const ListEquality<String>().hash(additionalDirectories),
     Object.hashAll(_flatConfigEntries(initialConfigOptions)),
+    Object.hashAllUnordered(initialConfigModelOptionIds),
   );
 
   /// Keys and values in order: the agent applies the entries in list order.

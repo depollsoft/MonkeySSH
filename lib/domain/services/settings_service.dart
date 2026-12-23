@@ -127,6 +127,10 @@ abstract final class SettingKeys {
   /// Saved host-scoped coding CLI launch preferences.
   static const hostCliLaunchPreferences = 'host_cli_launch_preferences';
 
+  /// Remembered native-chat config options (model, effort, mode, etc.) keyed
+  /// by host id and ACP provider id.
+  static const acpAgentConfig = 'acp_agent_config';
+
   /// Whether the user visited or dismissed the alert suggestion on this device.
   static const agentAlertOfferDismissed = 'agent_alert_offer_dismissed';
 
@@ -283,6 +287,7 @@ class SettingsService {
   static const _uncachedPrefixes = <String>[
     SettingKeys.nearbySyncKey,
     SettingKeys.nearbySyncState,
+    SettingKeys.acpAgentConfig,
     SettingKeys.acpInlineTranscriptPrefix,
     SettingKeys.acpComposerDraftPrefix,
     SettingKeys.acpComposerDraftChipsPrefix,

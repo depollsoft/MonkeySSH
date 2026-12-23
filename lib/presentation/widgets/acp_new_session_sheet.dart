@@ -36,6 +36,7 @@ import '../../domain/models/acp_session_workspace.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
+import '../../domain/services/acp_agent_config_store.dart';
 import '../../domain/services/acp_custom_provider_host_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_provider_service.dart';
@@ -372,12 +373,20 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     : null) ??
                 (typed.isEmpty ? '~' : typed);
       final manager = ref.read(acpSessionManagerProvider);
+      final configStore = ref.read(acpAgentConfigStoreProvider);
+      final launchPrefs = ref.read(hostCliLaunchPreferencesServiceProvider);
       return AcpNewSessionOptionsController(
         () => manager.newSessionOptions(
           hostId: hostId,
           providerId: providerId,
           cwd: cwd,
         ),
+        loadSaved: () async =>
+            (await configStore.read(hostId, providerId)).configOptions,
+        loadSavedPermissionOptionIds: () async =>
+            (await configStore.read(hostId, providerId)).permissionOptionIds,
+        skipSavedPermissions: () async =>
+            (await launchPrefs.getPreferencesForHost(hostId)).startInYoloMode,
       )..start();
     });
   }
@@ -472,9 +481,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     String providerId,
   ) {
     final options = _workspace.options;
+    final optionsController = _sessionOptions[(hostId, providerId)];
     final picks =
-        _sessionOptions[(hostId, providerId)]?.initialConfigOptions ??
-        const <String, Object>{};
+        optionsController?.initialConfigOptions ?? const <String, Object>{};
     if (picks.isEmpty) return options;
     return AcpSessionWorkspaceOptions(
       instructions: options.instructions,
@@ -482,6 +491,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       mcpServerIds: options.mcpServerIds,
       additionalDirectories: options.additionalDirectories,
       initialConfigOptions: picks,
+      initialConfigModelOptionIds:
+          optionsController?.modelOptionIds ?? const <String>{},
     );
   }
 
