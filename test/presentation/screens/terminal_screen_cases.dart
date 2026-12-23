@@ -505,7 +505,10 @@ class _LifecycleSshSession extends SshSession {
   }
 }
 
-class _MockMonetizationService extends Mock implements MonetizationService {}
+class _MockMonetizationService extends Mock implements MonetizationService {
+  @override
+  Future<void> refreshCatalog() async {}
+}
 
 class _MockAgentManagementService extends Mock
     implements AgentManagementService {

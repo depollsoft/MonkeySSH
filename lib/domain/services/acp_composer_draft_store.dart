@@ -203,7 +203,11 @@ class AcpComposerDraftStore {
     }
     // Queued ahead of the write, so this session's row is never pruned.
     unawaited(_pruneOnce());
-    return _run('save_failed', () => _write(identity, draft, savedAt: savedAt));
+    return _run('save_failed', () async {
+      if (!_unreadable.contains(identity.value)) {
+        await _write(identity, draft, savedAt: savedAt);
+      }
+    });
   }
 
   /// Forgets and deletes [identity]'s draft, for example when its session is
@@ -231,16 +235,45 @@ class AcpComposerDraftStore {
     final fromKey = from.value;
     final toKey = to.value;
     if (fromKey == toKey) return save(to, draft);
-    final notice = _pendingNotices.remove(fromKey);
-    if (notice != null) _pendingNotices[toKey] = notice;
-    if (_unreadable.contains(fromKey)) {
-      _unreadable.add(toKey);
-      _remembered.remove(fromKey);
-      remember(to, draft);
+    if (_forgottenHosts.contains(from.hostId) ||
+        _forgottenHosts.contains(to.hostId)) {
       return Future<void>.value();
     }
-    final saved = save(to, draft);
-    return Future.wait(<Future<void>>[saved, clear(from)]);
+    if (_unreadable.contains(fromKey)) _unreadable.add(toKey);
+    final checkDestination = !_seen.contains(toKey);
+    final notice = _pendingNotices[fromKey];
+    if (notice != null && !draft.isEmpty) _pendingNotices[toKey] = notice;
+    remember(to, draft);
+    if (_unreadable.contains(toKey)) return Future<void>.value();
+
+    final savedAt = _clock().toUtc();
+    for (final attachment in draft.attachments) {
+      _addedAt[attachment.candidate] ??= savedAt;
+    }
+    final source = _remembered[fromKey];
+    _invalidate(fromKey);
+    _seen.add(fromKey);
+    unawaited(_pruneOnce());
+    return _run('move_failed', () async {
+      if (_unreadable.contains(toKey)) return;
+      if (checkDestination) {
+        try {
+          if (await _settings.getString(_draftKey(to)) != null) {
+            await _settings.getString(_chipsKey(to));
+          }
+        } on Object {
+          _unreadable.add(toKey);
+          rethrow;
+        }
+      }
+      await _write(to, draft, savedAt: savedAt, removeSource: from);
+      // Only retire the source after commit. A newer edit there wins.
+      _savedChips.remove(fromKey);
+      if (identical(_remembered[fromKey], source)) {
+        remember(from, _empty);
+        _pendingNotices.remove(fromKey);
+      }
+    });
   }
 
   /// Moves the draft of [from], a new session that was being set up, to
@@ -583,10 +616,17 @@ class AcpComposerDraftStore {
     AcpComposerDraftSnapshot draft, {
     required DateTime savedAt,
     bool rewriteChips = false,
+    AcpComposerDraftIdentity? removeSource,
   }) async {
     final key = identity.value;
+    final removals = <String, String?>{
+      if (removeSource != null) ...{
+        _draftKey(removeSource): null,
+        _chipsKey(removeSource): null,
+      },
+    };
     if (draft.isEmpty) {
-      await _deleteRows(identity);
+      await _deleteRows(identity, removals);
       return;
     }
     final attachments = <AcpSavedDraftAttachment>[];
@@ -662,14 +702,19 @@ class AcpComposerDraftStore {
         _chipsKey(identity): chipTexts.isEmpty
             ? null
             : AcpSavedComposerDraft.encodeChips(chipTexts),
+      ...removals,
     });
     _recordChips(key, chipCandidates);
   }
 
-  Future<void> _deleteRows(AcpComposerDraftIdentity identity) async {
+  Future<void> _deleteRows(
+    AcpComposerDraftIdentity identity, [
+    Map<String, String?> removals = const {},
+  ]) async {
     await _settings.setStrings(<String, String?>{
       _draftKey(identity): null,
       _chipsKey(identity): null,
+      ...removals,
     });
     _recordChips(identity.value, const <AcpAttachmentCandidate>[]);
   }

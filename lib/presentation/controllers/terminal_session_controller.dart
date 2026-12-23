@@ -142,7 +142,7 @@ class TerminalSessionController {
     targetSession
       ..clipboardSharingEnabled = enabled
       ..localClipboardReadEnabled = enabled && allowLocalClipboardRead;
-    if (!enabled) {
+    if (!enabled || _isBackgrounded()) {
       stopSync();
       return;
     }

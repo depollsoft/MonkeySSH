@@ -825,6 +825,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
   const TerminalScreen({
     required this.hostId,
     this.connectionId,
+    this.connectionProcessGeneration,
     this.continueTarget,
     this.initialTmuxSessionName,
     this.initialNativeAcpSessionKey,
@@ -851,6 +852,10 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// Optional existing connection ID to reuse.
   final int? connectionId;
+
+  /// Optional process generation for [connectionId] carried from a persisted
+  /// notification payload.
+  final String? connectionProcessGeneration;
 
   /// Exact local selection from Home. Never falls back to a host-wide open.
   final ContinueTarget? continueTarget;
@@ -2542,7 +2547,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       connectionId: () => _connectionId,
       hasActiveShell: () => _shell != null,
       hasError: () => _error != null,
-      isBackgrounded: () => _wasBackgrounded,
+      isBackgrounded: () => _wasBackgrounded || !_terminalVisibility.onstage,
       onSessionMetadataChanged: _handleSessionMetadataChanged,
     );
     _sessionController.wakeLockEnabled = ref.read(
@@ -4108,9 +4113,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     await _loadTheme(reason: 'initial_load');
     if (!mounted) return;
     final sessions = ref.read(activeSessionsProvider.notifier);
+    final validWidgetConnectionId =
+        isCurrentNotificationProcessGeneration(
+          widget.connectionProcessGeneration,
+        )
+        ? widget.connectionId
+        : null;
     await sessions.waitForResumeLivenessProbe(
       hostId: widget.hostId,
-      connectionId: widget.connectionId,
+      connectionId: validWidgetConnectionId,
     );
     if (!mounted) return;
     if (widget.continueTarget case final target?) {
@@ -4127,9 +4138,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           session,
     ];
 
-    var connectionId = widget.connectionId;
+    var connectionId = validWidgetConnectionId;
     if (connectionId != null) {
-      final preferredSession = sessions.getSession(connectionId);
+      final preferredSession = sessions.getSessionForHost(
+        connectionId,
+        hostId: widget.hostId,
+        processGeneration: widget.connectionProcessGeneration,
+      );
       if (preferredSession == null ||
           !isReusableLiveSession(preferredSession)) {
         connectionId = null;
@@ -4343,9 +4358,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _connectionId != reusedSession.connectionId)) {
         return true;
       }
-      final opened = await _openShell(reusedSession);
-      if (opened ||
-          !isCurrentConnect() ||
+      final opened = await _openShell(
+        reusedSession,
+        connectGeneration: connectGeneration,
+      );
+      if (opened) {
+        return true;
+      }
+      if (_connectionCancelled) {
+        _shell = null;
+        unawaited(_releaseShellStreams());
+        _clearOwnedTerminalCallbacks(dropHeldInput: true);
+        _stopSharedClipboardSync();
+        _sessionController.clearObservedSession(session: reusedSession);
+        if (_connectionId == reusedSession.connectionId) {
+          _connectionId = null;
+        }
+        return true;
+      }
+      if (!isCurrentConnect() ||
           (_connectionId != null &&
               _connectionId != reusedSession.connectionId)) {
         return true;
@@ -4377,8 +4408,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     var shouldForceNew = forceNew;
     if (preferredConnectionId != null) {
-      final existingSession = _sessionsNotifier!.getSession(
+      final existingSession = _sessionsNotifier!.getSessionForHost(
         preferredConnectionId,
+        hostId: widget.hostId,
+        processGeneration: preferredConnectionId == widget.connectionId
+            ? widget.connectionProcessGeneration
+            : null,
       );
       if (existingSession != null && !existingSession.isClosing) {
         if (await openReusedSession(existingSession)) {
@@ -4479,14 +4514,82 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
 
       _connectionId = result.connectionId;
-      await _openShell(session);
+      final opened = await _openShell(
+        session,
+        connectGeneration: connectGeneration,
+      );
+      if (!opened) {
+        await _handleUnsuccessfulFreshShellOpen(
+          session: session,
+          reusedConnection: result.reusedConnection,
+          connectGeneration: connectGeneration,
+        );
+      }
       return;
     }
   }
 
-  Future<bool> _openShell(SshSession session) async {
+  Future<void> _handleUnsuccessfulFreshShellOpen({
+    required SshSession session,
+    required bool reusedConnection,
+    required int connectGeneration,
+  }) async {
+    if (_connectionCancelled) {
+      _shell = null;
+      unawaited(_releaseShellStreams());
+      _clearOwnedTerminalCallbacks(dropHeldInput: true);
+      _stopSharedClipboardSync();
+      _sessionController.clearObservedSession(session: session);
+      if (_connectionId == session.connectionId) {
+        _connectionId = null;
+      }
+      if (!reusedConnection) {
+        await _disconnectConnection(session.connectionId);
+      }
+      if (mounted && connectGeneration == _connectGeneration) {
+        setState(() {
+          _isConnecting = false;
+          _error = 'Connection cancelled';
+        });
+        _syncTerminalWakeLock(SshConnectionState.disconnected);
+      }
+      return;
+    }
+
+    if (!mounted || connectGeneration != _connectGeneration) {
+      return;
+    }
+
+    // Invalidate the interrupted startup generation and clear `_isConnecting`
+    // before scheduling resume recovery so a background disconnect during shell
+    // startup cannot strand the connecting view.
+    _connectGeneration++;
+    _shell = null;
+    unawaited(_releaseShellStreams());
+    _clearOwnedTerminalCallbacks(dropHeldInput: true);
+    _stopSharedClipboardSync();
+    _sessionController.clearObservedSession(session: session);
+    if (_wasBackgrounded) {
+      setState(() {
+        _isConnecting = false;
+      });
+      _connectionLostWhileBackgrounded = true;
+      _syncTerminalWakeLock(SshConnectionState.disconnected);
+      return;
+    }
+    setState(() {
+      _isConnecting = false;
+      _error ??= 'Connection closed';
+    });
+    _syncTerminalWakeLock(SshConnectionState.disconnected);
+  }
+
+  Future<bool> _openShell(SshSession session, {int? connectGeneration}) async {
     bool stillOwnsSession() =>
         mounted &&
+        !_connectionCancelled &&
+        (connectGeneration == null ||
+            connectGeneration == _connectGeneration) &&
         identical(session, _activeSession()) &&
         !session.isClosing &&
         (_continuationTarget == null || _continuationCurrent);
@@ -4501,6 +4604,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final showShell =
         _pendingInitialShell &&
         !hasExplicitInitialTarget &&
+        isCurrentNotificationProcessGeneration(
+          widget.connectionProcessGeneration,
+        ) &&
         session.connectionId == widget.connectionId &&
         session.remoteMuxBackend == null;
     _activeNativeAcpSessionKey = hasExplicitInitialTarget || showShell
@@ -4583,6 +4689,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           sharedClipboardEnabled: sharedClipboardEnabled,
           sharedClipboardLocalReadEnabled: sharedClipboardLocalReadEnabled,
           reusedTerminal: true,
+          connectGeneration: connectGeneration,
         );
         if (!stillOwned) return false;
         if (showShell) {
@@ -4726,6 +4833,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sharedClipboardEnabled: sharedClipboardEnabled,
         sharedClipboardLocalReadEnabled: sharedClipboardLocalReadEnabled,
         reusedTerminal: false,
+        connectGeneration: connectGeneration,
       );
       if (!stillOwned) {
         _completePendingOrchestratorAttach(connectionId: session.connectionId);
@@ -4823,9 +4931,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required bool sharedClipboardEnabled,
     required bool sharedClipboardLocalReadEnabled,
     required bool reusedTerminal,
+    int? connectGeneration,
   }) async {
     bool stillOwnsSession() =>
         mounted &&
+        !_connectionCancelled &&
+        (connectGeneration == null ||
+            connectGeneration == _connectGeneration) &&
         identical(session, _activeSession()) &&
         !session.isClosing &&
         _shell != null &&
@@ -14460,6 +14572,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _rememberMonkeyMuxReconnectTarget(_observedSession);
     _prepareTerminalForLostConnection(_observedSession);
     if (_wasBackgrounded) {
+      if (_isConnecting) {
+        _connectGeneration++;
+        if (mounted) {
+          setState(() => _isConnecting = false);
+        } else {
+          _isConnecting = false;
+        }
+      }
       _connectionLostWhileBackgrounded = !suppressAutomaticReconnect;
       return;
     }
@@ -14571,6 +14691,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // If the app is in the background, don't show the error screen
     // immediately — defer it so we can auto-reconnect on resume.
     if (_wasBackgrounded) {
+      if (_isConnecting) {
+        _connectGeneration++;
+        setState(() => _isConnecting = false);
+      }
       _connectionLostWhileBackgrounded = true;
     } else if (connectionId != null &&
         _unconfirmedNotificationReuseConnectionId == connectionId &&
@@ -14713,13 +14837,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       Navigator.of(context).pop();
       return;
     }
+    _connectionCancelled = true;
     final token = _connectionAttempt;
     if (token != null) {
       token.cancel();
     } else if (mounted) {
       setState(() {
         _isConnecting = false;
-        _connectionCancelled = true;
         _error = 'Connection cancelled';
       });
     }
@@ -14944,7 +15068,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       } else {
         _scheduleTerminalSizeRefresh();
       }
-      if (session != null && session.clipboardSharingEnabled) {
+      if (session != null &&
+          session.clipboardSharingEnabled &&
+          _terminalVisibility.onstage) {
         unawaited(_startSharedClipboardSync(session));
       }
       if (_connectionLostWhileBackgrounded && mounted) {
@@ -14990,8 +15116,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _resumePendingLeave();
+    final wasOnstage = _terminalVisibility.onstage;
+    final isOnstage = TickerMode.valuesOf(context).enabled;
     // Covered by an opaque route, the terminal is off stage.
-    _terminalVisibility.onstage = TickerMode.valuesOf(context).enabled;
+    _terminalVisibility.onstage = isOnstage;
+    if (wasOnstage != isOnstage) {
+      _syncTerminalWakeLock();
+      if (!isOnstage) {
+        _stopSharedClipboardSync();
+      } else if (!_wasBackgrounded) {
+        final session = _observedSession;
+        if (session != null && session.clipboardSharingEnabled) {
+          unawaited(_startSharedClipboardSync(session));
+        }
+      }
+    }
     if (_defaultMuxWindow?.pending == true && _canOpenDefaultWindow) {
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _resumeDefaultNativeWindow(),
@@ -15714,9 +15853,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final isOpeningTmuxNavigator = _isExclusiveTerminalActionRunning(
       _TerminalExclusiveAction.tmuxNavigator,
     );
+    final screenSize = MediaQuery.sizeOf(context);
     final displayFold = resolveDisplayFold(
       MediaQueryData(
-        size: MediaQuery.sizeOf(context),
+        size: screenSize,
         displayFeatures: MediaQuery.displayFeaturesOf(context),
       ),
     );
@@ -15735,8 +15875,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         showsMuxNavigatorPage && terminalFoldLayout != TerminalFoldLayout.none;
     final tmuxBarAvailableWidth = max(
       0,
-      MediaQuery.sizeOf(context).width -
-          resolveTmuxBarSafeInsets(MediaQuery.of(context)).horizontal,
+      screenSize.width -
+          resolveTmuxBarSafeInsets(
+            MediaQueryData(
+              size: screenSize,
+              padding: MediaQuery.paddingOf(context),
+              viewPadding: MediaQuery.viewPaddingOf(context),
+            ),
+          ).horizontal,
     ).toDouble();
     _isTmuxBarSidebar =
         showsMuxNavigatorPage &&

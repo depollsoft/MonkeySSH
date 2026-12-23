@@ -42,8 +42,25 @@ import 'package:monkeyssh/presentation/screens/settings/settings_search.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+// ignore: depend_on_referenced_packages
+import 'package:url_launcher_platform_interface/link.dart';
+// ignore: depend_on_referenced_packages
+import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
 import '../support/settings_import_test_helpers.dart';
+
+class _RecordingUrlLauncher extends UrlLauncherPlatform {
+  final launchedUrls = <String>[];
+
+  @override
+  LinkDelegate? get linkDelegate => null;
+
+  @override
+  Future<bool> launchUrl(String url, LaunchOptions options) async {
+    launchedUrls.add(url);
+    return true;
+  }
+}
 
 const _backgroundSshChannel = MethodChannel(
   'xyz.depollsoft.monkeyssh/ssh_service',
@@ -126,12 +143,22 @@ class _NearbyNetwork extends Mock implements NearbyNetwork {}
 class _MockSecureTransferService extends Mock
     implements SecureTransferService {}
 
+class _FixedAuthStateNotifier extends AuthStateNotifier {
+  _FixedAuthStateNotifier(this._value);
+
+  final AuthState _value;
+
+  @override
+  AuthState build() => _value;
+}
+
 Future<void> _pumpSettingsScreen(
   WidgetTester tester, {
   required AppDatabase db,
   bool? pro,
   SecureTransferService? transferService,
   NearbySyncController? nearby,
+  AuthState? authState,
   bool settle = true,
   Size viewport = const Size(390, 844),
   SettingsCategory? initialCategory,
@@ -149,6 +176,7 @@ Future<void> _pumpSettingsScreen(
       );
   final billing = _MockMonetizationService();
   when(() => billing.currentState).thenReturn(access);
+  when(billing.refreshCatalog).thenAnswer((_) async {});
   when(() => billing.canUseFeature(MonetizationFeature.agentManagement))
       .thenAnswer((_) async => pro ?? false);
   when(() => billing.canUseFeature(MonetizationFeature.migrationImportExport))
@@ -165,7 +193,11 @@ Future<void> _pumpSettingsScreen(
           monetizationStateProvider.overrideWith((ref) => Stream.value(access)),
         ],
         authServiceProvider.overrideWithValue(FakeAuthService()),
-        authStateProvider.overrideWith(MockAuthStateNotifier.new),
+        authStateProvider.overrideWith(
+          authState == null
+              ? MockAuthStateNotifier.new
+              : () => _FixedAuthStateNotifier(authState),
+        ),
       ],
       child: MaterialApp(
         home: SettingsScreen(initialCategory: initialCategory),
@@ -2066,6 +2098,19 @@ void main() {
 
       await tester.tap(find.text('Change PIN'));
       await tester.pumpAndSettle();
+      expect(
+        tester.widget<AlertDialog>(find.byType(AlertDialog)).scrollable,
+        isTrue,
+      );
+      final currentPinField = tester.widget<TextField>(
+        find.descendant(
+          of: find.widgetWithText(TextFormField, 'Current PIN'),
+          matching: find.byType(TextField),
+        ),
+      );
+      expect(currentPinField.autofocus, isTrue);
+      expect(currentPinField.textInputAction, TextInputAction.next);
+
       await tester.enterText(
         find.widgetWithText(TextFormField, 'Current PIN'),
         '1234',
@@ -2079,7 +2124,7 @@ void main() {
         '567890',
       );
 
-      await tester.tap(find.widgetWithText(FilledButton, 'Change'));
+      await tester.testTextInput.receiveAction(TextInputAction.done);
       // The dialog's fields rebuild while its route animates out, so the
       // controllers must outlive the pop.
       await tester.pumpAndSettle();
@@ -2088,6 +2133,54 @@ void main() {
       expect(find.byType(AlertDialog), findsNothing);
       expect(find.text('PIN changed successfully'), findsOneWidget);
     });
+
+    testWidgets(
+      'Security & Privacy includes a Privacy Policy link tile under privacy',
+      (tester) async {
+        final previousLauncher = UrlLauncherPlatform.instance;
+        final launcher = _RecordingUrlLauncher();
+        UrlLauncherPlatform.instance = launcher;
+        addTearDown(() => UrlLauncherPlatform.instance = previousLauncher);
+
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.security);
+
+        await tester.scrollUntilVisible(find.text('Privacy Policy'), 200);
+        await tester.tap(find.text('Privacy Policy'));
+        await tester.pumpAndSettle();
+
+        expect(launcher.launchedUrls, [
+          'https://github.com/depollsoft/MonkeySSH/blob/main/docs/privacy-policy.md',
+        ]);
+      },
+    );
+
+    testWidgets(
+      'Agents extension rows match settings secondary styling and rounded chevron',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.agents);
+
+        for (final key in const [
+          ValueKey('settings-acp-custom-providers'),
+          ValueKey('settings-acp-mcp-servers'),
+        ]) {
+          final tileFinder = find.byKey(key);
+          await tester.scrollUntilVisible(tileFinder, 200);
+          final tile = tester.widget<ListTile>(tileFinder);
+          final trailingIcon = tile.trailing! as Icon;
+          expect(trailingIcon.icon, Icons.chevron_right_rounded);
+          final leadingIcon = tile.leading! as Icon;
+          expect(leadingIcon.color, isNotNull);
+          final subtitle = tile.subtitle! as Text;
+          expect(subtitle.style?.color, equals(leadingIcon.color));
+        }
+      },
+    );
 
     testWidgets('recovers the change PIN dialog after unexpected failures', (
       tester,
@@ -2941,5 +3034,90 @@ void main() {
         );
       }
     });
+
+    testWidgets(
+      'Hide screen in app switcher defaults off without app lock and persists toggle',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          authState: AuthState.notConfigured,
+        );
+        await _openCategory(tester, SettingsCategory.security);
+
+        final tileFinder = find.widgetWithText(
+          SwitchListTile,
+          'Hide screen in app switcher',
+        );
+        await tester.scrollUntilVisible(
+          tileFinder,
+          200,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.widget<SwitchListTile>(tileFinder).value, isFalse);
+        expect(find.text('App switcher preview stays visible'), findsOneWidget);
+
+        await tester.tap(tileFinder);
+        await tester.pumpAndSettle();
+
+        expect(tester.widget<SwitchListTile>(tileFinder).value, isTrue);
+        expect(
+          find.text('Covers MonkeySSH in the app switcher'),
+          findsOneWidget,
+        );
+        expect(
+          await SettingsService(db)
+              .getBool(SettingKeys.appSwitcherPrivacyCover),
+          isTrue,
+        );
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets(
+      'Hide screen in app switcher defaults on when app lock is enabled',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          authState: AuthState.unlocked,
+        );
+        await _openCategory(tester, SettingsCategory.security);
+
+        final tileFinder = find.widgetWithText(
+          SwitchListTile,
+          'Hide screen in app switcher',
+        );
+        await tester.scrollUntilVisible(
+          tileFinder,
+          200,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.widget<SwitchListTile>(tileFinder).value, isTrue);
+        expect(
+          find.text('Covers MonkeySSH in the app switcher'),
+          findsOneWidget,
+        );
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets('Hide screen in app switcher is hidden on desktop', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      await _pumpSettingsScreen(tester, db: db, authState: AuthState.unlocked);
+      await _openCategory(tester, SettingsCategory.security);
+      expect(find.text('Hide screen in app switcher'), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
   });
 }

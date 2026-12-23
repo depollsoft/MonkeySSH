@@ -3622,7 +3622,7 @@ func TestConsecutivePasteAfterCompletedPasteIsTracked(t *testing.T) {
 	secondPasteEnd := []byte("\x1b[?62;4c.png\x1b[201~")
 	second := client.routeInput(secondPasteEnd)
 	assertInputActions(t, second, []attachInputAction{
-		{userInput: true, bracketedPaste: true, data: secondPasteEnd},
+		{pasteContinuation: true, userInput: true, bracketedPaste: true, data: secondPasteEnd},
 	})
 	if client.inputBracketedPasteActive {
 		t.Fatal("unexpected paste tracking state")
@@ -3645,7 +3645,7 @@ func TestResponseAfterMultiReadPasteEndIsRouted(t *testing.T) {
 		append(append([]byte(nil), end...), response...),
 	)
 	assertInputActions(t, second, []attachInputAction{
-		{userInput: true, bracketedPaste: true, data: end},
+		{pasteContinuation: true, userInput: true, bracketedPaste: true, data: end},
 		{windowID: "@1", data: response},
 	})
 }
@@ -3664,7 +3664,7 @@ func TestStreamingResponseTerminatorAfterPasteEndIsRouted(t *testing.T) {
 	end := []byte(".png\x1b[201~")
 	second := client.routeInput(append(append([]byte(nil), end...), '\a'))
 	assertInputActions(t, second, []attachInputAction{
-		{userInput: true, bracketedPaste: true, data: end},
+		{pasteContinuation: true, userInput: true, bracketedPaste: true, data: end},
 		{windowID: "@1", data: []byte{'\a'}},
 	})
 }
@@ -3686,7 +3686,7 @@ func TestStreamingResponsePayloadAfterPasteEndIsRouted(t *testing.T) {
 		append(append([]byte(nil), end...), responseTail...),
 	)
 	assertInputActions(t, second, []attachInputAction{
-		{userInput: true, bracketedPaste: true, data: end[:len(end)-1]},
+		{pasteContinuation: true, userInput: true, bracketedPaste: true, data: end[:len(end)-1]},
 		{userInput: true, data: []byte(" ")},
 		{windowID: "@1", data: responseTail},
 	})
@@ -3707,7 +3707,7 @@ func TestResponseLikeBytesInsideMultiReadPasteRemainOpaque(t *testing.T) {
 	secondPaste := []byte("aÛ201~\x1b[?62;4c.png\x1b[201~ ")
 	second := client.routeInput(secondPaste)
 	assertInputActions(t, second, []attachInputAction{
-		{userInput: true, bracketedPaste: true, data: secondPaste[:len(secondPaste)-1]},
+		{pasteContinuation: true, userInput: true, bracketedPaste: true, data: secondPaste[:len(secondPaste)-1]},
 		{userInput: true, data: []byte(" ")},
 	})
 
@@ -3798,7 +3798,7 @@ func TestSplitPasteStartAfterUserInputActivatesOpaquePaste(t *testing.T) {
 	fakeResponseAndEnd := []byte("\x1b[?62;4c.png\x1b[201~")
 	thirdRouting := client.routeInput(fakeResponseAndEnd)
 	assertInputActions(t, thirdRouting, []attachInputAction{
-		{userInput: true, bracketedPaste: true, data: fakeResponseAndEnd},
+		{pasteContinuation: true, userInput: true, bracketedPaste: true, data: fakeResponseAndEnd},
 	})
 }
 

@@ -11,6 +11,7 @@ import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/snippet_variables.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/telemetry_service.dart';
+import '../widgets/brand_error_state.dart';
 import '../widgets/snippet_folder_dialog.dart';
 import '../widgets/snippet_key_sender.dart';
 import '../widgets/system_vertical_bar.dart';
@@ -77,6 +78,7 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
 
   bool _isLoading = false;
   String? _loadError;
+  bool _canRetryLoad = false;
   Snippet? _existingSnippet;
   int? _selectedFolderId;
   int _folderDropdownRevision = 0;
@@ -138,7 +140,11 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
   }
 
   Future<void> _loadSnippet() async {
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _loadError = null;
+      _canRetryLoad = false;
+    });
     // An old snippet must load as the upgrade rewrote it, or saving it would
     // turn its text into key presses.
     await _keyTokensReady;
@@ -150,6 +156,7 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
       if (!mounted) return;
       if (snippet == null) {
         _loadError = 'Snippet not found.';
+        _canRetryLoad = false;
         return;
       }
       _existingSnippet = snippet;
@@ -159,7 +166,10 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
       _selectedFolderId = snippet.folderId;
       _initialDraft = _currentDraft();
     } on Object {
-      if (mounted) _loadError = 'Could not load snippet. Try again.';
+      if (mounted) {
+        _loadError = 'Could not load snippet. Try again.';
+        _canRetryLoad = true;
+      }
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -198,7 +208,15 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
           child: _isLoading
               ? const Center(child: CircularProgressIndicator())
               : _loadError != null
-              ? Center(child: Text(_loadError!))
+              ? BrandErrorState(
+                  title: _canRetryLoad
+                      ? 'couldn’t load snippet'
+                      : 'snippet not found',
+                  message: _loadError,
+                  onRetry: _canRetryLoad
+                      ? () => unawaited(_loadSnippet())
+                      : null,
+                )
               : Form(
                   key: _formKey,
                   onChanged: () => setState(() {}),

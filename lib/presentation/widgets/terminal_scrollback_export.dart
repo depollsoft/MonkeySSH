@@ -84,7 +84,9 @@ Future<int> cleanUpTerminalScrollbackExports({
 
   Future<void> deleteIfStale(FileSystemEntity entity) async {
     try {
-      if (entity.statSync().modified.isAfter(cutoff)) {
+      // Cleanup runs on the UI isolate and may visit many exports.
+      // ignore: avoid_slow_async_io
+      if ((await entity.stat()).modified.isAfter(cutoff)) {
         return;
       }
       await entity.delete(recursive: true);
@@ -95,7 +97,8 @@ Future<int> cleanUpTerminalScrollbackExports({
   }
 
   Future<void> sweep(Directory directory, bool Function(String) matches) async {
-    if (!directory.existsSync()) {
+    // ignore: avoid_slow_async_io
+    if (!await directory.exists()) {
       return;
     }
     await for (final entity in directory.list(followLinks: false)) {

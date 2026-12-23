@@ -2,6 +2,7 @@
 
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +14,7 @@ import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
+import 'package:monkeyssh/presentation/widgets/acp_markdown_body.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 
 import '../helpers/tap_selectable_text.dart';
@@ -473,4 +475,355 @@ void main() {
     );
     expect(spans, isNotEmpty);
   });
+
+  group('findFinalizedMarkdownPrefixLength', () {
+    test('freezes finalized paragraphs and respects fenced code blocks', () {
+      const paragraphs = 'First paragraph.\n\nSecond paragraph.\n\nThird open';
+      final split = findFinalizedMarkdownPrefixLength(paragraphs);
+      expect(
+        paragraphs.substring(0, split),
+        'First paragraph.\n\nSecond paragraph.\n\n',
+      );
+      expect(paragraphs.substring(split), 'Third open');
+
+      // Blank lines inside an open fenced code block must never split.
+      const openFence = '```dart\nvoid a() {}\n\nvoid b() {}\n';
+      expect(findFinalizedMarkdownPrefixLength(openFence), 0);
+
+      // Once closed and followed by an independent block, the fence freezes.
+      const closedFence =
+          '```dart\nvoid a() {}\n\nvoid b() {}\n```\n\nAfter fence';
+      final closedSplit = findFinalizedMarkdownPrefixLength(closedFence);
+      expect(
+        closedFence.substring(0, closedSplit),
+        '```dart\nvoid a() {}\n\nvoid b() {}\n```\n\n',
+      );
+      expect(closedFence.substring(closedSplit), 'After fence');
+
+      // Tilde fences and loose lists stay intact until closed.
+      const looseList = '- one\n\n- two';
+      expect(findFinalizedMarkdownPrefixLength(looseList), 0);
+      const closedList = '- one\n\n- two\n\nParagraph after list';
+      final listSplit = findFinalizedMarkdownPrefixLength(closedList);
+      expect(closedList.substring(0, listSplit), '- one\n\n- two\n\n');
+
+      // Reference link definitions force a full parse.
+      const withRef = '[docs]\n\nSecond\n\n[docs]: https://example.com';
+      expect(findFinalizedMarkdownPrefixLength(withRef), 0);
+    });
+
+    test(
+      'keeps partial numeric ordered-list markers unfrozen until complete',
+      () {
+        // Partial trailing numeric lines could still become an ordered-list
+        // continuation (`2. second`), so the prior item must stay unfrozen.
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n2'), 0);
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n2.'), 0);
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n2)'), 0);
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n2. second'), 0);
+        expect(findFinalizedMarkdownPrefixLength('1. first\n\n123456789'), 0);
+
+        // Once a newline closes the plain numeric line, it can no longer become
+        // an ordered-list marker.
+        const completedNumericLine = '1. first\n\n2\n';
+        expect(
+          completedNumericLine.substring(
+            0,
+            findFinalizedMarkdownPrefixLength(completedNumericLine),
+          ),
+          '1. first\n\n',
+        );
+
+        // Once followed by an independent paragraph, the entire ordered list
+        // freezes together.
+        const closedOrderedList = '1. first\n\n2. second\n\nAfter list';
+        final split = findFinalizedMarkdownPrefixLength(closedOrderedList);
+        expect(
+          closedOrderedList.substring(0, split),
+          '1. first\n\n2. second\n\n',
+        );
+        expect(closedOrderedList.substring(split), 'After list');
+      },
+    );
+
+    test('never splits inside HTML comments or raw HTML blocks', () {
+      const comment = '<!--\nfirst\n\nsecond\n\nthird\n-->';
+      expect(findFinalizedMarkdownPrefixLength(comment), 0);
+      expect(
+        findFinalizedMarkdownPrefixLength('<!--\nfirst\n\nsecond\n\nthird'),
+        0,
+      );
+
+      const commentThenParagraph = '$comment\n\nAfter comment';
+      final commentSplit = findFinalizedMarkdownPrefixLength(
+        commentThenParagraph,
+      );
+      expect(commentThenParagraph.substring(0, commentSplit), '$comment\n\n');
+      expect(commentThenParagraph.substring(commentSplit), 'After comment');
+
+      const preBlock = '<pre>\na\n\nb\n\nc\n</pre>';
+      expect(findFinalizedMarkdownPrefixLength(preBlock), 0);
+      const preThenParagraph = '$preBlock\n\nAfter pre';
+      final preSplit = findFinalizedMarkdownPrefixLength(preThenParagraph);
+      expect(preThenParagraph.substring(0, preSplit), '$preBlock\n\n');
+
+      const scriptBlock = '<script>\na\n\nb\n</script>';
+      expect(findFinalizedMarkdownPrefixLength(scriptBlock), 0);
+      expect(findFinalizedMarkdownPrefixLength('<style>\na\n\nb\n</style>'), 0);
+      expect(
+        findFinalizedMarkdownPrefixLength('<textarea>\na\n\nb\n</textarea>'),
+        0,
+      );
+      expect(findFinalizedMarkdownPrefixLength('<?xml\na\n\nb\n?>'), 0);
+      expect(findFinalizedMarkdownPrefixLength('<!DOCTYPE\na\n\nb\n>'), 0);
+      expect(findFinalizedMarkdownPrefixLength('<![CDATA[\na\n\nb\n]]>'), 0);
+    });
+  });
+
+  testWidgets(
+    'AcpMarkdownBody streaming ordered list across blank line matches single-pass parse',
+    (tester) async {
+      final styleSheet = MarkdownStyleSheet();
+      final streamedSlices = <String>[];
+
+      Future<void> pumpStream(String data) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMarkdownBody(
+              data: data,
+              styleSheet: styleSheet,
+              blockInputs: 'stable',
+              debugOnParse: streamedSlices.add,
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      await pumpStream('1. first\n\n2');
+      expect(streamedSlices, ['1. first\n\n2']);
+      await pumpStream('1. first\n\n2. second');
+      expect(streamedSlices.last, '1. first\n\n2. second');
+
+      final streamedColumn = tester.widget<Column>(
+        find
+            .descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(Column),
+            )
+            .first,
+      );
+      final streamedChildCount = streamedColumn.children.length;
+      final streamedTexts = tester
+          .widgetList<RichText>(
+            find.descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(RichText),
+            ),
+          )
+          .map((w) => w.text.toPlainText())
+          .toList();
+
+      // Compare against a fresh single-pass parse of the same markdown.
+      await tester.pumpWidget(
+        wrap(
+          AcpMarkdownBody(
+            key: const ValueKey('single-pass'),
+            data: '1. first\n\n2. second',
+            styleSheet: styleSheet,
+            blockInputs: 'stable',
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final singlePassColumn = tester.widget<Column>(
+        find
+            .descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(Column),
+            )
+            .first,
+      );
+      final singlePassTexts = tester
+          .widgetList<RichText>(
+            find.descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(RichText),
+            ),
+          )
+          .map((w) => w.text.toPlainText())
+          .toList();
+
+      expect(streamedChildCount, singlePassColumn.children.length);
+      expect(streamedTexts, singlePassTexts);
+    },
+  );
+
+  testWidgets(
+    'AcpMarkdownBody streaming multi-paragraph HTML comment matches single-pass parse',
+    (tester) async {
+      final styleSheet = MarkdownStyleSheet();
+      const fullComment = '<!--\nfirst\n\nsecond\n\nthird\n-->';
+      final streamedSlices = <String>[];
+
+      Future<void> pumpStream(String data) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMarkdownBody(
+              data: data,
+              styleSheet: styleSheet,
+              blockInputs: 'stable',
+              debugOnParse: streamedSlices.add,
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      await pumpStream('<!--\nfirst\n\nsecond\n\nthird');
+      await pumpStream(fullComment);
+      expect(streamedSlices.last, fullComment);
+
+      final streamedTexts = tester
+          .widgetList<RichText>(
+            find.descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(RichText),
+            ),
+          )
+          .map((w) => w.text.toPlainText())
+          .toList();
+
+      await tester.pumpWidget(
+        wrap(
+          AcpMarkdownBody(
+            key: const ValueKey('single-pass-comment'),
+            data: fullComment,
+            styleSheet: styleSheet,
+            blockInputs: 'stable',
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final singlePassTexts = tester
+          .widgetList<RichText>(
+            find.descendant(
+              of: find.byType(AcpMarkdownBody),
+              matching: find.byType(RichText),
+            ),
+          )
+          .map((w) => w.text.toPlainText())
+          .toList();
+
+      expect(streamedTexts, singlePassTexts);
+    },
+  );
+
+  testWidgets(
+    'AcpMarkdownBody caches finalized prefixes and only parses the trailing open block while streaming',
+    (tester) async {
+      final parsedSlices = <String>[];
+      final styleSheet = MarkdownStyleSheet();
+      final prefixParagraphs = List<String>.generate(
+        20,
+        (i) =>
+            'Paragraph $i: ${List<String>.filled(24, 'streaming').join(' ')}.',
+      ).join('\n\n');
+      expect(prefixParagraphs.length, greaterThan(4000));
+
+      Future<void> pumpData(String data) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMarkdownBody(
+              data: data,
+              styleSheet: styleSheet,
+              blockInputs: 'stable',
+              debugOnParse: parsedSlices.add,
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      // Initial render freezes prefixParagraphs and parses trailing open block.
+      await pumpData('$prefixParagraphs\n\nTrailing');
+      parsedSlices.clear();
+
+      // Appending tokens to the trailing paragraph only parses the small tail,
+      // never the >4 KiB finalized prefix.
+      for (final suffix in [' word', ' word two', ' word two three']) {
+        await pumpData('$prefixParagraphs\n\nTrailing$suffix');
+      }
+
+      expect(parsedSlices, hasLength(3));
+      for (final slice in parsedSlices) {
+        expect(slice.length, lessThan(64));
+        expect(slice, startsWith('Trailing'));
+      }
+      expect(find.text('Trailing word two three'), findsOneWidget);
+      expect(find.textContaining('Paragraph 0:'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'invalidates cached prefix when nested, escaped, or multiline reference definitions arrive',
+    (tester) async {
+      final styleSheet = MarkdownStyleSheet();
+      final tapped = <String>[];
+
+      Future<void> pumpData(String data) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMarkdownBody(
+              data: data,
+              styleSheet: styleSheet,
+              blockInputs: 'stable',
+              onTapLink: (_, href, _) {
+                if (href != null) tapped.add(href);
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+      }
+
+      for (final (prefix, definition, expectedHref) in const [
+        ('[docs]\n\nBody\n\n', '> [docs]: /docs', '/docs'),
+        (
+          r'[a\]b]'
+              '\n\nBody\n\n',
+          r'[a\]b]: /escaped',
+          '/escaped',
+        ),
+        ('[foo\nbar]\n\nBody\n\n', '[foo\nbar]: /multi', '/multi'),
+      ]) {
+        expect(findFinalizedMarkdownPrefixLength('$prefix$definition'), 0);
+        await pumpData(prefix);
+        await pumpData('$prefix$definition');
+        // Re-parsing the full chunk resolves the link recognizer on the first
+        // paragraph instead of keeping stale plain text from the frozen prefix.
+        final richTexts = tester.widgetList<RichText>(
+          find.descendant(
+            of: find.byType(AcpMarkdownBody),
+            matching: find.byType(RichText),
+          ),
+        );
+        var hasTapLink = false;
+        for (final rt in richTexts) {
+          rt.text.visitChildren((span) {
+            if (span is TextSpan && span.recognizer is TapGestureRecognizer) {
+              (span.recognizer! as TapGestureRecognizer).onTap?.call();
+              hasTapLink = true;
+            }
+            return true;
+          });
+        }
+        expect(hasTapLink, isTrue, reason: 'Expected link for $expectedHref');
+        expect(tapped, contains(expectedHref));
+        tapped.clear();
+      }
+    },
+  );
 }

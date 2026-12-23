@@ -93,6 +93,11 @@ abstract final class SettingKeys {
   /// Auto-lock timeout in minutes.
   static const autoLockTimeout = 'auto_lock_timeout';
 
+  /// Whether to hide the app window in the OS app switcher.
+  ///
+  /// When unset, defaults to on while app lock is enabled and off otherwise.
+  static const appSwitcherPrivacyCover = 'app_switcher_privacy_cover';
+
   /// Whether MonkeySSH Pro is currently unlocked from the store.
   static const monetizationProUnlocked = 'monetization_pro_unlocked';
 
@@ -1382,3 +1387,66 @@ final autoReconnectOpenHostsNotifierProvider = _booleanSettingsProvider(
   SettingKeys.autoReconnectOpenHosts,
   defaultValue: true,
 );
+
+/// User preference for covering the app window in the OS app switcher.
+enum AppSwitcherPrivacyCoverPreference {
+  /// Follow app lock: enabled while app lock is configured, disabled otherwise.
+  automatic,
+
+  /// Always hide the app in the app switcher.
+  enabled,
+
+  /// Never hide the app in the app switcher.
+  disabled;
+
+  /// Parses the persisted setting value.
+  static AppSwitcherPrivacyCoverPreference fromStorageValue(String? raw) =>
+      switch (raw) {
+        'true' => AppSwitcherPrivacyCoverPreference.enabled,
+        'false' => AppSwitcherPrivacyCoverPreference.disabled,
+        _ => AppSwitcherPrivacyCoverPreference.automatic,
+      };
+}
+
+/// Notifier for the app-switcher privacy cover preference.
+class AppSwitcherPrivacyCoverNotifier
+    extends _AsyncSettingsNotifier<AppSwitcherPrivacyCoverPreference> {
+  @override
+  AppSwitcherPrivacyCoverPreference get _defaultValue =>
+      AppSwitcherPrivacyCoverPreference.automatic;
+
+  @override
+  AppSwitcherPrivacyCoverPreference? _tryLoadSync(SettingsService settings) =>
+      settings.isPreloaded
+      ? AppSwitcherPrivacyCoverPreference.fromStorageValue(
+          settings.peekString(SettingKeys.appSwitcherPrivacyCover),
+        )
+      : null;
+
+  @override
+  Future<AppSwitcherPrivacyCoverPreference> _loadValue(
+    SettingsService settings,
+  ) async => AppSwitcherPrivacyCoverPreference.fromStorageValue(
+    await settings.getString(SettingKeys.appSwitcherPrivacyCover),
+  );
+
+  /// Explicitly enables or disables the app-switcher privacy cover.
+  Future<void> setEnabled({required bool enabled}) async {
+    await _settingsService.setBool(
+      SettingKeys.appSwitcherPrivacyCover,
+      value: enabled,
+    );
+    _setPersistedState(
+      enabled
+          ? AppSwitcherPrivacyCoverPreference.enabled
+          : AppSwitcherPrivacyCoverPreference.disabled,
+    );
+  }
+}
+
+/// Provider for the app-switcher privacy cover preference.
+final appSwitcherPrivacyCoverNotifierProvider =
+    NotifierProvider<
+      AppSwitcherPrivacyCoverNotifier,
+      AppSwitcherPrivacyCoverPreference
+    >(AppSwitcherPrivacyCoverNotifier.new);

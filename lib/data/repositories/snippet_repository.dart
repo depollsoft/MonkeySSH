@@ -55,9 +55,15 @@ class SnippetRepository {
   Future<bool> update(Snippet snippet) =>
       _db.update(_db.snippets).replace(snippet);
 
-  /// Delete a snippet.
-  Future<int> delete(int id) =>
-      (_db.delete(_db.snippets)..where((s) => s.id.equals(id))).go();
+  /// Delete a snippet, detaching it from every host that ran it on connect.
+  ///
+  /// Those hosts keep their cached `autoConnectCommand`.
+  Future<int> delete(int id) => _db.transaction(() async {
+    await (_db.update(_db.hosts)
+          ..where((h) => h.autoConnectSnippetId.equals(id)))
+        .write(const HostsCompanion(autoConnectSnippetId: Value<int?>(null)));
+    return (_db.delete(_db.snippets)..where((s) => s.id.equals(id))).go();
+  });
 
   /// Escapes `{key:...}` and `{delay:...}` in snippets saved before those
   /// became key tokens, once per database, so a snippet such as

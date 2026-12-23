@@ -4427,6 +4427,7 @@ class SshSession {
 
   static const _shellIoDiagnosticsInterval = Duration(seconds: 1);
   static const _defaultPortForwardStartTimeout = Duration(seconds: 10);
+  static const _defaultRemoteForwardCancelTimeout = Duration(seconds: 5);
   static const _automaticPortDiscoveryTimeout = Duration(seconds: 8);
   static const _automaticPortWatcherStartTimeout = Duration(seconds: 10);
   static const _sftpOpenRetryDelays = [
@@ -4575,6 +4576,7 @@ class SshSession {
     _muxProgramStatusReporter = false;
     _runtime._syncKittyGraphicsAvailability();
     _notifyMetadataChanged();
+    _notifyMuxAttachmentChanged();
   }
 
   RemoteMuxBackend? _remoteMuxBackend;
@@ -4595,6 +4597,7 @@ class SshSession {
     if (value == _remoteMuxSessionName) return;
     _remoteMuxSessionName = value;
     _notifyMetadataChanged();
+    _notifyMuxAttachmentChanged();
   }
 
   String? _remoteMuxSessionName;
@@ -4744,6 +4747,7 @@ class SshSession {
 
   final _previewListeners = <VoidCallback>{};
   final _metadataListeners = <VoidCallback>{};
+  final _muxAttachmentListeners = <VoidCallback>{};
   final _connectionHealthFailures =
       StreamController<_SshConnectionHealthFailure>.broadcast();
   final _terminalNotificationParser = TerminalNotificationParser();
@@ -4943,6 +4947,23 @@ class SshSession {
     _metadataListeners.remove(listener);
   }
 
+  /// Adds a listener notified when [remoteMuxBackend] or
+  /// [remoteMuxSessionName] changes.
+  void addMuxAttachmentListener(VoidCallback listener) {
+    _muxAttachmentListeners.add(listener);
+  }
+
+  /// Removes a listener previously added with [addMuxAttachmentListener].
+  void removeMuxAttachmentListener(VoidCallback listener) {
+    _muxAttachmentListeners.remove(listener);
+  }
+
+  void _notifyMuxAttachmentChanged() {
+    for (final listener in _muxAttachmentListeners.toList(growable: false)) {
+      listener();
+    }
+  }
+
   /// Persist a per-session terminal theme override.
   ///
   /// Returns `true` when the stored theme ID changed.
@@ -5058,6 +5079,11 @@ class SshSession {
   /// Timeout used while opening local and remote forwarding listeners.
   @visibleForTesting
   Duration get portForwardStartTimeout => _defaultPortForwardStartTimeout;
+
+  /// Timeout used while waiting for the SSH server to confirm remote forward
+  /// cancellation.
+  @visibleForTesting
+  Duration get remoteForwardCancelTimeout => _defaultRemoteForwardCancelTimeout;
 
   /// Interval between automatic remote-listener scans.
   @visibleForTesting
@@ -7627,7 +7653,7 @@ while($true){
         return false;
       }
       if (_isClosing) {
-        remoteForward.close();
+        await _cancelRemoteForwardBestEffort(remoteForward);
         return false;
       }
 
@@ -7657,7 +7683,9 @@ while($true){
       return true;
     } on SSHError catch (e) {
       final removedActiveTunnel = _activeTunnels.remove(portForwardId) != null;
-      remoteForward?.close();
+      if (remoteForward != null) {
+        unawaited(_cancelRemoteForwardBestEffort(remoteForward));
+      }
       if (removedActiveTunnel) {
         _notifyPortForwardsChanged();
       }
@@ -7677,7 +7705,9 @@ while($true){
       return false;
     } on Exception catch (e) {
       final removedActiveTunnel = _activeTunnels.remove(portForwardId) != null;
-      remoteForward?.close();
+      if (remoteForward != null) {
+        unawaited(_cancelRemoteForwardBestEffort(remoteForward));
+      }
       if (removedActiveTunnel) {
         _notifyPortForwardsChanged();
       }
@@ -7753,12 +7783,47 @@ while($true){
     }
   }
 
+  Future<void> _cancelRemoteForwardBestEffort(
+    SSHRemoteForward remoteForward,
+  ) async {
+    try {
+      await remoteForward.cancelBounded(timeout: remoteForwardCancelTimeout);
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.warning(
+        'ssh.forward',
+        'remote_cancel_cleanup_failed',
+        fields: {
+          'connectionId': connectionId,
+          'hostId': hostId,
+          'errorType': error.runtimeType,
+        },
+      );
+    } finally {
+      remoteForward.closeLocal();
+    }
+  }
+
+  void _reconcileLateCancelledRemoteForward(
+    int portForwardId,
+    SSHRemoteForward remoteForward,
+  ) {
+    final current = _activeTunnels[portForwardId];
+    if (current == null || !identical(current.remoteForward, remoteForward)) {
+      return;
+    }
+    unawaited(
+      stopForward(portForwardId)
+          .then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+    );
+  }
+
   void _closeLateRemoteForward(Future<SSHRemoteForward?> request) {
     unawaited(
-      request.then<void>(
-        (remoteForward) => remoteForward?.close(),
-        onError: (Object _, StackTrace _) {},
-      ),
+      request.then<void>((remoteForward) {
+        if (remoteForward != null) {
+          unawaited(_cancelRemoteForwardBestEffort(remoteForward));
+        }
+      }, onError: (Object _, StackTrace _) {}),
     );
   }
 
@@ -7769,6 +7834,15 @@ while($true){
     isStop: true,
   );
 
+  bool get _isClientClosed {
+    try {
+      return client.isClosed;
+    } on Object {
+      // Unstubbed mock SSHClients in unit tests return null for isClosed.
+      return false;
+    }
+  }
+
   Future<void> _stopForward(int portForwardId) async {
     for (final entry in _automaticPortForwardIdsByRemoteListener.entries.toList(
       growable: false,
@@ -7776,6 +7850,72 @@ while($true){
       if (entry.value == portForwardId) {
         _automaticPortForwardIdsByRemoteListener.remove(entry.key);
         _automaticPortForwardMisses.remove(entry.key);
+      }
+    }
+    final activeTunnel = _activeTunnels[portForwardId];
+    var remoteForwardCancelled = false;
+    if (activeTunnel?.remoteForward case final remote?) {
+      if (!_isClosing && !_isClientClosed) {
+        var cancelled = false;
+        try {
+          cancelled = await remote.cancelBounded(
+            timeout: remoteForwardCancelTimeout,
+            onLateCancel: () =>
+                _reconcileLateCancelledRemoteForward(portForwardId, remote),
+          );
+        } on TimeoutException {
+          if (_isClosing || _isClientClosed) {
+            cancelled = true;
+          } else {
+            DiagnosticsLogService.instance.warning(
+              'ssh.forward',
+              'remote_cancel_timed_out',
+              fields: {
+                'connectionId': connectionId,
+                'hostId': hostId,
+                'portForwardId': portForwardId,
+              },
+            );
+            rethrow;
+          }
+        } on SSHError catch (error) {
+          _reportConnectionHealthFailureIfClosed(
+            error,
+            operation: 'cancel_forward_remote',
+          );
+          if (_isClosing || _isClientClosed) {
+            cancelled = true;
+          } else {
+            DiagnosticsLogService.instance.warning(
+              'ssh.forward',
+              'remote_cancel_failed',
+              fields: {
+                'connectionId': connectionId,
+                'hostId': hostId,
+                'portForwardId': portForwardId,
+                ..._diagnosticSshExecErrorFields(error),
+              },
+            );
+            throw SshRemoteForwardCancelException(
+              'Could not cancel remote port forward.',
+            );
+          }
+        }
+        if (!cancelled && !_isClosing && !_isClientClosed) {
+          DiagnosticsLogService.instance.warning(
+            'ssh.forward',
+            'remote_cancel_rejected',
+            fields: {
+              'connectionId': connectionId,
+              'hostId': hostId,
+              'portForwardId': portForwardId,
+            },
+          );
+          throw SshRemoteForwardCancelException(
+            'The SSH server rejected cancelling the remote port forward.',
+          );
+        }
+        remoteForwardCancelled = true;
       }
     }
     final tunnel = _activeTunnels.remove(portForwardId);
@@ -7796,7 +7936,8 @@ while($true){
           () async {
             await server.close();
           },
-        if (tunnel.remoteForward case final remote?) remote.close,
+        if (!remoteForwardCancelled && tunnel.remoteForward != null)
+          () => _cancelRemoteForwardBestEffort(tunnel.remoteForward!),
         () async {
           await Future.wait(tunnel.connections);
         },
@@ -7960,7 +8101,21 @@ class _SshConnectionHealthFailure {
   final String message;
 }
 
+/// Exception thrown when an SSH server rejects or fails to cancel an active
+/// reverse port forward while the session is still open.
+class SshRemoteForwardCancelException implements Exception {
+  /// Creates a new [SshRemoteForwardCancelException].
+  SshRemoteForwardCancelException(this.message);
+
+  /// User-safe failure description.
+  final String message;
+
+  @override
+  String toString() => 'SshRemoteForwardCancelException: $message';
+}
+
 /// Lightweight active connection metadata for UI.
+@immutable
 class ActiveConnection {
   /// Creates a new [ActiveConnection].
   const ActiveConnection({
@@ -8049,6 +8204,59 @@ class ActiveConnection {
 
   /// Session-specific dark theme override.
   final String? terminalThemeDarkId;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ActiveConnection &&
+        other.connectionId == connectionId &&
+        other.hostId == hostId &&
+        other.state == state &&
+        other.createdAt == createdAt &&
+        (identical(other.config, config) ||
+            (other.endpointKey == endpointKey &&
+                other.config.hostLabel == config.hostLabel)) &&
+        other.preview == preview &&
+        other.previewSnapshot == previewSnapshot &&
+        other.nativeAcpPreviewSnapshot == nativeAcpPreviewSnapshot &&
+        other.terminalTheme == terminalTheme &&
+        other.terminalColorOverrides == terminalColorOverrides &&
+        other.sessionTitle == sessionTitle &&
+        other.windowTitle == windowTitle &&
+        other.iconName == iconName &&
+        other.workingDirectory == workingDirectory &&
+        other.shellStatus == shellStatus &&
+        other.lastExitCode == lastExitCode &&
+        other.remoteMuxBackend == remoteMuxBackend &&
+        other.remoteMuxSessionName == remoteMuxSessionName &&
+        other.terminalThemeLightId == terminalThemeLightId &&
+        other.terminalThemeDarkId == terminalThemeDarkId;
+  }
+
+  @override
+  int get hashCode => Object.hashAll(<Object?>[
+    connectionId,
+    hostId,
+    state,
+    createdAt,
+    endpointKey,
+    config.hostLabel,
+    preview,
+    previewSnapshot,
+    nativeAcpPreviewSnapshot,
+    terminalTheme,
+    terminalColorOverrides,
+    sessionTitle,
+    windowTitle,
+    iconName,
+    workingDirectory,
+    shellStatus,
+    lastExitCode,
+    remoteMuxBackend,
+    remoteMuxSessionName,
+    terminalThemeLightId,
+    terminalThemeDarkId,
+  ]);
 }
 
 /// Info about an active tunnel for UI display.
@@ -8314,6 +8522,62 @@ final activeSessionsProvider =
       ActiveSessionsNotifier.new,
     );
 
+/// Per-connection preview revision counters, updated on preview ticks without
+/// replacing [activeSessionsProvider.state].
+class ConnectionPreviewRevisionNotifier extends Notifier<Map<int, int>> {
+  @override
+  Map<int, int> build() => const <int, int>{};
+
+  /// Increments the preview revision for [connectionId].
+  void bump(int connectionId) {
+    if (!ref.mounted) return;
+    state = <int, int>{...state, connectionId: (state[connectionId] ?? 0) + 1};
+  }
+
+  /// Increments preview revisions for every connection in [connectionIds].
+  void bumpAll(Iterable<int> connectionIds) {
+    if (!ref.mounted) return;
+    final next = Map<int, int>.of(state);
+    var changed = false;
+    for (final connectionId in connectionIds) {
+      next[connectionId] = (next[connectionId] ?? 0) + 1;
+      changed = true;
+    }
+    if (changed) {
+      state = next;
+    }
+  }
+
+  /// Drops preview revision state for a closed connection.
+  void remove(int connectionId) {
+    if (!ref.mounted || !state.containsKey(connectionId)) return;
+    final next = Map<int, int>.of(state)..remove(connectionId);
+    state = next;
+  }
+
+  /// Clears all per-connection preview revisions.
+  void clear() {
+    if (!ref.mounted || state.isEmpty) return;
+    state = const <int, int>{};
+  }
+}
+
+/// Map of per-connection preview revision counters.
+final connectionPreviewRevisionProvider =
+    NotifierProvider<ConnectionPreviewRevisionNotifier, Map<int, int>>(
+      ConnectionPreviewRevisionNotifier.new,
+    );
+
+/// Per-connection preview revision watched only by preview widgets.
+final connectionPreviewRevisionForProvider = Provider.autoDispose
+    .family<int, int>(
+      (ref, connectionId) => ref.watch(
+        connectionPreviewRevisionProvider.select(
+          (revisions) => revisions[connectionId] ?? 0,
+        ),
+      ),
+    );
+
 /// Provider for host-level connection attempt progress.
 final connectionAttemptProvider =
     Provider.family<ConnectionAttemptStatus?, int>((ref, hostId) {
@@ -8425,6 +8689,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   late final SshService _sshService;
   final Set<void Function(ActiveSessionLifecycleEvent)> _lifecycleListeners =
       {};
+  final Set<VoidCallback> _muxAttachmentListeners = {};
 
   /// Registers [listener] for connect, disconnect, and attempt-start events.
   /// Returns a callback that removes the listener.
@@ -8433,6 +8698,16 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   ) {
     _lifecycleListeners.add(listener);
     return () => _lifecycleListeners.remove(listener);
+  }
+
+  /// Registers [listener] for changes to any active session's multiplexer
+  /// attachment ([SshSession.remoteMuxBackend] or
+  /// [SshSession.remoteMuxSessionName]).
+  ///
+  /// Returns a callback that removes the listener.
+  VoidCallback addMuxAttachmentListener(VoidCallback listener) {
+    _muxAttachmentListeners.add(listener);
+    return () => _muxAttachmentListeners.remove(listener);
   }
 
   void _emitLifecycleEvent(ActiveSessionLifecycleEvent event) {
@@ -8474,6 +8749,9 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Set<int> _automaticForwardHeldHostIds = {};
   final Map<int, _ForwardingHold> _forwardingHolds = {};
   Timer? _previewStateRefreshTimer;
+  final Set<int> _dirtyPreviewConnectionIds = {};
+  final Map<int, VoidCallback> _previewListenersByConnection = {};
+  final Map<int, VoidCallback> _muxAttachmentListenersByConnection = {};
   late ConnectionViewers _previewedConnections;
   Future<void>? _resumeLivenessProbeFuture;
   final Map<int, ({int hostId, Future<void> future})>
@@ -8493,6 +8771,14 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     ref.onDispose(() {
       _previewStateRefreshTimer?.cancel();
       _previewStateRefreshTimer = null;
+      _dirtyPreviewConnectionIds.clear();
+      _previewListenersByConnection.clear();
+      for (final entry in _muxAttachmentListenersByConnection.entries) {
+        _sshService
+            .getSession(entry.key)
+            ?.removeMuxAttachmentListener(entry.value);
+      }
+      _muxAttachmentListenersByConnection.clear();
       for (final subscription in _disconnectSubscriptions.values) {
         unawaited(subscription.cancel());
       }
@@ -8523,6 +8809,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       _automaticForwardReconfigurationQueues.clear();
       _automaticForwardHeldHostIds.clear();
       _lifecycleListeners.clear();
+      _muxAttachmentListeners.clear();
     });
     _connectionHostIds.clear();
     _forwardingHolds.clear();
@@ -9007,6 +9294,15 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     TerminalNotificationPayload payload, {
     required bool activated,
   }) {
+    if (!isCurrentNotificationProcessGeneration(payload.processGeneration)) {
+      return;
+    }
+    final session = getSession(payload.connectionId);
+    final trackedHostId =
+        session?.hostId ?? _connectionHostIds[payload.connectionId];
+    if (trackedHostId != null && trackedHostId != payload.hostId) {
+      return;
+    }
     final notificationId =
         payload.platformNotificationId ??
         buildTerminalNotificationId(
@@ -9019,15 +9315,34 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     );
     _terminalNotificationExpiries.remove(expiryKey)?.timer.cancel();
     _terminalNotificationGenerations.remove(expiryKey);
-    final session = getSession(payload.connectionId);
+    if (session == null || session.hostId != payload.hostId) {
+      return;
+    }
     if (activated) {
-      session?.handleTerminalNotificationActivated(
+      session.handleTerminalNotificationActivated(
         payload.notificationIdentifier,
         reportsActivation: payload.reportsActivation,
       );
     } else {
-      session?.markTerminalNotificationClosed(payload.notificationIdentifier);
+      session.markTerminalNotificationClosed(payload.notificationIdentifier);
     }
+  }
+
+  /// Resolves an active session only when [connectionId] still belongs to
+  /// [hostId] and [processGeneration] (when present) matches this process run.
+  SshSession? getSessionForHost(
+    int connectionId, {
+    required int hostId,
+    String? processGeneration,
+  }) {
+    if (!isCurrentNotificationProcessGeneration(processGeneration)) {
+      return null;
+    }
+    final session = getSession(connectionId);
+    if (session == null || session.hostId != hostId) {
+      return null;
+    }
+    return session;
   }
 
   /// Active tunnels owned by any connected session for [hostId].
@@ -9569,9 +9884,33 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   }
 
   void _attachSessionListeners(SshSession session) {
-    session
-      ..removePreviewListener(_schedulePreviewStateRefresh)
-      ..addPreviewListener(_schedulePreviewStateRefresh);
+    final previousPreviewListener = _previewListenersByConnection.remove(
+      session.connectionId,
+    );
+    if (previousPreviewListener != null) {
+      session.removePreviewListener(previousPreviewListener);
+    }
+    void previewListener() =>
+        _schedulePreviewStateRefresh(session.connectionId);
+    _previewListenersByConnection[session.connectionId] = previewListener;
+    session.addPreviewListener(previewListener);
+    final previousMuxListener = _muxAttachmentListenersByConnection.remove(
+      session.connectionId,
+    );
+    if (previousMuxListener != null) {
+      session.removeMuxAttachmentListener(previousMuxListener);
+    }
+    void muxAttachmentListener() {
+      if (!ref.mounted) return;
+      state = {...state};
+      for (final listener in _muxAttachmentListeners.toList(growable: false)) {
+        listener();
+      }
+    }
+
+    _muxAttachmentListenersByConnection[session.connectionId] =
+        muxAttachmentListener;
+    session.addMuxAttachmentListener(muxAttachmentListener);
     _syncPreviewed(session);
     unawaited(_disconnectSubscriptions.remove(session.connectionId)?.cancel());
     unawaited(
@@ -9776,6 +10115,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           tmuxSessionName: tmuxSessionName,
           tmuxWindowIndex: tmuxWindowIndex,
           tmuxWindowId: tmuxWindowId,
+          processGeneration: currentNotificationProcessGeneration,
         ),
       );
     } on Object {
@@ -9859,9 +10199,23 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   }
 
   void _detachSessionListeners(int connectionId, {SshSession? session}) {
-    (session ?? _sshService.getSession(connectionId))?.removePreviewListener(
-      _schedulePreviewStateRefresh,
+    final previewListener = _previewListenersByConnection.remove(connectionId);
+    if (previewListener != null) {
+      (session ?? _sshService.getSession(connectionId))?.removePreviewListener(
+        previewListener,
+      );
+    }
+    final muxListener = _muxAttachmentListenersByConnection.remove(
+      connectionId,
     );
+    if (muxListener != null) {
+      (session ?? _sshService.getSession(connectionId))
+          ?.removeMuxAttachmentListener(muxListener);
+    }
+    _dirtyPreviewConnectionIds.remove(connectionId);
+    if (ref.mounted) {
+      ref.read(connectionPreviewRevisionProvider.notifier).remove(connectionId);
+    }
     unawaited(_disconnectSubscriptions.remove(connectionId)?.cancel());
     unawaited(
       _connectionHealthFailureSubscriptions.remove(connectionId)?.cancel(),
@@ -9892,25 +10246,36 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     if (!previewed) return;
     session._runtime._refreshTerminalPreview();
     // The card is being built, so what changed out of sight shows in the next
-    // frame.
+    // frame without replacing [activeSessionsProvider.state].
     scheduleMicrotask(() {
-      if (ref.mounted) state = {...state};
+      if (ref.mounted) {
+        _bumpPreviewRevision(session.connectionId);
+      }
     });
   }
 
-  void _schedulePreviewStateRefresh() {
+  void _bumpPreviewRevision(int connectionId) {
+    if (!ref.mounted) return;
+    ref.read(connectionPreviewRevisionProvider.notifier).bump(connectionId);
+  }
+
+  void _schedulePreviewStateRefresh(int connectionId) {
     if (!ref.mounted) {
       return;
     }
+    _dirtyPreviewConnectionIds.add(connectionId);
     if (_previewStateRefreshTimer?.isActive ?? false) {
       return;
     }
     _previewStateRefreshTimer = Timer(_previewStateRefreshInterval, () {
       _previewStateRefreshTimer = null;
-      if (!ref.mounted) {
+      if (!ref.mounted || _dirtyPreviewConnectionIds.isEmpty) {
+        _dirtyPreviewConnectionIds.clear();
         return;
       }
-      state = {...state};
+      final dirty = _dirtyPreviewConnectionIds.toList(growable: false);
+      _dirtyPreviewConnectionIds.clear();
+      ref.read(connectionPreviewRevisionProvider.notifier).bumpAll(dirty);
     });
   }
 
@@ -10136,7 +10501,9 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   }) async {
     final matching = <Future<void>>[
       for (final entry in _resumeLivenessProbesByConnection.entries)
-        if ((connectionId != null && entry.key == connectionId) ||
+        if ((connectionId != null &&
+                entry.key == connectionId &&
+                entry.value.hostId == hostId) ||
             entry.value.hostId == hostId)
           entry.value.future,
     ];
@@ -10342,7 +10709,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       return;
     }
     session.activeNativeAcpPreview = preview;
-    state = {...state};
+    _bumpPreviewRevision(connectionId);
   }
 
   /// Updates the role-aware preview for the focused native ACP session.
@@ -10357,7 +10724,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       return;
     }
     session.activeNativeAcpPreviewSnapshot = snapshot;
-    state = {...state};
+    _bumpPreviewRevision(connectionId);
   }
 
   /// Update clipboard sharing on all active sessions.

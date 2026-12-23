@@ -5597,9 +5597,15 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
           });
           final session = notifier.getSession(result!.connectionId!)!;
           await tester.pump(const Duration(milliseconds: 300));
+          var activeSessionEmissions = 0;
+          final activeSub = container.listen(
+            activeSessionsProvider,
+            (_, _) => activeSessionEmissions++,
+          );
+          addTearDown(activeSub.close);
           var publications = 0;
           final subscription = container.listen(
-            activeSessionsProvider,
+            connectionPreviewRevisionForProvider(result.connectionId!),
             (_, _) => publications++,
           );
           addTearDown(subscription.close);
@@ -5609,12 +5615,14 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
             ..terminalTheme = monkey_themes.TerminalThemes.defaultLightTheme;
           await tester.pump(const Duration(milliseconds: 150));
           expect(publications, 1);
+          expect(activeSessionEmissions, 0);
           await tester.pump(const Duration(milliseconds: 150));
           expect(publications, 1);
           if (laterChange) {
             session.terminalTheme = null;
             await tester.pump(const Duration(milliseconds: 150));
             expect(publications, 2);
+            expect(activeSessionEmissions, 0);
           }
         },
       );
@@ -6032,6 +6040,99 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         expect(notifier.debugTerminalNotificationExpiryTimerCount, 0);
       },
     );
+
+    test('stale terminal notification tap with mismatched hostId or process generation never notifies another host session', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final hostBResult = await notifier.connect(99, forceNew: true);
+      final connectionId = hostBResult.connectionId!;
+      final hostBSession = notifier.getSession(connectionId)!;
+      final writes = <String>[];
+      final shell = MockSessionWithChannel();
+      when(() => shell.stdout)
+          .thenAnswer((_) => const Stream<Uint8List>.empty());
+      when(() => shell.stderr)
+          .thenAnswer((_) => const Stream<Uint8List>.empty());
+      when(() => shell.done).thenAnswer((_) => Completer<void>().future);
+      when(() => shell.write(any())).thenAnswer((invocation) {
+        final bytes = invocation.positionalArguments.single as Uint8List;
+        writes.add(utf8.decode(bytes, allowMalformed: true));
+      });
+      when(() => hostBSession.client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async => shell);
+      hostBSession.getOrCreateTerminal();
+      await hostBSession.getShell();
+      notificationService.releaseShow.complete();
+
+      // Host B raises its own expiring notification on connectionId.
+      hostBSession.debugHandlePrivateOsc('99', const [
+        'i=host-b:w=60000:a=report',
+        'Host B notice',
+      ]);
+      for (
+        var attempt = 0;
+        attempt < 20 && notificationService.lastPayload == null;
+        attempt += 1
+      ) {
+        await pumpEventQueue();
+      }
+      final hostBPayload = notificationService.lastPayload!;
+      expect(hostBPayload.hostId, 99);
+      expect(
+        hostBPayload.processGeneration,
+        currentNotificationProcessGeneration,
+      );
+      expect(notifier.debugTerminalNotificationExpiryTimerCount, 1);
+
+      // Stale notification for Host A referencing the same connectionId.
+      final mismatchedHostPayload = TerminalNotificationPayload(
+        hostId: 42,
+        connectionId: connectionId,
+        platformNotificationId: hostBPayload.platformNotificationId,
+        notificationIdentifier: 'host-b',
+        reportsActivation: true,
+        processGeneration: currentNotificationProcessGeneration,
+      );
+      notifier.handleTerminalNotificationTap(mismatchedHostPayload);
+      expect(writes, isEmpty);
+      expect(notifier.debugTerminalNotificationExpiryTimerCount, 1);
+
+      // Stale notification for Host B from an older process generation.
+      final staleGenPayload = TerminalNotificationPayload(
+        hostId: 99,
+        connectionId: connectionId,
+        platformNotificationId: hostBPayload.platformNotificationId,
+        notificationIdentifier: 'host-b',
+        reportsActivation: true,
+        processGeneration: 'previous-process-generation',
+      );
+      notifier.handleTerminalNotificationTap(staleGenPayload);
+      expect(writes, isEmpty);
+      expect(notifier.debugTerminalNotificationExpiryTimerCount, 1);
+
+      // getSessionForHost enforces both hostId and processGeneration.
+      expect(notifier.getSessionForHost(connectionId, hostId: 42), isNull);
+      expect(
+        notifier.getSessionForHost(
+          connectionId,
+          hostId: 99,
+          processGeneration: 'previous-process-generation',
+        ),
+        isNull,
+      );
+      expect(
+        notifier.getSessionForHost(
+          connectionId,
+          hostId: 99,
+          processGeneration: currentNotificationProcessGeneration,
+        ),
+        same(hostBSession),
+      );
+
+      // Matching hostId + generation still delivers activation and clears timer.
+      notifier.handleTerminalNotificationTap(hostBPayload);
+      expect(notifier.debugTerminalNotificationExpiryTimerCount, 0);
+      expect(writes, contains('\x1b]99;i=host-b;\x1b\\'));
+    });
 
     test('a notification removed on view cancels its expiry timer', () async {
       final notifier = container.read(activeSessionsProvider.notifier);
@@ -7284,30 +7385,34 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       'publishes active connection metadata when terminal theme changes',
       () async {
         final notifier = container.read(activeSessionsProvider.notifier);
-        final providerUpdates = <Map<int, SshConnectionState>>[];
-        Completer<void>? themePublished;
-        final subscription = container.listen<Map<int, SshConnectionState>>(
+        final result = await notifier.connect(42, forceNew: true);
+        expect(result.success, isTrue);
+        final connectionId = result.connectionId!;
+        final previewUpdates = <int>[];
+        var activeSessionEmissions = 0;
+        final activeSub = container.listen<Map<int, SshConnectionState>>(
           activeSessionsProvider,
+          (_, _) => activeSessionEmissions++,
+        );
+        addTearDown(activeSub.close);
+        final themePublished = Completer<void>();
+        final subscription = container.listen<int>(
+          connectionPreviewRevisionForProvider(connectionId),
           (_, next) {
-            providerUpdates.add(next);
-            if (themePublished != null && !themePublished.isCompleted) {
+            previewUpdates.add(next);
+            if (!themePublished.isCompleted) {
               themePublished.complete();
             }
           },
         );
         addTearDown(subscription.close);
 
-        final result = await notifier.connect(42, forceNew: true);
-        expect(result.success, isTrue);
-        final connectionId = result.connectionId!;
-        providerUpdates.clear();
-        themePublished = Completer<void>();
-
         fakeSshService.getSession(connectionId)!.terminalTheme =
             monkey_themes.TerminalThemes.defaultDarkTheme;
         await themePublished.future;
 
-        expect(providerUpdates, isNotEmpty);
+        expect(previewUpdates, isNotEmpty);
+        expect(activeSessionEmissions, 0);
         expect(
           notifier.getActiveConnections().single.terminalTheme,
           monkey_themes.TerminalThemes.defaultDarkTheme,
@@ -7340,30 +7445,41 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         );
       }
 
-      var updates = 0;
+      var activeSessionUpdates = 0;
+      var previewRevisionUpdates = 0;
       final subscription = container.listen(
         activeSessionsProvider,
-        (_, _) => updates++,
+        (_, _) => activeSessionUpdates++,
+      );
+      final previewSubscription = container.listen(
+        connectionPreviewRevisionForProvider(connectionId),
+        (_, _) => previewRevisionUpdates++,
       );
       addTearDown(subscription.close);
+      addTearDown(previewSubscription.close);
       await receive('unseen');
       await Future<void>.delayed(terminalPreviewInterval * 3);
       expect(preview(), isNull);
-      expect(updates, 0);
+      expect(activeSessionUpdates, 0);
+      expect(previewRevisionUpdates, 0);
 
-      // Coming on screen it is current at once, and then follows.
+      // Coming on screen it is current at once, and then follows without
+      // replacing activeSessionsProvider.state.
       final viewers = container.read(previewedConnectionsProvider);
       final removeFirst = viewers.add(connectionId);
       final removeSecond = viewers.add(connectionId);
       expect(preview(), 'unseen');
       await pumpEventQueue();
-      expect(updates, 1);
+      expect(activeSessionUpdates, 0);
+      expect(previewRevisionUpdates, 1);
       await receive('watched');
       await _waitUntil(() => preview() == 'watched');
+      expect(activeSessionUpdates, 0);
 
       removeFirst();
       await receive('visible');
       await _waitUntil(() => preview() == 'visible');
+      expect(activeSessionUpdates, 0);
       removeSecond();
       expect(session.previewed.value, isFalse);
     });

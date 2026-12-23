@@ -1313,7 +1313,10 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
           ? const NeverScrollableScrollPhysics()
           : null,
       viewportBuilder: (context, offset) {
-        final mediaQuery = MediaQuery.of(context);
+        final mediaQuery = MediaQueryData(
+          size: MediaQuery.sizeOf(context),
+          viewInsets: MediaQuery.viewInsetsOf(context),
+        );
         Widget buildTerminalLeaf(BuildContext context) => _TerminalView(
           key: _viewportKey,
           terminal: widget.terminal,
@@ -3701,13 +3704,13 @@ class MonkeyRenderTerminal extends RenderBox
 
   double _resizeBottomInset;
   set resizeBottomInset(double value) {
-    if (value == _resizeBottomInset) return;
+    final nextInset = math.max(0.0, value);
+    if (nextInset == _resizeBottomInset) return;
     final previousInset = _resizeBottomInset;
-    _resizeBottomInset = math.max(0.0, value);
+    _resizeBottomInset = nextInset;
     if (previousInset > 0 || _resizeBottomInset > 0) {
       _debounceKeyboardResize();
     }
-    markNeedsLayout();
   }
 
   /// Whether layout should keep the viewport pinned to the newest output while

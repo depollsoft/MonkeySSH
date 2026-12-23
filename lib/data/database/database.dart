@@ -704,13 +704,13 @@ Future<File> resolveDatabaseFile({
     ),
   );
 
-  if (supportFile.existsSync()) {
-    if (migrationMarker.existsSync()) {
+  if (await _databaseFileExists(supportFile)) {
+    if (await _databaseFileExists(migrationMarker)) {
       final documentsDirectory = await documentsDirectoryProvider();
       final legacyFile = File(
         p.join(documentsDirectory.path, _databaseFileName),
       );
-      if (legacyFile.existsSync()) {
+      if (await _databaseFileExists(legacyFile)) {
         await _moveFileWithFallback(legacyFile, supportFile);
       }
       await _moveLegacyCompanionFiles(legacyFile, supportFile);
@@ -719,7 +719,7 @@ Future<File> resolveDatabaseFile({
       await filePolicyApplier(supportDirectory, supportFile);
       return supportFile;
     }
-    if (!legacyCleanupDoneMarker.existsSync()) {
+    if (!await _databaseFileExists(legacyCleanupDoneMarker)) {
       final documentsDirectory = await documentsDirectoryProvider();
       final legacyFile = File(
         p.join(documentsDirectory.path, _databaseFileName),
@@ -735,7 +735,7 @@ Future<File> resolveDatabaseFile({
 
   final documentsDirectory = await documentsDirectoryProvider();
   final legacyFile = File(p.join(documentsDirectory.path, _databaseFileName));
-  if (legacyFile.existsSync()) {
+  if (await _databaseFileExists(legacyFile)) {
     await migrationMarker.writeAsString('pending');
     await _moveFileWithFallback(legacyFile, supportFile);
     await _moveLegacyCompanionFiles(legacyFile, supportFile);
@@ -747,6 +747,10 @@ Future<File> resolveDatabaseFile({
   return supportFile;
 }
 
+// Startup and migration run on the UI isolate, including on slow storage.
+// ignore: avoid_slow_async_io
+Future<bool> _databaseFileExists(File file) => file.exists();
+
 Future<void> _moveLegacyCompanionFiles(
   File legacyFile,
   File supportFile,
@@ -754,10 +758,10 @@ Future<void> _moveLegacyCompanionFiles(
   for (final suffix in _databaseCompanionSuffixes) {
     final legacyCompanion = File('${legacyFile.path}$suffix');
     final supportCompanion = File('${supportFile.path}$suffix');
-    if (!legacyCompanion.existsSync()) {
+    if (!await _databaseFileExists(legacyCompanion)) {
       continue;
     }
-    if (supportCompanion.existsSync()) {
+    if (await _databaseFileExists(supportCompanion)) {
       await legacyCompanion.delete();
       continue;
     }
@@ -768,7 +772,7 @@ Future<void> _moveLegacyCompanionFiles(
 Future<void> _deleteLegacyCompanionFiles(File legacyFile) async {
   for (final suffix in _databaseCompanionSuffixes) {
     final legacyCompanion = File('${legacyFile.path}$suffix');
-    if (legacyCompanion.existsSync()) {
+    if (await _databaseFileExists(legacyCompanion)) {
       await legacyCompanion.delete();
     }
   }
@@ -797,7 +801,7 @@ Future<void> _applyAppleDatabaseFilePolicy(
 }
 
 Future<void> _moveFileWithFallback(File source, File destination) async {
-  if (!source.existsSync()) {
+  if (!await _databaseFileExists(source)) {
     return;
   }
   try {

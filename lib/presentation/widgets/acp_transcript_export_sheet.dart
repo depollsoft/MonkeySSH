@@ -127,16 +127,18 @@ Future<File> writeAcpTranscriptExportFile(
 }) async {
   final root = temporaryDirectory ?? await getTemporaryDirectory();
   final folder = Directory(p.join(root.path, kAcpExportFolderName));
-  if (folder.existsSync()) {
-    for (final stale in folder.listSync()) {
+  // Keep filesystem waits off the UI isolate while the sheet is open.
+  // ignore: avoid_slow_async_io
+  if (await folder.exists()) {
+    await for (final stale in folder.list(followLinks: false)) {
       try {
-        stale.deleteSync(recursive: true);
+        await stale.delete(recursive: true);
       } on FileSystemException {
         // A target still reading an older export keeps it a little longer.
       }
     }
   }
-  folder.createSync(recursive: true);
+  await folder.create(recursive: true);
   final file = File(p.join(folder.path, fileName));
   await file.writeAsBytes(bytes, flush: true);
   return file;

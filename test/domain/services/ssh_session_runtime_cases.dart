@@ -92,6 +92,68 @@ void registerDomainServicesSshSessionRuntimeTests() {
 
       tearDown(() => session.closeShell(waitForStreams: false));
 
+      test('a completed shell without a screen listener is never reused and preserves terminal ownership', () async {
+        final done = Completer<void>();
+        final next = MockSessionWithChannel();
+        final nextStdout = StreamController<Uint8List>();
+        addTearDown(nextStdout.close);
+        when(() => client.isClosed).thenReturn(false);
+        when(() => shell.done).thenAnswer((_) => done.future);
+        when(() => next.stdout).thenAnswer((_) => nextStdout.stream);
+        when(() => next.stderr).thenAnswer((_) => const Stream.empty());
+        when(() => next.done).thenAnswer((_) => Completer<void>().future);
+        var opens = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => opens++ == 0 ? shell : next);
+
+        Future<SSHSession> open() =>
+            session.getShell(requestPty: false, command: 'attach');
+        final terminalBefore = session.getOrCreateTerminal();
+        expect(await open(), same(shell));
+        done.complete();
+        await pumpEventQueue();
+        expect(session.resumableShell, isNull);
+        expect(session.terminal, same(terminalBefore));
+        verify(shell.close).called(1);
+        expect(await Future.wait([open(), open()]), [same(next), same(next)]);
+        expect(opens, 2);
+        expect(session.terminal, same(terminalBefore));
+        nextStdout.add(Uint8List.fromList('reopened-ok\r\n'.codeUnits));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        await pumpEventQueue();
+        expect(terminalBefore.buffer.getText(), contains('reopened-ok'));
+      });
+
+      test(
+        'completed shell drains trailing stdout after done before retiring',
+        () async {
+          final done = Completer<void>();
+          final stdoutController = StreamController<Uint8List>();
+          when(() => client.isClosed).thenReturn(false);
+          when(() => shell.stdout).thenAnswer((_) => stdoutController.stream);
+          when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
+          when(() => shell.done).thenAnswer((_) => done.future);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => shell);
+
+          final terminal = session.getOrCreateTerminal();
+          expect(
+            await session.getShell(requestPty: false, command: 'attach'),
+            same(shell),
+          );
+
+          done.complete();
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          stdoutController.add(Uint8List.fromList('final-line\r\n'.codeUnits));
+          await stdoutController.close();
+          await pumpEventQueue();
+
+          expect(terminal.buffer.getText(), contains('final-line'));
+          expect(session.resumableShell, isNull);
+          verify(shell.close).called(1);
+        },
+      );
+
       test('ordinary getters share one pending channel negotiation', () async {
         final opening = Completer<SSHSession>();
         when(() => client.execute(any(), pty: any(named: 'pty')))

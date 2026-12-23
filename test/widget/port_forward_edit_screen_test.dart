@@ -11,6 +11,7 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_edit_screen.dart';
+import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 import 'package:monkeyssh/presentation/widgets/host_port_forward_editor_sheet.dart';
 
 import '../helpers/mocks.dart';
@@ -102,6 +103,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.byType(BrandErrorState), findsOneWidget);
         expect(
           find.text(
             fails
@@ -110,11 +112,58 @@ void main() {
           ),
           findsOneWidget,
         );
+        expect(find.text('Retry'), fails ? findsOneWidget : findsNothing);
         expect(find.text('Save Changes'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );
   }
+
+  testWidgets('edit load failure Retry button reloads the port forward', (
+    tester,
+  ) async {
+    final hosts = MockHostRepository();
+    final forwards = _MockPortForwardRepository();
+    var attempts = 0;
+    when(hosts.getAll).thenAnswer((_) async => [_host()]);
+    when(() => forwards.getById(999)).thenAnswer((_) async {
+      if (attempts++ == 0) {
+        throw Exception('read failed');
+      }
+      return PortForward(
+        id: 999,
+        name: 'Recovered forward',
+        hostId: 10,
+        forwardType: 'local',
+        localHost: '127.0.0.1',
+        localPort: 8080,
+        remoteHost: 'localhost',
+        remotePort: 3000,
+        autoStart: false,
+        createdAt: DateTime(2026),
+      );
+    });
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          hostRepositoryProvider.overrideWithValue(hosts),
+          portForwardRepositoryProvider.overrideWithValue(forwards),
+        ],
+        child: const MaterialApp(
+          home: PortForwardEditScreen(portForwardId: 999),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(BrandErrorState), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(BrandErrorState), findsNothing);
+    expect(find.byType(PortForwardEditorForm), findsOneWidget);
+  });
 
   setUpAll(() {
     registerFallbackValue(

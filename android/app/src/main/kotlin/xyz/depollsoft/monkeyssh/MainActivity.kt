@@ -33,14 +33,19 @@ class MainActivity : FlutterFragmentActivity() {
         private const val KEYBOARD_VISIBILITY_CHANNEL =
             "xyz.depollsoft.monkeyssh/keyboard_visibility"
         private const val APP_LINK_CHANNEL = "xyz.depollsoft.monkeyssh/app_links"
+        private const val APP_PRIVACY_CHANNEL = "xyz.depollsoft.monkeyssh/app_privacy"
         private val APP_LINK_SCHEMES = setOf("monkeyssh", "ssh")
+        @Volatile
+        private var lastAppSwitcherCoverEnabled = false
     }
 
     private val clipboardChannel = "xyz.depollsoft.monkeyssh/clipboard_content"
     private val transferChannel = "xyz.depollsoft.monkeyssh/transfer"
     private val maxTransferPayloadBytes = 10 * 1024 * 1024
     private var pairingPrivacyChannel: MethodChannel? = null
+    private var appPrivacyChannel: MethodChannel? = null
     private var securedForPairing = false
+    private var appliedFlagSecure = false
     private var clipboardMethodChannel: MethodChannel? = null
     private var transferMethodChannel: MethodChannel? = null
     private var terminalImeKeyMethodChannel: MethodChannel? = null
@@ -61,6 +66,7 @@ class MainActivity : FlutterFragmentActivity() {
         if (delivery?.action == Intent.ACTION_SEND) setIntent(Intent(Intent.ACTION_MAIN))
         MonkeySshApplication.from(this).ensureSharedFlutterEngine()
         super.onCreate(savedInstanceState)
+        applyWindowPrivacyProtection()
         SshServiceChannelHandler.attachActivity(this)
         installKeyboardVisibilityListener()
         handleTransferIntent(intent)
@@ -103,16 +109,22 @@ class MainActivity : FlutterFragmentActivity() {
                     result.notImplemented()
                     return@setMethodCallHandler
                 }
-                val secure = WindowManager.LayoutParams.FLAG_SECURE
-                if (call.arguments == true) {
-                    if ((window.attributes.flags and secure) == 0) {
-                        window.addFlags(secure)
-                        securedForPairing = true
-                    }
-                } else if (securedForPairing) {
-                    window.clearFlags(secure)
-                    securedForPairing = false
+                securedForPairing = call.arguments == true
+                applyWindowPrivacyProtection()
+                result.success(true)
+            }
+        }
+        appPrivacyChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            APP_PRIVACY_CHANNEL,
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                if (call.method != "setAppSwitcherCoverEnabled") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
                 }
+                lastAppSwitcherCoverEnabled = call.arguments == true
+                applyWindowPrivacyProtection()
                 result.success(true)
             }
         }
@@ -345,6 +357,8 @@ class MainActivity : FlutterFragmentActivity() {
         SshServiceChannelHandler.detachActivity(this)
         pairingPrivacyChannel?.setMethodCallHandler(null)
         pairingPrivacyChannel = null
+        appPrivacyChannel?.setMethodCallHandler(null)
+        appPrivacyChannel = null
         clipboardMethodChannel?.setMethodCallHandler(null)
         clipboardMethodChannel = null
         transferMethodChannel?.setMethodCallHandler(null)
@@ -571,6 +585,25 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private data class ContentMetadata(val displayName: String?, val size: Long?)
+
+    private fun applyWindowPrivacyProtection() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(!lastAppSwitcherCoverEnabled)
+        }
+        val secure = WindowManager.LayoutParams.FLAG_SECURE
+        val needsFlagSecure =
+            securedForPairing ||
+                (lastAppSwitcherCoverEnabled && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
+        if (needsFlagSecure) {
+            if ((window.attributes.flags and secure) == 0) {
+                window.addFlags(secure)
+                appliedFlagSecure = true
+            }
+        } else if (appliedFlagSecure) {
+            window.clearFlags(secure)
+            appliedFlagSecure = false
+        }
+    }
 
     private fun resolveContentMetadata(uri: Uri): ContentMetadata? {
         if (uri.scheme != "content") {

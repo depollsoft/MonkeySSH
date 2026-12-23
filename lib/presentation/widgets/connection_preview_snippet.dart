@@ -754,11 +754,13 @@ class _NativeAcpConnectionPreview extends StatelessWidget {
                           if (line.active)
                             Padding(
                               padding: const EdgeInsets.only(left: 4, top: 3),
-                              child: SizedBox.square(
-                                dimension: 7,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.2,
-                                  color: scheme.primary,
+                              child: RepaintBoundary(
+                                child: SizedBox.square(
+                                  dimension: 7,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.2,
+                                    color: scheme.primary,
+                                  ),
                                 ),
                               ),
                             ),
@@ -772,10 +774,12 @@ class _NativeAcpConnectionPreview extends StatelessWidget {
         ),
         if (snapshot.indeterminate || snapshot.progressFraction != null) ...[
           const SizedBox(height: 4),
-          LinearProgressIndicator(
-            value: snapshot.indeterminate ? null : snapshot.progressFraction,
-            minHeight: 2,
-            borderRadius: BorderRadius.circular(2),
+          RepaintBoundary(
+            child: LinearProgressIndicator(
+              value: snapshot.indeterminate ? null : snapshot.progressFraction,
+              minHeight: 2,
+              borderRadius: BorderRadius.circular(2),
+            ),
           ),
         ],
       ],

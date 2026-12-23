@@ -204,14 +204,13 @@ final connectionPreviewProvider = Provider.autoDispose
       ref,
       args,
     ) {
-      ref.watch(_previewViewerProvider(args.connectionId));
-      final source = ref.watch(
+      ref
+        ..watch(_previewViewerProvider(args.connectionId))
+        ..watch(connectionPreviewRevisionForProvider(args.connectionId));
+      final metadata = ref.watch(
         activeConnectionProvider(args.connectionId).select(
           (connection) => (
             state: connection?.state ?? SshConnectionState.connected,
-            preview: connection?.preview,
-            previewSnapshot: connection?.previewSnapshot,
-            nativeAcpPreviewSnapshot: connection?.nativeAcpPreviewSnapshot,
             terminalTheme: connection?.terminalTheme,
             terminalColorOverrides: connection?.terminalColorOverrides,
             sessionTitle: connection?.sessionTitle,
@@ -222,9 +221,15 @@ final connectionPreviewProvider = Provider.autoDispose
             lastExitCode: connection?.lastExitCode,
             lightThemeId: connection?.terminalThemeLightId,
             darkThemeId: connection?.terminalThemeDarkId,
+            preview: connection?.preview,
+            previewSnapshot: connection?.previewSnapshot,
+            nativeAcpPreviewSnapshot: connection?.nativeAcpPreviewSnapshot,
           ),
         ),
       );
+      final liveConnection = ref
+          .read(activeSessionsProvider.notifier)
+          .getActiveConnection(args.connectionId);
       final monetizationState =
           ref.watch(monetizationStateProvider).asData?.value ??
           ref.read(monetizationServiceProvider).currentState;
@@ -234,26 +239,52 @@ final connectionPreviewProvider = Provider.autoDispose
       final themesAsync = ref.watch(allTerminalThemesProvider);
       return buildConnectionPreviewStackEntry(
         connectionId: args.connectionId,
-        state: source.state,
+        state: liveConnection != null ? liveConnection.state : metadata.state,
         brightness: args.isDark ? Brightness.dark : Brightness.light,
         themeSettings: ref.watch(terminalThemeSettingsProvider),
         availableThemes: themesAsync.asData?.value ?? TerminalThemes.all,
         availableThemesLoaded: themesAsync.hasValue,
-        preview: source.preview,
-        previewSnapshot: source.previewSnapshot,
-        nativeAcpPreviewSnapshot: source.nativeAcpPreviewSnapshot,
-        activeTerminalTheme: source.terminalTheme,
-        terminalColorOverrides: source.terminalColorOverrides,
-        sessionTitle: source.sessionTitle,
-        windowTitle: source.windowTitle,
-        iconName: source.iconName,
-        workingDirectory: source.workingDirectory,
-        shellStatus: source.shellStatus,
-        lastExitCode: source.lastExitCode,
+        preview: liveConnection != null
+            ? liveConnection.preview
+            : metadata.preview,
+        previewSnapshot: liveConnection != null
+            ? liveConnection.previewSnapshot
+            : metadata.previewSnapshot,
+        nativeAcpPreviewSnapshot: liveConnection != null
+            ? liveConnection.nativeAcpPreviewSnapshot
+            : metadata.nativeAcpPreviewSnapshot,
+        activeTerminalTheme: liveConnection != null
+            ? liveConnection.terminalTheme
+            : metadata.terminalTheme,
+        terminalColorOverrides: liveConnection != null
+            ? liveConnection.terminalColorOverrides
+            : metadata.terminalColorOverrides,
+        sessionTitle: liveConnection != null
+            ? liveConnection.sessionTitle
+            : metadata.sessionTitle,
+        windowTitle: liveConnection != null
+            ? liveConnection.windowTitle
+            : metadata.windowTitle,
+        iconName: liveConnection != null
+            ? liveConnection.iconName
+            : metadata.iconName,
+        workingDirectory: liveConnection != null
+            ? liveConnection.workingDirectory
+            : metadata.workingDirectory,
+        shellStatus: liveConnection != null
+            ? liveConnection.shellStatus
+            : metadata.shellStatus,
+        lastExitCode: liveConnection != null
+            ? liveConnection.lastExitCode
+            : metadata.lastExitCode,
         hostLightThemeId: hasHostThemeAccess ? args.lightThemeId : null,
         hostDarkThemeId: hasHostThemeAccess ? args.darkThemeId : null,
-        connectionLightThemeId: source.lightThemeId,
-        connectionDarkThemeId: source.darkThemeId,
+        connectionLightThemeId: liveConnection != null
+            ? liveConnection.terminalThemeLightId
+            : metadata.lightThemeId,
+        connectionDarkThemeId: liveConnection != null
+            ? liveConnection.terminalThemeDarkId
+            : metadata.darkThemeId,
       );
     });
 

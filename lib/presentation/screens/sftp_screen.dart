@@ -3241,12 +3241,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           progress.start(index, file.name, totalBytes: totalBytes);
           final remotePath = joinRemotePath(destinationDirectory, file.name);
           final existed = await _remoteEntryExists(sftp, remotePath);
-          // Cancel during the checks skips the file before it is opened,
-          // since opening truncates a file that already exists.
           progress.throwIfCancelled();
-          // Uploads write in place, so a file being replaced runs to the end
-          // after Cancel instead of keeping part of the new contents; the
-          // batch then stops before the next file.
+          // Once a replacement starts, finish publishing it before stopping
+          // the batch. The service owns the staged file and its cleanup.
           if (existed) progress.finishCurrentItem();
           try {
             await remoteFileService.uploadStream(
@@ -3264,20 +3261,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               },
             );
           } on Object catch (error) {
-            final cancelled =
-                isSftpBatchCancellation(error) || progress.cancelRequested;
-            if (!existed) {
-              // Any error after Cancel counts as the cancel, so the partial
-              // new file goes either way.
-              if (cancelled) await _removePartialUpload(sftp, remotePath);
-              rethrow;
-            }
-            if (!cancelled) rethrow;
-            // A replacement that fails after Cancel is a failure, not a
-            // skip: the file may now hold part of the upload.
-            throw SftpBatchItemFailure(
-              '${describeSftpBatchError(error)}. It may be partly replaced',
-            );
+            if (!existed || !progress.cancelRequested) rethrow;
+            // A failed publish still needs to be reported after Cancel.
+            throw SftpBatchItemFailure(describeSftpBatchError(error));
           }
         },
       );
@@ -3360,21 +3346,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             : null,
       ),
     );
-  }
-
-  Future<void> _removePartialUpload(SftpClient sftp, String remotePath) async {
-    try {
-      await sftp.remove(remotePath);
-    } on Object catch (error) {
-      if (error is! Exception && !isExpectedSshOperationError(error)) {
-        rethrow;
-      }
-      DiagnosticsLogService.instance.warning(
-        'sftp.upload',
-        'partial_cleanup_failed',
-        fields: {'errorType': error.runtimeType},
-      );
-    }
   }
 
   Future<void> _copyRemotePath(SftpName file) async {
@@ -3820,16 +3791,18 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   String _describePreviewError(Object? error) {
-    if (error == null) {
-      return 'Unknown error';
-    }
     if (error is RemoteFileDownloadLimitException) {
       return remoteVideoPreviewTooLargeMessage(sizeBytes: error.byteCount);
     }
     if (error is RemoteFileDownloadCancelledException) {
       return 'Cancelled';
     }
-    return error.toString().replaceFirst(RegExp('^Exception: '), '');
+    DiagnosticsLogService.instance.warning(
+      'sftp.preview',
+      'video_failed',
+      fields: {'errorType': error.runtimeType},
+    );
+    return 'Try downloading the file to play it locally.';
   }
 
   /// Opens a brand-new remote text file named [fileName] in the editor and
@@ -4689,14 +4662,6 @@ Future<void> _deleteCachedRemoteVideoFile(File file) async {
   }
 }
 
-void _deleteCachedRemoteVideoFileSync(File file) {
-  try {
-    file.deleteSync();
-  } on FileSystemException {
-    // Best-effort cleanup; temp storage may already have removed the file.
-  }
-}
-
 class _RemoteVideoCacheDialogResult {
   const _RemoteVideoCacheDialogResult.success(this.cacheResult)
     : error = null,
@@ -4894,7 +4859,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
       if (_activeExports > 0) {
         _deleteCachedFileOnExportComplete = true;
       } else {
-        _deleteCachedRemoteVideoFileSync(widget.localFile);
+        unawaited(_deleteCachedRemoteVideoFile(widget.localFile));
       }
     }
     super.dispose();
