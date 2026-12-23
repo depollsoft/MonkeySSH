@@ -126,6 +126,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../helpers/fake_wakelock_plus_platform.dart';
 import '../../helpers/mocks.dart' show MockSSHSession;
+import '../../helpers/prompt_rail.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
 import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
@@ -24722,8 +24723,228 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
+      /// Opens a long native chat in the terminal screen, beside [verticalBar],
+      /// and scrolls it up so its prompt rail shows. A [pushed]
+      /// screen has a Back key.
+      Future<void> pumpScrolledDuoChat(
+        WidgetTester tester, {
+        required SystemVerticalBar verticalBar,
+        bool pushed = false,
+      }) async {
+        final tmuxService = _MockTmuxService();
+        final monkeyMuxService = _MockMonkeyMuxService();
+        const claudeBridgeId = '22222222222222222222222222222222';
+        final claudeKey = fakeAcpKey(
+          hostId: host.id,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          bridgeId: claudeBridgeId,
+          acpSessionId: 'claude-duo-scroll',
+        );
+        final acpManager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: claudeKey,
+              providerLabel: 'Claude Code',
+              timeline: AcpTimeline(
+                entries: [
+                  for (var i = 0; i < 30; i++)
+                    AcpMessageEntry(
+                      order: i,
+                      role: i.isEven
+                          ? AcpMessageRole.user
+                          : AcpMessageRole.agent,
+                      messageId: 'duo-book-$i',
+                      content: [
+                        AcpTextContent('Book layout transcript entry $i ' * 8),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ],
+        );
+        addTearDown(acpManager.dispose);
+
+        const windows = <TmuxWindow>[
+          TmuxWindow(
+            index: 0,
+            id: '@1',
+            name: 'Claude Code',
+            isActive: true,
+            currentPath: '/home/dev/project',
+            nativeAcpBridgeId: claudeBridgeId,
+            nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
+          ),
+        ];
+        host = _buildHost(
+          id: host.id,
+          tmuxSessionName: 'work',
+          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+        );
+        when(() => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'))
+            .thenAnswer((_) async => true);
+        when(() => monkeyMuxService.listWindows(session, 'work'))
+            .thenAnswer((_) async => windows);
+        when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+            .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+        when(() => tmuxService.prefetchInstalledAgentTools(session))
+            .thenAnswer((_) async {});
+
+        if (pushed) {
+          await tester.pumpWidget(
+            buildScreen(
+              overrides: [
+                tmuxServiceProvider.overrideWithValue(tmuxService),
+                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+                acpSessionManagerProvider.overrideWithValue(acpManager),
+              ],
+              child: MaterialApp(
+                builder: (context, child) => _withAppScopes(
+                  child!,
+                  appShortcuts: false,
+                  verticalBar: verticalBar,
+                ),
+                home: const Scaffold(body: Text('hosts')),
+              ),
+            ),
+          );
+          unawaited(
+            tester
+                .state<NavigatorState>(find.byType(Navigator))
+                .push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => TerminalScreen(
+                      hostId: host.id,
+                      connectionId: session.connectionId,
+                    ),
+                  ),
+                ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 600));
+        } else {
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+            verticalBar: verticalBar,
+          );
+        }
+        await _settle(tester);
+
+        expect(find.byType(AgentChatScreen), findsOneWidget);
+        await tester.drag(find.byType(AcpMessageThread), const Offset(0, 260));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+
+      for (final (:name, :size, :padding, :bar, :folded) in [
+        (
+          name: 'the outer display under a Live Activity',
+          size: const Size(466, 678),
+          padding: const FakeViewPadding(right: 84, bottom: 34),
+          bar: const SystemVerticalBar(
+            edge: SystemVerticalBarEdge.right,
+            itemColumn: Rect.fromLTRB(396, 264, 440, 644),
+          ),
+          folded: <String>[],
+        ),
+        (
+          name: 'the outer display turned with the bar on the left',
+          size: const Size(678, 466),
+          padding: const FakeViewPadding(left: 84, bottom: 21),
+          bar: const SystemVerticalBar(
+            edge: SystemVerticalBarEdge.left,
+            itemColumn: Rect.fromLTRB(26, 82, 70, 432),
+          ),
+          folded: <String>[],
+        ),
+        (
+          name: 'the outer display turned with the bar on the right',
+          size: const Size(678, 466),
+          padding: const FakeViewPadding(right: 84, bottom: 21),
+          bar: const SystemVerticalBar(
+            edge: SystemVerticalBarEdge.right,
+            itemColumn: Rect.fromLTRB(608, 2, 652, 384),
+          ),
+          folded: <String>[],
+        ),
+        (
+          name: 'the outer display turned, under a Live Activity',
+          size: const Size(678, 466),
+          padding: const FakeViewPadding(left: 84, bottom: 21),
+          bar: const SystemVerticalBar(
+            edge: SystemVerticalBarEdge.left,
+            itemColumn: Rect.fromLTRB(26, 172, 70, 432),
+          ),
+          folded: ['Browse files', 'Hide extra keys'],
+        ),
+      ]) {
+        testWidgets(
+          'keeps the native chat prompt rail between the vertical bar keys on '
+          '$name',
+          (tester) async {
+            tester.view
+              ..physicalSize = size
+              ..devicePixelRatio = 1
+              ..padding = padding
+              ..viewPadding = padding;
+            addTearDown(tester.view.reset);
+            await pumpScrolledDuoChat(tester, verticalBar: bar, pushed: true);
+
+            // The bar reads Back, the rail, then the kept keys, each clear of
+            // the next, with Back at the top.
+            final column = [
+              tester.getRect(findTooltip('Back')),
+              tester.getRect(
+                find.byKey(const ValueKey('acp-user-prompt-navigation')),
+              ),
+              tester.getRect(findTooltip('Show menu')),
+              tester.getRect(findTooltip('Show system keyboard')),
+            ];
+            expect(column.first.top, bar.itemColumn.top);
+            for (final (index, rect) in column.indexed) {
+              expect(rect.center.dx, closeTo(bar.itemColumn.center.dx, 0.01));
+              if (index == 0) continue;
+              expect(
+                rect.top,
+                greaterThanOrEqualTo(
+                  column[index - 1].bottom + verticalBarItemGap - 0.01,
+                ),
+              );
+            }
+            expect(promptRail.hitTestable(), findsOneWidget);
+
+            for (final tooltip in ['Browse files', 'Hide extra keys']) {
+              expect(
+                find.descendant(
+                  of: find.byType(VerticalBarRail),
+                  matching: findTooltip(tooltip),
+                ),
+                folded.contains(tooltip) ? findsNothing : findsOneWidget,
+                reason: tooltip,
+              );
+            }
+            await tester.tap(findTooltip('Show menu'));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+            for (final label in folded) {
+              expect(
+                find.text(label).hitTestable(),
+                findsOneWidget,
+                reason: label,
+              );
+            }
+            expect(tester.takeException(), isNull);
+            await tester.pump(const Duration(seconds: 4));
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
+      }
+
       testWidgets(
-        'places embedded native chat scroll controls in the right vertical bar '
+        'places the embedded native chat prompt rail in the right vertical bar '
         'on iPhone Duo book layout and falls back when the keyboard opens',
         (tester) async {
           useFoldedDisplay(
@@ -24739,124 +24960,43 @@ void registerTerminalScreenTests({required int partIndex}) {
             itemColumn: Rect.fromLTRB(881, 124, 925, 635),
           );
 
-          final tmuxService = _MockTmuxService();
-          final monkeyMuxService = _MockMonkeyMuxService();
-          const claudeBridgeId = '22222222222222222222222222222222';
-          final claudeKey = fakeAcpKey(
-            hostId: host.id,
-            providerId: AcpBuiltinProviderIds.claudeAgent,
-            bridgeId: claudeBridgeId,
-            acpSessionId: 'claude-duo-scroll',
-          );
-          final acpManager = FakeAcpSessionManager(
-            sessions: [
-              fakeAcpSession(
-                key: claudeKey,
-                providerLabel: 'Claude Code',
-                timeline: AcpTimeline(
-                  entries: [
-                    for (var i = 0; i < 30; i++)
-                      AcpMessageEntry(
-                        order: i,
-                        role: i.isEven
-                            ? AcpMessageRole.user
-                            : AcpMessageRole.agent,
-                        messageId: 'duo-book-$i',
-                        content: [
-                          AcpTextContent(
-                            'Book layout transcript entry $i ' * 8,
-                          ),
-                        ],
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          );
-          addTearDown(acpManager.dispose);
-
-          const windows = <TmuxWindow>[
-            TmuxWindow(
-              index: 0,
-              id: '@1',
-              name: 'Claude Code',
-              isActive: true,
-              currentPath: '/home/dev/project',
-              nativeAcpBridgeId: claudeBridgeId,
-              nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
-            ),
-          ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          when(
-            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
-          ).thenAnswer((_) async => true);
-          when(() => monkeyMuxService.listWindows(session, 'work'))
-              .thenAnswer((_) async => windows);
-          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
-              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
-
-          await pumpScreen(
-            tester,
-            tmuxService: tmuxService,
-            monkeyMuxService: monkeyMuxService,
-            acpSessionManager: acpManager,
-            verticalBar: innerVerticalBar,
-          );
-          await _settle(tester);
-
-          expect(find.byType(AgentChatScreen), findsOneWidget);
-          await tester.drag(
-            find.byType(AcpMessageThread),
-            const Offset(0, 260),
-          );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 250));
+          await pumpScrolledDuoChat(tester, verticalBar: innerVerticalBar);
 
           final threadRect = tester.getRect(find.byType(AcpMessageThread));
           final filesRect = tester.getRect(findTooltip('Browse files'));
-          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
-          final navRect = tester.getRect(
-            find.byKey(const ValueKey('acp-user-prompt-navigation')),
-          );
+          final navRect = tester.getRect(promptRail);
 
-          // Both scroll controls sit in the right vertical bar above the rail's
-          // trailing keys, clear of the chat content.
-          expect(jumpRect.left, greaterThanOrEqualTo(threadRect.right));
+          // The prompt rail sits in the right vertical bar above the trailing
+          // keys, clear of the chat content.
           expect(navRect.left, greaterThanOrEqualTo(threadRect.right));
-          expect(
-            jumpRect.center.dx,
-            closeTo(innerVerticalBar.itemColumn.center.dx, 0.01),
-          );
           expect(
             navRect.center.dx,
             closeTo(innerVerticalBar.itemColumn.center.dx, 0.01),
           );
           expect(
-            jumpRect.bottom + verticalBarItemGap,
+            navRect.bottom + verticalBarItemGap,
             lessThanOrEqualTo(filesRect.top),
           );
-          expect(
-            navRect.bottom + verticalBarItemGap,
-            lessThanOrEqualTo(jumpRect.top),
-          );
 
-          // Opening the keyboard shrinks the vertical bar so the scroll
-          // controls fall back into the chat pane instead of colliding with
-          // rail keys.
+          // Opening the keyboard shrinks the vertical bar, and the rail with it
+          // while there is room beside the kept keys.
           tester.view.viewInsets = const FakeViewPadding(bottom: 300);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 250));
+          expect(tester.getRect(promptRail).center.dx, navRect.center.dx);
+          expect(tester.getSize(promptRail).height, lessThan(navRect.height));
 
-          final fallbackJumpRect = tester.getRect(
-            findTooltip('Jump to latest'),
-          );
-          expect(fallbackJumpRect.right, lessThan(951 - 84));
+          // A taller keyboard leaves no such room. The rail moves into the
+          // chat's margin, or gives up a chat too short for it.
+          tester.view.viewInsets = const FakeViewPadding(bottom: 380);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          for (final element in promptRail.evaluate()) {
+            expect(
+              tester.getRect(find.byWidget(element.widget)).right,
+              lessThanOrEqualTo(951 - 84),
+            );
+          }
           await tester.pump(const Duration(seconds: 4));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),

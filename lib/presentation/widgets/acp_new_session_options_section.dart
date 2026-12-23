@@ -7,7 +7,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
-import '../../domain/models/acp_initial_config_options.dart';
+import '../../domain/models/acp_agent_config_preferences.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../models/acp_select_choice_groups.dart';
 import 'acp_config_option_controls.dart';
@@ -34,28 +34,93 @@ enum AcpNewSessionOptionsStatus {
 class AcpNewSessionOptionsController extends ChangeNotifier {
   /// Creates a controller that reads the options through [load].
   ///
-  /// [load] answers `null` when no running agent can be asked.
-  AcpNewSessionOptionsController(this._load);
+  /// [load] answers `null` when no running agent can be asked. When
+  /// [loadSaved] is provided, remembered picks for the host and provider are
+  /// pre-selected for options that still offer them.
+  AcpNewSessionOptionsController(
+    this._load, {
+    Future<Map<String, Object>> Function()? loadSaved,
+    Future<Set<String>> Function()? loadSavedPermissionOptionIds,
+    Future<bool> Function()? skipSavedPermissions,
+  }) : _loadSaved = loadSaved,
+       _loadSavedPermissionOptionIds = loadSavedPermissionOptionIds,
+       _skipSavedPermissions = skipSavedPermissions;
 
   final Future<AcpSessionOptions?> Function() _load;
+  final Future<Map<String, Object>> Function()? _loadSaved;
+  final Future<Set<String>> Function()? _loadSavedPermissionOptionIds;
+  final Future<bool> Function()? _skipSavedPermissions;
   var _status = AcpNewSessionOptionsStatus.loading;
   var _listed = const <AcpSessionConfigOption>[];
-  final _picks = <String, Object>{};
+  final _savedPicks = <String, Object>{};
+  final _userPicks = <String, Object>{};
   var _started = false;
   var _disposed = false;
 
   /// Where the read stands.
   AcpNewSessionOptionsStatus get status => _status;
 
-  /// The options as the agent listed them, with the user's picks applied.
+  /// The options as the agent listed them, with remembered and user picks
+  /// applied.
   List<AcpSessionConfigOption> get options => [
     for (final option in _listed) _withPick(option),
   ];
 
-  /// The picks that differ from the agent's defaults, in the agent's order,
-  /// to send as `configOptions` on `session/new`.
-  Map<String, Object> get initialConfigOptions =>
-      acpInitialConfigOptionPicks(_listed, _picks);
+  /// Whether the currently selected model differs from the default model whose
+  /// options `session/options` listed.
+  bool get _selectedModelDiffersFromListedDefault => _listed
+      .whereType<AcpSelectConfigOption>()
+      .where(isAcpModelConfigOption)
+      .any((option) {
+        final selected = _userPicks[option.id] ?? _savedPicks[option.id];
+        return selected is String && selected != option.currentValue;
+      });
+
+  /// Model selector option ids from the agent's listed options (even when not
+  /// literally named `model`), so launch merging orders them before dependent
+  /// options such as effort.
+  Set<String> get modelOptionIds => Set<String>.unmodifiable({
+    for (final option in _listed)
+      if (isAcpModelConfigOption(option)) option.id,
+  });
+
+  /// The explicit picks made in this sheet that either differ from the agent's
+  /// defaults or override a remembered value, plus default resets for
+  /// remembered options the default model does not offer once the user
+  /// switches back to that model, in the agent's order.
+  Map<String, Object> get initialConfigOptions {
+    final modelDiffers = _selectedModelDiffersFromListedDefault;
+    return <String, Object>{
+      for (final option in _listed)
+        if (_userPicks[option.id] case final value?)
+          if (switch (option) {
+            AcpSelectConfigOption(:final currentValue) =>
+              value is String &&
+                  (value != currentValue || _savedPicks.containsKey(option.id)),
+            AcpBooleanConfigOption(:final currentValue) =>
+              value is bool &&
+                  (value != currentValue || _savedPicks.containsKey(option.id)),
+            AcpUnknownConfigOption() => false,
+          })
+            option.id: value
+          else
+            ...const <String, Object>{}
+        else if (!modelDiffers &&
+            option is AcpSelectConfigOption &&
+            _savedPicks[option.id] is String &&
+            !option.offers(_savedPicks[option.id]! as String))
+          option.id: option.currentValue,
+    };
+  }
+
+  /// Every explicit pick made in this sheet (including values matching the
+  /// agent's default, so reverting a remembered option updates storage).
+  Map<String, Object> get userPicks =>
+      Map<String, Object>.unmodifiable(_userPicks);
+
+  /// Option ids in the order the agent listed them.
+  List<String> get listedOptionOrder =>
+      List<String>.unmodifiable([for (final option in _listed) option.id]);
 
   /// Asks the agent, the first time only.
   void start() {
@@ -75,18 +140,84 @@ class AcpNewSessionOptionsController extends ChangeNotifier {
     }
     if (_disposed) return;
     _listed = options?.configOptions ?? const <AcpSessionConfigOption>[];
+    if (status == AcpNewSessionOptionsStatus.loaded &&
+        _listed.isNotEmpty &&
+        _loadSaved != null) {
+      var saved = const <String, Object>{};
+      var savedPermissionIds = const <String>{};
+      var skipPermissions = false;
+      try {
+        saved = await _loadSaved();
+        if (_loadSavedPermissionOptionIds != null) {
+          savedPermissionIds = await _loadSavedPermissionOptionIds();
+        }
+        if (_skipSavedPermissions != null) {
+          skipPermissions = await _skipSavedPermissions();
+        }
+      } on Object {
+        saved = const <String, Object>{};
+      }
+      if (_disposed) return;
+      _savedPicks.clear();
+      bool isPermission(AcpSessionConfigOption option) =>
+          savedPermissionIds.contains(option.id) ||
+          isAcpPermissionConfigOption(option);
+      var savedModelChanged = false;
+      for (final option in _listed) {
+        if (skipPermissions && isPermission(option)) continue;
+        if (!isAcpModelConfigOption(option)) continue;
+        final value = saved[option.id];
+        if (option is AcpSelectConfigOption &&
+            value is String &&
+            option.offers(value)) {
+          _savedPicks[option.id] = value;
+          if (value != option.currentValue) {
+            savedModelChanged = true;
+          }
+        }
+      }
+      for (final option in _listed) {
+        if (skipPermissions && isPermission(option)) continue;
+        if (isAcpModelConfigOption(option)) continue;
+        final value = saved[option.id];
+        if (value == null) continue;
+        final valid = switch (option) {
+          // A saved choice such as a higher effort level may belong to the
+          // remembered model rather than the default model whose options
+          // `session/options` listed. Keep it visible so the sheet matches
+          // what launch sends and lets the user override it explicitly.
+          AcpSelectConfigOption() =>
+            value is String && (option.offers(value) || savedModelChanged),
+          AcpBooleanConfigOption() => value is bool,
+          AcpUnknownConfigOption() => false,
+        };
+        if (valid) {
+          _savedPicks[option.id] = value;
+        }
+      }
+    }
     _status = status;
     notifyListeners();
   }
 
   /// Records [value] for option [configId].
   void pick(String configId, Object value) {
-    _picks[configId] = value;
+    _userPicks[configId] = value;
     notifyListeners();
   }
 
   AcpSessionConfigOption _withPick(AcpSessionConfigOption option) {
-    final pick = _picks[option.id];
+    final userPick = _userPicks[option.id];
+    final savedPick = _savedPicks[option.id];
+    final pick =
+        userPick ??
+        switch ((option, savedPick)) {
+          (final AcpSelectConfigOption select, final String value)
+              when !select.offers(value) &&
+                  !_selectedModelDiffersFromListedDefault =>
+            null,
+          _ => savedPick,
+        };
     return switch ((option, pick)) {
       (final AcpSelectConfigOption select, final String value) =>
         AcpSelectConfigOption(

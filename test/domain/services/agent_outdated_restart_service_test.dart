@@ -3619,9 +3619,11 @@ void main() {
             '0${sep}claude${sep}1${sep}node$sep/srv/app$sep*$sep$sep'
             '1700000000$sep${sep}claude$sep@9${sep}420${sep}sess-node-1'
             '$sep${title ?? ''}${sep}high$sep';
+        // The probes run on short timers. Each answer waits until the test is
+        // ready for it, so a slow run cannot mix them up.
         var probeCall = 0;
-        final probe1Done = Completer<void>();
-        final probe2Done = Completer<void>();
+        final windowsListed = Completer<void>();
+        final agentExited = Completer<void>();
 
         when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
           invocation,
@@ -3638,13 +3640,13 @@ void main() {
           if (cmd.contains('ps ')) {
             probeCall++;
             if (probeCall == 1) {
-              if (!probe1Done.isCompleted) probe1Done.complete();
+              await windowsListed.future;
               return _execOutput(
                 'claude${sep}sess-node-1${sep}9123${sep}420${sep}high$sep'
                 '${title ?? ''}\n__flutty_tmux_exec_done__:0\n',
               );
             }
-            if (!probe2Done.isCompleted) probe2Done.complete();
+            await agentExited.future;
             return _execOutput('__flutty_tmux_exec_done__:0\n');
           }
           return _execOutput('__flutty_tmux_exec_done__:0\n');
@@ -3681,11 +3683,18 @@ void main() {
         });
         addTearDown(sub.cancel);
 
-        mergedWindows = await tmux.listWindows(session, 'work');
-        await probe1Done.future.timeout(const Duration(seconds: 2));
-        await Future<void>.delayed(const Duration(milliseconds: 15));
+        Future<void> waitForPid(int? pid) async {
+          final waited = Stopwatch()..start();
+          while (mergedWindows.single.activeAgentProcessPid != pid &&
+              waited.elapsed < const Duration(seconds: 10)) {
+            await Future<void>.delayed(const Duration(milliseconds: 2));
+          }
+          expect(mergedWindows.single.activeAgentProcessPid, pid);
+        }
 
-        expect(mergedWindows.single.activeAgentProcessPid, 9123);
+        mergedWindows = await tmux.listWindows(session, 'work');
+        windowsListed.complete();
+        await waitForPid(9123);
         expect(
           confirmedLiveTerminalAgentTool(mergedWindows.single),
           AgentLaunchTool.claudeCode,
@@ -3694,14 +3703,13 @@ void main() {
         // Second probe returns empty: the agent exited while `node` stayed in
         // the foreground. The emitted snapshot carries authoritative metadata
         // invalidation so `applyTmuxWindowChangeEvent` keeps the PID cleared.
-        await probe2Done.future.timeout(const Duration(seconds: 2));
-        await Future<void>.delayed(const Duration(milliseconds: 15));
+        agentExited.complete();
+        await waitForPid(null);
 
         expect(
           emittedSnapshots.any((event) => event.authoritativeAgentMetadata),
           isTrue,
         );
-        expect(mergedWindows.single.activeAgentProcessPid, isNull);
         expect(mergedWindows.single.activeAgentSessionId, 'sess-node-1');
         expect(mergedWindows.single.agentSessionTitle, title);
         expect(confirmedLiveTerminalAgentTool(mergedWindows.single), isNull);

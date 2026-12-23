@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
+import '../services/acp_agent_config_store.dart';
 import '../services/agent_launch_preset_service.dart';
 import '../services/host_cli_launch_preferences_service.dart';
 
@@ -13,17 +14,21 @@ class DuplicateHostCommand {
     required HostRepository hostRepository,
     required AgentLaunchPresetService presetService,
     required HostCliLaunchPreferencesService cliPreferencesService,
+    AcpAgentConfigStore? agentConfigStore,
   }) : _db = db,
        _hostRepository = hostRepository,
        _presetService = presetService,
-       _cliPreferencesService = cliPreferencesService;
+       _cliPreferencesService = cliPreferencesService,
+       _agentConfigStore = agentConfigStore;
 
   final AppDatabase _db;
   final HostRepository _hostRepository;
   final AgentLaunchPresetService _presetService;
   final HostCliLaunchPreferencesService _cliPreferencesService;
+  final AcpAgentConfigStore? _agentConfigStore;
 
-  /// Duplicates [host], including its coding-agent preset and CLI preferences.
+  /// Duplicates [host], including its coding-agent preset, CLI preferences,
+  /// and remembered native-agent config.
   Future<int> execute(Host host) => _db.transaction(() async {
     final preset = await _presetService.getPresetForHost(host.id);
     final cliPreferences = await _cliPreferencesService.getPreferencesForHost(
@@ -40,6 +45,7 @@ class DuplicateHostCommand {
         cliPreferences,
       );
     }
+    await _agentConfigStore?.copyHost(host.id, duplicateHostId);
 
     return duplicateHostId;
   });
@@ -52,5 +58,6 @@ final duplicateHostCommandProvider = Provider<DuplicateHostCommand>(
     hostRepository: ref.watch(hostRepositoryProvider),
     presetService: ref.watch(agentLaunchPresetServiceProvider),
     cliPreferencesService: ref.watch(hostCliLaunchPreferencesServiceProvider),
+    agentConfigStore: ref.watch(acpAgentConfigStoreProvider),
   ),
 );
