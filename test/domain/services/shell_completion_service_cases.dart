@@ -1686,15 +1686,25 @@ if pid == 0:
     os.execve('/bin/sh', ['sh', '-c', command], env)
 os.write(fd, data)
 out, status, deadline = b'', None, time.time() + 10
+def read(wait):
+    global out
+    if not select.select([fd], [], [], wait)[0]:
+        return False
+    try:
+        chunk = os.read(fd, 65536)
+    except OSError:
+        return False
+    out += chunk
+    return bool(chunk)
 while status is None and time.time() < deadline:
-    if select.select([fd], [], [], 0.1)[0]:
-        try:
-            out += os.read(fd, 65536)
-        except OSError:
-            pass
+    read(0.1)
     done, code = os.waitpid(pid, os.WNOHANG)
     if done:
         status = os.waitstatus_to_exitcode(code)
+# The shell can print its last lines and exit between a read and the check
+# above, so read until the terminal has nothing more.
+while status is not None and read(1):
+    pass
 if status is None:
     os.kill(pid, signal.SIGKILL)
     os.waitpid(pid, 0)
