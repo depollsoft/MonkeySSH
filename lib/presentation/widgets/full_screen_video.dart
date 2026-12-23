@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' show FlutterView;
 
 import 'package:flutter/foundation.dart';
@@ -48,52 +49,134 @@ class VideoPlaybackControls extends StatelessWidget {
   /// Called when a drag of the seek bar ends.
   final VoidCallback? onSeekEnd;
 
+  static const _gap = 12.0;
+  static const _trailingGap = 4.0;
+  static const _buttonsWidth =
+      2 * kMinInteractiveDimension + _gap + _trailingGap;
+
+  /// Below this the seek bar is too short to aim at.
+  static const _minSeekBarWidth = 80.0;
+
+  /// Whether the times fit beside a usable seek bar in [width]. On a narrow
+  /// screen with large text they do not, and the seek bar gets its own row.
+  static bool _fitsOneRow(
+    BuildContext context,
+    double width,
+    Duration duration,
+  ) {
+    final label = _labelSize(context, _formatVideoDuration(duration));
+    return width - _buttonsWidth - 2 * label.width >= _minSeekBarWidth;
+  }
+
+  static Size _labelSize(
+    BuildContext context,
+    String label, {
+    double maxWidth = double.infinity,
+  }) {
+    final painter = TextPainter(
+      text: TextSpan(text: label, style: DefaultTextStyle.of(context).style),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout(maxWidth: maxWidth);
+    final size = painter.size;
+    painter.dispose();
+    return size;
+  }
+
+  /// The most height the controls for a video of [duration] take in [width].
+  static double heightFor(
+    BuildContext context, {
+    required double width,
+    required Duration duration,
+  }) {
+    final label = _formatVideoDuration(duration);
+    if (_fitsOneRow(context, width, duration)) {
+      return math.max(
+        kMinInteractiveDimension,
+        _labelSize(context, label).height,
+      );
+    }
+    final times = _labelSize(
+      context,
+      '$label / $label',
+      maxWidth: math.max(0, width - _buttonsWidth),
+    );
+    return kMinInteractiveDimension +
+        math.max(kMinInteractiveDimension, times.height);
+  }
+
   @override
   Widget build(BuildContext context) {
     final duration = value.duration;
     final position = value.position > duration ? duration : value.position;
     final canSeek = duration.inMilliseconds > 0;
     final foreground = isFullScreen ? Colors.white : null;
-    final slider = Slider(
-      value: canSeek
-          ? position.inMilliseconds.clamp(0, duration.inMilliseconds).toDouble()
-          : 0,
-      max: canSeek ? duration.inMilliseconds.toDouble() : 1,
-      activeColor: foreground,
-      inactiveColor: foreground?.withAlpha(77),
-      onChangeStart: (_) => onSeekStart?.call(),
-      onChangeEnd: (_) => onSeekEnd?.call(),
-      onChanged: canSeek
-          ? (value) => onSeek(Duration(milliseconds: value.round()))
-          : null,
+    // A slider takes all the height it is offered, which on a full-screen
+    // video is the whole display.
+    final slider = SizedBox(
+      height: kMinInteractiveDimension,
+      child: Slider(
+        value: canSeek
+            ? position.inMilliseconds
+                  .clamp(0, duration.inMilliseconds)
+                  .toDouble()
+            : 0,
+        max: canSeek ? duration.inMilliseconds.toDouble() : 1,
+        activeColor: foreground,
+        inactiveColor: foreground?.withAlpha(77),
+        onChangeStart: (_) => onSeekStart?.call(),
+        onChangeEnd: (_) => onSeekEnd?.call(),
+        onChanged: canSeek
+            ? (value) => onSeek(Duration(milliseconds: value.round()))
+            : null,
+      ),
     );
+    final playPause = IconButton.filled(
+      onPressed: onPlayPause,
+      color: Theme.of(context).colorScheme.onPrimary,
+      icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
+      tooltip: value.isPlaying ? 'Pause' : 'Play',
+    );
+    final fullScreen = IconButton(
+      onPressed: onToggleFullScreen,
+      color: foreground,
+      icon: Icon(isFullScreen ? Icons.fullscreen_exit : Icons.fullscreen),
+      tooltip: isFullScreen ? 'Exit full screen' : 'Full screen',
+    );
+    final positionLabel = _formatVideoDuration(position);
+    final durationLabel = _formatVideoDuration(duration);
 
     return DefaultTextStyle.merge(
       style: TextStyle(color: foreground),
-      child: Row(
-        children: [
-          IconButton.filled(
-            onPressed: onPlayPause,
-            color: Theme.of(context).colorScheme.onPrimary,
-            icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
-            tooltip: value.isPlaying ? 'Pause' : 'Play',
-          ),
-          const SizedBox(width: 12),
-          Text(_formatVideoDuration(position)),
-          // A slider takes all the height it is offered, which on a
-          // full-screen video is the whole display.
-          Expanded(
-            child: SizedBox(height: kMinInteractiveDimension, child: slider),
-          ),
-          Text(_formatVideoDuration(duration)),
-          const SizedBox(width: 4),
-          IconButton(
-            onPressed: onToggleFullScreen,
-            color: foreground,
-            icon: Icon(isFullScreen ? Icons.fullscreen_exit : Icons.fullscreen),
-            tooltip: isFullScreen ? 'Exit full screen' : 'Full screen',
-          ),
-        ],
+      child: LayoutBuilder(
+        builder: (context, constraints) =>
+            _fitsOneRow(context, constraints.maxWidth, duration)
+            ? Row(
+                children: [
+                  playPause,
+                  const SizedBox(width: _gap),
+                  Text(positionLabel),
+                  Expanded(child: slider),
+                  Text(durationLabel),
+                  const SizedBox(width: _trailingGap),
+                  fullScreen,
+                ],
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  slider,
+                  Row(
+                    children: [
+                      playPause,
+                      const SizedBox(width: _gap),
+                      Expanded(child: Text('$positionLabel / $durationLabel')),
+                      const SizedBox(width: _trailingGap),
+                      fullScreen,
+                    ],
+                  ),
+                ],
+              ),
       ),
     );
   }
@@ -146,7 +229,8 @@ class FullScreenVideoScreen extends ConsumerStatefulWidget {
       _FullScreenVideoScreenState();
 }
 
-class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen> {
+class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
+    with WidgetsBindingObserver {
   static const _controlsTimeout = Duration(seconds: 3);
 
   /// Tablets and unfolded phones have room for a wide video either way up.
@@ -160,6 +244,7 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen> {
   ModalRoute<Object?>? _route;
   Timer? _hideTimer;
   bool? _openedInPortrait;
+  var _propped = false;
   var _holdsLandscape = false;
   var _keepControls = false;
   var _controlsVisible = true;
@@ -174,6 +259,7 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen> {
     _wakeLockOwnerId = _wakeLockService.createOwner();
     _playing = widget.controller.value.isPlaying;
     widget.controller.addListener(_handleVideoValue);
+    WidgetsBinding.instance.addObserver(this);
     _syncWakeLock();
     unawaited(
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
@@ -185,37 +271,47 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen> {
     super.didChangeDependencies();
     _view = View.of(context);
     _route = ModalRoute.of(context);
-    _keepControls =
-        MediaQuery.accessibleNavigationOf(context) || _isPropped(context);
+    final size = MediaQuery.sizeOf(context);
+    _openedInPortrait ??= size.height > size.width;
+    _propped = _foldAcross(context) != null;
+    _keepControls = MediaQuery.accessibleNavigationOf(context) || _propped;
     if (_keepControls) _controlsVisible = true;
     _syncOrientation();
     _scheduleHide();
   }
 
   @override
+  void didChangeMetrics() => _syncOrientation();
+
+  @override
   void dispose() {
     _leave();
     _hideTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_handleVideoValue);
     unawaited(_wakeLockService.releaseOwner(_wakeLockOwnerId));
     _focusNode.dispose();
     super.dispose();
   }
 
-  /// Whether a foldable stands half open like a laptop, with a page to watch
-  /// above the fold and a page to touch below it.
-  bool _isPropped(BuildContext context) =>
-      resolveDisplayFold(MediaQuery.of(context))?.isVertical == false;
+  /// The fold of a foldable that stands half open like a laptop, with a page
+  /// to watch above the fold and a page to touch below it.
+  DisplayFold? _foldAcross(BuildContext context) {
+    final fold = resolveDisplayFold(MediaQuery.of(context));
+    return fold == null || fold.isVertical ? null : fold;
+  }
 
   void _syncOrientation() {
     if (_left) return;
-    final size = MediaQuery.sizeOf(context);
-    final isPhone = size.shortestSide < _phoneMaxShortestSide;
-    _openedInPortrait ??= size.height > size.width;
+    // The display, not the window. Android can letterbox an app that holds an
+    // orientation, so its window stays small when the phone unfolds, and a
+    // tablet's window can be as narrow as a phone's.
+    final display = _view.display;
+    final isPhone =
+        display.size.shortestSide / display.devicePixelRatio <
+        _phoneMaxShortestSide;
     final wantsLandscape =
-        isPhone &&
-        widget.controller.value.aspectRatio > 1 &&
-        !_isPropped(context);
+        isPhone && widget.controller.value.aspectRatio > 1 && !_propped;
     if (wantsLandscape == _holdsLandscape) return;
     _holdsLandscape = wantsLandscape;
     if (wantsLandscape) {
@@ -318,7 +414,7 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final fold = resolveDisplayFold(MediaQuery.of(context));
+    final fold = _foldAcross(context);
     return PopScope(
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) _leave();
@@ -331,7 +427,7 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen> {
             focusNode: _focusNode,
             autofocus: true,
             onKeyEvent: _handleKey,
-            child: fold != null && !fold.isVertical
+            child: fold != null
                 ? DisplayFoldSpread(
                     fold: fold,
                     leading: _buildVideo(),
@@ -349,17 +445,20 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen> {
     child: Stack(
       fit: StackFit.expand,
       children: [
-        Semantics(
-          button: true,
-          label: _controlsVisible
-              ? 'Hide playback controls'
-              : 'Show playback controls',
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _controlsVisible ? _hideControls : _showControls,
-            child: _buildVideo(),
+        if (_keepControls)
+          _buildVideo()
+        else
+          Semantics(
+            button: true,
+            label: _controlsVisible
+                ? 'Hide playback controls'
+                : 'Show playback controls',
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _controlsVisible ? _hideControls : _showControls,
+              child: _buildVideo(),
+            ),
           ),
-        ),
         Align(
           alignment: Alignment.bottomCenter,
           child: AnimatedSwitcher(

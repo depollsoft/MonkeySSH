@@ -15,13 +15,15 @@ import '../helpers/tooltip_finder.dart';
 
 const _portraitPhone = Size(400, 800);
 const _landscapePhone = Size(800, 400);
+const _tablet = Size(834, 1194);
 
 class _FakeVideoController extends ValueNotifier<VideoPlayerValue>
     implements VideoPlayerController {
-  _FakeVideoController({this.videoSize = const Size(1920, 1080)})
+  _FakeVideoController({required this.videoSize, required this.videoDuration})
     : super(const VideoPlayerValue.uninitialized());
 
   final Size videoSize;
+  final Duration videoDuration;
   bool disposed = false;
 
   @override
@@ -29,7 +31,7 @@ class _FakeVideoController extends ValueNotifier<VideoPlayerValue>
 
   @override
   Future<void> initialize() async => value = value.copyWith(
-    duration: const Duration(minutes: 2),
+    duration: videoDuration,
     size: videoSize,
     isInitialized: true,
   );
@@ -74,17 +76,24 @@ typedef _Harness = ({
   List<MethodCall> chrome,
 });
 
-/// Pumps the SFTP video preview on a display of [size].
+/// Pumps the SFTP video preview in a window of [size] on a [display].
 Future<_Harness> _pumpPreview(
   WidgetTester tester, {
   Size size = _portraitPhone,
+  Size display = _portraitPhone,
   Size videoSize = const Size(1920, 1080),
+  Duration videoDuration = const Duration(minutes: 2),
+  double textScale = 1,
   bool accessibleNavigation = false,
 }) async {
   tester.view
     ..physicalSize = size
     ..devicePixelRatio = 1;
   addTearDown(tester.view.reset);
+  tester.view.display.size = display;
+  addTearDown(tester.view.display.reset);
+  tester.platformDispatcher.textScaleFactorTestValue = textScale;
+  addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
   if (accessibleNavigation) {
     tester.platformDispatcher.accessibilityFeaturesTestValue =
         const FakeAccessibilityFeatures(accessibleNavigation: true);
@@ -105,7 +114,10 @@ Future<_Harness> _pumpPreview(
     () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
   );
 
-  final controller = _FakeVideoController(videoSize: videoSize);
+  final controller = _FakeVideoController(
+    videoSize: videoSize,
+    videoDuration: videoDuration,
+  );
   final wakeLock = _RecordingWakeLock();
   await tester.pumpWidget(
     ProviderScope(
@@ -275,9 +287,49 @@ void registerWidgetFullScreenVideoTests() {
       expect(_orientations(tall), isEmpty);
 
       await tester.pumpWidget(const SizedBox.shrink());
-      final tablet = await _pumpPreview(tester, size: const Size(834, 1194));
+      // A tablet window can be as narrow as a phone's.
+      final tablet = await _pumpPreview(tester, display: _tablet);
       await _enterFullScreen(tester);
       expect(_orientations(tablet), isEmpty);
+    });
+
+    testWidgets('unfolding a phone releases landscape', (tester) async {
+      final harness = await _pumpPreview(tester);
+      await _enterFullScreen(tester);
+      expect(_orientations(harness), [_landscape]);
+
+      // Android may keep the window letterboxed at its folded size.
+      tester.view.display.size = _tablet;
+      await tester.pumpAndSettle();
+      expect(_orientations(harness), [_landscape, <Object?>[]]);
+    });
+
+    testWidgets('large text moves the seek bar to its own row', (tester) async {
+      const narrow = Size(320, 640);
+      for (final textScale in [1.0, 2.0, 3.0]) {
+        await _pumpPreview(
+          tester,
+          size: narrow,
+          videoSize: const Size(1080, 1920),
+          videoDuration: const Duration(hours: 1, minutes: 30),
+          textScale: textScale,
+        );
+        // An overflow fails the test on its own.
+        expect(
+          tester.getSize(find.byType(Slider)).width,
+          greaterThanOrEqualTo(80),
+        );
+        expect(
+          tester.getRect(findTooltip('Full screen')).bottom,
+          lessThanOrEqualTo(narrow.height),
+        );
+        await _enterFullScreen(tester);
+        expect(
+          tester.getRect(findTooltip('Exit full screen')).bottom,
+          lessThanOrEqualTo(narrow.height),
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
     });
 
     testWidgets('iOS returns to portrait before allowing every orientation', (
@@ -360,6 +412,12 @@ void registerWidgetFullScreenVideoTests() {
       await _enterFullScreen(tester);
       await tester.pump(const Duration(seconds: 30));
       expect(findTooltip('Exit full screen'), findsOneWidget);
+
+      // Nor does a tap take them away, or an action offer to.
+      await tester.tapAt(const Offset(200, 100));
+      await tester.pumpAndSettle();
+      expect(findTooltip('Exit full screen'), findsOneWidget);
+      expect(find.bySemanticsLabel('Hide playback controls'), findsNothing);
     });
 
     testWidgets('Space plays and pauses, Escape leaves', (tester) async {

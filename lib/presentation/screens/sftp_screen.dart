@@ -4808,8 +4808,8 @@ class _RemoteVideoViewerScreen extends StatefulWidget {
 class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
   static const _minVideoHeight = 120.0;
 
-  /// The playback controls with the space around them and above the video.
-  static const _videoControlsExtent = 16.0 + 12 + 48 + 16;
+  /// The space above the video and around its controls.
+  static const _videoMargins = 16.0 + 12 + 16;
 
   VideoPlayerController? _controller;
   String? _error;
@@ -4979,7 +4979,14 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
             constraints: BoxConstraints(
               maxHeight: math.max(
                 _minVideoHeight,
-                constraints.maxHeight - bottomInset - _videoControlsExtent,
+                constraints.maxHeight -
+                    bottomInset -
+                    _videoMargins -
+                    VideoPlaybackControls.heightFor(
+                      context,
+                      width: constraints.maxWidth - 32,
+                      duration: videoValue.duration,
+                    ),
               ),
             ),
             child: ColoredBox(
