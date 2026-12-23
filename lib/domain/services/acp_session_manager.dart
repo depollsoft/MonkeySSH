@@ -10902,6 +10902,12 @@ class _SessionController {
             }
             loadingTimeline = timeline;
             _loadingTimelineBuilder = timeline;
+            if (_rewoundChildren.isNotEmpty) {
+              // Not announced here, and what they send next is live.
+              _childrenBackInLoad?.addAll(
+                _childrenInTimeline(timeline).intersection(_rewoundChildren),
+              );
+            }
             if (absorbedCount > 0) _rootOutputRevision++;
           },
         );
@@ -11083,10 +11089,7 @@ class _SessionController {
             },
           );
         if (_rewoundChildren.isNotEmpty) {
-          // A worker reads the load without announcing its subagents here.
-          _rewoundChildren
-            ..removeAll(_childrenBackInLoad ?? const {})
-            ..removeAll(_childrenInTimeline());
+          _rewoundChildren.removeAll(_childrenBackInLoad ?? const {});
         }
         _childrenBackInLoad = null;
       } else if (!revoked && replayed != null) {
@@ -12210,8 +12213,8 @@ class _SessionController {
     }
   }
 
-  Set<String> _childrenInTimeline() => {
-    for (final entry in _timelineBuilder.snapshot().entries)
+  static Set<String> _childrenInTimeline(AcpTimelineBuilder timeline) => {
+    for (final entry in timeline.snapshot().entries)
       if (entry is AcpActivityRecord && entry.kind == 'child') entry.id,
   };
 
@@ -12613,7 +12616,9 @@ class _SessionController {
         !_timelineBuilder.isEmpty &&
         !_timelineBuilder.canPlaceCursor(update.cursorId);
     if (rewinds) _rewoundCursorId = update.cursorId;
-    final childrenBefore = rewinds ? _childrenInTimeline() : const <String>{};
+    final childrenBefore = rewinds
+        ? _childrenInTimeline(_timelineBuilder)
+        : const <String>{};
     if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
       // anything else written here, so the list stays short.
@@ -12641,7 +12646,9 @@ class _SessionController {
     }
     final rewoundChildren = childrenBefore.isEmpty
         ? childrenBefore
-        : _withDescendants(childrenBefore.difference(_childrenInTimeline()));
+        : _withDescendants(
+            childrenBefore.difference(_childrenInTimeline(_timelineBuilder)),
+          );
     if (rewoundChildren.isNotEmpty) _rememberRewoundChildren(rewoundChildren);
     if (!notification.isReplay && !_isActivelyLoadingSession) {
       final isChild = notification.sessionId != _key.acpSessionId;

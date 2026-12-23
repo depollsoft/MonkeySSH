@@ -11,9 +11,11 @@ import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -57,6 +59,12 @@ class _Agent implements AcpDecodedTransport {
 
   /// Live updates sent right after the `session/load` response or error.
   List<Map<String, Object?>> afterLoad;
+
+  /// Live updates of a subagent, by its session, sent after [afterLoad].
+  List<(String, Map<String, Object?>)> childrenAfterLoad = const [];
+
+  /// Holds the answer to `session/load` when set.
+  Completer<void>? loadGate;
   final _frames = StreamController<AcpDecodedFrame>();
   Map<String, Object?>? initializeParams;
   final forkParams = <Map<String, Object?>>[];
@@ -134,6 +142,7 @@ class _Agent implements AcpDecodedTransport {
         for (final update in replayOnLoad) {
           push(params['sessionId']! as String, update);
         }
+        await loadGate?.future;
         if (loadErrorCode case final code?) {
           _push({
             'jsonrpc': '2.0',
@@ -145,6 +154,9 @@ class _Agent implements AcpDecodedTransport {
         }
         for (final update in afterLoad) {
           push(params['sessionId']! as String, update);
+        }
+        for (final (child, update) in childrenAfterLoad) {
+          push(child, update);
         }
       case 'session/rewind':
         rewindParams.add(params);
@@ -258,6 +270,9 @@ class _Connector implements AcpBridgeConnector {
   /// Turns the bridges report running, as for a reattach mid-turn.
   int inFlightTurns = 0;
 
+  /// Reads history loads apart from the connection when set.
+  AcpHistoryLoadStarter? beginHistoryLoad;
+
   MonkeyMuxAcpBridgeMetadata _metadata(String bridgeId) =>
       MonkeyMuxAcpBridgeMetadata(
         id: bridgeId,
@@ -334,6 +349,7 @@ class _Connector implements AcpBridgeConnector {
       readStatus: () => bridgeStatus(hostId, bridgeId),
       transportStates: states.stream,
       transportErrors: errors.stream,
+      beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
         await client.close();
         await states.close();
@@ -346,6 +362,11 @@ class _Connector implements AcpBridgeConnector {
   Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
     int hostId,
   ) async => null;
+}
+
+class _HistoryLoad implements AcpHistoryLoad {
+  @override
+  Future<void> finish() async {}
 }
 
 Future<void> _pump() => Future<void>.delayed(const Duration(milliseconds: 20));
@@ -965,9 +986,15 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
     });
 
     // Joining a turn under way, the chat loads its history again at the end.
-    for (final fails in [true, false]) {
+    // A worker reads that history apart from what the chat takes up.
+    for (final (fails, worker) in [
+      (true, false),
+      (false, false),
+      (true, true),
+      (false, true),
+    ]) {
       test(
-        'a load that ${fails ? 'fails leaves a removed subagent gone' : 'succeeds brings a removed subagent back'}',
+        'a load ${worker ? 'read by a worker ' : ''}that ${fails ? 'fails leaves a removed subagent gone' : 'succeeds brings a removed subagent back'}',
         () async {
           const launch = {
             'sessionUpdate': 'subagent_update',
@@ -984,6 +1011,25 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           final joining = _Connector(() => agent)
             ..bridges.add('bridge')
             ..inFlightTurns = 1;
+          AcpTimelineBuilder? history;
+          joining.beginHistoryLoad =
+              ({
+                required sessionId,
+                required loadRequestId,
+                required maxFrameBytes,
+                required childParents,
+                required toolCallDefaults,
+                required onTimeline,
+                required onChildSession,
+              }) {
+                final read = history;
+                if (read == null) return null;
+                scheduleMicrotask(() {
+                  onTimeline(read, 2);
+                  agent.loadGate!.complete();
+                });
+                return _HistoryLoad();
+              };
           final manager = build(joining);
           final launched = await manager.reconnectSession(
             hostId: 1,
@@ -1030,14 +1076,31 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
 
           final loads = agent.loads;
           agent
-            ..replayOnLoad = [answer('m1'), launch]
-            ..afterLoad = [launch]
+            ..replayOnLoad = worker ? [] : [answer('m1'), launch]
+            ..afterLoad = worker ? [] : [launch]
+            ..childrenAfterLoad = [('gone', answer('g0'))]
             ..loadErrorCode = fails ? -32603 : null;
+          if (worker) {
+            agent.loadGate = Completer<void>();
+            history = AcpTimelineBuilder()
+              ..apply(AcpSessionUpdate.fromJson(answer('m1')))
+              ..apply(AcpSessionUpdate.fromJson(launch));
+          }
           joining.inFlightTurns = 0;
           await _pump();
           await _pump();
           expect(agent.loads, loads + 1);
           expect(shown(), !fails);
+          // Nor is what it said right after the answer lost.
+          expect(
+            manager.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries
+                .whereType<AcpMessageEntry>()
+                .map((entry) => entry.messageId),
+            fails ? isNot(contains('g0')) : contains('g0'),
+          );
           agent
             ..push('stored', launch)
             ..push('gone', answer('g1'));
