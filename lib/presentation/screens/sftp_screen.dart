@@ -4621,12 +4621,9 @@ class _InfoRow extends StatelessWidget {
       children: [
         SizedBox(
           width: 80,
-          child: Text(
-            label,
-            style: Theme.of(context).textTheme.bodySmall
-                ?.copyWith(color: Theme.of(context).colorScheme.outline),
-          ),
+          child: Text(label, style: Theme.of(context).textTheme.bodySmall),
         ),
+        const SizedBox(width: 8),
         Expanded(
           child: Text(
             value,
