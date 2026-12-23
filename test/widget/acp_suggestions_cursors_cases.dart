@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -93,7 +95,7 @@ String _draft(WidgetTester tester) =>
 Finder _chip(String text) =>
     find.widgetWithText(ActionChip, text, skipOffstage: false);
 
-d.AcpTimeline _timelineWithCursor({required bool fork}) {
+d.AcpTimeline _timelineWithCursor({required bool fork, bool rewind = false}) {
   final builder = d.AcpTimelineBuilder();
   for (final update in [
     {
@@ -114,9 +116,10 @@ d.AcpTimeline _timelineWithCursor({required bool fork}) {
         'messageId': 'u1',
         'position': 'before',
       },
-      'capabilities': fork
-          ? {'fork': <String, Object?>{}}
-          : <String, Object?>{},
+      'capabilities': {
+        if (fork) 'fork': <String, Object?>{},
+        if (rewind) 'rewind': <String, Object?>{},
+      },
     },
   ]) {
     builder.apply(AcpSessionUpdate.fromJson(update));
@@ -347,6 +350,102 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       await tester.pumpAndSettle();
       expect(_draft(tester), 'Run the tests');
       semantics.dispose();
+    });
+  });
+
+  group('edit a sent message', () {
+    Future<void> openCorner(WidgetTester tester) async {
+      await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).first);
+      await tester.pumpAndSettle();
+    }
+
+    Future<FakeAcpSessionManager> pump(
+      WidgetTester tester, {
+      AcpPromptStatus promptStatus = AcpPromptStatus.idle,
+    }) => _pumpChat(
+      tester,
+      fakeAcpSession(
+        timeline: _timelineWithCursor(fork: false, rewind: true),
+        promptStatus: promptStatus,
+      ),
+    );
+
+    testWidgets('confirms, rewinds and fills the composer', (tester) async {
+      final manager = await pump(tester);
+      await openCorner(tester);
+      await tester.tap(findTooltip('Edit message'));
+      await tester.pumpAndSettle();
+      expect(find.text('Edit this message?'), findsOneWidget);
+      expect(manager.rewindCursorIds, isEmpty);
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
+      await tester.pumpAndSettle();
+      expect(manager.rewindCursorIds, ['before:u1']);
+      expect(_draft(tester), 'Refactor the parser');
+    });
+
+    testWidgets('changes nothing when cancelled', (tester) async {
+      final manager = await pump(tester);
+      await openCorner(tester);
+      await tester.tap(findTooltip('Edit message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(manager.rewindCursorIds, isEmpty);
+    });
+
+    testWidgets('says why when the agent cannot go back', (tester) async {
+      final manager = await pump(tester);
+      manager.onRewind = () async => const AcpSessionError(
+        kind: AcpSessionErrorKind.protocol,
+        message: 'Not possible.',
+      );
+      await openCorner(tester);
+      await tester.tap(findTooltip('Edit message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
+      await tester.pumpAndSettle();
+      expect(find.text('Not possible.'), findsOneWidget);
+    });
+
+    testWidgets('keeps the text when the chat closes meanwhile', (
+      tester,
+    ) async {
+      final manager = await pump(tester);
+      final answer = Completer<AcpSessionError?>();
+      manager.onRewind = () => answer.future;
+      await openCorner(tester);
+      await tester.tap(findTooltip('Edit message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      answer.complete(null);
+      await tester.pump();
+      final returned = manager.returnedPrompts.values.single.single.single;
+      expect((returned as AcpTextContent).text, 'Refactor the parser');
+    });
+
+    testWidgets('is not offered while a turn runs', (tester) async {
+      FluttyTheme.debugUseSystemFonts = true;
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            timeline: _timelineWithCursor(fork: false, rewind: true),
+            promptStatus: AcpPromptStatus.streaming,
+          ),
+        ],
+      );
+      addTearDown(() {
+        manager.dispose();
+        FluttyTheme.debugUseSystemFonts = false;
+      });
+      await tester.pumpWidget(_chat(manager));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).first);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(findTooltip('Copy message'), findsOneWidget);
+      expect(findTooltip('Edit message'), findsNothing);
     });
   });
 

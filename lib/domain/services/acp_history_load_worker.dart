@@ -447,7 +447,7 @@ final class AcpHistoryAbsorber {
         AcpTerminalUpdate() ||
         AcpTerminalOutputChunkUpdate() ||
         AcpActivityUpdate() => true,
-        AcpCursorUpdate() => scope == null,
+        AcpCursorUpdate() || AcpSessionRewoundUpdate() => scope == null,
         AcpPlanUpdate() => scope != null,
         _ => false,
       };

@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 
 /// A small ACP agent: answers setup, records `session/fork` params, and
 /// pushes session updates on demand or while it answers `session/load`.
@@ -31,7 +32,12 @@ class _Agent implements AcpDecodedTransport {
     this.replayOnLoad = const <Map<String, Object?>>[],
     this.afterLoad = const <Map<String, Object?>>[],
     this.onInitialize = const <(String, Map<String, Object?>)>[],
+    this.v2 = false,
   });
+
+  /// Speaks ACP v2: a prompt is inserted as a user message with the agent's
+  /// id, and `state_update` reports the turn.
+  final bool v2;
 
   /// Live updates, by session, sent while answering `initialize`.
   final List<(String, Map<String, Object?>)> onInitialize;
@@ -46,6 +52,14 @@ class _Agent implements AcpDecodedTransport {
 
   /// When set, `session/fork` with a cursor fails with this JSON-RPC code.
   int? forkCursorErrorCode;
+  final rewindParams = <Map<String, Object?>>[];
+
+  /// Holds the answer to `session/rewind`, after its updates, when set.
+  Completer<void>? rewindGate;
+
+  /// When set, `session/rewind` fails with this JSON-RPC code.
+  int? rewindErrorCode;
+  final prompts = <String>[];
   var _sessions = 0;
   bool closed = false;
 
@@ -68,6 +82,14 @@ class _Agent implements AcpDecodedTransport {
         initializeParams = params;
         for (final (session, update) in onInitialize) {
           push(session, update);
+        }
+        if (v2) {
+          _reply(id, {
+            'protocolVersion': 2,
+            'info': {'name': 'agent', 'version': '1'},
+            'capabilities': {'session': <String, Object?>{}},
+          });
+          return;
         }
         _reply(id, {
           'protocolVersion': 1,
@@ -98,6 +120,62 @@ class _Agent implements AcpDecodedTransport {
         for (final update in afterLoad) {
           push(params['sessionId']! as String, update);
         }
+      case 'session/rewind':
+        rewindParams.add(params);
+        if (rewindErrorCode case final code?) {
+          _push({
+            'jsonrpc': '2.0',
+            'id': id,
+            'error': {'code': code, 'message': 'No'},
+          });
+          return;
+        }
+        push(params['sessionId']! as String, {
+          'sessionUpdate': 'session_rewound',
+          'cursorId': params['cursorId'],
+        });
+        unawaited(
+          (rewindGate?.future ?? Future<void>.value()).then(
+            (_) => _reply(id, <String, Object?>{}),
+          ),
+        );
+      case 'session/prompt' when v2:
+        final session = params['sessionId']! as String;
+        final text = ((params['prompt']! as List).first as Map)['text'];
+        prompts.add('$text');
+        final n = prompts.length;
+        push(session, {
+          'sessionUpdate': 'user_message',
+          'messageId': 'u$n',
+          'content': params['prompt'],
+        });
+        _reply(id, {'messageId': 'u$n'});
+        push(session, {'sessionUpdate': 'state_update', 'state': 'running'});
+        push(
+          session,
+          _cursor(
+            'before:u$n',
+            anchor: {
+              'type': 'user_message',
+              'messageId': 'u$n',
+              'position': 'before',
+            },
+            capabilities: {
+              'fork': <String, Object?>{},
+              if (n > 1) 'rewind': <String, Object?>{},
+            },
+          ),
+        );
+        push(session, {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'a$n',
+          'content': {'type': 'text', 'text': 'reply $n'},
+        });
+        push(session, {
+          'sessionUpdate': 'state_update',
+          'state': 'idle',
+          'stopReason': 'end_turn',
+        });
       case 'session/prompt':
         _reply(id, {'stopReason': 'end_turn'});
       default:
@@ -326,6 +404,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         allOf(
           containsPair('promptSuggestions', <String, Object?>{}),
           containsPair('cursors', <String, Object?>{}),
+          containsPair('rewind', <String, Object?>{}),
         ),
       );
     });
@@ -621,6 +700,118 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       final cursors = manager.state.byKeyValue(key.value)!.timeline.cursors;
       expect(cursors.canFork('c1'), isFalse);
       expect(cursors['c1']!.anchor?.entityId, 'm1');
+    });
+
+    group('rewind', () {
+      late AcpSessionManager v2;
+      late _Agent agent;
+      late AcpSessionKey key;
+
+      AcpTimeline timeline() => v2.state.byKeyValue(key.value)!.timeline;
+
+      List<String> messages() => [
+        for (final entry in timeline().entries.whereType<AcpMessageEntry>())
+          entry.content.whereType<AcpTextContent>().map((b) => b.text).join(),
+      ];
+
+      Future<void> send(String text) async {
+        await v2.prompt(key, [AcpTextContent(text)]);
+        await _pump();
+      }
+
+      setUp(() async {
+        final speaking = _Connector(() => _Agent(v2: true));
+        v2 = build(speaking);
+        final launched = await v2.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/repo',
+        );
+        key = (launched as AcpSessionLaunchStarted).key;
+        agent = speaking.agents[key.bridgeId]!;
+        await send('first');
+        await send('second');
+        expect(messages(), ['first', 'reply 1', 'second', 'reply 2']);
+      });
+
+      test('edits a live message the agent named', () async {
+        // The entry keeps its local id; the cursor names the agent's.
+        expect(acpRewindCursors(timeline()).values, ['before:u2']);
+        expect(await v2.rewindSession(key, 'before:u2'), isNull);
+        expect(agent.rewindParams, [
+          {'sessionId': key.acpSessionId, 'cursorId': 'before:u2'},
+        ]);
+        expect(messages(), ['first', 'reply 1']);
+
+        await send('second, edited');
+        expect(messages(), ['first', 'reply 1', 'second, edited', 'reply 3']);
+      });
+
+      test('holds a prompt sent before the agent is done', () async {
+        final gate = agent.rewindGate = Completer<void>();
+        final rewinding = v2.rewindSession(key, 'before:u2');
+        await _pump();
+        final sent = v2.prompt(key, const [AcpTextContent('early')]);
+        await _pump();
+        expect(agent.prompts, ['first', 'second']);
+        expect((await v2.rewindSession(key, 'before:u2'))?.retryable, isTrue);
+
+        gate.complete();
+        expect(await rewinding, isNull);
+        await sent;
+        await _pump();
+        expect(agent.prompts, ['first', 'second', 'early']);
+        expect(messages(), ['first', 'reply 1', 'early', 'reply 3']);
+      });
+
+      test('never asks for a cursor without the grant', () async {
+        expect(await v2.rewindSession(key, 'before:u1'), isNotNull);
+        expect(await v2.rewindSession(key, 'unknown'), isNotNull);
+        expect(agent.rewindParams, isEmpty);
+      });
+
+      test('stops offering a cursor the agent rejects', () async {
+        agent.rewindErrorCode = -32602;
+        expect(await v2.rewindSession(key, 'before:u2'), isNotNull);
+        expect(messages(), hasLength(4));
+        expect(timeline().cursors.canRewind('before:u2'), isFalse);
+        expect(timeline().cursors.canFork('before:u2'), isTrue);
+      });
+
+      test('keeps offering a cursor after a failure worth a retry', () async {
+        agent.rewindErrorCode = -32603;
+        expect(await v2.rewindSession(key, 'before:u2'), isNotNull);
+        expect(timeline().cursors.canRewind('before:u2'), isTrue);
+        agent.rewindErrorCode = null;
+        expect(await v2.rewindSession(key, 'before:u2'), isNull);
+      });
+
+      test('applies a rewind the agent makes on its own', () async {
+        agent
+          ..push(key.acpSessionId, _suggestions(['Run the tests']))
+          ..push(key.acpSessionId, {
+            'sessionUpdate': 'session_rewound',
+            'cursorId': 'before:u2',
+          });
+        await _pump();
+        expect(messages(), ['first', 'reply 1']);
+        final state = v2.state.byKeyValue(key.value)!;
+        expect(state.promptSuggestions, isEmpty);
+        expect(state.notices, isEmpty);
+      });
+
+      test('says so when it cannot tell what was removed', () async {
+        agent.push(key.acpSessionId, {
+          'sessionUpdate': 'session_rewound',
+          'cursorId': 'unknown',
+        });
+        await _pump();
+        expect(messages(), hasLength(4));
+        expect(
+          v2.state.byKeyValue(key.value)!.notices.single.severity,
+          'warning',
+        );
+      });
     });
 
     test('times live messages and leaves loaded history untimed', () async {

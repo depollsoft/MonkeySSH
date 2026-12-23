@@ -509,6 +509,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _lastEntries;
   domain.AcpTimeline? _forkPointsTimeline;
   Map<String, List<AcpForkPoint>> _forkPoints = const {};
+  domain.AcpTimeline? _rewindCursorsTimeline;
+  Map<String, String> _rewindCursors = const {};
+  var _rewinding = false;
   int? _lastVisibleEntryIndex;
   String? _lastVisibleRowId;
   bool _stickyPromptVisible = false;
@@ -3736,6 +3739,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                     forkPoints: _forkPointsOf(session),
                     onCopy: _copyToClipboard,
                     onFork: _handleForkAtPoint,
+                    rewindCursors: _rewindCursorsOf(session),
+                    onEdit: (edit) => unawaited(_editSentMessage(edit)),
                   ),
                 ),
               ),
@@ -5379,6 +5384,92 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       _forkPoints = acpForkPoints(session.timeline);
     }
     return _forkPoints;
+  }
+
+  /// Which sent messages can be edited: those with a cursor before them that
+  /// grants `rewind`, while this device can send and nothing is running or
+  /// waiting.
+  Map<String, String> _rewindCursorsOf(AcpSessionState session) {
+    if (_rewinding ||
+        !session.attached ||
+        session.status != AcpConnectionStatus.ready ||
+        session.promptStatus != AcpPromptStatus.idle ||
+        session.backgroundWork.agentTurn ||
+        session.timeline.queuedPrompts.isNotEmpty) {
+      return const {};
+    }
+    if (!identical(_rewindCursorsTimeline, session.timeline)) {
+      _rewindCursorsTimeline = session.timeline;
+      _rewindCursors = acpRewindCursors(session.timeline);
+    }
+    return _rewindCursors;
+  }
+
+  /// Takes the chat back to before a sent message and puts its text in the
+  /// composer, once the user agrees to lose what came after it.
+  Future<void> _editSentMessage(AcpEditAction edit) async {
+    if (_rewinding ||
+        !_composer.isEditable ||
+        _composer.sendingPaused ||
+        _composer.isEditingQueuedPrompt) {
+      return;
+    }
+    final key = _key;
+    final composer = _composer;
+    final manager = ref.read(acpSessionManagerProvider);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      requestFocus: terminalOverlayRouteRequestFocus(context),
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Edit this message?'),
+        content: Text(
+          'This removes the message and everything after it from the chat, '
+          'and stops background work. Files the agent changed stay changed.'
+          '${edit.attachments > 0 ? '\n\nOnly the text comes back. Add the '
+                    'attachments again if you still need them.' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Edit message'),
+          ),
+        ],
+      ),
+    );
+    if (!(confirmed ?? false) || !mounted || _key != key || _rewinding) return;
+    setState(() => _rewinding = true);
+    composer.sendingPaused = true;
+    AcpSessionError? error;
+    try {
+      error = await manager.rewindSession(key, edit.cursorId);
+    } finally {
+      composer.sendingPaused = false;
+      if (mounted) setState(() => _rewinding = false);
+    }
+    if (error != null) {
+      _showSnack(error.message);
+      return;
+    }
+    if (edit.text.isEmpty) return;
+    final restored =
+        mounted &&
+        _key == key &&
+        composer.restoreDraft(
+          AcpComposerDraftSnapshot(text: edit.text, caret: edit.text.length),
+        );
+    if (restored) {
+      widget.composerFocusController?.showKeyboard();
+    } else {
+      // The message is gone from the chat. Whichever chat shows this session
+      // next puts its text in the composer.
+      manager.restoreReturnedPrompts(key, [
+        [AcpTextContent(edit.text)],
+      ]);
+    }
   }
 
   Future<void> _forkAt(AcpForkPoint point) async {

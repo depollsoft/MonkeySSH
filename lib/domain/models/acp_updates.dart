@@ -63,6 +63,7 @@ sealed class AcpSessionUpdate implements AcpExtensible {
     'plan' => AcpPlanUpdate.fromJson(json),
     'prompt_suggestions_update' => AcpPromptSuggestionsUpdate.fromJson(json),
     'cursor_update' => AcpCursorUpdate.fromJson(json),
+    'session_rewound' => AcpSessionRewoundUpdate.fromJson(json),
     'available_commands_update' => AcpAvailableCommandsUpdate.fromJson(json),
     'current_mode_update' => AcpCurrentModeUpdate.fromJson(json),
     'current_model_update' => AcpCurrentModelUpdate.fromJson(json),
@@ -262,8 +263,8 @@ final class AcpCursorAnchor {
 ///
 /// The first update for a cursor carries its anchor, which never changes.
 /// `capabilities` has patch semantics: [hasCapabilities] is false when the
-/// field was omitted (leave the stored value), and true with [canFork] false
-/// when it was `null` (clear) or an object without `fork`.
+/// field was omitted (leave the stored value), and true with [canFork] and
+/// [canRewind] false when it was `null` (clear) or an object without them.
 final class AcpCursorUpdate extends AcpSessionUpdate {
   /// Creates a cursor update.
   const AcpCursorUpdate({
@@ -271,6 +272,7 @@ final class AcpCursorUpdate extends AcpSessionUpdate {
     this.anchor,
     this.hasCapabilities = false,
     this.canFork = false,
+    this.canRewind = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -280,11 +282,13 @@ final class AcpCursorUpdate extends AcpSessionUpdate {
     final anchor = AcpJson.objectField(json, 'anchor');
     final capabilities = AcpJson.objectField(json, 'capabilities');
     final fork = capabilities?['fork'];
+    final rewind = capabilities?['rewind'];
     return AcpCursorUpdate(
       cursorId: AcpJson.identifier(json, 'cursorId') ?? '',
       anchor: anchor == null ? null : AcpCursorAnchor.tryFromJson(anchor),
       hasCapabilities: json.containsKey('capabilities'),
       canFork: fork != null && fork != false,
+      canRewind: rewind != null && rewind != false,
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
         'sessionUpdate',
@@ -307,8 +311,48 @@ final class AcpCursorUpdate extends AcpSessionUpdate {
   /// Whether `session/fork` accepts this cursor, when [hasCapabilities].
   final bool canFork;
 
+  /// Whether `session/rewind` accepts this cursor, when [hasCapabilities].
+  final bool canRewind;
+
   @override
   String get kind => 'cursor_update';
+
+  @override
+  final AcpJsonMap meta;
+
+  @override
+  final AcpJsonMap extensions;
+}
+
+/// The agent removed the history after a cursor (unstable `session_rewound`).
+///
+/// Sent for a `session/rewind` request before its response, and when the
+/// agent rewinds on its own. Everything after the cursor's position is gone,
+/// and so are the cursor itself and any cursor anchored to a removed entity.
+final class AcpSessionRewoundUpdate extends AcpSessionUpdate {
+  /// Creates a rewind report.
+  const AcpSessionRewoundUpdate({
+    required this.cursorId,
+    this.meta = const <String, Object?>{},
+    this.extensions = const <String, Object?>{},
+  });
+
+  /// Parses a rewind report.
+  factory AcpSessionRewoundUpdate.fromJson(AcpJsonMap json) =>
+      AcpSessionRewoundUpdate(
+        cursorId: AcpJson.identifier(json, 'cursorId') ?? '',
+        meta: AcpJson.meta(json),
+        extensions: AcpJson.extensions(json, const [
+          'sessionUpdate',
+          'cursorId',
+        ]),
+      );
+
+  /// The announced cursor that names the rewind point.
+  final String cursorId;
+
+  @override
+  String get kind => 'session_rewound';
 
   @override
   final AcpJsonMap meta;

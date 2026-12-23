@@ -111,6 +111,7 @@ final class AcpClientCapabilities implements AcpExtensible {
     this.sessionActivity = false,
     this.promptSuggestions = false,
     this.cursors = false,
+    this.rewind = false,
     this.booleanConfigOptions = true,
     this.terminalAuth = false,
     this.elicitationForm = false,
@@ -134,6 +135,10 @@ final class AcpClientCapabilities implements AcpExtensible {
 
   /// Whether `cursor_update` is tracked (unstable `session.cursors`).
   final bool cursors;
+
+  /// Whether `session_rewound` is applied to the transcript (unstable
+  /// `session.rewind`). Agents offer `session/rewind` only with [cursors].
+  final bool rewind;
 
   /// Whether boolean session configuration options are supported.
   final bool booleanConfigOptions;
@@ -163,6 +168,7 @@ final class AcpClientCapabilities implements AcpExtensible {
       sessionActivity: sessionActivity,
       promptSuggestions: promptSuggestions,
       cursors: cursors,
+      rewind: rewind,
       booleanConfigOptions: booleanConfigOptions,
       terminalAuth: terminalAuth,
       elicitationForm: elicitationForm,
@@ -178,12 +184,17 @@ final class AcpClientCapabilities implements AcpExtensible {
     'terminal': terminal,
     if (sessionActivity) 'plan': const <String, Object?>{},
     if (sessionActivity) 'subagents': const <String, Object?>{},
-    if (booleanConfigOptions || sessionActivity || promptSuggestions || cursors)
+    if (booleanConfigOptions ||
+        sessionActivity ||
+        promptSuggestions ||
+        cursors ||
+        rewind)
       'session': <String, Object?>{
         if (sessionActivity) 'notices': const <String, Object?>{},
         if (sessionActivity) 'compaction': const <String, Object?>{},
         if (promptSuggestions) 'promptSuggestions': const <String, Object?>{},
         if (cursors) 'cursors': const <String, Object?>{},
+        if (rewind) 'rewind': const <String, Object?>{},
         if (booleanConfigOptions)
           'configOptions': <String, Object?>{
             'boolean': const <String, Object?>{},
@@ -206,12 +217,13 @@ final class AcpClientCapabilities implements AcpExtensible {
   AcpJsonMap toV2Json() => <String, Object?>{
     if (sessionActivity) 'plan': const <String, Object?>{},
     if (sessionActivity) 'subagents': const <String, Object?>{},
-    if (sessionActivity || promptSuggestions || cursors)
+    if (sessionActivity || promptSuggestions || cursors || rewind)
       'session': <String, Object?>{
         if (sessionActivity) 'notices': const <String, Object?>{},
         if (sessionActivity) 'compaction': const <String, Object?>{},
         if (promptSuggestions) 'promptSuggestions': const <String, Object?>{},
         if (cursors) 'cursors': const <String, Object?>{},
+        if (rewind) 'rewind': const <String, Object?>{},
       },
     if (terminalAuth)
       'auth': const <String, Object?>{'terminal': <String, Object?>{}},

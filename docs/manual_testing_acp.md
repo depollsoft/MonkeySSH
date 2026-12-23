@@ -130,6 +130,23 @@ Use a real agent that has earlier sessions on the host (Claude Code or Codex).
    says to stop the current turn first, and the chat is unchanged.
 6. Background and reopen the app. The window reopens on the resumed session.
 
+## Editing a sent message
+
+Use a real agent that supports `session/rewind`: Claude Code with
+`claude-agent-acp` 0.119 or later, or Codex with `codex-acp` 2.17 or later. Neither can
+go back to before the first message of a chat.
+
+1. Send two prompts, the second one asking for a file change, and let both
+   finish. Tap the time under the second message, then the pencil. Confirm. The
+   message and its reply leave the chat, its text is in the composer, and the
+   file is still changed.
+2. Change the text and send it. The agent answers with no memory of the
+   removed turn. Reopen the chat: the removed turn does not come back.
+3. While the agent answers, open the corner of an earlier message. There is no
+   pencil until the turn ends.
+4. Edit a message, send it, and background the app until it reconnects while
+   the agent still works. The removed messages do not come back.
+
 ## Tool output, resources, and permission details
 
 1. Run `/terminal`. The tool card shows `$ sh -c ...`, the first line, a

@@ -8,6 +8,10 @@ import '../models/acp_timeline.dart';
 /// One fork action offered on a transcript row.
 typedef AcpForkAction = ({AcpForkPoint point, String label});
 
+/// Editing one of the user's messages: what it says, and the session cursor
+/// before it. [attachments] counts the parts that are not text.
+typedef AcpEditAction = ({String cursorId, String text, int attachments});
+
 /// What the corner of one transcript row shows.
 @immutable
 final class AcpEntryCorner {
@@ -19,6 +23,7 @@ final class AcpEntryCorner {
     this.copyText,
     this.copyLabel = 'Message',
     this.fork,
+    this.edit,
   });
 
   /// When the entry was sent or started arriving, if this client saw it live.
@@ -48,21 +53,27 @@ final class AcpEntryCorner {
   /// The fork point the rewind icon forks at.
   final AcpForkAction? fork;
 
+  /// How to go back to before the message and edit it.
+  final AcpEditAction? edit;
+
   /// Whether opening the corner offers anything.
-  bool get hasActions => copyText != null || fork != null;
+  bool get hasActions => copyText != null || fork != null || edit != null;
 
   /// Whether the corner would show nothing.
   bool get isEmpty => time == null && !hasActions;
 }
 
 /// The actions a transcript offers in its entries' corners: the time they
-/// were sent or started, copying their text, and forking at a session cursor.
+/// were sent or started, copying their text, editing a sent message, and
+/// forking at a session cursor.
 @immutable
 final class AcpEntryActions {
   /// Creates entry actions.
   const AcpEntryActions({
     this.forkPoints = const {},
     this.onFork,
+    this.rewindCursors = const {},
+    this.onEdit,
     this.onCopy,
     this.now = DateTime.now,
   });
@@ -72,6 +83,13 @@ final class AcpEntryActions {
 
   /// Forks at the chosen point; null offers no rewind icon.
   final ValueChanged<AcpForkPoint>? onFork;
+
+  /// The cursor before each message that can be edited, by
+  /// [AcpTimelineEntry.id].
+  final Map<String, String> rewindCursors;
+
+  /// Goes back to before a message to edit it; null offers no edit icon.
+  final ValueChanged<AcpEditAction>? onEdit;
 
   /// Puts text on the clipboard and confirms it under [label]; null offers
   /// no Copy icon. The text is the user's or agent's content: never log it.
@@ -132,6 +150,19 @@ final class AcpEntryActions {
       copyText: onCopy == null ? null : text,
       copyLabel: label,
       fork: onFork == null ? null : _fork(entry),
+      edit: onEdit == null ? null : _edit(entry, text),
+    );
+  }
+
+  AcpEditAction? _edit(AcpTimelineEntry entry, String? text) {
+    final cursorId = rewindCursors[entry.id];
+    if (cursorId == null || entry is! AcpUserPromptEntry || entry.queued) {
+      return null;
+    }
+    return (
+      cursorId: cursorId,
+      text: text ?? '',
+      attachments: entry.parts.where((part) => part is! AcpTextPart).length,
     );
   }
 
@@ -340,7 +371,7 @@ class _AcpEntryCornerToggleState extends State<AcpEntryCornerToggle> {
   }
 }
 
-/// The Copy and rewind icons an open corner shows beside its time. They
+/// The Copy, edit and fork icons an open corner shows beside its time. They
 /// fade in briefly, or appear at once when motion is reduced, and close the
 /// corner once used.
 class AcpEntryCornerIcons extends StatelessWidget {
@@ -372,6 +403,8 @@ class AcpEntryCornerIcons extends StatelessWidget {
     final onCopy = actions.onCopy;
     final fork = corner.fork;
     final onFork = actions.onFork;
+    final edit = corner.edit;
+    final onEdit = actions.onEdit;
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return TapRegion(
       groupId: group,
@@ -395,6 +428,17 @@ class AcpEntryCornerIcons extends StatelessWidget {
                 color: muted,
                 onPressed: () {
                   onCopy(copyText, corner.copyLabel);
+                  onDone();
+                },
+              ),
+            if (edit != null && onEdit != null)
+              _CornerIcon(
+                key: const ValueKey('acp-entry-edit'),
+                icon: Icons.edit_outlined,
+                tooltip: 'Edit message',
+                color: muted,
+                onPressed: () {
+                  onEdit(edit);
                   onDone();
                 },
               ),

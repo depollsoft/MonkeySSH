@@ -734,6 +734,24 @@ final class AcpClient {
     }, timeout);
   }
 
+  /// Removes the history after [cursorId] from an active session (unstable
+  /// `session/rewind`).
+  ///
+  /// Send only a cursor whose latest `cursor_update` granted `rewind`: that
+  /// grant is the only sign of support. The agent cancels running work,
+  /// sends `session_rewound`, and then answers. Files stay as they are.
+  Future<void> rewindSession({
+    required String sessionId,
+    required String cursorId,
+    Duration? timeout,
+  }) async {
+    await connection.request(
+      'session/rewind',
+      params: <String, Object?>{'sessionId': sessionId, 'cursorId': cursorId},
+      timeout: timeout,
+    );
+  }
+
   /// Closes an active session when supported.
   Future<void> closeSession(String sessionId, {Duration? timeout}) async {
     _requireCapability(

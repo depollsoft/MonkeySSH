@@ -3584,6 +3584,25 @@ class AcpSessionManager {
     });
   }
 
+  /// Removes the history after [cursorId] from [key]'s session (unstable
+  /// `session/rewind`), so that an earlier message can be sent again edited.
+  ///
+  /// [cursorId] must be one the agent announced on [key] that currently
+  /// grants `rewind`; any other id fails without asking the agent, and so
+  /// does a session with a turn running or prompts waiting. The agent stops
+  /// background work and leaves files as they are. Prompts sent meanwhile
+  /// wait here until it is done. Returns a safe error instead of throwing.
+  Future<AcpSessionError?> rewindSession(AcpSessionKey key, String cursorId) {
+    final controller = _controllerFor(key);
+    if (controller == null) return Future.value(_untrackedSessionError);
+    return controller.rewind(cursorId);
+  }
+
+  static const _staleRewindCursorError = AcpSessionError(
+    kind: AcpSessionErrorKind.protocol,
+    message: 'The agent can no longer go back to this message.',
+  );
+
   static const _staleForkCursorError = AcpSessionError(
     kind: AcpSessionErrorKind.protocol,
     message: 'The agent can no longer fork from this point.',
@@ -10035,6 +10054,82 @@ class _SessionController {
     }
   }
 
+  var _rewinding = false;
+
+  /// Sends `session/rewind`. The agent reports what it removed with a
+  /// `session_rewound` update before it answers.
+  Future<AcpSessionError?> rewind(String cursorId) async {
+    if (_disposed ||
+        !_holdsAttachment ||
+        isHeldElsewhere ||
+        _state.status != AcpConnectionStatus.ready) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.transport,
+        message: 'The agent is not connected.',
+        retryable: true,
+      );
+    }
+    if (_rewinding ||
+        _isPromptOpen ||
+        _promptQueue.isNotEmpty ||
+        _backgroundWork.state.agentTurn) {
+      return const AcpSessionError(
+        kind: AcpSessionErrorKind.unknown,
+        message: 'Wait for the agent to finish, then try again.',
+        retryable: true,
+      );
+    }
+    final cursor = _timelineBuilder.snapshot().cursors[cursorId];
+    if (cursor == null || !cursor.canRewind) {
+      return AcpSessionManager._staleRewindCursorError;
+    }
+    // A prompt sent while the agent rewinds would be shown among the messages
+    // being removed.
+    _rewinding = true;
+    final held = _manager._holdDispatch([_key]);
+    try {
+      await attachment.client.rewindSession(
+        sessionId: _key.acpSessionId,
+        cursorId: cursorId,
+        timeout: _rewindTimeout,
+      );
+      if (!_disposed) _applyReceivedSessionUpdates();
+      _diagnostics.info('acp.session', 'rewound');
+      return null;
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.session',
+        'rewind_failed',
+        fields: {
+          'errorType': error.runtimeType,
+          if (error is AcpRemoteException) 'errorCode': error.code,
+        },
+      );
+      if (error is! AcpRemoteException || error.code != -32602) {
+        return _mapClientError(error);
+      }
+      // The agent no longer accepts the cursor: stop offering it.
+      if (!_disposed) {
+        _timelineBuilder.apply(
+          AcpCursorUpdate(
+            cursorId: cursorId,
+            hasCapabilities: true,
+            canFork: _timelineBuilder.snapshot().cursors.canFork(cursorId),
+          ),
+        );
+        _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
+      }
+      return AcpSessionManager._staleRewindCursorError;
+    } finally {
+      _rewinding = false;
+      _manager._releaseDispatch(held);
+    }
+  }
+
+  /// How long a rewind may take. Agents stop running subagents and wait for
+  /// their old process to exit first, for 10 seconds each.
+  static const _rewindTimeout = Duration(seconds: 60);
+
   /// Tells the user which of the [sent] picks the new session did not take,
   /// by comparing them with its setup [result].
   void _noteIgnoredInitialConfigOptions(
@@ -12231,6 +12326,12 @@ class _SessionController {
     bool toTimeline = true,
   }) {
     final update = notification.update;
+    // Asked before the timeline drops the cursor along with the history.
+    final rewoundOutOfSight =
+        update is AcpSessionRewoundUpdate &&
+        notification.sessionId == _key.acpSessionId &&
+        _historicalNotifications[notification] != true &&
+        !_timelineBuilder.canPlaceCursor(update.cursorId);
     if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
       // anything else written here, so the list stays short.
@@ -12244,7 +12345,8 @@ class _SessionController {
                 AcpTerminalUpdate() ||
                 AcpTerminalOutputChunkUpdate() ||
                 AcpActivityUpdate() ||
-                AcpCursorUpdate() => true,
+                AcpCursorUpdate() ||
+                AcpSessionRewoundUpdate() => true,
                 AcpPlanUpdate() => notification.sessionId != _key.acpSessionId,
                 _ => false,
               }) {
@@ -12430,6 +12532,18 @@ class _SessionController {
                   : suggestions.sublist(0, _maxPromptSuggestions),
             );
           case AcpPromptSuggestionsUpdate():
+          // The timeline removes the history. Suggestions were for it.
+          case AcpSessionRewoundUpdate() when !notification.isReplay:
+            next = next.copyWith(
+              promptSuggestions: const <AcpPromptSuggestion>[],
+              notices: rewoundOutOfSight
+                  ? _enqueueNotice(next.notices, _rewoundOutOfSightNotice)
+                  : null,
+            );
+            if (rewoundOutOfSight) {
+              _diagnostics.warning('acp.session', 'rewind_not_placed');
+            }
+          case AcpSessionRewoundUpdate():
           // Cursors are tracked by the timeline, which owns their anchors.
           case AcpCursorUpdate():
           case AcpContentChunkUpdate():
@@ -12476,6 +12590,16 @@ class _SessionController {
       fromRemoteBaseline: remoteModelUpdate,
     );
   }
+
+  /// Shown when the agent rewound to a point this device cannot find, so the
+  /// chat still shows messages the agent no longer has.
+  static const _rewoundOutOfSightNotice = AcpNoticeUpdate(
+    title: 'Earlier messages were removed',
+    description:
+        'The agent went back to an earlier point in this chat. Reopen the '
+        'chat to see where it continues from.',
+    severity: 'warning',
+  );
 
   static const _maxNotices = 5;
   static const _maxPromptSuggestions = 8;
