@@ -236,6 +236,19 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 			assertWhole(t, bridge, true)
 			failWholeTestLoad(t, bridge, at("a2"))
 		}, false},
+		"refused after changing what a cursor allows": {func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, rewindTestMessage("agent_message_chunk", "a1", "one"))
+			publishTranscriptTest(t, bridge, rewindTestCursor("c1", `{"type":"agent_message","messageId":"a1","position":"after"}`))
+			assertWhole(t, bridge, true)
+			failWholeTestLoad(t, bridge, cursorCapabilitiesUpdate("c1", `{"fork":{}}`))
+			if got, want := cursorCapabilities(t, bridge), `{"rewind":{}}`; got != want {
+				t.Errorf("c1 allows %s, want %s", got, want)
+			}
+		}, false},
+		"with what a cursor allows before its place": {func(t *testing.T, bridge *acpBridge) {
+			loadWholeTestSession(t, bridge, replay, cursorCapabilitiesUpdate("c1", `{"fork":{}}`),
+				rewindTestCursor("c1", `{"type":"agent_message","messageId":"a1","position":"after"}`))
+		}, false},
 		"refused during a prompt": {func(t *testing.T, bridge *acpBridge) {
 			transcriptTestPrompt(t, bridge, "session/prompt", 1, "question")
 			failWholeTestLoad(t, bridge)
@@ -268,6 +281,48 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 			assertWhole(t, bridge, test.want)
 		})
 	}
+}
+
+func cursorCapabilitiesUpdate(cursor, capabilities string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"cursor_update","cursorId":%q,"capabilities":%s}}}`, cursor, capabilities)
+}
+
+// cursorCapabilities returns what the only cursor of bridge allows.
+func cursorCapabilities(t *testing.T, bridge *acpBridge) string {
+	t.Helper()
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	if len(bridge.transcript.cursors) != 1 {
+		t.Fatalf("cursors = %d, want 1", len(bridge.transcript.cursors))
+	}
+	return string(bridge.transcript.cursors[0].capabilities)
+}
+
+// A client starts over with a loaded conversation, and allows nothing at a
+// cursor until the load says so.
+func TestAcpTranscriptLoadDoesNotKeepWhatACursorAllowed(t *testing.T) {
+	const anchor = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"cursor_update","cursorId":"c1","anchor":{"type":"agent_message","messageId":"a1","position":"after"}}}}`
+	message := rewindTestMessage("agent_message_chunk", "a1", "one")
+	bridge := newTestAcpBridge()
+	startWholeTestSession(t, bridge)
+	publishTranscriptTest(t, bridge, message)
+	publishTranscriptTest(t, bridge, anchor)
+	publishTranscriptTest(t, bridge, cursorCapabilitiesUpdate("c1", `{"fork":{}}`))
+	publishTranscriptTest(t, bridge, anchor)
+	if got, want := cursorCapabilities(t, bridge), `{"fork":{}}`; got != want {
+		t.Fatalf("c1 allows %q, want %q", got, want)
+	}
+	loadWholeTestSession(t, bridge, message, anchor)
+	if got := cursorCapabilities(t, bridge); got != "" {
+		t.Fatalf("c1 allows %q after a load that did not say so", got)
+	}
+	assertWhole(t, bridge, true)
+
+	// Of a cursor that the next load leaves out, nothing is left to change.
+	loadWholeTestSession(t, bridge, message)
+	assertWhole(t, bridge, true)
+	publishTranscriptTest(t, bridge, cursorCapabilitiesUpdate("c1", `{"fork":{}}`))
+	assertWhole(t, bridge, false)
 }
 
 func resumeWholeTestSession(t *testing.T, bridge *acpBridge, from string, replay ...string) {
