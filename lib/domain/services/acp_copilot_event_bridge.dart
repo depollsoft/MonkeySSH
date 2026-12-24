@@ -152,8 +152,18 @@ final class AcpCopilotEventBridge {
   AcpCopilotEventBridge({
     DateTime Function() clock = DateTime.now,
     Duration pendingDeltaTtl = defaultPendingDeltaTtl,
+    Iterable<String> knownCompactions = const <String>[],
   }) : _clock = clock,
-       _pendingDeltaTtl = pendingDeltaTtl;
+       _pendingDeltaTtl = pendingDeltaTtl {
+    // A conversation from before a restart has some of them already.
+    for (final id in knownCompactions) {
+      if (!id.startsWith(_compactionPrefix)) continue;
+      final number = int.tryParse(id.substring(_compactionPrefix.length)) ?? 0;
+      if (number > _compactionCounter) _compactionCounter = number;
+    }
+  }
+
+  static const _compactionPrefix = 'copilot-compaction-';
 
   /// Default expiry for buffered subagent deltas awaiting correlation.
   static const Duration defaultPendingDeltaTtl = Duration(seconds: 5);
@@ -557,7 +567,7 @@ final class AcpCopilotEventBridge {
     }
     final compactionId =
         AcpJson.identifier(data, 'compactionId') ??
-        'copilot-compaction-${++_compactionCounter}';
+        '$_compactionPrefix${++_compactionCounter}';
     return AcpCopilotEventResult(
       synthesizedUpdates: <AcpSessionNotification>[
         AcpSessionNotification(

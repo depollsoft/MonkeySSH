@@ -30,6 +30,7 @@ final class AcpTimelineRecord {
     required this.childRuntimes,
     required this.evictedChildren,
     required this.terminals,
+    required this.terminalPendingBytes,
   });
 
   /// The conversation, in delivery order.
@@ -85,6 +86,9 @@ final class AcpTimelineRecord {
 
   /// See [AcpTimeline.terminals].
   final Map<String, AcpDisplayTerminal> terminals;
+
+  /// The start of a character each terminal's output ends in, if it does.
+  final Map<String, List<int>> terminalPendingBytes;
 
   /// Encodes this record.
   AcpJsonMap toJson() => <String, Object?>{
@@ -144,6 +148,7 @@ final class AcpTimelineRecord {
             if (value.size case final size?) 'size': [size.cols, size.rows],
             if (value.output.isNotEmpty) 'output': value.output,
             if (value.outputTruncated) 'truncated': true,
+            'pending': ?terminalPendingBytes[key],
             if (value.exitStatus case final exit?)
               'exit': _extended(exit, {
                 'exitCode': ?exit.exitCode,
@@ -192,6 +197,11 @@ extension AcpTimelineRecording on AcpTimelineBuilder {
       terminals: Map.unmodifiable({
         for (final MapEntry(:key, :value) in _terminals.entries)
           key: value.snapshot(),
+      }),
+      terminalPendingBytes: Map.unmodifiable({
+        for (final MapEntry(:key, :value) in _terminals.entries)
+          if (value.decoder.pendingBytes case final bytes when bytes.isNotEmpty)
+            key: bytes,
       }),
     );
   }
@@ -295,6 +305,8 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
         ..decoder.restore(
           fields['output'] as String? ?? '',
           truncated: fields['truncated'] == true,
+          pendingBytes: (fields['pending'] as List? ?? const <Object?>[])
+              .cast<int>(),
         );
     });
     return builder;

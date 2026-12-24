@@ -587,6 +587,17 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       expect(await store.read(key), isNull);
     });
 
+    test('a window closed before its chat is open leaves no copy', () async {
+      await saved();
+      await manager.loadSavedChats(1);
+      await manager.releaseSessionsForClosingMuxWindow(
+        hostId: 1,
+        bridgeId: 'bridge',
+      );
+      expect(await store.read(key), isNull);
+      expect(showSaved(), isNull);
+    });
+
     test('a chat deleted before it is open leaves no copy', () async {
       await saved();
       await manager.deleteSession(key);

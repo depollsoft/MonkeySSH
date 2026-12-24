@@ -3471,6 +3471,11 @@ class AcpSessionManager {
           .map((controller) => controller.state.key)
           .toList(growable: false);
       await _stopAll(keys, stopRemoteBridges: false);
+      // Also of chats that were not opened here since the app started.
+      _readAheadChats.removeWhere(
+        (_, reopened) => reopened.chat.key.bridge == bridge,
+      );
+      unawaited(_savedChats?.forgetBridge(hostId, bridgeId));
       return const _Done(null);
     });
   }
@@ -8664,7 +8669,14 @@ class _SessionController {
       providerId: _key.providerId,
       agentInfo: _knownInitialization?.agentInfo,
     )) {
-      _copilotBridge = AcpCopilotEventBridge(clock: _clock);
+      _copilotBridge = AcpCopilotEventBridge(
+        clock: _clock,
+        knownCompactions: _timelineBuilder
+            .snapshot()
+            .entries
+            .whereType<AcpActivityRecord>()
+            .map((entry) => entry.id),
+      );
     }
     return _copilotBridge;
   }

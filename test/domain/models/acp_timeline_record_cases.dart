@@ -139,6 +139,19 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
         'data': base64.encode(utf8.encode('more\n')),
       }),
     ),
+    // A character the agent sent in three parts.
+    for (final part in [
+      [0x20, 0xF0, 0x9F],
+      [0x98],
+      [0x80, 0x0A],
+    ])
+      (
+        null,
+        _update('terminal_output_chunk', {
+          'terminalId': 'v2',
+          'data': base64.encode(part),
+        }),
+      ),
     (
       null,
       _update('terminal_update', {
@@ -301,7 +314,7 @@ void registerDomainModelsAcpTimelineRecordTests() {
       ];
       expect(messages(after), messages(before));
       expect(after.terminals, before.terminals);
-      expect(after.terminals.values.single.output, 'file\nmore\n');
+      expect(after.terminals.values.single.output, 'file\nmore\n \u{1F600}\n');
       expect(after.cursors, before.cursors);
       expect(after.userMessageAliases, before.userMessageAliases);
       expect(after.userMessageAliases, isNotEmpty);

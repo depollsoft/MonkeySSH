@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -1160,6 +1161,45 @@ void main() {
   });
 
   group('AcpV2TerminalDecoder', () {
+    test('goes on from what an earlier decoder had, wherever it stopped', () {
+      final random = Random(7);
+      const bytes = [
+        0x41,
+        0x80,
+        0x98,
+        0x9F,
+        0xA4,
+        0xC3,
+        0xE0,
+        0xE6,
+        0xF0,
+        0xF4,
+      ];
+      for (var round = 0; round < 300; round++) {
+        final stream = round == 0
+            ? utf8.encode('\u{1F680}日本é')
+            : [for (var i = 0; i < 8; i++) bytes[random.nextInt(bytes.length)]];
+        final whole = AcpV2TerminalDecoder()
+          ..addBase64Chunk(base64Encode(stream))
+          ..flush();
+        for (var cut = 0; cut <= stream.length; cut++) {
+          final earlier = AcpV2TerminalDecoder();
+          for (final byte in stream.take(cut)) {
+            earlier.addBase64Chunk(base64Encode([byte]));
+          }
+          final later = AcpV2TerminalDecoder()
+            ..restore(
+              earlier.output,
+              truncated: false,
+              pendingBytes: earlier.pendingBytes,
+            )
+            ..addBase64Chunk(base64Encode(stream.sublist(cut)))
+            ..flush();
+          expect(later.output, whole.output, reason: '$stream cut at $cut');
+        }
+      }
+    });
+
     test(
       'decodes multi-byte UTF-8 split across base64 chunks and bounds output',
       () {

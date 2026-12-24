@@ -23,12 +23,41 @@ final class AcpV2TerminalDecoder {
   late ByteConversionSink _byteSink;
   String _output = '';
   bool _truncated = false;
+  // The last bytes fed to [_byteSink], enough to hold an unfinished character.
+  List<int> _lastBytes = const <int>[];
 
   /// Current bounded decoded output (never logged).
   String get output => _output;
 
   /// Whether earlier characters were dropped to stay within [maxChars].
   bool get truncated => _truncated;
+
+  /// The bytes of a character whose rest has yet to arrive.
+  List<int> get pendingBytes {
+    for (var start = 0; start < _lastBytes.length; start++) {
+      final bytes = _lastBytes.sublist(start);
+      final length = switch (bytes.first) {
+        >= 0xC2 && < 0xE0 => 2,
+        >= 0xE0 && < 0xF0 => 3,
+        >= 0xF0 && < 0xF5 => 4,
+        _ => 0,
+      };
+      if (bytes.length >= length) continue;
+      // Bytes that cannot start a character were decoded as an error already.
+      var decoded = false;
+      const Utf8Decoder(allowMalformed: true)
+          .startChunkedConversion(_CallbackStringSink((_) => decoded = true))
+          .add(bytes);
+      if (!decoded) return bytes;
+    }
+    return const <int>[];
+  }
+
+  void _addBytes(List<int> bytes) {
+    _byteSink.add(bytes);
+    final last = bytes.length < 3 ? [..._lastBytes, ...bytes] : bytes;
+    _lastBytes = last.sublist(last.length > 3 ? last.length - 3 : 0);
+  }
 
   /// Decodes one RFC 4648 base64 chunk independently and feeds its bytes into
   /// the incremental UTF-8 decoder.
@@ -39,7 +68,7 @@ final class AcpV2TerminalDecoder {
     if (base64Data.isEmpty) return;
     final bytes = _decodeBase64Safe(base64Data);
     if (bytes == null || bytes.isEmpty) return;
-    _byteSink.add(bytes);
+    _addBytes(bytes);
   }
 
   /// Replaces all accumulated output with a full base64 snapshot from
@@ -61,11 +90,16 @@ final class AcpV2TerminalDecoder {
     _resetSink();
   }
 
-  /// Goes on from the [output] an earlier decoder had retained.
-  void restore(String output, {required bool truncated}) {
+  /// Goes on from the [output] and [pendingBytes] of an earlier decoder.
+  void restore(
+    String output, {
+    required bool truncated,
+    List<int> pendingBytes = const <int>[],
+  }) {
     reset();
     _appendDecoded(output);
     _truncated = _truncated || truncated;
+    if (pendingBytes.isNotEmpty) _addBytes(pendingBytes);
   }
 
   /// Clears all retained output and resets UTF-8 decoder state.
@@ -76,6 +110,7 @@ final class AcpV2TerminalDecoder {
   }
 
   void _resetSink() {
+    _lastBytes = const <int>[];
     _byteSink = const Utf8Decoder(allowMalformed: true)
         .startChunkedConversion(_CallbackStringSink(_appendDecoded));
   }

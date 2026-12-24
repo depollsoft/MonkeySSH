@@ -280,11 +280,37 @@ void registerDomainServicesAcpSavedChatStoreTests() {
       expect(files(), hasLength(2));
       expect(await small.read(_key(1, 'a')), isNull);
 
+      // What a save that was cut short left takes no room from the others.
+      final leftover = File('${files().first.path}.tmp')
+        ..writeAsBytesSync(List.filled(size * 2, 0))
+        ..setLastModifiedSync(DateTime.now().add(const Duration(minutes: 1)));
+      expect(await small.readHost(1).toList(), hasLength(2));
+      expect(leftover.existsSync(), isFalse);
+
       final later = store(
         clock: () => DateTime.now().add(const Duration(days: 8)),
       );
+      expect(await later.read(_key(1, 'b')), isNull);
+      expect(files(), hasLength(1));
       expect(await later.readHost(1).toList(), isEmpty);
       expect(files(), isEmpty);
+    });
+
+    test('deletes all that a closed window ran', () async {
+      final saved = store();
+      await save(saved, _key(1, 'session', bridge: 'closed'));
+      await save(saved, _key(1, 'fork', bridge: 'closed'));
+      await save(saved, _key(1, 'session', bridge: 'open'));
+      await save(saved, _key(12, 'session', bridge: 'closed'));
+      await saved.forgetBridge(1, 'closed');
+      expect(
+        [
+          for (final host in [1, 12])
+            for (final reopened in await saved.readHost(host).toList())
+              (host, reopened.chat.key.bridgeId),
+        ],
+        [(1, 'open'), (12, 'closed')],
+      );
     });
 
     test('a file it cannot trust is deleted, not shown', () async {

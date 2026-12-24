@@ -141,14 +141,29 @@ class AcpSavedChatStore {
     return _forget('$hostId-');
   }
 
-  Future<void> _forget(String prefix) => _guarded('forget', null, () async {
-    for (final (:file, modified: _, size: _) in await _files(await _open())) {
-      if (path.basename(file.path).startsWith(prefix)) await _delete(file);
-    }
-  });
+  Future<void> _forget(String prefix, [String suffix = '']) => _guarded(
+    'forget',
+    null,
+    () async {
+      for (final (:file, modified: _, size: _) in await _files(await _open())) {
+        final name = path.basename(file.path);
+        if (name.startsWith(prefix) && name.endsWith(suffix)) {
+          await _delete(file);
+        }
+      }
+    },
+  );
+
+  /// Deletes the chats of a window that is being closed.
+  Future<void> forgetBridge(int hostId, String bridgeId) =>
+      _forget('$hostId-', '-${_digest(bridgeId)}$_extension');
 
   Future<AcpReopenedChat?> _read(File file) async {
     if (!file.existsSync()) return null;
+    if (_expired(file.lastModifiedSync())) {
+      await _delete(file);
+      return null;
+    }
     try {
       final bytes = await file.readAsBytes();
       final headerEnd = bytes.indexOf(0x0a);
@@ -202,17 +217,19 @@ class AcpSavedChatStore {
     return files..sort((a, b) => b.modified.compareTo(a.modified));
   }
 
+  bool _expired(DateTime modified) =>
+      modified.isBefore(_clock().subtract(maxAge));
+
   Future<void> _prune(Directory directory) async {
-    final oldest = _clock().subtract(maxAge);
     var total = 0;
     for (final (:file, :modified, :size) in await _files(directory)) {
-      total += size;
       // A file without the extension was left by a save that was cut short.
-      if (total > maxTotalBytes ||
-          modified.isBefore(oldest) ||
-          !file.path.endsWith(_extension)) {
+      if (_expired(modified) || !file.path.endsWith(_extension)) {
         await _delete(file);
+        continue;
       }
+      total += size;
+      if (total > maxTotalBytes) await _delete(file);
     }
   }
 
