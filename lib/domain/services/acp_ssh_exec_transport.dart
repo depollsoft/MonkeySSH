@@ -12,14 +12,16 @@ import 'ssh_exec_queue.dart';
 /// ACP byte transport backed by a non-PTY SSH exec channel.
 ///
 /// Stderr is drained without logging because it can contain private provider
-/// output. This adapter is intentionally short-lived; reconnectable MonkeyMux
-/// bridge transport is implemented by the integration branch.
+/// output. Side chats and session discovery use short-lived connections.
 final class AcpSshExecTransport implements AcpTransport {
   /// Wraps an established SSH exec channel.
-  AcpSshExecTransport(SSHSession session) : _session = session {
+  AcpSshExecTransport(SSHSession session, {this.destroyOnClose = false})
+    : _session = session {
     _stderrSubscription = session.stderr.listen((_) {}, onError: _ignoreError);
   }
 
+  /// Free the SSH channel even when a short-lived agent ignores EOF.
+  final bool destroyOnClose;
   final SSHSession _session;
   late final StreamSubscription<Uint8List> _stderrSubscription;
   Future<void>? _closeFuture;
@@ -42,7 +44,11 @@ final class AcpSshExecTransport implements AcpTransport {
     try {
       await _stderrSubscription.cancel();
     } finally {
-      _session.close();
+      if (destroyOnClose) {
+        await closeAbandonedSshExec(_session);
+      } else {
+        _session.close();
+      }
     }
   }
 }

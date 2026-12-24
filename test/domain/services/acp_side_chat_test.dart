@@ -1,0 +1,320 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_active_model.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_side_chat.dart';
+
+import '../../helpers/acp_test_fakes.dart';
+import '../../support/fake_acp_session_manager.dart';
+import '../../support/memory_settings_service.dart';
+
+class _Connector extends FakeAcpBridgeConnector
+    implements AcpSideChatConnector {
+  final side = FakeAcpTransport(sessionIdPrefix: 'side-');
+  List<String>? sideArgv;
+
+  @override
+  Future<AcpClient> openSideChatClient({
+    required int hostId,
+    required String providerId,
+    required List<String> launchArgv,
+    required String cwd,
+    required bool Function() cancelled,
+  }) async {
+    sideArgv = launchArgv;
+    return AcpClient(AcpJsonRpcConnection(transport: side));
+  }
+}
+
+void _say(FakeAcpTransport agent, String text, {String? id}) =>
+    agent.notify('session/update', {
+      'sessionId': id ?? 'side-1',
+      'update': {
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': text},
+      },
+    });
+
+AcpSideChat _chat(FakeAcpTransport transport, {AcpSessionState? source}) =>
+    AcpSideChat(
+      currentSource: () => source ?? fakeAcpSession(),
+      connect: (_) async =>
+          AcpClient(AcpJsonRpcConnection(transport: transport)),
+    );
+
+void main() {
+  test(
+    'opening a side chat keeps the main session and turn on its own bridge',
+    () async {
+      final connector = _Connector()
+        ..isTransportConnectedByBridge['bridge-1'] = true;
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: AcpRecentSessionsService(MemorySettingsService()),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+      final provider = acpCopilotCliProvider;
+      final launch = await manager.startNewSession(
+        hostId: 1,
+        providerId: provider.id,
+        cwd: '/work',
+        launchCommandOverride: applyAcpAgentLaunchSettings(
+          provider: provider,
+          command: AcpLaunchCommand(
+            executable: '/bin/copilot',
+            arguments: const ['--acp'],
+          ),
+          startInYoloMode: true,
+        ),
+      );
+      final key = (launch as AcpSessionLaunchStarted).key;
+      final parent = connector.transports[key.bridgeId]!;
+      manager.prompt(key, const [AcpTextContent('Main task')]).ignore();
+      await pumpAcpEventLoop();
+
+      final chat = manager.createSideChat(key);
+      final response = chat.ask('Why?', (_) {});
+      await pumpAcpEventLoop();
+      expect(connector.sideArgv, ['/bin/copilot', '--acp']);
+      expect(connector.side.paramsFor('session/new').single['cwd'], '/work');
+      expect(
+        connector.side.paramsFor('session/prompt').single['sessionId'],
+        'side-1',
+      );
+      expect(connector.started, hasLength(1));
+      expect(manager.state.selectedKey, key.value);
+      expect(
+        manager.state.sessions.single.promptStatus,
+        AcpPromptStatus.streaming,
+      );
+      expect(parent.paramsFor('session/prompt'), hasLength(1));
+      expect(parent.methods, isNot(contains('session/fork')));
+
+      final stopped = expectLater(
+        response,
+        throwsA(isA<AcpConnectionClosedException>()),
+      );
+      manager.setAppLocked(locked: true);
+      await stopped;
+      expect(connector.side.closed, isTrue);
+      expect(connector.side.notifications.single.params['sessionId'], 'side-1');
+      expect(parent.methods, isNot(contains('session/cancel')));
+      expect(parent.closed, isFalse);
+    },
+  );
+
+  test(
+    'sends visible context once, filters replies and declines permissions',
+    () async {
+      AcpMessageEntry entry(int order, AcpMessageRole role, String text) =>
+          AcpMessageEntry(
+            order: order,
+            role: role,
+            content: [AcpTextContent(text)],
+          );
+      final source = fakeAcpSession(
+        timeline: AcpTimeline(
+          entries: [
+            entry(0, AcpMessageRole.user, 'before reset'),
+            entry(1, AcpMessageRole.user, '/clear'),
+            entry(2, AcpMessageRole.user, 'relevant task'),
+            entry(3, AcpMessageRole.thought, 'hidden reasoning'),
+            entry(4, AcpMessageRole.agent, 'visible response'),
+          ],
+          queuedPrompts: [entry(5, AcpMessageRole.user, 'waiting draft')],
+        ),
+      );
+      final agent = FakeAcpTransport(
+        sessionIdPrefix: 'side-',
+        autoReplyPrompt: true,
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/prompt') {
+            _say(transport, 'unrelated', id: 'other');
+            transport.requestPermission('side-1', id: 'approve');
+            _say(transport, 'Hel');
+            _say(transport, 'lo');
+          }
+          return false;
+        },
+      );
+      final chat = _chat(agent, source: source);
+      addTearDown(chat.close);
+      final replies = <String>[];
+      await chat.ask('Question', replies.add);
+      await chat.ask('Follow up', replies.add);
+      expect(replies, ['Hel', 'Hello', 'Hel', 'Hello']);
+      expect(agent.paramsFor('session/new'), hasLength(1));
+      final prompts = agent.paramsFor('session/prompt');
+      final first = prompts.first['prompt'].toString();
+      expect(first, contains('relevant task'));
+      expect(first, contains('visible response'));
+      expect(first, contains('Question'));
+      expect(first, isNot(contains('before reset')));
+      expect(first, isNot(contains('hidden reasoning')));
+      expect(first, isNot(contains('waiting draft')));
+      expect(
+        prompts.last['prompt'].toString(),
+        isNot(contains('relevant task')),
+      );
+      expect(prompts.last['prompt'].toString(), contains('Follow up'));
+      expect(agent.responses['approve']?['result'], {
+        'outcome': {'outcome': 'cancelled'},
+      });
+      expect(agent.clientCapabilities?['terminal'], isNot(true));
+      expect(agent.paramsFor('session/new').single['mcpServers'], isEmpty);
+    },
+  );
+
+  test('v2 acknowledgement waits for the final replacement and idle', () async {
+    final ack = Completer<void>();
+    final agent = FakeAcpTransport(
+      sessionIdPrefix: 'side-',
+      onRequest: (transport, id, method, params) {
+        if (method == 'initialize') {
+          transport.reply(id, {
+            'protocolVersion': 2,
+            'info': {'name': 'agent', 'version': '2'},
+            'capabilities': <String, Object?>{},
+          });
+          return true;
+        }
+        if (method == 'session/prompt') {
+          transport.reply(id, {'messageId': 'm'});
+          ack.complete();
+          return true;
+        }
+        return false;
+      },
+    );
+    final chat = _chat(agent);
+    addTearDown(chat.close);
+    final answers = <String>[];
+    final response = chat.ask('Question', answers.add);
+    await ack.future;
+    await pumpAcpEventLoop();
+    for (final text in ['Part', 'Final']) {
+      agent.notify('session/update', {
+        'sessionId': 'side-1',
+        'update': {
+          'sessionUpdate': 'agent_message',
+          'messageId': 'm',
+          'content': [
+            {'type': 'text', 'text': text},
+          ],
+        },
+      });
+    }
+    agent.notify('session/update', {
+      'sessionId': 'side-1',
+      'update': {'sessionUpdate': 'state_update', 'state': 'idle'},
+    });
+    await response;
+    expect(answers, ['Part', 'Final']);
+  });
+
+  test(
+    'applies the current model only to the side session before asking',
+    () async {
+      final transport = FakeAcpTransport(
+        autoReplyPrompt: true,
+        onRequest: (agent, id, method, params) {
+          if (method == 'session/new') {
+            agent.reply(id, {
+              'sessionId': 'side-1',
+              'configOptions': [
+                {
+                  'type': 'select',
+                  'id': 'model',
+                  'name': 'Model',
+                  'currentValue': 'base',
+                  'options': [
+                    {'name': 'Chosen', 'value': 'chosen'},
+                  ],
+                },
+              ],
+            });
+            return true;
+          }
+          if (method == 'session/prompt') _say(agent, 'Answer');
+          return false;
+        },
+      );
+      final chat = _chat(
+        transport,
+        source: fakeAcpSession().copyWith(
+          activeModel: const AcpActiveModel(id: 'chosen', label: 'Chosen'),
+        ),
+      );
+      addTearDown(chat.close);
+      await chat.ask('Why?', (_) {});
+      expect(transport.methods, [
+        'initialize',
+        'session/new',
+        'session/set_config_option',
+        'session/prompt',
+      ]);
+      expect(transport.paramsFor('session/set_config_option').single, {
+        'sessionId': 'side-1',
+        'configId': 'model',
+        'value': 'chosen',
+      });
+    },
+  );
+
+  test(
+    'a rejected provider setting prevents disclosure of the conversation',
+    () async {
+      final agent = FakeAcpTransport();
+      final chat = AcpSideChat(
+        currentSource: fakeAcpSession,
+        connect: (_) async => AcpClient(AcpJsonRpcConnection(transport: agent)),
+        applyProviders: (_) async => 1,
+      );
+      await expectLater(
+        chat.ask('Why?', (_) {}),
+        throwsA(isA<AcpProtocolException>()),
+      );
+      expect(agent.methods, ['initialize']);
+      expect(agent.closed, isTrue);
+    },
+  );
+
+  test('a reused parent id is never prompted or cancelled', () async {
+    final agent = FakeAcpTransport();
+    final chat = _chat(agent);
+    await expectLater(
+      chat.ask('Question', (_) {}),
+      throwsA(isA<AcpProtocolException>()),
+    );
+    expect(agent.methods, ['initialize', 'session/new']);
+    expect(agent.closed, isTrue);
+  });
+
+  test(
+    'closing during SSH setup releases a late client without using it',
+    () async {
+      final connect = Completer<AcpClient>();
+      final agent = FakeAcpTransport();
+      final chat = AcpSideChat(
+        currentSource: fakeAcpSession,
+        connect: (_) => connect.future,
+      );
+      final response = chat.ask('Question', (_) {});
+      await chat.close();
+      connect.complete(AcpClient(AcpJsonRpcConnection(transport: agent)));
+      await expectLater(response, throwsA(isA<AcpConnectionClosedException>()));
+      expect(agent.closed, isTrue);
+      expect(agent.methods, isEmpty);
+    },
+  );
+}
