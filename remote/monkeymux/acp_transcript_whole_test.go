@@ -226,6 +226,16 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 		"refused with output of an unknown kind": {func(t *testing.T, bridge *acpBridge) {
 			failWholeTestLoad(t, bridge, transcriptTestChunk("hologram_update", "new"))
 		}, false},
+		"refused after moving a cursor": {func(t *testing.T, bridge *acpBridge) {
+			at := func(message string) string {
+				return rewindTestCursor("c1", fmt.Sprintf(`{"type":"agent_message","messageId":%q,"position":"after"}`, message))
+			}
+			publishTranscriptTest(t, bridge, rewindTestMessage("agent_message_chunk", "a1", "one"))
+			publishTranscriptTest(t, bridge, rewindTestMessage("agent_message_chunk", "a2", "two"))
+			publishTranscriptTest(t, bridge, at("a1"))
+			assertWhole(t, bridge, true)
+			failWholeTestLoad(t, bridge, at("a2"))
+		}, false},
 		"refused during a prompt": {func(t *testing.T, bridge *acpBridge) {
 			transcriptTestPrompt(t, bridge, "session/prompt", 1, "question")
 			failWholeTestLoad(t, bridge)

@@ -270,8 +270,12 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	b.sealTranscriptLocked()
 	defer b.trimTranscriptLocked()
 	if !succeeded {
-		if !load.newSession && (load.sawTranscript || load.lossy) {
-			// Live output that came with it goes too, or was never kept.
+		movedCursor := slices.ContainsFunc(b.transcript.cursors, func(cursor acpTranscriptCursor) bool {
+			return cursor.load == load
+		})
+		if !load.newSession && (load.sawTranscript || load.lossy || movedCursor) {
+			// Live output that came with it goes too, or was never kept, and
+			// where a cursor was before is gone.
 			b.noteTranscriptLossLocked(load.sessionID, nil)
 		}
 		// A failed load's partial replay is not the conversation.
