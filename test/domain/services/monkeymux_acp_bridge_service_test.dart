@@ -1068,6 +1068,7 @@ void main() {
                     'clientId': _otherBridgeId,
                     'canSend': true,
                     'replayMode': 'pending',
+                    'openSessions': ['session-1'],
                     'bridge': _metadata(
                       nextSequence: 5,
                       pendingRequestCount: 0,
@@ -1106,6 +1107,7 @@ void main() {
       );
       addTearDown(sub.cancel);
       expect(transport.deliveredWholeConversation('session-1'), isFalse);
+      expect(transport.agentHasOpen('session-1'), isFalse);
 
       // The status request sent with the hello is never answered here.
       await transport
@@ -1116,6 +1118,8 @@ void main() {
       expect(deliveredAtMarker, 2);
       expect(transport.deliveredWholeConversation('session-1'), isTrue);
       expect(transport.deliveredWholeConversation('session-2'), isFalse);
+      expect(transport.agentHasOpen('session-1'), isTrue);
+      expect(transport.agentHasOpen('session-2'), isFalse);
       expect(transport.handshakeMetadata?.nextSequence, 5);
       // What the subagent does now is not history, and keeps its place in the
       // order the bridge sent.

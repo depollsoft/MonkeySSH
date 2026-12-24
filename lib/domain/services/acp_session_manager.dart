@@ -6569,6 +6569,7 @@ class _BridgeAttachment {
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
   bool deliveredWholeConversation(String sessionId) =>
       _session.deliveredWholeConversation(sessionId);
+  bool agentHasOpen(String sessionId) => _session.agentHasOpen(sessionId);
   MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
       _session.handshakeMetadata;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
@@ -10822,8 +10823,9 @@ class _SessionController {
   /// long one takes seconds, and even `session/resume` costs a round trip. A
   /// chat this device did not have needs neither when the bridge says it sent
   /// the conversation from its first message. One that only lost its
-  /// connection needs neither when the bridge still had all that it missed.
-  /// The bridge sends the session's current setup along with either.
+  /// connection needs neither when the bridge still had all that it missed and
+  /// says that the agent has the session open. The bridge sends the session's
+  /// current setup along with either.
   ///
   /// Only an [attaching] chat skips the agent altogether. One whose turn just
   /// ended still asks for its setup, but no longer for its history.
@@ -10859,6 +10861,7 @@ class _SessionController {
       _loadedHistoryCleanly = true;
       _clearHistoryUnavailableWarning();
     } else if (_historyGapFillable ||
+        !attached.agentHasOpen(sessionId) ||
         attached.client.latestSessionSetupFor(sessionId) == null) {
       return false;
     }

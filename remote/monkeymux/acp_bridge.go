@@ -166,6 +166,9 @@ type acpWireMessage struct {
 	// SessionID optionally identifies a single ACP session for commands such
 	// as stop-if-idle.
 	SessionID string `json:"sessionId,omitempty"`
+	// OpenSessions names, in a bridge's hello, the sessions the agent has
+	// open. See acp_open_sessions.go.
+	OpenSessions []string `json:"openSessions,omitempty"`
 	// WholeSessions names, in a replay_end frame, the sessions whose entire
 	// conversation came before it. See acp_transcript_whole.go.
 	WholeSessions []string `json:"wholeSessions,omitempty"`
@@ -431,6 +434,8 @@ type acpBridge struct {
 	loadClientStall        time.Duration     // acpLoadClientStall unless set
 	transcript             acpTranscriptState
 	sessionSetupRequests   map[string]string
+	openSessions           map[string]struct{}
+	endingSessions         map[string]string // request ID to the session it ends
 	setTitleRequests       map[string]acpSetTitleRequest
 	// configOptionRequests holds the unanswered configuration changes of
 	// sharing clients; see settleConfigOptionRequestLocked.
@@ -2691,7 +2696,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		b.startTranscriptLoadLocked(id, envelope.method, envelope.Params)
 	}
 	if acpEndsSession(envelope.method) {
-		b.endWholeTranscriptLocked(acpSessionID(envelope.Params))
+		b.noteSessionEndRequestedLocked(id, acpSessionID(envelope.Params))
 	}
 	if envelope.method == "session/prompt" || envelope.method == "_session/steering" {
 		b.recordPromptTranscriptLocked(id, envelope.method, envelope.Params)
@@ -2717,6 +2722,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.inFlightAuthRequests, id)
 	delete(b.privateResponseClients, id)
 	b.finishSessionSetupRequestLocked(id)
+	b.finishSessionEndLocked(id, false)
 	delete(b.sessionOptionRequests, id)
 	delete(b.setTitleRequests, id)
 	delete(b.configOptionRequests, id)
@@ -3407,6 +3413,7 @@ func (b *acpBridge) publishRouted(
 			delete(b.privateResponseClients, providerResponseID)
 		}
 		b.finishTranscriptRequestLocked(providerResponseID, envelope)
+		b.finishSessionEndLocked(providerResponseID, len(envelope.Error) == 0)
 		b.completeCustomInstructionsPromptLocked(providerResponseID, envelope)
 		b.finishLoadingSessionLocked(providerResponseID)
 		if b.isAcpV2Locked() && !acpResultHasStopReason(envelope.Result) {
@@ -3456,6 +3463,7 @@ func (b *acpBridge) publishRouted(
 						changedSessionID = effectiveSessionID
 					}
 					b.sessionID = effectiveSessionID
+					b.noteSessionOpenLocked(effectiveSessionID)
 					b.observeSessionOptionsSetupLocked(effectiveSessionID, envelope.Result)
 					if frame, ok := b.recordSessionSetupLocked(effectiveSessionID, envelope.Result); ok && b.state == "running" {
 						sessionSetupFrame = frame
@@ -4093,6 +4101,7 @@ func (b *acpBridge) handleAttach(
 		Bridge:       &snapshot,
 		ReplayMode:   replayMode,
 		Capabilities: b.capabilities(),
+		OpenSessions: b.openSessionsLocked(),
 		// Read after the displacement above, which records the same
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),

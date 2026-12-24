@@ -2428,6 +2428,11 @@ final class MonkeyMuxAcpTransport
       _wholeSessions.contains(sessionId);
   var _wholeSessions = const <String>{};
 
+  /// Whether the agent had [sessionId] open at the last handshake, as the
+  /// bridge itself said. An older bridge does not say.
+  bool agentHasOpen(String sessionId) => _agentSessions.contains(sessionId);
+  var _agentSessions = const <String>{};
+
   /// The bridge as its last hello described it, or `null` before the first.
   MonkeyMuxAcpBridgeMetadata? get handshakeMetadata => _handshakeMetadata;
   MonkeyMuxAcpBridgeMetadata? _handshakeMetadata;
@@ -3612,6 +3617,10 @@ final class MonkeyMuxAcpTransport
     _supportsPrivateAuthUrlPolling =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpOpenUrlCapability);
+    _agentSessions = switch (message['openSessions']) {
+      final List<Object?> sessions => sessions.whereType<String>().toSet(),
+      _ => const {},
+    };
     _settleDroppedChannel(
       _readNonNegativeInt(message['previousAcceptedInputs']),
     );
