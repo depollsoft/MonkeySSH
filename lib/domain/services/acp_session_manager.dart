@@ -14,6 +14,7 @@ import '../models/acp_authentication.dart';
 import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
+import '../models/acp_copilot_fusion.dart';
 import '../models/acp_elicitation.dart';
 import '../models/acp_elicitation_questions.dart';
 import '../models/acp_handoff.dart';
@@ -11543,14 +11544,17 @@ class _SessionController {
     // old value, and it does not undo the choice shown as waiting.
     final configOptions =
         result.hasConfigOptions || result.configOptions.isNotEmpty
-        ? _withDeferredConfigValues(
+        ? _configOptionsToShow(
             _bounded(result.configOptions, _maxSessionListEntries),
           )
         : null;
     _update(
       (s) => s.copyWith(
         modeState: result.modes,
-        modelState: result.models,
+        modelState: withoutUnavailableCopilotFusionModel(
+          _key.providerId,
+          result.models,
+        ),
         configOptions: configOptions ?? s.configOptions,
         deferredConfigOptionIds: configOptions == null
             ? null
@@ -13232,7 +13236,7 @@ class _SessionController {
               );
             }
             next = next.copyWith(
-              configOptions: _withDeferredConfigValues(reported),
+              configOptions: _configOptionsToShow(reported),
               deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
             );
           case AcpUsageUpdate():
@@ -13256,12 +13260,7 @@ class _SessionController {
             final models = next.modelState;
             if (models != null) {
               next = next.copyWith(
-                modelState: AcpModelState(
-                  currentModelId: modelId,
-                  availableModels: models.availableModels,
-                  meta: models.meta,
-                  extensions: models.extensions,
-                ),
+                modelState: _withCurrentModel(models, modelId),
               );
             }
           case AcpSessionInfoUpdate(
@@ -15707,7 +15706,7 @@ class _SessionController {
       _update(
         (s) => s.copyWith(
           activeModel: s.activeModel ?? preChangeActiveModel,
-          configOptions: _withDeferredConfigValues(options),
+          configOptions: _configOptionsToShow(options),
           deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
         ),
       );
@@ -15920,12 +15919,7 @@ class _SessionController {
               latestModels.currentModelId != savedModelId) {
             _update(
               (s) => s.copyWith(
-                modelState: AcpModelState(
-                  currentModelId: savedModelId,
-                  availableModels: latestModels.availableModels,
-                  meta: latestModels.meta,
-                  extensions: latestModels.extensions,
-                ),
+                modelState: _withCurrentModel(latestModels, savedModelId),
               ),
             );
           }
@@ -15996,7 +15990,7 @@ class _SessionController {
           if (updated.isNotEmpty) {
             _update(
               (s) => s.copyWith(
-                configOptions: _withDeferredConfigValues(
+                configOptions: _configOptionsToShow(
                   _bounded(updated, _maxSessionListEntries),
                 ),
                 deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
@@ -16127,12 +16121,15 @@ class _SessionController {
   /// setting the agent reports with a third value, neither the choice nor
   /// what the choice replaced: something else changed the setting since,
   /// and the report is what is in force.
-  List<AcpSessionConfigOption> _withDeferredConfigValues(
+  ///
+  /// Copilot Fusion is left out where Copilot lists it but cannot run it.
+  List<AcpSessionConfigOption> _configOptionsToShow(
     List<AcpSessionConfigOption> options,
   ) {
-    if (_deferredConfigValues.isEmpty) return options;
+    final offered = withoutUnavailableCopilotFusion(_key.providerId, options);
+    if (_deferredConfigValues.isEmpty) return offered;
     return [
-      for (final option in options)
+      for (final option in offered)
         if (option is AcpSelectConfigOption)
           switch (_deferredConfigValues[option.id]) {
             null => option,
@@ -16150,6 +16147,19 @@ class _SessionController {
     _deferredConfigValues.remove(option.id);
     return option;
   }
+
+  /// [models] with [modelId] in use. Copilot Fusion stays listed while it is
+  /// in use, so a switch away from it can be what drops it.
+  AcpModelState? _withCurrentModel(AcpModelState models, String modelId) =>
+      withoutUnavailableCopilotFusionModel(
+        _key.providerId,
+        AcpModelState(
+          currentModelId: modelId,
+          availableModels: models.availableModels,
+          meta: models.meta,
+          extensions: models.extensions,
+        ),
+      );
 
   /// Resolves the agent-reported model for [state], ignoring any deferred
   /// mid-turn selection so the running turn's model is preserved.

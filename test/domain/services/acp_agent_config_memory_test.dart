@@ -14,6 +14,7 @@ import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
@@ -559,6 +560,172 @@ void main() {
         await startNew(manager, hostId: 2);
         await startNew(manager, providerId: AcpBuiltinProviderIds.codex);
         expect(calls, isEmpty);
+      },
+    );
+
+    test(
+      'does not offer or restore Copilot Fusion while Copilot is offline, and '
+      'offers it again once GitHub models are listed',
+      () async {
+        await configStore.saveConfigOption(
+          1,
+          AcpBuiltinProviderIds.copilotCli,
+          configId: 'model',
+          value: 'auto',
+        );
+        const fusion = {
+          'value': 'auto',
+          'name': 'Auto',
+          'description': 'Let Copilot pick the best model',
+        };
+        const own = {
+          'value': 'ollama/qwen',
+          'name': 'Qwen',
+          'description': 'Qwen',
+        };
+        List<Map<String, Object?>> modelOption(
+          List<Map<String, Object?>> values,
+        ) => [
+          {
+            'id': 'model',
+            'name': 'Model',
+            'category': 'model',
+            'type': 'select',
+            'currentValue': 'ollama/qwen',
+            'options': values,
+          },
+        ];
+        late FakeAcpTransport agent;
+        final manager = buildManager(
+          FakeAcpBridgeConnector(
+            workingDirectoryResolver: (
+              _,
+              cwd, {
+              required trustAbsolute,
+            }) async => '/home/test',
+            transportFactory: (_, _, _, {required takeOver}) =>
+                agent = FakeAcpTransport(
+                  onRequest: (transport, id, method, params) {
+                    if (method != 'session/new') return false;
+                    transport.reply(id, {
+                      'sessionId': 's-1',
+                      'configOptions': modelOption([fusion, own]),
+                      'models': {
+                        'currentModelId': 'ollama/qwen',
+                        'availableModels': [
+                          for (final model in [fusion, own])
+                            {
+                              'modelId': model['value'],
+                              'name': model['name'],
+                              'description': model['description'],
+                            },
+                        ],
+                      },
+                    });
+                    return true;
+                  },
+                ),
+          ),
+        );
+        final key = await startNew(
+          manager,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+        );
+        AcpSessionState session() => manager.state.byKeyValue(key.value)!;
+        Future<void> report(List<Map<String, Object?>> values) async {
+          agent.notify('session/update', {
+            'sessionId': 's-1',
+            'update': {
+              'sessionUpdate': 'config_option_update',
+              'configOptions': modelOption(values),
+            },
+          });
+          await pumpEventQueue();
+        }
+
+        List<String> offered() => [
+          for (final value
+              in (session().configOptions.single as AcpSelectConfigOption)
+                  .options)
+            value.value,
+        ];
+
+        expect(offered(), ['ollama/qwen']);
+        expect(session().modelState!.availableModels.map((model) => model.id), [
+          'ollama/qwen',
+        ]);
+        expect(agent.methods, isNot(contains('session/set_config_option')));
+
+        await report([fusion, own]);
+        expect(offered(), ['ollama/qwen']);
+
+        await report([
+          fusion,
+          {
+            'value': 'claude-sonnet-5.5',
+            'name': 'Claude Sonnet 5.5',
+            'description': 'Versatile · Medium cost',
+          },
+          own,
+        ]);
+        expect(offered(), ['auto', 'claude-sonnet-5.5', 'ollama/qwen']);
+      },
+    );
+
+    test(
+      'drops Copilot Fusion from a legacy model list once an offline Copilot '
+      'switches away from it',
+      () async {
+        late FakeAcpTransport agent;
+        final manager = buildManager(
+          FakeAcpBridgeConnector(
+            workingDirectoryResolver: (
+              _,
+              cwd, {
+              required trustAbsolute,
+            }) async => '/home/test',
+            transportFactory: (_, _, _, {required takeOver}) =>
+                agent = FakeAcpTransport(
+                  onRequest: (transport, id, method, params) {
+                    if (method != 'session/new') return false;
+                    transport.reply(id, {
+                      'sessionId': 's-1',
+                      'models': {
+                        'currentModelId': 'auto',
+                        'availableModels': [
+                          {'modelId': 'auto', 'name': 'Auto'},
+                          {'modelId': 'ollama/qwen', 'name': 'Qwen'},
+                        ],
+                      },
+                    });
+                    return true;
+                  },
+                ),
+          ),
+        );
+        final key = await startNew(
+          manager,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+        );
+        List<String> offered() => [
+          for (final model
+              in manager.state
+                  .byKeyValue(key.value)!
+                  .modelState!
+                  .availableModels)
+            model.id,
+        ];
+        expect(offered(), ['auto', 'ollama/qwen']);
+
+        agent.notify('session/update', {
+          'sessionId': 's-1',
+          'update': {
+            'sessionUpdate': 'current_model_update',
+            'currentModelId': 'ollama/qwen',
+          },
+        });
+        await pumpEventQueue();
+        expect(offered(), ['ollama/qwen']);
       },
     );
 
