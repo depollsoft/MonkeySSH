@@ -639,9 +639,9 @@ Rules the bridge applies:
   longest makes room, and one that finished is stopped after 30 minutes. Tasks
   live in the calling chat's bridge, and their agents stop with it.
 
-The bridge tells attached clients about a prompt it sent, outside the replay
-sequence, so they can treat the turn as running until the bridge status
-reports none in flight:
+The bridge tells clients about a prompt it sent, so they can show it and treat
+the turn as running until the bridge status reports none in flight. The notice
+is numbered like the agent's output, so a client that was away gets it too:
 
 ```json
 {"jsonrpc":"2.0","method":"monkeyssh/host/prompt","params":{"sessionId":"...","prompt":[{"type":"text","text":"..."}]}}
