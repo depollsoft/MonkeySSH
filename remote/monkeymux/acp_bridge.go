@@ -166,6 +166,9 @@ type acpWireMessage struct {
 	// SessionID optionally identifies a single ACP session for commands such
 	// as stop-if-idle.
 	SessionID string `json:"sessionId,omitempty"`
+	// WholeSessions names, in a replay_end frame, the sessions whose entire
+	// conversation came before it. See acp_transcript_whole.go.
+	WholeSessions []string `json:"wholeSessions,omitempty"`
 	// Existing marks a "started" frame that names a bridge which was already
 	// running the session the start asked for; see acp_session_claim.go.
 	Existing bool `json:"existing,omitempty"`
@@ -1894,8 +1897,10 @@ type acpChildAssociation struct {
 	announcedAt uint64
 	replayedAt  uint64
 	replayedIn  string
-	Parent      string `json:"sessionId"`
-	Update      struct {
+	// lossy marks an announcement that said more than is kept here.
+	lossy  bool
+	Parent string `json:"sessionId"`
+	Update struct {
 		Kind         string          `json:"sessionUpdate"`
 		Child        string          `json:"sessionId"`
 		Cwd          json.RawMessage `json:"cwd,omitempty"`
@@ -1906,6 +1911,7 @@ type acpChildAssociation struct {
 		// the child.
 		Title       json.RawMessage `json:"title,omitempty"`
 		Description json.RawMessage `json:"description,omitempty"`
+		Prompt      json.RawMessage `json:"prompt,omitempty"`
 		Model       json.RawMessage `json:"model,omitempty"`
 		Meta        json.RawMessage `json:"_meta,omitempty"`
 	} `json:"update"`
@@ -2124,6 +2130,8 @@ func classifySessionUpdate(envelope acpEnvelope) (child *acpChildAssociation, tr
 	association.Update.State = acpSubagentStatePatch(association.Update.State)
 	association.Update.Title = acpChildDisplayField(association.Update.Title, acpChildTitleMaxBytes)
 	association.Update.Description = acpChildDisplayField(association.Update.Description, acpChildDescriptionMaxBytes)
+	association.Update.Prompt = acpChildDisplayField(association.Update.Prompt, acpChildPromptMaxBytes)
+	association.lossy = acpChildUpdateLossy(envelope.Params, &association)
 	var modelAliases struct {
 		Update struct {
 			ModelName json.RawMessage `json:"modelName"`
@@ -2380,6 +2388,16 @@ func (b *acpBridge) confirmChildRootLocked(root string) {
 	}
 }
 
+// acpChildAnnouncement is the session/update that announces child.
+func acpChildAnnouncement(child acpChildAssociation) json.RawMessage {
+	data, _ := json.Marshal(struct {
+		Version string              `json:"jsonrpc"`
+		Method  string              `json:"method"`
+		Params  acpChildAssociation `json:"params"`
+	}{"2.0", "session/update", child})
+	return data
+}
+
 func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 	if child == nil {
 		return false
@@ -2412,6 +2430,9 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 		}
 		if child.Update.Description != nil {
 			known.Update.Description = child.Update.Description
+		}
+		if child.Update.Prompt != nil {
+			known.Update.Prompt = child.Update.Prompt
 		}
 		if child.Update.Model != nil {
 			known.Update.Model = child.Update.Model
@@ -3198,6 +3219,14 @@ func (b *acpBridge) publishRouted(
 		return false
 	}
 	child, transcriptKind, transcriptSession := classifySessionUpdate(envelope)
+	unkeptSession := ""
+	switch {
+	case eventType != "output" || notice || child != nil || transcriptKind != "":
+	case envelope.method != "":
+		unkeptSession = acpUnkeptUpdateSession(envelope)
+	default:
+		unkeptSession = acpUnkeptEventSession(data)
+	}
 	stateUpdate, isStateUpdate := parseAcpStateUpdate(envelope)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
 	if providerResponseID != "" && len(envelope.Error) == 0 {
@@ -3239,6 +3268,7 @@ func (b *acpBridge) publishRouted(
 		if index, known := b.childIndex[child.Update.Child]; known && b.childAssociations[index].discoveredInLoad != loadID {
 			child.Update.Title = nil
 			child.Update.Description = nil
+			child.Update.Prompt = nil
 			child.Update.Model = nil
 			child.Update.Meta = acpChildPermissionOnlyMeta(child.Update.Meta)
 		}
@@ -3248,7 +3278,12 @@ func (b *acpBridge) publishRouted(
 		if _, removed := b.rewoundChildren[child.Update.Child]; removed {
 			data = markAcpChildRemoved(data)
 			messageBytes = len(data) + acpReplayEventOverheadBytes
+		} else {
+			b.noteUnkeptOutputLocked(child.Parent)
 		}
+	}
+	if child != nil && child.lossy {
+		b.noteUnkeptOutputLocked(child.Parent)
 	}
 	if pendingID != "" &&
 		(b.pendingReplayEvents >= acpPendingReplayMaxEvents ||
@@ -3522,6 +3557,7 @@ func (b *acpBridge) publishRouted(
 			turn.observeState(stateUpdate)
 		}
 	}
+	b.noteUnkeptOutputLocked(unkeptSession)
 	if transcriptKind != "" {
 		if (transcriptKind == "user_message" || transcriptKind == "user_message_chunk") &&
 			!b.childInLoadLocked(transcriptSession) {
@@ -4044,6 +4080,7 @@ func (b *acpBridge) handleAttach(
 		replayContainsClientRequest(replay),
 	)
 	pendingOnly := replayMode == "pending"
+	takesTranscript := pendingOnly && slices.Contains(hello.Capabilities, "transcript_tail")
 	primed := []acpWireMessage{{
 		Version:      acpBridgeProtocolVersion,
 		Type:         "hello",
@@ -4057,22 +4094,23 @@ func (b *acpBridge) handleAttach(
 		// process's old connection.
 		PreviousAcceptedInputs: b.previousAcceptedInputsLocked(lease),
 	}}
-	if pendingOnly || replayIncomplete || hello.LastAck < b.nextSequence ||
-		b.childLiveStateRetainedLocked() {
+	if !takesTranscript && (pendingOnly || replayIncomplete || hello.LastAck < b.nextSequence ||
+		b.childLiveStateRetainedLocked()) {
 		// Unsequenced association snapshots precede the pending RPCs and live
 		// output. Repeating an association repeats the child's latest title
 		// and description, and carries the latest live state and
 		// capabilities, which a client that reconnects lost with the
 		// connection, so they go out even to a client that missed nothing.
+		// A client that takes the transcript finds them in it instead.
 		now := b.clock()
 		for _, child := range b.childAssociations {
-			data, _ := json.Marshal(struct {
-				Version string              `json:"jsonrpc"`
-				Method  string              `json:"method"`
-				Params  acpChildAssociation `json:"params"`
-			}{"2.0", "session/update", b.primedChildLocked(child, now)})
+			if !pendingOnly {
+				// It was told when the child started, which can be long.
+				child.Update.Prompt = nil
+			}
 			primed = append(primed, acpWireMessage{Version: acpBridgeProtocolVersion,
-				Type: "output", BridgeID: b.id, Data: data})
+				Type: "output", BridgeID: b.id,
+				Data: acpChildAnnouncement(b.primedChildLocked(child, now))})
 		}
 	}
 	if b.state == "running" && client.backgroundWork {
@@ -4085,8 +4123,11 @@ func (b *acpBridge) handleAttach(
 		// Send the conversation since the last load that replayed it through
 		// the same atomic baseline as pending requests. Older clients keep
 		// pending-only replay.
-		if slices.Contains(hello.Capabilities, "transcript_tail") {
+		var wholeSessions []string
+		if takesTranscript {
 			primed = b.appendTranscriptTailLocked(primed)
+			primed = b.appendLiveChildrenLocked(primed)
+			wholeSessions = b.wholeSessionsLocked()
 		}
 		// Send the authoritative setup snapshot after transcript_tail so
 		// earlier retained selector updates cannot overwrite newer values
@@ -4123,6 +4164,8 @@ func (b *acpBridge) handleAttach(
 			Type:       "replay_end",
 			BridgeID:   b.id,
 			ReplayMode: "pending",
+			// What the view has now needs no session/load.
+			WholeSessions: wholeSessions,
 		})
 	} else {
 		if replayIncomplete {

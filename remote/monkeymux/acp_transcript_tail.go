@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -58,6 +59,9 @@ type acpTranscriptState struct {
 	cursors []acpTranscriptCursor
 	// sessions interns session IDs so entries share one copy of each.
 	sessions map[string]string
+	// whole holds the sessions whose entire conversation is in entries. See
+	// acp_transcript_whole.go.
+	whole map[string]struct{}
 }
 
 type acpTranscriptPrompt struct {
@@ -101,6 +105,9 @@ type acpTranscriptLoad struct {
 	// newSession is a session/new, which starts an empty conversation.
 	newSession    bool
 	sawTranscript bool
+	// lossy marks a load whose replay was not all kept, or that came mixed
+	// with other output.
+	lossy bool
 	// returned holds the children a rewind had removed that this load lists.
 	// They go again if it fails.
 	returned map[string]bool
@@ -168,13 +175,18 @@ func (b *acpBridge) startTranscriptLoadLocked(id, method string, params json.Raw
 		b.transcript.loads = make(map[string]*acpTranscriptLoad)
 	}
 	b.transcript.loadOrder++
-	b.transcript.loads[id] = &acpTranscriptLoad{
+	load := &acpTranscriptLoad{
 		id:         id,
 		serial:     b.transcript.serial,
 		order:      b.transcript.loadOrder,
 		sessionID:  acpSessionID(params),
 		newSession: method == "session/new",
 	}
+	if !load.newSession {
+		load.lossy = b.markLoadsAmbiguousLocked(load.sessionID) ||
+			b.promptInFlightLocked(load.sessionID) || b.hostTurns[load.sessionID] != nil
+	}
+	b.transcript.loads[id] = load
 }
 
 // stagedLoadLocked returns the in-flight load that replayed entry, if any.
@@ -256,6 +268,10 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	b.sealTranscriptLocked()
 	defer b.trimTranscriptLocked()
 	if !succeeded {
+		if load.sawTranscript {
+			// Live output that came with it goes too.
+			b.noteTranscriptLossLocked(load.sessionID, nil)
+		}
 		// A failed load's partial replay is not the conversation.
 		b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
 			return entry.load == load
@@ -271,7 +287,16 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	// A new conversation has a new session ID, which no earlier entry names.
 	// A load that replayed nothing leaves the earlier entries as the only
 	// copy of its conversation.
-	if load.newSession || !load.sawTranscript || load.sessionID == "" {
+	if load.newSession {
+		if !load.lossy {
+			b.noteWholeTranscriptLocked(acpSessionID(response.Result))
+		}
+		return
+	}
+	if !load.sawTranscript || load.sessionID == "" {
+		if load.lossy {
+			b.noteTranscriptLossLocked(load.sessionID, nil)
+		}
 		return
 	}
 	// The load replayed the conversation of its session and descendants, so
@@ -282,9 +307,27 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 			b.sessionInTreeLocked(entry.sessionID, load.sessionID)
 	})
 	for index := range b.childAssociations {
-		if child := &b.childAssociations[index]; child.replayedIn == id {
+		child := &b.childAssociations[index]
+		switch {
+		case child.replayedIn == id:
 			child.announcedAt = child.replayedAt
+		case child.discoveredInLoad != id && b.sessionInTreeLocked(child.Update.Child, load.sessionID):
+			// The history does not say where this one started.
+			load.lossy = true
 		}
+	}
+	// So are the cursors it did not announce again: their messages may have
+	// other IDs now.
+	for index := range b.transcript.cursors {
+		if cursor := &b.transcript.cursors[index]; cursor.load != load &&
+			b.sessionInTreeLocked(cursor.sessionID, load.sessionID) {
+			cursor.stale = true
+		}
+	}
+	if load.lossy {
+		b.noteTranscriptLossLocked(load.sessionID, nil)
+	} else {
+		b.noteWholeTranscriptLocked(load.sessionID)
 	}
 }
 
@@ -334,23 +377,15 @@ func (b *acpBridge) appendTranscriptLocked(kind, sessionID string, sequence uint
 		// The prompt it echoes is already in the transcript.
 		return
 	}
-	if len(data)+acpReplayEventOverheadBytes > acpTranscriptEntryMaxBytes {
-		return
-	}
 	var replaying *acpTranscriptLoad
 	if inLoad {
-		// Notifications do not say which load they answer. When loads of one
-		// session overlap, the newest owns the replay: if it fails, an older
-		// one that saw nothing keeps the earlier history rather than both
-		// copies going.
-		for _, load := range b.transcript.loads {
-			if load.newSession || !b.sessionInTreeLocked(sessionID, load.sessionID) {
-				continue
-			}
-			if replaying == nil || load.order > replaying.order {
-				replaying = load
-			}
-		}
+		replaying = b.replayingLoadLocked(sessionID)
+	}
+	if len(data)+acpReplayEventOverheadBytes > acpTranscriptEntryMaxBytes {
+		b.noteTranscriptLossLocked(sessionID, replaying)
+		return
+	}
+	if inLoad {
 		// Session state and plans describe the session now, not its history,
 		// so a load that sends only them replayed nothing.
 		if replaying != nil && acpConversationKind(kind) {
@@ -607,11 +642,23 @@ func (b *acpBridge) trimTranscriptLocked() {
 		return
 	}
 	newest := len(b.transcript.entries) - 1
+	// Recorded once the entries are settled, since a loss looks at the rest
+	// of the state.
+	var lost []*acpTranscriptEntry
+	defer func() {
+		for _, entry := range lost {
+			b.noteTranscriptLossLocked(entry.sessionID, b.stagedLoadLocked(entry))
+		}
+	}()
 	evict := func(staged bool) {
 		b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
 			inFlight := entry.load != nil && b.transcript.loads[entry.load.id] == entry.load
-			return b.transcript.bytes > budget && index < newest &&
-				!acpSessionStateKind(entry.kind) && inFlight == staged
+			if b.transcript.bytes <= budget || index >= newest ||
+				acpSessionStateKind(entry.kind) || inFlight != staged {
+				return false
+			}
+			lost = append(lost, entry)
+			return true
 		})
 	}
 	if loading {
@@ -621,8 +668,12 @@ func (b *acpBridge) trimTranscriptLocked() {
 	evict(false)
 	if b.transcript.bytes > budget {
 		newest = len(b.transcript.entries) - 1
-		b.removeTranscriptEntriesLocked(func(index int, _ *acpTranscriptEntry) bool {
-			return b.transcript.bytes > budget && index < newest
+		b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
+			if b.transcript.bytes <= budget || index >= newest {
+				return false
+			}
+			lost = append(lost, entry)
+			return true
 		})
 	}
 }
@@ -694,6 +745,7 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			concurrentV2Steer: concurrentV2Steer,
 		}
 	}
+	b.markLoadsAmbiguousLocked(prompt.SessionID)
 	b.expectPromptEchoLocked(prompt.SessionID, id, method == "_session/steering" || concurrentSteer, prompt.Prompt)
 	sessionID := b.transcript.internSession(prompt.SessionID)
 	remaining := acpPromptTranscriptMaxBytes
@@ -711,6 +763,7 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 			},
 		})
 		if err != nil || len(data) > remaining {
+			b.noteTranscriptLossLocked(prompt.SessionID, nil)
 			continue
 		}
 		remaining -= len(data)
@@ -885,20 +938,77 @@ func (b *acpBridge) forgetTranscriptRequestLocked(id string) {
 // appendTranscriptTailLocked appends the transcript as pending frames: the
 // conversation since each session's last history replay, its current session
 // state, and the prompts the bridge forwarded, in the order they happened.
+// Each subagent is announced where it started, since a view places it where it
+// first hears of it, and the cursors that name messages come last.
 //
 // What a load still in flight has replayed is left out: until the load
 // succeeds the earlier history is the conversation, and a view sent both
 // could not take back the partial copy if the load failed.
 func (b *acpBridge) appendTranscriptTailLocked(frames []acpWireMessage) []acpWireMessage {
-	for _, entry := range b.transcript.entries {
-		if b.stagedLoadLocked(entry) != nil {
-			continue
-		}
+	add := func(data json.RawMessage) {
 		frames = append(frames, acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
 			Type:     "pending",
 			BridgeID: b.id,
-			Data:     entry.encoded(),
+			Data:     data,
+		})
+	}
+	now := b.clock()
+	announced := make(map[string]bool, len(b.childAssociations))
+	var announce func(child acpChildAssociation)
+	announce = func(child acpChildAssociation) {
+		if announced[child.Update.Child] {
+			return
+		}
+		announced[child.Update.Child] = true
+		if index, ok := b.childIndex[child.Parent]; ok {
+			announce(b.childAssociations[index])
+		}
+		add(acpChildAnnouncement(b.primedChildLocked(child, now)))
+	}
+	children := slices.Clone(b.childAssociations)
+	slices.SortStableFunc(children, func(x, y acpChildAssociation) int {
+		return cmp.Compare(x.announcedAt, y.announcedAt)
+	})
+	for _, entry := range b.transcript.entries {
+		if b.stagedLoadLocked(entry) != nil {
+			continue
+		}
+		for len(children) > 0 && children[0].announcedAt <= entry.serial {
+			announce(children[0])
+			children = children[1:]
+		}
+		add(entry.encoded())
+	}
+	for _, child := range children {
+		announce(child)
+	}
+	for _, cursor := range b.transcript.cursors {
+		if cursor.stale || b.childSessionLocked(cursor.sessionID) {
+			continue
+		}
+		if data, ok := acpTranscriptCursorFrame(cursor); ok {
+			add(data)
+		}
+	}
+	return frames
+}
+
+// appendLiveChildrenLocked appends what each subagent does now. The tail
+// says where it started, but a client takes what it replays for history, which
+// neither shows a subagent at work nor lets one be cancelled.
+func (b *acpBridge) appendLiveChildrenLocked(frames []acpWireMessage) []acpWireMessage {
+	now := b.clock()
+	for _, child := range b.childAssociations {
+		if child.Update.State == nil && child.Update.Capabilities == nil {
+			continue
+		}
+		child.Update.Prompt = nil
+		frames = append(frames, acpWireMessage{
+			Version:  acpBridgeProtocolVersion,
+			Type:     "output",
+			BridgeID: b.id,
+			Data:     acpChildAnnouncement(b.primedChildLocked(child, now)),
 		})
 	}
 	return frames
