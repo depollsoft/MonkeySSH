@@ -25,17 +25,30 @@ void registerBrowserCleartextPlatformConfigurationTests() {
       );
     });
 
-    test('ios exempts only web content from App Transport Security', () {
-      final infoPlist = File('ios/Runner/Info.plist').readAsStringSync();
+    for (final platform in ['ios', 'macos']) {
+      test(
+        '$platform exempts only web content from App Transport Security',
+        () {
+          final infoPlist = File('$platform/Runner/Info.plist')
+              .readAsStringSync();
 
-      expect(
-        infoPlist,
-        matches(
-          RegExp(r'<key>NSAllowsArbitraryLoadsInWebContent</key>\s*<true/>'),
-        ),
+          // Local networking alone leaves out the `.localhost` names of port
+          // forwards, whose pages then stay blank.
+          expect(
+            infoPlist,
+            matches(
+              RegExp(
+                r'<key>NSAllowsArbitraryLoadsInWebContent</key>\s*<true/>',
+              ),
+            ),
+          );
+          // The app-wide switch would also drop ATS for native networking.
+          expect(
+            infoPlist,
+            isNot(contains('<key>NSAllowsArbitraryLoads</key>')),
+          );
+        },
       );
-      // The app-wide switch would also drop ATS for native networking.
-      expect(infoPlist, isNot(contains('<key>NSAllowsArbitraryLoads</key>')));
-    });
+    }
   });
 }
