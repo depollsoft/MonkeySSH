@@ -15,6 +15,8 @@ import 'acp_tool_meta.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
 
+part 'acp_timeline_record.dart';
+
 /// Prefix of synthetic [AcpToolCallEntry.toolCallId]s created for
 /// `monkeyssh/mcp_ui/tool_event` notifications that have not yet correlated
 /// with an ACP `tool_call`.
@@ -115,7 +117,8 @@ enum AcpMessageRole {
 /// Timeline entries are an in-memory, presentation-independent normalization
 /// of streamed ACP updates. They deliberately expose raw content blocks and
 /// tool data so a later presentation layer can map them, but they are never
-/// persisted or written to diagnostics.
+/// written to diagnostics, and saved only in the encrypted copy that
+/// `AcpSavedChatStore` keeps on this device.
 @immutable
 sealed class AcpTimelineEntry {
   const AcpTimelineEntry();

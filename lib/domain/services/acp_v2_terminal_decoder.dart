@@ -61,6 +61,13 @@ final class AcpV2TerminalDecoder {
     _resetSink();
   }
 
+  /// Goes on from the [output] an earlier decoder had retained.
+  void restore(String output, {required bool truncated}) {
+    reset();
+    _appendDecoded(output);
+    _truncated = _truncated || truncated;
+  }
+
   /// Clears all retained output and resets UTF-8 decoder state.
   void reset() {
     _output = '';
