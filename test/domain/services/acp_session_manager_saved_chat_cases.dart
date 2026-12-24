@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/native.dart';
@@ -11,9 +12,11 @@ import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_saved_chat.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
@@ -57,6 +60,9 @@ class _Bridge {
 
   /// Whether the agent has the chat's session open.
   bool sessionOpen = true;
+
+  /// Whether the agent refuses to open it.
+  bool refuses = false;
 
   MonkeyMuxAcpBridgeMetadata get metadata => MonkeyMuxAcpBridgeMetadata(
     id: id,
@@ -116,6 +122,9 @@ class _Attachment {
       switch (method) {
         case 'initialize':
           return !await _attaching;
+        case 'session/resume' when bridge.refuses:
+          wire.replyError(id, -32000, 'No');
+          return true;
         case 'session/prompt':
           prompts.add(id);
           bridge
@@ -235,6 +244,7 @@ class _Connector extends FakeAcpBridgeConnector {
       deliveredWholeConversation: (_) =>
           attachment.resumedFrom == 0 && bridge.retainedFrom == 1,
       agentHasOpen: (_) => bridge.sessionOpen,
+      waitForReplay: () => attachment._attaching,
       sharesAttach: () => shares,
       isTransportConnected: () => identical(bridge.attached, attachment),
       onClose: () async {
@@ -247,6 +257,22 @@ class _Connector extends FakeAcpBridgeConnector {
   }
 }
 
+/// A store that can be held up once it has read a chat.
+class _Store extends AcpSavedChatStore {
+  _Store(super._secrets, {super.baseDirectory});
+
+  Completer<void>? reading;
+  Completer<void>? release;
+
+  @override
+  Stream<AcpReopenedChat> readHost(int hostId) =>
+      super.readHost(hostId).asyncMap((chat) async {
+        reading?.complete();
+        await release?.future;
+        return chat;
+      });
+}
+
 /// Registers tests of chats that continue from their saved copy.
 void registerDomainServicesAcpSessionManagerSavedChatTests() {
   group('acp_session_manager_saved_chat', () {
@@ -256,7 +282,7 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
     late Map<String, _Bridge> bridges;
     late _Bridge bridge;
     late _Connector host;
-    late AcpSavedChatStore store;
+    late _Store store;
     late AcpSessionManager manager;
     late bool pro;
     final key = AcpSessionKey.of(
@@ -266,14 +292,18 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       acpSessionId: 'session-1',
     );
 
-    AcpSessionManager startApp({Duration delay = const Duration(minutes: 1)}) {
+    AcpSessionManager startApp({
+      Duration delay = const Duration(minutes: 1),
+      int memory = AcpSessionManager.defaultMaxDetachedTimelineBytes,
+    }) {
       host = _Connector(bridges);
-      store = AcpSavedChatStore(secrets, baseDirectory: () async => directory);
+      store = _Store(secrets, baseDirectory: () async => directory);
       return manager = AcpSessionManager(
         connector: host,
         recentSessions: AcpRecentSessionsService(SettingsService(database)),
         savedChats: store,
         savedChatDelay: delay,
+        maxDetachedTimelineBytes: memory,
         isProUnlocked: () => pro,
         diagnostics: const NoopDiagnosticsLogger(),
         detachedTurnPollInterval: const Duration(milliseconds: 10),
@@ -459,6 +489,53 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       for (final shown in seen) {
         expect(shown, anyOf(equals(['agent: Hello there']), equals(whole)));
       }
+    });
+
+    test('goes on after a gap while a turn runs', () async {
+      await saved();
+      await manager.loadSavedChats(1);
+      showSaved();
+      bridge
+        ..says('Lost', id: 'two')
+        ..says('Kept', id: 'three')
+        ..retainedFrom = 5
+        ..turnsInFlight = 1;
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      expect(host.attachments.single.resumedFrom, 3);
+      expect(state().promptStatus, AcpPromptStatus.streaming);
+      expect(conversation(), ['agent: Hello there', 'agent: Kept']);
+
+      // The agent sends what is missing once it has finished.
+      bridge.turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await pumpAcpEventLoop();
+      expect(host.attachments.single.wire.methods, contains('session/load'));
+      expect(state().promptStatus, AcpPromptStatus.idle);
+      expect(conversation(), [
+        'agent: Hello there',
+        'agent: Lost',
+        'agent: Kept',
+      ]);
+    });
+
+    test('opens afresh when only a second try finds the gap', () async {
+      await saved();
+      bridge
+        ..sessionOpen = false
+        ..refuses = true;
+      expect(await open(), isA<AcpSessionLaunchFailed>());
+      bridge
+        ..sessionOpen = true
+        ..says('Lost', id: 'two')
+        ..says('Kept', id: 'three')
+        ..retainedFrom = 5;
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      expect([for (final a in host.attachments) a.resumedFrom], [3, 3, 0]);
+      expect(conversation(), [
+        'agent: Hello there',
+        'agent: Lost',
+        'agent: Kept',
+      ]);
     });
 
     test('ignores the copy of a bridge that restarted', () async {
@@ -721,6 +798,85 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       );
       expect(await store.read(key), isNull);
       expect(showSaved(), isNull);
+    });
+
+    test('a chat deleted while its copy is read is not shown', () async {
+      await saved();
+      store
+        ..reading = Completer()
+        ..release = Completer();
+      final loading = manager.loadSavedChats(1);
+      await store.reading!.future;
+      await manager.deleteSession(key);
+      store.release!.complete();
+      await loading;
+      expect(showSaved(), isNull);
+    });
+
+    test('saved chats of all hosts share one memory budget', () async {
+      // Each takes about 2,000 bytes, most of them in a terminal whose tool
+      // call is no longer kept.
+      Future<void> save(int hostId, String bridgeId) async {
+        final timeline = AcpTimelineBuilder()
+          ..apply(
+            AcpTerminalUpdate.fromJson({
+              'terminalId': 'terminal',
+              'output': {'data': base64Encode(utf8.encode('x' * 2000))},
+            }),
+          )
+          ..apply(
+            const AcpContentChunkUpdate(
+              kind: 'agent_message_chunk',
+              content: AcpTextContent('Hello'),
+            ),
+          );
+        final now = DateTime(2026, 12, 24);
+        await store.save(
+          AcpSavedChat(
+            state: AcpSessionState(
+              key: AcpSessionKey.of(
+                hostId: hostId,
+                providerId: _provider,
+                bridgeId: bridgeId,
+                acpSessionId: 'session-1',
+              ),
+              providerLabel: 'Claude Code',
+              cwd: '/repo',
+              status: AcpConnectionStatus.detached,
+              createdAt: now,
+              lastActivityAt: now,
+            ),
+            sequence: 1,
+            bridgeStartedAt: now,
+          ),
+          timeline.record()!,
+        );
+      }
+
+      int shown(int hostId, List<String> bridgeIds) => bridgeIds
+          .where(
+            (bridgeId) =>
+                manager.showSavedChat(
+                  hostId: hostId,
+                  providerId: _provider,
+                  bridgeId: bridgeId,
+                  matches: (_) => true,
+                ) !=
+                null,
+          )
+          .length;
+
+      await manager.dispose();
+      startApp(memory: 7000);
+      for (final hostId in [1, 2]) {
+        await save(hostId, 'a');
+        await save(hostId, 'b');
+      }
+      await manager.loadSavedChats(1);
+      expect(shown(1, ['a']), 1);
+      // One of the first host's is on screen and the other is not yet.
+      await manager.loadSavedChats(2);
+      expect(shown(1, ['b']) + shown(2, ['a', 'b']), 2);
     });
 
     test('a chat deleted before it is open leaves no copy', () async {

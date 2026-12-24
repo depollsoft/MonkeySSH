@@ -1701,6 +1701,22 @@ int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
   AcpToolCallEntry() => _approximateToolCallBytes(entry),
 };
 
+/// Approximates the retained byte footprint of [timeline]: its entries, its
+/// queued prompts and the output of its terminals.
+int approximateTimelineBytes(AcpTimeline timeline) {
+  var total = 0;
+  for (final entry in timeline.entries) {
+    total += approximateTimelineEntryBytes(entry);
+  }
+  for (final queued in timeline.queuedPrompts) {
+    total += approximateTimelineEntryBytes(queued);
+  }
+  for (final terminal in timeline.terminals.values) {
+    total += terminal.output.length + (terminal.command?.length ?? 0);
+  }
+  return total;
+}
+
 const _assistantOnlyAnnotations = AcpAnnotations(audience: ['assistant']);
 
 AcpAnnotations? _preservedRestrictedAnnotations(AcpAnnotations? annotations) {

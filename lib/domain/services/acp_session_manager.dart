@@ -1181,16 +1181,19 @@ class AcpSessionManager {
       return;
     }
     try {
-      var bytes = 0;
+      var epoch = _savedChatEpoch;
       await for (final reopened in store.readHost(hostId)) {
         if (_disposed || _appLocked) break;
+        if (epoch != _savedChatEpoch) {
+          // This may be the one that was deleted while it was being read.
+          epoch = _savedChatEpoch;
+          continue;
+        }
         final keyValue = reopened.chat.key.value;
         if (_controllers.containsKey(keyValue)) continue;
-        for (final entry in reopened.timeline.snapshot().entries) {
-          bytes += approximateTimelineEntryBytes(entry);
-        }
-        if (bytes > _maxDetachedTimelineBytes) break;
         _readAheadChats[keyValue] = reopened;
+        if (_enforceGlobalTimelineMemoryBudget()) _emit();
+        if (!_readAheadChats.containsKey(keyValue)) break;
       }
     } finally {
       _readingAheadHosts.remove(hostId);
@@ -1229,9 +1232,16 @@ class AcpSessionManager {
     return _trackSavedChat(reopened).publishedState;
   }
 
-  Future<AcpReopenedChat?> _readSavedChat(AcpSessionKey key) async =>
-      _readAheadChats[key.value] ??
-      (_appLocked ? null : await _savedChats?.read(key));
+  /// Reads the copy of [key], with the [_savedChatEpoch] it is good for.
+  Future<(AcpReopenedChat?, int)> _readSavedChat(AcpSessionKey key) async {
+    while (true) {
+      final epoch = _savedChatEpoch;
+      final saved =
+          _readAheadChats[key.value] ??
+          (_appLocked ? null : await _savedChats?.read(key));
+      if (epoch == _savedChatEpoch) return (saved, epoch);
+    }
+  }
 
   _SessionController _trackSavedChat(AcpReopenedChat reopened) {
     final key = reopened.chat.key;
@@ -1253,10 +1263,15 @@ class AcpSessionManager {
     return controller;
   }
 
+  /// Raised when a saved chat that is being read may no longer be shown: one
+  /// was deleted, or the app was locked.
+  var _savedChatEpoch = 0;
+
   /// Deletes what this device saved of the conversation in [key].
   void _forgetSavedChat(AcpSessionKey key) {
     final store = _savedChats;
     if (store == null || key.acpSessionId.isEmpty) return;
+    _savedChatEpoch++;
     _readAheadChats.removeWhere(
       (_, reopened) =>
           reopened.chat.key.hostId == key.hostId &&
@@ -1377,7 +1392,7 @@ class AcpSessionManager {
     // Whoever takes the input over opens the chat afresh.
     final savedRead = snapshot == null && !takeOver
         ? _readSavedChat(key)
-        : Future<AcpReopenedChat?>.value();
+        : null;
 
     // Resolving and looking up the bridge change nothing here, so they
     // happen outside the queue.
@@ -1514,7 +1529,10 @@ class AcpSessionManager {
     } on Object catch (error) {
       return AcpSessionLaunchFailed(key, _mapBridgeError(error));
     }
-    final saved = await savedRead;
+    final read = await savedRead ?? (null, _savedChatEpoch);
+    final (saved, savedEpoch) = read.$2 == _savedChatEpoch
+        ? read
+        : await _readSavedChat(key);
 
     return _runOnBridges([key.bridge], () async {
       if (cancelled()) {
@@ -1646,10 +1664,11 @@ class AcpSessionManager {
       }
 
       final liveBridge = remoteBridge!;
-      // The app may have been locked since the copy was read.
       final existing =
           tracked ??
-          (saved != null && !_appLocked && saved.chat.continuesOn(liveBridge)
+          (saved != null &&
+                  savedEpoch == _savedChatEpoch &&
+                  saved.chat.continuesOn(liveBridge)
               ? _trackSavedChat(saved)
               : null);
       var resolved = resolvedLaunch;
@@ -1972,6 +1991,7 @@ class AcpSessionManager {
   void setAppLocked({required bool locked}) {
     _appLocked = locked;
     if (!locked) return;
+    _savedChatEpoch++;
     _readAheadChats.clear();
     for (final attach in _backgroundAttaches) {
       attach.hurry();
@@ -3473,6 +3493,7 @@ class AcpSessionManager {
           .toList(growable: false);
       await _stopAll(keys, stopRemoteBridges: false);
       // Also of chats that were not opened here since the app started.
+      _savedChatEpoch++;
       _readAheadChats.removeWhere(
         (_, reopened) => reopened.chat.key.bridge == bridge,
       );
@@ -6095,6 +6116,10 @@ class AcpSessionManager {
         selectedKeyValue: _selectedKeyValue,
         exemptKeyValue: exemptKeyValue,
       )) {
+        // A saved chat takes room before it is attached too.
+        if (controller._savedChat != null && !controller.state.attached) {
+          detachedBytes += controller.estimatedTimelineBytes;
+        }
         continue;
       }
       final bytes = controller.estimatedTimelineBytes;
@@ -6102,6 +6127,17 @@ class AcpSessionManager {
       if (controller.state.timeline.entries.isNotEmpty) {
         candidates.add(controller);
       }
+    }
+    // What no window has asked for yet goes first, the last read before the
+    // others.
+    var readAheadBytes = 0;
+    for (final reopened in _readAheadChats.values) {
+      readAheadBytes += reopened.bytes;
+    }
+    while (_readAheadChats.isNotEmpty &&
+        detachedBytes + readAheadBytes > _maxDetachedTimelineBytes) {
+      final last = _readAheadChats.remove(_readAheadChats.keys.last)!;
+      readAheadBytes -= last.bytes;
     }
     if (detachedBytes <= _maxDetachedTimelineBytes || candidates.isEmpty) {
       return false;
@@ -8223,6 +8259,9 @@ class _SessionController {
   /// after [_savedChat].
   var _copyOutdated = false;
 
+  /// Whether the reattach in progress joins a turn that already runs.
+  var _joiningTurn = false;
+
   /// Whether this chat is a saved copy that [bridge] cannot bring up to date.
   bool isOutdatedCopyFor(MonkeyMuxAcpBridgeMetadata bridge) {
     final saved = _savedChat;
@@ -8356,17 +8395,7 @@ class _SessionController {
   }
 
   /// Approximate in-memory size of this controller's retained timeline.
-  int get estimatedTimelineBytes {
-    var total = 0;
-    final timeline = _state.timeline;
-    for (final entry in timeline.entries) {
-      total += approximateTimelineEntryBytes(entry);
-    }
-    for (final queued in timeline.queuedPrompts) {
-      total += approximateTimelineEntryBytes(queued);
-    }
-    return total;
-  }
+  int get estimatedTimelineBytes => approximateTimelineBytes(_state.timeline);
 
   bool _isDetachedForMemoryBudget({
     required String? selectedKeyValue,
@@ -17379,6 +17408,16 @@ class _SessionController {
       ),
     );
     _reseedActiveModelFromRemote = true;
+    final requireLoad =
+        background?.userInitiated == true &&
+        !remoteBridge.reportsSession(sessionId);
+    var detachedTurnRunning =
+        (wasDetached || background?.userInitiated == true) &&
+        !requireLoad &&
+        (background?.userInitiated == true
+            ? remoteBridge.hasTurnInFlightFor(sessionId)
+            : remoteBridge.inFlightTurnCount > 0);
+    _joiningTurn = detachedTurnRunning;
     try {
       _subscribeTransport();
       _subscribeSessionNotifications();
@@ -17390,20 +17429,11 @@ class _SessionController {
       _syncPermissionPolicies();
       _syncAllowedRoots();
       _subscribeCapabilityRequests();
-      final requireLoad =
-          background?.userInitiated == true &&
-          !remoteBridge.reportsSession(sessionId);
       if (requireLoad &&
           !init.agentCapabilities.loadSession &&
           !init.agentCapabilities.session.resume) {
         throw const AcpUnsupportedCapabilityException('session/load');
       }
-      var detachedTurnRunning =
-          (wasDetached || background?.userInitiated == true) &&
-          !requireLoad &&
-          (background?.userInitiated == true
-              ? remoteBridge.hasTurnInFlightFor(sessionId)
-              : remoteBridge.inFlightTurnCount > 0);
       _historyRestoreUnavailable = false;
       _startedEmptyWithoutHistory = false;
       _loadedHistoryCleanly = false;
@@ -17434,6 +17464,8 @@ class _SessionController {
           _finishHistoryReplayPublication();
         }
       }
+      // It can also turn out while the setup waits for the replay.
+      if (_copyOutdated) throw const _OutdatedCopyException();
       _savedChat = null;
       _setupStatus = null;
       if (cancelled?.call() == true ||
@@ -17984,8 +18016,12 @@ class _SessionController {
   }
 
   void _onTransportError(MonkeyMuxAcpBridgeException error) {
+    // While a turn runs the agent cannot send the conversation again, and
+    // opened afresh the chat could show only the end of it. The copy goes on
+    // after a gap then, like any other chat, until the turn has ended.
     if (_savedChat != null &&
-        (error.kind == MonkeyMuxAcpBridgeErrorKind.replayOverflow ||
+        ((error.kind == MonkeyMuxAcpBridgeErrorKind.replayOverflow &&
+                !_joiningTurn) ||
             error.kind == MonkeyMuxAcpBridgeErrorKind.sequenceGap)) {
       // What the bridge sends now does not follow on from the copy, which
       // stays as it is until the chat is opened afresh.

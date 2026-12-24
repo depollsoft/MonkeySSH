@@ -130,9 +130,13 @@ final class AcpSavedChat {
             .cast<String>(),
         localUserMessageIds: _strings(json['localIds']),
       );
+      final timeline = acpTimelineBuilderFromRecord(
+        json['timeline']! as AcpJsonMap,
+      );
       return (
         chat: chat,
-        timeline: acpTimelineBuilderFromRecord(json['timeline']! as AcpJsonMap),
+        timeline: timeline,
+        bytes: approximateTimelineBytes(timeline.snapshot()),
       );
       // A damaged file must read as one, whatever is wrong with it.
       // ignore: avoid_catching_errors
@@ -145,8 +149,13 @@ final class AcpSavedChat {
       (json as AcpJsonMap? ?? const <String, Object?>{}).cast<String, String>();
 }
 
-/// A saved chat and its conversation, ready to go on from.
-typedef AcpReopenedChat = ({AcpSavedChat chat, AcpTimelineBuilder timeline});
+/// A saved chat and its conversation, ready to go on from, with about how much
+/// memory the conversation takes.
+typedef AcpReopenedChat = ({
+  AcpSavedChat chat,
+  AcpTimelineBuilder timeline,
+  int bytes,
+});
 
 /// The parts of a chat's state worth showing before it is attached. What the
 /// agent does, asks for or offers right now comes with the attach.
