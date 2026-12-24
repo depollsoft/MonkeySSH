@@ -1,0 +1,626 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:async';
+import 'dart:io';
+
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_peer.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_saved_chat_store.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+
+import '../../helpers/acp_test_fakes.dart';
+
+const _provider = AcpBuiltinProviderIds.claudeAgent;
+
+/// One numbered output of a bridge. A prompt has an [author], the app run
+/// that sent it, and is told to every other.
+typedef _Output = ({
+  String method,
+  Map<String, Object?> params,
+  Object? author,
+});
+
+/// A bridge that outlives the app, as MonkeyMux has them: it numbers its
+/// output and sends whoever attaches what they do not have yet.
+class _Bridge {
+  _Bridge(this.id);
+
+  final String id;
+  final output = <_Output>[];
+  DateTime startedAt = DateTime(2026, 12, 24, 8);
+
+  /// The first output still kept.
+  int retainedFrom = 1;
+
+  /// Another device that has the input to itself.
+  MonkeyMuxAcpLeaseHolder? holder;
+  int turnsInFlight = 0;
+  _Attachment? attached;
+
+  MonkeyMuxAcpBridgeMetadata get metadata => MonkeyMuxAcpBridgeMetadata(
+    id: id,
+    providerId: _provider,
+    provider: 'Claude Code',
+    commandHash: 'hash',
+    state: MonkeyMuxAcpProviderState.running,
+    clientCount: 0,
+    pendingRequestCount: 0,
+    inFlightTurnCount: turnsInFlight,
+    lastActivity: DateTime(2026, 12, 24, 9),
+    startedAt: startedAt,
+    nextSequence: output.length,
+    sessionId: 'session-1',
+    writer: holder,
+  );
+
+  void emit(String method, Map<String, Object?> params, {Object? author}) {
+    output.add((method: method, params: params, author: author));
+    attached?.deliver(output.length);
+  }
+
+  void update(Map<String, Object?> update, {String session = 'session-1'}) =>
+      emit('session/update', {'sessionId': session, 'update': update});
+
+  void says(String text, {String? id}) => update({
+    'sessionUpdate': 'agent_message_chunk',
+    'messageId': ?id,
+    'content': {'type': 'text', 'text': text},
+  });
+}
+
+class _Attachment {
+  _Attachment(this.bridge, this.run, this.resumedFrom)
+    : delivered = resumedFrom;
+
+  final _Bridge bridge;
+  final Object run;
+  final int resumedFrom;
+  int delivered;
+  final states = StreamController<MonkeyMuxAcpTransportState>.broadcast();
+  final errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast();
+  late final FakeAcpTransport wire = FakeAcpTransport(
+    agentCapabilities: const {
+      'loadSession': true,
+      'sessionCapabilities': {'resume': <String, Object?>{}},
+    },
+    onRequest: (wire, id, method, params) async {
+      switch (method) {
+        case 'initialize':
+          return !await _attaching;
+        case 'session/prompt':
+          prompts.add(id);
+          bridge
+            ..turnsInFlight = 1
+            ..emit(kAcpPeerPromptMethod, {
+              'sessionId': params['sessionId'],
+              'requestId': '$id',
+              'prompt': params['prompt'],
+            }, author: run);
+          return true;
+        case 'session/load':
+          // The agent's own copy of the conversation.
+          for (final output in bridge.output.where((o) => o.author == null)) {
+            wire.notify(output.method, output.params);
+          }
+          return false;
+      }
+      return false;
+    },
+  );
+  final prompts = <Object>[];
+
+  /// The bridge's greeting and replay, which come before any answer. Whether
+  /// the bridge took this device in.
+  late final Future<bool> _attaching = Future(_attach);
+
+  Future<bool> _attach() async {
+    if (bridge.holder case final holder?) {
+      states.add(
+        MonkeyMuxAcpTransportState(
+          status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+          bridgeId: bridge.id,
+          lastDeliveredSequence: delivered,
+          writer: MonkeyMuxAcpRemoteWriter(
+            label: holder.label,
+            lastActiveAt: holder.lastActiveAt,
+            leaseLost: false,
+          ),
+        ),
+      );
+      return false;
+    }
+    if (resumedFrom > 0 && bridge.retainedFrom > resumedFrom + 1) {
+      errors.add(
+        const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+          'gone',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+    }
+    bridge.attached = this;
+    for (
+      var sequence = delivered + 1;
+      sequence <= bridge.output.length;
+      sequence++
+    ) {
+      if (sequence >= bridge.retainedFrom) deliver(sequence);
+    }
+    wire.notify(kAcpBridgeSessionSetupMethod, const {
+      'sessionId': 'session-1',
+      'result': <String, Object?>{},
+    });
+    return true;
+  }
+
+  void deliver(int sequence) {
+    delivered = sequence;
+    final output = bridge.output[sequence - 1];
+    if (output.author != run) wire.notify(output.method, output.params);
+  }
+}
+
+/// The host, as one run of the app sees it.
+class _Connector extends FakeAcpBridgeConnector {
+  _Connector(this.bridges)
+    : super(metadataBuilder: (id) => bridges[id]!.metadata) {
+    availableBridges.addAll(bridges.keys);
+  }
+
+  final Map<String, _Bridge> bridges;
+  final attachments = <_Attachment>[];
+  bool shares = true;
+
+  @override
+  Future<void> stopBridge(
+    int hostId,
+    String bridgeId, {
+    bool waitForExit = false,
+    bool Function()? cancelled,
+  }) async {
+    await super.stopBridge(hostId, bridgeId);
+    bridges.remove(bridgeId);
+  }
+
+  @override
+  AcpBridgeSession connect({
+    required int hostId,
+    required String bridgeId,
+    required String providerId,
+    int lastAcknowledgedSequence = 0,
+    bool takeOver = false,
+  }) {
+    final bridge = bridges[bridgeId]!;
+    if (takeOver) bridge.holder = null;
+    final attachment = _Attachment(bridge, this, lastAcknowledgedSequence);
+    attachments.add(attachment);
+    unawaited(attachment._attaching);
+    final client = AcpClient(AcpJsonRpcConnection(transport: attachment.wire));
+    return AcpBridgeSession(
+      client: client,
+      readStatus: () async => bridge.metadata,
+      transportStates: attachment.states.stream,
+      transportErrors: attachment.errors.stream,
+      handshakeMetadata: () => bridge.metadata,
+      lastDeliveredSequence: () => attachment.delivered,
+      deliveredWholeConversation: (_) =>
+          attachment.resumedFrom == 0 && bridge.retainedFrom == 1,
+      sharesAttach: () => shares,
+      isTransportConnected: () => identical(bridge.attached, attachment),
+      onClose: () async {
+        if (identical(bridge.attached, attachment)) bridge.attached = null;
+        await client.close();
+        await attachment.states.close();
+        await attachment.errors.close();
+      },
+    );
+  }
+}
+
+/// Registers tests of chats that continue from their saved copy.
+void registerDomainServicesAcpSessionManagerSavedChatTests() {
+  group('acp_session_manager_saved_chat', () {
+    late AppDatabase database;
+    late Directory directory;
+    late SecretEncryptionService secrets;
+    late Map<String, _Bridge> bridges;
+    late _Bridge bridge;
+    late _Connector host;
+    late AcpSavedChatStore store;
+    late AcpSessionManager manager;
+    late bool pro;
+    final key = AcpSessionKey.of(
+      hostId: 1,
+      providerId: _provider,
+      bridgeId: 'bridge',
+      acpSessionId: 'session-1',
+    );
+
+    AcpSessionManager startApp({Duration delay = const Duration(minutes: 1)}) {
+      host = _Connector(bridges);
+      store = AcpSavedChatStore(secrets, baseDirectory: () async => directory);
+      return manager = AcpSessionManager(
+        connector: host,
+        recentSessions: AcpRecentSessionsService(SettingsService(database)),
+        savedChats: store,
+        savedChatDelay: delay,
+        isProUnlocked: () => pro,
+        diagnostics: const NoopDiagnosticsLogger(),
+        detachedTurnPollInterval: const Duration(milliseconds: 10),
+      );
+    }
+
+    setUp(() async {
+      database = AppDatabase.forTesting(NativeDatabase.memory());
+      directory = await Directory.systemTemp.createTemp('acp-saved-chat');
+      secrets = SecretEncryptionService.forTesting();
+      pro = true;
+      bridge = _Bridge('bridge');
+      bridges = {'bridge': bridge};
+      startApp();
+    });
+    tearDown(() async {
+      await manager.dispose();
+      // Whatever is still being written.
+      await store.read(key);
+      await database.close();
+      await directory.delete(recursive: true);
+    });
+
+    AcpSessionState state([AcpSessionKey? of]) =>
+        manager.state.byKeyValue((of ?? key).value)!;
+
+    List<String> conversation([AcpSessionKey? of]) => [
+      for (final entry in state(
+        of,
+      ).timeline.entries.whereType<AcpMessageEntry>())
+        '${entry.role.name}: ${entry.content.whereType<AcpTextContent>().map((block) => block.text).join()}',
+    ];
+
+    Future<AcpSessionLaunchResult> open({
+      bool takeOver = false,
+      bool autoApprove = false,
+      AcpSessionKey? of,
+    }) async {
+      final result = await manager.reconnectSession(
+        hostId: 1,
+        providerId: _provider,
+        bridgeId: (of ?? key).bridgeId,
+        acpSessionId: (of ?? key).acpSessionId,
+        cwd: '/repo',
+        takeOver: takeOver,
+        autoApprovePermissions: autoApprove,
+      );
+      await pumpAcpEventLoop();
+      return result;
+    }
+
+    AcpSessionState? showSaved() => manager.showSavedChat(
+      hostId: 1,
+      providerId: _provider,
+      bridgeId: 'bridge',
+      matches: (_) => true,
+    );
+
+    /// Leaves the chat saved as it is and starts the app again. A connection
+    /// lost with the app is never closed by it.
+    Future<void> restart() async {
+      await manager.detachSession(key);
+      await manager.dispose();
+      await store.read(key);
+      startApp();
+    }
+
+    /// A conversation this device has seen, in an app that was restarted.
+    Future<void> saved() async {
+      bridge
+        ..says('Hello', id: 'one')
+        ..update(const {'sessionUpdate': 'usage_update', 'used': 5, 'size': 10})
+        ..says(' there', id: 'one');
+      await open();
+      await restart();
+    }
+
+    test('goes on from the copy with only what is new', () async {
+      await saved();
+      bridge.says('More', id: 'two');
+
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+
+      final attachment = host.attachments.single;
+      expect(attachment.resumedFrom, 3);
+      // Neither the history nor the setup was asked for.
+      expect(attachment.wire.methods, ['initialize']);
+      expect(conversation(), ['agent: Hello there', 'agent: More']);
+      expect(state().status, AcpConnectionStatus.ready);
+      expect(state().usage?.used, 5);
+      expect(state().providerLabel, 'Claude Code');
+    });
+
+    test('shows the copy before the host is asked anything', () async {
+      await saved();
+      expect(showSaved(), isNull);
+      await manager.loadSavedChats(1);
+
+      final shown = showSaved()!;
+      expect(shown.key, key);
+      expect(shown.status, AcpConnectionStatus.detached);
+      expect(shown.detachReason, AcpDetachReason.connectionLost);
+      expect(conversation(), ['agent: Hello there']);
+      expect(host.attachments, isEmpty);
+
+      bridge.says('More', id: 'two');
+      await open(autoApprove: true);
+      expect(host.attachments.single.resumedFrom, 3);
+      expect(conversation(), ['agent: Hello there', 'agent: More']);
+      expect(state().permissionPolicy, AcpPermissionPolicy.yolo);
+      expect(showSaved(), isNull);
+    });
+
+    test('a message goes on where the copy ends', () async {
+      await saved();
+      bridge.says(', you', id: 'one');
+      await open();
+      expect(conversation(), ['agent: Hello there, you']);
+    });
+
+    test('shows the prompts of the run before that were not saved', () async {
+      await saved();
+      await open();
+      unawaited(
+        manager
+            .prompt(key, const [AcpTextContent('Do it')])
+            .then((_) {}, onError: (Object _) {}),
+      );
+      await pumpAcpEventLoop();
+      bridge.says('Doing', id: 'two');
+      await pumpAcpEventLoop();
+      expect(conversation().last, 'agent: Doing');
+      // The app is killed while the turn runs. A copy made now would miss
+      // how the turn ends, so the earlier one stands.
+      await restart();
+      bridge
+        ..says(' it', id: 'two')
+        ..turnsInFlight = 0;
+
+      await open();
+      expect(host.attachments.single.resumedFrom, 3);
+      expect(conversation(), [
+        'agent: Hello there',
+        'user: Do it',
+        'agent: Doing it',
+      ]);
+    });
+
+    test('joins a turn that is running', () async {
+      await saved();
+      bridge
+        ..turnsInFlight = 1
+        ..says('Working', id: 'two');
+      await open();
+      expect(host.attachments.single.wire.methods, ['initialize']);
+      expect(state().promptStatus, AcpPromptStatus.streaming);
+      expect(conversation(), ['agent: Hello there', 'agent: Working']);
+      bridge.turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(state().promptStatus, AcpPromptStatus.idle);
+    });
+
+    test('opens afresh when the bridge dropped output since', () async {
+      await saved();
+      await manager.loadSavedChats(1);
+      showSaved();
+      bridge
+        ..says('Lost', id: 'two')
+        ..says('Kept', id: 'three')
+        ..retainedFrom = 5;
+
+      final seen = <List<String>>[];
+      final listening = manager.states.listen((_) => seen.add(conversation()));
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      await listening.cancel();
+
+      expect([for (final a in host.attachments) a.resumedFrom], [3, 0]);
+      const whole = ['agent: Hello there', 'agent: Lost', 'agent: Kept'];
+      expect(conversation(), whole);
+      expect(state().status, AcpConnectionStatus.ready);
+      expect(state().warning, isNull);
+      // The copy stayed on screen until then, with nothing after a gap.
+      for (final shown in seen) {
+        expect(shown, anyOf(equals(['agent: Hello there']), equals(whole)));
+      }
+    });
+
+    test('ignores the copy of a bridge that restarted', () async {
+      await saved();
+      bridge
+        ..startedAt = DateTime(2026, 12, 25)
+        ..output.clear()
+        ..says('New', id: 'one')
+        ..says('er', id: 'one')
+        ..says(' one', id: 'one')
+        ..says('!', id: 'one');
+      await open();
+      expect(host.attachments.single.resumedFrom, 0);
+      expect(conversation(), ['agent: Newer one!']);
+    });
+
+    test('shows the copy read-only while another device has it', () async {
+      await saved();
+      bridge.holder = MonkeyMuxAcpLeaseHolder(
+        label: 'Phone',
+        lastActiveAt: DateTime(2026, 12, 24, 9),
+        stale: false,
+      );
+      await open();
+      expect(state().remoteWriter?.label, 'Phone');
+      expect(conversation(), ['agent: Hello there']);
+
+      bridge.says('More', id: 'two');
+      await open(takeOver: true);
+      expect(host.attachments.last.resumedFrom, 0);
+      expect(state().remoteWriter, isNull);
+      expect(conversation(), ['agent: Hello there', 'agent: More']);
+    });
+
+    test('goes on after its connection is lost', () async {
+      await saved();
+      await open();
+      host.attachments.single.states.add(
+        const MonkeyMuxAcpTransportState(
+          status: MonkeyMuxAcpTransportStatus.failed,
+          bridgeId: 'bridge',
+          lastDeliveredSequence: 3,
+        ),
+      );
+      await pumpAcpEventLoop();
+      bridge.says('More', id: 'two');
+      await open();
+      expect(host.attachments.last.resumedFrom, 3);
+      expect(conversation(), ['agent: Hello there', 'agent: More']);
+    });
+
+    test('saves an idle chat, and again when there is more', () async {
+      await manager.dispose();
+      startApp(delay: const Duration(milliseconds: 30));
+      bridge.says('Hello', id: 'one');
+      await open();
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect((await store.read(key))!.chat.sequence, 1);
+
+      // Not again within the minute, but at the latest when it detaches.
+      bridge.says(' there', id: 'one');
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect((await store.read(key))!.chat.sequence, 1);
+      await manager.detachSession(key);
+      expect((await store.read(key))!.chat.sequence, 2);
+    });
+
+    test('does not save what a restart would lose', () async {
+      bridge.says('Hello', id: 'one');
+      await open();
+      final wire = host.attachments.single.wire
+        ..requestPermission('session-1', id: 'ask');
+      await pumpAcpEventLoop();
+      if (state().pendingPermissions.isNotEmpty) {
+        await manager.detachSession(key);
+        expect(await store.read(key), isNull);
+      } else {
+        // Without a capability binding the request is declined at once.
+        expect(wire.responses, contains('ask'));
+      }
+    });
+
+    test('does not save a chat of a bridge that is not shared', () async {
+      host.shares = false;
+      bridge.says('Hello', id: 'one');
+      await open();
+      await manager.detachSession(key);
+      expect(await store.read(key), isNull);
+    });
+
+    test('reads and shows nothing while the app is locked', () async {
+      await saved();
+      await manager.loadSavedChats(1);
+      manager.setAppLocked(locked: true);
+      expect(showSaved(), isNull);
+      await manager.loadSavedChats(1);
+      manager.setAppLocked(locked: false);
+      expect(showSaved(), isNull);
+      await manager.loadSavedChats(1);
+      expect(showSaved(), isNotNull);
+    });
+
+    test('a saved chat takes no more room than a live one', () async {
+      await saved();
+      pro = false;
+      for (var index = 0; index < 8; index++) {
+        final other = _Bridge('other-$index');
+        bridges[other.id] = other;
+        host.availableBridges.add(other.id);
+        final result = await open(
+          of: AcpSessionKey.of(
+            hostId: 1,
+            providerId: _provider,
+            bridgeId: other.id,
+            acpSessionId: 'session-1',
+          ),
+        );
+        if (result is AcpSessionLaunchBlocked) break;
+      }
+      final before = manager.state.sessions.length;
+      await manager.loadSavedChats(1);
+      expect(showSaved(), isNull);
+      expect(await open(), isA<AcpSessionLaunchBlocked>());
+      expect(manager.state.sessions, hasLength(before));
+    });
+
+    test('a stopped or deleted chat leaves no copy', () async {
+      await saved();
+      await open();
+      await manager.stopSession(key);
+      expect(await store.read(key), isNull);
+
+      bridges['bridge'] = bridge;
+      host.availableBridges.add('bridge');
+      await open();
+      await restart();
+      expect(await store.read(key), isNotNull);
+      await open();
+      await manager.deleteSession(key);
+      expect(await store.read(key), isNull);
+    });
+
+    test('a chat deleted before it is open leaves no copy', () async {
+      await saved();
+      await manager.deleteSession(key);
+      expect(await store.read(key), isNull);
+    });
+
+    test('brings back what the agent runs for the chat', () async {
+      bridge
+        ..says('Hello', id: 'one')
+        ..update(const {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'child',
+          'title': 'Reader',
+          'state': {'state': 'idle'},
+        })
+        ..update(const {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'child-1',
+          'content': {'type': 'text', 'text': 'Reading'},
+        }, session: 'child');
+      await open();
+      final before = state().timeline;
+      await restart();
+      await open();
+      expect(state().timeline.childLabels, before.childLabels);
+      expect(state().timeline.entries.length, before.entries.length);
+      // The subagent's updates still belong to this chat.
+      bridge.update(const {
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': 'child-2',
+        'content': {'type': 'text', 'text': 'Done'},
+      }, session: 'child');
+      await pumpAcpEventLoop();
+      expect(state().timeline.entries.length, before.entries.length + 1);
+    });
+  });
+}

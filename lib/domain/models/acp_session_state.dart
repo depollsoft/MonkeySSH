@@ -188,8 +188,7 @@ final class AcpSessionError {
 /// A permission request awaiting a user decision.
 ///
 /// Holds only the identifiers and choices needed to render and answer the
-/// request. The tool-call content it references stays in the in-memory
-/// timeline and is never persisted.
+/// request. The tool-call content it references stays in the timeline.
 @immutable
 final class AcpPendingPermission {
   /// Creates a pending permission reference.
@@ -393,7 +392,8 @@ final class AcpLiveTool {
 ///
 /// Everything here is either an identifier, a capability/config descriptor, a
 /// coarse status, or in-memory streaming state. Transcript content lives only
-/// inside [timeline], which is never persisted or logged.
+/// inside [timeline], which is never logged, and saved only in the encrypted
+/// copy that `AcpSavedChatStore` keeps on this device.
 @immutable
 final class AcpSessionState {
   /// Creates a session state snapshot.
