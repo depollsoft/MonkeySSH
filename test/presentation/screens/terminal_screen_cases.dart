@@ -763,6 +763,9 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
       supportsWindowPromoteDemoteValue;
 
   @override
+  bool relaysAcpStreams(SshSession session) => false;
+
+  @override
   Future<MonkeyMuxServerStatus?> runningServerStatus(
     SshSession session,
     MonkeyMuxInstallation installation,

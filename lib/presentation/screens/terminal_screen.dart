@@ -10735,6 +10735,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       canPreload: _canPreloadNativeAcpWindows,
       autoApprovePermissions: () => _startClisInYoloMode,
       foregroundOpen: () => _openingNativeAcpWindow,
+      foregroundBridgeId: () => _openingNativeAcpBridgeId,
+      concurrentAttaches: (connectionId) {
+        final session = _activeSession();
+        return session != null &&
+                session.connectionId == connectionId &&
+                _monkeyMuxService.relaysAcpStreams(session)
+            ? nativeAcpConcurrentAttaches
+            : 1;
+      },
     )).update(
       hostId: session.hostId,
       connectionId: session.connectionId,
