@@ -315,6 +315,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.chatActions,
     this.hostsActivityInBottomBar = false,
     this.suppressStatusBanner = false,
+    this.reattaching = false,
     super.key,
   });
 
@@ -412,6 +413,10 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// Whether the enclosing terminal shell is already showing a connection
   /// issue overlay and this chat should hide its own duplicate status banner.
   final bool suppressStatusBanner;
+
+  /// Whether the enclosing terminal shell is about to reattach this chat, so
+  /// a detached one has nothing to ask of the user.
+  final bool reattaching;
 
   @override
   ConsumerState<AgentChatScreen> createState() => _AgentChatScreenState();
@@ -4348,7 +4353,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     AcpSessionState session, {
     required double gutter,
   }) {
-    final status = session.status;
+    final status =
+        widget.reattaching && session.status == AcpConnectionStatus.detached
+        ? AcpConnectionStatus.reconnecting
+        : session.status;
     final transitioning =
         status == AcpConnectionStatus.idle ||
         status == AcpConnectionStatus.connecting ||
