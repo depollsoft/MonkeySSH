@@ -12297,10 +12297,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ),
       );
     }
+    // The host did not say whether the window still runs.
+    var lookupFailed = false;
     unawaited(() async {
       try {
         await _performOpenServerOwnedNativeAcpWindow(
           sshSession,
+          onLookupFailed: () => lookupFailed = true,
           windowIndex: windowIndex,
           windowId: windowId,
           bridgeId: bridgeId,
@@ -12344,6 +12347,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           // A window that was not chosen here, and did not attach either,
           // leaves the choice as open as it was.
           if (defaultWindow != null &&
+              !lookupFailed &&
               mounted &&
               _activeNativeAcpSessionKey == retained &&
               requestedNavigationGeneration == _nativeAcpNavigationGeneration &&
@@ -12429,6 +12433,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required _DefaultMuxWindow? defaultWindow,
     required Future<void> cancellation,
     required int navigationGeneration,
+    required VoidCallback onLookupFailed,
     String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
@@ -12486,6 +12491,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'remote_lookup_failed',
         fields: {'hostId': sshSession.hostId, 'errorType': error.runtimeType},
       );
+      onLookupFailed();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('The native agent window is unavailable.'),

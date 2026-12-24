@@ -1281,6 +1281,16 @@ class AcpSessionManager {
     unawaited(store.forget(key));
   }
 
+  /// Deletes what this device saved of the chats on [hostId], a host that is
+  /// being deleted, and saves no more of them.
+  Future<void> forgetHost(int hostId) async {
+    _savedChatEpoch++;
+    _readAheadChats.removeWhere(
+      (_, reopened) => reopened.chat.key.hostId == hostId,
+    );
+    await _savedChats?.forgetHost(hostId);
+  }
+
   /// Nudges a live session currently in [AcpConnectionStatus.reconnecting] to
   /// retry transport recovery immediately (or reconciles its state when the
   /// underlying transport already completed its handshake).
@@ -3534,6 +3544,7 @@ class AcpSessionManager {
           current.acpSessionId,
         );
         await controller?.deleteRemoteSession();
+        controller?._savesCopies = false;
         _forgetSavedChat(current);
         await _stopAll([current]);
         await _recentSessions.remove(current);
@@ -5637,6 +5648,7 @@ class AcpSessionManager {
 
         _controllers.remove(key.value);
         // Its bridge has gone, and with it what a copy could continue from.
+        controller._savesCopies = false;
         _forgetSavedChat(key);
         // A mux close has its own confirmation. Restarts temporarily remove
         // their controller while retaining the conversation.
@@ -8259,6 +8271,28 @@ class _SessionController {
   /// after [_savedChat].
   var _copyOutdated = false;
 
+  /// Whether what the bridge sends does not go on from [_savedChat]: some of
+  /// it is missing, or the bridge has started anew since it was looked up. The
+  /// copy then stays as it is until the chat is opened afresh.
+  bool _leavesSavedChat() {
+    final saved = _savedChat;
+    if (saved == null) return false;
+    final startedAt = attachment.handshakeMetadata?.startedAt;
+    if (startedAt != null &&
+        !startedAt.isAtSameMomentAs(saved.bridgeStartedAt)) {
+      _leaveSavedChat();
+    }
+    return _copyOutdated;
+  }
+
+  void _leaveSavedChat() {
+    _copyOutdated = true;
+    unawaited(_updatesSub?.cancel());
+    _updatesSub = null;
+    unawaited(_peerPromptsSub?.cancel());
+    _peerPromptsSub = null;
+  }
+
   /// Whether the reattach in progress joins a turn that already runs.
   var _joiningTurn = false;
 
@@ -8290,6 +8324,9 @@ class _SessionController {
   // The bridge output the last saved copy includes.
   (AcpBridgeKey, int)? _savedThrough;
 
+  /// Cleared once this chat was stopped or deleted, and its copy with it.
+  var _savesCopies = true;
+
   static const _saveInterval = Duration(minutes: 1);
 
   /// Saves this chat on the device soon, if it is idle and has new output,
@@ -8306,6 +8343,7 @@ class _SessionController {
   /// nothing waits here that a restart would lose.
   bool get _canSave {
     if (_manager._savedChats == null ||
+        !_savesCopies ||
         _disposed ||
         !_holdsAttachment ||
         !_state.attached ||
@@ -9255,6 +9293,7 @@ class _SessionController {
   /// Another device sharing this chat sent the agent a prompt or a steer.
   void _onPeerPrompt(AcpPeerPrompt prompt) {
     if (_disposed || prompt.sessionId != _key.acpSessionId) return;
+    if (_leavesSavedChat()) return;
     if (!_historyReplayPublicationHeld) {
       _showRemotePrompt(prompt.sessionId, prompt.content, peer: prompt);
       return;
@@ -12658,6 +12697,7 @@ class _SessionController {
     AcpSessionNotification rawNotification, {
     int? receivedRequests,
   }) {
+    if (_leavesSavedChat()) return;
     var notification = rawNotification;
     final copilotBridge = _ensureCopilotBridge();
     if (copilotBridge != null) {
@@ -17422,7 +17462,7 @@ class _SessionController {
       _subscribeTransport();
       _subscribeSessionNotifications();
       final init = await attachment.ensureInitialized();
-      if (_copyOutdated) throw const _OutdatedCopyException();
+      if (_leavesSavedChat()) throw const _OutdatedCopyException();
       _update((s) => s.copyWith(initialization: init));
       unawaited(_configureHandoff());
       unawaited(attachment.authStatus.refresh());
@@ -17465,7 +17505,7 @@ class _SessionController {
         }
       }
       // It can also turn out while the setup waits for the replay.
-      if (_copyOutdated) throw const _OutdatedCopyException();
+      if (_leavesSavedChat()) throw const _OutdatedCopyException();
       _savedChat = null;
       _setupStatus = null;
       if (cancelled?.call() == true ||
@@ -18023,13 +18063,7 @@ class _SessionController {
         ((error.kind == MonkeyMuxAcpBridgeErrorKind.replayOverflow &&
                 !_joiningTurn) ||
             error.kind == MonkeyMuxAcpBridgeErrorKind.sequenceGap)) {
-      // What the bridge sends now does not follow on from the copy, which
-      // stays as it is until the chat is opened afresh.
-      _copyOutdated = true;
-      unawaited(_updatesSub?.cancel());
-      _updatesSub = null;
-      unawaited(_peerPromptsSub?.cancel());
-      _peerPromptsSub = null;
+      _leaveSavedChat();
       return;
     }
     // A replay-buffer overflow is a non-fatal warning: older history could

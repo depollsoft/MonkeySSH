@@ -209,6 +209,12 @@ class _Connector extends FakeAcpBridgeConnector {
   final attachments = <_Attachment>[];
   bool shares = true;
 
+  /// Runs once the bridge was looked up and before the app attaches to it.
+  void Function()? beforeConnect;
+
+  /// How long a chat takes to stop listening to its bridge.
+  Duration? unsubscribing;
+
   @override
   Future<void> stopBridge(
     int hostId,
@@ -228,6 +234,8 @@ class _Connector extends FakeAcpBridgeConnector {
     int lastAcknowledgedSequence = 0,
     bool takeOver = false,
   }) {
+    beforeConnect?.call();
+    beforeConnect = null;
     final bridge = bridges[bridgeId]!;
     if (takeOver) bridge.holder = null;
     final attachment = _Attachment(bridge, this, lastAcknowledgedSequence);
@@ -238,7 +246,12 @@ class _Connector extends FakeAcpBridgeConnector {
       client: client,
       readStatus: () async => bridge.metadata,
       transportStates: attachment.states.stream,
-      transportErrors: attachment.errors.stream,
+      transportErrors: switch (unsubscribing) {
+        null => attachment.errors.stream,
+        final wait => Stream.multi(
+          (listener) => listener.onCancel = () => Future<void>.delayed(wait),
+        ),
+      },
       handshakeMetadata: () => bridge.metadata,
       lastDeliveredSequence: () => attachment.delivered,
       deliveredWholeConversation: (_) =>
@@ -552,6 +565,31 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       expect(conversation(), ['agent: Newer one!']);
     });
 
+    test('ignores the copy when the bridge restarts under it', () async {
+      await saved();
+      await manager.loadSavedChats(1);
+      showSaved();
+      host.beforeConnect = () {
+        bridge
+          ..startedAt = DateTime(2026, 12, 25)
+          ..output.clear();
+        ['New', 'er', ' one', '!', '!'].forEach(bridge.says);
+      };
+      final seen = <String>{};
+      final listening = manager.states.listen(
+        (_) => seen.add(conversation().join('|')),
+      );
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      await listening.cancel();
+      expect([for (final a in host.attachments) a.resumedFrom], [3, 0]);
+      expect(conversation(), ['agent: Newer one!!']);
+      // Nothing of the new conversation was added to the old one.
+      expect(
+        seen,
+        everyElement(anyOf('agent: Hello there', 'agent: Newer one!!')),
+      );
+    });
+
     test('shows the copy read-only while another device has it', () async {
       await saved();
       bridge.holder = MonkeyMuxAcpLeaseHolder(
@@ -777,6 +815,37 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       await open();
       await manager.deleteSession(key);
       expect(await store.read(key), isNull);
+    });
+
+    test('a chat is not saved again while it stops', () async {
+      await manager.dispose();
+      startApp(delay: const Duration(milliseconds: 100));
+      host.unsubscribing = const Duration(milliseconds: 250);
+      bridge.says('Hello', id: 'one');
+      await open();
+      await manager.stopSession(key);
+      expect(await store.read(key), isNull);
+    });
+
+    test('a deleted host leaves no copy that was read', () async {
+      await saved();
+      await manager.loadSavedChats(1);
+      await manager.forgetHost(1);
+      expect(showSaved(), isNull);
+      expect(await store.read(key), isNull);
+    });
+
+    test('a deleted host leaves no copy that is being read', () async {
+      await saved();
+      store
+        ..reading = Completer()
+        ..release = Completer();
+      final loading = manager.loadSavedChats(1);
+      await store.reading!.future;
+      await manager.forgetHost(1);
+      store.release!.complete();
+      await loading;
+      expect(showSaved(), isNull);
     });
 
     test('opens a session again that ended meanwhile', () async {

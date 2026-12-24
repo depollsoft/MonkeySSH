@@ -18008,6 +18008,27 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(find.byType(AgentChatScreen), findsOneWidget);
           });
 
+          testWidgets('a saved chat while the host cannot say if it runs', (
+            tester,
+          ) async {
+            setUpLast(
+              const LastViewedChat(
+                providerId: AcpBuiltinProviderIds.codex,
+                bridgeId: bridgeId,
+                acpSessionId: 'conversation',
+              ),
+              holdLookups: true,
+            );
+            windows = [shell, idleChat()];
+            manager.savedChats.add(_unattachedChat(key));
+            await openPage(tester);
+            manager.remoteBridgesGate.completeError(StateError('Reset'));
+            await _settle(tester);
+            expect(manager.reconnects, isEmpty);
+            expect(session.activeNativeAcpSessionKey, key);
+            expect(find.textContaining('Kept reply'), findsOneWidget);
+          });
+
           for (final activeChat in [false, true]) {
             testWidgets('the active window once a saved chat has stopped, '
                 'chat $activeChat', (tester) async {
