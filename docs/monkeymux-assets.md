@@ -65,11 +65,12 @@ Both kinds of install update the launcher under the same host lock as
 promotion. A preview rechecks the signed default before changing a link.
 Custom launchers are preserved.
 
-An approved install verifies the upload and keeps an immutable hard link
+An approved install verifies the upload and keeps it as an immutable archive
 under `signed-<version>-<sha256>/<platform>/`. The installer locks the
 install root, checks the active helper's signature and version, and
-atomically promotes a newer release. A verified upload can also repair a
-damaged default after approval. Equal-version rebuilds coexist by hash.
+promotes a newer release by copying the archive and renaming the copy over
+`current`. A verified upload can also repair a damaged default after
+approval. Equal-version rebuilds coexist by hash.
 A newer signed helper can serve an older client when both support the same
 CLI, control and ACP protocol generation. Otherwise the client uses its exact
 archive. Keep `mac-info` and `mac-select` compatible across releases and bump
@@ -79,7 +80,7 @@ Each SSH connection pins the selected archive. For a foreground `attach`
 with a signed Mac helper starting at 0.1.312,
 MonkeySSH uses the Mac's `/bin/zsh` to take a shared lock on the install
 root and compare the two files just before launch. It executes `current`
-only when it is a hard link to that exact archive. The helper inherits
+only when it holds the same bytes as that archive. The helper inherits
 the lock across exec, checks the selected version and digest, and releases
 the lock after pinning its archive. Upgrades and rollbacks can proceed
 while the terminal stays open. Older helpers, a changed default, or an
@@ -90,14 +91,28 @@ the shared lock through daemon startup. The daemon remembers its archive
 for future subprocesses. The [downgrade command](../remote/monkeymux/README.md#downgrade-the-signed-mac-helper)
 uses the same exclusive lock as promotion and requires explicit confirmation.
 
-macOS can report either hard-link name for a running process, even when
-both `attach` and `serve` launched via `current`. A path in a process
-listing alone cannot establish that a privacy grant changed.
+macOS files a privacy grant under the path and signing requirement of the
+responsible program. For an agent in a workspace, that can be the workspace
+server or ACP bridge instead of the agent, so `current` must be a separate
+file. Before 0.1.342 it was a hard link to the archive. macOS then reported
+the archive's name for a process launched through `current`, and each update
+asked for access again. Now a server launched through `current` keeps that
+path, even after an update replaces the file under it. A rollback to a helper
+before 0.1.342 still creates a hard link, because those helpers refuse to
+attach through a copy.
 
-macOS may ask for access again when switching from an unsigned or ad hoc
-build. Grant only the access you need, and only if macOS identifies the
-helper as the responsible process. No installer step changes privacy settings.
-A timeout in a child process alone does not establish a privacy denial.
+macOS asks once more:
+
+- on the first use of a server launched from a copied `current`
+- when switching from an unsigned or ad hoc build
+- for a build that is not the default, such as a second build of the same
+  version, because it runs from its archive
+
+A server that started before the update to 0.1.342 keeps its versioned path
+until it restarts. Grant only the access you need, and only if macOS
+identifies the helper as the responsible process. No installer step changes
+privacy settings. A timeout in a child process alone does not establish a
+privacy denial.
 
 ### Enable Developer ID signing
 
@@ -145,7 +160,14 @@ Repeat after a second signed release. Check that `Identifier` stays
 `xyz.depollsoft.monkeyssh.monkeymux`, `TeamIdentifier` stays `43AWMS3YJX`
 and the [designated requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
 stays compatible. Test the same protected operation in a new workspace for
-each version.
+each version. The path macOS files the request under must end in
+`current/<platform>/monkeymux`:
+
+```sh
+/usr/bin/log show --last 10m --style compact \
+  --predicate 'process == "tccd" AND eventMessage CONTAINS "AUTHREQ_SUBJECT"' |
+  grep monkeymux
+```
 
 ## Cleanup on SSH hosts
 

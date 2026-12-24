@@ -27,6 +27,10 @@ import (
 const macClientProtocol = "1"
 const macSigningRequirement = `identifier "xyz.depollsoft.monkeyssh.monkeymux" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "43AWMS3YJX"`
 
+// The first helper that accepts a copy at current. Earlier ones refuse to
+// attach unless current is a hard link to their own archive.
+const macCopiedDefaultVersion = "0.1.342"
+
 var errInvalidMacSignature = errors.New("invalid MonkeyMux Developer ID signature")
 var errMacNotExecutable = errors.New("expected a regular executable")
 
@@ -45,6 +49,13 @@ func (s buildStore) path(slot string) string {
 
 func (s buildStore) archive(b macBuild) string {
 	return s.path("signed-" + b.version + "-" + b.digest)
+}
+
+// holdsMacBuild matches an archive slot by content. The default is a copy of
+// its archive, so the two never share an inode.
+func holdsMacBuild(slot, digest string) bool {
+	parts := macBuildName.FindStringSubmatch(slot)
+	return parts != nil && parts[2] == digest
 }
 
 // All architectures and both signed and preview builds share one launcher.
@@ -203,29 +214,59 @@ func (s buildStore) retain(path string, b macBuild) error {
 			if info, e := os.Lstat(dest); e != nil || !info.Mode().IsRegular() {
 				return errors.New("invalid retained MonkeyMux executable")
 			}
-			return replaceBuildLink(path, dest)
+			return replaceBuild(path, dest, os.Link)
 		}
 	}
 	return nil
 }
 
 // Called under the exclusive lock for both upgrades and confirmed rollbacks.
+//
+// macOS files a privacy grant under the path of the responsible program, and
+// reports either name of a hard link. A link to the archive would file every
+// release under its own versioned path and ask again after each update. Copy
+// the bytes, so that current has one name and keeps the grant.
 func (s buildStore) promote(b macBuild) error {
-	return replaceBuildLink(s.archive(b), s.path("current"))
+	place := func(source, staged string) error { return copyMacBuild(source, staged, b.digest) }
+	if helperNewer(macCopiedDefaultVersion, b.version) {
+		place = os.Link
+	}
+	return replaceBuild(s.archive(b), s.path("current"), place)
 }
 
-func replaceBuildLink(source, current string) error {
-	staged, err := os.MkdirTemp(filepath.Dir(current), ".promote-")
+func replaceBuild(source, dest string, place func(source, staged string) error) error {
+	dir, err := os.MkdirTemp(filepath.Dir(dest), ".promote-")
 	if err != nil {
 		return err
 	}
+	defer os.Remove(dir)
+	staged := filepath.Join(dir, "monkeymux")
 	defer os.Remove(staged)
-	link := filepath.Join(staged, "monkeymux")
-	if err = os.Link(source, link); err != nil {
+	if err = place(source, staged); err != nil {
 		return err
 	}
-	defer os.Remove(link)
-	return os.Rename(link, current)
+	return os.Rename(staged, dest)
+}
+
+func copyMacBuild(source, dest, digest string) error {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(out, h), in)
+	if err = errors.Join(err, out.Sync(), out.Close()); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != digest {
+		return errors.New("retained MonkeyMux build mismatch")
+	}
+	return nil
 }
 
 // resolve returns an immutable executable for this client. Only the
@@ -254,7 +295,7 @@ func (s buildStore) resolve(want macBuild, protocol, upload string) (selected ma
 		active, abi, err = s.identify(current)
 		if err != nil {
 			// A probe must fail closed. Only an approved, separately verified
-			// upload may replace a corrupt regular file (and its hard link).
+			// upload may replace a corrupt regular file.
 			if upload == "" || !info.Mode().IsRegular() || (!errors.Is(err, errMacNotExecutable) && !errors.Is(err, errInvalidMacSignature)) {
 				return macBuild{}, err
 			}
@@ -406,8 +447,8 @@ func (s buildStore) pinLockedAttach(exe, version, handoff string) (string, error
 		return "", err
 	}
 	launched, err := os.Stat(exe)
-	pinned, pinErr := os.Lstat(pin)
-	if err != nil || pinErr != nil || !os.SameFile(launched, pinned) ||
+	current, currentErr := os.Lstat(s.path("current"))
+	if err != nil || currentErr != nil || !os.SameFile(launched, current) ||
 		filepath.Base(filepath.Dir(filepath.Dir(pin))) != slot {
 		return "", errors.New("MonkeyMux changed during attach startup, reconnect to retry")
 	}
@@ -433,9 +474,8 @@ func (s buildStore) daemonPath(exe string) (string, func(), error) {
 		return "", nil, err
 	}
 	current := s.path("current")
-	info, err := os.Lstat(current)
-	pinned, pinErr := os.Lstat(exe)
-	if err == nil && pinErr == nil && os.SameFile(info, pinned) {
+	digest, err := macDigest(current)
+	if err == nil && holdsMacBuild(filepath.Base(filepath.Dir(filepath.Dir(exe))), digest) {
 		return current, unlock, nil
 	}
 	unlock()

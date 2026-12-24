@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -27,8 +28,19 @@ printf '%%s|%%s\n' %q "$*" >> %q
 trap 'exit 0' HUP TERM INT
 while :; do sleep 1; done
 `, version, version, logPath)
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+	// Replace the file as an installer does. The server may be starting the old
+	// script to read its version, and Linux refuses to write to a file that is
+	// being executed (ETXTBSY). Nor can it execute one that is open for writing,
+	// so keep a concurrent fork from inheriting this descriptor.
+	staged := path + ".new"
+	syscall.ForkLock.RLock()
+	err := os.WriteFile(staged, []byte(script), 0o700)
+	syscall.ForkLock.RUnlock()
+	if err != nil {
 		t.Fatalf("write fake claude: %v", err)
+	}
+	if err := os.Rename(staged, path); err != nil {
+		t.Fatalf("install fake claude: %v", err)
 	}
 }
 

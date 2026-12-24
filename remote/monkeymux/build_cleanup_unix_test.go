@@ -164,15 +164,15 @@ func TestCleanupSkipsUnrecognizedLinkedAndUncertainFiles(t *testing.T) {
 
 func TestCleanupKeepsSignedRollbackVersionsAndSkipsBusyMac(t *testing.T) {
 	s := testMacStore(t)
-	old := installMacBuild(t, s, "0.1.1", "1", "old")
-	prev2 := installMacBuild(t, s, "0.1.2", "1", "two")
-	prev := installMacBuild(t, s, "0.1.3", "1", "three")
-	rebuild := installMacBuild(t, s, "0.1.3", "1", "rebuild")
-	current := installMacBuild(t, s, "0.1.10", "1", "newest")
+	old := installMacBuild(t, s, "0.2.1", "1", "old")
+	prev2 := installMacBuild(t, s, "0.2.2", "1", "two")
+	prev := installMacBuild(t, s, "0.2.3", "1", "three")
+	rebuild := installMacBuild(t, s, "0.2.3", "1", "rebuild")
+	current := installMacBuild(t, s, "0.2.10", "1", "newest")
 	signed := s.archive(current)
 	active := s.path("current")
 	now := time.Now().Add(30 * 24 * time.Hour)
-	preview := s.path("0.1.9")
+	preview := s.path("0.2.9")
 	if err := os.MkdirAll(filepath.Dir(preview), 0700); err != nil {
 		t.Fatal(err)
 	}

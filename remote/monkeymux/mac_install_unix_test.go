@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +20,7 @@ import (
 func testMacStore(t *testing.T) buildStore {
 	t.Helper()
 	// Replace only Developer ID verification and the resulting mac-info call.
-	// Use the real kernel locks, hard links, checksums and atomic rename.
+	// Use the real kernel locks, copies, checksums and atomic rename.
 	s := buildStore{root: t.TempDir(), platform: "darwin-arm64", inspect: func(path string) (string, string, error) {
 		raw, err := os.ReadFile(path)
 		parts := strings.Fields(string(raw))
@@ -64,11 +65,98 @@ func requireMacDefault(t *testing.T, s buildStore, b macBuild) {
 	}
 }
 
+func sharesInode(t *testing.T, a, b string) bool {
+	t.Helper()
+	first, err := os.Lstat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.Lstat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(first, second)
+}
+
+// macOS reports either name of a hard link as the path of a running program,
+// so a default linked to its archive loses its privacy grants in each update.
+func TestMacDefaultNeverSharesAnInodeWithAnArchive(t *testing.T) {
+	s := testMacStore(t)
+	var builds []macBuild
+	for _, version := range []string{macCopiedDefaultVersion, "0.2.1", "0.2.2"} {
+		builds = append(builds, installMacBuild(t, s, version, "1", version))
+		requireMacDefault(t, s, builds[len(builds)-1])
+		for _, b := range builds {
+			if err := s.verifyRetained(b); err != nil {
+				t.Fatal(err)
+			}
+			if sharesInode(t, s.path("current"), s.archive(b)) {
+				t.Fatalf("current is a hard link to %s", b.version)
+			}
+		}
+	}
+	if err := s.downgrade([]string{builds[1].version}, strings.NewReader("yes\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	requireMacDefault(t, s, builds[1])
+	if sharesInode(t, s.path("current"), s.archive(builds[1])) {
+		t.Fatal("rollback linked current to its archive")
+	}
+}
+
+// Helpers before macCopiedDefaultVersion compare inodes when they attach, and
+// refuse to start if current is a copy.
+func TestMacRollbackLinksHelpersThatRequireIt(t *testing.T) {
+	s := testMacStore(t)
+	legacy := installMacBuild(t, s, "0.1.341", "1", "legacy")
+	newer := installMacBuild(t, s, "0.2.1", "1", "newer")
+	if err := s.downgrade([]string{legacy.version}, strings.NewReader("yes\n"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	requireMacDefault(t, s, legacy)
+	if !sharesInode(t, s.path("current"), s.archive(legacy)) {
+		t.Fatal("legacy helper cannot attach through a copy")
+	}
+	if path, release, err := s.daemonPath(s.archive(legacy)); err != nil || path != s.path("current") {
+		t.Fatal(path, err)
+	} else {
+		release()
+	}
+	latest := installMacBuild(t, s, "0.2.2", "1", "latest")
+	requireMacDefault(t, s, latest)
+	if sharesInode(t, s.path("current"), s.archive(latest)) {
+		t.Fatal("upgrade after a rollback linked current again")
+	}
+	if err := errors.Join(s.verifyRetained(legacy), s.verifyRetained(newer)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMacPromotionRejectsChangedArchive(t *testing.T) {
+	s := testMacStore(t)
+	old := installMacBuild(t, s, "0.2.1", "1", "old")
+	next, upload := stageMacBuild(t, s, "0.2.2", "1", "next")
+	if err := s.retain(upload, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.archive(next), []byte("trusted 0.2.2 1 other"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.promote(next); err == nil {
+		t.Fatal("promoted bytes that do not match their digest")
+	}
+	requireMacDefault(t, s, old)
+	entries, err := os.ReadDir(filepath.Dir(s.path("current")))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("failed promotion left files behind: %v %v", entries, err)
+	}
+}
+
 func TestMacSelectionRequiresCompatibilityAndRetainsDistinctBuilds(t *testing.T) {
 	s := testMacStore(t)
-	old := installMacBuild(t, s, "0.1.9", "1", "old")
-	newer := installMacBuild(t, s, "0.1.10", "1", "new")
-	same := installMacBuild(t, s, "0.1.10", "1", "rebuild")
+	old := installMacBuild(t, s, "0.2.9", "1", "old")
+	newer := installMacBuild(t, s, "0.2.10", "1", "new")
+	same := installMacBuild(t, s, "0.2.10", "1", "rebuild")
 	for _, tc := range []struct {
 		want     macBuild
 		protocol string
@@ -82,11 +170,11 @@ func TestMacSelectionRequiresCompatibilityAndRetainsDistinctBuilds(t *testing.T)
 		}
 	}
 	requireMacDefault(t, s, newer)
-	incompatible := installMacBuild(t, s, "0.1.11", "2", "incompatible")
+	incompatible := installMacBuild(t, s, "0.2.11", "2", "incompatible")
 	if got, err := s.resolve(old, "1", ""); err != nil || got != old {
 		t.Fatal(got, err)
 	}
-	missing, path := stageMacBuild(t, s, "0.1.8", "1", "missing")
+	missing, path := stageMacBuild(t, s, "0.2.8", "1", "missing")
 	if got, err := s.resolve(missing, "1", ""); err != nil || got != (macBuild{}) {
 		t.Fatal(got, err)
 	}
@@ -101,7 +189,7 @@ func TestMacSelectionRequiresCompatibilityAndRetainsDistinctBuilds(t *testing.T)
 // the other release has exactly the same version number.
 func TestMacAttachPinsBeforeReleasingInstallLock(t *testing.T) {
 	s := testMacStore(t)
-	old := installMacBuild(t, s, "0.1.312", "1", "old")
+	old := installMacBuild(t, s, "0.2.312", "1", "old")
 	rebuild := installMacBuild(t, s, old.version, "1", "rebuild")
 	installer, err := os.Open(s.root)
 	if err != nil {
@@ -152,7 +240,7 @@ func TestMacAttachPinsBeforeReleasingInstallLock(t *testing.T) {
 
 func TestMacConcurrentPromotionAndDaemonPin(t *testing.T) {
 	s := testMacStore(t)
-	old := installMacBuild(t, s, "0.1.9", "1", "original")
+	old := installMacBuild(t, s, "0.2.9", "1", "original")
 	pin, err := s.pinCurrent(old.version)
 	if err != nil || pin != s.archive(old) {
 		t.Fatal(pin, err)
@@ -165,7 +253,7 @@ func TestMacConcurrentPromotionAndDaemonPin(t *testing.T) {
 	done := make(chan struct{})
 	var latest macBuild
 	for i := 10; i <= 20; i++ {
-		b, upload := stageMacBuild(t, s, fmt.Sprintf("0.1.%d", i), "1", fmt.Sprintf("phone%d", i))
+		b, upload := stageMacBuild(t, s, fmt.Sprintf("0.2.%d", i), "1", fmt.Sprintf("phone%d", i))
 		latest = b
 		wg.Go(func() {
 			if _, err := s.resolve(b, "1", upload); err != nil {
@@ -203,8 +291,8 @@ func TestMacConcurrentPromotionAndDaemonPin(t *testing.T) {
 
 func TestMacDowngradeRequiresVerifiedUnambiguousConfirmation(t *testing.T) {
 	s := testMacStore(t)
-	old := installMacBuild(t, s, "0.1.9", "1", "original")
-	newer := installMacBuild(t, s, "0.1.10", "1", "newer")
+	old := installMacBuild(t, s, "0.2.9", "1", "original")
+	newer := installMacBuild(t, s, "0.2.10", "1", "newer")
 	for _, answer := range []string{"", "y\n", "no\n", "yes"} {
 		var output bytes.Buffer
 		if err := s.downgrade([]string{old.version}, strings.NewReader(answer), &output); err == nil {
@@ -241,8 +329,8 @@ func TestMacDowngradeRequiresVerifiedUnambiguousConfirmation(t *testing.T) {
 
 func TestMacDowngradeRechecksAfterPrompt(t *testing.T) {
 	s := testMacStore(t)
-	old := installMacBuild(t, s, "0.1.9", "1", "original")
-	installMacBuild(t, s, "0.1.10", "1", "newer")
+	old := installMacBuild(t, s, "0.2.9", "1", "original")
+	installMacBuild(t, s, "0.2.10", "1", "newer")
 	r, w := io.Pipe()
 	answer, write := io.Pipe()
 	result := make(chan error, 1)
@@ -251,7 +339,7 @@ func TestMacDowngradeRechecksAfterPrompt(t *testing.T) {
 	if _, err := r.Read(buf); err != nil {
 		t.Fatal(err)
 	}
-	latest := installMacBuild(t, s, "0.1.11", "1", "latest")
+	latest := installMacBuild(t, s, "0.2.11", "1", "latest")
 	if _, err := io.WriteString(write, "yes\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -264,8 +352,8 @@ func TestMacDowngradeRechecksAfterPrompt(t *testing.T) {
 
 func TestMacInstallRejectsUntrustedOrMismatchedBytes(t *testing.T) {
 	s := testMacStore(t)
-	old := installMacBuild(t, s, "0.1.9", "1", "original")
-	newer, path := stageMacBuild(t, s, "0.1.10", "1", "new")
+	old := installMacBuild(t, s, "0.2.9", "1", "original")
+	newer, path := stageMacBuild(t, s, "0.2.10", "1", "new")
 	if _, err := s.resolve(old, "1", path); err == nil {
 		t.Fatal("accepted wrong upload")
 	}
@@ -297,27 +385,30 @@ func TestNewerRunningServerCannotBeDowngraded(t *testing.T) {
 }
 
 func TestMacRepairRequiresVerifiedUpload(t *testing.T) {
-	for _, damage := range []string{"mode", "signature"} {
+	for _, damage := range []string{"mode", "signature", "archive"} {
 		t.Run(damage, func(t *testing.T) {
 			s := testMacStore(t)
-			old := installMacBuild(t, s, "0.1.310", "1", "original")
-			current := s.path("current")
+			old := installMacBuild(t, s, "0.2.310", "1", "original")
+			damaged := s.path("current")
+			if damage == "archive" {
+				damaged = s.archive(old)
+			}
 			if damage == "mode" {
-				if err := os.Chmod(current, 0600); err != nil {
+				if err := os.Chmod(damaged, 0600); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := os.WriteFile(current, []byte("damaged"), 0700); err != nil {
+			} else if err := os.WriteFile(damaged, []byte("damaged"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.resolve(old, "1", ""); err == nil {
+			if got, err := s.resolve(old, "1", ""); err == nil && got != (macBuild{}) {
 				t.Fatal("untrusted probe succeeded")
 			}
-			_, wrong := stageMacBuild(t, s, "0.1.9", "1", "wrong")
+			_, wrong := stageMacBuild(t, s, "0.2.9", "1", "wrong")
 			if _, err := s.resolve(old, "1", wrong); err == nil {
 				t.Fatal("mismatched repair succeeded")
 			}
 			upload := filepath.Join(s.root, "replacement")
-			if err := os.WriteFile(upload, []byte("trusted 0.1.310 1 original"), 0700); err != nil {
+			if err := os.WriteFile(upload, []byte("trusted 0.2.310 1 original"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			if got, err := s.resolve(old, "1", upload); err != nil || got != old {
@@ -334,7 +425,7 @@ func TestMacRepairRequiresVerifiedUpload(t *testing.T) {
 func TestMacLauncherSerializesPreviewWithFirstPromotion(t *testing.T) {
 	s := testMacStore(t)
 	launcher := filepath.Join(t.TempDir(), "local bin", "monkeymux")
-	preview := s.path("0.1.9")
+	preview := s.path("0.2.9")
 	if err := os.MkdirAll(filepath.Dir(preview), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +449,7 @@ func TestMacLauncherSerializesPreviewWithFirstPromotion(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(s.path("current")), 0700); err != nil {
 		t.Fatal(err)
 	}
-	build, source := stageMacBuild(t, s, "0.1.10", "1", "signed")
+	build, source := stageMacBuild(t, s, "0.2.10", "1", "signed")
 	if err := s.retain(source, build); err != nil {
 		t.Fatal(err)
 	}
@@ -400,7 +491,7 @@ func TestMacLauncherSerializesPreviewWithFirstPromotion(t *testing.T) {
 
 func TestMacLauncherPreservesCustomTargets(t *testing.T) {
 	s := testMacStore(t)
-	build := installMacBuild(t, s, "0.1.10", "1", "signed")
+	build := installMacBuild(t, s, "0.2.10", "1", "signed")
 	dir := t.TempDir()
 	launcher := filepath.Join(dir, "monkeymux")
 	if err := os.WriteFile(launcher, []byte("custom"), 0700); err != nil {
