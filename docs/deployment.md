@@ -215,7 +215,7 @@ Published GitHub releases deploy both platforms to production using the tag as
 the exact version. Manual runs provide:
 
 - **Channel**: `production` (default) or `internal`
-- **Platforms**: independent iOS and Android toggles, both enabled by default
+- **Platforms**: independent iOS, Android and macOS toggles, all enabled by default
 - **Version**: optional exact `x.y.z` override
 
 For production iOS releases without an override, the workflow selects the next
@@ -224,6 +224,11 @@ screenshots, App Preview videos, and the binary together, submits the version
 for review, and releases it automatically after approval. Starting another
 release while a review is active cancels that review and advances the App Store
 version before uploading the replacement release.
+
+Production macOS releases do the same for the Mac App Store, with the listing copy
+of the iOS app and the Mac pages of the `store-assets` release. Without any Mac
+screenshots, in the archive or already in App Store Connect, the build is uploaded
+but not submitted, because App Store Connect refuses it.
 
 Production Android releases upload the listing and AAB to the Play production
 track as a completed rollout, send the changes for Google review, and publish
@@ -368,7 +373,7 @@ Android `icon.png` files are auto-regenerated from `assets/icons/monkeyssh_icon*
 Google Play text limits still apply to the repository files: `title.txt` must stay within 30 characters, `short_description.txt` within 80 characters, and `full_description.txt` within 4000 characters. You can validate them locally with `python3 scripts/validate_play_store_metadata.py`.
 App Store text limits can be validated locally with `python3 scripts/validate_app_store_metadata.py`.
 
-`python3 scripts/generate_store_screenshots.py` and `python3 scripts/generate_store_demo_videos.py` make the screenshots and videos from the real app, with real agents working on a small demo project over SSH. [store-assets-prompt.md](store-assets-prompt.md) explains the scenes, the copy, the capture host and the options. Each device gets eight screenshots. iPhone Duo gets its own eight, which App Store Connect requires from April 2027 for apps built with the iOS 27.1 SDK and which earn the product page's iPhone Duo badge.
+`python3 scripts/generate_store_screenshots.py` and `python3 scripts/generate_store_demo_videos.py` make the screenshots and videos from the real app, with real agents working on a small demo project over SSH. [store-assets-prompt.md](store-assets-prompt.md) explains the scenes, the copy, the capture host and the options. Each device gets eight screenshots, and so does the Mac (`macos/fastlane/screenshots/en-US`). iPhone Duo gets its own eight, which App Store Connect requires from April 2027 for apps built with the iOS 27.1 SDK and which earn the product page's iPhone Duo badge.
 
 For a screenshot-only refresh, download the current archive first to keep the videos, then publish without `--generate` so the archive does not overwrite the new captures. Omit `--sync` when preparing a PR rather than updating live listings. The publisher also uploads `monkeyssh-agent-workspace.png`, the README gallery, made from the first three iPhone pages; `python3 scripts/generate_store_screenshots.py --gallery-only` makes it alone.
 

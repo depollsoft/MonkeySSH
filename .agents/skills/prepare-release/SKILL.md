@@ -184,7 +184,8 @@ the Device Hub helper to have the Accessibility permission, the screen
 unlocked, and Device Hub showing the simulator (the check selects it in the
 sidebar); ask the owner to unlock the Mac if it reports a locked screen.
 To refresh only the Duo set, restore the archive first, then run
-`python3 scripts/generate_store_screenshots.py duo`.
+`python3 scripts/generate_store_screenshots.py duo`. `mac` does the same for
+the Mac, which `both` includes and `ios` does not.
 
 Generate:
 
@@ -254,7 +255,7 @@ git add ios/fastlane/metadata-production ios/fastlane/metadata-private \
   android/fastlane/metadata-production android/fastlane/metadata-private \
   docs  # only if docs were intentionally updated
 # never add:
-# ios/fastlane/screenshots ios/fastlane/app-previews store/demo-videos
+# ios/fastlane/screenshots macos/fastlane/screenshots ios/fastlane/app-previews store/demo-videos
 # android/.../images/*Screenshots
 
 git commit -m "chore: refresh store listing copy for release"

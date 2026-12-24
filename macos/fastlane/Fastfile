@@ -26,6 +26,8 @@ platform :mac do
   }.freeze
 
   TEAM_ID = '43AWMS3YJX'.freeze
+  # Not in git: scripts/store_assets.sh download puts them here.
+  SCREENSHOTS_PATH = File.expand_path('screenshots', __dir__).freeze
 
   private_lane :get_api_key do
     app_store_connect_api_key(
@@ -400,14 +402,15 @@ platform :mac do
     build_and_sign(scheme: scheme) if provided_pkg_path.empty?
     pkg_path = resolved_pkg_path(pkg_path: provided_pkg_path)
 
+    upload_screenshots = !skip_meta && Dir.glob(File.join(SCREENSHOTS_PATH, '*', '*.png')).any?
     has_screenshots = sync_release_listing(
       app_identifier: app_id,
       scheme: scheme,
       skip_metadata: skip_meta,
     )
-    if submit_for_review && !has_screenshots
+    if submit_for_review && !has_screenshots && !upload_screenshots
       UI.important(
-        "No macOS screenshots found on App Store Connect for #{app_id}; " \
+        "No macOS screenshots found locally or on App Store Connect for #{app_id}; " \
         'uploading binary without submitting for review until macOS screenshots are uploaded.',
       )
       submit_for_review = false
@@ -420,7 +423,10 @@ platform :mac do
       app_version: ENV['FLUTTY_BUILD_NAME'],
       pkg: pkg_path,
       skip_metadata: true,
-      skip_screenshots: true,
+      screenshots_path: SCREENSHOTS_PATH,
+      skip_screenshots: !upload_screenshots,
+      # Without this, deliver adds the pages to the ones that are already there.
+      overwrite_screenshots: upload_screenshots,
       submit_for_review: submit_for_review,
       run_precheck_before_submit: false,
       automatic_release: true,

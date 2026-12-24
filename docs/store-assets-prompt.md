@@ -16,10 +16,10 @@ The listing is for people who run coding agents and are not always at their desk
 | `windows` | The window list with the state of each agent |
 | `home` | The home screen with a waiting request and the way back into the last chat |
 | `preview` | The project's dev server in the in-app browser, over SSH |
-| `terminal` | Vim with the extra keys |
+| `terminal` | Vim with the extra keys, which a Mac does not need |
 | `trust` | SSH keys, with what the app does not do |
 
-`headline` and `detail` are the copy; `{device}` becomes phone, iPad or tablet. `eyes` and `ground` set the mascot's eyes and the background. `duoPose` is how the iPhone Duo is held. `shows` is text the app has to display, which `scripts/validate_store_screenshots.py` looks for. Set `"pro": true` only for a scene that is entirely Pro-only; it adds a badge.
+`headline` and `detail` are the copy; `{device}` becomes phone, iPad, tablet or Mac. A `mac` object in a scene replaces fields on the Mac page, for jokes about beds and missing keys that only work on a phone. `eyes` and `ground` set the mascot's eyes and the background. `duoPose` is how the iPhone Duo is held. `shows` is text the app has to display, which `scripts/validate_store_screenshots.py` looks for. Set `"pro": true` only for a scene that is entirely Pro-only; it adds a badge.
 
 ## How the media is made
 
@@ -40,6 +40,7 @@ python3 scripts/generate_store_demo_videos.py both
 - The capture host needs `claude`, `codex`, `copilot` and `opencode`, signed in. The scripts never install or update them, and they delete the chats they started afterwards. OpenCode keeps its chats in a database, so those stay.
 - Set `ANDROID_SERIAL` to a dedicated emulator when other projects are running. The capture fails rather than saving another app's screen.
 - `STORE_SCREENSHOT_IOS_PHONE_SIMULATOR`, `STORE_SCREENSHOT_IOS_IPAD_SIMULATOR` and `STORE_SCREENSHOT_IOS_DUO_SIMULATOR` pick simulators by name.
+- The Mac captures run on the capture host itself, in a window that draws its own picture at three pixels per point. So they work with the screen locked and on any display, and need no permission to record the screen. A debug-only plugin (`macos/Runner/StoreCapturePlugin.swift`) sizes the window and adds the web page, which Flutter cannot draw. The app runs under its own bundle ID, away from the data and keychain of an installed MonkeySSH.
 - The iPhone Duo captures come from the real simulator with its hinge moved by `hingectl` or Device Hub, never from a resized window or an injected fold. See `AGENTS.md`.
 
 ## Videos
@@ -79,7 +80,7 @@ Do not commit screenshots, App Previews or demo videos. Publish them with `scrip
 | --- | --- |
 | App Store metadata | `ios/fastlane/metadata-production` and `ios/fastlane/metadata-private` |
 | App Store App Preview videos | `ios/fastlane/app-previews/en-US` (iphone_67_1.mov 886x1920, ipad_pro_3gen_129_1.mov 1200x1600) |
-| App Store screenshots | `ios/fastlane/screenshots/en-US` for iPhone, iPhone Duo and iPad |
+| App Store screenshots | `ios/fastlane/screenshots/en-US` for iPhone, iPhone Duo and iPad, `macos/fastlane/screenshots/en-US` for the Mac (2880x1800) |
 | Google Play preview (YouTube source) | `store/demo-videos/google-play` (landscape 1920x1080) |
 | Portrait ad/marketing videos | `store/demo-videos/ads` |
 | Play Store metadata | `android/fastlane/metadata-production/android/en-US` and `android/fastlane/metadata-private/android/en-US` |
@@ -87,4 +88,4 @@ Do not commit screenshots, App Previews or demo videos. Publish them with `scrip
 | Play Store feature graphic | `android/fastlane/metadata-*/android/en-US/images/featureGraphic.png` |
 | Play Store icon source | `assets/icons/monkeyssh_icon*.png` |
 
-Store metadata syncs automatically on pushes to `main` that touch these assets. You can also run the **Sync Store Metadata** workflow manually to sync either platform and either app listing without shipping a new build.
+Store metadata syncs automatically on pushes to `main` that touch these assets. You can also run the **Sync Store Metadata** workflow manually to sync either platform and either app listing without shipping a new build. The Mac listing has no sync of its own: a production release uploads its copy and screenshots with the app.

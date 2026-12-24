@@ -1585,6 +1585,14 @@ jobs:
           description: macOS App Store Connect upload started.
           production-environment: ${{ inputs.deploy-macos-to == 'appstore' }}
 
+      - name: Download published store assets
+        if: inputs.deploy-macos-to == 'appstore' && inputs.run-macos-deploy && inputs.sync-metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x scripts/store_assets.sh
+          scripts/store_assets.sh download
+
       - name: Archive, sign & deploy macOS via Fastlane
         id: macos-deploy
         if: inputs.deploy-macos-to != 'none'
