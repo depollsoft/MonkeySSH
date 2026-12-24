@@ -8280,21 +8280,28 @@ class _SessionController {
     final startedAt = attachment.handshakeMetadata?.startedAt;
     if (startedAt != null &&
         !startedAt.isAtSameMomentAs(saved.bridgeStartedAt)) {
-      _leaveSavedChat();
+      _copyOutdated = true;
     }
     return _copyOutdated;
   }
 
-  void _leaveSavedChat() {
-    _copyOutdated = true;
-    unawaited(_updatesSub?.cancel());
-    _updatesSub = null;
-    unawaited(_peerPromptsSub?.cancel());
-    _peerPromptsSub = null;
-  }
+  /// Listens to what the bridge sends this chat, none of which may reach a
+  /// saved copy that it does not go on from.
+  StreamSubscription<T> _listenToBridge<T>(
+    Stream<T> stream,
+    void Function(T event) onEvent,
+  ) => stream.listen((event) {
+    if (!_leavesSavedChat()) onEvent(event);
+  });
 
-  /// Whether the reattach in progress joins a turn that already runs.
+  /// Whether the reattach in progress joins a turn that already ran when the
+  /// bridge was looked up.
   var _joiningTurn = false;
+
+  /// Whether a turn ran when the bridge took this device in.
+  bool get _turnRanAtAttach =>
+      attachment.handshakeMetadata?.hasTurnInFlightFor(_key.acpSessionId) ??
+      false;
 
   /// Whether this chat is a saved copy that [bridge] cannot bring up to date.
   bool isOutdatedCopyFor(MonkeyMuxAcpBridgeMetadata bridge) {
@@ -9293,7 +9300,6 @@ class _SessionController {
   /// Another device sharing this chat sent the agent a prompt or a steer.
   void _onPeerPrompt(AcpPeerPrompt prompt) {
     if (_disposed || prompt.sessionId != _key.acpSessionId) return;
-    if (_leavesSavedChat()) return;
     if (!_historyReplayPublicationHeld) {
       _showRemotePrompt(prompt.sessionId, prompt.content, peer: prompt);
       return;
@@ -11363,10 +11369,7 @@ class _SessionController {
   /// Whether the setup that just ended asked the agent nothing and found a
   /// turn running. The list this chat was opened from may be older than the
   /// turn, and no answer of the agent told of it.
-  bool get _joinedRunningTurn =>
-      _setupSkipped &&
-      (attachment.handshakeMetadata?.hasTurnInFlightFor(_key.acpSessionId) ??
-          false);
+  bool get _joinedRunningTurn => _setupSkipped && _turnRanAtAttach;
 
   Future<String> _establishSession(
     String? existingSessionId,
@@ -12222,34 +12225,46 @@ class _SessionController {
     _updatesSub?.cancel();
     _extensionNotificationsSub?.cancel();
     _mcpUiToolEventsSub?.cancel();
-    _updatesSub = attachment.notifications
-        .where((notification) => _ownsSession(notification.sessionId))
-        .listen(_onSessionUpdate);
-    _extensionNotificationsSub = attachment.client.extensionNotifications
-        .listen(_onExtensionNotification);
-    _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
+    final client = attachment.client;
+    _updatesSub = _listenToBridge(
+      attachment.notifications.where(
+        (notification) => _ownsSession(notification.sessionId),
+      ),
+      _onSessionUpdate,
+    );
+    _extensionNotificationsSub = _listenToBridge(
+      client.extensionNotifications,
+      _onExtensionNotification,
+    );
+    _mcpUiToolEventsSub = _listenToBridge(
+      attachment.mcpUiToolEvents,
+      _onMcpUiToolEvent,
+    );
     _hostPromptsSub?.cancel();
-    _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
+    _hostPromptsSub = _listenToBridge(client.hostPrompts, _onHostPrompt);
     _peerPromptsSub?.cancel();
-    _peerPromptsSub = attachment.client.peerPrompts.listen(_onPeerPrompt);
+    _peerPromptsSub = _listenToBridge(client.peerPrompts, _onPeerPrompt);
     _peerPromptWithdrawalsSub?.cancel();
-    _peerPromptWithdrawalsSub = attachment.client.peerPromptWithdrawals.listen(
+    _peerPromptWithdrawalsSub = _listenToBridge(
+      client.peerPromptWithdrawals,
       _onPeerPromptWithdrawn,
     );
     _sharedQueuesSub?.cancel();
-    _sharedQueuesSub = attachment.client.sharedQueues.listen(_onSharedQueue);
+    _sharedQueuesSub = _listenToBridge(client.sharedQueues, _onSharedQueue);
     _queueRepliesSub?.cancel();
-    _queueRepliesSub = attachment.client.queueReplies.listen(_onQueueReply);
+    _queueRepliesSub = _listenToBridge(client.queueReplies, _onQueueReply);
     _queueDoneSub?.cancel();
-    _queueDoneSub = attachment.client.queueDone.listen(_onQueueDone);
+    _queueDoneSub = _listenToBridge(client.queueDone, _onQueueDone);
     _adoptSharedQueue();
     _backgroundWorkChangesSub?.cancel();
-    _backgroundWorkChangesSub = attachment.backgroundWorkChanges.listen(
+    _backgroundWorkChangesSub = _listenToBridge(
+      attachment.backgroundWorkChanges,
       (_) => _syncBackgroundWork(),
     );
     _syncBackgroundWork();
     _sessionSetupsSub?.cancel();
-    _sessionSetupsSub = attachment.client.sessionSetups.listen(
+    _sessionSetupsSub = _listenToBridge(
+      client.sessionSetups,
       _onBridgeSessionSetup,
     );
     if (_key.acpSessionId.isNotEmpty) {
@@ -12697,7 +12712,6 @@ class _SessionController {
     AcpSessionNotification rawNotification, {
     int? receivedRequests,
   }) {
-    if (_leavesSavedChat()) return;
     var notification = rawNotification;
     final copilotBridge = _ensureCopilotBridge();
     if (copilotBridge != null) {
@@ -17462,7 +17476,16 @@ class _SessionController {
       _subscribeTransport();
       _subscribeSessionNotifications();
       final init = await attachment.ensureInitialized();
-      if (_leavesSavedChat()) throw const _OutdatedCopyException();
+      // A chat that has its conversation is sent what it missed. That comes
+      // before the setup, which holds back the prompts among it until the
+      // end. An agent initialized earlier is not waited for above.
+      if (!_needsInitialHistory) await attachment.waitForReplay();
+      if (_savedChat != null) {
+        // The bridge may have started anew or taken a prompt since it was
+        // looked up.
+        if (_leavesSavedChat()) throw const _OutdatedCopyException();
+        detachedTurnRunning |= !requireLoad && _turnRanAtAttach;
+      }
       _update((s) => s.copyWith(initialization: init));
       unawaited(_configureHandoff());
       unawaited(attachment.authStatus.refresh());
@@ -18061,9 +18084,10 @@ class _SessionController {
     // after a gap then, like any other chat, until the turn has ended.
     if (_savedChat != null &&
         ((error.kind == MonkeyMuxAcpBridgeErrorKind.replayOverflow &&
-                !_joiningTurn) ||
+                !_joiningTurn &&
+                !_turnRanAtAttach) ||
             error.kind == MonkeyMuxAcpBridgeErrorKind.sequenceGap)) {
-      _leaveSavedChat();
+      _copyOutdated = true;
       return;
     }
     // A replay-buffer overflow is a non-fatal warning: older history could
@@ -18208,7 +18232,8 @@ class _SessionController {
     // this moment the queue holds all it counted and nothing else. Later the
     // two part: the transport still reads what it has buffered, which nobody
     // here takes in any more. The bridge sends that again after a reattach.
-    if (_updatesSub != null && _holdsAttachment) {
+    // What an outdated copy left out was not taken in either.
+    if (_updatesSub != null && _holdsAttachment && !_copyOutdated) {
       _lastAcknowledgedBridgeSequence = max(
         _lastAcknowledgedBridgeSequence,
         attachment.lastDeliveredSequence,

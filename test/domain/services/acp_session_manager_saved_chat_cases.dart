@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -17,6 +18,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
@@ -111,6 +113,9 @@ class _Attachment {
   final Object run;
   final int resumedFrom;
   int delivered;
+
+  /// What the bridge said of itself as it took this device in.
+  MonkeyMuxAcpBridgeMetadata? greeting;
   final states = StreamController<MonkeyMuxAcpTransportState>.broadcast();
   final errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast();
   late final FakeAcpTransport wire = FakeAcpTransport(
@@ -149,7 +154,10 @@ class _Attachment {
 
   /// The bridge's greeting and replay, which come before any answer. Whether
   /// the bridge took this device in.
-  late final Future<bool> _attaching = Future(_attach);
+  late final Future<bool> _attaching = Future.delayed(
+    const Duration(milliseconds: 5),
+    _attach,
+  );
 
   Future<bool> _attach() async {
     if (bridge.holder case final holder?) {
@@ -167,6 +175,7 @@ class _Attachment {
       );
       return false;
     }
+    greeting = bridge.metadata;
     if (resumedFrom > 0 && bridge.retainedFrom > resumedFrom + 1) {
       errors.add(
         const MonkeyMuxAcpBridgeException(
@@ -252,7 +261,7 @@ class _Connector extends FakeAcpBridgeConnector {
           (listener) => listener.onCancel = () => Future<void>.delayed(wait),
         ),
       },
-      handshakeMetadata: () => bridge.metadata,
+      handshakeMetadata: () => attachment.greeting,
       lastDeliveredSequence: () => attachment.delivered,
       deliveredWholeConversation: (_) =>
           attachment.resumedFrom == 0 && bridge.retainedFrom == 1,
@@ -353,6 +362,7 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
     Future<AcpSessionLaunchResult> open({
       bool takeOver = false,
       bool autoApprove = false,
+      Future<bool> Function()? verifyResume,
       AcpSessionKey? of,
     }) async {
       final result = await manager.reconnectSession(
@@ -363,6 +373,7 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
         cwd: '/repo',
         takeOver: takeOver,
         autoApprovePermissions: autoApprove,
+        verifyResume: verifyResume,
       );
       await pumpAcpEventLoop();
       return result;
@@ -465,6 +476,41 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       ]);
     });
 
+    for (final restarts in [true, false]) {
+      test('shows what the agent was asked meanwhile, '
+          '${restarts ? 'after a restart' : 'after a detach'}', () async {
+        if (restarts) {
+          await saved();
+        } else {
+          bridge.says('Hello there', id: 'one');
+          await open();
+          await manager.detachSession(key);
+        }
+        const asked = {
+          'sessionId': 'session-1',
+          'prompt': [
+            {'type': 'text', 'text': 'Carry on'},
+          ],
+        };
+        bridge
+          ..emit(kAcpHostPromptMethod, asked)
+          ..says('Going on', id: 'two')
+          ..emit(kAcpPeerPromptMethod, asked)
+          ..says('And on', id: 'three');
+        await open();
+        expect(host.attachments.last.resumedFrom, restarts ? 3 : 1);
+        expect(conversation(), [
+          'agent: Hello there',
+          'user: Carry on',
+          'agent: Going on',
+          'user: Carry on',
+          'agent: And on',
+        ]);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(state().promptStatus, AcpPromptStatus.idle);
+      });
+    }
+
     test('joins a turn that is running', () async {
       await saved();
       bridge
@@ -531,6 +577,33 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       ]);
     });
 
+    test('goes on after a gap while a turn runs that just started', () async {
+      await saved();
+      host.beforeConnect = () => bridge
+        ..says('Lost', id: 'two')
+        ..says('Kept', id: 'three')
+        ..retainedFrom = 5
+        ..turnsInFlight = 1;
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      final attachment = host.attachments.single;
+      expect(attachment.resumedFrom, 3);
+      // An agent cannot open a session again while it works in it.
+      expect(attachment.wire.methods, ['initialize']);
+      expect(state().promptStatus, AcpPromptStatus.streaming);
+      expect(conversation(), ['agent: Hello there', 'agent: Kept']);
+
+      bridge.turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await pumpAcpEventLoop();
+      expect(attachment.wire.methods, contains('session/load'));
+      expect(state().promptStatus, AcpPromptStatus.idle);
+      expect(conversation(), [
+        'agent: Hello there',
+        'agent: Lost',
+        'agent: Kept',
+      ]);
+    });
+
     test('opens afresh when only a second try finds the gap', () async {
       await saved();
       bridge
@@ -588,6 +661,81 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
         seen,
         everyElement(anyOf('agent: Hello there', 'agent: Newer one!!')),
       );
+    });
+
+    for (final (name, method, params) in [
+      (
+        'prompt of the host',
+        kAcpHostPromptMethod,
+        const <String, Object?>{
+          'sessionId': 'session-1',
+          'prompt': [
+            {'type': 'text', 'text': 'Carry on'},
+          ],
+        },
+      ),
+      (
+        'MCP app',
+        kMcpUiToolEventMethod,
+        const <String, Object?>{
+          'eventId': 'event-1',
+          'sessionId': 'session-1',
+          'serverId': 'server',
+          'toolName': 'show_chart',
+          'phase': 'result',
+          'resourceUri': 'ui://server/chart',
+        },
+      ),
+    ]) {
+      test('adds no $name of a restarted bridge to the copy', () async {
+        await saved();
+        await manager.loadSavedChats(1);
+        showSaved();
+        host.beforeConnect = () {
+          bridge
+            ..startedAt = DateTime(2026, 12, 25)
+            ..output.clear();
+          ['New', 'er', ' one'].forEach(bridge.says);
+          bridge.emit(method, params);
+        };
+        final copies = <int>{};
+        final listening = manager.states.listen((_) {
+          if (conversation().contains('agent: Hello there')) {
+            copies.add(state().timeline.entries.length);
+          }
+        });
+        expect(await open(), isA<AcpSessionLaunchStarted>());
+        await listening.cancel();
+        expect([for (final a in host.attachments) a.resumedFrom], [3, 0]);
+        expect(conversation(), ['agent: Newer one']);
+        expect(copies, {1});
+      });
+    }
+
+    test('a second try notices that the bridge restarted', () async {
+      await saved();
+      bridge
+        ..sessionOpen = false
+        ..refuses = true;
+      expect(await open(), isA<AcpSessionLaunchFailed>());
+      // The agent is initialized by now and a turn it runs is joined as it
+      // is, so nothing else waits for the bridge to say which one it is.
+      bridge
+        ..sessionOpen = true
+        ..turnsInFlight = 1;
+      host.beforeConnect = () {
+        bridge
+          ..startedAt = DateTime(2026, 12, 25)
+          ..turnsInFlight = 0
+          ..output.clear();
+        ['New', 'er', ' one', '!', '!'].forEach(bridge.says);
+      };
+      expect(
+        await open(verifyResume: () async => true),
+        isA<AcpSessionLaunchStarted>(),
+      );
+      expect([for (final a in host.attachments) a.resumedFrom], [3, 3, 0]);
+      expect(conversation(), ['agent: Newer one!!']);
     });
 
     test('shows the copy read-only while another device has it', () async {
