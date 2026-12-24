@@ -13260,12 +13260,7 @@ class _SessionController {
             final models = next.modelState;
             if (models != null) {
               next = next.copyWith(
-                modelState: AcpModelState(
-                  currentModelId: modelId,
-                  availableModels: models.availableModels,
-                  meta: models.meta,
-                  extensions: models.extensions,
-                ),
+                modelState: _withCurrentModel(models, modelId),
               );
             }
           case AcpSessionInfoUpdate(
@@ -15924,12 +15919,7 @@ class _SessionController {
               latestModels.currentModelId != savedModelId) {
             _update(
               (s) => s.copyWith(
-                modelState: AcpModelState(
-                  currentModelId: savedModelId,
-                  availableModels: latestModels.availableModels,
-                  meta: latestModels.meta,
-                  extensions: latestModels.extensions,
-                ),
+                modelState: _withCurrentModel(latestModels, savedModelId),
               ),
             );
           }
@@ -16157,6 +16147,19 @@ class _SessionController {
     _deferredConfigValues.remove(option.id);
     return option;
   }
+
+  /// [models] with [modelId] in use. Copilot Fusion stays listed while it is
+  /// in use, so a switch away from it can be what drops it.
+  AcpModelState? _withCurrentModel(AcpModelState models, String modelId) =>
+      withoutUnavailableCopilotFusionModel(
+        _key.providerId,
+        AcpModelState(
+          currentModelId: modelId,
+          availableModels: models.availableModels,
+          meta: models.meta,
+          extensions: models.extensions,
+        ),
+      );
 
   /// Resolves the agent-reported model for [state], ignoring any deferred
   /// mid-turn selection so the running turn's model is preserved.

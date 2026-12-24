@@ -673,6 +673,63 @@ void main() {
     );
 
     test(
+      'drops Copilot Fusion from a legacy model list once an offline Copilot '
+      'switches away from it',
+      () async {
+        late FakeAcpTransport agent;
+        final manager = buildManager(
+          FakeAcpBridgeConnector(
+            workingDirectoryResolver: (
+              _,
+              cwd, {
+              required trustAbsolute,
+            }) async => '/home/test',
+            transportFactory: (_, _, _, {required takeOver}) =>
+                agent = FakeAcpTransport(
+                  onRequest: (transport, id, method, params) {
+                    if (method != 'session/new') return false;
+                    transport.reply(id, {
+                      'sessionId': 's-1',
+                      'models': {
+                        'currentModelId': 'auto',
+                        'availableModels': [
+                          {'modelId': 'auto', 'name': 'Auto'},
+                          {'modelId': 'ollama/qwen', 'name': 'Qwen'},
+                        ],
+                      },
+                    });
+                    return true;
+                  },
+                ),
+          ),
+        );
+        final key = await startNew(
+          manager,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+        );
+        List<String> offered() => [
+          for (final model
+              in manager.state
+                  .byKeyValue(key.value)!
+                  .modelState!
+                  .availableModels)
+            model.id,
+        ];
+        expect(offered(), ['auto', 'ollama/qwen']);
+
+        agent.notify('session/update', {
+          'sessionId': 's-1',
+          'update': {
+            'sessionUpdate': 'current_model_update',
+            'currentModelId': 'ollama/qwen',
+          },
+        });
+        await pumpEventQueue();
+        expect(offered(), ['ollama/qwen']);
+      },
+    );
+
+    test(
       'applies remembered config before draining prompts queued during setup',
       () async {
         await configStore.saveConfigOption(
