@@ -53,6 +53,9 @@ class _Bridge {
   int turnsInFlight = 0;
   _Attachment? attached;
 
+  /// Whether the agent has the chat's session open.
+  bool sessionOpen = true;
+
   MonkeyMuxAcpBridgeMetadata get metadata => MonkeyMuxAcpBridgeMetadata(
     id: id,
     providerId: _provider,
@@ -221,6 +224,7 @@ class _Connector extends FakeAcpBridgeConnector {
       lastDeliveredSequence: () => attachment.delivered,
       deliveredWholeConversation: (_) =>
           attachment.resumedFrom == 0 && bridge.retainedFrom == 1,
+      agentHasOpen: (_) => bridge.sessionOpen,
       sharesAttach: () => shares,
       isTransportConnected: () => identical(bridge.attached, attachment),
       onClose: () async {
@@ -585,6 +589,16 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       await open();
       await manager.deleteSession(key);
       expect(await store.read(key), isNull);
+    });
+
+    test('opens a session again that ended meanwhile', () async {
+      await saved();
+      bridge.sessionOpen = false;
+      await open();
+      final attachment = host.attachments.single;
+      expect(attachment.resumedFrom, 3);
+      expect(attachment.wire.methods, ['initialize', 'session/resume']);
+      expect(conversation(), ['agent: Hello there']);
     });
 
     test('a window closed before its chat is open leaves no copy', () async {
