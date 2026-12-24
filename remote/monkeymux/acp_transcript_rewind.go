@@ -96,8 +96,13 @@ func (b *acpBridge) recordTranscriptCursorLocked(sessionID string, data json.Raw
 		return known.sessionID == sessionID && known.cursorID == cursorID
 	})
 	if update.Anchor == nil {
-		if at >= 0 && update.Capabilities != nil {
+		switch {
+		case update.Capabilities == nil:
+		case at >= 0:
 			b.transcript.cursors[at].capabilities = update.Capabilities
+		default:
+			// A client keeps these for when the anchor comes.
+			b.noteTranscriptLossLocked(sessionID, load)
 		}
 		return
 	}
@@ -129,7 +134,11 @@ func (b *acpBridge) recordTranscriptCursorLocked(sessionID string, data json.Raw
 		oldest := b.transcript.cursors[0]
 		b.transcript.cursors = slices.Delete(b.transcript.cursors, 0, 1)
 		if !oldest.stale {
-			b.noteTranscriptLossLocked(oldest.sessionID, nil)
+			evicted := oldest.load
+			if evicted != nil && b.transcript.loads[evicted.id] != evicted {
+				evicted = nil
+			}
+			b.noteTranscriptLossLocked(oldest.sessionID, evicted)
 		}
 	}
 	b.transcript.cursors = append(b.transcript.cursors, cursor)

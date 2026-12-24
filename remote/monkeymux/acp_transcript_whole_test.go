@@ -152,6 +152,10 @@ func TestAcpWholeTranscriptEndsWithAnythingLeftOut(t *testing.T) {
 		"cursor without its message": func(t *testing.T, bridge *acpBridge) {
 			publishTranscriptTest(t, bridge, rewindTestCursor("c1", `{"type":"user_message","messageId":"u9","position":"before"}`))
 		},
+		"what a cursor allows before its place": func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"cursor_update","cursorId":"c1","capabilities":{"fork":{}}}}}`)
+			publishTranscriptTest(t, bridge, rewindTestCursor("c1", `{"type":"agent_message","messageId":"a1","position":"after"}`))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bridge := newTestAcpBridge()
@@ -206,6 +210,14 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 		"without an earlier subagent": {func(t *testing.T, bridge *acpBridge) {
 			publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
 			loadWholeTestSession(t, bridge, replay)
+		}, false},
+		"with more cursors than are kept": {func(t *testing.T, bridge *acpBridge) {
+			updates := []string{rewindTestMessage("agent_message_chunk", "a1", "one")}
+			for i := range acpTranscriptCursorsMax + 1 {
+				updates = append(updates, rewindTestCursor(fmt.Sprintf("c%d", i),
+					`{"type":"agent_message","messageId":"a1","position":"after"}`))
+			}
+			loadWholeTestSession(t, bridge, updates...)
 		}, false},
 		"with its subagent": {func(t *testing.T, bridge *acpBridge) {
 			publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
