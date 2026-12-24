@@ -4,6 +4,7 @@ import 'acp_client_capability_service_cases.dart';
 import 'acp_session_manager_cases.dart';
 import 'acp_session_manager_custom_provider_cases.dart';
 import 'acp_session_manager_suggestions_cursors_cases.dart';
+import 'background_ingest_pace_cases.dart';
 import 'clipboard_sharing_service_cases.dart';
 import 'device_debug_service_cases.dart';
 import 'home_screen_shortcut_service_cases.dart';
@@ -23,6 +24,7 @@ void main() {
   registerDomainServicesAcpSessionManagerCustomProviderTests();
   registerDomainServicesAcpSessionManagerTests();
   registerDomainServicesAcpSessionManagerSuggestionsCursorsTests();
+  registerDomainServicesBackgroundIngestPaceTests();
   registerDomainServicesClipboardSharingServiceTests();
   registerDomainServicesDeviceDebugServiceTests();
   registerDomainServicesHomeScreenShortcutServiceTests();

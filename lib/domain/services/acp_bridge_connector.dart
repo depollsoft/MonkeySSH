@@ -71,6 +71,8 @@ final class AcpBridgeSession {
     required Future<void> Function() onClose,
     Stream<Uri>? authBrowserUrls,
     bool Function()? skippedHistoricalReplay,
+    bool Function(String sessionId)? deliveredWholeConversation,
+    MonkeyMuxAcpBridgeMetadata? Function()? handshakeMetadata,
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     AcpInputDelivery Function(String sessionId, Object requestId)?
@@ -94,6 +96,8 @@ final class AcpBridgeSession {
        _isTransportConnected = isTransportConnected,
        _reconnectNow = reconnectNow,
        _skippedHistoricalReplay = skippedHistoricalReplay,
+       _deliveredWholeConversation = deliveredWholeConversation,
+       _handshakeMetadata = handshakeMetadata,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
        _promptDeliveryByRequestId = promptDeliveryByRequestId,
@@ -120,6 +124,8 @@ final class AcpBridgeSession {
   final Stream<Uri> authBrowserUrls;
 
   final bool Function()? _skippedHistoricalReplay;
+  final bool Function(String sessionId)? _deliveredWholeConversation;
+  final MonkeyMuxAcpBridgeMetadata? Function()? _handshakeMetadata;
   final int Function()? _lastDeliveredSequence;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final AcpInputDelivery Function(String sessionId, Object requestId)?
@@ -200,6 +206,15 @@ final class AcpBridgeSession {
   /// Whether fresh transport attach established a remote high-water baseline
   /// instead of downloading historical bridge output.
   bool get skippedHistoricalReplay => _skippedHistoricalReplay?.call() ?? false;
+
+  /// Whether the bridge replayed [sessionId]'s conversation from its first
+  /// message when this attachment opened. Known after [waitForReplay].
+  bool deliveredWholeConversation(String sessionId) =>
+      _deliveredWholeConversation?.call(sessionId) ?? false;
+
+  /// The bridge as it described itself when this attachment last connected.
+  MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
+      _handshakeMetadata?.call();
 
   final Future<void> Function() _onClose;
   Future<void>? _closeFuture;
@@ -747,6 +762,8 @@ final class MonkeyMuxAcpBridgeConnector
       transportErrors: transport.errors,
       authBrowserUrls: transport.authBrowserUrls,
       skippedHistoricalReplay: transport.didSkipHistoricalReplay,
+      deliveredWholeConversation: transport.deliveredWholeConversation,
+      handshakeMetadata: () => transport.handshakeMetadata,
       lastDeliveredSequence: () => transport.lastDeliveredSequence,
       promptDelivery: transport.promptDelivery,
       promptDeliveryByRequestId: (sessionId, requestId) =>
