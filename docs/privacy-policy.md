@@ -42,6 +42,8 @@ Native agent windows and terminal launches run coding agents that are installed 
 
 When you run a command in a native chat, `!` sends the command, exit status and visible terminal text to the agent when the command finishes. Use `!!` to run it on the same server without sending it to the agent. Both modes save an encrypted text snapshot on this device for that chat window. Resuming an agent session in a new window does not carry over those snapshots. Snapshots can include sensitive output. MonkeySSH keeps up to 20 runs per chat and 200 across the device, excludes them from migration transfers, and removes them when you delete the chat or its saved host.
 
+MonkeySSH saves an encrypted copy of your native chats on this device, so that a chat shows at once when you open the app again and your server sends only what is new. A copy holds the conversation, including tool output and attachments shown in it. MonkeySSH keeps up to 64 MB of copies, each for up to seven days after it was last updated. They stay on this device, and backups and migration transfers leave them out. MonkeySSH removes a copy when you close, archive or delete the chat, or delete its saved host.
+
 Agent Management runs package-manager commands (npm, pipx, Homebrew, or the agent's own update command) on your server over SSH to install, repair, or update agents. Those commands download packages from the corresponding registries from your server, not from your device. Version checks query the same registries from your server.
 
 ## Purchases

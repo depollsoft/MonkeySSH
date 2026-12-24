@@ -188,6 +188,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   AcpSessionManagerState _current;
   List<AcpRecentSessionRef> recents;
+
+  /// Chats this device saved, which [showSavedChat] adds to the sessions.
+  final List<AcpSessionState> savedChats = <AcpSessionState>[];
+
+  /// Hosts [loadSavedChats] was called for.
+  final List<int> savedChatLoads = <int>[];
   AcpSessionKey? lastSelected;
   final StreamController<AcpSessionManagerState> _emitter =
       StreamController<AcpSessionManagerState>.broadcast();
@@ -484,6 +490,31 @@ class FakeAcpSessionManager extends AcpSessionManager {
   Stream<AcpSessionManagerState> get states async* {
     yield _current;
     yield* _emitter.stream;
+  }
+
+  @override
+  Future<void> loadSavedChats(int hostId) async => savedChatLoads.add(hostId);
+
+  @override
+  AcpSessionState? showSavedChat({
+    required int hostId,
+    required String providerId,
+    required String bridgeId,
+    required bool Function(String acpSessionId) matches,
+  }) {
+    final saved = savedChats
+        .where(
+          (chat) =>
+              chat.key.hostId == hostId &&
+              chat.key.providerId == providerId &&
+              chat.key.bridgeId == bridgeId &&
+              matches(chat.key.acpSessionId),
+        )
+        .firstOrNull;
+    if (saved == null) return null;
+    savedChats.remove(saved);
+    emit(AcpSessionManagerState(sessions: [..._current.sessions, saved]));
+    return saved;
   }
 
   @override
