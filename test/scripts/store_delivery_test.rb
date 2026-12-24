@@ -117,6 +117,12 @@ class FastfileDeliveryTest < Minitest::Test
     ENV.replace(@env)
   end
 
+  def test_a_screenshot_the_store_refused_is_retried_before_the_job_times_out
+    ENV.delete('SPACESHIP_SCREENSHOT_UPLOAD_TIMEOUT')
+    FastfileHarness.new
+    assert_equal '1', ENV.fetch('SPACESHIP_SCREENSHOT_UPLOAD_TIMEOUT')
+  end
+
   def test_metadata_upload_discovers_previews_from_fastlanes_working_directory
     harness = FastfileHarness.new(preserve_metadata_lane: true)
     harness.lanes[:check_metadata_editable] = proc { '1.2.3' }
@@ -506,6 +512,12 @@ class MacosFastfileDeliveryTest < Minitest::Test
 
       pages
     end
+  end
+
+  def test_a_screenshot_the_store_refused_is_retried_before_the_job_times_out
+    ENV.delete('SPACESHIP_SCREENSHOT_UPLOAD_TIMEOUT')
+    MacosFastfileHarness.new
+    assert_equal '1', ENV.fetch('SPACESHIP_SCREENSHOT_UPLOAD_TIMEOUT')
   end
 
   def test_build_pkg_signs_for_mac_app_store_with_display_name_override
