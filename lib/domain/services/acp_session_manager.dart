@@ -1646,9 +1646,10 @@ class AcpSessionManager {
       }
 
       final liveBridge = remoteBridge!;
+      // The app may have been locked since the copy was read.
       final existing =
           tracked ??
-          (saved != null && saved.chat.continuesOn(liveBridge)
+          (saved != null && !_appLocked && saved.chat.continuesOn(liveBridge)
               ? _trackSavedChat(saved)
               : null);
       var resolved = resolvedLaunch;
@@ -8199,6 +8200,7 @@ class _SessionController {
       .._openSessionId = chat.key.acpSessionId
       .._timelineBuilder = (timeline..rebindClock(clock))
       .._lastAcknowledgedBridgeSequence = chat.sequence
+      .._savedThrough = (chat.key.bridge, chat.sequence)
       .._childParents.addAll(chat.childParents)
       .._childCwds.addAll(chat.childCwds)
       .._childDirectories.addAll(chat.childDirectories)
@@ -8269,7 +8271,7 @@ class _SessionController {
         !_holdsAttachment ||
         !_state.attached ||
         _state.status != AcpConnectionStatus.ready ||
-        _isPromptOpen ||
+        _isAgentWorking ||
         _promptQueue.isNotEmpty ||
         _historyReplayPublicationHeld ||
         _sessionUpdatesApplied != _sessionUpdatesEnqueued ||
@@ -8660,6 +8662,17 @@ class _SessionController {
       _promptActive ||
       _detachedTurnInFlight ||
       _state.promptStatus != AcpPromptStatus.idle;
+
+  /// Whether the agent or a subagent works, on a prompt or by itself. What
+  /// comes next can refer to what only this run of the app knows.
+  bool get _isAgentWorking =>
+      _isPromptOpen ||
+      _backgroundWork.state.agentTurn ||
+      _liveRootExecutionState == AcpSessionExecutionState.running ||
+      _liveRootExecutionState == AcpSessionExecutionState.requiresAction ||
+      _state.v2BackgroundWork.isNotEmpty ||
+      _state.childStates.values.any((child) => _isChildWorking(child.status)) ||
+      (_copilotBridge?.hasActiveTasks ?? false);
 
   bool get _isActivelyLoadingSession =>
       attachment.client.connection.isLoadingSession(_key.acpSessionId);

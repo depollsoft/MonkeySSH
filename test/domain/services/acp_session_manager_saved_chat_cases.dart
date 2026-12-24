@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_copilot_event_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_saved_chat_store.dart';
@@ -39,9 +40,10 @@ typedef _Output = ({
 /// A bridge that outlives the app, as MonkeyMux has them: it numbers its
 /// output and sends whoever attaches what they do not have yet.
 class _Bridge {
-  _Bridge(this.id);
+  _Bridge(this.id, {this.providerId = _provider});
 
   final String id;
+  final String providerId;
   final output = <_Output>[];
   DateTime startedAt = DateTime(2026, 12, 24, 8);
 
@@ -58,7 +60,7 @@ class _Bridge {
 
   MonkeyMuxAcpBridgeMetadata get metadata => MonkeyMuxAcpBridgeMetadata(
     id: id,
-    providerId: _provider,
+    providerId: providerId,
     provider: 'Claude Code',
     commandHash: 'hash',
     state: MonkeyMuxAcpProviderState.running,
@@ -84,6 +86,14 @@ class _Bridge {
     'sessionUpdate': 'agent_message_chunk',
     'messageId': ?id,
     'content': {'type': 'text', 'text': text},
+  });
+
+  /// Ends what the agent does without a prompt.
+  void rests() => update(const {
+    'sessionUpdate': 'usage_update',
+    'used': 5,
+    'size': 10,
+    'cost': {'amount': 1, 'currency': 'USD'},
   });
 }
 
@@ -304,7 +314,7 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
     }) async {
       final result = await manager.reconnectSession(
         hostId: 1,
-        providerId: _provider,
+        providerId: (of ?? key).providerId,
         bridgeId: (of ?? key).bridgeId,
         acpSessionId: (of ?? key).acpSessionId,
         cwd: '/repo',
@@ -509,11 +519,13 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       expect((await store.read(key))!.chat.sequence, 1);
 
       // Not again within the minute, but at the latest when it detaches.
-      bridge.says(' there', id: 'one');
+      bridge
+        ..says(' there', id: 'one')
+        ..rests();
       await Future<void>.delayed(const Duration(milliseconds: 120));
       expect((await store.read(key))!.chat.sequence, 1);
       await manager.detachSession(key);
-      expect((await store.read(key))!.chat.sequence, 2);
+      expect((await store.read(key))!.chat.sequence, 3);
     });
 
     test('does not save what a restart would lose', () async {
@@ -537,6 +549,105 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       await open();
       await manager.detachSession(key);
       expect(await store.read(key), isNull);
+    });
+
+    test('does not save a chat while its agent works by itself', () async {
+      Future<void> expectSaved(int? sequence) async {
+        await manager.detachSession(key);
+        expect((await store.read(key))?.chat.sequence, sequence);
+        await open();
+      }
+
+      void child(String state) => bridge.update({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'child',
+        'state': {'state': state},
+      });
+
+      bridge.says('Hello', id: 'one');
+      await open();
+      child('running');
+      await pumpAcpEventLoop();
+      expect(state().promptStatus, AcpPromptStatus.idle);
+      expect(state().childStates['child']?.status, 'running');
+      await expectSaved(null);
+
+      child('running');
+      await pumpAcpEventLoop();
+      child('idle');
+      await pumpAcpEventLoop();
+      await expectSaved(bridge.output.length);
+
+      final before = bridge.output.length;
+      bridge.says('One more thing', id: 'two');
+      await pumpAcpEventLoop();
+      expect(state().backgroundWork.agentTurn, isTrue);
+      await expectSaved(before);
+
+      bridge
+        ..says(' then', id: 'two')
+        ..rests();
+      await pumpAcpEventLoop();
+      await expectSaved(bridge.output.length);
+    });
+
+    test('does not save a chat while a Copilot task runs', () async {
+      final copilot = _Bridge(
+        'copilot',
+        providerId: AcpBuiltinProviderIds.copilotCli,
+      );
+      bridges[copilot.id] = copilot;
+      host.availableBridges.add(copilot.id);
+      final chat = AcpSessionKey.of(
+        hostId: 1,
+        providerId: copilot.providerId,
+        bridgeId: copilot.id,
+        acpSessionId: 'session-1',
+      );
+      Future<int?> savedAfter(String event) async {
+        copilot.emit(kAcpCopilotSessionEventMethod, {
+          'sessionId': 'session-1',
+          'type': event,
+          'data': const {'toolCallId': 'task'},
+        });
+        await pumpAcpEventLoop();
+        await manager.detachSession(chat);
+        final reopened = await store.read(chat);
+        await open(of: chat);
+        return reopened?.chat.sequence;
+      }
+
+      copilot.says('Hello', id: 'one');
+      await open(of: chat);
+      expect(await savedAfter('subagent.started'), isNull);
+      expect(await savedAfter('subagent.completed'), copilot.output.length);
+    });
+
+    test('does not save again what the copy already has', () async {
+      await saved();
+      final file = directory.listSync(recursive: true).whereType<File>().single;
+      final before = await file.readAsBytes();
+      await open();
+      await manager.detachSession(key);
+      await store.read(key);
+      expect(await file.readAsBytes(), before);
+
+      await open();
+      bridge
+        ..says('More', id: 'two')
+        ..rests();
+      await pumpAcpEventLoop();
+      await manager.detachSession(key);
+      expect((await store.read(key))!.chat.sequence, 5);
+    });
+
+    test('does not show a copy once the app locks', () async {
+      await saved();
+      final opening = open();
+      manager.setAppLocked(locked: true);
+      expect(await opening, isA<AcpSessionLaunchStarted>());
+      expect(host.attachments.single.resumedFrom, 0);
+      manager.setAppLocked(locked: false);
     });
 
     test('reads and shows nothing while the app is locked', () async {

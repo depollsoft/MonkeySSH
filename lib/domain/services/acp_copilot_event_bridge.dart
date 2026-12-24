@@ -381,6 +381,9 @@ final class AcpCopilotEventBridge {
     return notification;
   }
 
+  /// Whether a subagent has started and not ended.
+  bool get hasActiveTasks => _activeTasks.isNotEmpty;
+
   /// Clears all correlation state (for example on reconnect/dispose).
   void reset() {
     discardPendingFusion();
