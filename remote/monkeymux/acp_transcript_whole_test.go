@@ -25,6 +25,7 @@ func loadWholeTestSession(t *testing.T, bridge *acpBridge, replay ...string) {
 }
 
 type wholeTestAttach struct {
+	open   []string
 	whole  []string
 	frames []string
 }
@@ -46,6 +47,7 @@ func attachWholeTest(t *testing.T, bridge *acpBridge) wholeTestAttach {
 			attach.whole = frame.WholeSessions
 			return attach
 		case "hello":
+			attach.open = frame.OpenSessions
 			continue
 		}
 		var notification struct {
@@ -457,13 +459,21 @@ func TestAcpWholeTranscriptEndsWithItsSession(t *testing.T) {
 			end(t, bridge, method, "another")
 			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"end","result":{}}`)
 			assertWhole(t, bridge, true)
+			if open := attachWholeTest(t, bridge).open; !slices.Equal(open, []string{"root"}) {
+				t.Fatalf("open = %q", open)
+			}
 
 			end(t, bridge, method, "root")
 			assertWhole(t, bridge, false)
+			if open := attachWholeTest(t, bridge).open; len(open) != 0 {
+				t.Fatalf("open after %s = %q", method, open)
+			}
 			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"end","result":{}}`)
 			assertWhole(t, bridge, false)
 
-			loadWholeTestSession(t, bridge, transcriptTestChunk("agent_message_chunk", "all of it"))
+			// Nothing of the conversation was lost, so opening it is enough.
+			trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"open","method":"session/resume","params":{"sessionId":"root"}}`)
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"open","result":{}}`)
 			assertWhole(t, bridge, true)
 
 			// Asked for during a load that is answered first.

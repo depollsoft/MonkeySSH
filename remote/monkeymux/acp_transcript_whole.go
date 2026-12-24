@@ -84,35 +84,6 @@ func (b *acpBridge) markLoadsAmbiguousLocked(sessionID string) bool {
 	return found
 }
 
-// acpEndsSession reports whether the agent no longer has a session open once
-// it has answered method for it.
-func acpEndsSession(method string) bool {
-	switch method {
-	case "session/close", "session/delete", "session/archive":
-		return true
-	}
-	return false
-}
-
-// endWholeTranscriptLocked makes the next view of sessionID load it, since a
-// client has asked the agent to end it. The agent may refuse, which costs one
-// load that was not needed. A load in flight may be answered first.
-func (b *acpBridge) endWholeTranscriptLocked(sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	for root := range b.transcript.whole {
-		if b.sameSessionTreeLocked(sessionID, root) {
-			delete(b.transcript.whole, root)
-		}
-	}
-	for _, load := range b.transcript.loads {
-		if !load.newSession && b.sameSessionTreeLocked(load.sessionID, sessionID) {
-			load.lossy = true
-		}
-	}
-}
-
 // treeWorkingLocked reports whether the agent may send output of its own in
 // sessionID's tree: it works on a turn, or a subagent does. One last heard to
 // be working counts however long ago that was.
@@ -247,7 +218,8 @@ func acpChildUpdateLossy(params json.RawMessage, kept *acpChildAssociation) bool
 func (b *acpBridge) wholeSessionsLocked() []string {
 	var sessions []string
 	for sessionID := range b.transcript.whole {
-		if b.loadInTreeLocked(sessionID) || !b.transcriptCursorsPlacedLocked(sessionID) {
+		if _, open := b.openSessions[sessionID]; !open ||
+			b.loadInTreeLocked(sessionID) || !b.transcriptCursorsPlacedLocked(sessionID) {
 			continue
 		}
 		sessions = append(sessions, sessionID)

@@ -827,6 +827,9 @@ class _FakeConnector
   /// Whether the bridge says its replay held the whole conversation.
   bool deliveredWholeConversation = false;
 
+  /// Whether the bridge says the agent has the session open.
+  bool agentHasOpen = true;
+
   /// The turns each new connection's hello says are in flight.
   int? handshakeInFlightTurnCount;
   final Map<String, int> lastDeliveredSequences = <String, int>{};
@@ -997,6 +1000,7 @@ class _FakeConnector
       client: client,
       readStatus: () => bridgeStatus(hostId, bridgeId),
       deliveredWholeConversation: (_) => deliveredWholeConversation,
+      agentHasOpen: (_) => agentHasOpen,
       handshakeMetadata: () => handshakeInFlight == null
           ? null
           : MonkeyMuxAcpBridgeMetadata(
@@ -2865,6 +2869,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpSessionWorkspaceOptions? workspace,
           String cwd = '/repo',
           bool overflow = false,
+          bool agentHasOpen = true,
         }) async {
           final connector = bridge(
             supportsResume: supportsResume,
@@ -2876,6 +2881,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           await manager.detachSession(key);
           connector
             ..deliveredWholeConversation = false
+            ..agentHasOpen = agentHasOpen
             ..waitForReplay = (server) async {
               if (overflow) {
                 connector
@@ -2928,6 +2934,12 @@ void registerDomainServicesAcpSessionManagerTests() {
         test('is resumed when the bridge has no setup for it', () async {
           final (connector, _, _) = await reattach(setup: false);
           expect(asked(connector), ['session/resume']);
+        });
+
+        test('is resumed unless the bridge says its session is open', () async {
+          final (connector, manager, key) = await reattach(agentHasOpen: false);
+          expect(asked(connector), ['session/resume']);
+          expect(texts(manager, key).join(), 'Before and after');
         });
 
         test('is resumed when its workspace changed', () async {
