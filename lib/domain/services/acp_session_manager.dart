@@ -8532,6 +8532,8 @@ class _SessionController {
       return;
     }
     _cwd = cwd;
+    // The agent runs in the old one until it sets the session up again.
+    _workspaceUnsent = true;
     _update((state) => state.copyWith(cwd: cwd));
   }
 
@@ -10971,18 +10973,14 @@ class _SessionController {
       // A newly opened view needs the provider's stored conversation. A live
       // bridge replays provider output, which can omit user prompts, and a
       // successful session/resume can return just the current setup.
-      if ((_needsInitialHistory ||
-              _freshBridge ||
-              attachment.skippedHistoricalReplay ||
-              _historyGapFillable) &&
-          caps.loadSession) {
-        // The transport goes on saying it skipped its replay after the
-        // history was loaded.
-        final needsHistory =
-            _needsInitialHistory ||
-            _freshBridge ||
-            (attachment.skippedHistoricalReplay &&
-                !identical(_historyLoadedOn, attachment));
+      // The transport goes on saying it skipped its replay after this chat got
+      // its history.
+      final needsHistory =
+          _needsInitialHistory ||
+          _freshBridge ||
+          (attachment.skippedHistoricalReplay &&
+              !identical(_historyLoadedOn, attachment));
+      if ((needsHistory || _historyGapFillable) && caps.loadSession) {
         final fillsGap = _historyGap;
         final epoch = _listeningEpoch;
         _historyGapTried = true;

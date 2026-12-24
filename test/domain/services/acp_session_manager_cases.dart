@@ -2739,12 +2739,13 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpSessionManager manager, {
           AcpSessionWorkspaceOptions? workspace,
           String acpSessionId = session,
+          String cwd = '/repo',
         }) => manager.reconnectSession(
           hostId: 1,
           providerId: AcpBuiltinProviderIds.copilotCli,
           bridgeId: 'bridge',
           acpSessionId: acpSessionId,
-          cwd: '/repo',
+          cwd: cwd,
           workspace: workspace,
         );
 
@@ -2826,6 +2827,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         test('shows a turn that began after the bridge was listed', () async {
           final connector = bridge()
             ..deliveredWholeConversation = true
+            ..skippedHistoricalReplay = true
             ..handshakeInFlightTurnCount = 1
             ..bridgeStatusInFlightTurnCount = 1;
           connector.remoteMetadata = [
@@ -2861,6 +2863,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           bool setup = true,
           bool supportsResume = true,
           AcpSessionWorkspaceOptions? workspace,
+          String cwd = '/repo',
           bool overflow = false,
         }) async {
           final connector = bridge(
@@ -2902,7 +2905,7 @@ void registerDomainServicesAcpSessionManagerTests() {
               }
             };
           expect(
-            await attach(manager, workspace: workspace),
+            await attach(manager, workspace: workspace, cwd: cwd),
             isA<AcpSessionLaunchStarted>(),
           );
           return (connector, manager, key);
@@ -2934,6 +2937,12 @@ void registerDomainServicesAcpSessionManagerTests() {
             ),
           );
           expect(asked(connector), ['session/resume']);
+        });
+
+        test('is resumed when its directory changed', () async {
+          final (connector, manager, key) = await reattach(cwd: '/elsewhere');
+          expect(asked(connector), ['session/resume']);
+          expect(manager.state.byKeyValue(key.value)!.cwd, '/elsewhere');
         });
 
         test('is loaded when the bridge lost what it missed', () async {
