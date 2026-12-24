@@ -441,3 +441,38 @@ func TestAcpTranscriptCursorStaysWhereItWasPlaced(t *testing.T) {
 	}
 	assertWhole(t, bridge, true)
 }
+
+// The bridge can outlive a session, for the others it runs. A view of one that
+// the agent has ended must have it loaded again before it sends a prompt.
+func TestAcpWholeTranscriptEndsWithItsSession(t *testing.T) {
+	end := func(t *testing.T, bridge *acpBridge, method, session string) {
+		t.Helper()
+		trackTranscriptTestRequest(t, bridge, fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":"end","method":%q,"params":{"sessionId":%q}}`, method, session))
+	}
+	for _, method := range []string{"session/close", "session/delete", "session/archive"} {
+		t.Run(method, func(t *testing.T) {
+			bridge := newTestAcpBridge()
+			startWholeTestSession(t, bridge)
+			end(t, bridge, method, "another")
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"end","result":{}}`)
+			assertWhole(t, bridge, true)
+
+			end(t, bridge, method, "root")
+			assertWhole(t, bridge, false)
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"end","result":{}}`)
+			assertWhole(t, bridge, false)
+
+			loadWholeTestSession(t, bridge, transcriptTestChunk("agent_message_chunk", "all of it"))
+			assertWhole(t, bridge, true)
+
+			// Asked for during a load that is answered first.
+			trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":"root"}}`)
+			publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "all of it"))
+			end(t, bridge, method, "root")
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"end","result":{}}`)
+			assertWhole(t, bridge, false)
+		})
+	}
+}

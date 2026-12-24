@@ -2690,6 +2690,9 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	if replayingLoad || envelope.method == "session/new" {
 		b.startTranscriptLoadLocked(id, envelope.method, envelope.Params)
 	}
+	if acpEndsSession(envelope.method) {
+		b.endWholeTranscriptLocked(acpSessionID(envelope.Params))
+	}
 	if envelope.method == "session/prompt" || envelope.method == "_session/steering" {
 		b.recordPromptTranscriptLocked(id, envelope.method, envelope.Params)
 	}
