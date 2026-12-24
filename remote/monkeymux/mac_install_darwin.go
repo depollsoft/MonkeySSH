@@ -69,7 +69,7 @@ func macManagementCommand(args []string) error {
 	return nil
 }
 
-// Record the immutable hard link at process startup. Daemons inherit
+// Record the immutable archive at process startup. Daemons inherit
 // protection from their parent, and a foreground attach via current
 // inherits the launcher's lock descriptor across exec.
 func init() {
@@ -112,9 +112,11 @@ func init() {
 	helperExecutable = func() (string, error) { return path, nil }
 }
 
-// Launch the server at its stable path only when current is the same
-// executable as the client's selected archive. Hold the shared lock until
-// the child has pinned itself and answered its startup handshake.
+// Launch the server at its stable path only when current holds the same
+// build as the client's selected archive. The server is what macOS asks
+// about when an agent opens a protected folder, so its path must outlive an
+// update. Hold the shared lock until the child has pinned itself and
+// answered its startup handshake.
 func daemonExecutable() (string, func(), error) {
 	exe, err := helperExecutable()
 	if err != nil {

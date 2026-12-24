@@ -382,6 +382,8 @@ final _signedMacArchive = RegExp(
   r'/(darwin-(?:arm64|amd64))/monkeymux$',
 );
 
+// Prefer current, whose path stays the same across updates, but only while it
+// holds the selected build. It is a copy of the archive, not a link to it.
 // Hold the install-root lock across exec (-e). Starting with 0.1.312 the
 // helper validates the inherited descriptor and selected archive, then
 // closes the descriptor as soon as it has pinned itself. Older builds would
@@ -391,7 +393,8 @@ const _macAttachScript =
     'unset MONKEYMUX_ATTACH_LOCK; '
     'if zmodload zsh/system 2>/dev/null && '
     r'zsystem flock -r -e -f lockfd -t 2 "${pin:h:h:h}" 2>/dev/null; then '
-    r'if [[ ! -L $current && $current -ef $pin ]]; then '
+    r'if [[ -f $current && ! -L $current ]] && '
+    r'/usr/bin/cmp -s "$current" "$pin"; then '
     r'export MONKEYMUX_ATTACH_LOCK="$lockfd:${pin:h:h:t}"; exe=$current; '
     r'else zsystem flock -u "$lockfd" || exit 126; fi; fi; '
     r'[[ -f $pin && ! -L $pin ]] || exit 126; '

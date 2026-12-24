@@ -9,8 +9,9 @@ import (
 	"time"
 )
 
-// Legacy helpers predate the lifetime lock. Match mapped executables by
-// device and inode so a launcher symlink or a renamed hard link works too.
+// Legacy helpers predate the lifetime lock, and ran from a hard link to
+// their archive. Match mapped executables by device and inode so a launcher
+// symlink or a renamed hard link works too.
 // Ask lsof for numbers only. Refuse to prune on failure or incomplete output.
 func runningBuilds() map[buildIdentity]bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -41,7 +42,9 @@ func runningBuilds() map[buildIdentity]bool {
 			result[buildIdentity{device, inode}] = true
 		}
 	}
-	exe, err := helperExecutable()
+	// Look for the file this process runs from, not the archive it is pinned
+	// to: a helper started from current runs from a copy.
+	exe, err := os.Executable()
 	if err != nil {
 		return nil
 	}

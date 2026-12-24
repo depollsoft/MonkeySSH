@@ -150,6 +150,15 @@ func (s buildStore) prune(exe, launcher string, now time.Time, running func() ma
 	if err != nil || !current.Mode().IsRegular() {
 		return 0
 	}
+	isCurrent := func(_ string, info os.FileInfo) bool { return os.SameFile(info, current) }
+	if target == s.path("current") {
+		// The signed default is a copy, so find its archive by content.
+		digest, err := macDigest(target)
+		if err != nil {
+			return 0
+		}
+		isCurrent = func(slot string, _ os.FileInfo) bool { return holdsMacBuild(slot, digest) }
+	}
 	var builds []installedBuild
 	var version string
 	mac := strings.HasPrefix(s.platform, "darwin-")
@@ -167,7 +176,7 @@ func (s buildStore) prune(exe, launcher string, now time.Time, running func() ma
 		if err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
 			continue
 		}
-		if os.SameFile(info, current) {
+		if isCurrent(entry.Name(), info) {
 			version = v
 		}
 		builds = append(builds, installedBuild{entry.Name(), v, signed, info})
@@ -197,7 +206,7 @@ func (s buildStore) prune(exe, launcher string, now time.Time, running func() ma
 	cutoff := now.Add(-buildGracePeriod)
 	removed := 0
 	for _, b := range builds {
-		if helperNewer(b.version, version) || os.SameFile(b.file, selected) || os.SameFile(b.file, current) {
+		if helperNewer(b.version, version) || os.SameFile(b.file, selected) || isCurrent(b.slot, b.file) {
 			continue
 		}
 		if helperNewer(version, b.version) && len(keep) < 2 && !keep[b.version] {

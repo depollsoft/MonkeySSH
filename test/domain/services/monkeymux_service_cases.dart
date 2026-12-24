@@ -157,7 +157,7 @@ void registerDomainServicesMonkeymuxServiceTests() {
     group('buildMonkeyMuxAttachCommand', () {
       for (final platform in ['darwin-arm64', 'darwin-amd64']) {
         test(
-          'signed $platform attach follows current only while it is the pinned file',
+          'signed $platform attach follows current only while it holds the pinned build',
           () async {
             final home = await Directory.systemTemp.createTemp("mux 'home' ");
             addTearDown(() => home.delete(recursive: true));
@@ -213,22 +213,25 @@ exit 17
             }
 
             Future<void> promote() async {
-              final link = await Process.run('ln', [pin.path, current.path]);
-              expect(link.exitCode, 0, reason: link.stderr as String);
+              await pin.copy(current.path);
             }
 
             // Reuse one prepared command across promotion, a same-version
-            // rebuild (identical bytes, different inode), and rollback.
+            // rebuild (different bytes), a missing or linked default, the
+            // hard link that helpers before 0.1.342 used, and rollback.
             await promote();
             await expectAttach(current);
-            await current.delete();
-            await pin.copy(current.path);
+            await current.writeAsString('# rebuild\n', mode: FileMode.append);
             await expectAttach(pin);
             await current.delete();
             await expectAttach(pin);
             final alias = await Link(current.path).create(pin.path);
             await expectAttach(pin);
             await alias.delete();
+            final link = await Process.run('ln', [pin.path, current.path]);
+            expect(link.exitCode, 0, reason: link.stderr as String);
+            await expectAttach(current);
+            await current.delete();
             await promote();
             await expectAttach(current);
           },
