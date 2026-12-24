@@ -3,13 +3,16 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
@@ -71,6 +74,8 @@ const _toolCalls = 'acp-tool-group-header';
 // How the key starts of the row that opens the work of another agent.
 const _handedOff = 'subagent-child';
 const _requiredWindows = {_fixWindow, _deployWindow, _reviewWindow, _vimWindow};
+const _keyName = _onMac ? 'Laptop key' : 'Phone key';
+const _keyFingerprint = _onMac ? 'laptop-key' : 'phone-key';
 const _previewForwardName = 'Banana Stand';
 // The dev server's port on the capture host.
 const _previewPort = int.fromEnvironment('STORE_SCREENSHOT_PREVIEW_PORT');
@@ -167,7 +172,17 @@ const _targets = <String, TargetPlatform>{
   'android_phone': TargetPlatform.android,
   'android_7_tablet': TargetPlatform.android,
   'android_10_tablet': TargetPlatform.android,
+  'mac': TargetPlatform.macOS,
 };
+
+const _onMac = _targetName == 'mac';
+
+/// What StoreCapturePlugin in macos/Runner does for the captures on a Mac.
+const _macWindow = MethodChannel('xyz.depollsoft.monkeyssh/store_capture');
+const _macWindowSize = Size(1120, 680);
+
+/// The pixels of a Mac capture per point, on every display.
+const _macScale = 3.0;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -200,6 +215,13 @@ Future<void> main() async {
   if (_workspacePath.isEmpty) {
     stderr.writeln('STORE_SCREENSHOT_WORKSPACE_PATH is required.');
     exit(64);
+  }
+  // The keychain of a Mac belongs to its owner.
+  // ignore: invalid_use_of_visible_for_testing_member
+  FlutterSecureStorage.setMockInitialValues({});
+  if (_onMac) {
+    // The app would stop drawing behind other windows.
+    SystemChannels.lifecycle.setMessageHandler((_) async => null);
   }
   registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   registerFallbackValue(_fallbackOffer);
@@ -301,11 +323,11 @@ Future<int> _seedDatabase(
 
   final keyId = await keyRepository.insert(
     SshKeysCompanion.insert(
-      name: 'Phone key',
+      name: _keyName,
       keyType: 'ed25519',
       publicKey: publicKey,
       privateKey: privateKey,
-      fingerprint: const Value('SHA256:phone-key'),
+      fingerprint: const Value('SHA256:$_keyFingerprint'),
     ),
   );
 
@@ -449,6 +471,12 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   }
 
   Future<void> _runScreenshotFlow() async {
+    if (_onMac) {
+      await _macWindow.invokeMethod<void>('resize', {
+        'width': _macWindowSize.width,
+        'height': _macWindowSize.height,
+      });
+    }
     await _connect(widget.terminalHostId);
     await _ensureMuxReady();
     for (final (index, scene) in _sceneNames.indexed) {
@@ -487,8 +515,14 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
         _go('$_terminalRoute&showKeyboard=1');
         await _settle(const Duration(seconds: 3));
       case 'trust':
-        _go('/keys');
-        await _waitForText('Phone key');
+        if (_onMac) {
+          // Beside the sidebar, where a wide window has them.
+          _go('/');
+          await _tapText('Keys');
+        } else {
+          _go('/keys');
+        }
+        await _waitForText(_keyName);
       default:
         throw StateError('Unknown store scene $scene.');
     }
@@ -537,14 +571,15 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     }
   }
 
-  /// The extra keys belong to the terminal; chats read better without them.
+  /// The extra keys belong to the terminal; chats read better without them. A Mac
+  /// has the keys already.
   Future<void> _showExtraKeys({required bool visible}) => ref
       .read(showKeyboardToolbarNotifierProvider.notifier)
       .setVisible(visible: visible);
 
   /// Opens the named MonkeyMux window by tapping its row.
   Future<void> _openWindow(String name) async {
-    await _showExtraKeys(visible: name == _vimWindow);
+    await _showExtraKeys(visible: name == _vimWindow && !_onMac);
     await _expandWindowList();
     final title = await _windowTitle(name);
     await _scrollTo(title);
@@ -750,10 +785,57 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     if (scene != 'terminal') FocusManager.instance.primaryFocus?.unfocus();
     await _settle(const Duration(milliseconds: 300));
     _sendMarks();
+    final picture = _onMac ? await _drawMacWindow(scene) : null;
     debugPrintSynchronously(
-      'STORE_SCREENSHOT_READY ${jsonEncode({'scene': scene, 'index': index + 1, 'pose': ?pose})}',
+      'STORE_SCREENSHOT_READY ${jsonEncode({'scene': scene, 'index': index + 1, 'pose': ?pose, 'picture': ?picture})}',
     );
     await Future<void>.delayed(_postReadyCaptureDelay);
+  }
+
+  /// Draws what the window shows into a file and returns its path. From outside,
+  /// a capture would need the permission to record the screen, an unlocked Mac
+  /// and a Retina display.
+  Future<String> _drawMacWindow(String scene) async {
+    final view = RendererBinding.instance.renderViews.first;
+    final density = view.flutterView.devicePixelRatio;
+    final size = view.size * _macScale;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)
+      ..drawImage(
+        await (view.debugLayer! as OffsetLayer).toImage(
+          Offset.zero & (view.size * density),
+          pixelRatio: _macScale / density,
+        ),
+        Offset.zero,
+        Paint(),
+      );
+    // Web pages are not Flutter's, so they come as pictures of their own.
+    final pages = await _macWindow.invokeListMethod<Map<Object?, Object?>>(
+      'webPages',
+      {'scale': _macScale},
+    );
+    for (final page in pages!) {
+      final picture = await decodeImageFromList(page['png']! as Uint8List);
+      canvas.drawImageRect(
+        picture,
+        Offset.zero & Size(picture.width.toDouble(), picture.height.toDouble()),
+        Rect.fromLTWH(
+          (page['x']! as double) * _macScale,
+          (page['y']! as double) * _macScale,
+          (page['width']! as double) * _macScale,
+          (page['height']! as double) * _macScale,
+        ),
+        Paint()..filterQuality = FilterQuality.high,
+      );
+    }
+    final window = await recorder.endRecording().toImage(
+      size.width.round(),
+      size.height.round(),
+    );
+    final data = await window.toByteData(format: ui.ImageByteFormat.png);
+    final file = File('${Directory.systemTemp.path}/$scene.png');
+    await file.writeAsBytes(data!.buffer.asUint8List());
+    return file.path;
   }
 
   /// Prints the on-screen widget positions. Logs cut long lines, so they travel

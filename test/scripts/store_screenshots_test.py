@@ -77,6 +77,21 @@ class SceneContractTest(unittest.TestCase):
                 self.assertNotIn(character, text)
         self.assertIn('your iPad forgot', store_media.scene_copy('terminal', 'iPad')['detail'])
 
+    def test_scenes_can_say_something_else_on_one_device(self):
+        for name, scene in store_media.SCENES.items():
+            for device in store_media.STORE_PAGES:
+                there = store_media.scene_on(name, device)
+                self.assertEqual(there, {**scene, **scene.get(device, {})})
+                self.assertLessEqual(set(scene.get(device, {})), {'headline', 'detail', 'shows'})
+        copy = store_media.scene_copy('approval', 'Mac', 'mac')
+        self.assertIn('click Yes', copy['detail'])
+        self.assertEqual(copy['headline'], store_media.SCENES['approval']['headline'])
+        # Nobody taps on a Mac, and it has all of its keys.
+        for name in store_media.SCENES:
+            copy = store_media.scene_copy(name, 'Mac', 'mac')
+            self.assertEqual(len(copy['headline'].splitlines()), 2, name)
+            self.assertNotRegex(copy['headline'] + copy['detail'], r'\b(tap|bed|forgot)\b')
+
     def test_every_capture_target_has_store_pages(self):
         self.assertEqual(set(capture.TARGETS), set(store_media.STORE_PAGES))
         paths = [
@@ -302,6 +317,7 @@ class CaptureTest(unittest.TestCase):
             names('android'), ['android_phone', 'android_7_tablet', 'android_10_tablet'],
         )
         self.assertEqual(names('both'), list(capture.TARGETS))
+        self.assertEqual(names('mac'), ['mac'])
         self.assertEqual(names('ios_ipad'), ['ios_ipad'])
 
     def test_rendering_and_the_gallery_never_start_a_workspace(self):
@@ -317,7 +333,7 @@ class CaptureTest(unittest.TestCase):
         render.assert_called_once_with(capture.TARGETS['ios_ipad'], ['home'])
         gallery.assert_called_once_with()
 
-    def _run_app(self, lines, missing, returncode=0):
+    def _run_app(self, lines, missing, returncode=0, target='ios_phone'):
         process = Mock(stdout=iter(line + '\n' for line in lines), returncode=returncode)
         with patch.object(capture, 'flutter_environment', return_value={}), \
              patch.object(capture, 'flutter_command', return_value=['flutter']), \
@@ -325,7 +341,7 @@ class CaptureTest(unittest.TestCase):
              patch.object(capture, '_capture_screen') as screen, \
              patch.object(capture, 'terminate_process') as terminate:
             try:
-                capture._run_capture_app(capture.TARGETS['ios_phone'], 'device', [], missing)
+                capture._run_capture_app(capture.TARGETS[target], 'device', [], missing)
             finally:
                 terminate.assert_called_once_with(process, timeout=20)
         return screen
@@ -355,6 +371,22 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(
             [call.args[2].name for call in screen.call_args_list], ['chat.png', 'home.png'],
         )
+
+    def test_the_mac_app_draws_its_own_captures(self):
+        missing = ['chat']
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(capture, 'CAPTURES', Path(directory) / 'raw'):
+            picture = Path(directory) / 'drawn.png'
+            picture.write_text('the window')
+            screen = self._run_app([
+                *self._marks('{}'),
+                capture.READY_MARKER + json.dumps({'scene': 'chat', 'picture': str(picture)}),
+                capture.DONE_MARKER,
+            ], missing, target='mac')
+            self.assertEqual((Path(directory) / 'raw/mac/chat.png').read_text(), 'the window')
+            self.assertFalse(picture.exists())
+        self.assertEqual(missing, [])
+        screen.assert_not_called()
 
     def test_app_failures_stop_flutter(self):
         for lines, message in (
@@ -435,9 +467,16 @@ class CaptureTest(unittest.TestCase):
                     ).returncode == 0,
                     f'nothing reads {name}',
                 )
+            env = {}
             with patch.object(capture.subprocess, 'run') as run:
-                command = capture.flutter_command(target, 'device', {}, defines)
+                command = capture.flutter_command(target, 'device', env, defines)
             self.assertEqual(command[:2], ['flutter', 'run'])
+            # Without its own ID, the Mac app would open its owner's data.
+            self.assertEqual(
+                env.get('FLUTTER_XCODE_PRODUCT_BUNDLE_IDENTIFIER'),
+                capture.MAC_BUNDLE_ID if target.name == 'mac' else None,
+            )
+            self.assertEqual('--flavor' in command, target.platform == 'ios')
             build = run.call_args.args[0] if target.platform == 'android' else command
             self.assertEqual(run.called, target.platform == 'android')
             self.assertEqual(build[-len(defines):], defines)
@@ -606,13 +645,15 @@ class PageTest(unittest.TestCase):
     def test_copies_of_a_page_are_read_once_unless_they_stand_for_another_scene(self):
         with tempfile.TemporaryDirectory() as directory:
             pages = {
-                Path(directory) / 'production-1.png': 'chat',
-                Path(directory) / 'private-1.png': 'chat',
-                Path(directory) / 'production-2.png': 'approval',
+                Path(directory) / page: store_media.SCENES[scene] for page, scene in (
+                    ('production-1.png', 'chat'), ('private-1.png', 'chat'), ('production-2.png', 'approval'),
+                )
             }
             for path in pages:
                 path.write_text('the chat page')
-            self.assertEqual(list(validate.unique_pages(pages).values()), ['chat', 'approval'])
+            self.assertEqual(
+                [scene['name'] for scene in validate.unique_pages(pages).values()], ['chat', 'approval'],
+            )
 
 
 class DemoWorkspaceTest(unittest.TestCase):

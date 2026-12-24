@@ -19,11 +19,11 @@ from store_media import ROOT, SCENES, STORE_PAGES, compact, display_path
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        'platform', choices=['ios', 'android', 'both'], nargs='?', default='both',
-        help='Which screenshots to check. ios includes the iPhone Duo.',
+        'platform', choices=['ios', 'android', 'mac', 'both'], nargs='?', default='both',
+        help='Which screenshots to check. ios includes the iPhone Duo, both the Mac.',
     )
     wanted = parser.parse_args().platform
-    pages: dict[Path, str] = {}
+    pages: dict[Path, dict] = {}
     for device, (size, patterns) in STORE_PAGES.items():
         if wanted != 'both' and not device.startswith(wanted):
             continue
@@ -31,7 +31,7 @@ def main() -> None:
             for pattern in patterns:
                 path = ROOT / pattern.format(index=index)
                 validate_file(path, size)
-                pages[path] = scene
+                pages[path] = store_media.scene_on(scene, device)
     validate_content(unique_pages(pages))
 
 
@@ -49,21 +49,21 @@ def validate_file(path: Path, expected: tuple[int, int]) -> None:
     print(f'Validated {display_path(path)} ({size[0]}x{size[1]})')
 
 
-def unique_pages(pages: dict[Path, str]) -> dict[Path, str]:
+def unique_pages(pages: dict[Path, dict]) -> dict[Path, dict]:
     """Drops copies of a scene: both Google Play listings show the same pages.
     A copy in the place of another scene stays, and fails."""
     unique: dict[tuple[str, str], Path] = {}
     for path, scene in pages.items():
-        unique.setdefault((scene, hashlib.sha256(path.read_bytes()).hexdigest()), path)
+        unique.setdefault((scene['name'], hashlib.sha256(path.read_bytes()).hexdigest()), path)
     return {path: pages[path] for path in unique.values()}
 
 
-def validate_content(pages: dict[Path, str]) -> None:
+def validate_content(pages: dict[Path, dict]) -> None:
     if platform.system() != 'Darwin' or shutil.which('swift') is None:
         raise RuntimeError('Reading the screenshots needs macOS with Swift and Vision.')
     for path, text in store_media._ocr_texts(list(pages)).items():
         store_media.reject_private_content(display_path(path), text)
-        require_scene(path, text, SCENES[pages[path]])
+        require_scene(path, text, pages[path])
 
 
 def has(found: str, wanted: str) -> bool:

@@ -11,6 +11,9 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     AppPermissionsPlugin.register(in: flutterViewController)
+    #if DEBUG
+      StoreCapturePlugin.register(in: flutterViewController)
+    #endif
     if let appDelegate = NSApplication.shared.delegate as? AppDelegate {
       appDelegate.setupFlutterMethodChannels(with: flutterViewController)
     }
