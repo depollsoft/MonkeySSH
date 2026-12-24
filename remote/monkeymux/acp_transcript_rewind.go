@@ -76,8 +76,9 @@ func parseAcpTranscriptEntity(data json.RawMessage) (acpTranscriptEntity, bool) 
 }
 
 // recordTranscriptCursorLocked remembers where an announced cursor sits and
-// what the agent allows there. Only an update that carries an anchor places
-// it. Like the client, one that omits the capabilities keeps the earlier ones.
+// what the agent allows there. Like the client, the first update that carries
+// an anchor places it, and it stays there until a load replays the session. An
+// update that omits the capabilities keeps the earlier ones.
 func (b *acpBridge) recordTranscriptCursorLocked(sessionID string, data json.RawMessage) {
 	update, ok := parseAcpTranscriptEntity(data)
 	if !ok {
@@ -95,7 +96,9 @@ func (b *acpBridge) recordTranscriptCursorLocked(sessionID string, data json.Raw
 	at := slices.IndexFunc(b.transcript.cursors, func(known acpTranscriptCursor) bool {
 		return known.sessionID == sessionID && known.cursorID == cursorID
 	})
-	if update.Anchor == nil {
+	placed := at >= 0 && !b.transcript.cursors[at].stale &&
+		(load == nil || b.transcript.cursors[at].load == load)
+	if update.Anchor == nil || placed {
 		switch {
 		case update.Capabilities == nil:
 		case at >= 0:

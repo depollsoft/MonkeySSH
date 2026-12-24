@@ -219,6 +219,33 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 			}
 			loadWholeTestSession(t, bridge, updates...)
 		}, false},
+		"refused with output too large to keep": {func(t *testing.T, bridge *acpBridge) {
+			failWholeTestLoad(t, bridge,
+				transcriptTestChunk("agent_message_chunk", strings.Repeat("x", acpTranscriptEntryMaxBytes)))
+		}, false},
+		"refused with output of an unknown kind": {func(t *testing.T, bridge *acpBridge) {
+			failWholeTestLoad(t, bridge, transcriptTestChunk("hologram_update", "new"))
+		}, false},
+		"refused during a prompt": {func(t *testing.T, bridge *acpBridge) {
+			transcriptTestPrompt(t, bridge, "session/prompt", 1, "question")
+			failWholeTestLoad(t, bridge)
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}`)
+		}, true},
+		"with a subagent still at work": {func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, string(subagentUpdate("root", "child", `{"state":"running"}`)))
+			loadWholeTestSession(t, bridge, childAnnouncement("root", "child"), replay, sessionChunk("child", "now"))
+		}, false},
+		"with a subagent that is done": {func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, string(subagentUpdate("root", "child", `{"state":"running"}`)))
+			publishTranscriptTest(t, bridge, string(subagentUpdate("root", "child", `{"state":"idle"}`)))
+			loadWholeTestSession(t, bridge, childAnnouncement("root", "child"), replay, sessionChunk("child", "then"))
+		}, true},
+		"resumed from the start": {func(t *testing.T, bridge *acpBridge) {
+			resumeWholeTestSession(t, bridge, `{"type":"start"}`, replay)
+		}, true},
+		"resumed from a cursor": {func(t *testing.T, bridge *acpBridge) {
+			resumeWholeTestSession(t, bridge, `{"type":"cursor","cursorId":"c1"}`, replay)
+		}, false},
 		"with its subagent": {func(t *testing.T, bridge *acpBridge) {
 			publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
 			loadWholeTestSession(t, bridge, childAnnouncement("root", "child"), replay)
@@ -231,6 +258,16 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 			assertWhole(t, bridge, test.want)
 		})
 	}
+}
+
+func resumeWholeTestSession(t *testing.T, bridge *acpBridge, from string, replay ...string) {
+	t.Helper()
+	trackTranscriptTestRequest(t, bridge, fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":"load","method":"session/resume","params":{"sessionId":"root","replayFrom":%s}}`, from))
+	for _, update := range replay {
+		publishTranscriptTest(t, bridge, update)
+	}
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
 }
 
 func failWholeTestLoad(t *testing.T, bridge *acpBridge, replay ...string) {
@@ -301,4 +338,41 @@ func TestAcpTranscriptTailEndsWithTheCursorsInPlace(t *testing.T) {
 	if want := []string{"agent_message_chunk:one"}; !slices.Equal(attach.frames, want) || len(attach.whole) != 1 {
 		t.Fatalf("attach after a rewind = %+v, want %q", attach, want)
 	}
+}
+
+// A client that saw the first anchor does not move the cursor, so one that
+// attaches later must not either. A load starts over.
+func TestAcpTranscriptCursorStaysWhereItWasPlaced(t *testing.T) {
+	anchor := func(bridge *acpBridge) string {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		if len(bridge.transcript.cursors) != 1 {
+			t.Fatalf("cursors = %d, want 1", len(bridge.transcript.cursors))
+		}
+		cursor := bridge.transcript.cursors[0]
+		return cursor.entityID + string(cursor.capabilities)
+	}
+	at := func(message string) string {
+		return rewindTestCursor("c1", fmt.Sprintf(`{"type":"agent_message","messageId":%q,"position":"after"}`, message))
+	}
+	bridge := newTestAcpBridge()
+	startWholeTestSession(t, bridge)
+	publishTranscriptTest(t, bridge, rewindTestMessage("agent_message_chunk", "a1", "one"))
+	publishTranscriptTest(t, bridge, at("a1"))
+	publishTranscriptTest(t, bridge, rewindTestMessage("agent_message_chunk", "a2", "two"))
+	publishTranscriptTest(t, bridge, at("a2"))
+	if got := anchor(bridge); !strings.HasPrefix(got, "a1") {
+		t.Fatalf("cursor at %s, want a1", got)
+	}
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"cursor_update","cursorId":"c1","anchor":{"type":"agent_message","messageId":"a2","position":"after"},"capabilities":{"fork":{}}}}}`)
+	if got, want := anchor(bridge), `a1{"fork":{}}`; got != want {
+		t.Fatalf("cursor = %s, want %s", got, want)
+	}
+	loadWholeTestSession(t, bridge,
+		rewindTestMessage("agent_message_chunk", "b1", "one"),
+		rewindTestMessage("agent_message_chunk", "b2", "two"), at("b2"), at("b1"))
+	if got := anchor(bridge); !strings.HasPrefix(got, "b2") {
+		t.Fatalf("cursor after a load at %s, want b2", got)
+	}
+	assertWhole(t, bridge, true)
 }

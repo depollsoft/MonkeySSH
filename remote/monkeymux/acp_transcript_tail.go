@@ -105,9 +105,11 @@ type acpTranscriptLoad struct {
 	// newSession is a session/new, which starts an empty conversation.
 	newSession    bool
 	sawTranscript bool
-	// lossy marks a load whose replay was not all kept, or that came mixed
-	// with other output.
+	// lossy marks a load whose replay was not all kept.
 	lossy bool
+	// partial marks a load whose replay is not the whole conversation, or
+	// cannot be told from what the agent sends meanwhile.
+	partial bool
 	// returned holds the children a rewind had removed that this load lists.
 	// They go again if it fails.
 	returned map[string]bool
@@ -183,8 +185,8 @@ func (b *acpBridge) startTranscriptLoadLocked(id, method string, params json.Raw
 		newSession: method == "session/new",
 	}
 	if !load.newSession {
-		load.lossy = b.markLoadsAmbiguousLocked(load.sessionID) ||
-			b.promptInFlightLocked(load.sessionID) || b.hostTurns[load.sessionID] != nil
+		load.partial = b.markLoadsAmbiguousLocked(load.sessionID) ||
+			b.treeWorkingLocked(load.sessionID) || !acpLoadsFromStart(method, params)
 	}
 	b.transcript.loads[id] = load
 }
@@ -268,8 +270,8 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 	b.sealTranscriptLocked()
 	defer b.trimTranscriptLocked()
 	if !succeeded {
-		if load.sawTranscript {
-			// Live output that came with it goes too.
+		if !load.newSession && (load.sawTranscript || load.lossy) {
+			// Live output that came with it goes too, or was never kept.
 			b.noteTranscriptLossLocked(load.sessionID, nil)
 		}
 		// A failed load's partial replay is not the conversation.
@@ -324,7 +326,7 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 			cursor.stale = true
 		}
 	}
-	if load.lossy {
+	if load.lossy || load.partial {
 		b.noteTranscriptLossLocked(load.sessionID, nil)
 	} else {
 		b.noteWholeTranscriptLocked(load.sessionID)

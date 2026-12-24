@@ -77,11 +77,40 @@ func (b *acpBridge) markLoadsAmbiguousLocked(sessionID string) bool {
 	found := false
 	for _, load := range b.transcript.loads {
 		if !load.newSession && b.sameSessionTreeLocked(load.sessionID, sessionID) {
-			load.lossy = true
+			load.partial = true
 			found = true
 		}
 	}
 	return found
+}
+
+// treeWorkingLocked reports whether the agent may send output of its own in
+// sessionID's tree: it works on a turn, or a subagent does. One last heard to
+// be working counts however long ago that was.
+func (b *acpBridge) treeWorkingLocked(sessionID string) bool {
+	if b.promptInFlightLocked(sessionID) || b.hostTurns[sessionID] != nil || b.handoffBusy[sessionID] {
+		return true
+	}
+	for child := range b.subagents {
+		if b.sameSessionTreeLocked(child, sessionID) {
+			return true
+		}
+	}
+	return false
+}
+
+// acpLoadsFromStart reports whether a load asks for all of the conversation. A
+// v2 session/resume can ask for the part after a cursor instead.
+func acpLoadsFromStart(method string, params json.RawMessage) bool {
+	if method != "session/resume" {
+		return true
+	}
+	var resume struct {
+		ReplayFrom struct {
+			Type string `json:"type"`
+		} `json:"replayFrom"`
+	}
+	return json.Unmarshal(params, &resume) == nil && resume.ReplayFrom.Type == "start"
 }
 
 // replayingLoadLocked returns the load in flight that owns what arrives for
