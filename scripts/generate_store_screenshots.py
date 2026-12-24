@@ -43,6 +43,9 @@ RENDERER = (
 )
 FONTS = ROOT / 'assets/fonts'
 IOS_BUNDLE_IDS = ('xyz.depollsoft.monkeyssh', 'xyz.depollsoft.monkeyssh.private')
+# Keeps the app that a Mac captures apart from the one its owner uses: the
+# sandbox gives every bundle ID its own data.
+MAC_BUNDLE_ID = 'xyz.depollsoft.monkeyssh.storecapture'
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,8 @@ TARGETS = {
             name='android_10_tablet', platform='android', layout='android_tablet',
             noun='tablet', android_size='1600x2560', android_density='380',
         ),
+        # Runs on this Mac, in a window that draws its own captures.
+        ScreenshotTarget(name='mac', platform='macos', layout='mac', noun='Mac'),
     )
 }
 
@@ -172,8 +177,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         'platform', choices=['ios', 'android', 'both', 'duo', *TARGETS],
         nargs='?', default='both',
-        help='Which screenshots to make. ios includes the iPhone Duo; the rest '
-             'are single devices.',
+        help='Which screenshots to make. ios includes the iPhone Duo and both '
+             'includes the Mac; the rest are single devices.',
     )
     parser.add_argument(
         '--scene', action='append', choices=list(SCENES),
@@ -261,7 +266,11 @@ def capture_defines(target: ScreenshotTarget, demo: StoreDemo) -> list[str]:
 def flutter_command(
     target: ScreenshotTarget, device_id: str, env: dict[str, str], defines: list[str],
 ) -> list[str]:
-    app = ['--flavor', 'production', '-t', 'tool/store_screenshot_app.dart', *defines]
+    app = ['-t', 'tool/store_screenshot_app.dart', *defines]
+    if target.platform == 'macos':
+        env['FLUTTER_XCODE_PRODUCT_BUNDLE_IDENTIFIER'] = MAC_BUNDLE_ID
+        return ['flutter', 'run', '--debug', '-d', device_id, *app]
+    app = ['--flavor', 'production', *app]
     if target.platform == 'ios':
         return ['flutter', 'run', '--debug', '-d', device_id, *app]
     subprocess.run(
@@ -304,9 +313,11 @@ def _run_capture_app(
                 folder = CAPTURES / target.name
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / f'{scene}.json').write_bytes(take_marks(marks))
-                _capture_screen(
-                    target, device_id, folder / f'{scene}.png', pose=ready.get('pose'),
-                )
+                capture = folder / f'{scene}.png'
+                if target.platform == 'macos':
+                    shutil.move(ready['picture'], capture)
+                else:
+                    _capture_screen(target, device_id, capture, pose=ready.get('pose'))
                 missing.remove(scene)
             elif ERROR_MARKER in line:
                 raise RuntimeError(
@@ -376,7 +387,7 @@ def render_pages(target: ScreenshotTarget, scenes: list[str]) -> None:
         if not capture.with_suffix('.png').is_file():
             raise RuntimeError(f'There is no {target.name} capture of {name} yet.')
         pages.append({
-            **scene_copy(name, target.noun),
+            **scene_copy(name, target.noun, target.name),
             'device': target.layout,
             'raw': str(capture),
             'size': target.size,
@@ -467,6 +478,9 @@ def _status_bar_time() -> str:
 def clean_status_bar(target: ScreenshotTarget, device_id: str):
     """Shows 9:41, a full battery and no notifications. Android goes dark as
     well, because its keyboard follows the system and the app is dark."""
+    if target.platform == 'macos':
+        yield
+        return
     if target.platform == 'ios':
         status_bar = ['xcrun', 'simctl', 'status_bar', device_id]
         subprocess.run(
@@ -725,6 +739,8 @@ def _check_duo_environment() -> None:
 
 def prepare_device(target: ScreenshotTarget) -> str:
     """Returns a ready device id: a freshly reset simulator or the emulator."""
+    if target.platform == 'macos':
+        return 'macos'
     if target.platform != 'ios':
         return _android_device_id()
     device_id = _boot_ios_simulator(_ios_simulator_name(target))
@@ -818,6 +834,9 @@ def _android_device_id() -> str:
 @contextmanager
 def display_override(target: ScreenshotTarget, device_id: str):
     """Gives the device the target's screen or text size while it captures."""
+    if target.platform == 'macos':
+        yield
+        return
     if target.platform == 'ios':
         if target.ios_text_size is None:
             yield

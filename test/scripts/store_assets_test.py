@@ -1,18 +1,22 @@
 """Offline regression tests for the store-assets archive CLI."""
 
 from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatch
 import hashlib
 import io
 import json
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
-
 SCRIPT = Path(__file__).resolve().parents[2] / 'scripts/store_assets.sh'
+sys.path.insert(0, str(SCRIPT.parent))
+from store_media import STORE_PAGES  # noqa: E402
+
 MEDIA = 'ios/fastlane/screenshots/en-US/current.png'
 MISSING = 'ios/fastlane/app-previews/en-US/preview.mov'
 MANIFEST = 'store-assets-manifest.json'
@@ -338,6 +342,19 @@ cmd_publish "$@"
         for (_, count), (result, dest, stale, metadata) in self._run_parallel(counts, run_case):
             with self.subTest(count=count):
                 self.assert_rejected_without_changes(result, dest, stale, metadata)
+
+    def test_every_store_page_is_packaged_and_restored(self):
+        pages = [
+            page.format(index=1) for _, patterns in STORE_PAGES.values() for page in patterns
+        ]
+        globs = subprocess.check_output(['bash', str(SCRIPT), 'paths'], text=True).splitlines()
+        for page in pages:
+            self.assertTrue(any(fnmatch(page, glob) for glob in globs), page)
+        files = {page: page.encode() for page in pages}
+        result = self.download(self.archive(files, self.manifest(files)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for page in pages:
+            self.assertEqual((self.dest / page).read_bytes(), page.encode())
 
     def test_missing_manifest_file_count_preserves_existing_media(self):
         files = {MEDIA: b'new screenshot'}

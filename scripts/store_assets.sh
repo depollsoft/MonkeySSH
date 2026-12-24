@@ -31,7 +31,8 @@ package options:
   -o, --output <path>   Archive path (default: build/store-assets/store-assets.tar.gz)
   --require-screenshots Fail if screenshot sets are incomplete
   --require-videos      Fail if demo/app-preview videos are incomplete
-  --platform <target>   ios|android|both (default: both); scopes validators
+  --platform <target>   ios|android|both (default: both); scopes validators.
+                        both includes the Mac
 
 download options:
   -o, --output <dir>    Directory to extract into (default: repo root)
@@ -44,7 +45,7 @@ publish options:
   --generate <target>   Generate before packaging: none|screenshots|videos|all
                         (default: none). Partial generation first restores the
                         current store-assets release so other media is kept.
-  --platform <target>   ios|android|both (default: both)
+  --platform <target>   ios|android|both (default: both, with the Mac)
   --skip-validate       Skip local validators before upload
   --sync                Trigger Sync Store Metadata after publishing
   --app <target>        private|production|both when --sync (default: both)
@@ -79,6 +80,7 @@ repo_slug() {
 screenshot_globs() {
   cat <<'EOF'
 ios/fastlane/screenshots/en-US/*.png
+macos/fastlane/screenshots/en-US/*.png
 android/fastlane/metadata-production/android/en-US/images/phoneScreenshots/*.png
 android/fastlane/metadata-production/android/en-US/images/sevenInchScreenshots/*.png
 android/fastlane/metadata-production/android/en-US/images/tenInchScreenshots/*.png
@@ -319,6 +321,7 @@ ALLOWED_EXACT = {'store-assets-manifest.json'}
 ALLOWED_PREFIXES = (
     'ios/fastlane/screenshots/',
     'ios/fastlane/app-previews/',
+    'macos/fastlane/screenshots/',
     'store/demo-videos/',
     'android/fastlane/metadata-private/android/en-US/images/phoneScreenshots/',
     'android/fastlane/metadata-private/android/en-US/images/sevenInchScreenshots/',

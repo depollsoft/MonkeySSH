@@ -6,7 +6,10 @@
     "eyes": [">", "_"],
     "ground": "teal",
     "duoPose": "open",
-    "shows": ["Six bananas"]
+    "shows": ["Six bananas"],
+    "mac": {
+      "headline": "Stop losing agents\nin terminal tabs"
+    }
   },
   {
     "name": "approval",
@@ -15,7 +18,10 @@
     "eyes": ["O", "o"],
     "ground": "green",
     "duoPose": "closed",
-    "shows": ["npm run deploy", "Yes"]
+    "shows": ["npm run deploy", "Yes"],
+    "mac": {
+      "detail": "You get the exact command. Nothing runs until you click Yes."
+    }
   },
   {
     "name": "handoff",
@@ -42,7 +48,10 @@
     "eyes": ["^", "^"],
     "ground": "green",
     "duoPose": "book",
-    "shows": ["Continue where you left off"]
+    "shows": ["Continue where you left off"],
+    "mac": {
+      "detail": "Close the lid. Your agents keep going on the other machine."
+    }
   },
   {
     "name": "preview",
@@ -60,7 +69,11 @@
     "eyes": [":", "q"],
     "ground": "teal",
     "duoPose": "propped",
-    "shows": ["cart.js", "Esc"]
+    "shows": ["cart.js", "Esc"],
+    "mac": {
+      "detail": "A full terminal. Your Mac even came with an Esc key.",
+      "shows": ["cart.js"]
+    }
   },
   {
     "name": "trust",
@@ -69,6 +82,9 @@
     "eyes": ["*", "*"],
     "ground": "green",
     "duoPose": "closed",
-    "shows": ["SSH Keys", "Phone key"]
+    "shows": ["SSH Keys", "Phone key"],
+    "mac": {
+      "shows": ["Laptop key"]
+    }
   }
 ]

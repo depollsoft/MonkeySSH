@@ -490,10 +490,22 @@ class MacosFastfileDeliveryTest < Minitest::Test
   def setup
     @env = ENV.to_h
     @harness = MacosFastfileHarness.new
+    # A checkout can have the pages, which are not in git.
+    @glob = Dir.method(:glob)
+    restored_pages
   end
 
   def teardown
     ENV.replace(@env)
+    Dir.define_singleton_method(:glob, @glob)
+  end
+
+  def restored_pages(*pages)
+    Dir.define_singleton_method(:glob) do |pattern, *|
+      raise pattern unless pattern.end_with?('/macos/fastlane/screenshots/*/*.png')
+
+      pages
+    end
   end
 
   def test_build_pkg_signs_for_mac_app_store_with_display_name_override
@@ -633,10 +645,32 @@ class MacosFastfileDeliveryTest < Minitest::Test
     assert_equal 'xyz.depollsoft.monkeyssh', deliver_call[:app_identifier]
     assert deliver_call[:submit_for_review]
     assert deliver_call[:force]
+    assert deliver_call[:skip_screenshots]
+    refute deliver_call[:overwrite_screenshots]
     refute deliver_call.key?(:app_review_information)
   end
 
   def test_release_skips_review_submission_when_macos_screenshots_are_missing
+    deliver_call = release_without_published_screenshots
+    refute deliver_call[:submit_for_review]
+    assert deliver_call[:skip_screenshots]
+  end
+
+  def test_release_uploads_restored_macos_screenshots_and_submits
+    restored_pages('01_mac.png')
+    deliver_call = release_without_published_screenshots
+    assert deliver_call[:submit_for_review]
+    refute deliver_call[:skip_screenshots]
+    assert deliver_call[:overwrite_screenshots]
+    assert deliver_call[:screenshots_path].end_with?('/macos/fastlane/screenshots')
+
+    # A release of the app alone leaves the listing as it is.
+    deliver_call = release_without_published_screenshots(skip_metadata: 'true')
+    assert deliver_call[:skip_screenshots]
+    refute deliver_call[:submit_for_review]
+  end
+
+  def release_without_published_screenshots(skip_metadata: 'false')
     ENV['FLUTTY_BUILD_NAME'] = '1.2.3'
 
     localization = Object.new
@@ -655,13 +689,12 @@ class MacosFastfileDeliveryTest < Minitest::Test
     original_app_find = Spaceship::ConnectAPI::App.method(:find)
     Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
     begin
-      @harness.release(scheme: 'Production', pkg_path: '/tmp/MonkeySSH.pkg', skip_metadata: 'false')
+      @harness.release(scheme: 'Production', pkg_path: '/tmp/MonkeySSH.pkg', skip_metadata: skip_metadata)
     ensure
       Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
     end
 
-    deliver_call = @harness.calls.find { |name, _| name == :deliver }.last
-    refute deliver_call[:submit_for_review]
+    @harness.calls.reverse.find { |name, _| name == :deliver }.last
   end
 
   def test_regenerate_profiles_enables_missing_macos_platform_and_regenerates_certs

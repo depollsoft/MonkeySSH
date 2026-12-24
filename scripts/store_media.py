@@ -60,6 +60,7 @@ STORE_PAGES: dict[str, tuple[tuple[int, int], tuple[str, ...]]] = {
     'android_phone': ((1440, 2560), _android_pages('phoneScreenshots')),
     'android_7_tablet': ((1200, 1920), _android_pages('sevenInchScreenshots')),
     'android_10_tablet': ((1600, 2560), _android_pages('tenInchScreenshots')),
+    'mac': ((2880, 1800), ('macos/fastlane/screenshots/en-US/{index:02d}_mac.png',)),
 }
 
 # What must not be in anything a store shows.
@@ -90,9 +91,15 @@ def compact(text: str) -> str:
     return re.sub(r'[^a-z0-9]+', '', text.casefold())
 
 
-def scene_copy(name: str, noun: str) -> dict:
-    """What the renderer needs to know about a scene, for a device called [noun]."""
+def scene_on(name: str, device: str) -> dict:
+    """A scene as one of [STORE_PAGES] has it: some say things differently there."""
     scene = SCENES[name]
+    return {**scene, **scene.get(device, {})}
+
+
+def scene_copy(name: str, noun: str, device: str = '') -> dict:
+    """What the renderer needs to know about a scene, for a device called [noun]."""
+    scene = scene_on(name, device)
     return {
         'scene': name,
         **{field: scene[field] for field in ('ground', 'eyes')},

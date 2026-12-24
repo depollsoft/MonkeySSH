@@ -15,7 +15,7 @@
 
 [![Three MonkeySSH screens on iPhone: a finished agent chat, an agent asking to deploy, and Claude Code getting a review from Codex](https://github.com/depollsoft/MonkeySSH/releases/download/store-assets/monkeyssh-agent-workspace.png)](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets)
 
-One connected native chat is free, and [MonkeySSH Pro](#monkeyssh-pro) adds more at once. [See screenshots and videos for iPhone, iPhone Duo, iPad, and Android](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets).
+One connected native chat is free, and [MonkeySSH Pro](#monkeyssh-pro) adds more at once. [See screenshots and videos for iPhone, iPhone Duo, iPad, Android, and Mac](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets).
 
 ## Give agents project instructions
 

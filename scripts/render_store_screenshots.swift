@@ -95,8 +95,8 @@ struct Copy: Decodable {
 struct Jobs: Decodable {
     struct Page: Decodable {
         let copy: Copy
-        /// phone, ipad, duo, android_phone or android_tablet: a store screenshot. feature: Google Play's
-        /// wide banner.
+        /// phone, ipad, duo, android_phone, android_tablet or mac: a store screenshot. feature: Google
+        /// Play's wide banner.
         let device: String
         /// A capture without its extension.
         let raw: String
@@ -173,6 +173,11 @@ struct Capture {
         (last ? texts.last { $0.0.contains(label) } : texts.first { $0.0.contains(label) })?.1
     }
 
+    /// The last text in an area that contains `label`.
+    func last(in area: CGRect, where label: String) -> CGRect? {
+        texts.last { $0.0.contains(label) && area.contains($0.1) }?.1
+    }
+
     func all(_ label: String) -> [CGRect] { texts.filter { $0.0 == label }.map(\.1) }
 
     /// Where the first row of text below an area starts, not counting text further left than `edge`.
@@ -213,7 +218,9 @@ struct Capture {
 
     func color(at point: CGPoint) -> Color {
         let bitmap = image.representations.first as? NSBitmapImageRep
-        return bitmap?.colorAt(x: Int(point.x), y: Int(point.y)).map(Color.init(nsColor:)) ?? .black
+        guard let color = bitmap?.colorAt(x: Int(point.x), y: Int(point.y)) else { return .black }
+        // The numbers are the picture's, in sRGB, but the color claims another space.
+        return Color(.sRGB, red: color.redComponent, green: color.greenComponent, blue: color.blueComponent)
     }
 
     func widget(named key: String) -> CGRect? { keys.last { $0.0 == key }?.1 }
@@ -265,6 +272,19 @@ struct Format {
             corner = 0.075
             monkey = w * 0.17
             monkeyAt = CGPoint(x: w * 0.8, y: deviceTop.y - w * 0.014)
+            return
+        }
+        if device == "mac" {
+            wide = false
+            screenWidth = w * 0.84
+            text = CGRect(x: w * 0.08, y: h * 0.05, width: w * 0.84, height: h * 0.25)
+            headline = w * 0.046
+            detail = w * 0.0195
+            note = w * 0.0185
+            deviceTop = CGPoint(x: w / 2, y: h * 0.345)
+            corner = 0
+            monkey = w * 0.14
+            monkeyAt = CGPoint(x: w * 0.8, y: deviceTop.y - screenWidth * MacWindow.bar)
             return
         }
         if device == "full_screen" {
@@ -446,6 +466,41 @@ struct Device: View {
         default:
             EmptyView()
         }
+    }
+}
+
+/// A window on a Mac, whose app draws everything below the title bar.
+struct MacWindow: View {
+    /// In points. Must match _macWindowSize in tool/store_screenshot_app.dart.
+    private static let width: CGFloat = 1120
+    /// Height of the title bar as a share of the window's width.
+    static let bar: CGFloat = 32 / width
+
+    let image: NSImage
+    let content: CGRect
+
+    var body: some View {
+        let point = content.width / Self.width, bar = content.width * Self.bar
+        let shape = RoundedRectangle(cornerRadius: 16 * point, style: .continuous)
+        VStack(spacing: 0) {
+            HStack(spacing: 9 * point) {
+                ForEach([0xFF5F57, 0xFEBC2E, 0x28C840] as [UInt32], id: \.self) { color in
+                    Circle().fill(Color(hex: color)).frame(width: 14 * point)
+                }
+            }
+            .padding(.leading, 11 * point)
+            .frame(width: content.width, height: bar, alignment: .leading)
+            .background(Color(hex: 0x23282B))
+            .overlay {
+                Text("MonkeySSH").font(.system(size: 13 * point, weight: .bold)).foregroundStyle(Color(hex: 0xDFE4E2))
+            }
+            Image(nsImage: image).resizable().interpolation(.high).frame(width: content.width, height: content.height)
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.white.opacity(0.24), lineWidth: point))
+        .compositingGroup()
+        .shadow(color: .black.opacity(0.5), radius: 22 * point, y: 12 * point)
+        .position(x: content.midX, y: content.midY - bar / 2)
     }
 }
 
@@ -719,6 +774,15 @@ struct Composer {
         // The agent words its answer anew on every run, but the app always shows the context use below it.
         let usage = try capture.text("context", last: true)
         let result = place(capture.text(above: usage) ?? usage)
+        if device == "mac" {
+            // The window ends below the answer, but what the agent did fits in one wide row.
+            guard let row = capture.widget(named: "acp-tool-group-header"), let did = capture.last(in: row, where: "run") else {
+                throw Problem("The chat page does not say what the agent ran")
+            }
+            let end = place(did), text = "Found it. Fixed it. Tested it."
+            return AnyView(remark(text, at: CGPoint(x: end.maxX + note * 1.7 + Note.extent(text, note).width / 2, y: end.midY),
+                                  to: CGPoint(x: end.maxX + note * 0.5, y: end.midY)))
+        }
         return AnyView(ZStack(alignment: .topLeading) {
             // Unfolded, iPhone Duo is short: below the answer there is no room, but beside it the list has some.
             let short = device == "duo"
@@ -741,12 +805,14 @@ struct Composer {
             throw Problem("The approval page has no card")
         }
         let gap = place(card)
-        let (view, at) = lift(card, width: min(canvas.width - note * 1.6, screen.width * 1.1),
-                              center: CGPoint(x: screen.midX, y: min(gap.minY - note * 1.6, canvas.maxY - note * 7)))
+        // On a Mac the card has only part of the window.
+        let mac = device == "mac"
+        let (view, at) = lift(card, width: min(canvas.width - note * 1.6, mac ? gap.width * 1.2 : screen.width * 1.1),
+                              center: CGPoint(x: mac ? gap.midX : screen.midX, y: min(gap.minY - note * 1.6, canvas.maxY - note * 7)))
         let button = at(yes)
         return AnyView(ZStack(alignment: .topLeading) {
             // The card left the app, so the app has a gap where it was.
-            Rectangle().fill(capture.color(at: CGPoint(x: card.minX - 4, y: card.midY))).frame(width: gap.width, height: gap.height)
+            Rectangle().fill(capture.color(at: CGPoint(x: card.minX - 4, y: card.midY))).frame(width: gap.width + 4, height: gap.height + 4)
                 .position(x: gap.midX, y: gap.midY)
             view
             // The banner is too low for more than one note.
@@ -785,10 +851,11 @@ struct Composer {
         guard let idle else { throw Problem("No agent on the windows page is idle") }
         if hasSidebar {
             // The chat beside the list leaves room below its answer.
-            let answer = place(try capture.text("pass", last: true))
+            let answer = place(try capture.text("pass", last: true)), mac = device == "mac"
             return AnyView(ZStack(alignment: .topLeading) {
-                remark("Needs an adult", at: CGPoint(x: answer.midX, y: answer.maxY + note * 4),
-                       to: CGPoint(x: waiting.maxX + note * 0.6, y: waiting.midY), bend: 2)
+                // The answer is wider on a Mac, so the line comes from below it.
+                remark("Needs an adult", at: CGPoint(x: mac ? answer.minX + note * 8 : answer.midX, y: answer.maxY + note * (mac ? 4.6 : 4)),
+                       to: CGPoint(x: waiting.maxX + note * 0.6, y: waiting.midY), bend: mac ? -3 : 2)
                 remark("Slacking", at: CGPoint(x: answer.midX - note * 2, y: max(answer.maxY + note * 8, idle.midY + note * 2)),
                        to: CGPoint(x: idle.maxX + note * 0.6, y: idle.midY), bend: 1)
             })
@@ -816,8 +883,11 @@ struct Composer {
             remark("One of them wants a word", at: wants,
                    to: below ? CGPoint(x: title.midX, y: title.maxY) : CGPoint(x: title.maxX + note * 0.5, y: title.midY),
                    bend: beside ? 0.3 : 1.2)
-            remark("Your seat's still warm", at: CGPoint(x: min(screen.maxX - note * 5, resume.maxX + note * 5), y: resume.maxY + note * 3.4),
-                   to: CGPoint(x: resume.maxX + note * 0.5, y: resume.midY), bend: 0.8)
+            // A Mac's row has room for it, and what is below should stay in view.
+            let seat = device == "mac" ? CGPoint(x: resume.maxX + note * 8, y: resume.maxY + note * 0.6)
+                : CGPoint(x: min(screen.maxX - note * 5, resume.maxX + note * 5), y: resume.maxY + note * 3.4)
+            remark("Your seat's still warm", at: seat, to: CGPoint(x: resume.maxX + note * 0.5, y: resume.midY),
+                   bend: device == "mac" ? 0.2 : 0.8)
         })
     }
 
@@ -826,6 +896,11 @@ struct Composer {
         guard let discount = capture.area(red: 0x1F, green: 0x7A, blue: 0x4D).map({ place($0) }) else {
             throw Problem("The shop on the preview page shows no discount")
         }
+        if device == "mac" {
+            // The shop leaves the sides of a wide window empty, and the window ends just below the discount.
+            return AnyView(remark("Told you it was fixed", at: CGPoint(x: discount.maxX + note * 8.6, y: discount.midY - note * 2.4),
+                                  to: CGPoint(x: discount.maxX + note * 0.5, y: discount.midY), bend: -0.8))
+        }
         // Comes up along the right edge, so it crosses neither the total nor the label.
         return AnyView(remark(
             "Told you it was fixed", at: CGPoint(x: discount.maxX - note * 3, y: discount.maxY + note * 9),
@@ -833,6 +908,12 @@ struct Composer {
     }
 
     private func terminal() throws -> AnyView {
+        if device == "mac" {
+            // Nobody had to look for the Esc key here, and the row with the title has more room than the code.
+            let title = place(try capture.text("· vim"))
+            return AnyView(remark("Blink twice if you're stuck", at: CGPoint(x: title.maxX + note * 11, y: title.minY),
+                                  to: CGPoint(x: title.maxX + note * 0.5, y: title.midY), bend: 0.3))
+        }
         let escape = place(try capture.text("Esc"))
         // A propped-up iPhone Duo has little terminal to spare, but a gap between the keys and the keyboard.
         let below = device == "duo"
@@ -852,6 +933,18 @@ struct Composer {
     private func trust() throws -> AnyView {
         let top = place(try capture.text("RSA")).maxY + note * 4, row = note * 3.5
         let facts = Self.facts
+        if device == "mac" {
+            // Wide and short, so they go side by side.
+            let spots: [CGPoint] = [.init(x: -0.27, y: 0.2), .init(x: 0.26, y: -1.6), .init(x: 0.075, y: 1.3),
+                                    .init(x: -0.24, y: 4.7), .init(x: 0.31, y: 5)]
+            return AnyView(ZStack(alignment: .topLeading) {
+                ForEach(Array(zip(facts, spots).enumerated()), id: \.offset) { _, sticker in
+                    let (fact, spot) = sticker
+                    Note(text: fact.0, size: note * 1.22).rotationEffect(.degrees(fact.2))
+                        .position(x: screen.midX + screen.width * spot.x, y: top + note * spot.y)
+                }
+            })
+        }
         // iPhone Duo's outer display is short.
         let fitting = facts.prefix(Int((canvas.maxY - top) / row + 0.6))
         return AnyView(ZStack(alignment: .topLeading) {
@@ -875,7 +968,11 @@ private func render(_ page: Jobs.Page) throws {
         // Peeks over the top edge, with its eyes just clear of the frame.
         Monkey(eyes: page.copy.eyes, look: look, size: format.monkey)
             .position(x: format.monkeyAt.x, y: format.monkeyAt.y - format.monkey * 0.19)
-        Device(image: capture.image, screen: capture.size, place: place, kind: page.device, corner: format.corner)
+        if page.device == "mac" {
+            MacWindow(image: capture.image, content: place(CGRect(origin: .zero, size: capture.size)))
+        } else {
+            Device(image: capture.image, screen: capture.size, place: place, kind: page.device, corner: format.corner)
+        }
         Heading(copy: page.copy, look: look, format: format)
         notes
     }
