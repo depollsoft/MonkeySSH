@@ -512,6 +512,23 @@ class AppStorePatchVersionTest < Minitest::Test
     assert_equal('0.4.0', editable.version_string)
   end
 
+  # Adding a platform in App Store Connect creates a version named "1.0", and
+  # App Store Connect refuses a second editable version.
+  def test_prepare_renames_an_editable_version_with_a_two_part_name
+    editable = fake_version('1.0', 'PREPARE_FOR_SUBMISSION')
+    app = FakeAppStoreApp.new(versions: [editable])
+
+    result = prepare(
+      app: app,
+      versions: [editable],
+      resolved_version: '1.0.0',
+      creator: ->(*_arguments) { flunk('created a second editable version') }
+    )
+
+    assert_equal(:prepared, result)
+    assert_equal('1.0.0', editable.version_string)
+  end
+
   def test_prepare_times_out_when_review_does_not_unlock
     reviewed = fake_version('0.2.1', 'WAITING_FOR_REVIEW')
     submission = FakeReviewSubmission.new(
