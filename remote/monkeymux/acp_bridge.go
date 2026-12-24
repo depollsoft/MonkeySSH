@@ -2500,6 +2500,7 @@ func (b *acpBridge) retainChildLocked(child *acpChildAssociation) bool {
 	retained.Update.Capabilities = acpRetainedSubagentField(retained.Update.Capabilities)
 	retained.Update.State = acpRetainedSubagentField(retained.Update.State)
 	b.childAssociations = append(b.childAssociations, retained)
+	b.placeLossLocked(child)
 	return true
 }
 

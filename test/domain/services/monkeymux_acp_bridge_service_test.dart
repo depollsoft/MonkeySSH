@@ -5121,6 +5121,48 @@ touch "$HOME/installed"
     );
   });
 
+  test('a reconnect learns which sessions the agent still has open', () async {
+    final client = MockSshClient();
+    final channels = <_TestChannel>[];
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          final first = channels.isEmpty;
+          late _TestChannel channel;
+          channel = _TestChannel(
+            onWrite: (value) {
+              if (_decodeFrame(utf8.encode(value))['type'] != 'hello') return;
+              channel.addText(
+                _frame({
+                  'version': 1,
+                  'type': 'hello',
+                  'bridgeId': _bridgeId,
+                  'clientId': _otherBridgeId,
+                  'canSend': true,
+                  'openSessions': ['session-1', if (first) 'session-2'],
+                  'bridge': _metadata(),
+                }),
+              );
+            },
+          );
+          channels.add(channel);
+          return channel.session;
+        });
+    final transport = _bridgeService().connect(
+      sessionProvider: () async => _sshSession(client),
+      bridgeId: _bridgeId,
+      providerId: 'copilot',
+      reconnectBackoff: const [Duration(milliseconds: 20)],
+    );
+    addTearDown(transport.close);
+    await _waitUntil(() => transport.isConnected);
+    expect(transport.agentHasOpen('session-2'), isTrue);
+
+    await channels.single.remoteClose();
+    await _waitUntil(() => channels.length == 2 && transport.isConnected);
+    expect(transport.agentHasOpen('session-1'), isTrue);
+    expect(transport.agentHasOpen('session-2'), isFalse);
+  });
+
   test('explicit close only detaches locally and cancels reconnect', () async {
     final client = MockSshClient();
     final commands = <String>[];

@@ -62,6 +62,9 @@ type acpTranscriptState struct {
 	// whole holds the sessions whose entire conversation is in entries. See
 	// acp_transcript_whole.go.
 	whole map[string]struct{}
+	// unplacedLosses holds the sessions that something was lost of before
+	// anything said which conversation they belong to.
+	unplacedLosses map[string]struct{}
 }
 
 type acpTranscriptPrompt struct {

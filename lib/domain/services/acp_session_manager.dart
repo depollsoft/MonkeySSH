@@ -11261,6 +11261,9 @@ class _SessionController {
     await attached.waitForReplay();
     _checkSetupAuthorization(cancelled);
     if (epoch != _listeningEpoch) throw const AcpConnectionClosedException();
+    // Also when the conversation came whole: the connection can have dropped
+    // and come back since, with the session ended in between.
+    if (!attached.agentHasOpen(sessionId)) return false;
     final needsHistory =
         _needsInitialHistory ||
         (attached.skippedHistoricalReplay &&
@@ -11276,7 +11279,6 @@ class _SessionController {
       _loadedHistoryCleanly = true;
       _clearHistoryUnavailableWarning();
     } else if (_historyGapFillable ||
-        !attached.agentHasOpen(sessionId) ||
         attached.client.latestSessionSetupFor(sessionId) == null) {
       return false;
     }
