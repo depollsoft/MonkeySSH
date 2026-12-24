@@ -255,6 +255,10 @@ module AppStorePatchVersion
 
     if version_to_advance
       if version_to_advance.version_string != resolved_version
+        logger.call(
+          "Renaming App Store version #{version_to_advance.version_string} " \
+          "to #{resolved_version}"
+        )
         version_to_advance.update(
           attributes: { version_string: resolved_version }
         )
@@ -396,16 +400,15 @@ module AppStorePatchVersion
     version
   end
 
+  # App Store Connect refuses to create a version while an editable one exists,
+  # so one that is not named x.y.z counts too. A platform added in App Store
+  # Connect starts with a version named "1.0".
   def latest_editable_version(app_store_versions:)
     app_store_versions
-      .select do |version|
-        parsed = parse(version.version_string)
-        parsed &&
-          store_listing_editable?(version.app_version_state)
-      end
+      .select { |version| store_listing_editable?(version.app_version_state) }
       .max_by do |version|
         parsed = parse(version.version_string)
-        [parsed.major, parsed.minor, parsed.patch]
+        parsed ? [parsed.major, parsed.minor, parsed.patch] : [-1, -1, -1]
       end
   end
 
