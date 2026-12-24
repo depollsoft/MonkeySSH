@@ -436,6 +436,7 @@ type acpBridge struct {
 	sessionSetupRequests   map[string]string
 	openSessions           map[string]struct{}
 	endingSessions         map[string]string // request ID to the session it ends
+	endedSetups            map[string]string // setup request ID to its session, ended since
 	setTitleRequests       map[string]acpSetTitleRequest
 	// configOptionRequests holds the unanswered configuration changes of
 	// sharing clients; see settleConfigOptionRequestLocked.
@@ -3127,6 +3128,7 @@ func (b *acpBridge) finishSessionSetupRequestLocked(id string) {
 		return
 	}
 	delete(b.sessionSetupRequests, id)
+	delete(b.endedSetups, id)
 	if b.recoveredChat && b.recoverySetup == nil && b.sessionID == "" &&
 		session != "" && session == b.resumeSessionID && !b.sessionSetupInFlightLocked(session) {
 		b.recoverySetup = make(chan struct{})
@@ -3275,6 +3277,7 @@ func (b *acpBridge) publishRouted(
 		// Only the load that first discovered the child may apply follow-up
 		// label/runtime patches; a known child's Ask override still merges.
 		if index, known := b.childIndex[child.Update.Child]; known && b.childAssociations[index].discoveredInLoad != loadID {
+			child.lossy = child.lossy || acpChildReplayTellsMore(&b.childAssociations[index], child)
 			child.Update.Title = nil
 			child.Update.Description = nil
 			child.Update.Prompt = nil
@@ -3463,7 +3466,7 @@ func (b *acpBridge) publishRouted(
 						changedSessionID = effectiveSessionID
 					}
 					b.sessionID = effectiveSessionID
-					b.noteSessionOpenLocked(effectiveSessionID)
+					b.noteSessionOpenLocked(providerResponseID, effectiveSessionID)
 					b.observeSessionOptionsSetupLocked(effectiveSessionID, envelope.Result)
 					if frame, ok := b.recordSessionSetupLocked(effectiveSessionID, envelope.Result); ok && b.state == "running" {
 						sessionSetupFrame = frame

@@ -17,8 +17,12 @@ func acpEndsSession(method string) bool {
 	return false
 }
 
-// noteSessionOpenLocked records that the agent has set sessionID up.
-func (b *acpBridge) noteSessionOpenLocked(sessionID string) {
+// noteSessionOpenLocked records that the agent has set sessionID up, as setup
+// request id asked, unless a client has asked it to end the session since.
+func (b *acpBridge) noteSessionOpenLocked(id, sessionID string) {
+	if b.endedSetups[id] == sessionID {
+		return
+	}
 	if b.openSessions == nil {
 		b.openSessions = make(map[string]struct{})
 	}
@@ -36,9 +40,19 @@ func (b *acpBridge) noteSessionEndRequestedLocked(id, sessionID string) {
 	}
 	b.endingSessions[id] = sessionID
 	delete(b.openSessions, sessionID)
+	// The agent may answer a setup asked for before this only after it has
+	// ended the session.
+	for setup, target := range b.sessionSetupRequests {
+		if target == sessionID {
+			if b.endedSetups == nil {
+				b.endedSetups = make(map[string]string)
+			}
+			b.endedSetups[setup] = sessionID
+		}
+	}
 }
 
-// finishSessionEndLocked runs on the agent's answer. A setup asked for before
+// finishSessionEndLocked runs on the agent's answer. A setup asked for after
 // the end may have been answered in between.
 func (b *acpBridge) finishSessionEndLocked(id string, succeeded bool) {
 	if sessionID, ok := b.endingSessions[id]; ok {

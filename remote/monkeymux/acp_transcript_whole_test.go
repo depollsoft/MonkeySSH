@@ -275,6 +275,22 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 			publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
 			loadWholeTestSession(t, bridge, childAnnouncement("root", "child"), replay)
 		}, true},
+		"with what its subagent was known to be asked": {func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, describedChild(`"title":"Now","prompt":"look"`))
+			loadWholeTestSession(t, bridge, describedChild(`"title":"Then","prompt":"look"`), replay)
+		}, true},
+		"with a subagent's prompt that was not known": {func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, describedChild(`"title":"Now"`))
+			loadWholeTestSession(t, bridge, describedChild(`"title":"Now","prompt":"look"`), replay)
+		}, false},
+		"with another prompt for its subagent": {func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, describedChild(`"prompt":"look"`))
+			loadWholeTestSession(t, bridge, describedChild(`"prompt":"look again"`), replay)
+		}, false},
+		"with a subagent's title that was not known": {func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, describedChild(`"prompt":"look"`))
+			loadWholeTestSession(t, bridge, describedChild(`"prompt":"look","title":"Then"`), replay)
+		}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bridge := newTestAcpBridge()
@@ -283,6 +299,10 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 			assertWhole(t, bridge, test.want)
 		})
 	}
+}
+
+func describedChild(fields string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child",%s}}}`, fields)
 }
 
 func cursorCapabilitiesUpdate(cursor, capabilities string) string {
@@ -476,13 +496,35 @@ func TestAcpWholeTranscriptEndsWithItsSession(t *testing.T) {
 			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"open","result":{}}`)
 			assertWhole(t, bridge, true)
 
-			// Asked for during a load that is answered first.
-			trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":"root"}}`)
-			publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "all of it"))
+			// Asked for during a load, whichever the agent answers first.
+			for _, answers := range [][]string{{"load", "end"}, {"end", "load"}} {
+				trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":"root"}}`)
+				publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "all of it"))
+				end(t, bridge, method, "root")
+				for _, id := range answers {
+					publishTranscriptTest(t, bridge, fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"result":{}}`, id))
+				}
+				if open := attachWholeTest(t, bridge).open; len(open) != 0 {
+					t.Fatalf("open after %s answered in order %q = %q", method, answers, open)
+				}
+			}
+
+			// A setup asked for after the end does open it, and so does a fork
+			// asked for before the end, but only its own session.
 			end(t, bridge, method, "root")
-			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
+			trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"load","method":"session/resume","params":{"sessionId":"root"}}`)
+			trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"fork","method":"session/fork","params":{"sessionId":"root"}}`)
 			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"end","result":{}}`)
-			assertWhole(t, bridge, false)
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
+			if open := attachWholeTest(t, bridge).open; !slices.Equal(open, []string{"root"}) {
+				t.Fatalf("open after a resume = %q", open)
+			}
+			end(t, bridge, method, "root")
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"fork","result":{"sessionId":"forked"}}`)
+			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"end","result":{}}`)
+			if open := attachWholeTest(t, bridge).open; !slices.Equal(open, []string{"forked"}) {
+				t.Fatalf("open after a fork = %q", open)
+			}
 		})
 	}
 }

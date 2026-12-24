@@ -213,6 +213,19 @@ func acpChildUpdateLossy(params json.RawMessage, kept *acpChildAssociation) bool
 		(raw.Update.Prompt != nil && kept.Update.Prompt == nil)
 }
 
+// acpChildReplayTellsMore reports whether a load says something of a subagent
+// that kept, which stays as it was before the load, does not. A view that
+// loads the conversation itself shows it.
+func acpChildReplayTellsMore(kept, replayed *acpChildAssociation) bool {
+	missing := func(kept, replayed json.RawMessage) bool {
+		return acpHasNonEmptyJSON(replayed) && !acpHasNonEmptyJSON(kept)
+	}
+	return missing(kept.Update.Title, replayed.Update.Title) ||
+		missing(kept.Update.Description, replayed.Update.Description) ||
+		(acpHasNonEmptyJSON(replayed.Update.Prompt) &&
+			!bytes.Equal(kept.Update.Prompt, replayed.Update.Prompt))
+}
+
 // wholeSessionsLocked names the sessions whose entire conversation an
 // attaching view has once it has read the transcript.
 func (b *acpBridge) wholeSessionsLocked() []string {
