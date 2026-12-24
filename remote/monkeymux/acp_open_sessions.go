@@ -1,6 +1,9 @@
 package main
 
-import "slices"
+import (
+	"encoding/json"
+	"slices"
+)
 
 // A bridge can outlive a session, for the others it runs. A view that attaches
 // without a load or a resume must know that the agent still has its session
@@ -63,14 +66,29 @@ func (b *acpBridge) finishSessionEndLocked(id string, succeeded bool) {
 	}
 }
 
+// acpOpenSessionsMaxBytes bounds the names of the open sessions in a hello. The
+// app refuses a hello above 64 KiB, and a session ID alone can have 4 KiB.
+const acpOpenSessionsMaxBytes = 16 * 1024
+
+// openSessionsLocked names the sessions the agent has open, as many as fit. A
+// view of one left out sets it up once more than needed.
 func (b *acpBridge) openSessionsLocked() []string {
 	if b.state != "running" {
 		return nil
 	}
-	sessions := make([]string, 0, len(b.openSessions))
+	names := make([]string, 0, len(b.openSessions))
 	for sessionID := range b.openSessions {
+		names = append(names, sessionID)
+	}
+	slices.Sort(names)
+	sessions, size := names[:0], 0
+	for _, sessionID := range names {
+		encoded, err := json.Marshal(sessionID)
+		if err != nil || size+len(encoded)+1 > acpOpenSessionsMaxBytes {
+			continue
+		}
+		size += len(encoded) + 1
 		sessions = append(sessions, sessionID)
 	}
-	slices.Sort(sessions)
 	return sessions
 }

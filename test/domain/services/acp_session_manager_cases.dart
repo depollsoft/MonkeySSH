@@ -2806,6 +2806,16 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(texts(manager, key), ['From the agent']);
         });
 
+        test('is loaded when its session ended since', () async {
+          final connector = bridge()
+            ..deliveredWholeConversation = true
+            ..agentHasOpen = false;
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          expect(asked(connector), ['session/load']);
+          expect(texts(manager, key), ['From the agent']);
+        });
+
         test('is loaded with a workspace chosen for it', () async {
           final connector = bridge()..deliveredWholeConversation = true;
           await open(

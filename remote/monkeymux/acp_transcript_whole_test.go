@@ -145,6 +145,22 @@ func TestAcpWholeTranscriptEndsWithAnythingLeftOut(t *testing.T) {
 			publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
 			publishTranscriptTest(t, bridge, sessionChunk("child", large))
 		},
+		"loss in a subagent not announced yet": func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, sessionChunk("child", large))
+			assertWhole(t, bridge, true)
+			publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
+		},
+		"loss below a subagent not announced yet": func(t *testing.T, bridge *acpBridge) {
+			publishTranscriptTest(t, bridge, childAnnouncement("child", "grandchild"))
+			publishTranscriptTest(t, bridge, sessionChunk("grandchild", large))
+			assertWhole(t, bridge, true)
+			publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
+		},
+		"more unplaced losses than are kept": func(t *testing.T, bridge *acpBridge) {
+			for index := range acpTranscriptSessionsMax + 1 {
+				publishTranscriptTest(t, bridge, sessionChunk(fmt.Sprint("child-", index), large))
+			}
+		},
 		"copilot subagent": func(t *testing.T, bridge *acpBridge) {
 			publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"github.com/copilot/sessionEvent","params":{"sessionId":"root","type":"subagent.started","data":{}}}`)
 		},
@@ -259,6 +275,10 @@ func TestAcpWholeTranscriptAfterLoads(t *testing.T) {
 		"with a subagent still at work": {func(t *testing.T, bridge *acpBridge) {
 			publishTranscriptTest(t, bridge, string(subagentUpdate("root", "child", `{"state":"running"}`)))
 			loadWholeTestSession(t, bridge, childAnnouncement("root", "child"), replay, sessionChunk("child", "now"))
+		}, false},
+		"with a loss in a subagent it announces later": {func(t *testing.T, bridge *acpBridge) {
+			loadWholeTestSession(t, bridge, replay,
+				sessionChunk("child", strings.Repeat("x", acpTranscriptEntryMaxBytes)), childAnnouncement("root", "child"))
 		}, false},
 		"with a subagent that is done": {func(t *testing.T, bridge *acpBridge) {
 			publishTranscriptTest(t, bridge, string(subagentUpdate("root", "child", `{"state":"running"}`)))
@@ -462,6 +482,27 @@ func TestAcpTranscriptCursorStaysWhereItWasPlaced(t *testing.T) {
 		t.Fatalf("cursor after a load at %s, want b2", got)
 	}
 	assertWhole(t, bridge, true)
+}
+
+// The app refuses a hello above 64 KiB.
+func TestAcpHelloNamesNoMoreOpenSessionsThanFit(t *testing.T) {
+	bridge := newTestAcpBridge()
+	startWholeTestSession(t, bridge)
+	for index := range 40 {
+		// A quote takes two bytes of JSON.
+		session := fmt.Sprintf("%02d%s", index, strings.Repeat(`"`, 4000))
+		trackTranscriptTestRequest(t, bridge, fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":"open","method":"session/resume","params":{"sessionId":%q}}`, session))
+		publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"open","result":{}}`)
+	}
+	open := attachWholeTest(t, bridge).open
+	encoded, err := json.Marshal(open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) > acpOpenSessionsMaxBytes+2 || !slices.Contains(open, "root") || len(open) < 2 {
+		t.Fatalf("open = %d sessions in %d bytes", len(open), len(encoded))
+	}
 }
 
 // The bridge can outlive a session, for the others it runs. A view of one that

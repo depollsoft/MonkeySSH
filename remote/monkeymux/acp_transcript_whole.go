@@ -68,6 +68,44 @@ func (b *acpBridge) noteTranscriptLossLocked(sessionID string, load *acpTranscri
 			pending.lossy = true
 		}
 	}
+	b.noteUnplacedLossLocked(sessionID)
+}
+
+// noteUnplacedLossLocked remembers a loss in a session that belongs to no
+// conversation the bridge knows of. A subagent can be heard from before the
+// update that names its parent.
+func (b *acpBridge) noteUnplacedLossLocked(sessionID string) {
+	for range len(b.childAssociations) + len(b.rewoundChildren) {
+		parent := b.childParentLocked(sessionID)
+		if parent == "" {
+			break
+		}
+		sessionID = parent
+	}
+	if _, root := b.rootChildCounts[sessionID]; root || !validAcpSessionID(sessionID) {
+		return
+	}
+	if _, noted := b.transcript.unplacedLosses[sessionID]; noted {
+		return
+	}
+	if len(b.transcript.unplacedLosses) >= acpTranscriptSessionsMax {
+		// It could turn out to belong to any of them.
+		clear(b.transcript.whole)
+		return
+	}
+	if b.transcript.unplacedLosses == nil {
+		b.transcript.unplacedLosses = make(map[string]struct{})
+	}
+	b.transcript.unplacedLosses[sessionID] = struct{}{}
+}
+
+// placeLossLocked records what was lost of child before it was announced as a
+// loss of the conversation it turns out to belong to.
+func (b *acpBridge) placeLossLocked(child *acpChildAssociation) {
+	if _, lost := b.transcript.unplacedLosses[child.Update.Child]; lost {
+		delete(b.transcript.unplacedLosses, child.Update.Child)
+		b.noteTranscriptLossLocked(child.Parent, b.transcript.loads[child.discoveredInLoad])
+	}
 }
 
 // markLoadsAmbiguousLocked records that what the loads in flight of
