@@ -9,7 +9,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal/terminal_path_verifier.dart';
 
-class _MockSshClient extends Mock implements SSHClient {}
+import '../helpers/mocks.dart';
 
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
@@ -26,7 +26,7 @@ void registerTerminalPathVerifierTests() {
       test(
         'exact hyperlink verification isolates cached heuristics for $terminalPath',
         () async {
-          final sshClient = _MockSshClient();
+          final sshClient = MockSshClient();
           final sftp = _MockSftpClient();
           final session = SshSession(
             connectionId: 7,
@@ -92,7 +92,7 @@ void registerTerminalPathVerifierTests() {
 
     test('path cache evicts oldest stores and retains reinserted paths', () {
       fakeAsync((async) {
-        final sshClient = _MockSshClient();
+        final sshClient = MockSshClient();
         final session = SshSession(
           connectionId: 7,
           hostId: 1,
@@ -165,7 +165,7 @@ void registerTerminalPathVerifierTests() {
       'stats a shared directory prefix once and caches the shrunken link',
       () {
         fakeAsync((async) {
-          final sshClient = _MockSshClient();
+          final sshClient = MockSshClient();
           final session = SshSession(
             connectionId: 7,
             hostId: 1,
@@ -242,7 +242,7 @@ void registerTerminalPathVerifierTests() {
       'path batch stops using its SFTP client after session replacement',
       () {
         fakeAsync((async) {
-          final sshClient = _MockSshClient();
+          final sshClient = MockSshClient();
           var session = SshSession(
             connectionId: 7,
             hostId: 1,
@@ -287,7 +287,7 @@ void registerTerminalPathVerifierTests() {
             session = SshSession(
               connectionId: session.connectionId,
               hostId: 1,
-              client: _MockSshClient(),
+              client: MockSshClient(),
               config: session.config,
             )..getOrCreateTerminal();
             stat.complete(SftpFileAttrs());
@@ -313,7 +313,7 @@ void registerTerminalPathVerifierTests() {
         'path verification discards a directory change during ${pendingHome ? 'home lookup' : 'stat'}',
         () {
           fakeAsync((async) {
-            final sshClient = _MockSshClient();
+            final sshClient = MockSshClient();
             final session = SshSession(
               connectionId: 7,
               hostId: 1,
@@ -412,7 +412,7 @@ void registerTerminalPathVerifierTests() {
         'background path verification batches relative path stats with overflow $overflow',
         () {
           fakeAsync((async) {
-            final sshClient = _MockSshClient();
+            final sshClient = MockSshClient();
             final session = SshSession(
               connectionId: 7,
               hostId: 1,
@@ -532,7 +532,7 @@ void registerTerminalPathVerifierTests() {
         'background path verification stops retrying after $failure failure',
         () {
           fakeAsync((async) {
-            final sshClient = _MockSshClient();
+            final sshClient = MockSshClient();
             final session = SshSession(
               connectionId: 7,
               hostId: 1,
@@ -655,7 +655,7 @@ void registerTerminalPathVerifierTests() {
       'background path verification preserves replacement after open timeout',
       () {
         fakeAsync((async) {
-          final sshClient = _MockSshClient();
+          final sshClient = MockSshClient();
           final session = SshSession(
             connectionId: 7,
             hostId: 1,
@@ -745,7 +745,7 @@ void registerTerminalPathVerifierTests() {
 
     test('background path verification discards cached SFTP clients after stat timeout', () {
       fakeAsync((async) {
-        final sshClient = _MockSshClient();
+        final sshClient = MockSshClient();
         final session = SshSession(
           connectionId: 7,
           hostId: 1,

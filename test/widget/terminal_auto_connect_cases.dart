@@ -8,6 +8,8 @@ import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.da
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal/terminal_screen_policy.dart';
 
+import '../helpers/test_fixtures.dart';
+
 void registerTerminalAutoConnectTests() {
   group('stored auto-connect command', () {
     for (final preset in ['none', 'unsupported', 'saved']) {
@@ -18,27 +20,7 @@ void registerTerminalAutoConnectTests() {
         final saved = preset == 'saved';
         final command = saved ? 'codex --approval-mode never' : 'gemini --yolo';
         const legacy = {'tool': 'geminiCli', 'workingDirectory': '~/legacy'};
-        final host = Host(
-          id: 1,
-          label: 'Terminal test host',
-          hostname: 'terminal.example.com',
-          port: 22,
-          username: 'root',
-          autoConnectCommand: command,
-          isFavorite: false,
-          createdAt: DateTime(2026),
-          updatedAt: DateTime(2026),
-          autoConnectRequiresConfirmation: false,
-          autoForwardPorts: false,
-          sortOrder: 0,
-          notifyAgentAttention: true,
-          notifyAgentFinished: true,
-          notifyWindowAlerts: true,
-          notifyShellNotifications: true,
-          pushWhenClosed: true,
-          agentHandoff: false,
-          agentOrchestrator: false,
-        );
+        final host = testHost(autoConnectCommand: command);
         if (preset == 'unsupported') {
           await settingsService.setJson(SettingKeys.agentLaunchPresets, {
             '${host.id}': legacy,
