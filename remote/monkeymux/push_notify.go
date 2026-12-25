@@ -570,7 +570,10 @@ type pushNotifier struct {
 	// closedWindows records windows closed in this server, so queued events
 	// are dropped and an in-flight push that lands afterward triggers a clear.
 	closedWindows map[string]pushClosedWindowInfo
-	pendingCloses []pushClosedWindow
+	// releasedWindows names windows an outgoing server closed while their chat
+	// goes on in a newer one. Devices keep the notifications for those.
+	releasedWindows map[string]bool
+	pendingCloses   []pushClosedWindow
 	// inflight tracks posts so tests can wait for them, and queued the window
 	// events taken in but not yet raised or held.
 	inflight sync.WaitGroup
@@ -605,6 +608,8 @@ func newPushNotifier() *pushNotifier {
 		statusPosting: map[string]int{},
 		pushedWindows: map[pushDeviceWindowHost]time.Time{},
 		closedWindows: map[string]pushClosedWindowInfo{},
+
+		releasedWindows: map[string]bool{},
 	}
 	notifier.store.now = func() time.Time { return notifier.now() }
 	return notifier
@@ -1669,7 +1674,7 @@ func (s *muxServer) notePushWindowClosed(windowID string, bridgeID string) {
 	}
 	hasPushed := false
 	for key := range notifier.pushedWindows {
-		if key.windowID == windowID {
+		if key.windowID == windowID && !notifier.releasedWindows[windowID] {
 			hasPushed = true
 			break
 		}
@@ -2490,6 +2495,7 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 				now := n.now()
 				var closedInfo *pushClosedWindowInfo
 				n.mu.Lock()
+				released := n.releasedWindows[job.windowID]
 				if info, closed := n.closedWindows[job.windowID]; closed {
 					copyInfo := info
 					closedInfo = &copyInfo
@@ -2501,7 +2507,7 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 					}
 				}
 				n.mu.Unlock()
-				if closedInfo != nil {
+				if closedInfo != nil && !released {
 					n.sendClearSyncContext(ctx, job.deviceID, target.hostRef, job.session, job.windowID, closedInfo.bridgeID, closedInfo.at)
 				}
 			}

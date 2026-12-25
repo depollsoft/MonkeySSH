@@ -113,22 +113,19 @@ func (s *muxServer) releaseForeignNativeWindows(hosted map[string]bool) {
 	}
 	s.mu.Unlock()
 	for _, window := range foreign {
-		s.forgetPushedWindow(window.id)
+		s.keepPushedWindow(window.id)
 		if shouldShutdown, err := s.closeWindowWithHandoff(window.id, true); err == nil && shouldShutdown {
 			s.closeIfIdle()
 		}
 	}
 }
 
-// forgetPushedWindow keeps closing windowID from withdrawing notifications the
-// user's devices still show for it: the chat goes on in the newer server.
-func (s *muxServer) forgetPushedWindow(windowID string) {
+// keepPushedWindow keeps closing windowID from withdrawing notifications the
+// user's devices show for it, or get from a push still on its way: the chat
+// goes on in the newer server.
+func (s *muxServer) keepPushedWindow(windowID string) {
 	notifier := s.pushNotifier()
 	notifier.mu.Lock()
 	defer notifier.mu.Unlock()
-	for key := range notifier.pushedWindows {
-		if key.windowID == windowID {
-			delete(notifier.pushedWindows, key)
-		}
-	}
+	notifier.releasedWindows[windowID] = true
 }

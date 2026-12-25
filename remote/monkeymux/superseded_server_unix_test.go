@@ -4,7 +4,9 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -95,28 +97,68 @@ func TestSupersededServerWaitsForConnectionsAndHostedChats(t *testing.T) {
 }
 
 // Closing a window tells phones to withdraw its notifications. The chat behind
-// a released placeholder is still there, and so must its notifications be.
+// a released placeholder is still there, and so must its notifications be,
+// whether they arrived before, during or after the release.
 func TestSupersededServerKeepsPhoneNotifications(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	const hosted = "fedcba9876543210fedcba9876543210"
-	// The hosted chat keeps the server up, so queued withdrawals stay queued.
-	s := supersededTestServer(t, foreignTestBridgeID, hosted)
-	notifier := s.pushNotifier()
-	s.mu.Lock()
-	windowID := s.windows[0].id
-	s.mu.Unlock()
-	notifier.mu.Lock()
-	notifier.pushedWindows[pushDeviceWindowHost{windowID: windowID, deviceID: "device"}] = time.Now()
-	notifier.mu.Unlock()
-	s.releaseForeignNativeWindows(map[string]bool{hosted: true})
-	if got := openTestWindowBridges(s); len(got) != 1 || got[0] != hosted {
-		t.Fatalf("windows = %v, want only the hosted chat", got)
+	setup := func(t *testing.T) *pushTestHarness {
+		h := newPushTestHarness(t)
+		h.registerEvents(t, newPushTestDevice(t, 1), nil)
+		h.addPushStatusWindow("@2", "")
+		h.addPushStatusWindow("@3", "")
+		h.server.mu.Lock()
+		h.server.windowByIDLocked("@2").nativeAcpBridgeID = foreignTestBridgeID
+		h.server.windowByIDLocked("@3").nativeAcpBridgeID = hosted
+		h.server.mu.Unlock()
+		return h
 	}
-	notifier.mu.Lock()
-	defer notifier.mu.Unlock()
-	if len(notifier.pendingCloses) != 0 {
-		t.Fatalf("queued withdrawals = %v, want none", notifier.pendingCloses)
+	release := func(t *testing.T, h *pushTestHarness) {
+		h.server.releaseForeignNativeWindows(map[string]bool{hosted: true})
+		if got := openTestWindowBridges(h.server); slices.Contains(got, foreignTestBridgeID) {
+			t.Fatalf("windows = %v, want the placeholder closed", got)
+		}
+		h.server.consumePushWindowCloses()
 	}
+	t.Run("delivered before", func(t *testing.T) {
+		h := setup(t)
+		h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
+		h.notifier.inflight.Wait()
+		release(t, h)
+		h.notifier.inflight.Wait()
+		if got := h.kinds(); got != "finished" {
+			t.Fatalf("requests = %q, want no clear", got)
+		}
+	})
+	t.Run("delivered between release and close", func(t *testing.T) {
+		h := setup(t)
+		h.server.keepPushedWindow("@2")
+		h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
+		h.notifier.inflight.Wait()
+		release(t, h)
+		h.notifier.inflight.Wait()
+		if got := h.kinds(); got != "finished" {
+			t.Fatalf("requests = %q, want no clear", got)
+		}
+	})
+	t.Run("retry lands after", func(t *testing.T) {
+		h := setup(t)
+		h.endpoint.mu.Lock()
+		h.endpoint.statuses = []int{http.StatusInternalServerError}
+		h.endpoint.mu.Unlock()
+		retrying, resume := make(chan struct{}), make(chan struct{})
+		h.notifier.sleep = func(time.Duration) {
+			close(retrying)
+			<-resume
+		}
+		h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
+		<-retrying
+		release(t, h)
+		close(resume)
+		h.notifier.inflight.Wait()
+		if got := h.kinds(); got != "finished,finished" {
+			t.Fatalf("requests = %q, want the retry and no clear", got)
+		}
+	})
 }
 
 func TestSupersededByLiveServerNeedsAnotherLiveServer(t *testing.T) {
