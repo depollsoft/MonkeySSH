@@ -554,10 +554,7 @@ void main() {
           '/C:/other/secret.txt': '/C:/other/secret.txt',
         },
       );
-      final fs = AcpSftpRemoteFileSystem(
-        () async => sftp,
-        remoteIsWindows: true,
-      );
+      final fs = AcpSftpRemoteFileSystem(() async => sftp);
       final transport = _DirectTransport();
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       final registry = AcpPendingRequestRegistry();
@@ -719,7 +716,6 @@ void main() {
               terminalExecutor: null,
               allowedRoots: const ['/workspace'],
               registry: registry,
-              permissionPolicy: AcpPermissionPolicy.ask,
             )
             ..sharesBridge = (() => true)
             ..hasChatFor = ((_) => chatOpen)
