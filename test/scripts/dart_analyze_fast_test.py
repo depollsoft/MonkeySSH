@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +53,28 @@ class DartAnalyzeFastUnitTest(unittest.TestCase):
         deep = Path('/' + '/'.join(['very-long-worktree-segment'] * 8))
         sock = dart_analyze_fast.socket_path_for(deep)
         self.assertLess(len(str(sock)), 96)
+
+    def test_startup_lock_excludes_other_processes_until_released(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'lock'
+            acquire = (
+                'import sys; sys.path.insert(0, sys.argv[1]); import dart_analyze_fast as d; '
+                "f = open(sys.argv[2], 'a+'); d.lock_exclusive(f); print('held')"
+            )
+            with open(path, 'a+', encoding='utf-8') as held:
+                dart_analyze_fast.lock_exclusive(held)
+                other = subprocess.Popen(
+                    [sys.executable, '-c', acquire, str(ROOT / 'scripts'), str(path)],
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        other.wait(timeout=1)
+                finally:
+                    dart_analyze_fast.unlock(held)
+                    out, _ = other.communicate(timeout=20)
+            self.assertEqual(out.strip(), 'held')
 
     def test_scan_dart_files_excludes_generated_and_ignored_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -126,12 +151,13 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
             env=self.env,
             capture_output=True,
             text=True,
+            encoding='utf-8',
             timeout=60,
         )
 
     def _run_dart_analyze(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ['dart', 'analyze', *args],
+            [dart_analyze_fast.resolve_dart_bin(), 'analyze', *args],
             cwd=self.pkg,
             env=self.env,
             capture_output=True,
@@ -224,6 +250,32 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
         )
         fixed = self._run_fast('--fatal-warnings', '--fatal-infos')
         self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+
+    @unittest.skipIf(dart_analyze_fast.HAS_UNIX_SOCKETS, 'the socket file is the guard')
+    def test_loopback_daemon_rejects_requests_without_its_token(self):
+        started = self._run_fast('--fatal-warnings', 'lib/clean.dart')
+        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        address = json.loads(
+            dart_analyze_fast.socket_path_for(self.pkg).read_text(encoding='utf-8'))
+        for token in ({}, {'token': 'wrong'}):
+            with socket.create_connection(('127.0.0.1', address['port']), timeout=5) as sock:
+                dart_analyze_fast._send_json(sock, {'action': 'shutdown', **token})
+                reply = json.loads(dart_analyze_fast._recv_line(sock))
+            self.assertEqual(reply, {'ok': False, 'error': 'bad token'})
+        self.assertEqual(self._run_fast('--status').returncode, 0)
+
+    def test_removing_the_package_ends_the_daemon(self):
+        started = self._run_fast('--fatal-warnings', 'lib/clean.dart')
+        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        address = dart_analyze_fast.socket_path_for(self.pkg)
+        self.assertTrue(address.exists())
+        shutil.rmtree(self.pkg)
+        deadline = time.monotonic() + 15
+        while address.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(address.exists())
+        self.assertFalse(self.pkg.exists())
+        self.pkg.mkdir()  # For the temporary directory's own cleanup.
 
     def test_no_daemon_fallback_accepts_multiple_target_files(self):
         lib_a = self.pkg / 'lib' / 'a.dart'
