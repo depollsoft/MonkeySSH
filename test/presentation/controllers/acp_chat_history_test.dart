@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' show reachabilityBarrier;
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +14,17 @@ import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 
 import '../../support/fake_acp_session_manager.dart';
 import '../../support/fake_history_host.dart';
+
+/// Has the garbage collector go through the whole heap.
+Future<void> _collectGarbage() async {
+  final since = reachabilityBarrier;
+  var garbage = <List<int>>[];
+  while (reachabilityBarrier < since + 2) {
+    await Future<void>.delayed(Duration.zero);
+    garbage.add(List.filled(100000, 0));
+    if (garbage.length == 100) garbage = [];
+  }
+}
 
 /// A manager of chats that all have the conversation that [host] keeps.
 class _Manager extends FakeAcpSessionManager {
@@ -750,6 +762,22 @@ void main() {
       expect(dotsOf(view()), allPrompts(52));
       await readOn();
       expect(rowsOf(view()), turns(30, 52));
+    });
+
+    test('lets go of the live messages from before the pages', () async {
+      start();
+      view();
+      final before = WeakReference(session);
+      await settle();
+      reads(rowsOf(view()).first, nearStart: true);
+      await settle();
+      liveTurn();
+      expect(rowsOf(view()), turns(30, 41));
+      history.rest(anchorRow: view().entries.first.id);
+      expect(history.isDetached, isFalse);
+      await _collectGarbage();
+      expect(before.target, isNull);
+      expect(rowsOf(view()), turns(30, 41));
     });
 
     test('is kept with only the pages around it', () async {
@@ -1508,6 +1536,8 @@ void main() {
     view();
     await settle();
     expect(host.requests, hasLength(1));
+    // Also when the chat was looked at just before.
+    view();
     session = FakeHistoryHost.session(live.snapshot());
     view();
     await settle();

@@ -528,16 +528,17 @@ class AcpChatHistory extends ChangeNotifier {
 
   Future<AcpHistoryIndex?> _loadIndex() {
     if (_indexing case final loading?) return loading;
+    final session = _session;
+    // Nothing is on its way then that the next try would have to wait for.
+    if (_resting || session == null || !_available()) return Future.value();
     late final Future<AcpHistoryIndex?> loading;
-    loading = _requestIndex().whenComplete(() {
+    loading = _requestIndex(session).whenComplete(() {
       if (identical(_indexing, loading)) _indexing = null;
     });
     return _indexing = loading;
   }
 
-  Future<AcpHistoryIndex?> _requestIndex() async {
-    final session = _session;
-    if (_resting || session == null || !_available()) return null;
+  Future<AcpHistoryIndex?> _requestIndex(AcpSessionState session) async {
     final generation = _generation;
     final anchors = acpHistoryAnchors(session.timeline);
     final domain.AcpTimeline(:source, :rewinds) = session.timeline;
@@ -842,9 +843,10 @@ class AcpChatHistory extends ChangeNotifier {
     if (_pages.isEmpty || !_joined) {
       _restedLive = _outlineOf(session.timeline);
       _session = null;
-      _mapper.clear();
       _joinedCursors = null;
     }
+    // It can still have the live timeline from before there were pages.
+    _mapper.clear();
     final prompts = _index?.prompts ?? const <AcpHistoryPrompt>[];
     _restedSize = prompts.fold(
       _pagesSize +
