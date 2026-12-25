@@ -20,6 +20,7 @@ import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/test_directory.dart';
 
 class _MockTerminalConnectionBackendService extends Mock
     implements TerminalConnectionBackendService {}
@@ -44,6 +45,85 @@ SshSession _buildDiscoverySession(SSHClient client) => SshSession(
     username: 'demo',
   ),
 );
+
+MockSshClient _discoveryClient({required bool windows}) {
+  final client = MockSshClient();
+  if (windows) {
+    when(() => client.remoteVersion)
+        .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+  }
+  return client;
+}
+
+Future<DiscoveredSessionsResult> _discover(
+  SSHClient client, {
+  String? toolName,
+  String? workingDirectory,
+  int maxPerTool = 12,
+}) => AgentSessionDiscoveryService()
+    .discoverSessionsStream(
+      _buildDiscoverySession(client),
+      toolName: toolName,
+      workingDirectory: workingDirectory,
+      maxPerTool: maxPerTool,
+    )
+    .last;
+
+/// Discovery over a MonkeyMux control channel that answers each command with
+/// [respond].
+({
+  AgentSessionDiscoveryService discovery,
+  SshSession session,
+  List<String> commands,
+})
+_controlChannelDiscovery(
+  SSHClient client,
+  String Function(String command) respond,
+) {
+  final backendService = _MockTerminalConnectionBackendService();
+  final backend = _MockTerminalConnectionBackend();
+  final commands = <String>[];
+  final session = _buildDiscoverySession(client)
+    ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+    ..remoteMuxSessionName = 'dev';
+  when(() => backendService.resolve(session)).thenReturn(backend);
+  when(() => backend.capabilities).thenReturn(
+    const TerminalBackendCapabilities(clientCommandsUseControlChannel: true),
+  );
+  when(() => backend.runClientCommand(any(), priority: any(named: 'priority')))
+      .thenAnswer((invocation) async {
+        final command = invocation.positionalArguments.first as String;
+        commands.add(command);
+        return TerminalClientCommandResult(
+          output: _markedDiscoveryOutput(respond(command)),
+          exitCode: 0,
+        );
+      });
+  return (
+    discovery: AgentSessionDiscoveryService(
+      terminalBackendService: backendService,
+    ),
+    session: session,
+    commands: commands,
+  );
+}
+
+/// Runs a discovery [command] for real, with [home] as the home directory, and
+/// returns its output.
+Future<String> _runOnFixtureHost(
+  String command,
+  Directory home, {
+  String shell = 'bash',
+  String path = '/usr/bin:/bin',
+}) async {
+  final result = await Process.run(
+    shell,
+    ['-c', command],
+    environment: {'HOME': home.path, 'PATH': path, ...hostScriptShell},
+    includeParentEnvironment: false,
+  );
+  return result.stdout as String;
+}
 
 Stream<Uint8List> _utf8Stream(String value) => value.isEmpty
     ? const Stream<Uint8List>.empty()
@@ -169,6 +249,13 @@ String _listedFileLine(String path, {int mtime = 0}) => '$mtime\t$path';
 String _markedDiscoveryOutput(String stdout) =>
     '$stdout\n__flutty_agent_discovery_exec_done__:0\n';
 
+const _fluttyWorktreeList = '''
+root=/Users/depoll/Code/flutty
+worktree /Users/depoll/Code/flutty
+HEAD afdab6c
+branch refs/heads/main
+''';
+
 const _environmentCaptureMarker = '__flutty_agent_discovery_env__';
 
 /// The output of a completed login environment capture holding [variables].
@@ -203,11 +290,7 @@ void main() {
       tester,
     ) async {
       final opening = Completer<SSHSession>();
-      final client = MockSshClient();
-      if (kind == 'windows') {
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-      }
+      final client = _discoveryClient(windows: kind == 'windows');
       var calls = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((invocation) {
@@ -263,8 +346,7 @@ void main() {
   }
 
   test('newest files are sorted across find batches with BSD and GNU stat', () async {
-    final root = await Directory.systemTemp.createTemp('discovery-order-');
-    addTearDown(() => root.delete(recursive: true));
+    final root = createTestDirectory('discovery-order-');
     final older = File('${root.path}/older.jsonl')..writeAsStringSync('old');
     final middle = File('${root.path}/middle\tname.jsonl')
       ..writeAsStringSync('middle');
@@ -1969,9 +2051,7 @@ cwd: /tmp/demo
 
   group('discoverSessionsStream caching', () {
     test('discovers sessions via PowerShell on Windows remotes', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final client = _discoveryClient(windows: true);
 
       final issuedScripts = <String>[];
       _stubDiscoveryExec(client, (command) async {
@@ -2054,9 +2134,7 @@ cwd: /tmp/demo
     test(
       'OpenCode discovery reads Windows JSON storage without sqlite3',
       () async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        final client = _discoveryClient(windows: true);
 
         const storagePath =
             'C:/Users/demo/.local/share/opencode/storage/session/project/'
@@ -2108,9 +2186,7 @@ cwd: /tmp/demo
     );
 
     test('Antigravity discovery reads Windows JSON sessions', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final client = _discoveryClient(windows: true);
 
       const antigravityPath = 'C:/Users/demo/.antigravity/sessions/ag-123.json';
       final sessionJson = jsonEncode({
@@ -2229,14 +2305,7 @@ branch refs/heads/feature
         _stubDiscoveryExec(client, (command) async {
           commands.add(command);
           if (command.contains('worktree list --porcelain')) {
-            return _buildExecSession(
-              stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-            );
+            return _buildExecSession(stdout: _fluttyWorktreeList);
           }
           if (command.contains('--acp')) {
             return _buildAcpSessionListExecSession(
@@ -2343,11 +2412,7 @@ branch refs/heads/main
 
     for (final windows in [false, true]) {
       test('OpenCode V2 discovers API sessions, windows=$windows', () async {
-        final client = MockSshClient();
-        if (windows) {
-          when(() => client.remoteVersion)
-              .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        }
+        final client = _discoveryClient(windows: windows);
         final commands = <String>[];
         _stubDiscoveryExec(client, (command) async {
           final script = windows ? decodeEncodedPowerShell(command) : command;
@@ -2411,14 +2476,7 @@ branch refs/heads/main
       _stubDiscoveryExec(client, (command) async {
         commands.add(command);
         if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-          );
+          return _buildExecSession(stdout: _fluttyWorktreeList);
         }
         if (command.contains(r'"$__fl_opencode" acp')) {
           return _buildAcpSessionListExecSession(
@@ -2464,11 +2522,7 @@ branch refs/heads/main
     for (final windows in [false, true]) {
       test('Antigravity snapshots preserve metadata precedence on '
           '${windows ? 'Windows' : 'POSIX'}', () async {
-        final client = MockSshClient();
-        if (windows) {
-          when(() => client.remoteVersion)
-              .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        }
+        final client = _discoveryClient(windows: windows);
         final home = windows ? 'C:/Users/demo' : '/Users/demo';
         final cwd = windows ? r'C:\audit\My Project' : '/audit/My Project';
         final uri = windows
@@ -2685,11 +2739,7 @@ branch refs/heads/main
           () async {
             final readLimit = previewOnly ? 6 : 24;
             final scanLimit = previewOnly ? 24 : 60;
-            final client = MockSshClient();
-            if (windows) {
-              when(() => client.remoteVersion)
-                  .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-            }
+            final client = _discoveryClient(windows: windows);
             final home = windows ? 'C:/Users/demo' : '/Users/demo';
             final jsonPaths = List.generate(
               32,
@@ -2802,14 +2852,7 @@ branch refs/heads/main
         _stubDiscoveryExec(client, (command) async {
           commands.add(command);
           if (command.contains('worktree list --porcelain')) {
-            return _buildExecSession(
-              stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-            );
+            return _buildExecSession(stdout: _fluttyWorktreeList);
           }
           if (command.contains('opencode.db')) {
             return _buildExecSession(
@@ -2844,36 +2887,11 @@ branch refs/heads/main
       'MonkeyMux discovery uses control-channel commands and skips ACP exec',
       () async {
         final client = MockSshClient();
-        final backendService = _MockTerminalConnectionBackendService();
-        final backend = _MockTerminalConnectionBackend();
-        final commands = <String>[];
-        final session = _buildDiscoverySession(client)
-          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-          ..remoteMuxSessionName = 'dev';
-
-        when(() => backendService.resolve(session)).thenReturn(backend);
-        when(() => backend.capabilities).thenReturn(
-          const TerminalBackendCapabilities(
-            clientCommandsUseControlChannel: true,
-          ),
-        );
-        when(
-          () =>
-              backend.runClientCommand(any(), priority: any(named: 'priority')),
-        ).thenAnswer((invocation) async {
-          final command = invocation.positionalArguments.first as String;
-          commands.add(command);
-          final output = command.contains('opencode.db')
+        final (:discovery, :session, :commands) = _controlChannelDiscovery(
+          client,
+          (command) => command.contains('opencode.db')
               ? 'session-1\x1fOpenCode mmux\x1f/Users/depoll/Code/flutty\x1f1770000000\n'
-              : '';
-          return TerminalClientCommandResult(
-            output: _markedDiscoveryOutput(output),
-            exitCode: 0,
-          );
-        });
-
-        final discovery = AgentSessionDiscoveryService(
-          terminalBackendService: backendService,
+              : '',
         );
         final result = await discovery
             .discoverSessionsStream(
@@ -2902,66 +2920,50 @@ branch refs/heads/main
 
     test('Pi expands a tilde scope before MonkeyMux bucket lookup', () async {
       final client = MockSshClient();
-      final backendService = _MockTerminalConnectionBackendService();
-      final backend = _MockTerminalConnectionBackend();
-      final commands = <String>[];
-      final session = _buildDiscoverySession(client)
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = 'MonkeySSH';
       const sessionPath =
           '/Users/depoll/.pi/agent/sessions/'
           '--Users-depoll-Code-MonkeySSH--/'
           '2026-08-21T08-10-51-425Z_REAL.jsonl';
 
-      when(() => backendService.resolve(session)).thenReturn(backend);
-      when(() => backend.capabilities).thenReturn(
-        const TerminalBackendCapabilities(
-          clientCommandsUseControlChannel: true,
-        ),
-      );
-      when(
-        () => backend.runClientCommand(any(), priority: any(named: 'priority')),
-      ).thenAnswer((invocation) async {
-        final command = invocation.positionalArguments.first as String;
-        commands.add(command);
-        var output = '';
+      final (
+        :discovery,
+        :session,
+        :commands,
+      ) = _controlChannelDiscovery(client, (command) {
         if (command.contains('__monkeyssh_agent_discovery_home__:')) {
-          output = '__monkeyssh_agent_discovery_home__:/Users/depoll\n';
-        } else if (command.contains('worktree list --porcelain')) {
-          output = '''
+          return '__monkeyssh_agent_discovery_home__:/Users/depoll\n';
+        }
+        if (command.contains('worktree list --porcelain')) {
+          return '''
 root=/Users/depoll/Code/MonkeySSH
 worktree /Users/depoll/Code/MonkeySSH
 HEAD abc123
 branch refs/heads/main
 ''';
-        } else if (command.contains(r'$HEAD_BIN -n 1 "$path"') &&
+        }
+        if (command.contains(r'$HEAD_BIN -n 1 "$path"') &&
             command.contains(sessionPath)) {
-          output = _remoteSnapshotLine(sessionPath, '''
+          return _remoteSnapshotLine(sessionPath, '''
 {"type":"session","id":"REAL","timestamp":"2026-08-21T08:12:27.194Z","cwd":"/Users/depoll/Code/MonkeySSH"}
 ''');
-        } else if (command.contains('Buffer.from(process.argv[1]') &&
-            command.contains(sessionPath)) {
-          output =
-              '$sessionPath\x1f${base64Encode(utf8.encode('Fix recent Pi session discovery'))}\n';
-        } else if (command.contains('--Users-depoll-Code-MonkeySSH--')) {
-          output = sessionPath;
         }
-        return TerminalClientCommandResult(
-          output: _markedDiscoveryOutput(output),
-          exitCode: 0,
-        );
+        if (command.contains('Buffer.from(process.argv[1]') &&
+            command.contains(sessionPath)) {
+          return '$sessionPath\x1f${base64Encode(utf8.encode('Fix recent Pi session discovery'))}\n';
+        }
+        if (command.contains('--Users-depoll-Code-MonkeySSH--')) {
+          return sessionPath;
+        }
+        return '';
       });
 
-      final result =
-          await AgentSessionDiscoveryService(
-                terminalBackendService: backendService,
-              )
-              .discoverSessionsStream(
-                session,
-                workingDirectory: '~/Code/MonkeySSH',
-                toolName: 'Pi',
-              )
-              .last;
+      final result = await discovery
+          .discoverSessionsStream(
+            session,
+            workingDirectory: '~/Code/MonkeySSH',
+            toolName: 'Pi',
+          )
+          .last;
 
       expect(result.sessions.map((info) => info.sessionId), ['REAL']);
       expect(result.sessions.single.summary, 'Fix recent Pi session discovery');
@@ -3157,12 +3159,7 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Gemini CLI',
-          )
-          .last;
+      final result = await _discover(client, toolName: 'Gemini CLI');
 
       expect(result.sessions, isEmpty);
       expect(result.failedTools, isEmpty);
@@ -3218,8 +3215,7 @@ branch refs/heads/main
     test(
       'a rollout read leaves its bulk on the remote and cuts long records',
       () async {
-        final root = await Directory.systemTemp.createTemp('snapshot-ceiling-');
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('snapshot-ceiling-');
         const sessionId = '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d';
         final rollout =
             File('${root.path}/rollout-2026-04-26T15-44-01-$sessionId.jsonl')
@@ -3285,18 +3281,9 @@ branch refs/heads/main
             );
           }
           if (!command.contains(rollout.path)) return _buildExecSession();
-          final result = await Process.run(
-            'bash',
-            ['-c', command],
-            environment: {
-              'HOME': root.path,
-              'PATH': '/usr/bin:/bin',
-              ...hostScriptShell,
-            },
-            includeParentEnvironment: false,
-          );
-          snapshotChars = (result.stdout as String).length;
-          return _buildExecSession(stdout: result.stdout as String);
+          final stdout = await _runOnFixtureHost(command, root);
+          snapshotChars = stdout.length;
+          return _buildExecSession(stdout: stdout);
         });
 
         final result = await _realProcessDiscovery()
@@ -3318,8 +3305,7 @@ branch refs/heads/main
     );
 
     test('a Claude transcript read returns only its title records', () async {
-      final home = await Directory.systemTemp.createTemp('claude-titles-');
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('claude-titles-');
       const sessionId = '0d8d2b7c-6f1e-4d0f-9c1a-2b3c4d5e6f70';
       File('${home.path}/.claude/history.jsonl')
         ..createSync(recursive: true)
@@ -3358,17 +3344,7 @@ branch refs/heads/main
       final client = MockSshClient();
       final snapshotChars = <int>[];
       _stubDiscoveryExec(client, (command) async {
-        final result = await Process.run(
-          'bash',
-          ['-c', command],
-          environment: {
-            'HOME': home.path,
-            'PATH': '/usr/bin:/bin',
-            ...hostScriptShell,
-          },
-          includeParentEnvironment: false,
-        );
-        final stdout = result.stdout as String;
+        final stdout = await _runOnFixtureHost(command, home);
         if (command.contains('SEP=')) snapshotChars.add(stdout.length);
         return _buildExecSession(stdout: stdout);
       });
@@ -3432,12 +3408,7 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Codex',
-          )
-          .last;
+      final result = await _discover(client, toolName: 'Codex');
 
       expect(result.sessions.map((session) => session.sessionId), [
         resumedId,
@@ -3487,12 +3458,7 @@ branch refs/heads/main
           return _buildExecSession();
         });
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              toolName: 'Claude Code',
-            )
-            .last;
+        final result = await _discover(client, toolName: 'Claude Code');
 
         final info = result.sessions.single;
         expect(info.sessionId, sessionId);
@@ -3590,13 +3556,11 @@ branch refs/heads/main
           return _buildExecSession();
         });
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              workingDirectory: '/Users/depoll/Code/MonkeySSH',
-              toolName: 'Cursor Agent',
-            )
-            .last;
+        final result = await _discover(
+          client,
+          workingDirectory: '/Users/depoll/Code/MonkeySSH',
+          toolName: 'Cursor Agent',
+        );
 
         expect(result.sessions, hasLength(1));
         expect(
@@ -3610,8 +3574,7 @@ branch refs/heads/main
     test(
       'Cursor discovery names untitled chats after their first prompt',
       () async {
-        final home = await Directory.systemTemp.createTemp('cursor-chats-');
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory('cursor-chats-');
         final workspace = '${home.path}/.cursor/chats/7fb0188e9fe01ef05027';
         const promptless = '11111111-1111-4111-8111-111111111111';
         const prompted = '22222222-2222-4222-8222-222222222222';
@@ -3670,17 +3633,9 @@ branch refs/heads/main
         final client = MockSshClient();
         _stubDiscoveryExec(client, (command) async {
           commands.add(command);
-          final result = await Process.run(
-            'bash',
-            ['-c', command],
-            environment: {
-              'HOME': home.path,
-              'PATH': '/usr/bin:/bin',
-              ...hostScriptShell,
-            },
-            includeParentEnvironment: false,
+          return _buildExecSession(
+            stdout: await _runOnFixtureHost(command, home),
           );
-          return _buildExecSession(stdout: result.stdout as String);
         });
 
         final result = await _realProcessDiscovery()
@@ -3963,13 +3918,11 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: folder,
-            toolName: 'Cursor Agent',
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: folder,
+        toolName: 'Cursor Agent',
+      );
 
       expect(
         {
@@ -3986,9 +3939,7 @@ branch refs/heads/main
     });
 
     test('Cursor reads the prompt history tail on Windows hosts', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final client = _discoveryClient(windows: true);
       const chatDirectory =
           'C:/Users/demo/.cursor/chats/workspace/'
           '77777777-7777-4777-8777-777777777777';
@@ -4024,12 +3975,7 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Cursor Agent',
-          )
-          .last;
+      final result = await _discover(client, toolName: 'Cursor Agent');
 
       expect(result.sessions.single.summary, 'Port the installer');
       final promptScript = snapshotScripts.singleWhere(
@@ -4040,9 +3986,7 @@ branch refs/heads/main
     });
 
     test('Cursor names many untitled chats on Windows within cmd.exe limits', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final client = _discoveryClient(windows: true);
       const workspace =
           'C:/Users/firstname.lastname/.cursor/chats/'
           '0123456789abcdef0123456789abcdef';
@@ -4081,12 +4025,7 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Cursor Agent',
-          )
-          .last;
+      final result = await _discover(client, toolName: 'Cursor Agent');
 
       expect(result.sessions, isNotEmpty);
       for (final info in result.sessions) {
@@ -4195,11 +4134,7 @@ branch refs/heads/main
         test(
           'Muse rejects copied log identities: windows=$windows indexed=$indexed',
           () async {
-            final client = MockSshClient();
-            if (windows) {
-              when(() => client.remoteVersion)
-                  .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-            }
+            final client = _discoveryClient(windows: windows);
             const originalId = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c9';
             const copiedId = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c0';
             final path = windows
@@ -4281,9 +4216,7 @@ branch refs/heads/main
     }
 
     test('Muse Windows discovery reads root logs under XDG_DATA_HOME', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final client = _discoveryClient(windows: true);
       const id = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c9';
       const path = 'C:/custom data/muse/sessions/2026/09/16/$id/session.jsonl';
       final scripts = <String>[];
@@ -4316,13 +4249,11 @@ branch refs/heads/main
         }
         return _buildExecSession();
       });
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Muse Code',
-            workingDirectory: r'C:\work\project',
-          )
-          .last;
+      final result = await _discover(
+        client,
+        toolName: 'Muse Code',
+        workingDirectory: r'C:\work\project',
+      );
       expect(result.sessions, hasLength(1), reason: scripts.join('\n'));
       expect(result.sessions.single.sessionId, id);
       expect(result.sessions.single.workingDirectory, r'C:\work\project');
@@ -4439,13 +4370,11 @@ HEAD b
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'Grok Build',
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: '/Users/depoll/Code/flutty',
+        toolName: 'Grok Build',
+      );
 
       expect(result.sessions.single.summary, 'Other project work');
       final listings = commands
@@ -4459,9 +4388,7 @@ HEAD b
     test(
       'Grok Build Windows discovery lets GROK_HOME override default',
       () async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        final client = _discoveryClient(windows: true);
 
         const summaryPath =
             'C:/grok-home/sessions/C%3A%5Cwork%5Crepo/win-session/summary.json';
@@ -4644,8 +4571,7 @@ HEAD b
         markTestSkipped('Node.js is required to run the Pi label extractor');
         return;
       }
-      final root = await Directory.systemTemp.createTemp('pi-labels-');
-      addTearDown(() => root.delete(recursive: true));
+      final root = createTestDirectory('pi-labels-');
       final bucket = Directory(
         '${root.path}/.pi/agent/sessions/--Users-depoll-Code-flutty--',
       )..createSync(recursive: true);
@@ -4667,17 +4593,13 @@ HEAD b
           );
         }
         // Run snapshot and label commands for real against the fixtures.
-        final result = await Process.run(
-          'bash',
-          ['-c', command],
-          environment: {
-            'HOME': root.path,
-            'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
-            ...hostScriptShell,
-          },
-          includeParentEnvironment: false,
+        return _buildExecSession(
+          stdout: await _runOnFixtureHost(
+            command,
+            root,
+            path: Platform.environment['PATH'] ?? '/usr/bin:/bin',
+          ),
         );
-        return _buildExecSession(stdout: result.stdout as String);
       });
 
       final result = await _realProcessDiscovery()
@@ -4696,12 +4618,7 @@ HEAD b
 
     test('Pi discovery does not guess without a pane cwd', () async {
       final client = MockSshClient();
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            toolName: 'Pi',
-          )
-          .last;
+      final result = await _discover(client, toolName: 'Pi');
 
       expect(result.sessions, isEmpty);
       verifyNever(() => client.execute(any()));
@@ -4822,13 +4739,11 @@ HEAD b
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/depoll/Code/MonkeySSH',
-            toolName: 'Pi',
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: '/Users/depoll/Code/MonkeySSH',
+        toolName: 'Pi',
+      );
 
       expect(
         result.sessions.map((session) => session.sessionId),
@@ -4859,13 +4774,11 @@ HEAD b
           return _buildExecSession();
         });
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              workingDirectory: '/Users/depoll/Code/flutty',
-              toolName: 'OpenCode',
-            )
-            .last;
+        final result = await _discover(
+          client,
+          workingDirectory: '/Users/depoll/Code/flutty',
+          toolName: 'OpenCode',
+        );
 
         expect(result.sessions.single.sessionId, 'session-1');
         expect(
@@ -4929,8 +4842,7 @@ HEAD b
     test(
       'Hermes discovery leaves a host without a state database alone',
       () async {
-        final home = await Directory.systemTemp.createTemp('hermes-absent-');
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory('hermes-absent-');
         // A Hermes home without history, and a sqlite3 that records any call
         // and, like the real one, creates the database file it opens.
         final hermesHome = Directory('${home.path}/.hermes')..createSync();
@@ -4953,17 +4865,9 @@ HEAD b
           if (!command.contains('state.db')) return _buildExecSession();
           // Run the query for real; the profile PATH puts $HOME/.local/bin
           // ahead of the system sqlite3.
-          final result = await Process.run(
-            'bash',
-            ['-c', command],
-            environment: {
-              'HOME': home.path,
-              'PATH': '/usr/bin:/bin',
-              ...hostScriptShell,
-            },
-            includeParentEnvironment: false,
+          return _buildExecSession(
+            stdout: await _runOnFixtureHost(command, home),
           );
-          return _buildExecSession(stdout: result.stdout as String);
         });
         Future<DiscoveredSessionsResult> discover() => _realProcessDiscovery()
             .discoverSessionsStream(
@@ -5002,8 +4906,7 @@ HEAD b
           );
           return;
         }
-        final home = await Directory.systemTemp.createTemp('opencode-db-');
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory('opencode-db-');
         final dataDirectory = Directory('${home.path}/.local/share/opencode')
           ..createSync(recursive: true);
         const fixtureSql =
@@ -5024,17 +4927,13 @@ HEAD b
         final client = MockSshClient();
         _stubDiscoveryExec(client, (command) async {
           if (!command.contains('opencode.db')) return _buildExecSession();
-          final result = await Process.run(
-            'bash',
-            ['-c', command],
-            environment: {
-              'HOME': home.path,
-              'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
-              ...hostScriptShell,
-            },
-            includeParentEnvironment: false,
+          return _buildExecSession(
+            stdout: await _runOnFixtureHost(
+              command,
+              home,
+              path: Platform.environment['PATH'] ?? '/usr/bin:/bin',
+            ),
           );
-          return _buildExecSession(stdout: result.stdout as String);
         });
 
         final result = await AgentSessionDiscoveryService()
@@ -5063,8 +4962,7 @@ HEAD b
         markTestSkipped('sqlite3 is required to query a real Hermes database');
         return;
       }
-      final home = await Directory.systemTemp.createTemp('hermes-db-');
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('hermes-db-');
       final hermesHome = Directory('${home.path}/.hermes')..createSync();
       const fixtureSql =
           'CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, '
@@ -5084,17 +4982,13 @@ HEAD b
       final client = MockSshClient();
       _stubDiscoveryExec(client, (command) async {
         if (!command.contains('state.db')) return _buildExecSession();
-        final result = await Process.run(
-          'bash',
-          ['-c', command],
-          environment: {
-            'HOME': home.path,
-            'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
-            ...hostScriptShell,
-          },
-          includeParentEnvironment: false,
+        return _buildExecSession(
+          stdout: await _runOnFixtureHost(
+            command,
+            home,
+            path: Platform.environment['PATH'] ?? '/usr/bin:/bin',
+          ),
         );
-        return _buildExecSession(stdout: result.stdout as String);
       });
 
       final result = await AgentSessionDiscoveryService()
@@ -5376,14 +5270,7 @@ HEAD b
         _stubDiscoveryExec(client, (command) async {
           commands.add(command);
           if (command.contains('worktree list --porcelain')) {
-            return _buildExecSession(
-              stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-            );
+            return _buildExecSession(stdout: _fluttyWorktreeList);
           }
           if (command.contains('session list --format json')) {
             return _buildExecSession(
@@ -5605,34 +5492,11 @@ branch refs/heads/main
 
     test('the control channel captures the login environment once', () async {
       final client = MockSshClient();
-      final backendService = _MockTerminalConnectionBackendService();
-      final backend = _MockTerminalConnectionBackend();
-      final commands = <String>[];
-      final session = _buildDiscoverySession(client)
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = 'dev';
-      when(() => backendService.resolve(session)).thenReturn(backend);
-      when(() => backend.capabilities).thenReturn(
-        const TerminalBackendCapabilities(
-          clientCommandsUseControlChannel: true,
-        ),
-      );
-      when(
-        () => backend.runClientCommand(any(), priority: any(named: 'priority')),
-      ).thenAnswer((invocation) async {
-        final command = invocation.positionalArguments.first as String;
-        commands.add(command);
-        return TerminalClientCommandResult(
-          output: _markedDiscoveryOutput(
-            isEnvironmentCapture(command)
-                ? _capturedEnvironment({'PATH': '/opt/tools/bin:/usr/bin'})
-                : '',
-          ),
-          exitCode: 0,
-        );
-      });
-      final discovery = AgentSessionDiscoveryService(
-        terminalBackendService: backendService,
+      final (:discovery, :session, :commands) = _controlChannelDiscovery(
+        client,
+        (command) => isEnvironmentCapture(command)
+            ? _capturedEnvironment({'PATH': '/opt/tools/bin:/usr/bin'})
+            : '',
       );
 
       // Every tool at once: the commands that need the profile share one
@@ -5653,9 +5517,7 @@ branch refs/heads/main
     });
 
     test('a Windows remote is never asked for a POSIX environment', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final client = _discoveryClient(windows: true);
       final commands = <String>[];
       _stubDiscoveryExec(client, (command) async {
         commands.add(command);
@@ -6124,13 +5986,11 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/demo/Code/MonkeySSH',
-            toolName: 'Antigravity',
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: '/Users/demo/Code/MonkeySSH',
+        toolName: 'Antigravity',
+      );
 
       expect(result.sessions.map((s) => s.sessionId), ['root-1', 'root-2']);
       expect(result.sessions.first.summary, 'Fix Git Worktree PR');
@@ -6150,11 +6010,7 @@ branch refs/heads/main
     for (final windows in [false, true]) {
       test('Antigravity falls back to conversations/*.db and resolves '
           'annotations on ${windows ? 'Windows' : 'POSIX'}', () async {
-        final client = MockSshClient();
-        if (windows) {
-          when(() => client.remoteVersion)
-              .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        }
+        final client = _discoveryClient(windows: windows);
         final home = windows ? 'C:/Users/demo' : '/Users/demo';
         final dbPath = '$home/.gemini/antigravity-cli/conversations/db-conv.db';
         final annotationPath =
@@ -6182,12 +6038,7 @@ branch refs/heads/main
           return _buildExecSession();
         });
 
-        final result = await AgentSessionDiscoveryService()
-            .discoverSessionsStream(
-              _buildDiscoverySession(client),
-              toolName: 'Antigravity',
-            )
-            .last;
+        final result = await _discover(client, toolName: 'Antigravity');
 
         expect(result.sessions, hasLength(1));
         expect(result.sessions.single.sessionId, 'db-conv');
@@ -6272,13 +6123,11 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/demo/Code/MonkeySSH',
-            toolName: 'Claude Code',
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: '/Users/demo/Code/MonkeySSH',
+        toolName: 'Claude Code',
+      );
 
       expect(result.sessions, hasLength(1));
       expect(result.sessions.single.sessionId, sdkId);
@@ -6354,13 +6203,11 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/repo',
-            toolName: 'Codex',
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: '/repo',
+        toolName: 'Codex',
+      );
 
       expect(result.sessions.map((s) => s.sessionId), [userId]);
       expect(result.sessions.single.summary, 'Real user session');
@@ -6425,13 +6272,11 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/repo',
-            maxPerTool: 6,
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: '/repo',
+        maxPerTool: 6,
+      );
 
       final byTool = {for (final info in result.sessions) info.toolName: info};
       expect(byTool['OpenCode']?.sessionId, 'oc-real');
@@ -6444,8 +6289,7 @@ branch refs/heads/main
 
     test('remoteProfileSourcingPrefix survives missing dotfiles and zsh '
         'syntax in POSIX /bin/sh', () async {
-      final home = await Directory.systemTemp.createTemp('profile-prefix-');
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('profile-prefix-');
       await File('${home.path}/.zshrc').writeAsString('if then fi\n');
 
       for (final shell in ['/bin/sh', '/bin/bash', '/bin/zsh']) {
@@ -6467,8 +6311,7 @@ branch refs/heads/main
 
     test('Claude remote snapshot extracts text blocks after an inline image '
         'while excluding tool_result and pure image records', () async {
-      final home = await Directory.systemTemp.createTemp('claude-img-text-');
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('claude-img-text-');
       const sessionId = '11111111-2222-4333-8444-555555555555';
       final bucketDir = Directory(
         '${home.path}/.claude/projects/-Users-demo-repo',
@@ -6523,17 +6366,7 @@ branch refs/heads/main
       final client = MockSshClient();
       final snapshotOutputs = <String>[];
       _stubDiscoveryExec(client, (command) async {
-        final result = await Process.run(
-          '/bin/sh',
-          ['-c', command],
-          environment: {
-            'HOME': home.path,
-            'PATH': '/usr/bin:/bin',
-            ...hostScriptShell,
-          },
-          includeParentEnvironment: false,
-        );
-        final stdout = result.stdout as String;
+        final stdout = await _runOnFixtureHost(command, home, shell: '/bin/sh');
         if (command.contains('SEP=')) snapshotOutputs.add(stdout);
         return _buildExecSession(stdout: stdout);
       });
@@ -6564,8 +6397,7 @@ branch refs/heads/main
 
     test('Claude overlapping bucket scan finds descendant subdir SDK sessions '
         'and rejects sibling prefix directories by verified cwd', () async {
-      final home = await Directory.systemTemp.createTemp('claude-buckets-');
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('claude-buckets-');
       const rootId = '11111111-1111-4111-8111-111111111111';
       const subdirId = '22222222-2222-4222-8222-222222222222';
       const siblingId = '33333333-3333-4333-8333-333333333333';
@@ -6620,19 +6452,12 @@ branch refs/heads/main
       );
 
       final client = MockSshClient();
-      _stubDiscoveryExec(client, (command) async {
-        final result = await Process.run(
-          '/bin/sh',
-          ['-c', command],
-          environment: {
-            'HOME': home.path,
-            'PATH': '/usr/bin:/bin',
-            ...hostScriptShell,
-          },
-          includeParentEnvironment: false,
-        );
-        return _buildExecSession(stdout: result.stdout as String);
-      });
+      _stubDiscoveryExec(
+        client,
+        (command) async => _buildExecSession(
+          stdout: await _runOnFixtureHost(command, home, shell: '/bin/sh'),
+        ),
+      );
 
       final discovered = await AgentSessionDiscoveryService()
           .discoverSessionsStream(
@@ -6693,13 +6518,11 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/repo',
-            maxPerTool: 6,
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: '/repo',
+        maxPerTool: 6,
+      );
 
       final codex = result.sessions
           .where((info) => info.toolName == 'Codex')
@@ -6710,8 +6533,7 @@ branch refs/heads/main
     });
 
     test('Codex POSIX discovery honors CODEX_HOME for both rollouts and session_index.jsonl', () async {
-      final home = await Directory.systemTemp.createTemp('codex-home-posix-');
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('codex-home-posix-');
       final defaultRoot = Directory('${home.path}/.codex');
       final customRoot = Directory('${home.path}/custom codex profile');
       const defaultId = '11111111-1111-4111-8111-111111111111';
@@ -6765,17 +6587,9 @@ branch refs/heads/main
               }),
             );
           }
-          final result = await Process.run(
-            '/bin/sh',
-            ['-c', command],
-            environment: {
-              'HOME': home.path,
-              'PATH': '/usr/bin:/bin',
-              ...hostScriptShell,
-            },
-            includeParentEnvironment: false,
+          return _buildExecSession(
+            stdout: await _runOnFixtureHost(command, home, shell: '/bin/sh'),
           );
-          return _buildExecSession(stdout: result.stdout as String);
         });
         return _realProcessDiscovery()
             .discoverSessionsStream(
@@ -6798,9 +6612,7 @@ branch refs/heads/main
     }, skip: Platform.isWindows);
 
     test('Codex Windows discovery honors CODEX_HOME for both rollouts and session_index.jsonl', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final client = _discoveryClient(windows: true);
       const customId = '33333333-3333-4333-8333-333333333333';
       const customRollout =
           'D:/codex-custom/sessions/2026/12/05/'
@@ -6883,13 +6695,11 @@ branch refs/heads/main
         return _buildExecSession();
       });
 
-      final result = await AgentSessionDiscoveryService()
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/demo/Code/MonkeySSH',
-            toolName: 'Antigravity',
-          )
-          .last;
+      final result = await _discover(
+        client,
+        workingDirectory: '/Users/demo/Code/MonkeySSH',
+        toolName: 'Antigravity',
+      );
 
       expect(result.sessions, isEmpty);
       expect(result.failedTools, isEmpty);

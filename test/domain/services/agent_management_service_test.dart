@@ -33,28 +33,36 @@ import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
-
-class _MockExecSession extends Mock implements SSHSession {}
-
-class _MockDiscovery extends Mock implements AgentSessionDiscoveryService {}
-
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
+import '../../helpers/test_directory.dart';
 
 class _MockSettingsService extends Mock implements SettingsService {}
 
-AgentManagementService _unlockedManagementService(
-  AgentSessionDiscoveryService discovery, {
+AgentManagementService _unlockedManagementService({
+  AgentSessionDiscoveryService? discovery,
   MonkeyMuxService? monkeyMux,
+  DateTime Function()? now,
   AgentProbeTimeouts timeouts = const AgentProbeTimeouts(),
 }) => AgentManagementService(
-  discovery,
+  discovery ?? MockAgentSessionDiscoveryService(),
   monkeyMux: monkeyMux,
   canManageAgents: () async => true,
+  now: now,
   timeouts: timeouts,
 );
 
+AgentRuntimeDefinition _cli(String id) =>
+    agentCliRuntimeDefinitions.singleWhere((d) => d.id == 'cli:$id');
+
+AgentRuntimeInfo _installedCli(String id, String path, {String? version}) =>
+    AgentRuntimeInfo(
+      definition: _cli(id),
+      status: AgentRuntimeStatus.installed,
+      installedVersion: version,
+      executablePath: path,
+    );
+
 SSHSession _execOutput(String output, {int exitCode = 0}) {
-  final exec = _MockExecSession();
+  final exec = MockSSHSession();
   when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
   when(() => exec.stdout).thenAnswer(
     (_) => Stream<Uint8List>.value(Uint8List.fromList(utf8.encode(output))),
@@ -86,6 +94,94 @@ SshSession _remoteSession(
   ),
 );
 
+/// Matches every command in [workspace]. Only for use inside `when` and
+/// `verifyNever`, where its matchers register.
+Future<TerminalClientCommandResult> _anyClientCommand(
+  MonkeyMuxService monkeyMux,
+  SshSession session,
+  String workspace,
+) => monkeyMux.runClientCommand(
+  session,
+  workspace,
+  any(),
+  priority: any(named: 'priority'),
+  stdin: any(named: 'stdin'),
+  timeout: any(named: 'timeout'),
+  keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+);
+
+/// The same as [_anyClientCommand] for streamed commands in `main`.
+Future<TerminalClientCommandResult> _anyStreamingClientCommand(
+  MonkeyMuxService monkeyMux,
+  SshSession session,
+) => monkeyMux.runStreamingClientCommand(
+  session,
+  'main',
+  any(),
+  priority: any(named: 'priority'),
+  stdin: any(named: 'stdin'),
+  timeout: any(named: 'timeout'),
+  keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+  stdoutOnly: any(named: 'stdoutOnly'),
+  onStdoutChunk: any(named: 'onStdoutChunk'),
+  onStderrChunk: any(named: 'onStderrChunk'),
+);
+
+/// Finds an npm copy of Claude [version] at [path]. Without [latest] the host
+/// reports what the app needs to look up the latest version itself.
+void _stubClaudeProbe(
+  MockSshClient client, {
+  required String version,
+  String path = '/usr/local/bin/claude',
+  String? latest,
+}) =>
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((invocation) async {
+          final command = invocation.positionalArguments.first as String;
+          return _execOutput(
+            [
+              if (command.contains('__monkeyssh_agent_path__')) ...[
+                if (latest == null) ...[
+                  '__monkeyssh_agent_platform__=darwin_arm64',
+                  '__monkeyssh_agent_npm_custom__=0',
+                ],
+                '__monkeyssh_agent_runtime__=cli:claude',
+                '__monkeyssh_agent_path__=$path',
+                '__monkeyssh_agent_version__=$version',
+              ] else ...[
+                '__monkeyssh_agent_runtime__=cli:claude',
+                '__monkeyssh_agent_source__=npm global',
+                if (latest != null) '__monkeyssh_agent_latest__=$latest',
+              ],
+              '__monkeyssh_agent_runtime_end__\n',
+            ].join('\n'),
+          );
+        });
+
+/// Runs [command] in [shell]: cmd.exe through a batch file in [directory],
+/// PowerShell directly.
+Future<ProcessResult> _runWindowsCommand(
+  String shell,
+  String command,
+  Directory directory, {
+  Map<String, String>? environment,
+}) async {
+  final batch = File('${directory.path}\\probe.cmd');
+  await batch.writeAsString('@echo off\r\n$command\r\n');
+  return Process.run(shell, [
+    if (shell == 'cmd.exe') ...[
+      '/d',
+      '/c',
+      batch.path,
+    ] else ...[
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      command,
+    ],
+  ], environment: environment).timeout(const Duration(seconds: 60));
+}
+
 void main() {
   test('batch probe command wraps and escapes the timeout', () {
     final command = buildAgentBatchProbeCommand(const [], windows: false);
@@ -96,6 +192,7 @@ void main() {
   });
 
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() => registerFallbackValue(SshExecPriority.normal));
 
   group('usage review regressions', () {
     final definition = agentCliRuntimeDefinitions.first;
@@ -120,7 +217,7 @@ void main() {
       () async {
         final client = MockSshClient();
         final session = _remoteSession(client);
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         final key = 'e' * 64;
         final commands = <String>[];
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -175,14 +272,8 @@ void main() {
     test('a reset requires the originating session, serializes writes and refreshes Codex only', () async {
       final client = MockSshClient();
       final session = _remoteSession(client);
-      final service = _unlockedManagementService(_MockDiscovery());
-      final codex = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.firstWhere(
-          (d) => d.id == 'cli:codex',
-        ),
-        status: AgentRuntimeStatus.installed,
-        executablePath: '/bin/codex',
-      );
+      final service = _unlockedManagementService();
+      final codex = _installedCli('codex', '/bin/codex');
       final key = 'd' * 64;
       final calls = <String>[];
       final pending = Completer<SSHSession>();
@@ -237,7 +328,7 @@ void main() {
               }
               return _execOutput(metadata);
             });
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         final session = _remoteSession(client);
         expect(service.cachedState(session), isNull);
 
@@ -269,7 +360,7 @@ void main() {
               }
               return _execOutput(metadata);
             });
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         final session = _remoteSession(client);
         expect(
           await service.readUsageForTool(session, AgentLaunchTool.claudeCode),
@@ -316,7 +407,7 @@ void main() {
               command.contains('MONKEYSSH_USAGE_PROBE') ? quota : metadata,
             );
           });
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       final session = _remoteSession(client);
       final old = service.readUsageForTool(session, AgentLaunchTool.claudeCode);
       await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
@@ -349,7 +440,7 @@ void main() {
               }
               return _execOutput(quota);
             });
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         final session = _remoteSession(client);
         expect(
           await service.readUsageForTool(session, AgentLaunchTool.claudeCode),
@@ -377,7 +468,7 @@ void main() {
             runQueuedSshExec(session.connectionId, () => release.future),
         ];
         await pumpEventQueue();
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         var visible = true;
         final cancelled = service.readUsageForTool(
           session,
@@ -410,7 +501,7 @@ void main() {
               quotaReads++;
               return response.future;
             });
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         final session = _remoteSession(client);
         var visible = true;
         final cancelled = service.readUsageForTool(
@@ -456,17 +547,11 @@ void main() {
                 '__monkeyssh_usage__={"id":"claude","status":"signInRequired"}',
               );
             });
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         final session = _remoteSession(client);
         await service.readUsageForTool(session, AgentLaunchTool.claudeCode);
         final other = service.readUsage(session, [
-          AgentRuntimeInfo(
-            definition: agentCliRuntimeDefinitions.firstWhere(
-              (d) => d.id == 'cli:codex',
-            ),
-            status: AgentRuntimeStatus.installed,
-            executablePath: '/bin/codex',
-          ),
+          _installedCli('codex', '/bin/codex'),
         ]);
         await pumpEventQueue();
         expect(quotaReads, 2);
@@ -509,7 +594,7 @@ void main() {
                       : quota,
                 );
               });
-          final service = _unlockedManagementService(_MockDiscovery());
+          final service = _unlockedManagementService();
           final session = _remoteSession(
             client,
             connectionId: liveConsumer ? 880 : 881,
@@ -559,21 +644,9 @@ void main() {
         '"notices":[{"provider":"Anthropic","status":"${partialFailure ? 'unavailable' : 'rateLimited'}"}]}',
       ),
     );
-    final service = AgentManagementService(
-      _MockDiscovery(),
-      canManageAgents: () async => true,
-      now: () => now,
-    );
+    final service = _unlockedManagementService(now: () => now);
     final session = _remoteSession(client);
-    final runtimes = [
-      AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.firstWhere(
-          (d) => d.id == 'cli:pi',
-        ),
-        status: AgentRuntimeStatus.installed,
-        executablePath: '/bin/pi',
-      ),
-    ];
+    final runtimes = [_installedCli('pi', '/bin/pi')];
     await service.readUsage(session, runtimes);
     now = now.add(const Duration(minutes: 5));
     partialFailure = true;
@@ -601,7 +674,7 @@ void main() {
                 : '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":42}]}',
           );
         });
-    final service = _unlockedManagementService(_MockDiscovery());
+    final service = _unlockedManagementService();
     final session = _remoteSession(client);
     final first = await service.readUsageForTool(
       session,
@@ -616,7 +689,7 @@ void main() {
   test('active usage reader does no work without Pro', () async {
     final client = MockSshClient();
     final service = AgentManagementService(
-      _MockDiscovery(),
+      MockAgentSessionDiscoveryService(),
       canManageAgents: () async => false,
     );
     expect(
@@ -640,7 +713,7 @@ void main() {
               '__monkeyssh_agent_runtime__=cli:claude\n__monkeyssh_agent_path__=/bin/claude\n__monkeyssh_agent_runtime_end__\n',
             );
           });
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       expect(
         await service.readUsageForTool(
           _remoteSession(client),
@@ -663,14 +736,8 @@ void main() {
         '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":$count}]}',
       );
     });
-    final service = _unlockedManagementService(_MockDiscovery());
-    final runtimes = [
-      AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.first,
-        status: AgentRuntimeStatus.installed,
-        executablePath: '/bin/claude',
-      ),
-    ];
+    final service = _unlockedManagementService();
+    final runtimes = [_installedCli('claude', '/bin/claude')];
     final original = await service.readUsage(_remoteSession(client), runtimes);
     final replacement = await service.readUsage(
       _remoteSession(client),
@@ -686,15 +753,9 @@ void main() {
     final opening = Completer<SSHSession>();
     when(() => client.execute(any(), pty: any(named: 'pty')))
         .thenAnswer((_) => opening.future);
-    final service = _unlockedManagementService(_MockDiscovery());
+    final service = _unlockedManagementService();
     final session = _remoteSession(client);
-    final runtimes = [
-      AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.first,
-        status: AgentRuntimeStatus.installed,
-        executablePath: '/bin/claude',
-      ),
-    ];
+    final runtimes = [_installedCli('claude', '/bin/claude')];
     final first = service.readUsage(session, runtimes);
     await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
     final second = service.readUsage(session, runtimes);
@@ -728,21 +789,12 @@ void main() {
             '__monkeyssh_usage__={"id":"codex","status":"signInRequired"}',
           );
         });
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         final session = _remoteSession(client);
-        final original = AgentRuntimeInfo(
-          definition: agentCliRuntimeDefinitions.firstWhere(
-            (d) => d.id == 'cli:claude',
-          ),
-          status: AgentRuntimeStatus.installed,
-          executablePath: '/bin/claude',
-        );
-        final changed = AgentRuntimeInfo(
-          definition: agentCliRuntimeDefinitions.firstWhere(
-            (d) => d.id == (addAgent ? 'cli:codex' : 'cli:claude'),
-          ),
-          status: AgentRuntimeStatus.installed,
-          executablePath: '/new/agent',
+        final original = _installedCli('claude', '/bin/claude');
+        final changed = _installedCli(
+          addAgent ? 'codex' : 'claude',
+          '/new/agent',
         );
         final first = service.readUsage(session, [original]);
         await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
@@ -776,7 +828,7 @@ void main() {
 
   test('ACP adapters do not request or return account usage', () async {
     final client = MockSshClient();
-    final service = _unlockedManagementService(_MockDiscovery());
+    final service = _unlockedManagementService();
     final runtimes = [
       for (final definition in agentRuntimeDefinitions)
         if (definition.kind == AgentRuntimeKind.acpAdapter)
@@ -806,7 +858,7 @@ void main() {
             );
           });
       final session = _remoteSession(client);
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       final runtimes = [
         for (final definition in agentCliRuntimeDefinitions)
           AgentRuntimeInfo(
@@ -850,7 +902,7 @@ void main() {
       input.stream.listen(received.addAll);
       final exec = _execOutput(
         '__monkeyssh_usage__={"id":"grok","status":"notReported"}',
-      ) as _MockExecSession;
+      ) as MockSSHSession;
       when(() => exec.stdin).thenReturn(input.sink);
       String? command;
       when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -858,10 +910,8 @@ void main() {
             command = invocation.positionalArguments.first as String;
             return exec;
           });
-      final service = _unlockedManagementService(_MockDiscovery());
-      final definition = agentCliRuntimeDefinitions.firstWhere(
-        (d) => d.id == 'cli:grok',
-      );
+      final service = _unlockedManagementService();
+      final definition = _cli('grok');
       final result = await service.readUsage(_remoteSession(client), [
         AgentRuntimeInfo(
           definition: definition,
@@ -901,19 +951,9 @@ void main() {
                         '"notices":[{"provider":"Anthropic","status":"rateLimited"}],"retryAfterSeconds":900}',
             );
           });
-      final service = AgentManagementService(
-        _MockDiscovery(),
-        canManageAgents: () async => true,
-        now: () => now,
-      );
+      final service = _unlockedManagementService(now: () => now);
       final session = _remoteSession(client);
-      final runtime = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.firstWhere(
-          (d) => d.tool == AgentLaunchTool.pi,
-        ),
-        status: AgentRuntimeStatus.installed,
-        executablePath: '/bin/pi',
-      );
+      final runtime = _installedCli('pi', '/bin/pi');
       final first = fromManager
           ? (await service.readUsage(session, [runtime]))['cli:pi']!
           : (await service.readUsageForTool(session, AgentLaunchTool.pi))!;
@@ -983,17 +1023,9 @@ void main() {
             '__monkeyssh_usage__={"id":"claude","status":"rateLimited","retryAfterSeconds":900}',
           );
         });
-    final service = AgentManagementService(
-      _MockDiscovery(),
-      canManageAgents: () async => true,
-      now: () => now,
-    );
+    final service = _unlockedManagementService(now: () => now);
     final session = _remoteSession(client);
-    AgentRuntimeInfo runtime(String path) => AgentRuntimeInfo(
-      definition: agentCliRuntimeDefinitions.first,
-      status: AgentRuntimeStatus.installed,
-      executablePath: path,
-    );
+    AgentRuntimeInfo runtime(String path) => _installedCli('claude', path);
     final first = (await service.readUsage(session, [
       runtime('/bin/claude'),
     ]))['cli:claude']!;
@@ -1032,19 +1064,9 @@ void main() {
             : '__monkeyssh_usage__={"id":"claude","status":"rateLimited"}',
       ),
     );
-    final service = AgentManagementService(
-      _MockDiscovery(),
-      canManageAgents: () async => true,
-      now: () => now,
-    );
+    final service = _unlockedManagementService(now: () => now);
     final session = _remoteSession(client);
-    final runtimes = [
-      AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.first,
-        status: AgentRuntimeStatus.installed,
-        executablePath: '/bin/claude',
-      ),
-    ];
+    final runtimes = [_installedCli('claude', '/bin/claude')];
     for (final minutes in [5, 10, 20, 30, 30]) {
       final result = (await service.readUsage(
         session,
@@ -1086,21 +1108,9 @@ void main() {
               '"notices":[{"provider":"Anthropic","status":"rateLimited"}]}',
             );
           });
-      final service = AgentManagementService(
-        _MockDiscovery(),
-        canManageAgents: () async => true,
-        now: () => now,
-      );
+      final service = _unlockedManagementService(now: () => now);
       final session = _remoteSession(client);
-      final runtimes = [
-        AgentRuntimeInfo(
-          definition: agentCliRuntimeDefinitions.firstWhere(
-            (d) => d.id == 'cli:pi',
-          ),
-          status: AgentRuntimeStatus.installed,
-          executablePath: '/bin/pi',
-        ),
-      ];
+      final runtimes = [_installedCli('pi', '/bin/pi')];
       await service.readUsage(session, runtimes);
       now = now.add(const Duration(minutes: 3));
       final held = (await service.readUsage(session, runtimes))['cli:pi']!;
@@ -1132,11 +1142,7 @@ void main() {
           }
           return _execOutput('');
         });
-    final service = AgentManagementService(
-      _MockDiscovery(),
-      canManageAgents: () async => true,
-      now: () => now,
-    );
+    final service = _unlockedManagementService(now: () => now);
     final session = _remoteSession(client);
     AgentRuntimeInfo byId(List<AgentRuntimeInfo> runtimes, String id) =>
         runtimes.singleWhere((runtime) => runtime.definition.id == id);
@@ -1166,15 +1172,9 @@ void main() {
         '__monkeyssh_usage__={"id":"$id","status":"available","windows":[{"label":"Weekly","usedPercent":25}]}',
       );
     });
-    final service = _unlockedManagementService(_MockDiscovery());
+    final service = _unlockedManagementService();
     final session = _remoteSession(client);
-    AgentRuntimeInfo runtime(String id) => AgentRuntimeInfo(
-      definition: agentCliRuntimeDefinitions.firstWhere(
-        (d) => d.id == 'cli:$id',
-      ),
-      status: AgentRuntimeStatus.installed,
-      executablePath: '/bin/$id',
-    );
+    AgentRuntimeInfo runtime(String id) => _installedCli(id, '/bin/$id');
     final original = await service.readUsage(session, [runtime('claude')]);
     await service.readUsage(session, [runtime('codex')]);
     final cached = await service.readUsage(session, [runtime('claude')]);
@@ -1194,15 +1194,9 @@ void main() {
                 : '__monkeyssh_usage__={"id":"codex","status":"available","windows":[{"label":"Weekly","usedPercent":25}]}',
           );
         });
-    final service = _unlockedManagementService(_MockDiscovery());
+    final service = _unlockedManagementService();
     final session = _remoteSession(client);
-    AgentRuntimeInfo runtime(String id) => AgentRuntimeInfo(
-      definition: agentCliRuntimeDefinitions.firstWhere(
-        (d) => d.id == 'cli:$id',
-      ),
-      status: AgentRuntimeStatus.installed,
-      executablePath: '/bin/$id',
-    );
+    AgentRuntimeInfo runtime(String id) => _installedCli(id, '/bin/$id');
     await service.readUsage(session, [runtime('claude')]);
     await service.readUsage(session, [runtime('codex')]);
     final cached = await service.readUsage(session, [runtime('claude')]);
@@ -1268,16 +1262,12 @@ void main() {
           ),
       ];
       final locked = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         canManageAgents: () async => false,
       );
       expect(await locked.readUsage(session, runtimes), isEmpty);
       expect(calls, 0);
-      final service = AgentManagementService(
-        _MockDiscovery(),
-        canManageAgents: () async => true,
-        now: () => now,
-      );
+      final service = _unlockedManagementService(now: () => now);
       final concurrent = await Future.wait([
         service.readUsage(session, runtimes),
         service.readUsage(session, runtimes),
@@ -1312,18 +1302,8 @@ void main() {
             );
           });
       final session = _remoteSession(client);
-      final runtimes = [
-        AgentRuntimeInfo(
-          definition: agentCliRuntimeDefinitions[1],
-          status: AgentRuntimeStatus.installed,
-          executablePath: '/usr/local/bin/copilot',
-        ),
-      ];
-      final service = AgentManagementService(
-        _MockDiscovery(),
-        canManageAgents: () async => true,
-        now: () => now,
-      );
+      final runtimes = [_installedCli('copilot', '/usr/local/bin/copilot')];
+      final service = _unlockedManagementService(now: () => now);
       await service.readUsage(session, runtimes);
       now = now.add(const Duration(minutes: 4));
       await service.readUsage(session, runtimes);
@@ -1353,7 +1333,7 @@ void main() {
         '__monkeyssh_agent_runtime_end__\n',
       );
     });
-    final service = _unlockedManagementService(_MockDiscovery());
+    final service = _unlockedManagementService();
     final session = _remoteSession(client);
     final found = await service.refreshAll(session);
     fail = true;
@@ -1378,7 +1358,7 @@ void main() {
           '__monkeyssh_agent_runtime_end__\n';
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => _execOutput(output));
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       final session = _remoteSession(client);
       final found = await service.refreshAll(session);
       output = 'mktemp: failed to create directory';
@@ -1401,7 +1381,7 @@ void main() {
       final runtimes = [
         for (final definition in [
           agentCliRuntimeDefinitions.first,
-          agentCliRuntimeDefinitions.firstWhere((d) => d.id == 'cli:opencode'),
+          _cli('opencode'),
         ])
           AgentRuntimeInfo(
             definition: definition,
@@ -1409,7 +1389,7 @@ void main() {
             executablePath: '/bin/agent',
           ),
       ];
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       final result = await service.readUsage(session, runtimes);
       expect(result['cli:claude']!.status, AgentUsageStatus.unavailable);
       expect(result['cli:opencode']!.status, AgentUsageStatus.unavailable);
@@ -1432,7 +1412,7 @@ void main() {
             );
           });
       final session = _remoteSession(client);
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       final runtimes = [
         for (final definition in agentCliRuntimeDefinitions.take(2))
           AgentRuntimeInfo(
@@ -1470,18 +1450,8 @@ void main() {
         );
       });
       final session = _remoteSession(client);
-      final service = AgentManagementService(
-        _MockDiscovery(),
-        canManageAgents: () async => true,
-        now: () => now,
-      );
-      final runtimes = [
-        AgentRuntimeInfo(
-          definition: agentCliRuntimeDefinitions.first,
-          status: AgentRuntimeStatus.installed,
-          executablePath: '/bin/claude',
-        ),
-      ];
+      final service = _unlockedManagementService(now: () => now);
+      final runtimes = [_installedCli('claude', '/bin/claude')];
       await service.readUsage(session, runtimes);
       await service.readUsage(session, runtimes);
       expect(calls, initiallyPast ? 2 : 1);
@@ -1500,8 +1470,7 @@ void main() {
     when(() => client.execute(any(), pty: any(named: 'pty')))
         .thenAnswer((_) => opening.future);
     final session = _remoteSession(client);
-    final result = _unlockedManagementService(_MockDiscovery())
-        .refreshAll(session);
+    final result = _unlockedManagementService().refreshAll(session);
     var completed = false;
     unawaited(
       result.then((_) {
@@ -1550,8 +1519,7 @@ void main() {
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => exec);
       final session = _remoteSession(client);
-      final result = _unlockedManagementService(_MockDiscovery())
-          .refreshAll(session);
+      final result = _unlockedManagementService().refreshAll(session);
       await tester.pump();
       expect(closed, isFalse);
       await tester.pump(const Duration(seconds: 20));
@@ -1615,9 +1583,7 @@ void main() {
       antigravityAcp.executableNames,
       AgentLaunchTool.antigravity.candidateCommandNames,
     );
-    final cursorCli = agentCliRuntimeDefinitions.firstWhere(
-      (definition) => definition.id == 'cli:cursor',
-    );
+    final cursorCli = _cli('cursor');
     final cursorAcp = agentAcpRuntimeDefinitions.firstWhere(
       (definition) => definition.id == 'acp:cursor',
     );
@@ -1643,9 +1609,7 @@ void main() {
   });
 
   group('OpenCode V2 packages', () {
-    final definition = agentCliRuntimeDefinitions.singleWhere(
-      (definition) => definition.id == 'cli:opencode',
-    );
+    final definition = _cli('opencode');
 
     for (final windows in [false, true]) {
       test(
@@ -1685,9 +1649,7 @@ void main() {
   });
 
   group('Hermes releases', () {
-    final definition = agentCliRuntimeDefinitions.singleWhere(
-      (definition) => definition.id == 'cli:hermes',
-    );
+    final definition = _cli('hermes');
 
     // Hermes's --version reports how the running copy was installed.
     for (final (listing, version, method, expectedSource, uninstall) in [
@@ -1734,8 +1696,10 @@ void main() {
               '__monkeyssh_agent_runtime_end__\n',
             );
           });
-          final runtime = await _unlockedManagementService(_MockDiscovery())
-              .inspect(session, definition);
+          final runtime = await _unlockedManagementService().inspect(
+            session,
+            definition,
+          );
 
           expect(runtime.status, AgentRuntimeStatus.updateAvailable);
           expect(runtime.installedVersion, version);
@@ -1760,9 +1724,7 @@ void main() {
   });
 
   group('Pi package migration', () {
-    final definition = agentCliRuntimeDefinitions.singleWhere(
-      (definition) => definition.id == 'cli:pi',
-    );
+    final definition = _cli('pi');
     const package = '@earendil-works/pi-coding-agent';
 
     for (final windows in [false, true]) {
@@ -1846,7 +1808,7 @@ void main() {
               '__monkeyssh_agent_runtime_end__\n',
             );
           });
-          final service = _unlockedManagementService(_MockDiscovery());
+          final service = _unlockedManagementService();
           final runtime = batched
               ? (await service.checkForUpdates(session))
                     .singleWhere((runtime) => runtime.definition.id == 'cli:pi')
@@ -1871,7 +1833,7 @@ void main() {
       for (final mode in ['inspect', 'refresh', 'background']) {
         test('all runtimes detect updates, $mode, windows=$windows', () async {
           final client = MockSshClient();
-          final discovery = _MockDiscovery();
+          final discovery = MockAgentSessionDiscoveryService();
           final session = _remoteSession(client);
           when(() => client.remoteVersion).thenReturn(
             windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.9',
@@ -1904,7 +1866,7 @@ void main() {
             }
             return _execOutput(output.toString());
           });
-          final service = _unlockedManagementService(discovery);
+          final service = _unlockedManagementService(discovery: discovery);
           final runtimes = switch (mode) {
             'inspect' => [
               for (final definition in agentRuntimeDefinitions)
@@ -1987,10 +1949,7 @@ void main() {
   });
 
   test('POSIX metadata reads all registries and official releases without launching adapters', () async {
-    final root = await Directory.systemTemp.createTemp(
-      'monkeyssh-metadata-test-',
-    );
-    addTearDown(() => root.delete(recursive: true));
+    final root = createTestDirectory('monkeyssh-metadata-test-');
     final bin = Directory('${root.path}/bin')..createSync();
     final npmPackages = agentRuntimeDefinitions
         .where((d) => d.registry == AgentPackageRegistry.npm)
@@ -2033,15 +1992,11 @@ esac
       'bash',
       if (File('/bin/zsh').existsSync()) '/bin/zsh',
     ]) {
-      final result = await Process.run(
-        shell,
-        [script.path],
-        environment: {
-          'HOME': root.path,
-          'PATH': '${bin.path}:/usr/bin:/bin',
-          ...hostScriptShell,
-        },
-        includeParentEnvironment: false,
+      final result = await runHostScript(
+        script,
+        shell: shell,
+        home: root,
+        bins: [bin],
       );
       expect(result.exitCode, 0, reason: '${result.stderr}');
       final snapshots = parseAgentMetadataProbeOutput(result.stdout as String);
@@ -2083,16 +2038,11 @@ esac
       );
     }
     // A custom npm registry prefers `npm view` over direct registry.npmjs.org.
-    final customRegistry = await Process.run(
-      'bash',
-      [script.path],
-      environment: {
-        'HOME': root.path,
-        'PATH': '${bin.path}:/usr/bin:/bin',
-        'NPM_CONFIG_REGISTRY': 'https://npm.internal.example',
-        ...hostScriptShell,
-      },
-      includeParentEnvironment: false,
+    final customRegistry = await runHostScript(
+      script,
+      home: root,
+      bins: [bin],
+      environment: {'NPM_CONFIG_REGISTRY': 'https://npm.internal.example'},
     );
     final customRegistrySnapshots = parseAgentMetadataProbeOutput(
       customRegistry.stdout as String,
@@ -2110,16 +2060,7 @@ esac
     }
     // When direct HTTP is unavailable, npm view still answers.
     curl.writeAsStringSync('#!/bin/sh\nexit 22\n');
-    final npmFallback = await Process.run(
-      'bash',
-      [script.path],
-      environment: {
-        'HOME': root.path,
-        'PATH': '${bin.path}:/usr/bin:/bin',
-        ...hostScriptShell,
-      },
-      includeParentEnvironment: false,
-    );
+    final npmFallback = await runHostScript(script, home: root, bins: [bin]);
     final npmFallbackSnapshots = parseAgentMetadataProbeOutput(
       npmFallback.stdout as String,
     );
@@ -2136,16 +2077,7 @@ esac
     }
     // Offline HTTP with no working npm must not invent a latest version.
     npm.writeAsStringSync('#!/bin/sh\nexit 1\n');
-    final offline = await Process.run(
-      'bash',
-      [script.path],
-      environment: {
-        'HOME': root.path,
-        'PATH': '${bin.path}:/usr/bin:/bin',
-        ...hostScriptShell,
-      },
-      includeParentEnvironment: false,
-    );
+    final offline = await runHostScript(script, home: root, bins: [bin]);
     final offlineSnapshots = parseAgentMetadataProbeOutput(
       offline.stdout as String,
     );
@@ -2156,16 +2088,13 @@ esac
   }, skip: Platform.isWindows);
 
   test('POSIX metadata reports a Pi installer launcher ahead of a leftover npm package', () async {
-    final root = await Directory.systemTemp.createTemp('monkeyssh-pi-layout-');
-    addTearDown(() => root.delete(recursive: true));
+    final root = createTestDirectory('monkeyssh-pi-layout-');
     // The probe's login PATH puts ~/.cargo/bin ahead of the system
     // directories, so these fakes win over a host's real npm and curl; ~/bin
     // stays free for the symlinked-directory case below.
     final bin = Directory('${root.path}/.cargo/bin')
       ..createSync(recursive: true);
-    final definition = agentCliRuntimeDefinitions.singleWhere(
-      (d) => d.id == 'cli:pi',
-    );
+    final definition = _cli('pi');
     File('${bin.path}/npm').writeAsStringSync(
       '#!/bin/sh\n[ "\$1" = list ] && echo "├── ${definition.packageName}@1.0.0"\n',
     );
@@ -2198,15 +2127,11 @@ esac
         buildAgentMetadataProbeCommand([definition], windows: false),
       );
     Future<AgentMetadataSnapshot?> probe(String shell) async {
-      final result = await Process.run(
-        shell,
-        [script.path],
-        environment: {
-          'HOME': root.path,
-          'PATH': '${bin.path}:/usr/bin:/bin',
-          ...hostScriptShell,
-        },
-        includeParentEnvironment: false,
+      final result = await runHostScript(
+        script,
+        shell: shell,
+        home: root,
+        bins: [bin],
       );
       expect(result.exitCode, 0, reason: '${result.stderr}');
       return parseAgentMetadataProbeOutput(
@@ -2247,14 +2172,11 @@ esac
   test(
     'POSIX metadata reports Homebrew only for a copy in the formula keg',
     () async {
-      final root = await Directory.systemTemp.createTemp('monkeyssh-brew-keg-');
-      addTearDown(() => root.delete(recursive: true));
+      final root = createTestDirectory('monkeyssh-brew-keg-');
       // ~/.cargo/bin comes ahead of the host's real Homebrew in the login PATH.
       final bin = Directory('${root.path}/.cargo/bin')
         ..createSync(recursive: true);
-      final definition = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:hermes',
-      );
+      final definition = _cli('hermes');
       File('${bin.path}/brew').writeAsStringSync(
         '#!/bin/sh\n[ "\$1 \$2" = "list --versions" ] && echo "hermes-agent 0.22.4"\n',
       );
@@ -2280,15 +2202,11 @@ esac
           buildAgentMetadataProbeCommand([definition], windows: false),
         );
       Future<AgentMetadataSnapshot?> probe(String shell) async {
-        final result = await Process.run(
-          shell,
-          [script.path],
-          environment: {
-            'HOME': root.path,
-            'PATH': '${bin.path}:/usr/bin:/bin',
-            ...hostScriptShell,
-          },
-          includeParentEnvironment: false,
+        final result = await runHostScript(
+          script,
+          shell: shell,
+          home: root,
+          bins: [bin],
         );
         expect(result.exitCode, 0, reason: '${result.stderr}');
         return parseAgentMetadataProbeOutput(
@@ -2329,11 +2247,8 @@ esac
   );
 
   test('the Pi installer sees the user own PATH', () async {
-    final definition = agentCliRuntimeDefinitions.singleWhere(
-      (d) => d.id == 'cli:pi',
-    );
-    final root = await Directory.systemTemp.createTemp('monkeyssh-pi-path-');
-    addTearDown(() => root.delete(recursive: true));
+    final definition = _cli('pi');
+    final root = createTestDirectory('monkeyssh-pi-path-');
     final home = '${root.path}/home';
     final fakes = Directory('${root.path}/fakes')..createSync();
     // The installer links `pi` into ~/.local/bin when that is on PATH, as
@@ -2462,9 +2377,7 @@ EOF
   }, skip: Platform.isWindows);
 
   test('Windows metadata checks the Pi installer layout before npm', () {
-    final definition = agentCliRuntimeDefinitions.singleWhere(
-      (d) => d.id == 'cli:pi',
-    );
+    final definition = _cli('pi');
     final script = decodeEncodedPowerShell(
       buildAgentMetadataProbeCommand([definition], windows: true),
     );
@@ -2477,10 +2390,7 @@ EOF
   });
 
   test('reads ACP package versions without starting servers and handles a locked Cursor keychain', () async {
-    final root = await Directory.systemTemp.createTemp(
-      'monkeyssh-adapter-version-',
-    );
-    addTearDown(() => root.delete(recursive: true));
+    final root = createTestDirectory('monkeyssh-adapter-version-');
     final bin = Directory('${root.path}/bin')..createSync();
     final node = await Process.run('which', ['node']);
     expect(
@@ -2491,7 +2401,7 @@ EOF
     Link('${bin.path}/node').createSync((node.stdout as String).trim());
     final definitions = [
       ...agentStandaloneAcpRuntimeDefinitions,
-      agentCliRuntimeDefinitions.singleWhere((d) => d.id == 'cli:cursor'),
+      _cli('cursor'),
     ];
     final sentinel = File('${root.path}/adapter-started');
     for (final definition in agentStandaloneAcpRuntimeDefinitions) {
@@ -2525,15 +2435,11 @@ EOF
       'bash',
       if (File('/bin/zsh').existsSync()) '/bin/zsh',
     ]) {
-      final result = await Process.run(
-        shell,
-        [probe.path],
-        environment: {
-          'HOME': root.path,
-          'PATH': '${bin.path}:/usr/bin:/bin',
-          ...hostScriptShell,
-        },
-        includeParentEnvironment: false,
+      final result = await runHostScript(
+        probe,
+        shell: shell,
+        home: root,
+        bins: [bin],
       );
       expect(result.exitCode, 0, reason: '${result.stderr}');
       final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
@@ -2587,12 +2493,8 @@ EOF
   });
 
   test('continues PATH search past Grok aliases when genuine Cursor coexists later on PATH', () async {
-    final grokCli = agentCliRuntimeDefinitions.singleWhere(
-      (d) => d.id == 'cli:grok',
-    );
-    final cursorCli = agentCliRuntimeDefinitions.singleWhere(
-      (d) => d.id == 'cli:cursor',
-    );
+    final grokCli = _cli('grok');
+    final cursorCli = _cli('cursor');
     final windowsScript = decodeEncodedPowerShell(
       buildAgentBatchProbeCommand([cursorCli], windows: true),
     );
@@ -2605,8 +2507,7 @@ EOF
 
     if (Platform.isWindows) return;
 
-    final root = await Directory.systemTemp.createTemp('grok-cursor-coexist-');
-    addTearDown(() => root.delete(recursive: true));
+    final root = createTestDirectory('grok-cursor-coexist-');
     final grokBin = Directory('${root.path}/.grok/bin')
       ..createSync(recursive: true);
     final localBin = Directory('${root.path}/.local/bin')
@@ -2626,15 +2527,10 @@ EOF
       ..writeAsStringSync(
         buildAgentBatchProbeCommand([grokCli, cursorCli], windows: false),
       );
-    final result = await Process.run(
-      'bash',
-      [probe.path],
-      environment: {
-        'HOME': root.path,
-        'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
-        ...hostScriptShell,
-      },
-      includeParentEnvironment: false,
+    final result = await runHostScript(
+      probe,
+      home: root,
+      bins: [grokBin, localBin],
     );
     expect(result.exitCode, 0, reason: '${result.stderr}');
     final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
@@ -2652,15 +2548,10 @@ EOF
     final realAgent = File('${localBin.path}/agent')
       ..writeAsStringSync('#!/bin/sh\necho "2026.09.14-cafebabe"\n');
     await Process.run('chmod', ['+x', realAgent.path]);
-    final agentOnlyResult = await Process.run(
-      'bash',
-      [probe.path],
-      environment: {
-        'HOME': root.path,
-        'PATH': '${grokBin.path}:${localBin.path}:/usr/bin:/bin',
-        ...hostScriptShell,
-      },
-      includeParentEnvironment: false,
+    final agentOnlyResult = await runHostScript(
+      probe,
+      home: root,
+      bins: [grokBin, localBin],
     );
     expect(agentOnlyResult.exitCode, 0, reason: '${agentOnlyResult.stderr}');
     final agentOnlySnapshots = parseAgentBatchProbeOutput(
@@ -2751,9 +2642,7 @@ EOF
     });
 
     test('repair reinstalls broken managed packages', () {
-      final openCode = agentCliRuntimeDefinitions.firstWhere(
-        (definition) => definition.id == 'cli:opencode',
-      );
+      final openCode = _cli('opencode');
       final posix = buildAgentInstallCommand(
         openCode,
         windows: false,
@@ -2782,9 +2671,7 @@ EOF
         contains('npm install -g --foreground-scripts --ignore-scripts=false'),
       );
 
-      final hermes = agentCliRuntimeDefinitions.firstWhere(
-        (definition) => definition.id == 'cli:hermes',
-      );
+      final hermes = _cli('hermes');
       // pipx reinstall keeps an older install's spec, so repair reinstalls
       // from the spec to add the `acp` extra.
       expect(
@@ -2866,9 +2753,7 @@ EOF
     });
 
     test('Grok Build migrates 1.x through the unified installer and updates 2.x natively', () {
-      final grok = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:grok',
-      );
+      final grok = _cli('grok');
       expect(
         parseAgentVersion(
           'grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]',
@@ -2928,9 +2813,7 @@ EOF
     });
 
     test('deprecated Cursor Agent refuses managed install/update and rejects Grok Build 2.0 aliases', () async {
-      final cursor = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:cursor',
-      );
+      final cursor = _cli('cursor');
       expect(cursor.deprecated, isTrue);
       expect(cursor.supportsManagedInstall, isFalse);
       for (final windows in [false, true]) {
@@ -2948,10 +2831,7 @@ EOF
       }
 
       if (!Platform.isWindows) {
-        final root = await Directory.systemTemp.createTemp(
-          'cursor-grok-alias-',
-        );
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('cursor-grok-alias-');
         final localBin = Directory('${root.path}/.local/bin')
           ..createSync(recursive: true);
         final grokBin = Directory('${root.path}/.grok/bin')
@@ -2965,9 +2845,7 @@ EOF
         Link('${localBin.path}/cursor-agent').createSync(agentHost.path);
         Link('${localBin.path}/agent').createSync(agentHost.path);
 
-        final grok = agentCliRuntimeDefinitions.singleWhere(
-          (d) => d.id == 'cli:grok',
-        );
+        final grok = _cli('grok');
         final probeScript = buildAgentBatchProbeCommand([
           cursor,
           grok,
@@ -2997,12 +2875,10 @@ EOF
       // Homebrew owns its copy's files, and `hermes update` refuses one, so
       // brew upgrades it even where the agent has its own updater.
       for (final (id, formula) in [
-        ('cli:opencode', 'opencode-v2'),
-        ('cli:hermes', 'hermes-agent'),
+        ('opencode', 'opencode-v2'),
+        ('hermes', 'hermes-agent'),
       ]) {
-        final definition = agentCliRuntimeDefinitions.singleWhere(
-          (runtime) => runtime.id == id,
-        );
+        final definition = _cli(id);
         for (final executablePath in [null, '/opt/homebrew/bin/agent']) {
           expect(
             buildAgentInstallCommand(
@@ -3029,9 +2905,7 @@ EOF
     });
 
     test('OpenClaw installs with its installer and no onboarding', () {
-      final definition = agentCliRuntimeDefinitions.singleWhere(
-        (runtime) => runtime.id == 'cli:openclaw',
-      );
+      final definition = _cli('openclaw');
       final posix = buildAgentInstallCommand(
         definition,
         windows: false,
@@ -3124,9 +2998,7 @@ EOF
     });
 
     test('Hermes installs with its installer and asks pipx copies to move', () {
-      final definition = agentCliRuntimeDefinitions.singleWhere(
-        (runtime) => runtime.id == 'cli:hermes',
-      );
+      final definition = _cli('hermes');
       expect(
         buildAgentInstallCommand(definition, windows: false, update: false),
         contains("'https://hermes-agent.nousresearch.com/install.sh'"),
@@ -3212,9 +3084,8 @@ EOF
       'failed update results strip terminal controls across chunks',
       () async {
         final client = MockSshClient();
-        final discovery = _MockDiscovery();
+        final discovery = MockAgentSessionDiscoveryService();
         final session = _remoteSession(client);
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
         final exec = _execOutput('', exitCode: 23);
         when(() => exec.stderr).thenAnswer(
           (_) => Stream.fromIterable([
@@ -3226,11 +3097,8 @@ EOF
         );
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async => exec);
-        when(() => discovery.invalidateSession(session)).thenReturn(null);
-        final definition = agentCliRuntimeDefinitions.firstWhere(
-          (d) => d.id == 'cli:grok',
-        );
-        final result = await _unlockedManagementService(discovery)
+        final definition = _cli('grok');
+        final result = await _unlockedManagementService(discovery: discovery)
             .installOrUpdate(
               session,
               definition,
@@ -3251,12 +3119,8 @@ EOF
 
     test('marks skipped postinstall installations as repairable', () async {
       final client = MockSshClient();
-      final discovery = _MockDiscovery();
       final session = _remoteSession(client);
-      final definition = agentCliRuntimeDefinitions.firstWhere(
-        (runtime) => runtime.id == 'cli:opencode',
-      );
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      final definition = _cli('opencode');
       var executeCount = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async {
@@ -3276,8 +3140,10 @@ EOF
             );
           });
 
-      final runtime = await _unlockedManagementService(discovery)
-          .inspect(session, definition);
+      final runtime = await _unlockedManagementService().inspect(
+        session,
+        definition,
+      );
 
       expect(runtime.status, AgentRuntimeStatus.needsRepair);
       expect(runtime.executablePath, '/usr/local/bin/opencode');
@@ -3289,14 +3155,13 @@ EOF
       () async {
         final client = MockSshClient();
         final session = _remoteSession(client);
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
         var calls = 0;
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async {
               calls++;
               return _execOutput('');
             });
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         await service.checkForUpdates(session);
         await service.checkForUpdates(session);
         expect(calls, 1);
@@ -3310,7 +3175,6 @@ EOF
 
     test('evicts expired connections on lookup and insertion', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       var calls = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async {
@@ -3318,11 +3182,7 @@ EOF
             return _execOutput('');
           });
       var now = DateTime.utc(2026);
-      final service = AgentManagementService(
-        _MockDiscovery(),
-        canManageAgents: () async => true,
-        now: () => now,
-      );
+      final service = _unlockedManagementService(now: () => now);
       final older = _remoteSession(client, connectionId: 1);
       final current = _remoteSession(client, connectionId: 2);
       await service.checkForUpdates(older);
@@ -3340,14 +3200,13 @@ EOF
 
     test('bounds the cache and keeps the newest connection cached', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       var calls = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async {
             calls++;
             return _execOutput('');
           });
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       for (var id = 0; id < 33; id++) {
         await service.checkForUpdates(_remoteSession(client, connectionId: id));
       }
@@ -3362,7 +3221,7 @@ EOF
     test('free access blocks every management operation before SSH', () async {
       final client = MockSshClient();
       final session = _remoteSession(client);
-      final discovery = _MockDiscovery();
+      final discovery = MockAgentSessionDiscoveryService();
       var allowed = false;
       final service = AgentManagementService(
         discovery,
@@ -3402,7 +3261,6 @@ EOF
       verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
       verifyNever(() => discovery.invalidateSession(session));
       // Revoked access must not return cached Pro results or issue new probes.
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => _execOutput(''));
       allowed = true;
@@ -3447,10 +3305,7 @@ EOF
 
     test('refresh probes all runtimes through one SSH channel', () async {
       final client = MockSshClient();
-      final discovery = _MockDiscovery();
       final session = _remoteSession(client);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => discovery.invalidateSession(session)).thenReturn(null);
       var executeCount = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async {
@@ -3467,8 +3322,7 @@ EOF
             return _execOutput(output.toString());
           });
 
-      final runtimes = await _unlockedManagementService(discovery)
-          .refreshAll(session);
+      final runtimes = await _unlockedManagementService().refreshAll(session);
 
       expect(runtimes, hasLength(agentRuntimeDefinitions.length));
       expect(
@@ -3558,8 +3412,7 @@ EOF
       test(
         'repairs the detected $packageName Bun package without touching another npm copy',
         () async {
-          final root = await Directory.systemTemp.createTemp('agent-repair-');
-          addTearDown(() => root.delete(recursive: true));
+          final root = createTestDirectory('agent-repair-');
           final bin = Directory('${root.path}/.bun/bin')
             ..createSync(recursive: true);
           final package = Directory(
@@ -3580,9 +3433,7 @@ EOF
             ..createSync(executable.path);
           final node = await Process.run('which', ['node']);
           Link('${bin.path}/node').createSync((node.stdout as String).trim());
-          final definition = agentCliRuntimeDefinitions.firstWhere(
-            (d) => d.id == 'cli:opencode',
-          );
+          final definition = _cli('opencode');
           final command = buildAgentInstallCommand(
             definition,
             windows: false,
@@ -3649,14 +3500,12 @@ EOF
       ]) {
         test('finishes OpenCode update setup: $outcome, windows=$windows', () async {
           final client = MockSshClient();
-          final discovery = _MockDiscovery();
+          final discovery = MockAgentSessionDiscoveryService();
           final session = _remoteSession(client);
           when(() => client.remoteVersion).thenReturn(
             windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.9',
           );
-          final definition = agentCliRuntimeDefinitions.firstWhere(
-            (d) => d.id == 'cli:opencode',
-          );
+          final definition = _cli('opencode');
           // The updater may replace the launcher. Repair must use the fresh
           // probe's path rather than the path supplied when Update was tapped.
           final oldPath = windows
@@ -3689,7 +3538,7 @@ EOF
             definition,
           ], windows: windows);
           final commands = <String>[];
-          final management = _unlockedManagementService(discovery);
+          final management = _unlockedManagementService(discovery: discovery);
           var repaired = false;
           when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
             call,
@@ -3731,7 +3580,6 @@ EOF
             );
             return _execOutput('');
           });
-          when(() => discovery.invalidateSession(session)).thenReturn(null);
           final streamed = StringBuffer();
           final result = await management.installOrUpdate(
             session,
@@ -3782,9 +3630,8 @@ EOF
         'blocks duplicate actions and releases the guard after $outcome',
         () async {
           final client = MockSshClient();
-          final discovery = _MockDiscovery();
           final session = _remoteSession(client);
-          final management = _unlockedManagementService(discovery);
+          final management = _unlockedManagementService();
           final definition = agentStandaloneAcpRuntimeDefinitions.first;
           final started = Completer<void>();
           final pending = Completer<SSHSession>();
@@ -3797,7 +3644,6 @@ EOF
                 }
                 return Future.value(_execOutput('installed'));
               });
-          when(() => discovery.invalidateSession(session)).thenReturn(null);
           final first = management.installOrUpdate(
             session,
             definition,
@@ -3813,8 +3659,6 @@ EOF
           expect(duplicate.output, contains('already running'));
           expect(executions, 1);
           final otherSession = _remoteSession(client, connectionId: 78);
-          when(() => discovery.invalidateSession(otherSession))
-              .thenReturn(null);
           expect(
             (await management.installOrUpdate(
               otherSession,
@@ -3854,11 +3698,8 @@ EOF
         'does not repair a healthy or failed update, exit=$exitCode',
         () async {
           final client = MockSshClient();
-          final discovery = _MockDiscovery();
           final session = _remoteSession(client);
-          final definition = agentCliRuntimeDefinitions.firstWhere(
-            (d) => d.id == 'cli:opencode',
-          );
+          final definition = _cli('opencode');
           var executions = 0;
           when(() => client.execute(any(), pty: any(named: 'pty')))
               .thenAnswer((_) async {
@@ -3873,19 +3714,17 @@ EOF
                   '__monkeyssh_agent_runtime_end__\n',
                 );
               });
-          when(() => discovery.invalidateSession(session)).thenReturn(null);
-          final result = await _unlockedManagementService(discovery)
-              .installOrUpdate(
-                session,
-                definition,
-                update: true,
-                current: AgentRuntimeInfo(
-                  definition: definition,
-                  status: AgentRuntimeStatus.updateAvailable,
-                  installedVersion: '2.0.19',
-                  executablePath: '/tools/opencode2',
-                ),
-              );
+          final result = await _unlockedManagementService().installOrUpdate(
+            session,
+            definition,
+            update: true,
+            current: AgentRuntimeInfo(
+              definition: definition,
+              status: AgentRuntimeStatus.updateAvailable,
+              installedVersion: '2.0.19',
+              executablePath: '/tools/opencode2',
+            ),
+          );
           expect(result.succeeded, exitCode == 0);
           expect(executions, exitCode == 0 ? 3 : 1);
           expect(result.output, 'update output');
@@ -3895,12 +3734,8 @@ EOF
 
     test('zero exit does not mean a broken CLI was repaired', () async {
       final client = MockSshClient();
-      final discovery = _MockDiscovery();
       final session = _remoteSession(client);
-      final definition = agentCliRuntimeDefinitions.firstWhere(
-        (d) => d.id == 'cli:opencode',
-      );
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+      final definition = _cli('opencode');
       var count = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async {
@@ -3912,18 +3747,16 @@ EOF
                   : '',
             );
           });
-      when(() => discovery.invalidateSession(session)).thenReturn(null);
-      final result = await _unlockedManagementService(discovery)
-          .installOrUpdate(
-            session,
-            definition,
-            update: false,
-            current: AgentRuntimeInfo(
-              definition: definition,
-              status: AgentRuntimeStatus.needsRepair,
-              executablePath: '/home/dev/.bun/bin/opencode',
-            ),
-          );
+      final result = await _unlockedManagementService().installOrUpdate(
+        session,
+        definition,
+        update: false,
+        current: AgentRuntimeInfo(
+          definition: definition,
+          status: AgentRuntimeStatus.needsRepair,
+          executablePath: '/home/dev/.bun/bin/opencode',
+        ),
+      );
       expect(result.succeeded, isFalse);
       expect(result.output, contains('could not be verified'));
     });
@@ -3931,14 +3764,10 @@ EOF
     test(
       'OpenClaw exit 75 means the update is finishing in the background',
       () async {
-        final definition = agentCliRuntimeDefinitions.singleWhere(
-          (d) => d.id == 'cli:openclaw',
-        );
+        final definition = _cli('openclaw');
         for (final (exitCode, succeeds) in [(75, true), (1, false)]) {
           final client = MockSshClient();
-          final discovery = _MockDiscovery();
           final session = _remoteSession(client);
-          when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
           final scripts = <String>[];
           when(() => client.execute(any(), pty: any(named: 'pty')))
               .thenAnswer((invocation) async {
@@ -3956,20 +3785,18 @@ EOF
                       : '',
                 );
               });
-          when(() => discovery.invalidateSession(session)).thenReturn(null);
-          final result = await _unlockedManagementService(discovery)
-              .installOrUpdate(
-                session,
-                definition,
-                update: true,
-                current: AgentRuntimeInfo(
-                  definition: definition,
-                  status: AgentRuntimeStatus.updateAvailable,
-                  installedVersion: '2026.10.8',
-                  executablePath: '/usr/local/bin/openclaw',
-                  detectionSource: 'npm global',
-                ),
-              );
+          final result = await _unlockedManagementService().installOrUpdate(
+            session,
+            definition,
+            update: true,
+            current: AgentRuntimeInfo(
+              definition: definition,
+              status: AgentRuntimeStatus.updateAvailable,
+              installedVersion: '2026.10.8',
+              executablePath: '/usr/local/bin/openclaw',
+              detectionSource: 'npm global',
+            ),
+          );
           expect(scripts.first, endsWith("'update' '--yes'"));
           expect(result.succeeded, succeeds, reason: 'exit $exitCode');
           expect(result.exitCode, exitCode);
@@ -3986,13 +3813,10 @@ EOF
     );
 
     test('holds a background update across probes until it lands', () async {
-      final definition = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:openclaw',
-      );
+      final definition = _cli('openclaw');
       final client = MockSshClient();
-      final discovery = _MockDiscovery();
+      final discovery = MockAgentSessionDiscoveryService();
       final session = _remoteSession(client);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       var now = DateTime(2026, 11, 4, 12);
       String probeFinding(String version) =>
           '__monkeyssh_agent_runtime__=cli:openclaw\n'
@@ -4014,7 +3838,6 @@ EOF
             }
             return _execOutput(probe);
           });
-      when(() => discovery.invalidateSession(session)).thenReturn(null);
       final service = AgentManagementService(
         discovery,
         canManageAgents: () async => true,
@@ -4103,7 +3926,6 @@ EOF
         final client = MockSshClient();
         final session = _remoteSession(client);
         final done = Completer<void>();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
         var count = 0;
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async {
@@ -4126,7 +3948,6 @@ EOF
               return exec;
             });
         final runtimes = await _unlockedManagementService(
-          _MockDiscovery(),
           timeouts: const AgentProbeTimeouts(
             metadataProbe: Duration(milliseconds: 50),
             metadataProbeBase: Duration(milliseconds: 50),
@@ -4141,7 +3962,6 @@ EOF
     test('registry failure does not hide the installed version', () async {
       final client = MockSshClient();
       final session = _remoteSession(client);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       var count = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async {
@@ -4152,17 +3972,18 @@ EOF
               '__monkeyssh_agent_runtime_end__\n',
             );
           });
-      final info = await _unlockedManagementService(_MockDiscovery())
-          .inspect(session, agentCliRuntimeDefinitions.first);
+      final info = await _unlockedManagementService().inspect(
+        session,
+        agentCliRuntimeDefinitions.first,
+      );
       expect(info.status, AgentRuntimeStatus.installed);
       expect(info.installedVersion, '2.0.0');
     });
 
     test('streams install output and invalidates provider discovery', () async {
       final client = MockSshClient();
-      final discovery = _MockDiscovery();
+      final discovery = MockAgentSessionDiscoveryService();
       final session = _remoteSession(client);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
         (_) async => _execOutput(
           'installed 1 package\n'
@@ -4172,10 +3993,9 @@ EOF
           '__monkeyssh_agent_runtime_end__\n',
         ),
       );
-      when(() => discovery.invalidateSession(session)).thenReturn(null);
       final streamed = StringBuffer();
 
-      final result = await _unlockedManagementService(discovery)
+      final result = await _unlockedManagementService(discovery: discovery)
           .installOrUpdate(
             session,
             agentCliRuntimeDefinitions.first,
@@ -4236,8 +4056,7 @@ EOF
     test(
       'full Windows probe executes through cmd and PowerShell',
       () async {
-        final root = await Directory.systemTemp.createTemp('agent-probe-');
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('agent-probe-');
         final launcher = File('${root.path}/copilot.cmd');
         await launcher.writeAsString('@echo off\r\necho 1.2.3\r\n');
         await File('${root.path}/opencode.cmd').writeAsString(
@@ -4262,20 +4081,7 @@ EOF
         final command = buildCompactWindowsPowerShellCommand(script);
         expect(command.length, lessThan(7500));
         for (final shell in ['cmd.exe', 'powershell.exe']) {
-          final batch = File('${root.path}/probe.cmd');
-          await batch.writeAsString('@echo off\r\n$command\r\n');
-          final result = await Process.run(shell, [
-            if (shell == 'cmd.exe') ...[
-              '/d',
-              '/c',
-              batch.path,
-            ] else ...[
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              command,
-            ],
-          ]).timeout(const Duration(seconds: 60));
+          final result = await _runWindowsCommand(shell, command, root);
           expect(result.exitCode, 0, reason: '${result.stderr}');
           final snapshots = parseAgentBatchProbeOutput(result.stdout as String);
           expect(
@@ -4298,8 +4104,7 @@ EOF
     test(
       'full Windows probe executes through cmd and PowerShell for the Pi installer layout',
       () async {
-        final root = await Directory.systemTemp.createTemp('agent-pi-layout-');
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('agent-pi-layout-');
         final agent = '${root.path}\\.pi\\agent';
         final bin = Directory('$agent\\bin')..createSync(recursive: true);
         Directory('$agent\\install').createSync();
@@ -4308,9 +4113,7 @@ EOF
         final marker = File(
           '$agent\\install\\managed-install.json',
         )..writeAsStringSync('{"kind":"pi-managed-install","schemaVersion":1}');
-        final definition = agentCliRuntimeDefinitions.singleWhere(
-          (d) => d.id == 'cli:pi',
-        );
+        final definition = _cli('pi');
         final script =
             decodeEncodedPowerShell(
                   buildAgentMetadataProbeCommand([definition], windows: true),
@@ -4327,20 +4130,7 @@ EOF
                 );
         final command = buildCompactWindowsPowerShellCommand(script);
         Future<String?> source(String shell) async {
-          final batch = File('${root.path}\\metadata.cmd');
-          await batch.writeAsString('@echo off\r\n$command\r\n');
-          final result = await Process.run(shell, [
-            if (shell == 'cmd.exe') ...[
-              '/d',
-              '/c',
-              batch.path,
-            ] else ...[
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              command,
-            ],
-          ]).timeout(const Duration(seconds: 60));
+          final result = await _runWindowsCommand(shell, command, root);
           expect(result.exitCode, 0, reason: '${result.stderr}');
           final snapshots = parseAgentMetadataProbeOutput(
             result.stdout as String,
@@ -4427,10 +4217,7 @@ EOF
     });
 
     test('detects versions without waiting for a hanging CLI', () async {
-      final root = await Directory.systemTemp.createTemp(
-        'monkeyssh-agent-version-test-',
-      );
-      addTearDown(() => root.delete(recursive: true));
+      final root = createTestDirectory('monkeyssh-agent-version-test-');
       final bin = Directory('${root.path}/bin')..createSync();
       final quick = File('${bin.path}/quick-agent')
         ..writeAsStringSync('#!/bin/sh\necho "quick-agent 1.2.3"\n');
@@ -4601,10 +4388,7 @@ EOF
       final script = decodeEncodedPowerShell(
         buildAgentMetadataProbeCommand([], windows: true),
       );
-      final root = await Directory.systemTemp.createTemp(
-        'monkeyssh-probe-cleanup-',
-      );
-      addTearDown(() => root.delete(recursive: true));
+      final root = createTestDirectory('monkeyssh-probe-cleanup-');
       final fixture = File('${root.path}/cleanup.ps1')
         ..writeAsStringSync(
           script.substring(0, script.indexOf(r'$__flNpmGlobal =')) +
@@ -4730,29 +4514,26 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
   });
 
   group('MonkeyMux control channel routing', () {
-    setUpAll(() {
-      registerFallbackValue(SshExecPriority.normal);
-    });
+    final claudeOnWindows = [
+      for (final def in agentRuntimeDefinitions) ...[
+        '__monkeyssh_agent_runtime__=${def.id}',
+        if (def.id == 'cli:claude') ...[
+          r'__monkeyssh_agent_path__=C:\Users\dev\.local\bin\claude.exe',
+          '__monkeyssh_agent_version__=2.1.1',
+        ],
+        '__monkeyssh_agent_runtime_end__',
+      ],
+    ].join('\n');
 
     test('routes short inspect probes through MonkeyMux and falls back on older helper', () async {
       final client = MockSshClient();
       final session = _remoteSession(client, connectionId: 910)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'work';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsRunCommandOptions(session, 'work'))
           .thenAnswer((_) async => false);
-      when(
-        () => monkeyMux.runClientCommand(
-          session,
-          'work',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
-        ),
-      ).thenAnswer(
+      when(() => _anyClientCommand(monkeyMux, session, 'work')).thenAnswer(
         (_) async => const TerminalClientCommandResult(
           output:
               '__monkeyssh_agent_runtime__=cli:claude\n'
@@ -4765,10 +4546,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenThrow(SSHChannelOpenError(2, 'open failed'));
 
-      final service = _unlockedManagementService(
-        _MockDiscovery(),
-        monkeyMux: monkeyMux,
-      );
+      final service = _unlockedManagementService(monkeyMux: monkeyMux);
       final info = await service.inspect(
         session,
         agentCliRuntimeDefinitions.first,
@@ -4792,36 +4570,18 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final session = _remoteSession(client, connectionId: 912)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
           .thenAnswer((_) async => true);
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) async => true);
 
-      final batchOutput = [
-        for (final def in agentRuntimeDefinitions) ...[
-          '__monkeyssh_agent_runtime__=${def.id}',
-          if (def.id == 'cli:claude') ...[
-            r'__monkeyssh_agent_path__=C:\Users\dev\.local\bin\claude.exe',
-            '__monkeyssh_agent_version__=2.1.1',
-          ],
-          '__monkeyssh_agent_runtime_end__',
-        ],
-      ].join('\n');
       final capturedStdin = <String?>[];
       final capturedTimeouts = <Duration?>[];
       final capturedKeepPartial = <bool>[];
-      when(
-        () => monkeyMux.runClientCommand(
-          session,
-          'main',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
-        ),
-      ).thenAnswer((invocation) async {
+      when(() => _anyClientCommand(monkeyMux, session, 'main')).thenAnswer((
+        invocation,
+      ) async {
         final stdin = invocation.namedArguments[#stdin] as String?;
         capturedStdin.add(stdin);
         capturedTimeouts.add(invocation.namedArguments[#timeout] as Duration?);
@@ -4834,13 +4594,13 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
             exitCode: 0,
           );
         }
-        return TerminalClientCommandResult(output: batchOutput, exitCode: 0);
+        return TerminalClientCommandResult(
+          output: claudeOnWindows,
+          exitCode: 0,
+        );
       });
 
-      final service = _unlockedManagementService(
-        _MockDiscovery(),
-        monkeyMux: monkeyMux,
-      );
+      final service = _unlockedManagementService(monkeyMux: monkeyMux);
       final runtimes = await service.refreshAll(session);
       final claude = runtimes.firstWhere(
         (r) => r.definition.id == 'cli:claude',
@@ -4875,40 +4635,17 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final session = _remoteSession(client, connectionId: 911)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
           .thenAnswer((_) async => false);
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) async => true);
-      final batchOutput = [
-        for (final def in agentRuntimeDefinitions) ...[
-          '__monkeyssh_agent_runtime__=${def.id}',
-          if (def.id == 'cli:claude') ...[
-            r'__monkeyssh_agent_path__=C:\Users\dev\.local\bin\claude.exe',
-            '__monkeyssh_agent_version__=2.1.1',
-          ],
-          '__monkeyssh_agent_runtime_end__',
-        ],
-      ].join('\n');
-      when(
-        () => monkeyMux.runClientCommand(
-          session,
-          'main',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
-        ),
-      ).thenAnswer(
+      when(() => _anyClientCommand(monkeyMux, session, 'main')).thenAnswer(
         (_) async =>
-            TerminalClientCommandResult(output: batchOutput, exitCode: 0),
+            TerminalClientCommandResult(output: claudeOnWindows, exitCode: 0),
       );
 
-      final service = _unlockedManagementService(
-        _MockDiscovery(),
-        monkeyMux: monkeyMux,
-      );
+      final service = _unlockedManagementService(monkeyMux: monkeyMux);
       final runtimes = await service.refreshAll(session);
 
       expect(
@@ -4950,7 +4687,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               addTearDown(stdinController.close);
               final exec = _execOutput(
                 '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":10}]}\n',
-              ) as _MockExecSession;
+              ) as MockSSHSession;
               when(() => exec.stdin).thenReturn(stdinController.sink);
               return exec;
             }
@@ -4960,16 +4697,13 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final session = _remoteSession(client, connectionId: 913)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
           .thenAnswer((_) async => true);
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) async => false);
 
-      final service = _unlockedManagementService(
-        _MockDiscovery(),
-        monkeyMux: monkeyMux,
-      );
+      final service = _unlockedManagementService(monkeyMux: monkeyMux);
       final runtimes = await service.refreshAll(session);
       final installedClis = runtimes
           .where((r) => r.definition.kind == AgentRuntimeKind.cli)
@@ -4986,17 +4720,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final rechecked = await service.inspect(session, claude.definition);
       expect(rechecked.status, AgentRuntimeStatus.installed);
 
-      verifyNever(
-        () => monkeyMux.runClientCommand(
-          session,
-          'main',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
-        ),
-      );
+      verifyNever(() => _anyClientCommand(monkeyMux, session, 'main'));
       expect(executed, everyElement(contains('"')));
     });
 
@@ -5019,12 +4743,11 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final session = _remoteSession(client, connectionId: 915)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) => Completer<bool>().future);
 
       final service = _unlockedManagementService(
-        _MockDiscovery(),
         monkeyMux: monkeyMux,
         timeouts: const AgentProbeTimeouts(
           batchProbe: Duration(milliseconds: 50),
@@ -5032,26 +4755,14 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
           defaultRun: Duration(milliseconds: 50),
         ),
       );
-      final claude = agentCliRuntimeDefinitions.firstWhere(
-        (d) => d.id == 'cli:claude',
-      );
+      final claude = _cli('claude');
       final rechecked = await service
           .inspect(session, claude)
           .timeout(const Duration(seconds: 2));
       expect(rechecked.status, AgentRuntimeStatus.installed);
       expect(rechecked.installedVersion, '2.1.1');
       expect(executed, hasLength(2));
-      verifyNever(
-        () => monkeyMux.runClientCommand(
-          session,
-          'main',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
-        ),
-      );
+      verifyNever(() => _anyClientCommand(monkeyMux, session, 'main'));
     });
 
     test('inspect fails instead of reporting notInstalled when probe emits no record', () async {
@@ -5060,7 +4771,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => _execOutput(response));
       final session = _remoteSession(client, connectionId: 914);
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       final claude = agentCliRuntimeDefinitions.first;
 
       final missingRecord = await service.inspect(session, claude);
@@ -5163,8 +4874,10 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               '__monkeyssh_agent_runtime_end__\n',
             );
           });
-      final retiredRuntime = await _unlockedManagementService(_MockDiscovery())
-          .inspect(npmSession, retiredNpmDef);
+      final retiredRuntime = await _unlockedManagementService().inspect(
+        npmSession,
+        retiredNpmDef,
+      );
       expect(retiredRuntime.managedByPackageManager, isFalse);
       expect(
         retiredRuntime.message,
@@ -5186,9 +4899,9 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         repairScript: 'postinstall.js',
       );
       final repairClient = MockSshClient();
-      final repairDiscovery = _MockDiscovery();
+      final repairDiscovery = MockAgentSessionDiscoveryService();
       final repairSession = _remoteSession(repairClient);
-      final repairMgmt = _unlockedManagementService(repairDiscovery);
+      final repairMgmt = _unlockedManagementService(discovery: repairDiscovery);
       const current = AgentRuntimeInfo(
         definition: repairDef,
         status: AgentRuntimeStatus.updateAvailable,
@@ -5252,18 +4965,22 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
   });
 
   group('agent management speed optimizations', () {
-    setUpAll(() {
-      registerFallbackValue(SshExecPriority.normal);
-    });
+    final claude = _installedCli(
+      'claude',
+      '/usr/local/bin/claude',
+      version: '2.0.0',
+    );
+    final copilot = _installedCli(
+      'copilot',
+      '/usr/local/bin/copilot',
+      version: '1.0.0',
+    );
 
     test(
       'caches resolved PATH across batch, metadata, and usage probes',
       () async {
         final client = MockSshClient();
-        final discovery = _MockDiscovery();
         final session = _remoteSession(client, connectionId: 920);
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-        when(() => discovery.invalidateSession(session)).thenReturn(null);
         final commands = <String>[];
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((invocation) async {
@@ -5290,7 +5007,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               );
             });
 
-        final service = _unlockedManagementService(discovery);
+        final service = _unlockedManagementService();
         final runtimes = await service.refreshAll(session);
         await service.readUsage(session, runtimes);
         await service.inspect(session, agentCliRuntimeDefinitions.first);
@@ -5324,10 +5041,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       'refreshAll attaches to an in-flight checkForUpdates without re-probing',
       () async {
         final client = MockSshClient();
-        final discovery = _MockDiscovery();
         final session = _remoteSession(client, connectionId: 921);
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-        when(() => discovery.invalidateSession(session)).thenReturn(null);
         final metadataGate = Completer<SSHSession>();
         var executeCount = 0;
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -5347,7 +5061,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               return metadataGate.future;
             });
 
-        final service = _unlockedManagementService(discovery);
+        final service = _unlockedManagementService();
         final background = service.checkForUpdates(session);
         await pumpEventQueue();
         expect(executeCount, 2);
@@ -5393,37 +5107,17 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       'readUsage streams per-agent updates as lines arrive on SSH stdout',
       () async {
         final client = MockSshClient();
-        final discovery = _MockDiscovery();
         final session = _remoteSession(client, connectionId: 922);
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
         final stdout = StreamController<Uint8List>();
         final done = Completer<void>();
-        final exec = _MockExecSession();
-        when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
+        final exec = _execOutput('');
         when(() => exec.stdout).thenAnswer((_) => stdout.stream);
-        when(() => exec.stderr)
-            .thenAnswer((_) => const Stream<Uint8List>.empty());
         when(() => exec.done).thenAnswer((_) => done.future);
-        when(() => exec.exitCode).thenReturn(0);
-        when(exec.close).thenReturn(null);
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async => exec);
 
-        final claude = AgentRuntimeInfo(
-          definition: agentCliRuntimeDefinitions[0],
-          status: AgentRuntimeStatus.installed,
-          installedVersion: '2.0.0',
-          executablePath: '/usr/local/bin/claude',
-        );
-        final copilot = AgentRuntimeInfo(
-          definition: agentCliRuntimeDefinitions[1],
-          status: AgentRuntimeStatus.installed,
-          installedVersion: '1.0.0',
-          executablePath: '/usr/local/bin/copilot',
-        );
-
         final partials = <Map<String, AgentUsage>>[];
-        final service = _unlockedManagementService(discovery);
+        final service = _unlockedManagementService();
         final pending = service.readUsage(session, [
           claude,
           copilot,
@@ -5469,34 +5163,17 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('readUsage replays partial updates to late listeners and stops on revoked access', () async {
       final client = MockSshClient();
-      final discovery = _MockDiscovery();
+      final discovery = MockAgentSessionDiscoveryService();
       final session = _remoteSession(client, connectionId: 923);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final stdout = StreamController<Uint8List>();
       final stderr = StreamController<Uint8List>();
       final done = Completer<void>();
-      final exec = _MockExecSession();
-      when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
+      final exec = _execOutput('');
       when(() => exec.stdout).thenAnswer((_) => stdout.stream);
       when(() => exec.stderr).thenAnswer((_) => stderr.stream);
       when(() => exec.done).thenAnswer((_) => done.future);
-      when(() => exec.exitCode).thenReturn(0);
-      when(exec.close).thenReturn(null);
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => exec);
-
-      final claude = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions[0],
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0.0',
-        executablePath: '/usr/local/bin/claude',
-      );
-      final copilot = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions[1],
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '1.0.0',
-        executablePath: '/usr/local/bin/copilot',
-      );
 
       var allowed = true;
       final service = AgentManagementService(
@@ -5563,33 +5240,13 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('readUsage replays synchronously cached partial usage to late listeners before stdout arrives', () async {
       final client = MockSshClient();
-      final discovery = _MockDiscovery();
       final session = _remoteSession(client, connectionId: 926);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-
-      final claude = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions[0],
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0.0',
-        executablePath: '/usr/local/bin/claude',
-      );
-      final copilot = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions[1],
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '1.0.0',
-        executablePath: '/usr/local/bin/copilot',
-      );
 
       final stdout = StreamController<Uint8List>();
       final done = Completer<void>();
-      final slowExec = _MockExecSession();
-      when(() => slowExec.channel).thenReturn(MockUnderlyingSshChannel());
+      final slowExec = _execOutput('');
       when(() => slowExec.stdout).thenAnswer((_) => stdout.stream);
-      when(() => slowExec.stderr)
-          .thenAnswer((_) => const Stream<Uint8List>.empty());
       when(() => slowExec.done).thenAnswer((_) => done.future);
-      when(() => slowExec.exitCode).thenReturn(0);
-      when(slowExec.close).thenReturn(null);
 
       var execCall = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -5603,7 +5260,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
             return slowExec;
           });
 
-      final service = _unlockedManagementService(discovery);
+      final service = _unlockedManagementService();
       await service.readUsage(session, [claude]);
 
       final firstPartials = <Map<String, AgentUsage>>[];
@@ -5658,10 +5315,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('invalidateResolvedPath prevents stale probes from poisoning cache or reusing in-flight refresh', () async {
       final client = MockSshClient();
-      final discovery = _MockDiscovery();
       final session = _remoteSession(client, connectionId: 924);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => discovery.invalidateSession(session)).thenReturn(null);
       final staleBatchGate = Completer<SSHSession>();
       final commands = <String>[];
       var batchCalls = 0;
@@ -5693,7 +5347,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
             );
           });
 
-      final service = _unlockedManagementService(discovery);
+      final service = _unlockedManagementService();
       final staleCheck = service.checkForUpdates(session);
       await pumpEventQueue();
       expect(batchCalls, 1);
@@ -5746,40 +5400,20 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('readUsage over MonkeyMux returns buffered usage without opening SSH exec', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final session = _remoteSession(client, connectionId: 925)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsRunCommandOptions(session, 'main'))
           .thenAnswer((_) async => true);
-      when(
-        () => monkeyMux.runClientCommand(
-          session,
-          'main',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
-        ),
-      ).thenAnswer(
+      when(() => _anyClientCommand(monkeyMux, session, 'main')).thenAnswer(
         (_) async => const TerminalClientCommandResult(
           output: '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"5 hours","usedPercent":15}]}\n',
           exitCode: 0,
         ),
       );
 
-      final service = _unlockedManagementService(
-        _MockDiscovery(),
-        monkeyMux: monkeyMux,
-      );
-      final claude = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions[0],
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0.0',
-        executablePath: '/usr/local/bin/claude',
-      );
+      final service = _unlockedManagementService(monkeyMux: monkeyMux);
       final usage = await service.readUsage(session, [claude]);
       expect(usage['cli:claude']?.status, AgentUsageStatus.available);
       verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
@@ -5789,10 +5423,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       final nodePath = (Process.runSync('which', ['node']).stdout as String)
           .trim();
       expect(nodePath, isNotEmpty, reason: 'node must be available on PATH');
-      final root = await Directory.systemTemp.createTemp(
-        'monkeyssh-fast-path-',
-      );
-      addTearDown(() => root.delete(recursive: true));
+      final root = createTestDirectory('monkeyssh-fast-path-');
       final npmRoot = Directory('${root.path}/node');
       final bin = Directory('${npmRoot.path}/bin')..createSync(recursive: true);
       final nm = Directory('${npmRoot.path}/lib/node_modules')
@@ -5856,12 +5487,8 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         hermesTarget.path,
       ]);
 
-      final cursorDef = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:cursor',
-      );
-      final hermesDef = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:hermes',
-      );
+      final cursorDef = _cli('cursor');
+      final hermesDef = _cli('hermes');
       final batchScript = File('${root.path}/batch.sh')
         ..writeAsStringSync(
           buildAgentBatchProbeCommand(
@@ -5870,15 +5497,10 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
             resolvedPath: '${bin.path}:/usr/bin:/bin',
           ),
         );
-      final batchResult = await Process.run(
-        'bash',
-        [batchScript.path],
-        environment: {
-          'HOME': root.path,
-          'PATH': '${bin.path}:/usr/bin:/bin',
-          ...hostScriptShell,
-        },
-        includeParentEnvironment: false,
+      final batchResult = await runHostScript(
+        batchScript,
+        home: root,
+        bins: [bin],
       );
       expect(batchResult.exitCode, 0, reason: '${batchResult.stderr}');
       final batchSnapshots = parseAgentBatchProbeOutput(
@@ -5895,15 +5517,10 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
             resolvedPath: '${bin.path}:/usr/bin:/bin',
           ),
         );
-      final metaResult = await Process.run(
-        'bash',
-        [metaScript.path],
-        environment: {
-          'HOME': root.path,
-          'PATH': '${bin.path}:/usr/bin:/bin',
-          ...hostScriptShell,
-        },
-        includeParentEnvironment: false,
+      final metaResult = await runHostScript(
+        metaScript,
+        home: root,
+        bins: [bin],
       );
       expect(metaResult.exitCode, 0, reason: '${metaResult.stderr}');
       final metaSnapshots = parseAgentMetadataProbeOutput(
@@ -5930,10 +5547,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         final nodePath = (Process.runSync('which', ['node']).stdout as String)
             .trim();
         expect(nodePath, isNotEmpty);
-        final root = await Directory.systemTemp.createTemp(
-          'monkeyssh-npm-config-',
-        );
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('monkeyssh-npm-config-');
         final bin = Directory('${root.path}/bin')..createSync(recursive: true);
         Link('${bin.path}/node').createSync(nodePath);
 
@@ -6024,29 +5638,17 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('readUsage streams incremental lines over MonkeyMux when run-command-stream-v1 is supported', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final session = _remoteSession(client, connectionId: 926)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       final releaseSecond = Completer<void>();
       final firstDelivered = Completer<void>();
       when(() => monkeyMux.supportsRunCommandStream(session, 'main'))
           .thenAnswer((_) async => true);
-      when(
-        () => monkeyMux.runStreamingClientCommand(
-          session,
-          'main',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
-          stdoutOnly: any(named: 'stdoutOnly'),
-          onStdoutChunk: any(named: 'onStdoutChunk'),
-          onStderrChunk: any(named: 'onStderrChunk'),
-        ),
-      ).thenAnswer((invocation) async {
+      when(() => _anyStreamingClientCommand(monkeyMux, session)).thenAnswer((
+        invocation,
+      ) async {
         final onStdout =
             invocation.namedArguments[#onStdoutChunk] as void Function(String)?;
         const firstLine =
@@ -6062,25 +5664,11 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         );
       });
 
-      final service = _unlockedManagementService(
-        _MockDiscovery(),
-        monkeyMux: monkeyMux,
-      );
-      final claude = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.singleWhere(
-          (d) => d.id == 'cli:claude',
-        ),
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0.0',
-        executablePath: '/usr/local/bin/claude',
-      );
-      final codex = AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.singleWhere(
-          (d) => d.id == 'cli:codex',
-        ),
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '0.50.0',
-        executablePath: '/usr/local/bin/codex',
+      final service = _unlockedManagementService(monkeyMux: monkeyMux);
+      final codex = _installedCli(
+        'codex',
+        '/usr/local/bin/codex',
+        version: '0.50.0',
       );
       final partialUpdates = <Map<String, AgentUsage>>[];
       final pending = service.readUsage(
@@ -6109,13 +5697,10 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('local HTTP latest cache and ownership cache skip Phase 2 on repeat checks and fail closed under custom npm', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final session = _remoteSession(client, connectionId: 927, hostId: 51);
       final commands = <String>[];
       var customNpmMarker = '0';
-      final claudeDef = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:claude',
-      );
+      final claudeDef = _cli('claude');
       when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
         invocation,
       ) async {
@@ -6149,7 +5734,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       addTearDown(mockHttp.close);
 
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         httpClient: mockHttp,
         canManageAgents: () async => true,
       );
@@ -6197,29 +5782,11 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       addTearDown(db.close);
       final settings = SettingsService(db);
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final session1 = _remoteSession(client, connectionId: 930, hostId: 88);
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final command = invocation.positionalArguments.first as String;
-            if (command.contains('__monkeyssh_agent_path__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
-                '__monkeyssh_agent_version__=2.1.0\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput(
-              '__monkeyssh_agent_runtime__=cli:claude\n'
-              '__monkeyssh_agent_source__=npm global\n'
-              '__monkeyssh_agent_latest__=2.2.0\n'
-              '__monkeyssh_agent_runtime_end__\n',
-            );
-          });
+      _stubClaudeProbe(client, version: '2.1.0', latest: '2.2.0');
 
       final service1 = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         settings: settings,
         canManageAgents: () async => true,
       );
@@ -6229,7 +5796,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
       // Simulate app restart with a fresh service and new connectionId to same hostId.
       final service2 = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         settings: settings,
         canManageAgents: () async => true,
       );
@@ -6250,10 +5817,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
     test(
       'POSIX batch probe streams fast agents before slow agents exit',
       () async {
-        final root = await Directory.systemTemp.createTemp(
-          'monkeyssh-stream-batch-',
-        );
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('monkeyssh-stream-batch-');
         final bin = Directory('${root.path}/bin')..createSync(recursive: true);
         final gate = File('${root.path}/release-slow');
         final fastBin = File('${bin.path}/fast-cli')
@@ -6320,10 +5884,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
     );
 
     test('POSIX parallel discovery serializes records without interleaving under stdout backpressure', () async {
-      final root = Directory.systemTemp.createTempSync(
-        'monkeyssh_agent_serialize_',
-      );
-      addTearDown(() => root.deleteSync(recursive: true));
+      final root = createTestDirectory('monkeyssh_agent_serialize_');
       final bin = Directory('${root.path}/bin')..createSync();
       final definitions = <AgentRuntimeDefinition>[];
       final expectedVersions = <String, String>{};
@@ -6446,7 +6007,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('cachedState falls back to host snapshot when reconnected connection cache only has failed rows', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final session1 = _remoteSession(client, connectionId: 940, hostId: 77);
       var failProbes = false;
       when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -6471,7 +6031,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
             );
           });
 
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       await service.refreshAll(session1);
 
       // Reconnect with a new connectionId where the first probe fails.
@@ -6495,30 +6055,18 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('superseded background probe stops emitting discovery progress after revision bump', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final session = _remoteSession(client, connectionId: 942, hostId: 78)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsRunCommandStream(session, 'main'))
           .thenAnswer((_) async => true);
 
       final releaseSecond = Completer<void>();
       final firstEmitted = Completer<void>();
-      when(
-        () => monkeyMux.runStreamingClientCommand(
-          session,
-          'main',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
-          stdoutOnly: any(named: 'stdoutOnly'),
-          onStdoutChunk: any(named: 'onStdoutChunk'),
-          onStderrChunk: any(named: 'onStderrChunk'),
-        ),
-      ).thenAnswer((invocation) async {
+      when(() => _anyStreamingClientCommand(monkeyMux, session)).thenAnswer((
+        invocation,
+      ) async {
         final onStdout =
             invocation.namedArguments[#onStdoutChunk] as void Function(String)?;
         const first =
@@ -6540,10 +6088,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         );
       });
 
-      final service = _unlockedManagementService(
-        _MockDiscovery(),
-        monkeyMux: monkeyMux,
-      );
+      final service = _unlockedManagementService(monkeyMux: monkeyMux);
       final progressEvents = <List<AgentRuntimeInfo>>[];
       final sub = service.watchDiscoveryProgress(session)!.listen((partial) {
         progressEvents.add(partial);
@@ -6566,7 +6111,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('ownership cache does not cache empty detectionSource from failed metadata reads', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final session = _remoteSession(client, connectionId: 943, hostId: 79);
       var metadataAttempt = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -6604,7 +6148,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       addTearDown(mockHttp.close);
 
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         httpClient: mockHttp,
         canManageAgents: () async => true,
       );
@@ -6633,7 +6177,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('readUsage separates in-flight and cached reads when installedVersion changes at the same path', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       final session = _remoteSession(client, connectionId: 944, hostId: 80);
       final releaseFirst = Completer<void>();
       final firstStarted = Completer<void>();
@@ -6655,9 +6198,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
             );
           });
 
-      final opencodeDef = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:opencode',
-      );
+      final opencodeDef = _cli('opencode');
       final v1 = AgentRuntimeInfo(
         definition: opencodeDef,
         status: AgentRuntimeStatus.installed,
@@ -6671,7 +6212,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         executablePath: '/usr/local/bin/opencode',
       );
 
-      final service = _unlockedManagementService(_MockDiscovery());
+      final service = _unlockedManagementService();
       final firstFuture = service.readUsage(session, [v1]);
       await firstStarted.future;
 
@@ -6692,9 +6233,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       addTearDown(db.close);
       final settings = SettingsService(db);
       final base = DateTime(2026, 12, 6, 12);
-      final claudeDef = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:claude',
-      );
+      final claudeDef = _cli('claude');
       final seeded = <int, AgentHostRuntimeSnapshot>{
         for (var hostId = 1; hostId <= agentMaxPersistedHosts; hostId++)
           hostId: (
@@ -6723,30 +6262,11 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       );
 
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final command = invocation.positionalArguments.first as String;
-            if (command.contains('__monkeyssh_agent_path__')) {
-              return _execOutput(
-                '__monkeyssh_agent_platform__=darwin_arm64\n'
-                '__monkeyssh_agent_npm_custom__=0\n'
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
-                '__monkeyssh_agent_version__=2.9.9\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput(
-              '__monkeyssh_agent_runtime__=cli:claude\n'
-              '__monkeyssh_agent_source__=npm global\n'
-              '__monkeyssh_agent_runtime_end__\n',
-            );
-          });
+      _stubClaudeProbe(client, version: '2.9.9');
 
       final now = base.add(const Duration(minutes: agentMaxPersistedHosts + 1));
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         settings: settings,
         now: () => now,
         canManageAgents: () async => true,
@@ -6797,9 +6317,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
     test('host snapshot persistence waits for disk hydration before writing merged map', () async {
       final base = DateTime(2026, 12, 6, 12);
-      final claudeDef = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:claude',
-      );
+      final claudeDef = _cli('claude');
       final hydratedPayload = serializeAllHostRuntimeSnapshots({
         10: (
           checkedAt: base,
@@ -6836,29 +6354,10 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       });
 
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final command = invocation.positionalArguments.first as String;
-            if (command.contains('__monkeyssh_agent_path__')) {
-              return _execOutput(
-                '__monkeyssh_agent_platform__=darwin_arm64\n'
-                '__monkeyssh_agent_npm_custom__=0\n'
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
-                '__monkeyssh_agent_version__=2.0.20\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput(
-              '__monkeyssh_agent_runtime__=cli:claude\n'
-              '__monkeyssh_agent_source__=npm global\n'
-              '__monkeyssh_agent_runtime_end__\n',
-            );
-          });
+      _stubClaudeProbe(client, version: '2.0.20');
 
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         settings: mockSettings,
         now: () => base.add(const Duration(minutes: 5)),
         canManageAgents: () async => true,
@@ -6885,7 +6384,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       'cached POSIX PATH preserves trailing space in _envPathMarker',
       () async {
         final client = MockSshClient();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
         final session = _remoteSession(client, connectionId: 950, hostId: 81);
         final observedCommands = <String>[];
 
@@ -6911,7 +6409,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               );
             });
 
-        final service = _unlockedManagementService(_MockDiscovery());
+        final service = _unlockedManagementService();
         await service.refreshAll(session);
 
         expect(observedCommands.length, greaterThanOrEqualTo(2));
@@ -6944,8 +6442,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
     test(
       r'Windows batch probe reports custom npm marker when NPM_CONFIG_PREFIX etc\npmrc sets a private registry',
       () async {
-        final root = await Directory.systemTemp.createTemp('agent-npm-prefix-');
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('agent-npm-prefix-');
         final prefixDir = Directory('${root.path}\\custom-prefix')
           ..createSync(recursive: true);
         final etcDir = Directory('${prefixDir.path}\\etc')..createSync();
@@ -6965,8 +6462,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
           r"$env:SystemRoot + '\System32;' + $env:SystemRoot + '\System32\WindowsPowerShell\v1.0';",
         );
         final command = buildCompactWindowsPowerShellCommand(script);
-        final batch = File('${root.path}\\probe.cmd');
-        await batch.writeAsString('@echo off\r\n$command\r\n');
         final env = Map<String, String>.from(Platform.environment)
           ..removeWhere((key, _) {
             final lower = key.toLowerCase();
@@ -6981,18 +6476,12 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
           ..['NPM_CONFIG_PREFIX'] = prefixDir.path;
 
         Future<String> runProbe(String shell) async {
-          final result = await Process.run(shell, [
-            if (shell == 'cmd.exe') ...[
-              '/d',
-              '/c',
-              batch.path,
-            ] else ...[
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              command,
-            ],
-          ], environment: env).timeout(const Duration(seconds: 60));
+          final result = await _runWindowsCommand(
+            shell,
+            command,
+            root,
+            environment: env,
+          );
           expect(result.exitCode, 0, reason: '$shell: ${result.stderr}');
           return result.stdout as String;
         }
@@ -7023,28 +6512,15 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       addTearDown(db.close);
       final settings = SettingsService(db);
       final posixClient = MockSshClient();
-      when(() => posixClient.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => posixClient.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final command = invocation.positionalArguments.first as String;
-            if (command.contains('__monkeyssh_agent_path__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_path__=/opt/old-host/claude\n'
-                '__monkeyssh_agent_version__=2.1.0\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput(
-              '__monkeyssh_agent_runtime__=cli:claude\n'
-              '__monkeyssh_agent_source__=npm global\n'
-              '__monkeyssh_agent_latest__=2.2.0\n'
-              '__monkeyssh_agent_runtime_end__\n',
-            );
-          });
+      _stubClaudeProbe(
+        posixClient,
+        path: '/opt/old-host/claude',
+        version: '2.1.0',
+        latest: '2.2.0',
+      );
 
       final service1 = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         settings: settings,
         canManageAgents: () async => true,
       );
@@ -7056,7 +6532,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
 
       // Reload in a fresh service to exercise both disk hydration and in-memory checks.
       final service2 = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         settings: settings,
         canManageAgents: () async => true,
       );
@@ -7174,7 +6650,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       addTearDown(db.close);
       final settings = SettingsService(db);
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((invocation) async {
             final command = invocation.positionalArguments.first as String;
@@ -7207,7 +6682,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
           });
 
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         settings: settings,
         canManageAgents: () async => true,
       );
@@ -7232,9 +6707,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         hostId: 89,
         hostname: 'new.example.com',
       );
-      final claudeDef = agentCliRuntimeDefinitions.singleWhere(
-        (d) => d.id == 'cli:claude',
-      );
+      final claudeDef = _cli('claude');
       final actionResult = await service.installOrUpdate(
         editedSession,
         claudeDef,
@@ -7262,7 +6735,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
         return http.Response('not found', 404);
       });
       final posixClient = MockSshClient();
-      when(() => posixClient.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
       when(() => posixClient.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((invocation) async {
             final cmd = invocation.positionalArguments.first as String;
@@ -7309,7 +6781,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       });
 
       final service = AgentManagementService(
-        _MockDiscovery(),
+        MockAgentSessionDiscoveryService(),
         httpClient: mockHttp,
         canManageAgents: () async => true,
       );
