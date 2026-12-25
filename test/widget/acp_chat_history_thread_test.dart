@@ -414,7 +414,8 @@ void main() {
     while (position().extentBefore > 1) {
       await scrollBy(tester, 450);
       detached |= history.isDetached;
-      expect(chat.currentState!.shown.entries.length, lessThan(330));
+      // The whole chat has 300.
+      expect(chat.currentState!.shown.entries.length, lessThan(250));
       expect(promptRailStops(tester).count, 100);
     }
     expect(detached, isTrue);
