@@ -1990,9 +1990,15 @@ void main() {
       Exception('upload failed'),
       NoSuchMethodError.withInvocation(Object(), Invocation.method(#write, [])),
     ]) {
-      for (final hasEarlierSuccess in [false, true]) {
+      for (final (hasEarlierSuccess, modeByPath) in [
+        (false, false),
+        (true, false),
+        // A host that cannot change the mode of an open file.
+        (true, true),
+      ]) {
         testWidgets('upload handles ${failure.runtimeType} and stops the batch'
-            '${hasEarlierSuccess ? ' after an earlier success' : ''}', (
+            '${hasEarlierSuccess ? ' after an earlier success' : ''}'
+            '${modeByPath ? ' with its mode set by path' : ''}', (
           tester,
         ) async {
           final picker = _SftpFilePicker()
@@ -2019,6 +2025,11 @@ void main() {
           final failedName = hasEarlierSuccess ? 'second.txt' : 'first.txt';
           final skippedName = hasEarlierSuccess ? 'third.txt' : 'second.txt';
           final successfulFile = MockSftpFile();
+          final isPrivate = isA<SftpFileMode>().having(
+            (mode) => mode.value,
+            'value',
+            remoteUploadFileMode.value,
+          );
           if (hasEarlierSuccess) {
             when(
               () => sftp.open('/home/demo/first.txt', mode: any(named: 'mode')),
@@ -2030,12 +2041,21 @@ void main() {
               ),
             ).thenAnswer((_) async {});
             when(successfulFile.close).thenAnswer((_) async {});
+            when(() => successfulFile.setStat(any())).thenAnswer((_) async {
+              if (modeByPath) {
+                // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+                throw SftpStatusError(SftpStatusCode.opUnsupported, 'denied');
+              }
+            });
             when(() => sftp.setStat('/home/demo/first.txt', any()))
                 .thenAnswer((_) async {});
           }
           when(
             () => sftp.open('/home/demo/$failedName', mode: any(named: 'mode')),
           ).thenAnswer((_) async => failedFile);
+          when(() => failedFile.setStat(any())).thenAnswer((_) async {});
+          when(() => sftp.remove('/home/demo/$failedName'))
+              .thenAnswer((_) async {});
           when(() => failedFile.writeBytes(any(), offset: any(named: 'offset')))
               .thenAnswer((_) => Future<void>.error(failure));
           final failedClosed = Completer<void>();
@@ -2069,6 +2089,10 @@ void main() {
           verify(() => failedFile.writeBytes(any())).called(1);
           verify(failedFile.close).called(1);
           verifyNever(() => sftp.setStat('/home/demo/$failedName', any()));
+          // Only the partial file is cleaned up.
+          expect(verify(() => sftp.remove(captureAny())).captured, [
+            '/home/demo/$failedName',
+          ]);
           verifyNever(
             () =>
                 sftp.open('/home/demo/$skippedName', mode: any(named: 'mode')),
@@ -2076,7 +2100,17 @@ void main() {
           if (hasEarlierSuccess) {
             verify(() => successfulFile.writeBytes(any())).called(1);
             verify(successfulFile.close).called(1);
-            verify(() => sftp.setStat('/home/demo/first.txt', any())).called(1);
+            final onHandle = verify(() => successfulFile.setStat(captureAny()))
+                .captured;
+            expect((onHandle.single as SftpFileAttrs).mode, isPrivate);
+            if (modeByPath) {
+              final onPath = verify(
+                () => sftp.setStat('/home/demo/first.txt', captureAny()),
+              ).captured;
+              expect((onPath.single as SftpFileAttrs).mode, isPrivate);
+            } else {
+              verifyNever(() => sftp.setStat('/home/demo/first.txt', any()));
+            }
           }
           verify(() => sftp.listdir('/home/demo'))
               .called(hasEarlierSuccess ? 2 : 1);
