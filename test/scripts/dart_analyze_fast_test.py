@@ -155,6 +155,12 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
             timeout=60,
         )
 
+    def _warm_up(self):
+        # Unlike a check of a few files, a whole-package check waits for the
+        # daemon instead of falling back while it starts.
+        warm = self._run_fast('--fatal-warnings')
+        self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
+
     def _run_dart_analyze(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [dart_analyze_fast.resolve_dart_bin(), 'analyze', *args],
@@ -166,6 +172,7 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
         )
 
     def test_matches_dart_analyze_for_clean_info_warning_error_and_config_reload(self):
+        self._warm_up()
         # 1. Clean file with TODO comment: both pass with exit 0.
         fast_clean = self._run_fast('--fatal-warnings', '--fatal-infos', 'lib/clean.dart')
         self.assertEqual(fast_clean.returncode, 0, fast_clean.stdout + fast_clean.stderr)
@@ -253,8 +260,7 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
 
     @unittest.skipIf(dart_analyze_fast.HAS_UNIX_SOCKETS, 'the socket file is the guard')
     def test_loopback_daemon_rejects_requests_without_its_token(self):
-        started = self._run_fast('--fatal-warnings', 'lib/clean.dart')
-        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        self._warm_up()
         address = json.loads(
             dart_analyze_fast.socket_path_for(self.pkg).read_text(encoding='utf-8'))
         for token in ({}, {'token': 'wrong'}):
@@ -262,11 +268,14 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
                 dart_analyze_fast._send_json(sock, {'action': 'shutdown', **token})
                 reply = json.loads(dart_analyze_fast._recv_line(sock))
             self.assertEqual(reply, {'ok': False, 'error': 'bad token'})
+        with socket.create_connection(('127.0.0.1', address['port']), timeout=5) as sock:
+            sock.sendall(b'[]\n')
+            reply = json.loads(dart_analyze_fast._recv_line(sock))
+        self.assertEqual(reply, {'ok': False, 'error': 'bad request: not an object'})
         self.assertEqual(self._run_fast('--status').returncode, 0)
 
     def test_removing_the_package_ends_the_daemon(self):
-        started = self._run_fast('--fatal-warnings', 'lib/clean.dart')
-        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        self._warm_up()
         address = dart_analyze_fast.socket_path_for(self.pkg)
         self.assertTrue(address.exists())
         shutil.rmtree(self.pkg)
@@ -310,7 +319,7 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
     def test_concurrent_cold_starts_serialize_to_single_daemon(self):
         proc1 = subprocess.Popen(
             [sys.executable, str(SCRIPT), '--root', str(self.pkg),
-             '--fatal-warnings', '--fatal-infos', 'lib/clean.dart'],
+             '--fatal-warnings', '--fatal-infos'],
             cwd=self.pkg,
             env=self.env,
             stdout=subprocess.PIPE,
@@ -319,7 +328,7 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
         )
         proc2 = subprocess.Popen(
             [sys.executable, str(SCRIPT), '--root', str(self.pkg),
-             '--fatal-warnings', '--fatal-infos', 'lib/clean.dart'],
+             '--fatal-warnings', '--fatal-infos'],
             cwd=self.pkg,
             env=self.env,
             stdout=subprocess.PIPE,

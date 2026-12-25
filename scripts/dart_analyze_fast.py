@@ -748,6 +748,8 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
                     if not req_raw:
                         continue
                     req = json.loads(req_raw)
+                    if not isinstance(req, dict):
+                        raise ValueError('not an object')
                 except Exception as exc:
                     _send_json(conn, {'ok': False, 'error': f'bad request: {exc}'})
                     continue
