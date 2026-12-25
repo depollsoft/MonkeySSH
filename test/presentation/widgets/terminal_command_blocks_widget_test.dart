@@ -10,6 +10,29 @@ import 'package:monkeyssh/presentation/widgets/terminal_command_gutter.dart';
 
 import '../../helpers/tooltip_finder.dart';
 
+/// Runs [show] from the press of a button and lets what it opens settle.
+Future<void> _open(
+  WidgetTester tester,
+  Future<void> Function(BuildContext context) show,
+) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: Builder(
+            builder: (context) => ElevatedButton(
+              onPressed: () => show(context),
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Open'));
+  await tester.pumpAndSettle();
+}
+
 void main() {
   group('TerminalCommandGutterOverlay', () {
     testWidgets('renders markers with tooltips and invokes onSelectBlock', (
@@ -81,27 +104,13 @@ void main() {
         workingDirectory: '/srv/project',
       );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Builder(
-              builder: (context) => ElevatedButton(
-                onPressed: () async {
-                  chosen = await showTerminalCommandBlockActionSheet(
-                    context,
-                    block: failedBlock,
-                    canRerun: true,
-                  );
-                },
-                child: const Text('Open'),
-              ),
-            ),
-          ),
-        ),
-      );
-
-      await tester.tap(find.text('Open'));
-      await tester.pumpAndSettle();
+      await _open(tester, (context) async {
+        chosen = await showTerminalCommandBlockActionSheet(
+          context,
+          block: failedBlock,
+          canRerun: true,
+        );
+      });
 
       expect(find.text('Fix with Agent'), findsOneWidget);
       expect(find.text('Copy Output'), findsOneWidget);
@@ -125,27 +134,14 @@ void main() {
         exitCode: 0,
       );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Builder(
-              builder: (context) => ElevatedButton(
-                onPressed: () {
-                  showTerminalCommandBlockActionSheet(
-                    context,
-                    block: okBlock,
-                    canRerun: true,
-                  );
-                },
-                child: const Text('Open'),
-              ),
-            ),
-          ),
+      await _open(
+        tester,
+        (context) => showTerminalCommandBlockActionSheet(
+          context,
+          block: okBlock,
+          canRerun: true,
         ),
       );
-
-      await tester.tap(find.text('Open'));
-      await tester.pumpAndSettle();
 
       expect(find.text('Ask Agent'), findsOneWidget);
       expect(find.text('exit 0'), findsOneWidget);
@@ -171,27 +167,13 @@ void main() {
         lastActivityAt: now,
       );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Builder(
-              builder: (context) => ElevatedButton(
-                onPressed: () async {
-                  picked = await showTerminalEscalationTargetSheet(
-                    context,
-                    activeSessions: [session],
-                    preferredCwd: '/repo',
-                  );
-                },
-                child: const Text('Pick'),
-              ),
-            ),
-          ),
-        ),
-      );
-
-      await tester.tap(find.text('Pick'));
-      await tester.pumpAndSettle();
+      await _open(tester, (context) async {
+        picked = await showTerminalEscalationTargetSheet(
+          context,
+          activeSessions: [session],
+          preferredCwd: '/repo',
+        );
+      });
 
       expect(find.text('Debug CI'), findsOneWidget);
       expect(find.text('Start new Native Chat'), findsOneWidget);
@@ -214,30 +196,14 @@ void main() {
       tester,
     ) async {
       MuxWindowContextAction? chosen;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Center(
-              child: Builder(
-                builder: (context) => ElevatedButton(
-                  onPressed: () async {
-                    chosen = await showMuxWindowContextMenu(
-                      context: context,
-                      isPinned: false,
-                      showOpenInNativeChat: true,
-                      canOpenInNativeChat: true,
-                    );
-                  },
-                  child: const Text('Menu'),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-
-      await tester.tap(find.text('Menu'));
-      await tester.pumpAndSettle();
+      await _open(tester, (context) async {
+        chosen = await showMuxWindowContextMenu(
+          context: context,
+          isPinned: false,
+          showOpenInNativeChat: true,
+          canOpenInNativeChat: true,
+        );
+      });
       expect(find.text('Open in Native Chat'), findsOneWidget);
       await tester.tap(
         find.byKey(const ValueKey('mux-window-menu-open-native-chat')),
@@ -249,31 +215,16 @@ void main() {
     testWidgets('shows disabled explanation for Drop to Terminal', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Center(
-              child: Builder(
-                builder: (context) => ElevatedButton(
-                  onPressed: () {
-                    showMuxWindowContextMenu(
-                      context: context,
-                      isPinned: false,
-                      showDropToTerminal: true,
-                      dropToTerminalDisabledReason:
-                          'Hermes does not support resuming in a terminal.',
-                    );
-                  },
-                  child: const Text('Menu'),
-                ),
-              ),
-            ),
-          ),
+      await _open(
+        tester,
+        (context) => showMuxWindowContextMenu(
+          context: context,
+          isPinned: false,
+          showDropToTerminal: true,
+          dropToTerminalDisabledReason:
+              'Hermes does not support resuming in a terminal.',
         ),
       );
-
-      await tester.tap(find.text('Menu'));
-      await tester.pumpAndSettle();
       expect(find.text('Drop to Terminal'), findsOneWidget);
       expect(
         find.text('Hermes does not support resuming in a terminal.'),
@@ -286,34 +237,21 @@ void main() {
     testWidgets('disables rerun when command text was truncated', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Builder(
-              builder: (context) => ElevatedButton(
-                onPressed: () {
-                  showTerminalCommandBlockActionSheet(
-                    context,
-                    block: const TerminalCommandBlock(
-                      id: 9,
-                      outputRow: 1,
-                      command: 'echo very-long',
-                      output: 'ok',
-                      exitCode: 0,
-                      isCommandTruncated: true,
-                    ),
-                    canRerun: true,
-                  );
-                },
-                child: const Text('Open'),
-              ),
-            ),
+      await _open(
+        tester,
+        (context) => showTerminalCommandBlockActionSheet(
+          context,
+          block: const TerminalCommandBlock(
+            id: 9,
+            outputRow: 1,
+            command: 'echo very-long',
+            output: 'ok',
+            exitCode: 0,
+            isCommandTruncated: true,
           ),
+          canRerun: true,
         ),
       );
-
-      await tester.tap(find.text('Open'));
-      await tester.pumpAndSettle();
       final tile = tester.widget<ListTile>(
         find.byKey(const ValueKey('command-block-action-rerun')),
       );

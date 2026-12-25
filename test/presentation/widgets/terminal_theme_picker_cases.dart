@@ -244,34 +244,11 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
             ..resetViewInsets();
         });
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              allTerminalThemesProvider.overrideWith(
-                (ref) async => _testThemes,
-              ),
-            ],
-            child: MaterialApp(
-              home: Builder(
-                builder: (context) => ElevatedButton(
-                  onPressed: () {
-                    unawaited(
-                      showThemePickerDialog(
-                        context: context,
-                        currentThemeId: TerminalThemes.defaultDarkTheme.id,
-                        onThemePreviewed: previewedThemes.add,
-                      ).then((theme) => selectedTheme = theme),
-                    );
-                  },
-                  child: const Text('Open picker'),
-                ),
-              ),
-            ),
-          ),
+        await _openPickerDialog(
+          tester,
+          onPreviewed: previewedThemes.add,
+          onClosed: (theme) => selectedTheme = theme,
         );
-
-        await tester.tap(find.text('Open picker'));
-        await tester.pumpAndSettle();
 
         final keyboardPadding = tester
             .widgetList<AnimatedPadding>(find.byType(AnimatedPadding))
@@ -311,34 +288,7 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
         (tester) async {
           useViewSize(tester, const Size(390, 844));
 
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                allTerminalThemesProvider.overrideWith(
-                  (ref) async => _testThemes,
-                ),
-              ],
-              child: MaterialApp(
-                home: Builder(
-                  builder: (context) => ElevatedButton(
-                    onPressed: () {
-                      unawaited(
-                        showThemePickerDialog(
-                          context: context,
-                          currentThemeId: TerminalThemes.defaultDarkTheme.id,
-                          onThemePreviewed: (_) {},
-                        ),
-                      );
-                    },
-                    child: const Text('Open picker'),
-                  ),
-                ),
-              ),
-            ),
-          );
-
-          await tester.tap(find.text('Open picker'));
-          await tester.pumpAndSettle();
+          await _openPickerDialog(tester);
 
           final dimmingBarriers = tester
               .widgetList<ModalBarrier>(find.byType(ModalBarrier))
@@ -359,6 +309,37 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
       );
     });
   });
+}
+
+Future<void> _openPickerDialog(
+  WidgetTester tester, {
+  ValueChanged<TerminalThemeData>? onPreviewed,
+  ValueChanged<TerminalThemeData?>? onClosed,
+}) async {
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        allTerminalThemesProvider.overrideWith((ref) async => _testThemes),
+      ],
+      child: MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () async {
+              final theme = await showThemePickerDialog(
+                context: context,
+                currentThemeId: TerminalThemes.defaultDarkTheme.id,
+                onThemePreviewed: onPreviewed ?? (_) {},
+              );
+              onClosed?.call(theme);
+            },
+            child: const Text('Open picker'),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Open picker'));
+  await tester.pumpAndSettle();
 }
 
 Future<void> _pumpPicker(

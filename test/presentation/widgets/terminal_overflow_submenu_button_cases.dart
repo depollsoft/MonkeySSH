@@ -7,6 +7,59 @@ import 'package:monkeyssh/presentation/widgets/terminal_overflow_submenu_button.
 
 import '../../helpers/view_size.dart';
 
+/// Opens a menu and the submenu in it that lists [labels]. Returns the
+/// submenu's row.
+Future<Finder> _openSubmenu(
+  WidgetTester tester, {
+  required Alignment alignment,
+  required List<String> labels,
+  EdgeInsets? reservedPadding,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Align(
+          alignment: alignment,
+          child: Builder(
+            builder: (context) => MenuAnchor(
+              childFocusNode: TerminalMenuStyles.anchorFocusNode,
+              crossAxisUnconstrained: false,
+              reservedPadding: reservedPadding,
+              style: TerminalMenuStyles.overflowMenuStyle(context),
+              menuChildren: [
+                TerminalOverflowSubmenuButton(
+                  icon: Icons.tune_rounded,
+                  label: 'Options',
+                  menuChildren: [
+                    for (final label in labels)
+                      MenuItemButton(
+                        style: TerminalMenuStyles.overflowItemButtonStyle(
+                          context,
+                        ),
+                        onPressed: () {},
+                        child: Text(label),
+                      ),
+                  ],
+                ),
+              ],
+              builder: (_, controller, _) => TextButton(
+                onPressed: controller.open,
+                child: const Text('Open menu'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Open menu'));
+  await tester.pumpAndSettle();
+  final row = find.byType(SubmenuButton);
+  await tester.tap(row);
+  await tester.pumpAndSettle();
+  return row;
+}
+
 /// Registers tests for terminal_overflow_submenu_button.dart.
 void registerPresentationWidgetsTerminalOverflowSubmenuButtonTests() {
   group('terminal_overflow_submenu_button', () {
@@ -15,46 +68,11 @@ void registerPresentationWidgetsTerminalOverflowSubmenuButtonTests() {
     testWidgets('opens toward the end of a menu that has room there', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Align(
-              alignment: Alignment.topLeft,
-              child: Builder(
-                builder: (context) => MenuAnchor(
-                  childFocusNode: TerminalMenuStyles.anchorFocusNode,
-                  crossAxisUnconstrained: false,
-                  style: TerminalMenuStyles.overflowMenuStyle(context),
-                  menuChildren: [
-                    TerminalOverflowSubmenuButton(
-                      icon: Icons.tune_rounded,
-                      label: 'Options',
-                      menuChildren: [
-                        MenuItemButton(
-                          style: TerminalMenuStyles.overflowItemButtonStyle(
-                            context,
-                          ),
-                          onPressed: () {},
-                          child: const Text('Change theme'),
-                        ),
-                      ],
-                    ),
-                  ],
-                  builder: (_, controller, _) => TextButton(
-                    onPressed: controller.open,
-                    child: const Text('Open menu'),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+      final row = await _openSubmenu(
+        tester,
+        alignment: Alignment.topLeft,
+        labels: ['Change theme'],
       );
-      await tester.tap(find.text('Open menu'));
-      await tester.pumpAndSettle();
-      final row = find.byType(SubmenuButton);
-      await tester.tap(row);
-      await tester.pumpAndSettle();
 
       expect(
         tester
@@ -76,50 +94,12 @@ void registerPresentationWidgetsTerminalOverflowSubmenuButtonTests() {
     ) async {
       useViewSize(tester, const Size(640, 320));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Align(
-              alignment: Alignment.centerRight,
-              child: Builder(
-                builder: (context) => MenuAnchor(
-                  childFocusNode: TerminalMenuStyles.anchorFocusNode,
-                  crossAxisUnconstrained: false,
-                  reservedPadding: const EdgeInsets.all(
-                    TerminalMenuStyles.screenMargin,
-                  ),
-                  style: TerminalMenuStyles.overflowMenuStyle(context),
-                  menuChildren: [
-                    TerminalOverflowSubmenuButton(
-                      icon: Icons.tune_rounded,
-                      label: 'Options',
-                      menuChildren: [
-                        for (var i = 0; i < 12; i++)
-                          MenuItemButton(
-                            style: TerminalMenuStyles.overflowItemButtonStyle(
-                              context,
-                            ),
-                            onPressed: () {},
-                            child: Text('Option $i'),
-                          ),
-                      ],
-                    ),
-                  ],
-                  builder: (_, controller, _) => TextButton(
-                    onPressed: controller.open,
-                    child: const Text('Open menu'),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+      await _openSubmenu(
+        tester,
+        alignment: Alignment.centerRight,
+        reservedPadding: const EdgeInsets.all(TerminalMenuStyles.screenMargin),
+        labels: [for (var i = 0; i < 12; i++) 'Option $i'],
       );
-      await tester.tap(find.text('Open menu'));
-      await tester.pumpAndSettle();
-      final row = find.byType(SubmenuButton);
-      await tester.tap(row);
-      await tester.pumpAndSettle();
 
       final panel = tester.getRect(
         find

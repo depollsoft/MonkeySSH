@@ -9,19 +9,24 @@ import 'package:xterm/xterm.dart';
 void registerPresentationWidgetsTerminalKeyInputTests() {
   group('terminal_key_input', () {
     group('sendTerminalEnterInput', () {
+      bool enter(
+        Terminal terminal, {
+        bool shift = false,
+        bool alt = false,
+        TerminalKeyEventType type = TerminalKeyEventType.press,
+      }) => sendTerminalEnterInput(
+        terminal,
+        shiftActive: shift,
+        altActive: alt,
+        ctrlActive: false,
+        type: type,
+      );
+
       test('plain Enter matches keyInput', () {
         final output = <String>[];
         final terminal = Terminal(onOutput: output.add);
 
-        expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: false,
-            altActive: false,
-            ctrlActive: false,
-          ),
-          isTrue,
-        );
+        expect(enter(terminal), isTrue);
 
         expect(output, ['\r']);
       });
@@ -30,15 +35,7 @@ void registerPresentationWidgetsTerminalKeyInputTests() {
         final output = <String>[];
         final terminal = Terminal(onOutput: output.add);
 
-        expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: true,
-            altActive: false,
-            ctrlActive: false,
-          ),
-          isTrue,
-        );
+        expect(enter(terminal, shift: true), isTrue);
 
         // Legacy keytab: Enter+Shift → LF (newline without submit).
         expect(output, ['\n']);
@@ -59,15 +56,7 @@ void registerPresentationWidgetsTerminalKeyInputTests() {
         expect(output, ['\r\n']);
         output.clear();
 
-        expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: false,
-            altActive: false,
-            ctrlActive: false,
-          ),
-          isTrue,
-        );
+        expect(enter(terminal), isTrue);
         expect(output, ['\r']);
       });
 
@@ -79,15 +68,7 @@ void registerPresentationWidgetsTerminalKeyInputTests() {
         expect(output, ['\r']);
         output.clear();
 
-        expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: false,
-            altActive: true,
-            ctrlActive: false,
-          ),
-          isTrue,
-        );
+        expect(enter(terminal, alt: true), isTrue);
         expect(output, ['\x1b\r']);
       });
 
@@ -95,15 +76,7 @@ void registerPresentationWidgetsTerminalKeyInputTests() {
         final output = <String>[];
         final terminal = Terminal(onOutput: output.add)..write('\x1b[>1u');
 
-        expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: true,
-            altActive: false,
-            ctrlActive: false,
-          ),
-          isTrue,
-        );
+        expect(enter(terminal, shift: true), isTrue);
 
         expect(output, ['\x1b[13;2u']);
       });
@@ -112,15 +85,7 @@ void registerPresentationWidgetsTerminalKeyInputTests() {
         final output = <String>[];
         final terminal = Terminal(onOutput: output.add)..write('\x1b[>9u');
 
-        expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: false,
-            altActive: false,
-            ctrlActive: false,
-          ),
-          isTrue,
-        );
+        expect(enter(terminal), isTrue);
         expect(output, ['\x1b[13u']);
       });
 
@@ -128,26 +93,12 @@ void registerPresentationWidgetsTerminalKeyInputTests() {
         final output = <String>[];
         final terminal = Terminal(onOutput: output.add)..write('\x1b[>1u');
 
-        expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: false,
-            altActive: true,
-            ctrlActive: false,
-          ),
-          isTrue,
-        );
+        expect(enter(terminal, alt: true), isTrue);
         expect(output, ['\x1b\r']);
         output.clear();
 
         expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: false,
-            altActive: true,
-            ctrlActive: false,
-            type: TerminalKeyEventType.release,
-          ),
+          enter(terminal, alt: true, type: TerminalKeyEventType.release),
           isTrue,
         );
         expect(output, isEmpty);
@@ -158,23 +109,11 @@ void registerPresentationWidgetsTerminalKeyInputTests() {
         final terminal = Terminal(onOutput: output.add);
 
         expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: true,
-            altActive: false,
-            ctrlActive: false,
-            type: TerminalKeyEventType.repeat,
-          ),
+          enter(terminal, shift: true, type: TerminalKeyEventType.repeat),
           isFalse,
         );
         expect(
-          sendTerminalEnterInput(
-            terminal,
-            shiftActive: false,
-            altActive: true,
-            ctrlActive: false,
-            type: TerminalKeyEventType.release,
-          ),
+          enter(terminal, alt: true, type: TerminalKeyEventType.release),
           isFalse,
         );
 

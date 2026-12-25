@@ -33,6 +33,24 @@ Future<void> _settle(TerminalScrollbackSearchController search) async {
   await _until(() => !search.isBusy);
 }
 
+/// Searches for a pattern that takes longer than the search may take.
+(Terminal, TerminalScrollbackSearchController) _slowRegexSearch() {
+  final terminal = Terminal()
+    ..resize(80, 10)
+    ..write('${'a' * 40}b\r\n');
+  final search = TerminalScrollbackSearchController(
+    terminal: terminal,
+    typingDebounce: Duration.zero,
+    refreshDelay: const Duration(milliseconds: 20),
+    regexBudget: const Duration(milliseconds: 150),
+  );
+  addTearDown(search.dispose);
+  search
+    ..setRegex(value: true)
+    ..setQuery(r'(a+)+$');
+  return (terminal, search);
+}
+
 /// Registers tests from terminal_scrollback_search_test.dart.
 void registerPresentationWidgetsTerminalScrollbackSearchTests() {
   group('terminal_scrollback_search', () {
@@ -281,19 +299,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
       );
 
       test('a timed-out regex is not retried while output streams', () async {
-        final terminal = Terminal()
-          ..resize(80, 10)
-          ..write('${'a' * 40}b\r\n');
-        final search = TerminalScrollbackSearchController(
-          terminal: terminal,
-          typingDebounce: Duration.zero,
-          refreshDelay: const Duration(milliseconds: 20),
-          regexBudget: const Duration(milliseconds: 150),
-        );
-        addTearDown(search.dispose);
-        search
-          ..setRegex(value: true)
-          ..setQuery(r'(a+)+$');
+        final (terminal, search) = _slowRegexSearch();
         final writer = Timer.periodic(
           const Duration(milliseconds: 10),
           (_) => terminal.write('x'),
@@ -316,19 +322,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
       test(
         'an error stays when the screen switches or the terminal is swapped',
         () async {
-          final terminal = Terminal()
-            ..resize(80, 10)
-            ..write('${'a' * 40}b\r\n');
-          final search = TerminalScrollbackSearchController(
-            terminal: terminal,
-            typingDebounce: Duration.zero,
-            refreshDelay: const Duration(milliseconds: 20),
-            regexBudget: const Duration(milliseconds: 150),
-          );
-          addTearDown(search.dispose);
-          search
-            ..setRegex(value: true)
-            ..setQuery(r'(a+)+$');
+          final (terminal, search) = _slowRegexSearch();
           await _until(() => search.status == TerminalSearchStatus.tooSlow);
           var updates = 0;
           search.addListener(() => updates++);
