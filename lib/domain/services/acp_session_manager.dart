@@ -285,6 +285,7 @@ class AcpSessionManager {
     Duration handoffRetryBaseDelay = const Duration(seconds: 1),
     Duration streamCoalesceInterval = defaultStreamCoalesceInterval,
     Duration savedChatDelay = const Duration(seconds: 3),
+    Duration catchUpStep = const Duration(seconds: 2),
     int maxDetachedTimelineBytes = defaultMaxDetachedTimelineBytes,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
@@ -309,6 +310,7 @@ class AcpSessionManager {
        _handoffRetryBaseDelay = handoffRetryBaseDelay,
        _streamCoalesceInterval = streamCoalesceInterval,
        _savedChatDelay = savedChatDelay,
+       _catchUpStep = catchUpStep,
        _maxDetachedTimelineBytes = maxDetachedTimelineBytes,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
@@ -349,6 +351,10 @@ class AcpSessionManager {
 
   /// How long a chat is idle before it is saved on the device.
   final Duration _savedChatDelay;
+
+  /// How long messages that a chat missed are held back at most before those
+  /// that are here are shown, so that a slow connection does not look stuck.
+  final Duration _catchUpStep;
   final int _maxDetachedTimelineBytes;
   final String Function() _idempotencyKeyFactory;
 
@@ -9167,9 +9173,44 @@ class _SessionController {
       };
 
   void _commitPublishedState() {
-    _publishedState = _restoringSession
+    var next = _restoringSession
         ? _state.copyWith(restoringSession: true)
         : _state;
+    if (_catchUp case final catchUp?) {
+      if (catchUp.elapsed < _manager._catchUpStep) {
+        next = next.copyWith(timeline: publishedState.timeline);
+      } else {
+        catchUp.reset();
+      }
+    }
+    _publishedState = next;
+  }
+
+  /// Runs while the bridge sends what this chat missed, from when messages
+  /// were last shown.
+  Stopwatch? _catchUp;
+
+  /// Completes once what the chat missed is shown.
+  Future<void>? _caughtUp;
+
+  /// Shows what the bridge sends on a new connection in one step.
+  ///
+  /// It sends every update the chat missed. Shown as they come, minutes of
+  /// messages run past the reader in a second.
+  Future<void> _showMissedAtOnce() async {
+    if (_historyReplayPublicationHeld || _timelineBuilder.isEmpty) return;
+    final catchUp = _catchUp = Stopwatch()..start();
+    try {
+      await attachment.waitForReplay();
+      await _drainHistoryReplayNotifications();
+    } on Object {
+      // What has come is shown. The next connection brings the rest.
+    }
+    if (!identical(_catchUp, catchUp)) return;
+    _catchUp = null;
+    if (!_disposed && !_historyReplayPublicationHeld) {
+      _manager._onControllerChanged(this);
+    }
   }
 
   /// Bridge key of the attachment currently backing this session.
@@ -13837,6 +13878,7 @@ class _SessionController {
         if (_sessionUpdatesApplied < targetAppliedCount) {
           if (!_historyReplayPublicationHeld &&
               !_disposed &&
+              _catchUp == null &&
               turnHadToolUpdate) {
             _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
             _managerNotificationPending = false;
@@ -14822,6 +14864,8 @@ class _SessionController {
       return Future<AcpPromptResult>.error(const AcpPromptQueueFullException());
     }
 
+    // A prompt shows at once, with what has come before it.
+    _catchUp = null;
     final localMessageId = _timelineBuilder.appendLocalUserPrompt(
       snapshot,
       queued: true,
@@ -17893,7 +17937,11 @@ class _SessionController {
       // A chat that has its conversation is sent what it missed. That comes
       // before the setup, which holds back the prompts among it until the
       // end. An agent initialized earlier is not waited for above.
-      if (!_needsInitialHistory) await attachment.waitForReplay();
+      if (!_needsInitialHistory) {
+        await attachment.waitForReplay();
+        // Shown now, and not after the setup, which can wait for the agent.
+        await _caughtUp;
+      }
       if (_savedChat != null) {
         // The bridge may have started anew or taken a prompt since it was
         // looked up.
@@ -18314,7 +18362,9 @@ class _SessionController {
     final reconnected = connected && !_queueTransportConnected;
     _queueTransportConnected = connected;
     if (!connected && _historyLoadDone != null) _loadLostConnection = true;
+    if (!connected) _catchUp = null;
     if (reconnected) {
+      _caughtUp = _showMissedAtOnce();
       // An agent that refused to load the history may do so by now. On the
       // first connection the setup is still to ask.
       if (_hadTransportConnect) _historyGapTried = false;

@@ -786,7 +786,7 @@ class _FakeConnector
   /// Stands in for a transport that builds a load's history on a worker.
   AcpHistoryLoadStarter? beginHistoryLoad;
 
-  final _FakeAcpServer Function(int hostId, String bridgeId)? serverFactory;
+  _FakeAcpServer Function(int hostId, String bridgeId)? serverFactory;
 
   /// When set, returned for every [resolveCapabilityBinding] call, mirroring
   /// production wiring where the bridge attachment gets one same-host
@@ -1094,10 +1094,12 @@ void registerDomainServicesAcpSessionManagerTests() {
       _FakeConnector custom, {
       AcpTelemetrySink telemetry = const NoopAcpTelemetrySink(),
       Duration abandonedLoadQuietLimit = const Duration(seconds: 15),
+      Duration catchUpStep = const Duration(seconds: 2),
     }) {
       final built = AcpSessionManager(
         connector: custom,
         abandonedLoadQuietLimit: abandonedLoadQuietLimit,
+        catchUpStep: catchUpStep,
         recentSessions: recentSessions,
         isProUnlocked: () => isPro,
         diagnostics: const NoopDiagnosticsLogger(),
@@ -9397,6 +9399,188 @@ void registerDomainServicesAcpSessionManagerTests() {
           await second;
         },
       );
+
+      group('what a chat missed', () {
+        const missed = 40;
+
+        /// Every number of messages the chat showed, without repeats.
+        List<int> shownCounts(AcpSessionManager manager, AcpSessionKey key) {
+          final counts = <int>[];
+          void note(AcpSessionManagerState state) {
+            final count = state.byKeyValue(key.value)?.timeline.entries.length;
+            if (count != null && counts.lastOrNull != count) counts.add(count);
+          }
+
+          note(manager.state);
+          final sub = manager.states.listen(note);
+          addTearDown(sub.cancel);
+          return counts;
+        }
+
+        /// The bridge sends what was missed, in several reads.
+        Future<void> replay(_FakeAcpServer server, AcpSessionKey key) async {
+          for (var index = 0; index < missed; index++) {
+            server.pushUpdate(key.acpSessionId, {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'missed-$index',
+              'title': 'Missed $index',
+              'status': 'completed',
+            });
+            if (index.isEven) await Future<void>.delayed(Duration.zero);
+          }
+        }
+
+        void transport(
+          _FakeConnector connector,
+          AcpSessionKey key,
+          MonkeyMuxAcpTransportStatus status,
+        ) => connector
+            .statesFor(key.bridgeId)
+            .add(
+              MonkeyMuxAcpTransportState(
+                status: status,
+                bridgeId: key.bridgeId,
+                lastDeliveredSequence: 0,
+              ),
+            );
+
+        Future<(AcpSessionManager, _FakeConnector, AcpSessionKey)> start({
+          Duration catchUpStep = const Duration(seconds: 2),
+        }) async {
+          final connector = _FakeConnector();
+          final manager = buildManagerWith(connector, catchUpStep: catchUpStep);
+          final started = await manager.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          connector.servers[key.bridgeId]!.pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'before',
+            'title': 'Before',
+            'status': 'completed',
+          });
+          await _waitUntil(
+            () =>
+                manager.state.byKeyValue(key.value)!.timeline.entries.length ==
+                1,
+          );
+          return (manager, connector, key);
+        }
+
+        test('while its connection was down shows in one step', () async {
+          final (manager, connector, key) = await start();
+          final counts = shownCounts(manager, key);
+          final server = connector.servers[key.bridgeId]!;
+          connector.waitForReplay = (server) => replay(server, key);
+          transport(connector, key, MonkeyMuxAcpTransportStatus.reconnecting);
+          transport(connector, key, MonkeyMuxAcpTransportStatus.connected);
+          await _waitUntil(() => counts.last == missed + 1);
+          expect(counts, [1, missed + 1]);
+
+          // From then on it shows what comes as it comes.
+          server.pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'after',
+            'title': 'After',
+          });
+          await _waitUntil(() => counts.last == missed + 2);
+          expect(counts, [1, missed + 1, missed + 2]);
+        });
+
+        test('while it was not open shows before the agent answers', () async {
+          final (manager, connector, key) = await start();
+          await manager.detachSession(key);
+          final counts = shownCounts(manager, key);
+          final setup = Completer<void>();
+          addTearDown(() => setup.isCompleted ? null : setup.complete());
+          connector
+            ..serverFactory = ((_, _) =>
+                _FakeAcpServer()..resumeGate = setup.future)
+            ..waitForReplay = (server) async {
+              transport(connector, key, MonkeyMuxAcpTransportStatus.connected);
+              await replay(server, key);
+            };
+          final reconnect = manager.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          );
+          await _waitUntil(() => counts.last == missed + 1);
+          expect(counts, [1, missed + 1]);
+          expect(setup.isCompleted, isFalse);
+          setup.complete();
+          expect(await reconnect, isA<AcpSessionLaunchStarted>());
+          expect(counts, [1, missed + 1]);
+        });
+
+        test('shows in steps when it takes long', () async {
+          final (manager, connector, key) = await start(
+            catchUpStep: Duration.zero,
+          );
+          final counts = shownCounts(manager, key);
+          connector.waitForReplay = (server) => replay(server, key);
+          transport(connector, key, MonkeyMuxAcpTransportStatus.reconnecting);
+          transport(connector, key, MonkeyMuxAcpTransportStatus.connected);
+          await _waitUntil(() => counts.last == missed + 1);
+          expect(counts.length, greaterThan(2));
+        });
+
+        test('does not hold back a prompt sent meanwhile', () async {
+          final (manager, connector, key) = await start();
+          connector.servers[key.bridgeId]!.holdPrompts = true;
+          final end = Completer<void>();
+          connector.waitForReplay = (server) async {
+            await replay(server, key);
+            await end.future;
+          };
+          transport(connector, key, MonkeyMuxAcpTransportStatus.reconnecting);
+          transport(connector, key, MonkeyMuxAcpTransportStatus.connected);
+          await _pump();
+          expect(
+            manager.state.byKeyValue(key.value)!.timeline.entries,
+            hasLength(1),
+          );
+          unawaited(
+            manager
+                .prompt(key, const [AcpTextContent('Now')])
+                .then((_) {}, onError: (_) {}),
+          );
+          await _pump();
+          final timeline = manager.state.byKeyValue(key.value)!.timeline;
+          expect(
+            timeline.entries.length + timeline.queuedPrompts.length,
+            greaterThan(1),
+          );
+          expect(
+            [...timeline.entries, ...timeline.queuedPrompts]
+                .whereType<AcpMessageEntry>()
+                .map((entry) => (entry.content.single as AcpTextContent).text),
+            contains('Now'),
+          );
+          end.complete();
+        });
+
+        test('shows when the connection drops again', () async {
+          final (manager, connector, key) = await start();
+          final counts = shownCounts(manager, key);
+          final never = Completer<void>();
+          connector.waitForReplay = (server) async {
+            await replay(server, key);
+            await never.future;
+          };
+          transport(connector, key, MonkeyMuxAcpTransportStatus.reconnecting);
+          transport(connector, key, MonkeyMuxAcpTransportStatus.connected);
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          expect(counts, [1]);
+          transport(connector, key, MonkeyMuxAcpTransportStatus.reconnecting);
+          await _waitUntil(() => counts.last == missed + 1);
+          expect(counts, [1, missed + 1]);
+        });
+      });
 
       test('automatic SSH recovery dispatches a prompt accepted while reconnecting', () async {
         final key = await startCopilot();
