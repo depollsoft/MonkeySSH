@@ -1235,10 +1235,6 @@ func TestHandoffTurnTimeoutSeconds(t *testing.T) {
 	})
 
 	t.Run("timeout_seconds is not stretched by an active parent history load", func(t *testing.T) {
-		origLoadWait := acpHostLoadWait
-		acpHostLoadWait = 5 * time.Second
-		t.Cleanup(func() { acpHostLoadWait = origLoadWait })
-
 		child := newHandoffTestAgent(t, "Should not run.")
 		rig := newHandoffTestRig(t, handoffTestConfig, child)
 		// Simulate an active history load on the parent bridge.
