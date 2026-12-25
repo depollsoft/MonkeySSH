@@ -22,10 +22,13 @@ import 'package:monkeyssh/presentation/controllers/acp_composer_draft_persistenc
 import '../../support/fake_acp_session_manager.dart';
 import '../../support/memory_settings_service.dart';
 
-AcpSessionKey _key({String acpSessionId = 'session'}) => AcpSessionKey.of(
+AcpSessionKey _key({
+  String bridgeId = 'bridge',
+  String acpSessionId = 'session',
+}) => AcpSessionKey.of(
   hostId: 1,
   providerId: 'copilot',
-  bridgeId: 'bridge',
+  bridgeId: bridgeId,
   acpSessionId: acpSessionId,
 );
 
@@ -298,12 +301,8 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
       ) async {
         final settings = MemorySettingsService();
         final store = _store(settings);
-        AcpSessionKey setupKey(String bridgeId) => AcpSessionKey.of(
-          hostId: 1,
-          providerId: 'copilot',
-          bridgeId: bridgeId,
-          acpSessionId: '',
-        );
+        AcpSessionKey setupKey(String bridgeId) =>
+            _key(bridgeId: bridgeId, acpSessionId: '');
         final first = _Harness(settings, store: store, key: setupKey('b1'))
           ..start();
         addTearDown(first.dispose);
@@ -318,12 +317,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         await tester.pump();
         expect(second.controller.text, isEmpty);
 
-        final named = AcpSessionKey.of(
-          hostId: 1,
-          providerId: 'copilot',
-          bridgeId: 'b1',
-          acpSessionId: 'session-1',
-        );
+        final named = _key(bridgeId: 'b1', acpSessionId: 'session-1');
         first.controller.rebindSession(named, session: null);
         await tester.pump(kAcpComposerDraftSaveDelay);
         expect(
@@ -338,18 +332,8 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
     });
 
     group('a draft moved to the named session while no chat showed it', () {
-      final setup = AcpSessionKey.of(
-        hostId: 1,
-        providerId: 'copilot',
-        bridgeId: 'b1',
-        acpSessionId: '',
-      );
-      final named = AcpSessionKey.of(
-        hostId: 1,
-        providerId: 'copilot',
-        bridgeId: 'b1',
-        acpSessionId: 'session-1',
-      );
+      final setup = _key(bridgeId: 'b1', acpSessionId: '');
+      final named = _key(bridgeId: 'b1', acpSessionId: 'session-1');
       final setupId = AcpComposerDraftIdentity.of(setup);
       final namedId = AcpComposerDraftIdentity.of(named);
 
@@ -474,12 +458,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         expect(provisional.controller.restoredDraftNotice, isNotNull);
         provisional.dispose();
 
-        final recreatedBridge = AcpSessionKey.of(
-          hostId: 1,
-          providerId: 'copilot',
-          bridgeId: 'new-bridge',
-          acpSessionId: 'session',
-        );
+        final recreatedBridge = _key(bridgeId: 'new-bridge');
         final rekeyed = _Harness(settings, store: store, key: recreatedBridge)
           ..start();
         expect(rekeyed.controller.text, 'kept');
@@ -630,12 +609,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         final rekeyed = _Harness(
           settings,
           store: store,
-          key: AcpSessionKey.of(
-            hostId: 1,
-            providerId: 'copilot',
-            bridgeId: 'new-bridge',
-            acpSessionId: 'session',
-          ),
+          key: _key(bridgeId: 'new-bridge'),
         )..start();
         addTearDown(rekeyed.dispose);
         provisional.controller.setText('typed in A');

@@ -9,7 +9,6 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
-import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation_questions.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
@@ -37,6 +36,7 @@ import 'package:monkeyssh/presentation/widgets/acp_elicitation_form_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../support/acp_elicitation_forms.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
@@ -136,31 +136,6 @@ Widget _wrapChat(
     ),
   );
 }
-
-AcpFormElicitation _parseForm(
-  Map<String, Object?> properties, {
-  String message = 'Please answer the questions.',
-  List<String> required = const [],
-}) => AcpElicitationRequest.parse(
-  {
-    'sessionId': 's1',
-    'mode': 'form',
-    'message': message,
-    'requestedSchema': {
-      'type': 'object',
-      'properties': properties,
-      'required': required,
-    },
-  },
-  formSupported: true,
-  urlSupported: false,
-) as AcpFormElicitation;
-
-Map<String, Object?> _oneOf(List<String> values) => {
-  'oneOf': [
-    for (final value in values) {'const': value, 'title': value},
-  ],
-};
 
 void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
@@ -684,17 +659,17 @@ void main() {
     'Item 3b: Elicitation companion folding & numeric q1..q10 ordering',
     () {
       test('generic optional <id>__other and <id>_other fold into otherOrNote and submit cleanly', () {
-        final form = _parseForm({
+        final form = formElicitation({
           'framework': {
             'type': 'string',
             'title': 'Which UI framework?',
-            ..._oneOf(['Flutter', 'React']),
+            ...oneOf(['Flutter', 'React']),
           },
           'framework__other': {'type': 'string', 'title': 'Other framework'},
           'database': {
             'type': 'string',
             'title': 'Which database?',
-            ..._oneOf(['Postgres', 'SQLite']),
+            ...oneOf(['Postgres', 'SQLite']),
           },
           'database_other': {'type': 'string', 'title': 'Other database'},
         });
@@ -723,11 +698,11 @@ void main() {
       testWidgets(
         'OpenCode qN_custom folds as Other in form sheet and submits companion key',
         (tester) async {
-          final form = _parseForm({
+          final form = formElicitation({
             'q1': {
               'type': 'string',
               'title': 'Preferred package manager?',
-              ..._oneOf(['pnpm', 'npm']),
+              ...oneOf(['pnpm', 'npm']),
             },
             'q1_custom': {
               'type': 'string',
@@ -783,13 +758,13 @@ void main() {
           'q10': {
             'type': 'string',
             'title': 'Question 10',
-            ..._oneOf(['A', 'B']),
+            ...oneOf(['A', 'B']),
           },
           'q10_other': {'type': 'string', 'title': 'Other'},
           'q2': {
             'type': 'string',
             'title': 'Question 2',
-            ..._oneOf(['C', 'D']),
+            ...oneOf(['C', 'D']),
           },
           'q2_other': {'type': 'string', 'title': 'Other'},
           'q1': {
@@ -804,7 +779,7 @@ void main() {
           },
           'q1_other': {'type': 'string', 'title': 'Other'},
         };
-        final draft = AcpElicitationDraft(_parseForm(properties));
+        final draft = AcpElicitationDraft(formElicitation(properties));
         addTearDown(draft.release);
 
         expect(

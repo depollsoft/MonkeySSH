@@ -23,6 +23,7 @@ import 'package:monkeyssh/presentation/models/acp_transcript_search.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../support/fake_acp_session_manager.dart';
+import '../../support/fake_inline_process.dart';
 import '../../support/memory_settings_service.dart';
 
 final class _RekeyableFakeManager extends FakeAcpSessionManager {
@@ -47,51 +48,6 @@ final class _TranscriptManager extends FakeAcpSessionManager {
     return super.prompt(key, content, onQueued: onQueued);
   }
 }
-
-final class _FakeInlineProcess implements AcpInlineTerminalProcess {
-  final outputController = StreamController<List<int>>.broadcast();
-  final exit = Completer<int?>();
-  final written = <List<int>>[];
-  final resizes = <(int, int)>[];
-  bool stopped = false;
-  bool closed = false;
-
-  @override
-  Stream<List<int>> get output => outputController.stream;
-
-  @override
-  Future<int?> get exitStatus => exit.future;
-
-  @override
-  void write(List<int> bytes) => written.add(bytes);
-
-  @override
-  void resize(int columns, int rows) => resizes.add((columns, rows));
-
-  @override
-  void stop() {
-    stopped = true;
-    close();
-  }
-
-  @override
-  void close() {
-    closed = true;
-    if (!exit.isCompleted) exit.complete(null);
-  }
-
-  void emit(String text) => outputController.add(utf8.encode(text));
-
-  String get writtenText =>
-      utf8.decode(written.expand((chunk) => chunk).toList());
-}
-
-AcpSessionKey _sessionKey({String sessionId = 'session-1'}) => AcpSessionKey.of(
-  hostId: 1,
-  providerId: 'builtin:copilot-cli',
-  bridgeId: 'bridge-1',
-  acpSessionId: sessionId,
-);
 
 ProviderContainer _terminalContainer(FakeAcpSessionManager manager) {
   final store = AcpInlineTranscriptStore(
@@ -225,7 +181,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
     test(
       'session streams output, forwards typed input, tracks exit, and restarts',
       () async {
-        final processes = <_FakeInlineProcess>[];
+        final processes = <FakeInlineProcess>[];
         final session = AcpInlineTerminalSession(
           id: 'inline-term-1',
           command: 'python3',
@@ -233,7 +189,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           fallbackStartDelay: Duration.zero,
           start:
               ({required command, required columns, required rows, cwd}) async {
-                final proc = _FakeInlineProcess();
+                final proc = FakeInlineProcess();
                 processes.add(proc);
                 return proc;
               },
@@ -305,8 +261,8 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       late AcpInlineTranscriptStore store;
       late _TranscriptManager manager;
       late AcpInlineTerminalRegistry registry;
-      late List<_FakeInlineProcess> processes;
-      final key = _sessionKey();
+      late List<FakeInlineProcess> processes;
+      final key = fakeAcpKey();
       final base = <AcpTimelineEntry>[
         AcpUserPromptEntry(id: 'local', parts: const [AcpTextPart('check')]),
         const AcpAssistantMessageEntry(id: 'msg-1', markdown: 'first reply'),
@@ -346,7 +302,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           sendToAgent: share,
           start:
               ({required command, required columns, required rows, cwd}) async {
-                final process = _FakeInlineProcess();
+                final process = FakeInlineProcess();
                 processes.add(process);
                 return process;
               },
@@ -438,7 +394,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
             'msg-4',
             'waiting',
           ]);
-          expect(await store.read(_sessionKey(sessionId: 'other')), isEmpty);
+          expect(await store.read(fakeAcpKey(acpSessionId: 'other')), isEmpty);
           await store.forgetHost(key.hostId);
           expect(
             await settings.getKeysWithPrefix(
@@ -537,8 +493,8 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       test(
         'interrupted commands reopen inert with their last checkpoint',
         () async {
-          await launch(share: true, session: _sessionKey(sessionId: ''));
-          registry.rekey(_sessionKey(sessionId: ''), key);
+          await launch(share: true, session: fakeAcpKey(acpSessionId: ''));
+          registry.rekey(fakeAcpKey(acpSessionId: ''), key);
           processes.single.emit('partial');
           await pumpEventQueue();
           registry
@@ -577,7 +533,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       test(
         'output stays with the original chat when a different session opens',
         () async {
-          final other = _sessionKey(sessionId: 'other');
+          final other = fakeAcpKey(acpSessionId: 'other');
           await launch(share: true);
           registry.rekey(key, other);
           await finish('belongs to the first chat');
@@ -694,7 +650,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           final stopped = await launch(share: true);
           stopped.stop();
           expect(stopped.delivery, AcpTranscriptDelivery.none);
-          final setup = _sessionKey(sessionId: '');
+          final setup = fakeAcpKey(acpSessionId: '');
           await launch(share: true, session: setup);
           registry.rekey(setup, key);
           await finish('done');
@@ -709,17 +665,17 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
         fallbackStartDelay: Duration.zero,
       );
       addTearDown(registry.dispose);
-      final setupKey = _sessionKey(sessionId: '');
-      final namedKey = _sessionKey(sessionId: 'named-1');
+      final setupKey = fakeAcpKey(acpSessionId: '');
+      final namedKey = fakeAcpKey(acpSessionId: 'named-1');
 
-      final processes = <_FakeInlineProcess>[];
+      final processes = <FakeInlineProcess>[];
       Future<AcpInlineTerminalProcess> starter({
         required String command,
         required int columns,
         required int rows,
         String? cwd,
       }) async {
-        final proc = _FakeInlineProcess();
+        final proc = FakeInlineProcess();
         processes.add(proc);
         return proc;
       }
@@ -754,16 +710,8 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
 
     test('acpInlineTerminalsProvider disposes entries when a session is removed '
         'and keeps them while detached', () async {
-      final key = _sessionKey();
-      final now = DateTime(2026);
-      final ready = AcpSessionState(
-        key: key,
-        providerLabel: 'Copilot',
-        cwd: '/repo',
-        status: AcpConnectionStatus.ready,
-        createdAt: now,
-        lastActivityAt: now,
-      );
+      final key = fakeAcpKey();
+      final ready = fakeAcpSession(key: key);
       final manager = FakeAcpSessionManager(sessions: [ready]);
       final container = _terminalContainer(manager);
       addTearDown(() {
@@ -772,7 +720,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       });
 
       final registry = container.read(acpInlineTerminalsProvider);
-      final proc = _FakeInlineProcess();
+      final proc = FakeInlineProcess();
       final terminalSession = registry.launch(
         sessionKey: key,
         command: 'watch',
@@ -807,16 +755,11 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
 
     test('acpInlineTerminalsProvider preserves terminals when new-key state '
         'arrives before sessionRekeys', () async {
-      final setupKey = _sessionKey(sessionId: '');
-      final namedKey = _sessionKey(sessionId: 'named-42');
-      final now = DateTime(2026);
-      final provisional = AcpSessionState(
+      final setupKey = fakeAcpKey(acpSessionId: '');
+      final namedKey = fakeAcpKey(acpSessionId: 'named-42');
+      final provisional = fakeAcpSession(
         key: setupKey,
-        providerLabel: 'Copilot',
-        cwd: '/repo',
         status: AcpConnectionStatus.initializing,
-        createdAt: now,
-        lastActivityAt: now,
       );
       final rekeys = StreamController<AcpSessionRekey>.broadcast();
       final manager = _RekeyableFakeManager(
@@ -831,7 +774,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       });
 
       final registry = container.read(acpInlineTerminalsProvider);
-      final proc = _FakeInlineProcess();
+      final proc = FakeInlineProcess();
       final terminalSession = registry.launch(
         sessionKey: setupKey,
         command: 'git status',
@@ -848,18 +791,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       // Simulate open() publishing the named-key state BEFORE finishOpen()
       // emits sessionRekeys in the same microtask turn.
       manager.emit(
-        AcpSessionManagerState(
-          sessions: [
-            AcpSessionState(
-              key: namedKey,
-              providerLabel: 'Copilot',
-              cwd: '/repo',
-              status: AcpConnectionStatus.ready,
-              createdAt: now,
-              lastActivityAt: now,
-            ),
-          ],
-        ),
+        AcpSessionManagerState(sessions: [fakeAcpSession(key: namedKey)]),
       );
       rekeys.add((from: setupKey, to: namedKey));
       await Future<void>.delayed(Duration.zero);
@@ -892,7 +824,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           required int columns,
           required int rows,
           String? cwd,
-        }) async => _FakeInlineProcess();
+        }) async => FakeInlineProcess();
 
         final leading = AcpInlineTerminalSession(
           id: 't0',

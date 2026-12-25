@@ -14,8 +14,32 @@ import 'package:monkeyssh/presentation/models/acp_subagent_presentation.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
+/// Two models whose names the subagent rows show.
+const _claudeModels = AcpModelState(
+  currentModelId: 'claude-opus-4-6',
+  availableModels: [
+    AcpModelInfo(id: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+    AcpModelInfo(id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5'),
+  ],
+);
+
+const _claudeModelOption = AcpSelectConfigOption(
+  id: 'model',
+  name: 'Model',
+  category: 'model',
+  currentValue: 'claude-opus-4-6',
+  options: [
+    AcpConfigValue(value: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+    AcpConfigValue(value: 'claude-haiku-4-5', name: 'Claude Haiku 4.5'),
+  ],
+);
+
 AcpSessionState _session(
   AcpTimeline timeline, {
+  String providerId = 'claude',
+  String providerLabel = 'Claude',
+  AcpModelState? modelState,
+  List<AcpSessionConfigOption> configOptions = const [],
   Map<String, AcpChildActivity> children = const {},
   Map<String, AcpLiveTool> tools = const {},
   List<AcpPendingPermission> pendingPermissions = const [],
@@ -25,16 +49,18 @@ AcpSessionState _session(
   return AcpSessionState(
     key: AcpSessionKey.of(
       hostId: 1,
-      providerId: 'claude',
+      providerId: providerId,
       bridgeId: 'bridge',
       acpSessionId: 'root',
     ),
-    providerLabel: 'Claude',
+    providerLabel: providerLabel,
     cwd: '/repo',
     status: AcpConnectionStatus.ready,
     createdAt: now,
     lastActivityAt: now,
     timeline: timeline,
+    modelState: modelState,
+    configOptions: configOptions,
     childStates: children,
     liveTools: tools,
     pendingPermissions: pendingPermissions,
@@ -77,6 +103,56 @@ p.AcpStatusEntry _header(AcpSessionState state, String child) {
   return group.owner! as p.AcpStatusEntry;
 }
 
+extension on AcpTimelineBuilder {
+  /// Announces subagent [id], from within subagent [inside] if given.
+  void child(String id, {String? title, String? description, String? inside}) =>
+      apply(
+        AcpActivityUpdate({
+          'sessionUpdate': 'subagent_update',
+          'sessionId': id,
+          'title': ?title,
+          'description': ?description,
+        }),
+        childSessionId: inside,
+      );
+
+  /// A message between two agents, as the chat of [inside] shows it.
+  void message(
+    String id, {
+    required String from,
+    required String to,
+    required String text,
+    String? inside,
+  }) => apply(
+    AcpActivityUpdate({
+      'sessionUpdate': 'session_message',
+      'messageId': id,
+      'senderSessionId': from,
+      'recipientSessionId': to,
+      'content': [
+        {'type': 'text', 'text': text},
+      ],
+    }),
+    childSessionId: inside,
+  );
+
+  /// Reply text streamed by subagent [inside].
+  void chunk(String text, {required String inside}) => apply(
+    AcpSessionUpdate.fromJson({
+      'sessionUpdate': 'agent_message_chunk',
+      'content': {'type': 'text', 'text': text},
+    }),
+    childSessionId: inside,
+  );
+}
+
+String _promptText(p.AcpTimelineEntry entry) =>
+    ((entry as p.AcpUserPromptEntry).parts.single as p.AcpTextPart).text;
+
+List<String> _prompts(p.AcpSubagentTranscriptEntry agent) => [
+  for (final entry in agent.entries.whereType<p.AcpUserPromptEntry>())
+    _promptText(entry),
+];
 void registerAcpSubagentPresentationTests() {
   group('acp subagent presentation', () {
     test('labels lead with the title, else the description', () {
@@ -148,14 +224,7 @@ void registerAcpSubagentPresentationTests() {
     test('activity rows show the description next to Subagent and offer Stop '
         'only when advertised', () {
       final builder = AcpTimelineBuilder()
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'both',
-            'title': 'probe subagent',
-            'description': 'general-purpose',
-          }),
-        )
+        ..child('both', title: 'probe subagent', description: 'general-purpose')
         ..apply(
           const AcpToolCallUpdate(
             toolCallId: 'sleep',
@@ -227,20 +296,8 @@ void registerAcpSubagentPresentationTests() {
 
     test('session content becomes links named by the parent, never by id', () {
       final builder = AcpTimelineBuilder()
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'both',
-            'title': 'probe subagent',
-            'description': 'general-purpose',
-          }),
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'bare',
-          }),
-        )
+        ..child('both', title: 'probe subagent', description: 'general-purpose')
+        ..child('bare')
         ..apply(
           AcpToolCallUpdate.fromJson({
             'sessionUpdate': 'tool_call',
@@ -351,21 +408,8 @@ void registerAcpSubagentPresentationTests() {
 
     test('finds a child announcement, including a nested one', () {
       final builder = AcpTimelineBuilder()
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'outer',
-            'title': 'Coordinator',
-          }),
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'inner',
-            'title': 'Worker',
-          }),
-          childSessionId: 'outer',
-        );
+        ..child('outer', title: 'Coordinator')
+        ..child('inner', title: 'Worker', inside: 'outer');
       final entries = mapAcpSessionTimeline(_session(builder.snapshot()));
       final outer = acpSubagentEntryTarget(entries, 'outer')!;
       final inner = acpSubagentEntryTarget(entries, 'inner')!;
@@ -381,14 +425,7 @@ void registerAcpSubagentPresentationTests() {
         'and session links', () {
       final builder =
           AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntries: 3))
-            ..apply(
-              AcpActivityUpdate({
-                'sessionUpdate': 'subagent_update',
-                'sessionId': 'trimmed',
-                'title': 'Audit auth',
-                'description': 'Explore',
-              }),
-            )
+            ..child('trimmed', title: 'Audit auth', description: 'Explore')
             ..apply(
               AcpSessionUpdate.fromJson({
                 'sessionUpdate': 'agent_message_chunk',
@@ -397,16 +434,11 @@ void registerAcpSubagentPresentationTests() {
               }),
               childSessionId: 'trimmed',
             )
-            ..apply(
-              AcpActivityUpdate({
-                'sessionUpdate': 'session_message',
-                'messageId': 'handoff',
-                'senderSessionId': 'root',
-                'recipientSessionId': 'trimmed',
-                'content': [
-                  {'type': 'text', 'text': 'Check auth'},
-                ],
-              }),
+            ..message(
+              'handoff',
+              from: 'root',
+              to: 'trimmed',
+              text: 'Check auth',
             )
             ..apply(
               AcpToolCallUpdate.fromJson({
@@ -479,13 +511,7 @@ void registerAcpSubagentPresentationTests() {
         'terminals, and child subagents under their owning agent', () {
       final now = DateTime(2026, 12, 5, 7, 34);
       final builder = AcpTimelineBuilder()
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'claude',
-            'title': 'Claude Code',
-          }),
-        )
+        ..child('claude', title: 'Claude Code')
         ..apply(
           AcpToolCallUpdate.fromJson({
             'sessionUpdate': 'tool_call',
@@ -514,21 +540,8 @@ void registerAcpSubagentPresentationTests() {
           }),
           childSessionId: 'claude',
         )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'verifier',
-            'title': 'Verifier',
-          }),
-          childSessionId: 'claude',
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'codex',
-            'title': 'Codex',
-          }),
-        )
+        ..child('verifier', title: 'Verifier', inside: 'claude')
+        ..child('codex', title: 'Codex')
         ..apply(
           AcpToolCallUpdate.fromJson({
             'sessionUpdate': 'tool_call',
@@ -708,13 +721,10 @@ void registerAcpSubagentPresentationTests() {
       }
 
       for (final (id, parent) in [('coord', null), ('worker', 'coord')]) {
-        builder.apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': id,
-            'title': id == 'coord' ? 'Coordinator' : 'Worker',
-          }),
-          childSessionId: parent,
+        builder.child(
+          id,
+          title: id == 'coord' ? 'Coordinator' : 'Worker',
+          inside: parent,
         );
       }
       const toCoord = {
@@ -776,25 +786,13 @@ void registerAcpSubagentPresentationTests() {
     test('incoming child session_message renders as the first prompt while '
         'keeping outgoing messages and grandchild replies as status entries', () {
       final builder = AcpTimelineBuilder()
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'coord',
-            'title': 'Coordinator',
-            'description': 'general-purpose',
-          }),
-        )
+        ..child('coord', title: 'Coordinator', description: 'general-purpose')
         // Parent-side outgoing view stays a status entry in root chat.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'launch-coord',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'coord',
-            'content': [
-              {'type': 'text', 'text': 'Audit the router'},
-            ],
-          }),
+        ..message(
+          'launch-coord',
+          from: 'root',
+          to: 'coord',
+          text: 'Audit the router',
         )
         // Child-side incoming view (unlinked first, like Codex) becomes prompt.
         ..apply(
@@ -813,73 +811,40 @@ void registerAcpSubagentPresentationTests() {
           }),
           childSessionId: 'coord',
         )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'content': {'type': 'text', 'text': 'Delegating to Worker'},
-          }),
-          childSessionId: 'coord',
-        )
+        ..chunk('Delegating to Worker', inside: 'coord')
         // Nested grandchild launched by Coordinator.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'worker',
-            'title': 'Worker',
-          }),
-          childSessionId: 'coord',
-        )
+        ..child('worker', title: 'Worker', inside: 'coord')
         // Outgoing message from Coordinator to Worker stays status on coord.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'launch-worker',
-            'senderSessionId': 'coord',
-            'recipientSessionId': 'worker',
-            'content': [
-              {'type': 'text', 'text': 'Check auth redirect'},
-            ],
-          }),
-          childSessionId: 'coord',
+        ..message(
+          'launch-worker',
+          from: 'coord',
+          to: 'worker',
+          text: 'Check auth redirect',
+          inside: 'coord',
         )
         // Incoming message on Worker becomes Worker's first prompt.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'launch-worker',
-            'senderSessionId': 'coord',
-            'recipientSessionId': 'worker',
-            'content': [
-              {'type': 'text', 'text': 'Check auth redirect'},
-            ],
-          }),
-          childSessionId: 'worker',
+        ..message(
+          'launch-worker',
+          from: 'coord',
+          to: 'worker',
+          text: 'Check auth redirect',
+          inside: 'worker',
         )
         // Outgoing handback from Worker to Coordinator stays status on worker.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'reply-worker',
-            'senderSessionId': 'worker',
-            'recipientSessionId': 'coord',
-            'content': [
-              {'type': 'text', 'text': 'Redirect looks safe'},
-            ],
-          }),
-          childSessionId: 'worker',
+        ..message(
+          'reply-worker',
+          from: 'worker',
+          to: 'coord',
+          text: 'Redirect looks safe',
+          inside: 'worker',
         )
         // Grandchild reply arriving on Coordinator stays status (not a prompt).
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'reply-worker',
-            'senderSessionId': 'worker',
-            'recipientSessionId': 'coord',
-            'content': [
-              {'type': 'text', 'text': 'Redirect looks safe'},
-            ],
-          }),
-          childSessionId: 'coord',
+        ..message(
+          'reply-worker',
+          from: 'worker',
+          to: 'coord',
+          text: 'Redirect looks safe',
+          inside: 'coord',
         );
 
       final mapped = mapAcpSessionTimeline(_session(builder.snapshot()));
@@ -906,13 +871,7 @@ void registerAcpSubagentPresentationTests() {
       final worker = coord.entries
           .whereType<p.AcpSubagentTranscriptEntry>()
           .single;
-      expect(worker.entries.first, isA<p.AcpUserPromptEntry>());
-      expect(
-        ((worker.entries.first as p.AcpUserPromptEntry).parts.single
-                as p.AcpTextPart)
-            .text,
-        'Check auth redirect',
-      );
+      expect(_promptText(worker.entries.first), 'Check auth redirect');
       expect(
         worker.entries.whereType<p.AcpStatusEntry>().single.message,
         'Worker → Coordinator',
@@ -922,47 +881,28 @@ void registerAcpSubagentPresentationTests() {
     test('falls back to parent outgoing session_message until incoming arrives '
         'without duplicating', () {
       final builder = AcpTimelineBuilder()
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'scout',
-            'title': 'Scout',
-          }),
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'out-1',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'scout',
-            'content': [
-              {'type': 'text', 'text': 'Inspect reconnect logic'},
-            ],
-          }),
+        ..child('scout', title: 'Scout')
+        ..message(
+          'out-1',
+          from: 'root',
+          to: 'scout',
+          text: 'Inspect reconnect logic',
         );
 
       final beforeIncoming = mapAcpSessionTimeline(_session(builder.snapshot()))
           .whereType<p.AcpSubagentTranscriptEntry>()
           .single;
-      expect(beforeIncoming.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
-        ((beforeIncoming.entries.first as p.AcpUserPromptEntry).parts.single
-                as p.AcpTextPart)
-            .text,
+        _promptText(beforeIncoming.entries.first),
         'Inspect reconnect logic',
       );
 
-      builder.apply(
-        AcpActivityUpdate({
-          'sessionUpdate': 'session_message',
-          'messageId': 'in-1',
-          'senderSessionId': 'root',
-          'recipientSessionId': 'scout',
-          'content': [
-            {'type': 'text', 'text': 'Inspect reconnect logic'},
-          ],
-        }),
-        childSessionId: 'scout',
+      builder.message(
+        'in-1',
+        from: 'root',
+        to: 'scout',
+        text: 'Inspect reconnect logic',
+        inside: 'scout',
       );
       final afterIncoming = mapAcpSessionTimeline(_session(builder.snapshot()))
           .whereType<p.AcpSubagentTranscriptEntry>()
@@ -977,45 +917,23 @@ void registerAcpSubagentPresentationTests() {
         'incoming follow-up arrives before the child replies, without hoisting '
         'later parent outgoing messages', () {
       final builder = AcpTimelineBuilder()
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'scout',
-            'title': 'Scout',
-          }),
+        ..child('scout', title: 'Scout')
+        ..message(
+          'out-initial',
+          from: 'root',
+          to: 'scout',
+          text: 'Audit the router',
         )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'out-initial',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'scout',
-            'content': [
-              {'type': 'text', 'text': 'Audit the router'},
-            ],
-          }),
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'in-followup',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'scout',
-            'content': [
-              {'type': 'text', 'text': 'Also check deep links'},
-            ],
-          }),
-          childSessionId: 'scout',
+        ..message(
+          'in-followup',
+          from: 'root',
+          to: 'scout',
+          text: 'Also check deep links',
+          inside: 'scout',
         )
         // A child that already received its own initial prompt must not hoist
         // a later parent-outgoing follow-up ahead of it.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'child-prompt-first',
-            'title': 'Direct Scout',
-          }),
-        )
+        ..child('child-prompt-first', title: 'Direct Scout')
         ..apply(
           AcpSessionUpdate.fromJson({
             'sessionUpdate': 'user_message_chunk',
@@ -1023,43 +941,21 @@ void registerAcpSubagentPresentationTests() {
           }),
           childSessionId: 'child-prompt-first',
         )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'late-followup-only',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'child-prompt-first',
-            'content': [
-              {'type': 'text', 'text': 'Later steering note'},
-            ],
-          }),
+        ..message(
+          'late-followup-only',
+          from: 'root',
+          to: 'child-prompt-first',
+          text: 'Later steering note',
         )
         // A child with no initial prompt that already started replying must
         // not hoist a later parent-outgoing follow-up above its reply.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'replied-first',
-            'title': 'Quiet Worker',
-          }),
-        )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'content': {'type': 'text', 'text': 'Already working'},
-          }),
-          childSessionId: 'replied-first',
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'late-steer-after-reply',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'replied-first',
-            'content': [
-              {'type': 'text', 'text': 'Also check timeouts'},
-            ],
-          }),
+        ..child('replied-first', title: 'Quiet Worker')
+        ..chunk('Already working', inside: 'replied-first')
+        ..message(
+          'late-steer-after-reply',
+          from: 'root',
+          to: 'replied-first',
+          text: 'Also check timeouts',
         );
 
       final mapped = mapAcpSessionTimeline(_session(builder.snapshot()));
@@ -1068,17 +964,11 @@ void registerAcpSubagentPresentationTests() {
           agent.sessionId: agent,
       };
 
-      final scoutPrompts = byId['scout']!.entries
-          .whereType<p.AcpUserPromptEntry>()
-          .map((e) => (e.parts.single as p.AcpTextPart).text)
-          .toList();
-      expect(scoutPrompts, ['Audit the router', 'Also check deep links']);
-
-      final directScoutPrompts = byId['child-prompt-first']!.entries
-          .whereType<p.AcpUserPromptEntry>()
-          .map((e) => (e.parts.single as p.AcpTextPart).text)
-          .toList();
-      expect(directScoutPrompts, ['Initial child prompt']);
+      expect(_prompts(byId['scout']!), [
+        'Audit the router',
+        'Also check deep links',
+      ]);
+      expect(_prompts(byId['child-prompt-first']!), ['Initial child prompt']);
 
       final repliedFirst = byId['replied-first']!;
       expect(repliedFirst.entries, hasLength(1));
@@ -1102,21 +992,12 @@ void registerAcpSubagentPresentationTests() {
             },
           }),
         )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'copilot-task:tc-copilot',
-            'title': 'Explore Agent',
-            'description': 'Explore widgets',
-          }),
+        ..child(
+          'copilot-task:tc-copilot',
+          title: 'Explore Agent',
+          description: 'Explore widgets',
         )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'content': {'type': 'text', 'text': 'Found three widgets'},
-          }),
-          childSessionId: 'copilot-task:tc-copilot',
-        )
+        ..chunk('Found three widgets', inside: 'copilot-task:tc-copilot')
         // 2. Legacy tool-launched subagent with capital-P Prompt (Antigravity).
         ..apply(
           AcpToolCallUpdate.fromJson({
@@ -1140,13 +1021,7 @@ void registerAcpSubagentPresentationTests() {
         )
         // 3. Session-referenced launch tool with Codex items array; follow-up
         //    SendMessage on a child without a launch prompt is ignored.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'codex-child',
-            'title': 'Reviewer',
-          }),
-        )
+        ..child('codex-child', title: 'Reviewer')
         ..apply(
           AcpToolCallUpdate.fromJson({
             'sessionUpdate': 'tool_call',
@@ -1163,13 +1038,7 @@ void registerAcpSubagentPresentationTests() {
             ],
           }),
         )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'send-only-child',
-            'title': 'Helper',
-          }),
-        )
+        ..child('send-only-child', title: 'Helper')
         ..apply(
           AcpToolCallUpdate.fromJson({
             'sessionUpdate': 'tool_call',
@@ -1200,54 +1069,30 @@ void registerAcpSubagentPresentationTests() {
       };
 
       final copilot = byId[acpChildGroup('copilot-task:tc-copilot')]!;
-      expect(copilot.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
-        ((copilot.entries.first as p.AcpUserPromptEntry).parts.single
-                as p.AcpTextPart)
-            .text,
+        _promptText(copilot.entries.first),
         'List every subagent widget under lib/',
       );
       expect(copilot.entries[1], isA<p.AcpAssistantMessageEntry>());
 
       final legacy = byId['legacy-launch']!;
-      expect(legacy.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
-        ((legacy.entries.first as p.AcpUserPromptEntry).parts.single
-                as p.AcpTextPart)
-            .text,
+        _promptText(legacy.entries.first),
         'Trace every caller of windowEntries',
       );
       expect(legacy.entries[1], isA<p.AcpAssistantMessageEntry>());
 
       final codexChild = byId[acpChildGroup('codex-child')]!;
-      expect(codexChild.entries.first, isA<p.AcpUserPromptEntry>());
-      expect(
-        ((codexChild.entries.first as p.AcpUserPromptEntry).parts.single
-                as p.AcpTextPart)
-            .text,
-        'Review calc.py',
-      );
+      expect(_promptText(codexChild.entries.first), 'Review calc.py');
 
       final sendOnly = byId[acpChildGroup('send-only-child')]!;
       expect(sendOnly.entries.whereType<p.AcpUserPromptEntry>(), isEmpty);
 
       final directChild = byId[acpChildGroup('direct-child')]!;
-      expect(directChild.entries.first, isA<p.AcpUserPromptEntry>());
-      expect(
-        ((directChild.entries.first as p.AcpUserPromptEntry).parts.single
-                as p.AcpTextPart)
-            .text,
-        'Run targeted unit tests',
-      );
+      expect(_promptText(directChild.entries.first), 'Run targeted unit tests');
 
       // Re-mapping after a streamed chunk preserves fallback prompt identity.
-      builder.apply(
-        AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'agent_message_chunk',
-          'content': {'type': 'text', 'text': ' and checked tests'},
-        }),
-        childSessionId: 'copilot-task:tc-copilot',
-      );
+      builder.chunk(' and checked tests', inside: 'copilot-task:tc-copilot');
       final remappedCopilot =
           mapAcpSessionTimeline(
             _session(builder.snapshot()),
@@ -1315,42 +1160,20 @@ void registerAcpSubagentPresentationTests() {
             'rawInput': {'prompt': 'Check router auth guards'},
           }),
         )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'copilot-task:tc-follow',
-            'title': 'Scout',
-          }),
+        ..child('copilot-task:tc-follow', title: 'Scout')
+        ..chunk('Checked initial guards.', inside: 'copilot-task:tc-follow')
+        ..message(
+          'steer-1',
+          from: 'root',
+          to: 'copilot-task:tc-follow',
+          text: 'Also check deep links',
         )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'content': {'type': 'text', 'text': 'Checked initial guards.'},
-          }),
-          childSessionId: 'copilot-task:tc-follow',
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'steer-1',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'copilot-task:tc-follow',
-            'content': [
-              {'type': 'text', 'text': 'Also check deep links'},
-            ],
-          }),
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'steer-1',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'copilot-task:tc-follow',
-            'content': [
-              {'type': 'text', 'text': 'Also check deep links'},
-            ],
-          }),
-          childSessionId: 'copilot-task:tc-follow',
+        ..message(
+          'steer-1',
+          from: 'root',
+          to: 'copilot-task:tc-follow',
+          text: 'Also check deep links',
+          inside: 'copilot-task:tc-follow',
         )
         // A different incoming follow-up arriving before the child's first
         // reply or tool call must not suppress the rawInput launch prompt.
@@ -1363,82 +1186,38 @@ void registerAcpSubagentPresentationTests() {
             'rawInput': {'prompt': 'Check router auth guards'},
           }),
         )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'copilot-task:tc-early',
-            'title': 'Early Scout',
-          }),
+        ..child('copilot-task:tc-early', title: 'Early Scout')
+        ..message(
+          'early-steer',
+          from: 'root',
+          to: 'copilot-task:tc-early',
+          text: 'Also check deep links',
+          inside: 'copilot-task:tc-early',
         )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'early-steer',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'copilot-task:tc-early',
-            'content': [
-              {'type': 'text', 'text': 'Also check deep links'},
-            ],
-          }),
-          childSessionId: 'copilot-task:tc-early',
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'peer',
-            'title': 'Peer',
-          }),
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'peer-msg',
-            'senderSessionId': 'peer',
-            'recipientSessionId': 'copilot-task:tc-follow',
-            'content': [
-              {'type': 'text', 'text': 'Heads up on route table'},
-            ],
-          }),
-          childSessionId: 'copilot-task:tc-follow',
+        ..child('peer', title: 'Peer')
+        ..message(
+          'peer-msg',
+          from: 'peer',
+          to: 'copilot-task:tc-follow',
+          text: 'Heads up on route table',
+          inside: 'copilot-task:tc-follow',
         )
         // A child without an initial prompt that only gets a later follow-up
         // (both parent-outgoing and child-incoming) does not duplicate it at 0.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'late-only',
-            'title': 'Late Worker',
-          }),
+        ..child('late-only', title: 'Late Worker')
+        ..chunk('Started working', inside: 'late-only')
+        ..message(
+          'late-out',
+          from: 'root',
+          to: 'late-only',
+          text: 'Check edge cases too',
         )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'content': {'type': 'text', 'text': 'Started working'},
-          }),
-          childSessionId: 'late-only',
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'late-out',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'late-only',
-            'content': [
-              {'type': 'text', 'text': 'Check edge cases too'},
-            ],
-          }),
-        )
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'session_message',
-            'messageId': 'late-in',
-            'senderSessionId': 'root',
-            'recipientSessionId': 'late-only',
-            'content': [
-              {'type': 'text', 'text': 'Check edge cases too'},
-            ],
-          }),
-          childSessionId: 'late-only',
+        ..message(
+          'late-in',
+          from: 'root',
+          to: 'late-only',
+          text: 'Check edge cases too',
+          inside: 'late-only',
         );
 
       final mapped = mapAcpSessionTimeline(_session(builder.snapshot()));
@@ -1448,12 +1227,8 @@ void registerAcpSubagentPresentationTests() {
       };
 
       final scout = byId['copilot-task:tc-follow']!;
-      final scoutPrompts = scout.entries
-          .whereType<p.AcpUserPromptEntry>()
-          .map((e) => (e.parts.single as p.AcpTextPart).text)
-          .toList();
       expect(scout.entries.first, isA<p.AcpUserPromptEntry>());
-      expect(scoutPrompts, [
+      expect(_prompts(scout), [
         'Check router auth guards',
         'Also check deep links',
       ]);
@@ -1462,12 +1237,7 @@ void registerAcpSubagentPresentationTests() {
         'Peer → Scout',
       );
 
-      final earlyScout = byId['copilot-task:tc-early']!;
-      final earlyPrompts = earlyScout.entries
-          .whereType<p.AcpUserPromptEntry>()
-          .map((e) => (e.parts.single as p.AcpTextPart).text)
-          .toList();
-      expect(earlyPrompts, [
+      expect(_prompts(byId['copilot-task:tc-early']!), [
         'Check router auth guards',
         'Also check deep links',
       ]);
@@ -1481,50 +1251,22 @@ void registerAcpSubagentPresentationTests() {
         'is evicted while still mapping root prompts', () {
       final builder =
           AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntries: 3))
-            ..apply(
-              AcpActivityUpdate({
-                'sessionUpdate': 'subagent_update',
-                'sessionId': 'scout',
-                'title': 'Scout',
-              }),
+            ..child('scout', title: 'Scout')
+            ..child('peer', title: 'Peer')
+            ..chunk('Working', inside: 'scout')
+            ..message(
+              'from-peer',
+              from: 'peer',
+              to: 'scout',
+              text: 'Sibling note',
+              inside: 'scout',
             )
-            ..apply(
-              AcpActivityUpdate({
-                'sessionUpdate': 'subagent_update',
-                'sessionId': 'peer',
-                'title': 'Peer',
-              }),
-            )
-            ..apply(
-              AcpSessionUpdate.fromJson({
-                'sessionUpdate': 'agent_message_chunk',
-                'content': {'type': 'text', 'text': 'Working'},
-              }),
-              childSessionId: 'scout',
-            )
-            ..apply(
-              AcpActivityUpdate({
-                'sessionUpdate': 'session_message',
-                'messageId': 'from-peer',
-                'senderSessionId': 'peer',
-                'recipientSessionId': 'scout',
-                'content': [
-                  {'type': 'text', 'text': 'Sibling note'},
-                ],
-              }),
-              childSessionId: 'scout',
-            )
-            ..apply(
-              AcpActivityUpdate({
-                'sessionUpdate': 'session_message',
-                'messageId': 'from-root',
-                'senderSessionId': 'root',
-                'recipientSessionId': 'scout',
-                'content': [
-                  {'type': 'text', 'text': 'Root follow-up'},
-                ],
-              }),
-              childSessionId: 'scout',
+            ..message(
+              'from-root',
+              from: 'root',
+              to: 'scout',
+              text: 'Root follow-up',
+              inside: 'scout',
             );
 
       final snapshot = builder.snapshot();
@@ -1540,11 +1282,7 @@ void registerAcpSubagentPresentationTests() {
       final scout = mapped
           .whereType<p.AcpSubagentTranscriptEntry>()
           .singleWhere((agent) => agent.sessionId == 'scout');
-      final prompts = scout.entries
-          .whereType<p.AcpUserPromptEntry>()
-          .map((e) => (e.parts.single as p.AcpTextPart).text)
-          .toList();
-      expect(prompts, ['Root follow-up']);
+      expect(_prompts(scout), ['Root follow-up']);
       expect(
         scout.entries.whereType<p.AcpStatusEntry>().single.message,
         'Peer → Scout',
@@ -1585,16 +1323,9 @@ void registerAcpSubagentPresentationTests() {
 
     test('resolves agent and model across native, override, handoff, nested, '
         'and trimmed subagents', () {
-      final now = DateTime(2026);
       final builder = AcpTimelineBuilder()
         // 1. Native subagent inheriting parent agent and model.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'native-default',
-            'title': 'Check tests',
-          }),
-        )
+        ..child('native-default', title: 'Check tests')
         // 2. Native tool-launched subagent overriding model via rawInput.
         ..apply(
           AcpToolCallUpdate.fromJson({
@@ -1639,13 +1370,10 @@ void registerAcpSubagentPresentationTests() {
         )
         // 5. Nested child inside the handed-off Codex subagent inherits
         // Codex + GPT-5.4 instead of the root Claude session.
-        ..apply(
-          AcpActivityUpdate({
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'codex-nested',
-            'title': 'Run unit tests',
-          }),
-          childSessionId: 'handoff-12345678-t1',
+        ..child(
+          'codex-nested',
+          title: 'Run unit tests',
+          inside: 'handoff-12345678-t1',
         )
         // 6. Handed-off subagent whose model is not yet known must not
         // inherit the root Claude model.
@@ -1664,35 +1392,12 @@ void registerAcpSubagentPresentationTests() {
           }),
         );
 
-      final session = AcpSessionState(
-        key: AcpSessionKey.of(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          bridgeId: 'bridge',
-          acpSessionId: 'root',
-        ),
+      final session = _session(
+        builder.snapshot(),
+        providerId: AcpBuiltinProviderIds.claudeAgent,
         providerLabel: 'Claude Code',
-        cwd: '/repo',
-        status: AcpConnectionStatus.ready,
-        createdAt: now,
-        lastActivityAt: now,
-        configOptions: const [
-          AcpSelectConfigOption(
-            id: 'model',
-            name: 'Model',
-            category: 'model',
-            currentValue: 'claude-opus-4-6',
-            options: [
-              AcpConfigValue(value: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
-              AcpConfigValue(
-                value: 'claude-haiku-4-5',
-                name: 'Claude Haiku 4.5',
-              ),
-            ],
-          ),
-        ],
-        timeline: builder.snapshot(),
-        childStates: {
+        configOptions: const [_claudeModelOption],
+        children: {
           'native-default': _live('running'),
           'handoff-12345678-t1': _live('running'),
           'codex-nested': _live('running'),
@@ -1758,7 +1463,6 @@ void registerAcpSubagentPresentationTests() {
     test(
       'explicit model: null clears both childRuntimes and activity fields',
       () {
-        final now = DateTime(2026);
         // Case 1: Handoff subagent keeps agent metadata while clearing model.
         final builder = AcpTimelineBuilder()
           ..apply(
@@ -1813,26 +1517,11 @@ void registerAcpSubagentPresentationTests() {
         );
         expect(records['native-clear']?.fields.containsKey('model'), isFalse);
 
-        final session = AcpSessionState(
-          key: AcpSessionKey.of(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.claudeAgent,
-            bridgeId: 'bridge',
-            acpSessionId: 'root',
-          ),
+        final session = _session(
+          snapshot,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
           providerLabel: 'Claude Code',
-          cwd: '/repo',
-          status: AcpConnectionStatus.ready,
-          createdAt: now,
-          lastActivityAt: now,
-          modelState: const AcpModelState(
-            currentModelId: 'claude-opus-4-6',
-            availableModels: [
-              AcpModelInfo(id: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
-              AcpModelInfo(id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5'),
-            ],
-          ),
-          timeline: snapshot,
+          modelState: _claudeModels,
         );
         final byId = {
           for (final agent in acpSessionSubagents(
@@ -1849,7 +1538,6 @@ void registerAcpSubagentPresentationTests() {
     );
 
     test('trimmed nested subagent retains announcing parent association for runtime resolution', () {
-      final now = DateTime(2026);
       final builder =
           AcpTimelineBuilder(limits: const AcpTimelineLimits(maxEntries: 2))
             ..apply(
@@ -1866,23 +1554,14 @@ void registerAcpSubagentPresentationTests() {
                 },
               }),
             )
-            ..apply(
-              AcpActivityUpdate({
-                'sessionUpdate': 'subagent_update',
-                'sessionId': 'nested-worker',
-                'title': 'Nested worker',
-              }),
-              childSessionId: 'handoff-codex-1',
+            ..child(
+              'nested-worker',
+              title: 'Nested worker',
+              inside: 'handoff-codex-1',
             )
             // Push enough entries to evict both announcements while leaving a
             // live message inside `nested-worker` and a session reference to it.
-            ..apply(
-              AcpSessionUpdate.fromJson({
-                'sessionUpdate': 'agent_message_chunk',
-                'content': {'type': 'text', 'text': 'Inspecting diffs'},
-              }),
-              childSessionId: 'nested-worker',
-            )
+            ..chunk('Inspecting diffs', inside: 'nested-worker')
             ..apply(
               AcpToolCallUpdate.fromJson({
                 'sessionUpdate': 'tool_call',
@@ -1901,26 +1580,12 @@ void registerAcpSubagentPresentationTests() {
         'handoff-codex-1',
       );
 
-      final session = AcpSessionState(
-        key: AcpSessionKey.of(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          bridgeId: 'bridge',
-          acpSessionId: 'root',
-        ),
+      final session = _session(
+        snapshot,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
         providerLabel: 'Claude Code',
-        cwd: '/repo',
-        status: AcpConnectionStatus.ready,
-        createdAt: now,
-        lastActivityAt: now,
-        modelState: const AcpModelState(
-          currentModelId: 'claude-opus-4-6',
-          availableModels: [
-            AcpModelInfo(id: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
-          ],
-        ),
-        childStates: {'nested-worker': _live('running')},
-        timeline: snapshot,
+        modelState: _claudeModels,
+        children: {'nested-worker': _live('running')},
       );
 
       final mapped = mapAcpSessionTimeline(session);
@@ -1958,7 +1623,6 @@ void registerAcpSubagentPresentationTests() {
     test(
       'launch-tool model override takes precedence over stamped defaultModel',
       () {
-        final now = DateTime(2026);
         final builder = AcpTimelineBuilder()
           ..apply(
             AcpToolCallUpdate.fromJson({
@@ -2013,37 +1677,11 @@ void registerAcpSubagentPresentationTests() {
             }),
           );
 
-        final session = AcpSessionState(
-          key: AcpSessionKey.of(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.claudeAgent,
-            bridgeId: 'bridge-claude',
-            acpSessionId: 'claude-root',
-          ),
+        final session = _session(
+          builder.snapshot(),
+          providerId: AcpBuiltinProviderIds.claudeAgent,
           providerLabel: 'Claude Code',
-          cwd: '/repo',
-          status: AcpConnectionStatus.ready,
-          createdAt: now,
-          lastActivityAt: now,
-          configOptions: const [
-            AcpSelectConfigOption(
-              id: 'model',
-              name: 'Model',
-              category: 'model',
-              currentValue: 'claude-opus-4-6',
-              options: [
-                AcpConfigValue(
-                  value: 'claude-opus-4-6',
-                  name: 'Claude Opus 4.6',
-                ),
-                AcpConfigValue(
-                  value: 'claude-haiku-4-5',
-                  name: 'Claude Haiku 4.5',
-                ),
-              ],
-            ),
-          ],
-          timeline: builder.snapshot(),
+          configOptions: const [_claudeModelOption],
         );
 
         final byId = {
@@ -2095,20 +1733,8 @@ void registerAcpSubagentPresentationTests() {
               },
             }),
           )
-          ..apply(
-            AcpActivityUpdate({
-              'sessionUpdate': 'subagent_update',
-              'sessionId': 'native-needs-input',
-              'title': 'Blocked worker',
-            }),
-          )
-          ..apply(
-            AcpActivityUpdate({
-              'sessionUpdate': 'subagent_update',
-              'sessionId': 'historical-child',
-              'title': 'Historical worker',
-            }),
-          )
+          ..child('native-needs-input', title: 'Blocked worker')
+          ..child('historical-child', title: 'Historical worker')
           ..apply(
             AcpToolCallUpdate.fromJson({
               'sessionUpdate': 'tool_call',
@@ -2129,13 +1755,7 @@ void registerAcpSubagentPresentationTests() {
               '_meta': {'subagent': true},
             }),
           )
-          ..apply(
-            AcpActivityUpdate({
-              'sessionUpdate': 'subagent_update',
-              'sessionId': 'idle-with-watch',
-              'title': 'Idle watcher',
-            }),
-          );
+          ..child('idle-with-watch', title: 'Idle watcher');
 
         final state = _session(
           builder.snapshot(),

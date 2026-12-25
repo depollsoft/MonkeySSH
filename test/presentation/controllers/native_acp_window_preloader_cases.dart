@@ -18,15 +18,22 @@ import '../../support/fake_acp_session_manager.dart';
 const _hostId = 7;
 const _provider = 'copilot-cli';
 
-TmuxWindow _nativeWindow(int index, String bridgeId, {bool active = false}) =>
-    TmuxWindow(
-      index: index,
-      name: 'native $index',
-      isActive: active,
-      currentPath: '/window/$index',
-      nativeAcpBridgeId: bridgeId,
-      nativeAcpProviderId: _provider,
-    );
+TmuxWindow _nativeWindow(
+  int index,
+  String bridgeId, {
+  bool active = false,
+  String? sessionId,
+  String? title,
+}) => TmuxWindow(
+  index: index,
+  name: 'native $index',
+  isActive: active,
+  currentPath: '/window/$index',
+  agentSessionTitle: title,
+  nativeAcpBridgeId: bridgeId,
+  nativeAcpProviderId: _provider,
+  nativeAcpSessionId: sessionId,
+);
 
 MonkeyMuxAcpBridgeMetadata _bridge(
   String id, {
@@ -123,23 +130,34 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
     late Future<void>? Function() foregroundOpen;
     late NativeAcpWindowPreloader preloader;
 
-    setUp(() {
-      manager = FakeAcpSessionManager(isProUnlocked: true);
-      canPreload = true;
-      foregroundOpen = () => null;
+    /// Replaces [preloader].
+    void usePreloader({
+      FakeAcpSessionManager? from,
+      bool Function(int connectionId)? mayPreload,
+      List<Duration> retryDelays = nativeAcpUnidentifiedRetryDelays,
+      DateTime Function() clock = DateTime.now,
+    }) {
       preloader = NativeAcpWindowPreloader(
-        manager: manager,
-        canPreload: (_) => canPreload,
+        manager: from ?? manager,
+        canPreload: mayPreload ?? (_) => canPreload,
         autoApprovePermissions: () => true,
         foregroundOpen: () => foregroundOpen(),
         waitForFrame: () async {},
         pause: Duration.zero,
+        unidentifiedRetryDelays: retryDelays,
+        clock: clock,
         deviceLabel: () => 'iPhone',
         diagnostics: const NoopDiagnosticsLogger(),
       );
-    });
+      addTearDown(preloader.dispose);
+    }
 
-    tearDown(() => preloader.dispose());
+    setUp(() {
+      manager = FakeAcpSessionManager(isProUnlocked: true);
+      canPreload = true;
+      foregroundOpen = () => null;
+      usePreloader();
+    });
 
     void update(List<TmuxWindow> windows, {int connectionId = 1}) =>
         preloader.update(
@@ -652,18 +670,8 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
 
     test('checks again before attaching after its lookups', () async {
       var checks = 0;
-      preloader.dispose();
-      preloader = NativeAcpWindowPreloader(
-        manager: manager,
-        // Allowed when the pass starts; locked by the time lookups finish.
-        canPreload: (_) => ++checks <= 2,
-        autoApprovePermissions: () => true,
-        foregroundOpen: () => null,
-        waitForFrame: () async {},
-        pause: Duration.zero,
-        deviceLabel: () => 'iPhone',
-        diagnostics: const NoopDiagnosticsLogger(),
-      );
+      // Allowed when the pass starts; locked by the time lookups finish.
+      usePreloader(mayPreload: (_) => ++checks <= 2);
       manager.remoteBridges = [_bridge('a')];
       update([_nativeWindow(1, 'a')]);
       await pumpEventQueue();
@@ -731,23 +739,8 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
     test('checks the window again after looking up its bridge', () async {
       final gated = _GatedBridgesManager()..remoteBridges = [_bridge('a')];
       addTearDown(gated.dispose);
-      final checked = NativeAcpWindowPreloader(
-        manager: gated,
-        canPreload: (_) => true,
-        autoApprovePermissions: () => true,
-        foregroundOpen: () => null,
-        waitForFrame: () async {},
-        pause: Duration.zero,
-        deviceLabel: () => 'iPhone',
-        diagnostics: const NoopDiagnosticsLogger(),
-      );
-      addTearDown(checked.dispose);
-      checked.update(
-        hostId: _hostId,
-        connectionId: 1,
-        windows: [_nativeWindow(1, 'a')],
-        fallbackWorkingDirectory: '/fallback',
-      );
+      usePreloader(from: gated);
+      update([_nativeWindow(1, 'a')]);
       await pumpEventQueue();
 
       // While the lookup runs, the user opens the window and detaches it.
@@ -830,23 +823,8 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       final failing = _FailingRecentsManager()
         ..remoteBridges = [_bridge('a', sessionId: ''), _bridge('b')];
       addTearDown(failing.dispose);
-      final checked = NativeAcpWindowPreloader(
-        manager: failing,
-        canPreload: (_) => true,
-        autoApprovePermissions: () => true,
-        foregroundOpen: () => null,
-        waitForFrame: () async {},
-        pause: Duration.zero,
-        deviceLabel: () => 'iPhone',
-        diagnostics: const NoopDiagnosticsLogger(),
-      );
-      addTearDown(checked.dispose);
-      checked.update(
-        hostId: _hostId,
-        connectionId: 1,
-        windows: [_nativeWindow(1, 'a'), _nativeWindow(2, 'b')],
-        fallbackWorkingDirectory: '/fallback',
-      );
+      usePreloader(from: failing);
+      update([_nativeWindow(1, 'a'), _nativeWindow(2, 'b')]);
       await pumpEventQueue();
       expect([for (final call in failing.reconnects) call.bridgeId], ['b']);
     });
@@ -866,22 +844,13 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
     test(
       'retries a freshly created native window after its session initializes',
       () async {
-        preloader.dispose();
         var now = DateTime(2026, 12, 8, 12);
-        preloader = NativeAcpWindowPreloader(
-          manager: manager,
-          canPreload: (_) => canPreload,
-          autoApprovePermissions: () => true,
-          foregroundOpen: () => null,
-          waitForFrame: () async {},
-          pause: Duration.zero,
-          unidentifiedRetryDelays: const [
+        usePreloader(
+          retryDelays: const [
             Duration(milliseconds: 20),
             Duration(milliseconds: 20),
           ],
           clock: () => now,
-          deviceLabel: () => 'iPhone',
-          diagnostics: const NoopDiagnosticsLogger(),
         );
         manager.remoteBridges = [_bridge('fresh', sessionId: '')];
         update([_nativeWindow(1, 'fresh')]);
@@ -905,18 +874,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       () async {
         // Initial window arrives before session/new finishes; cooldown is long
         // so only an event-driven wake can attach promptly.
-        preloader.dispose();
-        preloader = NativeAcpWindowPreloader(
-          manager: manager,
-          canPreload: (_) => canPreload,
-          autoApprovePermissions: () => true,
-          foregroundOpen: () => null,
-          waitForFrame: () async {},
-          pause: Duration.zero,
-          unidentifiedRetryDelays: const [Duration(minutes: 5)],
-          deviceLabel: () => 'iPhone',
-          diagnostics: const NoopDiagnosticsLogger(),
-        );
+        usePreloader(retryDelays: const [Duration(minutes: 5)]);
         manager.remoteBridges = [
           _bridge('by-session', sessionId: ''),
           _bridge('by-title', sessionId: ''),
@@ -934,24 +892,8 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
           _bridge('by-title', sessionId: 'sess-by-title'),
         ];
         update([
-          const TmuxWindow(
-            index: 1,
-            name: 'native 1',
-            isActive: false,
-            currentPath: '/window/1',
-            nativeAcpBridgeId: 'by-session',
-            nativeAcpProviderId: _provider,
-            nativeAcpSessionId: 'sess-by-window',
-          ),
-          const TmuxWindow(
-            index: 2,
-            name: 'native 2',
-            isActive: false,
-            currentPath: '/window/2',
-            agentSessionTitle: 'Meaning of Life',
-            nativeAcpBridgeId: 'by-title',
-            nativeAcpProviderId: _provider,
-          ),
+          _nativeWindow(1, 'by-session', sessionId: 'sess-by-window'),
+          _nativeWindow(2, 'by-title', title: 'Meaning of Life'),
         ]);
         await pumpEventQueue();
 
@@ -965,19 +907,10 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       'stops timer retries after exhausting budget but still wakes on session '
       'update',
       () async {
-        preloader.dispose();
         var now = DateTime(2026, 12, 8, 12);
-        preloader = NativeAcpWindowPreloader(
-          manager: manager,
-          canPreload: (_) => canPreload,
-          autoApprovePermissions: () => true,
-          foregroundOpen: () => null,
-          waitForFrame: () async {},
-          pause: Duration.zero,
-          unidentifiedRetryDelays: const [Duration(milliseconds: 10)],
+        usePreloader(
+          retryDelays: const [Duration(milliseconds: 10)],
           clock: () => now,
-          deviceLabel: () => 'iPhone',
-          diagnostics: const NoopDiagnosticsLogger(),
         );
         manager.remoteBridges = [_bridge('slow', sessionId: '')];
         update([_nativeWindow(1, 'slow')]);
@@ -992,17 +925,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
 
         // Even after timer retries stopped, a late nativeAcpSessionId wakes it.
         manager.remoteBridges = [_bridge('slow', sessionId: 'sess-late')];
-        update([
-          const TmuxWindow(
-            index: 1,
-            name: 'native 1',
-            isActive: false,
-            currentPath: '/window/1',
-            nativeAcpBridgeId: 'slow',
-            nativeAcpProviderId: _provider,
-            nativeAcpSessionId: 'sess-late',
-          ),
-        ]);
+        update([_nativeWindow(1, 'slow', sessionId: 'sess-late')]);
         await pumpEventQueue();
         expect(reconnectedBridges(), ['slow']);
         expect(manager.reconnects.single.acpSessionId, 'sess-late');
@@ -1017,30 +940,17 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
           ..remoteBridges = [_bridge('flaky', sessionId: '')];
         addTearDown(flaky.dispose);
         var now = DateTime(2026, 12, 8, 12);
-        final checked = NativeAcpWindowPreloader(
-          manager: flaky,
-          canPreload: (_) => true,
-          autoApprovePermissions: () => true,
-          foregroundOpen: () => null,
-          waitForFrame: () async {},
-          pause: Duration.zero,
-          unidentifiedRetryDelays: const [
+        usePreloader(
+          from: flaky,
+          retryDelays: const [
             Duration(milliseconds: 15),
             Duration(milliseconds: 20),
           ],
           clock: () => now,
-          deviceLabel: () => 'iPhone',
-          diagnostics: const NoopDiagnosticsLogger(),
         );
-        addTearDown(checked.dispose);
 
         // Initial check sees empty sessionId and arms the first retry timer.
-        checked.update(
-          hostId: _hostId,
-          connectionId: 1,
-          windows: [_nativeWindow(1, 'flaky')],
-          fallbackWorkingDirectory: '/fallback',
-        );
+        update([_nativeWindow(1, 'flaky')]);
         await pumpEventQueue();
         expect(flaky.listCalls, 1);
         expect(flaky.reconnects, isEmpty);
@@ -1077,26 +987,13 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
           ..remoteBridges = [_bridge('exhausted', sessionId: '')];
         addTearDown(flaky.dispose);
         var now = DateTime(2026, 12, 8, 12);
-        final checked = NativeAcpWindowPreloader(
-          manager: flaky,
-          canPreload: (_) => true,
-          autoApprovePermissions: () => true,
-          foregroundOpen: () => null,
-          waitForFrame: () async {},
-          pause: Duration.zero,
-          unidentifiedRetryDelays: const [Duration(milliseconds: 15)],
+        usePreloader(
+          from: flaky,
+          retryDelays: const [Duration(milliseconds: 15)],
           clock: () => now,
-          deviceLabel: () => 'iPhone',
-          diagnostics: const NoopDiagnosticsLogger(),
         );
-        addTearDown(checked.dispose);
 
-        checked.update(
-          hostId: _hostId,
-          connectionId: 1,
-          windows: [_nativeWindow(1, 'exhausted')],
-          fallbackWorkingDirectory: '/fallback',
-        );
+        update([_nativeWindow(1, 'exhausted')]);
         await pumpEventQueue();
         expect(flaky.listCalls, 1);
 
@@ -1118,22 +1015,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
         flaky
           ..failNextList = false
           ..remoteBridges = [_bridge('exhausted', sessionId: 'sess-event')];
-        checked.update(
-          hostId: _hostId,
-          connectionId: 1,
-          windows: const [
-            TmuxWindow(
-              index: 1,
-              name: 'native 1',
-              isActive: false,
-              currentPath: '/window/1',
-              nativeAcpBridgeId: 'exhausted',
-              nativeAcpProviderId: _provider,
-              nativeAcpSessionId: 'sess-event',
-            ),
-          ],
-          fallbackWorkingDirectory: '/fallback',
-        );
+        update([_nativeWindow(1, 'exhausted', sessionId: 'sess-event')]);
         await pumpEventQueue();
 
         expect(

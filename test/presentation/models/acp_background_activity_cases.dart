@@ -59,6 +59,29 @@ const _liveCommand = AcpLiveBackgroundCommand(
   outputPath: probeOutputPath,
 );
 
+AcpLiveBackgroundWatch _monitorWatch(DateTime expiresAt) =>
+    AcpLiveBackgroundWatch(
+      sessionId: 'root',
+      taskId: 'mt1',
+      description: 'probe ticks',
+      startedAt: _started,
+      expiresAt: expiresAt,
+    );
+
+/// The swarm worker [name]; with a [memberIndex] it is one of a group.
+AcpLiveBackgroundWatch _swarmWatch(String name, {int? memberIndex}) =>
+    AcpLiveBackgroundWatch(
+      sessionId: 'root',
+      taskId: 'swarm:$name',
+      kind: AcpBackgroundWatchKind.swarm,
+      lifecycle: memberIndex == null
+          ? AcpWatchLifecycle.detached
+          : AcpWatchLifecycle.afterCompletion,
+      memberIndex: memberIndex,
+      description: name,
+      startedAt: _started,
+    );
+
 p.AcpToolCall _card(AcpSessionState session) =>
     mapAcpSessionTimeline(session)
         .whereType<p.AcpToolCallEntry>()
@@ -112,15 +135,7 @@ void registerAcpBackgroundActivityTests() {
         timeline,
         work: AcpBackgroundWork(
           commands: const {'toolu_bg': _liveCommand},
-          watches: {
-            'toolu_mon': AcpLiveBackgroundWatch(
-              sessionId: 'root',
-              taskId: 'mt1',
-              description: 'probe ticks',
-              startedAt: _started,
-              expiresAt: expires,
-            ),
-          },
+          watches: {'toolu_mon': _monitorWatch(expires)},
         ),
         // An agent that keeps the call open must not list it twice.
         liveTools: {
@@ -201,17 +216,7 @@ void registerAcpBackgroundActivityTests() {
       final monitorTimeline = _timeline(probeMonitor());
       final watchingSession = _session(
         monitorTimeline,
-        work: AcpBackgroundWork(
-          watches: {
-            'toolu_mon': AcpLiveBackgroundWatch(
-              sessionId: 'root',
-              taskId: 'mt1',
-              description: 'probe ticks',
-              startedAt: _started,
-              expiresAt: expires,
-            ),
-          },
-        ),
+        work: AcpBackgroundWork(watches: {'toolu_mon': _monitorWatch(expires)}),
       );
       final monitorCard = _card(watchingSession);
       expect(monitorCard.status, p.AcpToolStatus.running);
@@ -278,15 +283,7 @@ void registerAcpBackgroundActivityTests() {
       final singleSwarm = _session(
         swarmTimeline,
         work: AcpBackgroundWork(
-          watches: {
-            'call_swarm_add': AcpLiveBackgroundWatch(
-              sessionId: 'root',
-              taskId: 'swarm:scout',
-              kind: AcpBackgroundWatchKind.swarm,
-              description: 'scout',
-              startedAt: _started,
-            ),
-          },
+          watches: {'call_swarm_add': _swarmWatch('scout')},
         ),
       );
       final card = _card(singleSwarm);
@@ -311,20 +308,8 @@ void registerAcpBackgroundActivityTests() {
         swarmTimeline,
         work: AcpBackgroundWork(
           watches: {
-            'call_swarm_add': AcpLiveBackgroundWatch(
-              sessionId: 'root',
-              taskId: 'swarm:scout',
-              kind: AcpBackgroundWatchKind.swarm,
-              description: 'scout',
-              startedAt: _started,
-            ),
-            'call_swarm_2': AcpLiveBackgroundWatch(
-              sessionId: 'root',
-              taskId: 'swarm:verifier',
-              kind: AcpBackgroundWatchKind.swarm,
-              description: 'verifier',
-              startedAt: _started,
-            ),
+            'call_swarm_add': _swarmWatch('scout'),
+            'call_swarm_2': _swarmWatch('verifier'),
             'call_wait': AcpLiveBackgroundWatch(
               sessionId: 'root',
               taskId: 'call_wait',
@@ -357,24 +342,8 @@ void registerAcpBackgroundActivityTests() {
         swarmTimeline,
         work: AcpBackgroundWork(
           watches: {
-            member1Key: AcpLiveBackgroundWatch(
-              sessionId: 'root',
-              taskId: 'swarm:review-1',
-              kind: AcpBackgroundWatchKind.swarm,
-              lifecycle: AcpWatchLifecycle.afterCompletion,
-              memberIndex: 1,
-              description: 'review-1',
-              startedAt: _started,
-            ),
-            member2Key: AcpLiveBackgroundWatch(
-              sessionId: 'root',
-              taskId: 'swarm:review-2',
-              kind: AcpBackgroundWatchKind.swarm,
-              lifecycle: AcpWatchLifecycle.afterCompletion,
-              memberIndex: 2,
-              description: 'review-2',
-              startedAt: _started,
-            ),
+            member1Key: _swarmWatch('review-1', memberIndex: 1),
+            member2Key: _swarmWatch('review-2', memberIndex: 2),
           },
         ),
       );
@@ -394,17 +363,7 @@ void registerAcpBackgroundActivityTests() {
       final partialGroup = _session(
         swarmTimeline,
         work: AcpBackgroundWork(
-          watches: {
-            member2Key: AcpLiveBackgroundWatch(
-              sessionId: 'root',
-              taskId: 'swarm:review-2',
-              kind: AcpBackgroundWatchKind.swarm,
-              lifecycle: AcpWatchLifecycle.afterCompletion,
-              memberIndex: 2,
-              description: 'review-2',
-              startedAt: _started,
-            ),
-          },
+          watches: {member2Key: _swarmWatch('review-2', memberIndex: 2)},
         ),
       );
       final partialCard = _card(partialGroup);

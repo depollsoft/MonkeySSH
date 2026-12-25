@@ -83,6 +83,42 @@ p.AcpImageContent _mapUserImage(AcpImageContent block) {
       .image;
 }
 
+/// Maps a session whose only entry is [entry].
+p.AcpToolCallEntry _mapTool(AcpToolCallEntry entry, {String cwd = '/home'}) =>
+    mapAcpSessionTimeline(
+          _state(
+            timeline: AcpTimeline(entries: [entry]),
+            cwd: cwd,
+          ),
+        ).single
+        as p.AcpToolCallEntry;
+
+/// A Codex `view_image` call for [path], answered with [link].
+AcpToolCallEntry _viewImage(
+  String id,
+  int order,
+  String path, {
+  AcpResourceLinkContent? link,
+  AcpToolStatus status = AcpToolStatus.completed,
+  String? title,
+  Object? rawInput,
+  Object? rawOutput,
+}) => AcpToolCallEntry(
+  toolCallId: id,
+  order: order,
+  name: 'view_image',
+  title: title,
+  toolKind: AcpToolKind.read,
+  status: status,
+  locations: [AcpToolLocation(path: path)],
+  rawInput: rawInput,
+  rawOutput: rawOutput,
+  content: [
+    AcpToolContentBlock(
+      content: link ?? AcpResourceLinkContent(name: path, uri: path),
+    ),
+  ],
+);
 void registerAcpTimelineMapperTests() {
   group('acp_timeline_mapper', () {
     test('a response separates streamed chunks without opening a new turn', () {
@@ -873,26 +909,18 @@ void registerAcpTimelineMapperTests() {
           },
         ],
       };
-      final timeline = AcpTimeline(
-        entries: [
-          AcpToolCallEntry(
-            toolCallId: 'pi-image',
-            order: 0,
-            title: 'read',
-            status: AcpToolStatus.completed,
-            rawOutput: rawOutput,
-            content: [
-              AcpToolContentBlock(
-                content: AcpTextContent(jsonEncode(rawOutput)),
-              ),
-            ],
-          ),
-        ],
+      final tool = _mapTool(
+        AcpToolCallEntry(
+          toolCallId: 'pi-image',
+          order: 0,
+          title: 'read',
+          status: AcpToolStatus.completed,
+          rawOutput: rawOutput,
+          content: [
+            AcpToolContentBlock(content: AcpTextContent(jsonEncode(rawOutput))),
+          ],
+        ),
       );
-
-      final tool =
-          mapAcpSessionTimeline(_state(timeline: timeline)).single
-              as p.AcpToolCallEntry;
 
       expect(tool.toolCall.images, hasLength(1));
       expect(
@@ -905,30 +933,25 @@ void registerAcpTimelineMapperTests() {
     test('keeps one embedded preview when view returns a data URI twice', () {
       const path = '/tmp/result.png';
       const data = 'data:image/png;base64,aGk=';
-      final timeline = AcpTimeline(
-        entries: [
-          AcpToolCallEntry(
-            toolCallId: 'view',
-            order: 0,
-            toolKind: AcpToolKind.read,
-            status: AcpToolStatus.completed,
-            locations: const [AcpToolLocation(path: path)],
-            content: const [
-              AcpToolContentBlock(
-                content: AcpImageContent(data: data, mimeType: 'image/png'),
-              ),
-            ],
-            rawOutput: const {
-              'type': 'image',
-              'data': data,
-              'mimeType': 'image/png',
-            },
-          ),
-        ],
+      final entry = _mapTool(
+        AcpToolCallEntry(
+          toolCallId: 'view',
+          order: 0,
+          toolKind: AcpToolKind.read,
+          status: AcpToolStatus.completed,
+          locations: const [AcpToolLocation(path: path)],
+          content: const [
+            AcpToolContentBlock(
+              content: AcpImageContent(data: data, mimeType: 'image/png'),
+            ),
+          ],
+          rawOutput: const {
+            'type': 'image',
+            'data': data,
+            'mimeType': 'image/png',
+          },
+        ),
       );
-      final entry =
-          mapAcpSessionTimeline(_state(timeline: timeline)).single
-              as p.AcpToolCallEntry;
       final image = entry.toolCall.images.single;
       expect(image.dataUri, data);
       expect(image.uri, path);
@@ -1058,77 +1081,19 @@ void registerAcpTimelineMapperTests() {
       const fileUri = 'file:///tmp/photo%201.webp';
       const relativePath = 'shots/ui.png';
 
-      final relativeEntry = AcpToolCallEntry(
-        toolCallId: 'view-rel',
-        order: 3,
-        name: 'view_image',
-        title: 'View Image $relativePath',
-        toolKind: AcpToolKind.read,
-        status: AcpToolStatus.completed,
-        locations: const [AcpToolLocation(path: relativePath)],
-        rawInput: const {'path': relativePath},
-        content: const [
-          AcpToolContentBlock(
-            content: AcpResourceLinkContent(
-              name: relativePath,
-              uri: relativePath,
-            ),
-          ),
-        ],
+      AcpToolCallEntry view(String id, int order, String path) => _viewImage(
+        id,
+        order,
+        path,
+        title: 'View Image $path',
+        rawInput: {'path': path},
       );
+      final relativeEntry = view('view-rel', 3, relativePath);
       final timeline = AcpTimeline(
         entries: [
-          AcpToolCallEntry(
-            toolCallId: 'view-posix',
-            order: 0,
-            name: 'view_image',
-            title: 'View Image $posixPath',
-            toolKind: AcpToolKind.read,
-            status: AcpToolStatus.completed,
-            locations: const [AcpToolLocation(path: posixPath)],
-            rawInput: const {'path': posixPath},
-            content: const [
-              AcpToolContentBlock(
-                content: AcpResourceLinkContent(
-                  name: posixPath,
-                  uri: posixPath,
-                ),
-              ),
-            ],
-          ),
-          AcpToolCallEntry(
-            toolCallId: 'view-win',
-            order: 1,
-            name: 'view_image',
-            title: 'View Image $windowsPath',
-            toolKind: AcpToolKind.read,
-            status: AcpToolStatus.completed,
-            locations: const [AcpToolLocation(path: windowsPath)],
-            rawInput: const {'path': windowsPath},
-            content: const [
-              AcpToolContentBlock(
-                content: AcpResourceLinkContent(
-                  name: windowsPath,
-                  uri: windowsPath,
-                ),
-              ),
-            ],
-          ),
-          AcpToolCallEntry(
-            toolCallId: 'view-file-uri',
-            order: 2,
-            name: 'view_image',
-            title: 'View Image $fileUri',
-            toolKind: AcpToolKind.read,
-            status: AcpToolStatus.completed,
-            locations: const [AcpToolLocation(path: fileUri)],
-            rawInput: const {'path': fileUri},
-            content: const [
-              AcpToolContentBlock(
-                content: AcpResourceLinkContent(name: fileUri, uri: fileUri),
-              ),
-            ],
-          ),
+          view('view-posix', 0, posixPath),
+          view('view-win', 1, windowsPath),
+          view('view-file-uri', 2, fileUri),
           relativeEntry,
         ],
       );
@@ -1149,28 +1114,14 @@ void registerAcpTimelineMapperTests() {
       );
 
       // Changing session cwd must not serve a stale cached relative path.
-      final remapped =
-          mapAcpSessionTimeline(
-                _state(
-                  timeline: AcpTimeline(entries: [relativeEntry]),
-                  cwd: r'C:\Users\demo\repo',
-                ),
-              ).single
-              as p.AcpToolCallEntry;
+      final remapped = _mapTool(relativeEntry, cwd: r'C:\Users\demo\repo');
       expect(
         remapped.toolCall.images.single.uri,
         'C:/Users/demo/repo/shots/ui.png',
       );
 
       // Preserve trailing whitespace in valid POSIX directory names.
-      final spacedCwd =
-          mapAcpSessionTimeline(
-                _state(
-                  timeline: AcpTimeline(entries: [relativeEntry]),
-                  cwd: '/workspace/project ',
-                ),
-              ).single
-              as p.AcpToolCallEntry;
+      final spacedCwd = _mapTool(relativeEntry, cwd: '/workspace/project ');
       expect(
         spacedCwd.toolCall.images.single.uri,
         '/workspace/project /shots/ui.png',
@@ -1348,126 +1299,65 @@ void registerAcpTimelineMapperTests() {
     test(
       'rejects unsafe, incomplete, SVG, or assistant-only view_image previews',
       () {
+        const remoteLink = AcpResourceLinkContent(
+          name: 'shot.png',
+          uri: 'file://other-host/share/shot.png',
+        );
         final timeline = AcpTimeline(
           entries: [
-            AcpToolCallEntry(
-              toolCallId: 'running-view',
-              order: 0,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
+            _viewImage(
+              'running-view',
+              0,
+              '/tmp/a.png',
               status: AcpToolStatus.inProgress,
-              locations: const [AcpToolLocation(path: '/tmp/a.png')],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: '/tmp/a.png',
-                    uri: '/tmp/a.png',
-                  ),
-                ),
-              ],
             ),
-            AcpToolCallEntry(
-              toolCallId: 'svg-view',
-              order: 1,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
-              status: AcpToolStatus.completed,
-              locations: const [AcpToolLocation(path: '/tmp/vector.svg')],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: '/tmp/vector.svg',
-                    uri: '/tmp/vector.svg',
-                  ),
-                ),
-              ],
+            _viewImage('svg-view', 1, '/tmp/vector.svg'),
+            _viewImage(
+              'private-link',
+              2,
+              '/tmp/secret.png',
+              link: const AcpResourceLinkContent(
+                name: '/tmp/secret.png',
+                uri: '/tmp/secret.png',
+                annotations: AcpAnnotations(audience: ['assistant']),
+              ),
             ),
-            AcpToolCallEntry(
-              toolCallId: 'private-link',
-              order: 2,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
-              status: AcpToolStatus.completed,
-              locations: const [AcpToolLocation(path: '/tmp/secret.png')],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: '/tmp/secret.png',
-                    uri: '/tmp/secret.png',
-                    annotations: AcpAnnotations(audience: ['assistant']),
-                  ),
-                ),
-              ],
+            _viewImage(
+              'remote-file-host',
+              3,
+              'file://other-host/share/shot.png',
+              link: remoteLink,
             ),
-            AcpToolCallEntry(
-              toolCallId: 'remote-file-host',
-              order: 3,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
-              status: AcpToolStatus.completed,
-              locations: const [
-                AcpToolLocation(path: 'file://other-host/share/shot.png'),
-              ],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: 'shot.png',
-                    uri: 'file://other-host/share/shot.png',
-                  ),
-                ),
-              ],
+            _viewImage(
+              'non-image-mime',
+              4,
+              '/tmp/fake.png',
+              link: const AcpResourceLinkContent(
+                name: '/tmp/fake.png',
+                uri: '/tmp/fake.png',
+                mimeType: 'text/plain',
+              ),
             ),
-            AcpToolCallEntry(
-              toolCallId: 'non-image-mime',
-              order: 4,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
-              status: AcpToolStatus.completed,
-              locations: const [AcpToolLocation(path: '/tmp/fake.png')],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: '/tmp/fake.png',
-                    uri: '/tmp/fake.png',
-                    mimeType: 'text/plain',
-                  ),
-                ),
-              ],
+            _viewImage(
+              'svg-mime-with-png-location',
+              5,
+              '/tmp/vector.png',
+              link: const AcpResourceLinkContent(
+                name: '/tmp/vector.png',
+                uri: '/tmp/vector.png',
+                mimeType: 'image/svg+xml',
+              ),
             ),
-            AcpToolCallEntry(
-              toolCallId: 'svg-mime-with-png-location',
-              order: 5,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
-              status: AcpToolStatus.completed,
-              locations: const [AcpToolLocation(path: '/tmp/vector.png')],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: '/tmp/vector.png',
-                    uri: '/tmp/vector.png',
-                    mimeType: 'image/svg+xml',
-                  ),
-                ),
-              ],
-            ),
-            AcpToolCallEntry(
-              toolCallId: 'private-text-link-with-png-location',
-              order: 6,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
-              status: AcpToolStatus.completed,
-              locations: const [AcpToolLocation(path: '/tmp/secret.png')],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: '/tmp/secret.png',
-                    uri: '/tmp/secret.png',
-                    mimeType: 'text/plain',
-                    annotations: AcpAnnotations(audience: ['assistant']),
-                  ),
-                ),
-              ],
+            _viewImage(
+              'private-text-link-with-png-location',
+              6,
+              '/tmp/secret.png',
+              link: const AcpResourceLinkContent(
+                name: '/tmp/secret.png',
+                uri: '/tmp/secret.png',
+                mimeType: 'text/plain',
+                annotations: AcpAnnotations(audience: ['assistant']),
+              ),
             ),
             AcpToolCallEntry(
               toolCallId: 'hidden-raw-image',
@@ -1489,21 +1379,11 @@ void registerAcpTimelineMapperTests() {
                 ],
               },
             ),
-            AcpToolCallEntry(
-              toolCallId: 'remote-file-host-with-local-location',
-              order: 8,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
-              status: AcpToolStatus.completed,
-              locations: const [AcpToolLocation(path: '/tmp/shot.png')],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: 'shot.png',
-                    uri: 'file://other-host/share/shot.png',
-                  ),
-                ),
-              ],
+            _viewImage(
+              'remote-file-host-with-local-location',
+              8,
+              '/tmp/shot.png',
+              link: remoteLink,
             ),
             AcpToolCallEntry(
               toolCallId: 'hidden-raw-resource-link',
@@ -1525,21 +1405,11 @@ void registerAcpTimelineMapperTests() {
                 ],
               },
             ),
-            AcpToolCallEntry(
-              toolCallId: 'remote-link-with-trimmed-raw-image',
-              order: 10,
-              name: 'view_image',
-              toolKind: AcpToolKind.read,
-              status: AcpToolStatus.completed,
-              locations: const [AcpToolLocation(path: '/tmp/shot.png')],
-              content: const [
-                AcpToolContentBlock(
-                  content: AcpResourceLinkContent(
-                    name: 'shot.png',
-                    uri: 'file://other-host/share/shot.png',
-                  ),
-                ),
-              ],
+            _viewImage(
+              'remote-link-with-trimmed-raw-image',
+              10,
+              '/tmp/shot.png',
+              link: remoteLink,
               rawOutput: const {
                 'content': [
                   {'type': 'image', '_truncated': true},
@@ -1594,30 +1464,24 @@ void registerAcpTimelineMapperTests() {
     );
 
     test('promotes textual unified diff output to a rich diff model', () {
-      final timeline = AcpTimeline(
-        entries: [
-          AcpToolCallEntry(
-            toolCallId: 'diff',
-            order: 0,
-            status: AcpToolStatus.completed,
-            content: const [
-              AcpToolContentBlock(
-                content: AcpTextContent(
-                  '--- a/lib/a.dart\n'
-                  '+++ b/lib/a.dart\n'
-                  '@@ -1 +1 @@\n'
-                  '-old\n'
-                  '+new',
-                ),
+      final tool = _mapTool(
+        AcpToolCallEntry(
+          toolCallId: 'diff',
+          order: 0,
+          status: AcpToolStatus.completed,
+          content: const [
+            AcpToolContentBlock(
+              content: AcpTextContent(
+                '--- a/lib/a.dart\n'
+                '+++ b/lib/a.dart\n'
+                '@@ -1 +1 @@\n'
+                '-old\n'
+                '+new',
               ),
-            ],
-          ),
-        ],
+            ),
+          ],
+        ),
       );
-
-      final tool =
-          mapAcpSessionTimeline(_state(timeline: timeline)).single
-              as p.AcpToolCallEntry;
       expect(tool.toolCall.diffs.single.path, 'lib/a.dart');
       expect(tool.toolCall.diffs.single.unifiedDiff, contains('+new'));
       expect(tool.toolCall.rawOutput, isNull);
@@ -1628,25 +1492,19 @@ void registerAcpTimelineMapperTests() {
         for (var index = 1; index <= 1000; index++) 'line $index',
       ];
       final newLines = [...oldLines]..[500] = 'line 501 changed';
-      final timeline = AcpTimeline(
-        entries: [
-          AcpToolCallEntry(
-            toolCallId: 't1',
-            order: 0,
-            content: [
-              AcpToolDiff(
-                path: 'lib/large.dart',
-                oldText: oldLines.join('\n'),
-                newText: newLines.join('\n'),
-              ),
-            ],
-          ),
-        ],
+      final tool = _mapTool(
+        AcpToolCallEntry(
+          toolCallId: 't1',
+          order: 0,
+          content: [
+            AcpToolDiff(
+              path: 'lib/large.dart',
+              oldText: oldLines.join('\n'),
+              newText: newLines.join('\n'),
+            ),
+          ],
+        ),
       );
-
-      final tool =
-          mapAcpSessionTimeline(_state(timeline: timeline)).single
-              as p.AcpToolCallEntry;
       final diff = tool.toolCall.diffs.single.unifiedDiff;
 
       expect(diff, contains('@@ -498,7 +498,7 @@'));
@@ -1666,25 +1524,19 @@ void registerAcpTimelineMapperTests() {
       final newLines = [...oldLines]
         ..[4] = 'line 5 changed'
         ..[24] = 'line 25 changed';
-      final timeline = AcpTimeline(
-        entries: [
-          AcpToolCallEntry(
-            toolCallId: 't1',
-            order: 0,
-            content: [
-              AcpToolDiff(
-                path: 'lib/two_edits.dart',
-                oldText: oldLines.join('\n'),
-                newText: newLines.join('\n'),
-              ),
-            ],
-          ),
-        ],
+      final tool = _mapTool(
+        AcpToolCallEntry(
+          toolCallId: 't1',
+          order: 0,
+          content: [
+            AcpToolDiff(
+              path: 'lib/two_edits.dart',
+              oldText: oldLines.join('\n'),
+              newText: newLines.join('\n'),
+            ),
+          ],
+        ),
       );
-
-      final tool =
-          mapAcpSessionTimeline(_state(timeline: timeline)).single
-              as p.AcpToolCallEntry;
       final diff = tool.toolCall.diffs.single.unifiedDiff;
 
       expect(RegExp('^@@ ', multiLine: true).allMatches(diff), hasLength(2));
@@ -1724,32 +1576,26 @@ void registerAcpTimelineMapperTests() {
     });
 
     test('prefers streamed tool content over raw Fabric trace envelopes', () {
-      final timeline = AcpTimeline(
-        entries: [
-          AcpToolCallEntry(
-            toolCallId: 'fabric',
-            order: 0,
-            status: AcpToolStatus.inProgress,
-            content: const [
-              AcpToolContentBlock(content: AcpTextContent('matches: 3')),
+      final tool = _mapTool(
+        AcpToolCallEntry(
+          toolCallId: 'fabric',
+          order: 0,
+          status: AcpToolStatus.inProgress,
+          content: const [
+            AcpToolContentBlock(content: AcpTextContent('matches: 3')),
+          ],
+          rawOutput: const {
+            'calls': [
+              {
+                'id': 'internal-call-id',
+                'status': 'completed',
+                'args': {'pattern': 'needle'},
+              },
             ],
-            rawOutput: const {
-              'calls': [
-                {
-                  'id': 'internal-call-id',
-                  'status': 'completed',
-                  'args': {'pattern': 'needle'},
-                },
-              ],
-              'phases': <Object?>[],
-            },
-          ),
-        ],
+            'phases': <Object?>[],
+          },
+        ),
       );
-
-      final tool =
-          mapAcpSessionTimeline(_state(timeline: timeline)).single
-              as p.AcpToolCallEntry;
       expect(tool.toolCall.rawOutput, 'matches: 3');
     });
 
@@ -1894,21 +1740,9 @@ hidden: false
         throw StateError('traversal exceeded node budget');
       }
 
-      final tool =
-          mapAcpSessionTimeline(
-                _state(
-                  timeline: AcpTimeline(
-                    entries: [
-                      AcpToolCallEntry(
-                        toolCallId: 'bounded',
-                        order: 0,
-                        rawOutput: output(),
-                      ),
-                    ],
-                  ),
-                ),
-              ).single
-              as p.AcpToolCallEntry;
+      final tool = _mapTool(
+        AcpToolCallEntry(toolCallId: 'bounded', order: 0, rawOutput: output()),
+      );
       expect(tool.toolCall.images.map((image) => image.uri), [
         for (var index = 0; index < 8; index++) 'file:///$index.png',
       ]);
@@ -1918,12 +1752,9 @@ hidden: false
 
     test('bounds oversized tool input text', () {
       final huge = 'x' * (kAcpMapperMaxToolTextChars + 100);
-      final timeline = AcpTimeline(
-        entries: [AcpToolCallEntry(toolCallId: 't', order: 0, rawInput: huge)],
+      final tool = _mapTool(
+        AcpToolCallEntry(toolCallId: 't', order: 0, rawInput: huge),
       );
-      final tool =
-          mapAcpSessionTimeline(_state(timeline: timeline)).single
-              as p.AcpToolCallEntry;
       expect(tool.toolCall.rawInput!.length, lessThan(huge.length));
       expect(tool.toolCall.rawInput, endsWith('…'));
     });

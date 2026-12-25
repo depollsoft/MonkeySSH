@@ -37,6 +37,7 @@ import 'package:xterm/xterm.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+import '../support/fake_inline_process.dart';
 import '../support/memory_settings_service.dart';
 
 class _FakeConnector extends Fake implements AcpBridgeConnector {}
@@ -62,44 +63,6 @@ class _RecordingManager extends AcpSessionManager {
     promptCount++;
     return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
   }
-}
-
-final class _FakeInlineProcess implements AcpInlineTerminalProcess {
-  final outputController = StreamController<List<int>>.broadcast();
-  final exit = Completer<int?>();
-  final written = <List<int>>[];
-  final resizes = <(int, int)>[];
-  bool stopped = false;
-  bool closed = false;
-
-  @override
-  Stream<List<int>> get output => outputController.stream;
-
-  @override
-  Future<int?> get exitStatus => exit.future;
-
-  @override
-  void write(List<int> bytes) => written.add(bytes);
-
-  @override
-  void resize(int columns, int rows) => resizes.add((columns, rows));
-
-  @override
-  void stop() {
-    stopped = true;
-    close();
-  }
-
-  @override
-  void close() {
-    closed = true;
-    if (!exit.isCompleted) exit.complete(null);
-  }
-
-  void emit(String text) => outputController.add(utf8.encode(text));
-
-  String get writtenText =>
-      utf8.decode(written.expand((chunk) => chunk).toList());
 }
 
 const _onePixelPngBase64 =
@@ -353,7 +316,7 @@ void main() {
   group('AcpInlineTerminalCard', () {
     testWidgets('displays live output, focuses on tap, forwards keyboard & toolbar input, '
         'and supports stop/restart/expand', (tester) async {
-      final processes = <_FakeInlineProcess>[];
+      final processes = <FakeInlineProcess>[];
       final session = AcpInlineTerminalSession(
         id: 'inline-term-1',
         command: 'python3',
@@ -361,7 +324,7 @@ void main() {
         fallbackStartDelay: Duration.zero,
         start:
             ({required command, required columns, required rows, cwd}) async {
-              final proc = _FakeInlineProcess();
+              final proc = FakeInlineProcess();
               processes.add(proc);
               return proc;
             },
@@ -473,21 +436,21 @@ void main() {
     });
 
     group('once the command settles', () {
-      late List<_FakeInlineProcess> processes;
+      late List<FakeInlineProcess> processes;
       late AcpInlineTerminalSession session;
 
       Future<void> pumpCard(
         WidgetTester tester, {
         ValueNotifier<double>? width,
       }) async {
-        processes = <_FakeInlineProcess>[];
+        processes = <FakeInlineProcess>[];
         session = AcpInlineTerminalSession(
           id: 'inline-fit',
           command: 'ls',
           fallbackStartDelay: Duration.zero,
           start:
               ({required command, required columns, required rows, cwd}) async {
-                final proc = _FakeInlineProcess();
+                final proc = FakeInlineProcess();
                 processes.add(proc);
                 return proc;
               },
@@ -517,7 +480,7 @@ void main() {
 
       Future<void> finish(
         WidgetTester tester,
-        _FakeInlineProcess process,
+        FakeInlineProcess process,
       ) async {
         process.exit.complete(0);
         await process.outputController.close();
@@ -741,7 +704,7 @@ void main() {
             .thenAnswer((_) async => const HostCliLaunchPreferences());
 
         final launches = <({String command, String? cwd})>[];
-        final processes = <_FakeInlineProcess>[];
+        final processes = <FakeInlineProcess>[];
 
         final settings = MemorySettingsService();
         final secrets = SecretEncryptionService.forTesting();
@@ -775,7 +738,7 @@ void main() {
                     cwd,
                   }) async {
                     launches.add((command: command, cwd: cwd));
-                    final proc = _FakeInlineProcess();
+                    final proc = FakeInlineProcess();
                     processes.add(proc);
                     return proc;
                   },
@@ -886,7 +849,7 @@ void main() {
     );
 
     test('preserves UTF-16 surrogate pairs across budgeted inline terminal parse slices', () async {
-      final process = _FakeInlineProcess();
+      final process = FakeInlineProcess();
       final session = AcpInlineTerminalSession(
         id: 'inline-surrogate',
         command: 'printf emoji',
