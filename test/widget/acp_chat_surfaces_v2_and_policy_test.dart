@@ -219,6 +219,7 @@ void main() {
             setConfigOption: (_, _) async {},
             setModel: (_) async {},
             setMode: (_) async {},
+            setPermissionPolicy: (_) async {},
           );
 
       bool marked(Set<String> deferred) =>

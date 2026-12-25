@@ -120,7 +120,11 @@ class AcpCustomProvidersScreen extends ConsumerWidget {
               tooltip: 'More actions',
               onSelected: (action) => unawaited(switch (action) {
                 _ListAction.import => _import(context, ref),
-                _ListAction.exportAll => _exportAll(context, ref, definitions),
+                _ListAction.exportAll => _copyExport(
+                  context,
+                  ref,
+                  count: definitions.length,
+                ),
               }),
               itemBuilder: (context) => [
                 const PopupMenuItem(
@@ -267,12 +271,6 @@ class AcpCustomProvidersScreen extends ConsumerWidget {
       ),
     );
   }
-
-  Future<void> _exportAll(
-    BuildContext context,
-    WidgetRef ref,
-    List<AcpCustomProviderDefinition> definitions,
-  ) => _copyExport(context, ref, count: definitions.length);
 }
 
 Future<void> _copyExport(
@@ -511,13 +509,6 @@ class _AcpCustomProviderEditScreenState
   Future<void> _save() async {
     setState(() => _saveError = null);
     if (!(_formKey.currentState?.validate() ?? false)) return;
-    final commandError = _validate(
-      () => validateAcpLaunchCommand(_buildCommand()),
-    );
-    if (commandError != null) {
-      setState(() => _saveError = commandError);
-      return;
-    }
     setState(() => _saving = true);
     final service = ref.read(acpCustomProviderServiceProvider);
     final existing = widget.definition;
@@ -916,19 +907,17 @@ class _EditorApprovalBanner extends ConsumerWidget {
 }
 
 /// Shows the exact launch of [definition] with its fingerprint and asks the
-/// user to approve it. Completes with `true` once approved.
-Future<bool> showAcpCustomProviderReviewSheet(
+/// user to approve it.
+Future<void> showAcpCustomProviderReviewSheet(
   BuildContext context,
   AcpCustomProviderDefinition definition,
-) async =>
-    await showModalBottomSheet<bool>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (_) => _ReviewSheet(definition: definition),
-    ) ??
-    false;
+) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  builder: (_) => _ReviewSheet(definition: definition),
+);
 
 class _ReviewSheet extends ConsumerStatefulWidget {
   const _ReviewSheet({required this.definition});
@@ -955,7 +944,7 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
             widget.definition.id,
             reviewedFingerprint: widget.definition.fingerprint,
           );
-      if (mounted) Navigator.of(context).pop(true);
+      if (mounted) Navigator.of(context).pop();
     } on AcpCustomProviderException catch (error) {
       if (mounted) setState(() => _error = error.message);
     } on Object {
@@ -1131,7 +1120,7 @@ class _ReviewSheetState extends ConsumerState<_ReviewSheet> {
                 child: OutlinedButton(
                   onPressed: _approving
                       ? null
-                      : () => Navigator.of(context).pop(false),
+                      : () => Navigator.of(context).pop(),
                   child: const Text('Not now'),
                 ),
               ),

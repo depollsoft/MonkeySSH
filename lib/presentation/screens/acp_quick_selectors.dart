@@ -22,8 +22,8 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   required Future<void> Function(String configId, Object value) setConfigOption,
   required Future<void> Function(String value) setModel,
   required Future<void> Function(String value) setMode,
-  Future<void> Function(AcpPermissionPolicy policy)? setPermissionPolicy,
-  Future<void> Function({required bool enabled})? setAutoApprovePermissions,
+  required Future<void> Function(AcpPermissionPolicy policy)
+  setPermissionPolicy,
   AcpProviderChatState? providerChatState,
   AcpProviderPromptSender? sendPrompt,
   List<AcpHandoffAgent> switchAgents = const <AcpHandoffAgent>[],
@@ -290,23 +290,8 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
               description: 'Auto-approve supported actions for this session.',
             ),
           ],
-          onSelected: (value) {
-            final policy = AcpPermissionPolicy.values.firstWhere(
-              (candidate) => candidate.name == value,
-              orElse: () => value == 'true'
-                  ? AcpPermissionPolicy.yolo
-                  : AcpPermissionPolicy.ask,
-            );
-            if (setPermissionPolicy != null) {
-              return setPermissionPolicy(policy);
-            }
-            if (setAutoApprovePermissions != null) {
-              return setAutoApprovePermissions(
-                enabled: policy == AcpPermissionPolicy.yolo,
-              );
-            }
-            return Future<void>.value();
-          },
+          onSelected: (value) =>
+              setPermissionPolicy(AcpPermissionPolicy.values.byName(value)),
         ),
       );
     }
