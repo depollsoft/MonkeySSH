@@ -285,6 +285,70 @@ void main() {
     );
   });
 
+  test('finds an entry again after a load numbered them anew', () {
+    AcpStatusEntry announced(int id, String group) =>
+        AcpStatusEntry(id: 'activity-$id', groupId: group, message: 'Agent');
+    AcpStatusEntry compacted(int id) =>
+        AcpStatusEntry(id: 'activity-$id', message: 'Compacted');
+    AcpAssistantMessageEntry said(int id, String text) =>
+        AcpAssistantMessageEntry(id: 'msg-$id', markdown: text);
+    AcpModelChangeEntry switched(int id, String model) => AcpModelChangeEntry(
+      id: 'model-change-$id',
+      previousModelLabel: 'A',
+      modelLabel: model,
+    );
+    AcpPlanEntry planned(String id, String text) => AcpPlanEntry(
+      id: id,
+      plan: AcpPlan(markdown: text),
+    );
+    const warning = AcpStatusEntry(id: 'status-warning', message: 'Missing');
+    final before = [
+      announced(0, 'two'),
+      compacted(1),
+      switched(2, 'C'),
+      said(3, 'cut short'),
+      said(4, 'Done'),
+      planned('activity-5', 'new'),
+      planned('plan', 'now'),
+      warning,
+    ];
+    final now = [
+      announced(0, 'one'),
+      compacted(1),
+      switched(2, 'B'),
+      said(3, 'Done'),
+      planned('activity-4', 'old'),
+      announced(5, 'two'),
+      compacted(6),
+      switched(7, 'C'),
+      said(8, 'not cut short'),
+      said(9, 'Done'),
+      planned('activity-10', 'new'),
+      planned('plan', 'now'),
+    ];
+    expect(
+      [for (final entry in before) acpEntryIdAfterLoad(before, now, entry.id)],
+      [
+        'activity-5',
+        'activity-6',
+        'model-change-7',
+        'msg-8',
+        'msg-9',
+        'activity-10',
+        'plan',
+        // Gone with the load, so the last one stands in.
+        'plan',
+      ],
+    );
+    expect(
+      [
+        for (final entry in before)
+          acpEntryIdAfterLoad(before, before, entry.id),
+      ],
+      [for (final entry in before) entry.id],
+    );
+  });
+
   testWidgets('says what becomes of the earlier messages', (tester) async {
     Future<void> show(AcpThreadEarlierMessages? earlier) => tester.pumpWidget(
       wrap(

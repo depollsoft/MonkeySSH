@@ -216,7 +216,8 @@ const double _unreadDividerWideWidth = 840;
 /// conversation the same message has another ID. It reads the same as before.
 /// Of several that do, it is the one as far from the end as it was. One that
 /// reads differently, such as the first of a part, is taken to be there too.
-String? _entryIdAfterLoad(
+@visibleForTesting
+String? acpEntryIdAfterLoad(
   List<AcpTimelineEntry> before,
   List<AcpTimelineEntry> now,
   String id,
@@ -225,7 +226,8 @@ String? _entryIdAfterLoad(
   int conversationLength(List<AcpTimelineEntry> entries) =>
       entries.lastIndexWhere(
         (entry) => switch (entry) {
-          AcpPlanEntry() || AcpUsageEntry() => false,
+          AcpPlanEntry(:final id) => id != 'plan',
+          AcpUsageEntry() => false,
           AcpStatusEntry(:final id) => !id.startsWith('status-'),
           _ => true,
         },
@@ -239,7 +241,20 @@ String? _entryIdAfterLoad(
     ),
     AcpAssistantMessageEntry(:final markdown) => ('assistant', markdown),
     AcpThoughtEntry(:final markdown) => ('thought', markdown),
-    _ => entry.id,
+    AcpStatusEntry(:final groupId?) => ('subagent', groupId),
+    AcpStatusEntry(:final message, :final body) => (
+      'status',
+      message,
+      body?.markdown,
+    ),
+    AcpQuestionResponseEntry(:final displayText) => ('response', displayText),
+    AcpModelChangeEntry(:final displayText) => ('model', displayText),
+    AcpPlanEntry(:final plan) => ('plan', plan),
+    // Named by the agent or this app, not by their place.
+    AcpToolCallEntry() ||
+    AcpSubagentTranscriptEntry() ||
+    AcpInlineTerminalEntry() ||
+    AcpUsageEntry() => entry.id,
   };
 
   final index = before.indexWhere((entry) => entry.id == id);
@@ -948,7 +963,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (loadedAnew && previousEntries != null) {
       String? idNow(String? id) => id == null
           ? null
-          : _entryIdAfterLoad(previousEntries, widget.entries, id);
+          : acpEntryIdAfterLoad(previousEntries, widget.entries, id);
 
       if (previousAnchor case final anchor?) {
         final id = idNow(anchor.entryId);
