@@ -99,7 +99,11 @@ class _AttachmentTile extends StatelessWidget {
           'Attachment ${attachment.name}'
           '${failed ? ', failed to prepare' : ''}',
       child: ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 120, maxWidth: 220),
+        constraints: BoxConstraints(
+          minWidth: 120,
+          // Room for the second button, so the text keeps its width.
+          maxWidth: failed ? 264 : 220,
+        ),
         child: DecoratedBox(
           decoration: BoxDecoration(
             color: scheme.surfaceContainerHighest,
@@ -172,18 +176,17 @@ class _AttachmentTile extends StatelessWidget {
                     ),
                     icon: const Icon(Icons.refresh, size: 18),
                     onPressed: enabled ? onRetry : null,
-                  )
-                else
-                  IconButton(
-                    tooltip: 'Remove ${attachment.name}',
-                    visualDensity: VisualDensity.compact,
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
-                    ),
-                    icon: const Icon(Icons.close, size: 18),
-                    onPressed: (enabled && !uploading) ? onRemove : null,
                   ),
+                IconButton(
+                  tooltip: 'Remove ${attachment.name}',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(
+                    minWidth: 44,
+                    minHeight: 44,
+                  ),
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: (enabled && !uploading) ? onRemove : null,
+                ),
               ],
             ),
           ),
