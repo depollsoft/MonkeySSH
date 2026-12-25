@@ -687,7 +687,8 @@ void registerWidgetAppLinkNavigationTests() {
         // Each one replaced the stack, leaving Connections underneath.
         router.pop();
         await tester.pumpAndSettle();
-        expect(router.state.uri.toString(), '/?tab=connections');
+        expect(router.state.uri.path, '/');
+        expect(router.state.uri.queryParameters['tab'], 'connections');
         expect(router.canPop(), isFalse);
       });
 
