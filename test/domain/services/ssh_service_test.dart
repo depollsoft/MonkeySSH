@@ -1962,6 +1962,38 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       verifyNever(() => late.stdout);
     });
 
+    testWidgets('bounds watcher starts while process roots keep changing', (
+      tester,
+    ) async {
+      final client = MockSshClient();
+      final session = _testSession(client);
+      var opens = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            opens++;
+            await Future<void>.delayed(const Duration(seconds: 3));
+            await session.updateAutomaticPortForwardProcessRoots({opens});
+            final watcher = MockSessionWithChannel();
+            when(() => watcher.done).thenAnswer((_) async {});
+            return watcher;
+          });
+
+      bool? started;
+      unawaited(
+        session
+            .startAutomaticPortForwardWatcher(generation: 0)
+            .then((value) => started = value),
+      );
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 3));
+      expect(opens, 3);
+      expect(started, isNull);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 3));
+      expect(started, isFalse);
+      expect(opens, 4);
+    });
+
     test(
       'reapplies the watcher snapshot when only exclusions change',
       () async {
