@@ -204,10 +204,26 @@ void registerKittyKeyboardTests() {
       expect(press('@'), isTrue);
       expect(output.removeLast(), '\x1b[113;1;64u');
 
+      // Without its text, the key still differs from a plain Q.
+      terminal.write('\x1b[=8u');
+      expect(press('@'), isTrue);
+      expect(output.removeLast(), '\x1b[113;7u');
+
       // Without all keys reported, the character arrives as text input.
-      terminal.write('\x1b[=1u');
-      expect(press('@'), isFalse);
-      expect(output, isEmpty);
+      for (final flags in [0, 1]) {
+        terminal.write('\x1b[=${flags}u');
+        expect(press('@'), isFalse);
+        expect(
+          terminal.keyInput(
+            TerminalKey.space,
+            ctrl: true,
+            alt: true,
+            character: '\u00a0',
+          ),
+          isFalse,
+        );
+        expect(output, isEmpty);
+      }
 
       // A shortcut stays a shortcut, whatever the platform calls its text.
       for (final character in [null, 'q', 'Q', '\x11']) {

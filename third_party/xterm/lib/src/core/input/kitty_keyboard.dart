@@ -89,12 +89,17 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
   if (key == null) {
     return null;
   }
-  if (_isTypedWithAltGr(event, key)) {
+
+  final reportAll = flags & KittyKeyboardFlags.reportAllKeysAsEscapeCodes != 0;
+  final reportAssociatedText =
+      flags & KittyKeyboardFlags.reportAssociatedText != 0;
+  if (isTypedWithAltGr(event) && (!reportAll || reportAssociatedText)) {
     // The keyboard layout used up Ctrl and Alt, so this is text, not a chord.
+    // A program that gets keys without their text still sees both modifiers,
+    // or it would take AltGr+Q for a plain Q.
     event = event.copyWith(ctrl: false, alt: false);
   }
 
-  final reportAll = flags & KittyKeyboardFlags.reportAllKeysAsEscapeCodes != 0;
   final reportEventTypes = flags & KittyKeyboardFlags.reportEventTypes != 0;
   if (key.isModifierOrLock && !reportAll) {
     return null;
@@ -141,7 +146,7 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
       event.shift && flags & KittyKeyboardFlags.reportAlternateKeys != 0;
   // A chord or a release types nothing.
   final reportText = reportAll &&
-      flags & KittyKeyboardFlags.reportAssociatedText != 0 &&
+      reportAssociatedText &&
       key.isText &&
       !isRelease &&
       !(event.alt || event.ctrl || event.meta);
@@ -160,12 +165,14 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
 /// Whether [event] is AltGr typing a character, such as `@` with AltGr+Q on a
 /// German keyboard. Windows reports AltGr as Ctrl+Alt. A Ctrl+Alt shortcut
 /// types nothing, a control character, or the key's own character.
-bool _isTypedWithAltGr(TerminalKeyboardEvent event, _KittyKey key) {
+bool isTypedWithAltGr(TerminalKeyboardEvent event) {
   final character = event.character;
-  return event.ctrl &&
-      event.alt &&
+  if (!event.ctrl || !event.alt || character == null) {
+    return false;
+  }
+  final key = _kittyKeyFor(event.key);
+  return key != null &&
       key.isText &&
-      character != null &&
       _associatedTextCodepoints(character) != null &&
       character != key.usText(shift: false) &&
       character != key.usText(shift: true);

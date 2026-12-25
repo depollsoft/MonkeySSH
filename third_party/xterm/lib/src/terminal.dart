@@ -638,6 +638,11 @@ class Terminal
       return false;
     }
 
+    if (isTypedWithAltGr(event)) {
+      // The character arrives as text input. AltGr+Space is not Ctrl+Space.
+      return false;
+    }
+
     var output = inputHandler?.call(event);
     if (key == TerminalKey.backspace &&
         _backarrowKeyMode &&

@@ -1630,6 +1630,33 @@ void registerWidgetTerminalTextInputHandlerTests() {
         await disposeTerminalInputHarness(tester, harness);
       });
 
+      testWidgets('toolbar Ctrl and Alt are not taken for AltGr', (
+        tester,
+      ) async {
+        final harness = await pumpTerminalInputHarness(
+          tester,
+          attachController: false,
+          initialTerminalOutput: '\x1b[>24u',
+          resolveTerminalKeyModifiers: () =>
+              (ctrl: true, alt: true, shift: false),
+        );
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        harness.terminalOutput.clear();
+        // Shift+7 on a German keyboard.
+        await tester.sendKeyDownEvent(
+          LogicalKeyboardKey.digit7,
+          character: '/',
+        );
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.digit7);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pump();
+
+        expect(harness.terminalOutput, <String>['\x1b[55;8u']);
+
+        await disposeTerminalInputHarness(tester, harness);
+      });
+
       testWidgets('keeps ctrl combos working while IME composition is active', (
         tester,
       ) async {
