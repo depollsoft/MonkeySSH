@@ -438,6 +438,12 @@ Also [the rooted guide](/docs/guide.md).
 SftpFileAttrs _directoryAttrs() =>
     SftpFileAttrs(mode: const SftpFileMode.value(1 << 14));
 
+SftpName _linkEntry(String name) => SftpName(
+  filename: name,
+  longname: name,
+  attr: SftpFileAttrs(mode: const SftpFileMode.value((1 << 15) + (1 << 13))),
+);
+
 SftpName _directoryEntry(String name) =>
     SftpName(filename: name, longname: name, attr: _directoryAttrs());
 
@@ -827,6 +833,44 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('cancelled'), findsOneWidget);
+    });
+
+    testWidgets('a file picker opens linked folders and selects linked files', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final sftp = _MockSftpClient();
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      when(sshClient.sftp).thenAnswer((_) async => sftp);
+      when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+      when(() => sftp.listdir('/home/demo'))
+          .thenAnswer((_) async => [_linkEntry('folder')]);
+      when(() => sftp.stat('/home/demo/folder'))
+          .thenAnswer((_) async => _directoryAttrs());
+      when(() => sftp.listdir('/home/demo/folder'))
+          .thenAnswer((_) async => [_linkEntry('notes.txt')]);
+      when(() => sftp.stat('/home/demo/folder/notes.txt'))
+          .thenAnswer((_) async => _fileAttrs());
+
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const _SftpSelectionHost(
+            hostId: 1,
+            connectionId: 7,
+            constraints: RemoteFilePickerConstraints(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('folder'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.check_circle), findsNothing);
+      await tester.tap(find.text('notes.txt'));
+      await tester.pumpAndSettle();
+
+      expect(find.byIcon(Icons.check_circle), findsOneWidget);
     });
 
     testWidgets(
@@ -2219,8 +2263,12 @@ void main() {
         expect(find.text('Renamed to "new.txt"'), findsOneWidget);
       });
 
-      testWidgets('can change only the case of a name', (tester) async {
+      testWidgets('changes only the case on a host that ignores case', (
+        tester,
+      ) async {
         final sftp = await _pumpCrashlyticsBrowser(tester);
+        when(() => sftp.renameNoReplace(any(), any()))
+            .thenThrow(SftpStatusError(SftpStatusCode.failure, 'exists'));
         when(() => sftp.rename(any(), any())).thenAnswer((_) async {});
 
         await rename(tester, 'notes.txt', 'Notes.txt');
@@ -2228,6 +2276,24 @@ void main() {
         verify(
           () => sftp.rename('/home/demo/notes.txt', '/home/demo/Notes.txt'),
         ).called(1);
+        expect(find.text('Renamed to "Notes.txt"'), findsOneWidget);
+      });
+
+      testWidgets('keeps a file that has the other case of the name', (
+        tester,
+      ) async {
+        final sftp = await _pumpCrashlyticsBrowser(tester);
+        when(() => sftp.renameNoReplace(any(), any()))
+            .thenThrow(SftpStatusError(SftpStatusCode.failure, 'exists'));
+        // It appeared after the folder was listed.
+        when(() => sftp.listdir('/home/demo')).thenAnswer(
+          (_) async => [_fileEntry('notes.txt'), _fileEntry('Notes.txt')],
+        );
+
+        await rename(tester, 'notes.txt', 'Notes.txt');
+
+        expect(find.text('"Notes.txt" already exists here'), findsOneWidget);
+        verifyNever(() => sftp.rename(any(), any()));
       });
 
       testWidgets('rejects a path', (tester) async {
@@ -2246,15 +2312,7 @@ void main() {
       ) async {
         final sftp = await _pumpCrashlyticsBrowser(
           tester,
-          entries: [
-            SftpName(
-              filename: 'current',
-              longname: 'current',
-              attr: SftpFileAttrs(
-                mode: const SftpFileMode.value((1 << 15) + (1 << 13)),
-              ),
-            ),
-          ],
+          entries: [_linkEntry('current')],
         );
         when(
           () => sftp.stat('/home/demo/current'),
@@ -2279,6 +2337,32 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets('the last of two tapped links opens', (tester) async {
+      final sftp = await _pumpCrashlyticsBrowser(
+        tester,
+        entries: [_linkEntry('first'), _linkEntry('second')],
+      );
+      final lookups = {
+        for (final name in ['first', 'second'])
+          name: Completer<SftpFileAttrs>(),
+      };
+      for (final MapEntry(key: name, value: lookup) in lookups.entries) {
+        when(() => sftp.stat('/home/demo/$name'))
+            .thenAnswer((_) => lookup.future);
+        when(() => sftp.listdir('/home/demo/$name'))
+            .thenAnswer((_) async => [_fileEntry('in-$name.txt')]);
+        await tester.tap(find.text(name));
+      }
+
+      lookups['first']!.complete(_directoryAttrs());
+      await tester.pumpAndSettle();
+      lookups['second']!.complete(_directoryAttrs());
+      await tester.pumpAndSettle();
+
+      expect(find.text('in-second.txt'), findsOneWidget);
+      verifyNever(() => sftp.listdir('/home/demo/first'));
+    });
 
     testWidgets(
       'video cancellation owns a failed remote close and removes cache',

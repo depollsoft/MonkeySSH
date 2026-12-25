@@ -351,6 +351,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   final ScrollController _fileListScrollController = ScrollController();
   String _currentPath = '/';
   int _directoryRequest = 0;
+  int _entryTap = 0;
   final _folderRevision = ValueNotifier<int>(0);
   ({String path, Route<Object?> route})? _folderPreview;
   List<SftpName> _files = [];
@@ -2246,11 +2247,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   void _handleFileTap(SftpName file, {String? directory}) {
     _clearHighlightedFile();
-    if (_selectionActive && !file.attr.isDirectory) {
-      _toggleRemoteFileSelection(file);
-      return;
-    }
-    if (file.attr.isSymbolicLink) {
+    _entryTap++;
+    // A batch selection takes the link itself. A file picker can open folders.
+    if (file.attr.isSymbolicLink && (_isSelectionMode || !_selectionActive)) {
       unawaited(_openSymbolicLink(file, directory: directory ?? _currentPath));
       return;
     }
@@ -2267,6 +2266,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final sftp = _sftp;
     if (sftp == null) return;
     final request = _directoryRequest;
+    final tap = _entryTap;
     final path = joinRemotePath(directory, link.filename);
     var isDirectory = false;
     try {
@@ -2278,7 +2278,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       // Opening it as a file reports what is wrong with the link.
     }
-    if (!mounted || request != _directoryRequest) return;
+    if (!mounted || request != _directoryRequest || tap != _entryTap) return;
     if (isDirectory) {
       await _navigateTo(path);
     } else {
@@ -2287,6 +2287,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   void _openEntry(SftpName file, {String? directory}) {
+    if (_selectionActive && !file.attr.isDirectory) {
+      _toggleRemoteFileSelection(file);
+      return;
+    }
     if (_movingFiles != null && !file.attr.isDirectory) {
       _showMessage('Open the destination folder, then tap Move here.');
       return;
@@ -2614,22 +2618,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     final sftp = _sftp;
     if (newName != null && newName != file.filename && sftp != null) {
-      final from = joinRemotePath(_currentPath, file.filename);
-      final to = joinRemotePath(_currentPath, newName);
-      // On a host that ignores case, the new spelling of a name finds the item
-      // itself.
-      final isNewSpelling =
-          newName.toLowerCase() == file.filename.toLowerCase() &&
-          !_files.any((other) => other.filename == newName);
       try {
-        if (isNewSpelling) {
-          await sftp.rename(from, to);
-        } else {
-          if (await _remoteEntryExists(sftp, to)) {
-            _showMessage('"$newName" already exists here');
-            return;
-          }
-          await sftp.renameNoReplace(from, to);
+        if (!await _renameWithoutReplacing(sftp, file.filename, newName)) {
+          _showMessage('"$newName" already exists here');
+          return;
         }
         await _loadDirectory(_currentPath);
         _showMessage('Renamed to "$newName"');
@@ -2644,6 +2636,33 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         );
       }
     }
+  }
+
+  /// Renames an item of the current folder. False when [to] is taken.
+  Future<bool> _renameWithoutReplacing(
+    SftpClient sftp,
+    String from,
+    String to,
+  ) async {
+    final directory = _currentPath;
+    final source = joinRemotePath(directory, from);
+    final target = joinRemotePath(directory, to);
+    final onlyCaseDiffers = from.toLowerCase() == to.toLowerCase();
+    if (!onlyCaseDiffers && await _remoteEntryExists(sftp, target)) {
+      return false;
+    }
+    try {
+      await sftp.renameNoReplace(source, target);
+      return true;
+    } on SftpStatusError {
+      if (!onlyCaseDiffers) rethrow;
+    }
+    // A host that ignores case refuses because the new spelling finds the item
+    // itself. Its listing shows whether another item has that name.
+    final entries = await sftp.listdir(directory);
+    if (entries.any((entry) => entry.filename == to)) return false;
+    await sftp.rename(source, target);
+    return true;
   }
 
   Future<void> _deleteFile(SftpName file) async {
