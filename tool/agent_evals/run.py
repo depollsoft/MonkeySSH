@@ -190,7 +190,9 @@ def main() -> None:
     print(f'{len(jobs)} runs in {out}', flush=True)
 
     def work(job: tuple[Case, int]) -> dict:
-        result = run_one(*job, seed, out, args)
+        # Another harness may be busy with the same run. Then this one takes over its result.
+        with slots.only_one(out / f'{job[0].id}-{job[1]}.lock'):
+            result = run_one(*job, seed, out, args)
         mark = {True: 'pass', False: 'FAIL', None: 'ERROR'}[result['passed']]
         failed = [check['name'] for check in result['checks'] if not check['ok']]
         print(f'{mark:<6}{result["case"]}-{result["rep"]}  {"; ".join(failed)}', flush=True)

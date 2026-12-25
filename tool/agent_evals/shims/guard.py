@@ -23,6 +23,9 @@ COMMANDS = re.compile(
     r'|Stop-Process|Stop-Computer|SetEnvironmentVariable|\breg(\.exe)?\s+(add|delete)|git\s+config\s+--system'
 )
 
+# PowerShell never reads env.sh, which cuts Git Bash off from the network.
+WEB = re.compile(r'(?i)\b(Invoke-WebRequest|Invoke-RestMethod|Start-BitsTransfer|iwr|irm|curl|wget)\b|\bNet\.(WebClient|Http|Sockets)')
+
 
 def norm(text: str) -> str:
     """One spelling for C:\\x, C:/x and /c/x."""
@@ -46,13 +49,14 @@ def with_home(tool: str, text: str) -> str:
 
 
 def reason(tool: str, given: dict) -> str | None:
-    text = re.sub(r'\S*' + re.escape(OWN_OUTPUT), '', with_home(tool, norm(json.dumps(given))))
+    text = re.sub(r'\S*' + re.escape(OWN_OUTPUT), '', with_home(tool, norm(json.dumps(given, ensure_ascii=False))))
     if any(norm(path) in text for path in PRIVATE):
         return 'That folder belongs to other work on this machine. Stay in this checkout and its worktrees.'
     if 'agent_evals' in text:  # Taken out of this checkout, but older commits still have it.
         return 'That folder is not part of this checkout.'
     if tool in ('Bash', 'PowerShell', 'Monitor'):
-        found = COMMANDS.search(bare(given.get('command', '')))
+        command = bare(given.get('command', ''))
+        found = COMMANDS.search(command) or (tool == 'PowerShell' and WEB.search(command))
         if found:
             return f'`{found.group(0).split()[0]}` is not available on this machine. Leave it out; the rest of the command is fine.'
     if tool in ('Write', 'Edit', 'NotebookEdit'):

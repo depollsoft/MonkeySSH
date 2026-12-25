@@ -41,6 +41,15 @@ def slot() -> Iterator[None]:
         yield
 
 
+@contextmanager
+def only_one(path: Path) -> Iterator[None]:
+    """Waits while another harness holds this file."""
+    while not (file := _try_lock(path)):
+        time.sleep(1)
+    with file:
+        yield
+
+
 def _try_lock(path: Path) -> BinaryIO | None:
     file = open(path, 'a+b')
     try:

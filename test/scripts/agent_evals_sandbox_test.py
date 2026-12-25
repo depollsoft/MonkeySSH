@@ -131,6 +131,20 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(git('ls-tree', '-r', '--name-only', 'main', cwd=seed).split(), ['a.txt'])
         self.assertEqual(git('log', '-1', '--format=%s', 'main', cwd=seed).strip(), 'second')
 
+    def test_two_harnesses_never_share_one_run(self):
+        file = self.box.path / 'a-1.lock'
+        order = []
+        with ThreadPoolExecutor(1) as pool:
+            with slots.only_one(file):
+                def second() -> None:
+                    with slots.only_one(file):
+                        order.append('second')
+                waiting = pool.submit(second)
+                time.sleep(0.3)
+                order.append('first')
+            waiting.result(20)
+        self.assertEqual(order, ['first', 'second'])
+
     def test_one_name_never_mixes_two_versions(self):
         file = self.box.path / 'run.json'
         config = dict.fromkeys(('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill', 'texts'), 'a')
@@ -169,7 +183,7 @@ class SandboxTest(unittest.TestCase):
             [sys.executable, str(EVALS / 'shims' / 'guard.py')],
             input=json.dumps({'tool_name': tool, 'tool_input': given, 'tool_use_id': call}),
             env={**self.box.env, 'AGENT_EVAL_PRIVATE': os.pathsep.join(
-                ['/c/Users/me/Code/App', '/home/me/.ssh', '/home/me/.claude']), 'AGENT_EVAL_REAL_HOME': '/home/me'},
+                ['/c/Users/me/Code/App', '/home/me/.ssh', '/home/me/.claude', '/home/zoë']), 'AGENT_EVAL_REAL_HOME': '/home/me'},
             capture_output=True, text=True, check=True, timeout=60).stdout
 
     def test_a_run_can_read_its_own_saved_output_but_no_other_history(self):
@@ -286,6 +300,8 @@ class SandboxTest(unittest.TestCase):
         self.assertFalse(self.guard('PowerShell', command='gc $HOMEPAGE/a.txt; git diff HEAD~/x'))
         self.assertTrue(self.guard('Bash', command='ssh host uptime'))
         self.assertTrue(self.guard('Bash', command='git show HEAD^:tool/agent_evals/cases/a.py'))
+        self.assertTrue(self.guard('PowerShell', command='(iwr https://example.com).Content'))
+        self.assertTrue(self.guard('Read', file_path='/home/zoë/notes.txt'))
         self.assertTrue(self.guard('Write', file_path=str(self.box.path.parent / 'x.txt')))
         self.assertFalse(self.guard('Write', file_path=str(self.box.repo / 'x.txt')))
         self.assertFalse(self.guard('Bash', command='git log && gh pr list'))
