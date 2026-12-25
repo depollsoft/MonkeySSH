@@ -9,9 +9,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/agent_changelog.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/services/agent_changelog_service.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -24,6 +26,19 @@ import '../helpers/tooltip_finder.dart';
 class _MockAgentManagementService extends Mock
     implements AgentManagementService {}
 
+class _FakeChangelogs extends Fake implements AgentChangelogService {
+  final requests = <AgentRuntimeInfo>[];
+  Exception? failure;
+  AgentChangelog changelog = const AgentChangelog(releases: []);
+
+  @override
+  Future<AgentChangelog> load(AgentRuntimeInfo runtime) async {
+    requests.add(runtime);
+    if (failure case final failure?) throw failure;
+    return changelog;
+  }
+}
+
 void main() {
   late _MockAgentManagementService service;
   late MockSshSession session;
@@ -31,8 +46,10 @@ void main() {
   late List<AgentRuntimeInfo> runtimes;
   late MonetizationState access;
   late MockMonetizationService billing;
+  late _FakeChangelogs changelogs;
 
   setUp(() {
+    changelogs = _FakeChangelogs();
     access = const MonetizationState(
       billingAvailability: MonetizationBillingAvailability.available,
       entitlements: MonetizationEntitlements.pro(),
@@ -103,6 +120,7 @@ void main() {
           monetizationStateProvider.overrideWith(
             (ref) => states ?? Stream.value(access),
           ),
+          agentChangelogServiceProvider.overrideWithValue(changelogs),
         ],
         child: MaterialApp(
           builder: textScaler == null
@@ -174,6 +192,232 @@ void main() {
     );
     runtimes[index] = runtime;
   }
+
+  group('changelog', () {
+    const claude = ValueKey('agent-changelog-cli:claude');
+    const adapter = ValueKey('agent-changelog-acp:claude');
+
+    AgentChangelogRelease release(String version, {int changes = 1}) =>
+        AgentChangelogRelease(
+          version: version,
+          date: DateTime.utc(2026, 12, 23),
+          blocks: [
+            '### Fixes',
+            for (var n = 1; n <= changes; n++) '- Change $n of $version',
+          ],
+        );
+
+    Future<void> tapOn(WidgetTester tester, Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('lists what an update adds once it is opened', (tester) async {
+      changelogs.changelog = AgentChangelog(
+        since: '1.0.0',
+        releases: [
+          release('1.1.0', changes: 8),
+          for (var patch = 6; patch > 0; patch--) release('1.0.$patch'),
+        ],
+      );
+      await pumpScreen(tester);
+      expect(find.text('Changes since v1.0.0'), findsOneWidget);
+      expect(changelogs.requests, isEmpty);
+
+      await tapOn(tester, find.byKey(claude));
+      expect(changelogs.requests.single.definition.id, 'cli:claude');
+      expect(find.text('7 releases'), findsOneWidget);
+      expect(find.text('v1.1.0'), findsOneWidget);
+      expect(find.text('Dec 23, 2026'), findsNWidgets(5));
+      expect(find.text('Change 5 of 1.1.0'), findsOneWidget);
+      expect(find.text('Change 6 of 1.1.0'), findsNothing);
+
+      await tapOn(tester, find.text('Show 3 more changes'));
+      expect(find.text('Change 8 of 1.1.0'), findsOneWidget);
+      await tapOn(tester, find.text('Show fewer changes'));
+      expect(find.text('Change 8 of 1.1.0'), findsNothing);
+
+      expect(find.text('v1.0.2'), findsNothing);
+      await tapOn(tester, find.text('Show 2 older releases'));
+      expect(find.text('v1.0.1'), findsOneWidget);
+      expect(find.textContaining('older release'), findsNothing);
+      expect(find.text('Full changelog'), findsOneWidget);
+
+      await tapOn(tester, find.byKey(claude));
+      expect(find.text('v1.1.0'), findsNothing);
+      expect(changelogs.requests, hasLength(1));
+    });
+
+    testWidgets('asks for the notes again each time it is opened', (
+      tester,
+    ) async {
+      changelogs.changelog = AgentChangelog(
+        unpublishedVersion: '1.1.0',
+        releases: [release('1.0.0')],
+      );
+      await pumpScreen(tester);
+      await tapOn(tester, find.byKey(claude));
+      expect(find.text('v1.1.0 has no release notes'), findsOneWidget);
+      await tapOn(tester, find.byKey(claude));
+
+      changelogs.changelog = AgentChangelog(
+        since: '1.0.0',
+        releases: [release('1.1.0')],
+      );
+      await tapOn(tester, find.byKey(claude));
+      expect(changelogs.requests, hasLength(2));
+      expect(find.text('v1.1.0 has no release notes'), findsNothing);
+      expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
+      await tapOn(tester, find.byKey(claude));
+
+      // The notes it already has are better than an error.
+      changelogs.failure = const AgentChangelogException('offline');
+      await tapOn(tester, find.byKey(claude));
+      expect(changelogs.requests, hasLength(3));
+      expect(find.text('Could not load the changelog.'), findsNothing);
+      expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
+    });
+
+    testWidgets('offers the latest changes of an agent that is not installed', (
+      tester,
+    ) async {
+      final definition = runtimes[1].definition;
+      final details = find.byKey(ValueKey('agent-details-${definition.id}'));
+      final toggle = find.byKey(ValueKey('agent-changelog-${definition.id}'));
+      replaceRuntime(
+        AgentRuntimeInfo(
+          definition: definition,
+          status: AgentRuntimeStatus.notInstalled,
+        ),
+      );
+      changelogs.changelog = AgentChangelog(releases: [release('3.0.0')]);
+      await pumpScreen(tester);
+      await tapOn(
+        tester,
+        find.byKey(const ValueKey('agent-absent-toggle-cli')),
+      );
+      expect(toggle, findsNothing);
+      await tapOn(tester, details);
+      expect(inRow(definition.id, find.text('Latest changes')), findsOneWidget);
+      await tapOn(tester, toggle);
+      expect(find.text('Change 1 of 3.0.0'), findsOneWidget);
+    });
+
+    testWidgets('offers the latest changes in the details without an update', (
+      tester,
+    ) async {
+      changelogs.changelog = AgentChangelog(releases: [release('1.0.0')]);
+      await pumpScreen(tester);
+      expect(find.byKey(adapter), findsNothing);
+      await tapOn(
+        tester,
+        find.byKey(const ValueKey('agent-details-acp:claude')),
+      );
+      expect(find.text('Latest changes'), findsOneWidget);
+      await tapOn(tester, find.byKey(adapter));
+      expect(find.text('Change 1 of 1.0.0'), findsOneWidget);
+
+      // Folding the details does not take away what is being read.
+      await tapOn(
+        tester,
+        find.byKey(const ValueKey('agent-details-acp:claude')),
+      );
+      expect(find.text('Change 1 of 1.0.0'), findsOneWidget);
+    });
+
+    testWidgets('says when an update has no notes', (tester) async {
+      changelogs.changelog = AgentChangelog(
+        unpublishedVersion: '1.1.0',
+        releases: [release('1.0.0')],
+      );
+      await pumpScreen(tester);
+      await tapOn(tester, find.byKey(claude));
+      expect(find.text('v1.1.0 has no release notes'), findsOneWidget);
+    });
+
+    testWidgets('says when it does not reach the installed version', (
+      tester,
+    ) async {
+      changelogs.changelog = AgentChangelog(
+        since: '1.0.0',
+        reachesInstalled: false,
+        releases: [release('1.1.0')],
+      );
+      await pumpScreen(tester);
+      await tapOn(tester, find.byKey(claude));
+      expect(find.text('1+ releases'), findsOneWidget);
+    });
+
+    testWidgets('can retry a changelog that did not load', (tester) async {
+      changelogs.failure = const AgentChangelogException('offline');
+      await pumpScreen(tester);
+      await tapOn(tester, find.byKey(claude));
+      expect(find.text('Could not load the changelog.'), findsOneWidget);
+      expect(find.text('Full changelog'), findsOneWidget);
+
+      changelogs
+        ..failure = null
+        ..changelog = AgentChangelog(
+          since: '1.0.0',
+          releases: [release('1.1.0')],
+        );
+      await tapOn(tester, find.text('Retry'));
+      expect(find.text('Could not load the changelog.'), findsNothing);
+      expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
+    });
+
+    testWidgets('reloads when the update has been installed', (tester) async {
+      changelogs.changelog = AgentChangelog(
+        since: '1.0.0',
+        releases: [release('1.1.0')],
+      );
+      await pumpScreen(tester);
+      await tapOn(tester, find.byKey(claude));
+      replaceRuntime(
+        AgentRuntimeInfo(
+          definition: runtimes.first.definition,
+          status: AgentRuntimeStatus.installed,
+          installedVersion: '1.1.0',
+          latestVersion: '1.1.0',
+          executablePath: runtimes.first.executablePath,
+          managedByPackageManager: true,
+        ),
+      );
+      changelogs.changelog = AgentChangelog(
+        releases: [release('1.1.0'), release('1.0.0')],
+      );
+      await tapOn(
+        tester,
+        find.byKey(const ValueKey('agent-management-refresh')),
+      );
+      expect(find.text('Latest changes'), findsOneWidget);
+      expect(find.text('v1.0.0'), findsOneWidget);
+      expect(changelogs.requests, hasLength(2));
+    });
+
+    testWidgets('is a labelled toggle and fits large text on a small phone', (
+      tester,
+    ) async {
+      final semantics = tester.ensureSemantics();
+      tester.view
+        ..physicalSize = const Size(320, 640)
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      changelogs.changelog = AgentChangelog(
+        since: '1.0.0',
+        releases: [release('1.1.0', changes: 9), release('1.0.1')],
+      );
+      await pumpScreen(tester, textScaler: const TextScaler.linear(2));
+      final toggle = find.bySemanticsLabel('Claude Code: Changes since v1.0.0');
+      expect(toggle, findsOneWidget);
+      await tapOn(tester, find.byKey(claude));
+      expect(tester.takeException(), isNull);
+      expect(find.text('v1.1.0'), findsOneWidget);
+      semantics.dispose();
+    });
+  });
 
   testWidgets('Update all continues after the manager route is dismissed', (
     tester,
@@ -1573,7 +1817,7 @@ void main() {
   });
   testWidgets('live update output plays in a small terminal', (tester) async {
     tester.view
-      ..physicalSize = const Size(400, 500)
+      ..physicalSize = const Size(400, 548)
       ..devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final semantics = tester.ensureSemantics();
