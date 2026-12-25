@@ -54,7 +54,7 @@ void registerTmuxAlertTrackerTests() {
             windows,
             hostId: 1,
             tmuxSessionName: tmuxSessionName,
-            onAlert: (_, _, id, _) => shownNotificationIds.add(id),
+            onAlert: (_, id, _) => shownNotificationIds.add(id),
             onClear: clearedNotificationIds.add,
           );
         }
@@ -98,7 +98,7 @@ void registerTmuxAlertTrackerTests() {
             snapshot,
             hostId: 3,
             tmuxSessionName: 'work',
-            onAlert: (_, _, id, _) => ids.add(id),
+            onAlert: (_, id, _) => ids.add(id),
             onClear: (_) {},
           );
         }
@@ -126,7 +126,7 @@ void registerTmuxAlertTrackerTests() {
             hostId: host,
             tmuxSessionName: workspace,
             muted: muted,
-            onAlert: (_, _, _, _) {},
+            onAlert: (_, _, _) {},
             onClear: ignore,
           );
       expect(ring(1, 'work', muted: true), isFalse);
@@ -141,7 +141,7 @@ void registerTmuxAlertTrackerTests() {
         const [],
         hostId: 1,
         tmuxSessionName: 'work',
-        onAlert: (_, _, _, _) {},
+        onAlert: (_, _, _) {},
         onClear: ignore,
       );
       expect(ring(1, 'work'), isTrue);

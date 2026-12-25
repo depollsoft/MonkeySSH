@@ -843,7 +843,6 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   final nativeAcpProviderIds = remoteMuxBackend == RemoteMuxBackend.monkeyMux
       ? builtinNativeAcpProvidersByTool()
       : const <AgentLaunchTool, String>{};
-  if (!context.mounted) return null;
   final action = await (useTerminalOnlyContextMenu && anchorContext != null
       ? showTmuxNewWindowContextMenu(
           context: context,
@@ -1172,7 +1171,6 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
 
   /// A refresh failed while the rows were still the unconfirmed snapshot.
   bool _seedRefreshFailed = false;
-  int _windowEventGeneration = 0;
 
   final _keyboardListKey = GlobalKey<KeyboardListNavigationState>();
   final _reorderCoordinator = MuxPartitionReorderCoordinator();
@@ -1255,24 +1253,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     _windowLoader.load();
   }
 
-  @override
-  void didUpdateWidget(covariant _TmuxNavigatorSheet oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.session.connectionId != widget.session.connectionId ||
-        oldWidget.tmuxSessionName != widget.tmuxSessionName ||
-        oldWidget.remoteMuxBackend != widget.remoteMuxBackend ||
-        oldWidget.remoteMultiplexerService != widget.remoteMultiplexerService) {
-      _bindLayoutSupportListenable();
-    }
-    if (oldWidget.session.hostId != widget.session.hostId) {
-      _windowLoader.invalidate();
-      unawaited(_loadPreferredLaunchTool());
-      unawaited(_loadRecentNativeWindowTitles());
-    }
-  }
-
   void _bindLayoutSupportListenable() {
-    _layoutSupportListenable?.removeListener(_handleLayoutSupportChanged);
     final next = _layoutService?.windowLayoutSupportListenable(
       widget.session,
       widget.tmuxSessionName,
@@ -1280,10 +1261,6 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     _layoutSupportListenable = next;
     _supportsWindowLayout = next?.value ?? false;
     next?.addListener(_handleLayoutSupportChanged);
-    if (!_supportsWindowLayout && _arranging) {
-      _arranging = false;
-      _reorderCoordinator.reset();
-    }
   }
 
   void _handleLayoutSupportChanged() {
@@ -1443,7 +1420,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       ref.read(acpSessionManagerProvider),
       hostId,
     );
-    if (!mounted || widget.session.hostId != hostId) return;
+    if (!mounted) return;
     if (mapEquals(_recentNativeWindowTitles, titles)) return;
     setState(() => _recentNativeWindowTitles = titles);
   }
@@ -1458,14 +1435,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   }
 
   void _subscribeToWindowChanges() {
-    final generation = ++_windowEventGeneration;
     DiagnosticsLogService.instance.info(
       'tmux.navigator',
       'subscribe',
-      fields: {
-        'connectionId': widget.session.connectionId,
-        'generation': generation,
-      },
+      fields: {'connectionId': widget.session.connectionId},
     );
     _windowChangeSubscription = _mux
         .watchWindowChanges(
@@ -1473,13 +1446,13 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
           widget.tmuxSessionName,
           extraFlags: widget.tmuxExtraFlags,
         )
-        .listen((event) => _handleWindowChangeEvent(event, generation));
+        .listen(_handleWindowChangeEvent);
   }
 
   Future<void> _loadPreferredLaunchTool() async {
     final hostId = widget.session.hostId;
     final preferredLaunchTool = await loadPreferredAgentLaunchTool(ref, hostId);
-    if (!mounted || widget.session.hostId != hostId) return;
+    if (!mounted) return;
     if (_preferredLaunchTool == preferredLaunchTool) return;
     setState(() => _preferredLaunchTool = preferredLaunchTool);
   }
@@ -1523,17 +1496,13 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     _seedRefreshFailed = false;
   }
 
-  void _handleWindowChangeEvent(TmuxWindowChangeEvent event, int generation) {
+  void _handleWindowChangeEvent(TmuxWindowChangeEvent event) {
     if (!mounted) return;
-    if (generation != _windowEventGeneration) return;
     if (event is TmuxWindowReloadEvent) {
       DiagnosticsLogService.instance.debug(
         'tmux.navigator',
         'reload_event',
-        fields: {
-          'connectionId': widget.session.connectionId,
-          'generation': generation,
-        },
+        fields: {'connectionId': widget.session.connectionId},
       );
       _windowLoader.load();
       return;
@@ -2081,8 +2050,6 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       reorderIndex: reorderIndex,
       partitionPosition: partitionPosition,
       partitionLength: partitionLength,
-      canMoveEarlier: canEdit && canMoveEarlier,
-      canMoveLater: canEdit && canMoveLater,
       onTogglePin: canEdit ? () => unawaited(_togglePinWindow(window)) : null,
       onMoveEarlier: canEdit && canMoveEarlier
           ? () => unawaited(_moveWindowAdjacent(window, delta: -1))
@@ -2678,29 +2645,24 @@ String _windowActionTitle(String title, String? folder) =>
 
 /// The identity, activity and text rendered by either expanded window list.
 class MuxWindowPresentation {
-  /// Projects a server window, optionally substituting store screenshot text.
+  /// Projects a server window.
   MuxWindowPresentation.window(
     TmuxWindow this.window, {
     required this.isActive,
     this.session,
     this.folder,
     bool showProgress = true,
-    String? displayTitle,
     String? fallbackTitle,
   }) : index = window.index,
-       title =
-           displayTitle ??
-           (session == null
-               ? (window.agentSessionDisplayTitle ??
-                     _nonEmptyTrimmed(fallbackTitle) ??
-                     window.listTitle)
-               : acpSessionDisplayTitle(
-                   session,
-                   windowTitle: window.agentSessionDisplayTitle,
-                 )),
-       subtitle = displayTitle != null
-           ? null
-           : session == null
+       title = session == null
+           ? (window.agentSessionDisplayTitle ??
+                 _nonEmptyTrimmed(fallbackTitle) ??
+                 window.listTitle)
+           : acpSessionDisplayTitle(
+               session,
+               windowTitle: window.agentSessionDisplayTitle,
+             ),
+       subtitle = session == null
            ? window.listSubtitle
            : _nativeWindowDetail(session, folder),
        progress = !showProgress
@@ -2798,8 +2760,6 @@ class MuxWindowRow extends StatefulWidget {
     this.reorderIndex,
     this.partitionPosition,
     this.partitionLength,
-    this.canMoveEarlier = false,
-    this.canMoveLater = false,
     this.onTogglePin,
     this.onMoveEarlier,
     this.onMoveLater,
@@ -2849,12 +2809,6 @@ class MuxWindowRow extends StatefulWidget {
   /// Total rows inside the window's partition, for accessibility.
   final int? partitionLength;
 
-  /// Whether this window can move earlier within its partition.
-  final bool canMoveEarlier;
-
-  /// Whether this window can move later within its partition.
-  final bool canMoveLater;
-
   /// Pins or unpins this window.
   final VoidCallback? onTogglePin;
 
@@ -2903,13 +2857,11 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       return KeyEventResult.ignored;
     }
     if (event.logicalKey == LogicalKeyboardKey.arrowUp &&
-        widget.canMoveEarlier &&
         widget.onMoveEarlier != null) {
       widget.onMoveEarlier!();
       return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.arrowDown &&
-        widget.canMoveLater &&
         widget.onMoveLater != null) {
       widget.onMoveLater!();
       return KeyEventResult.handled;
@@ -3252,9 +3204,9 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         if (widget.onTogglePin != null)
           CustomSemanticsAction(label: p.isPinned ? 'Unpin' : 'Pin to top'):
               widget.onTogglePin!,
-        if (widget.canMoveEarlier && widget.onMoveEarlier != null)
+        if (widget.onMoveEarlier != null)
           const CustomSemanticsAction(label: 'Move up'): widget.onMoveEarlier!,
-        if (widget.canMoveLater && widget.onMoveLater != null)
+        if (widget.onMoveLater != null)
           const CustomSemanticsAction(label: 'Move down'): widget.onMoveLater!,
       };
       final positionSummary =
@@ -3562,9 +3514,7 @@ class _MuxRecentSessionsSectionState
   }
 
   List<AgentLaunchTool> _liveMonkeyMuxAgentTools() {
-    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-        ? widget.acpSessionManager
-        : null;
+    final acpManager = widget.acpSessionManager;
     return [
       ...liveMonkeyMuxResumableAgentTools(
         widget.remoteMuxBackend,
@@ -3594,9 +3544,7 @@ class _MuxRecentSessionsSectionState
     bool includeTerminalWindows = true,
     Set<String> excludedSessionIds = const <String>{},
   }) {
-    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-        ? widget.acpSessionManager
-        : null;
+    final acpManager = widget.acpSessionManager;
     final extraLiveSessions = acpManager == null
         ? const <ToolSessionInfo>[]
         : liveAcpToolSessionsForHost(
@@ -3719,9 +3667,7 @@ class _MuxRecentSessionsSectionState
     final canChooseMode =
         providerId != null &&
         widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
-    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-        ? widget.acpSessionManager
-        : null;
+    final acpManager = widget.acpSessionManager;
     final acpSession = acpManager != null && providerId != null
         ? findLiveAcpSessionForProvider(
             acpManager.state,

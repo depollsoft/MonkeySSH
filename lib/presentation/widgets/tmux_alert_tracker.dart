@@ -13,7 +13,7 @@ class TmuxAlertTracker {
     List<TmuxWindow> windows, {
     required int hostId,
     required String tmuxSessionName,
-    required void Function(TmuxWindow, List<TmuxWindow>, int, String?) onAlert,
+    required void Function(TmuxWindow, int, String?) onAlert,
     required void Function(int) onClear,
     bool muted = false,
   }) {
@@ -67,7 +67,7 @@ class TmuxAlertTracker {
       if (window.programStatus?.state == TerminalProgramState.blocked) {
         _requestNotificationIds.add(notificationId);
       }
-      onAlert(window, windows, notificationId, stableWindowId);
+      onAlert(window, notificationId, stableWindowId);
     }
     return hasNewAlert;
   }

@@ -10724,7 +10724,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
-    final isSidebar = _tmuxBarKey.currentState?.isSidebar ?? _isTmuxBarSidebar;
+    final isSidebar = _tmuxBarKey.currentState?._isSidebar ?? _isTmuxBarSidebar;
     if (!expanded) {
       _handleTmuxBarCollapsedForKeyboard();
     }
@@ -10792,7 +10792,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// sidebar or a fold-pinned page) instead of an overlay covering it.
   bool get _isTmuxBarDocked =>
       _tmuxNavigatorPinned ||
-      (_tmuxBarKey.currentState?.isSidebar ?? _isTmuxBarSidebar);
+      (_tmuxBarKey.currentState?._isSidebar ?? _isTmuxBarSidebar);
 
   /// Collapses the tmux bar only when it overlays the viewport on a narrow
   /// layout. Docked sidebars and fold-pinned navigators stay open across
