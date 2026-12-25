@@ -25,6 +25,7 @@ class _HostSftp extends InMemorySftpClient {
   Duration? pace;
   Future<void> _line = Future.value();
   Object? readFailure;
+  Object? statFailure;
   int closedFiles = 0;
 
   @override
@@ -44,7 +45,11 @@ class _HostFile extends Fake implements SftpFile {
   final SftpFile _file;
 
   @override
-  Future<SftpFileAttrs> stat() => _file.stat();
+  Future<SftpFileAttrs> stat() async {
+    // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+    if (_host.statFailure case final failure?) throw failure;
+    return _file.stat();
+  }
 
   @override
   Future<Uint8List> readBytes({int? length, int offset = 0}) async {
@@ -300,6 +305,18 @@ void main() {
       );
     });
 
+    test('can reconnect when the host is lost at the end', () async {
+      await stream.complete();
+      final failure = SftpAbortError('SFTP channel closed');
+      host.statFailure = failure;
+      await expectLater(stream.complete(), throwsA(failure));
+      expect(stream.failure.value, failure);
+      host.statFailure = null;
+      await stream.reconnect(host);
+      expect((await stream.complete()).readAsBytesSync(), video);
+      expect(host.reads, hasLength(41));
+    });
+
     test('works while a player reads', () async {
       final results = await Future.wait([
         fetch().then((reply) => reply.bytes),
@@ -396,17 +413,9 @@ void main() {
     expect(stream.uri, isNot(before));
     expect((await fetch()).bytes, video);
     await expectLater(fetch(uri: before), throwsA(isA<SocketException>()));
-    // Two at once leave one server.
-    final first = stream.restart();
-    final second = stream.restart();
-    await first;
-    final between = stream.uri;
-    await second;
-    expect(stream.uri, isNot(between));
-    await expectLater(fetch(uri: between), throwsA(isA<SocketException>()));
   });
 
-  test('a restart that fails does not stop the next one', () async {
+  test('a restart that fails can be tried again', () async {
     await IOOverrides.runZoned(
       () => expectLater(stream.restart(), throwsA(isA<SocketException>())),
       serverSocketBind: (

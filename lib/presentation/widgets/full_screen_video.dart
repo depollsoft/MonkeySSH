@@ -432,6 +432,12 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     widget.wait.addListener(_handleVideoValue);
     WidgetsBinding.instance.addObserver(this);
     _syncWakeLock();
+    if (widget.controller.value.hasError) {
+      // It failed before this page could listen.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _handleVideoValue();
+      });
+    }
     unawaited(
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
     );

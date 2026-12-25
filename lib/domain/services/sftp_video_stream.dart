@@ -50,7 +50,8 @@ abstract interface class RemoteVideoSource {
   /// away from an app that it suspends.
   Future<bool> isServing();
 
-  /// Serves again, at a new [uri].
+  /// Serves again, at a new [uri]. The caller waits for one [restart] or
+  /// [reconnect] before the next.
   Future<void> restart();
 
   /// Continues with [sftp] after a [failure], keeping what was fetched.
@@ -195,8 +196,6 @@ class SftpVideoStream implements RemoteVideoSource {
   Future<void> _diskQueue = Future.value();
   Timer? _stallTimer;
 
-  Future<void> _restarting = Future.value();
-
   /// Time spent with a request under way, and what the last ones brought.
   final _busy = Stopwatch();
   final _arrivals = <({Duration at, int bytes})>[];
@@ -258,13 +257,7 @@ class SftpVideoStream implements RemoteVideoSource {
   }
 
   @override
-  Future<void> restart() {
-    final restart = _restarting.then((_) => _replaceServer());
-    _restarting = restart.then((_) {}, onError: (_) {});
-    return restart;
-  }
-
-  Future<void> _replaceServer() async {
+  Future<void> restart() async {
     _disconnectPlayers();
     final server = _server;
     await _bind();
@@ -456,12 +449,23 @@ class SftpVideoStream implements RemoteVideoSource {
     cancelToken?.throwIfCancelled();
     await _onDisk(_disk.flush);
     // The parts may have come minutes apart, so make sure that they belong to
-    // one file. With no host to ask, what is here is all there is.
-    if (_failure.value == null) {
-      final attrs = await _remoteFile.stat().timeout(_stallTimeout);
-      if (attrs.size != sizeBytes || attrs.modifyTime != _modifyTime) {
-        throw const RemoteVideoChangedException();
-      }
+    // one file. The host reports whole seconds, so a video rewritten with the
+    // same size within the second it was last changed goes unnoticed.
+    if (_failure.value case final failure?) {
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw failure;
+    }
+    final generation = _generation;
+    final SftpFileAttrs attrs;
+    try {
+      attrs = await _remoteFile.stat().timeout(_stallTimeout);
+    } on Object catch (error) {
+      // Lets the next try reconnect.
+      _fail(error, generation);
+      rethrow;
+    }
+    if (attrs.size != sizeBytes || attrs.modifyTime != _modifyTime) {
+      throw const RemoteVideoChangedException();
     }
     return localFile;
   }

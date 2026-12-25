@@ -43,8 +43,14 @@ class _Player extends ValueNotifier<VideoPlayerValue>
     );
   }
 
+  /// Holds the replies to play while set.
+  Completer<void>? holdPlay;
+
   @override
-  Future<void> play() async => value = value.copyWith(isPlaying: true);
+  Future<void> play() async {
+    value = value.copyWith(isPlaying: true);
+    await holdPlay?.future;
+  }
 
   @override
   Future<void> pause() async => value = value.copyWith(isPlaying: false);
@@ -74,6 +80,8 @@ class _Source implements RemoteVideoSource {
   bool closed = false;
   Object? reconnectError;
   final reconnects = <SftpClient>[];
+  Completer<void>? holdReconnect;
+  int restarts = 0;
   Completer<void>? download;
   RemoteFileDownloadCancelToken? cancelToken;
   void Function(int bytes)? onProgress;
@@ -126,6 +134,7 @@ class _Source implements RemoteVideoSource {
 
   @override
   Future<void> restart() async {
+    restarts++;
     port++;
     serving = true;
   }
@@ -135,6 +144,7 @@ class _Source implements RemoteVideoSource {
     // ignore: only_throw_errors, a test error.
     if (reconnectError case final error?) throw error;
     reconnects.add(sftp);
+    await holdReconnect?.future;
     failure.value = null;
     port++;
   }
@@ -150,6 +160,8 @@ void main() {
   Object? openError;
   var playerFails = false;
   var downloads = 0;
+  late List<Object?> clients;
+  void Function(_Player player)? onPlayer;
 
   setUp(() {
     source = _Source();
@@ -158,31 +170,49 @@ void main() {
     openError = null;
     playerFails = false;
     downloads = 0;
+    clients = [];
+    onPlayer = null;
   });
 
-  Future<void> pump(WidgetTester tester) async {
+  Future<void> pump(WidgetTester tester, {bool pushed = false}) async {
+    final navigator = GlobalKey<NavigatorState>();
+    final preview = buildRemoteVideoPreviewForTesting(
+      fileName: 'demo.mp4',
+      remotePath: '/home/demo/demo.mp4',
+      openSource: (failure) async {
+        opens.add(failure);
+        // ignore: only_throw_errors, a test error.
+        if (openError case final error?) throw error;
+        return source;
+      },
+      openSftp: (failure) async {
+        clients.add(failure);
+        return InMemorySftpClient();
+      },
+      onDownload: () => downloads++,
+      controllerFactory: (uri) {
+        players.add(_Player(uri, fails: playerFails));
+        onPlayer?.call(players.last);
+        return players.last;
+      },
+    );
     await tester.pumpWidget(
       ProviderScope(
         child: MaterialApp(
-          home: buildRemoteVideoPreviewForTesting(
-            fileName: 'demo.mp4',
-            remotePath: '/home/demo/demo.mp4',
-            openSource: (failure) async {
-              opens.add(failure);
-              // ignore: only_throw_errors, a test error.
-              if (openError case final error?) throw error;
-              return source;
-            },
-            openSftp: (_) async => InMemorySftpClient(),
-            onDownload: () => downloads++,
-            controllerFactory: (uri) {
-              players.add(_Player(uri, fails: playerFails));
-              return players.last;
-            },
-          ),
+          navigatorKey: navigator,
+          home: pushed ? const Text('Browser') : preview,
         ),
       ),
     );
+    if (pushed) {
+      unawaited(
+        navigator.currentState!.push(
+          MaterialPageRoute<void>(builder: (_) => preview),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+    }
     await tester.pump();
     await tester.pump();
   }
@@ -322,6 +352,101 @@ void main() {
     player.value = player.value.copyWith(isBuffering: false);
     await tester.pump();
     expect(spinner, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a video that loads again stays paused in the background', (
+    tester,
+  ) async {
+    await pump(tester);
+    await play(tester);
+    source.failure.value = SftpAbortError('SFTP channel closed');
+    await tester.pump();
+    final started = Completer<void>();
+    onPlayer = (player) => player.holdPlay = started;
+    await tester.tap(find.text('Try again'));
+    await tester.pump();
+    await tester.pump();
+    expect(players.last.value.isPlaying, isTrue);
+    move(tester, leave);
+    await tester.pump();
+    started.complete();
+    await tester.pump();
+    expect(players.last.value.isPlaying, isFalse);
+    move(tester, comeBack);
+    await tester.pump();
+    expect(players.last.value.isPlaying, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('one lost server is replaced once', (tester) async {
+    await pump(tester);
+    source.serving = false;
+    // The player notices as the app comes back.
+    players.single.value = const VideoPlayerValue.erroneous('gone');
+    move(tester, [AppLifecycleState.inactive, AppLifecycleState.resumed]);
+    await tester.pumpAndSettle();
+    expect(source.restarts, 1);
+    expect(players, hasLength(2));
+    expect(players.last.disposed, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('saving and trying again share one new connection', (
+    tester,
+  ) async {
+    playerFails = true;
+    await pump(tester);
+    expect(tester.takeException(), isNotNull);
+    source.failure.value = SftpAbortError('SFTP channel closed');
+    source.holdReconnect = Completer<void>();
+    await tester.pump();
+    playerFails = false;
+    await tester.tap(find.text('Save copy'));
+    await tester.pump();
+    await tester.tap(find.text('Try again'));
+    await tester.pump();
+    source.holdReconnect!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(clients, hasLength(1));
+    expect(source.reconnects, hasLength(1));
+    expect(find.text('Downloading video'), findsOneWidget);
+    expect(players.last.value.isInitialized, isTrue);
+    expect(players.last.disposed, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Back in the download dialog leaves the video open', (
+    tester,
+  ) async {
+    playerFails = true;
+    await pump(tester, pushed: true);
+    expect(tester.takeException(), isNotNull);
+    await tester.tap(find.text('Save copy'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Downloading video'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 20));
+    source.download!.completeError(
+      const RemoteFileDownloadCancelledException(),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Downloading video'), findsNothing);
+    expect(find.text('Could not play video preview'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('full screen closes when the player failed as it opened', (
+    tester,
+  ) async {
+    await pump(tester);
+    await tester.tap(findTooltip('Full screen'));
+    players.single.value = const VideoPlayerValue.erroneous('codec');
+    await tester.pumpAndSettle();
+    expect(find.byType(FullScreenVideoScreen), findsNothing);
+    expect(find.text('Could not play video preview'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -488,6 +613,42 @@ void main() {
       await tester.pump();
       expect(player.value.isPlaying, isTrue);
       expect(find.text(held), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('plays on after a failure during a hold and a pause', (
+      tester,
+    ) async {
+      await pump(tester);
+      source.fast = false;
+      await stall(tester);
+      final failure = SftpAbortError('SFTP channel closed');
+      source.failure.value = failure;
+      source.waits.single.ready.completeError(failure);
+      await tester.pump();
+      move(tester, leave);
+      move(tester, comeBack);
+      await tester.pump();
+      await tester.tap(find.text('Try again'));
+      await tester.pump();
+      await tester.pump();
+      expect(players, hasLength(2));
+      expect(players.last.value.isPlaying, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('does not start to play while the page closes', (tester) async {
+      await pump(tester, pushed: true);
+      source.fast = false;
+      final player = await stall(tester);
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 20));
+      source.waits.single.ready.complete();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(player.disposed, isFalse);
+      expect(player.value.isPlaying, isFalse);
+      await tester.pumpAndSettle();
+      expect(source.closed, isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 

@@ -542,9 +542,11 @@ Future<_MockSftpClient> _pumpCrashlyticsBrowser(
   WidgetTester tester, {
   List<SftpName>? entries,
   RemoteFileService? remoteFiles,
+  SftpClient? laterSftp,
 }) async {
   final ssh = ClosableMockSshClient();
   final sftp = _MockSftpClient();
+  var sftpOpens = 0;
   final monetization = createMockMonetizationService(
     state: proMonetizationState,
   );
@@ -560,7 +562,8 @@ Future<_MockSftpClient> _pumpCrashlyticsBrowser(
   );
   addTearDown(session.close);
   when(() => monetization.currentState).thenReturn(proMonetizationState);
-  when(ssh.sftp).thenAnswer((_) async => sftp);
+  when(ssh.sftp)
+      .thenAnswer((_) async => sftpOpens++ == 0 ? sftp : laterSftp ?? sftp);
   when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
   when(() => sftp.listdir('/home/demo'))
       .thenAnswer((_) async => entries ?? [_fileEntry('notes.txt')]);
@@ -595,6 +598,7 @@ void main() {
     registerFallbackValue(SftpFileOpenMode.read);
     registerFallbackValue(Uint8List(0));
     registerFallbackValue(SftpFileAttrs());
+    registerFallbackValue(_MockSftpClient());
   });
 
   group('SFTP path helpers', () {
@@ -2046,6 +2050,60 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets('Download uses the connection that replaced a dead one', (
+      tester,
+    ) async {
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (_) async => Directory.systemTemp.path,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+      final remoteFiles = MockRemoteFileService();
+      final later = _MockSftpClient();
+      final first = await _pumpCrashlyticsBrowser(
+        tester,
+        entries: [_fileEntry('movie.mp4', size: 10)],
+        remoteFiles: remoteFiles,
+        laterSftp: later,
+      );
+      for (final client in [first, later]) {
+        when(() => client.open('/home/demo/movie.mp4'))
+            .thenAnswer((_) => Future.error(SftpAbortError('closed')));
+      }
+      final used = <SftpClient>[];
+      when(
+        () => remoteFiles.downloadFile(
+          sftp: any(named: 'sftp'),
+          remotePath: any(named: 'remotePath'),
+          localPath: any(named: 'localPath'),
+        ),
+      ).thenAnswer((call) {
+        used.add(call.namedArguments[#sftp] as SftpClient);
+        return Future.error(SftpAbortError('closed'));
+      });
+      await tester.tap(find.text('movie.mp4'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Try again'));
+      await tester.pumpAndSettle();
+      verify(() => later.open('/home/demo/movie.mp4')).called(1);
+      await tester.tap(find.text('Download'));
+      for (var i = 0; i < 100 && used.isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(used, [same(later)]);
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets(
       'leaving a video that is still opening closes it and removes its cache',
