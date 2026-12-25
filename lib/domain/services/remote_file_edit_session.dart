@@ -235,7 +235,9 @@ class RemoteFileEditSession {
   /// Returns null when the file is longer than [length].
   ///
   /// The byte after them is requested at the same time, which saves the round
-  /// trip of finding the end of the file afterwards.
+  /// trip of finding the end of the file afterwards. A server that answers
+  /// with short reads can miss a file that grows meanwhile, so callers must
+  /// hold a size read before the content that a later check compares.
   Future<Uint8List?> _readWhole(SftpFile file, int length) async {
     final [bytes, beyond] = await Future.wait([
       file.readBytes(length: length),
@@ -325,7 +327,12 @@ class RemoteFileEditSession {
       try {
         current = await _withOpenFile(
           sftp,
-          (file) => _readWhole(file, baseline.length),
+          // A file that grows during the read shows in its size just before
+          // the save. When the size does not count the content, only reading
+          // to the end shows it.
+          (file) => attrs.size == baseline.length
+              ? _readWhole(file, baseline.length)
+              : file.readBytes(length: baseline.length + 1),
         );
       } on SftpStatusError catch (error) {
         if (error.code == SftpStatusCode.noSuchFile) {

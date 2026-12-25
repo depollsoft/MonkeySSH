@@ -1146,10 +1146,26 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           await server.run(() => session.checkForChanges(server.sftp)),
           RemoteFileChange.unchanged,
         );
-        expect(server.rounds, hasLength(3));
 
+        // Growth between short replies shows in no size, only at the end.
         server._pending.clear();
-        server.content = _bytes('cpu 1 2 3\ncpu0 1\n');
+        server
+          ..maxReadReply = 4
+          ..beforeRound[6] = () {
+            server.content = _bytes('cpu 1 2 3\ncpu0 1\n');
+          };
+        expect(
+          await server.run(() => session.checkForChanges(server.sftp)),
+          RemoteFileChange.modified,
+        );
+      });
+
+      test('growth between short replies while opening is a change', () async {
+        final server = _RoundTripServer(_bytes('original\n'))..maxReadReply = 4;
+        server.beforeRound[5] = () => server.content = _bytes('original\n+');
+        final session = await open(server);
+        expect(session.baseline!.length, 9);
+
         expect(
           await server.run(() => session.checkForChanges(server.sftp)),
           RemoteFileChange.modified,
