@@ -89,6 +89,10 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
   if (key == null) {
     return null;
   }
+  if (_isTypedWithAltGr(event, key)) {
+    // The keyboard layout used up Ctrl and Alt, so this is text, not a chord.
+    event = event.copyWith(ctrl: false, alt: false);
+  }
 
   final reportAll = flags & KittyKeyboardFlags.reportAllKeysAsEscapeCodes != 0;
   final reportEventTypes = flags & KittyKeyboardFlags.reportEventTypes != 0;
@@ -151,6 +155,20 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
           )
         : null,
   );
+}
+
+/// Whether [event] is AltGr typing a character, such as `@` with AltGr+Q on a
+/// German keyboard. Windows reports AltGr as Ctrl+Alt. A Ctrl+Alt shortcut
+/// types nothing, a control character, or the key's own character.
+bool _isTypedWithAltGr(TerminalKeyboardEvent event, _KittyKey key) {
+  final character = event.character;
+  return event.ctrl &&
+      event.alt &&
+      key.isText &&
+      character != null &&
+      _associatedTextCodepoints(character) != null &&
+      character != key.usText(shift: false) &&
+      character != key.usText(shift: true);
 }
 
 /// Encodes IME/text-only input when Kitty report-all + associated-text mode is

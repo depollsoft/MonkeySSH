@@ -358,11 +358,15 @@ class EscapeParser {
       case Ascii.n:
       case Ascii.q:
         return _csi.intermediate == null;
-      // DECSET, DECRST, a resize from the host, and DECSED and DECSEL, which
-      // erase like ED and EL because no character is ever protected.
+      // A resize from the host is the only private window operation.
+      case Ascii.t:
+        return _csi.prefix == Ascii.questionMark &&
+            _csi.intermediate == null &&
+            _csi.params.firstOrNull == 8;
+      // DECSET, DECRST, and DECSED and DECSEL, which erase like ED and EL
+      // because no character is ever protected.
       case Ascii.h:
       case Ascii.l:
-      case Ascii.t:
       case Ascii.J:
       case Ascii.K:
         return _csi.prefix == Ascii.questionMark && _csi.intermediate == null;

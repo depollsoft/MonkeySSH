@@ -93,6 +93,7 @@ void registerEscapeParserTests() {
           '\x1b[2 A', // SR, not CUU
           '\x1b[1#P', // XTPUSHCOLORS, not DCH
           '\x1b[18;1;20;9;7\$t', // DECRARA, not a window operation
+          '\x1b[?18t', // not a request for the terminal size
           '\x1b[>4h',
           '\x1b[1 c',
         ]) {

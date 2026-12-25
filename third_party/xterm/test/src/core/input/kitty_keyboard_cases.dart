@@ -188,6 +188,34 @@ void registerKittyKeyboardTests() {
       expect(output.removeLast(), '\x1b[97;1:3u');
     });
 
+    test('treats a character typed with AltGr as text', () {
+      final output = <String>[];
+      final terminal = Terminal(onOutput: output.add);
+      bool press(String? character, {bool shift = false}) => terminal.keyInput(
+            TerminalKey.keyQ,
+            ctrl: true,
+            alt: true,
+            shift: shift,
+            character: character,
+          );
+
+      // Windows reports AltGr+Q on a German keyboard as Ctrl+Alt+Q.
+      terminal.write('\x1b[=26u');
+      expect(press('@'), isTrue);
+      expect(output.removeLast(), '\x1b[113;1;64u');
+
+      // Without all keys reported, the character arrives as text input.
+      terminal.write('\x1b[=1u');
+      expect(press('@'), isFalse);
+      expect(output, isEmpty);
+
+      // A shortcut stays a shortcut, whatever the platform calls its text.
+      for (final character in [null, 'q', 'Q', '\x11']) {
+        expect(press(character), isTrue);
+        expect(output.removeLast(), '\x1b[113;7u', reason: '$character');
+      }
+    });
+
     test('reports the shifted key only while Shift is held', () {
       final output = <String>[];
       final terminal = Terminal(onOutput: output.add);
