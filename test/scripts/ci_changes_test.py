@@ -1240,12 +1240,16 @@ class WorkflowContractsTest(unittest.TestCase):
 
         prefixes = cache_probe.required_cache_prefixes(ROOT, flutter_version)
 
-        # Windows pub cache: warm-windows-pub and build-windows run on Windows
-        # without .gitattributes, so hashFiles('pubspec.lock') hashes CRLF bytes.
-        self.assertFalse(
-            (ROOT / '.gitattributes').exists(),
-            'If .gitattributes is added, update Windows EOL handling in scripts/ci_cache_probe.py',
+        # Windows checks these files out with CRLF, and hashFiles hashes those
+        # bytes, as long as .gitattributes sets no line endings for them.
+        attributes = subprocess.check_output(
+            ['git', 'check-attr', 'text', 'eol', '--', 'pubspec.lock', 'windows/CMakeLists.txt',
+             'windows/runner/CMakeLists.txt', 'remote/monkeymux/go.sum'], cwd=ROOT, text=True)
+        self.assertEqual(
+            [line for line in attributes.splitlines() if not line.endswith(': unspecified')], [],
+            'Update the Windows EOL handling in scripts/ci_cache_probe.py',
         )
+        # Windows pub cache: warm-windows-pub and build-windows run on Windows.
         self.assertTrue(jobs['warm-windows-pub']['runs-on'].startswith('windows-'))
         self.assertTrue(jobs['build-windows']['runs-on'].startswith('windows-'))
         warm_win = next(s for s in jobs['warm-windows-pub']['steps']
@@ -1268,8 +1272,8 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertNotEqual(expected_win_key, lf_win_key)
         self.assertEqual(prefixes['warm_windows_pub'], [expected_win_key])
 
-        # Windows Go cache: warm-windows-go and go-test (windows) run on Windows
-        # without .gitattributes, so actions/setup-go hashes CRLF go.sum bytes.
+        # Windows Go cache: warm-windows-go and go-test (windows) run on Windows,
+        # so actions/setup-go hashes CRLF go.sum bytes.
         self.assertTrue(jobs['warm-windows-go']['runs-on'].startswith('windows-'))
         warm_go = next(s for s in jobs['warm-windows-go']['steps']
                        if s.get('uses', '').startswith('actions/setup-go@'))
