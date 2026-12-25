@@ -31,6 +31,7 @@ import '../../domain/services/remote_archive_service.dart';
 import '../../domain/services/remote_file_edit_session.dart';
 import '../../domain/services/remote_file_service.dart';
 import '../../domain/services/settings_service.dart';
+import '../../domain/services/sftp_video_stream.dart';
 import '../../domain/services/ssh_error_policy.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
@@ -72,9 +73,8 @@ const _requestedPathLookupTimeout = Duration(seconds: 5);
 const _sftpFileRowExtentEstimate = 64.0;
 const _sftpScrollAnimationDuration = Duration(milliseconds: 220);
 const _videoPreviewCacheDirectoryName = 'monkeyssh-sftp-video-preview';
-// Update the download dialog at most this often / this many bytes so streaming
-// a large video doesn't rebuild the modal on every chunk and starve the UI.
-const _videoPreviewProgressByteInterval = 512 * 1024;
+// Update the download dialog at most this often, so that a large video does not
+// rebuild it on every block and starve the UI.
 const _videoPreviewProgressInterval = Duration(milliseconds: 50);
 
 enum _LocalFileExport { cancelled, saved, shared }
@@ -222,7 +222,7 @@ Widget buildRemoteVideoPreviewErrorForTesting({
   String? mimeType,
 }) => _RemoteVideoViewerScreen(
   fileName: fileName,
-  localFile: File(localPath),
+  initialSource: _LocalVideoSource(File(localPath)),
   remotePath: remotePath,
   sizeBytes: sizeBytes,
   modifiedAt: modifiedAt,
@@ -230,16 +230,21 @@ Widget buildRemoteVideoPreviewErrorForTesting({
   initialError: errorMessage,
 );
 
-/// Builds a video preview screen that plays through [controllerFactory].
+/// Builds a video preview screen that plays through [controllerFactory], from
+/// the file at [localPath] or from what [openSource] opens.
 @visibleForTesting
 Widget buildRemoteVideoPreviewForTesting({
   required String fileName,
   required String remotePath,
-  required String localPath,
-  required VideoPlayerController Function(File file) controllerFactory,
+  required VideoPlayerController Function(Uri uri) controllerFactory,
+  String? localPath,
+  Future<RemoteVideoSource> Function(Object? failure)? openSource,
+  Future<SftpClient> Function(Object? failure)? openSftp,
 }) => _RemoteVideoViewerScreen(
   fileName: fileName,
-  localFile: File(localPath),
+  initialSource: localPath == null ? null : _LocalVideoSource(File(localPath)),
+  openSource: openSource,
+  openSftp: openSftp,
   remotePath: remotePath,
   sizeBytes: 0,
   controllerFactory: controllerFactory,
@@ -3575,105 +3580,24 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
 
-    final progress = ValueNotifier<_RemoteVideoDownloadProgress>(
-      _RemoteVideoDownloadProgress(
-        remotePath: remotePath,
-        downloadedBytes: 0,
-        totalBytes: knownSize ?? 0,
-      ),
-    );
-    final cancelToken = RemoteFileDownloadCancelToken();
-    final downloadFuture = _cacheRemoteVideoFile(
-      sftp: sftp,
-      file: file,
-      remotePath: remotePath,
-      progress: progress,
-      cancelToken: cancelToken,
-    );
-
-    _RemoteVideoCacheDialogResult? dialogResult;
-    try {
-      dialogResult = await showDialog<_RemoteVideoCacheDialogResult>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => _RemoteVideoCachingDialog(
-          fileName: file.filename,
-          progressListenable: progress,
-          downloadFuture: downloadFuture,
-          onCancel: cancelToken.cancel,
-        ),
-      );
-    } on Object {
-      cancelToken.cancel();
-      await _discardRemoteVideoDownload(downloadFuture);
-      progress.dispose();
-      rethrow;
-    }
-
-    if (!mounted || dialogResult == null) {
-      cancelToken.cancel();
-      final cacheResult = dialogResult?.cacheResult;
-      if (cacheResult == null) {
-        await _discardRemoteVideoDownload(downloadFuture);
-      } else {
-        await _deleteCachedRemoteVideoFile(cacheResult.localFile);
-      }
-      progress.dispose();
-      return;
-    }
-
-    if (dialogResult.cancelled) {
-      cancelToken.cancel();
-      await _discardRemoteVideoDownload(downloadFuture);
-      progress.dispose();
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Video preview cancelled')));
-      return;
-    }
-    progress.dispose();
-
-    final cacheResult = dialogResult.cacheResult;
-    if (cacheResult == null) {
-      _showVideoPreviewFallbackSnackBar(
-        file,
-        downloadTarget,
-        'Video preview failed: ${_describePreviewError(dialogResult.error)}',
-      );
-      return;
-    }
-
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         fullscreenDialog: true,
         builder: (context) => _RemoteVideoViewerScreen(
           fileName: file.filename,
-          localFile: cacheResult.localFile,
           remotePath: remotePath,
-          sizeBytes: file.attr.size ?? cacheResult.downloadedBytes,
+          sizeBytes: knownSize ?? 0,
           modifiedAt: file.attr.modifyTime == null
               ? null
               : DateTime.fromMillisecondsSinceEpoch(
                   file.attr.modifyTime! * 1000,
                 ),
           mimeType: remoteVideoMimeTypeForFileName(file.filename),
+          openSource: (failure) => _openVideoStream(file, remotePath, failure),
+          openSftp: _sftpForVideo,
         ),
       ),
     );
-  }
-
-  Future<void> _discardRemoteVideoDownload(
-    Future<_CachedRemoteVideo> downloadFuture,
-  ) async {
-    try {
-      final cacheResult = await downloadFuture;
-      await _deleteCachedRemoteVideoFile(cacheResult.localFile);
-    } on Object {
-      // Cancellation/errors are surfaced by the preview dialog when relevant.
-    }
   }
 
   void _showVideoPreviewFallbackSnackBar(
@@ -3695,69 +3619,53 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
-  Future<_CachedRemoteVideo> _cacheRemoteVideoFile({
-    required SftpClient sftp,
-    required SftpName file,
-    required String remotePath,
-    required ValueNotifier<_RemoteVideoDownloadProgress> progress,
-    required RemoteFileDownloadCancelToken cancelToken,
-  }) async {
+  Future<RemoteVideoSource> _openVideoStream(
+    SftpName file,
+    String remotePath,
+    Object? failure,
+  ) async {
+    final sftp = await _sftpForVideo(failure);
     final tempDirectory = await getTemporaryDirectory();
-    final cacheDirectory = Directory(
-      path.join(tempDirectory.path, _videoPreviewCacheDirectoryName),
-    );
-    await cacheDirectory.create(recursive: true);
-    cancelToken.throwIfCancelled();
-
-    final cacheFile = File(
-      path.join(
-        cacheDirectory.path,
-        '${DateTime.now().toUtc().microsecondsSinceEpoch}-'
-        '${_sanitizeVideoCacheFileName(file.filename)}',
+    return SftpVideoStream.open(
+      sftp: sftp,
+      remotePath: remotePath,
+      localFile: File(
+        path.join(
+          tempDirectory.path,
+          _videoPreviewCacheDirectoryName,
+          '${DateTime.now().toUtc().microsecondsSinceEpoch}-'
+          '${_sanitizeVideoCacheFileName(file.filename)}',
+        ),
       ),
+      maxBytes: maxRemoteVideoPreviewBytes,
+      mimeType: remoteVideoMimeTypeForFileName(file.filename),
     );
+  }
 
-    var downloadedBytes = 0;
-    try {
-      final progressStopwatch = Stopwatch()..start();
-      var reportedBytes = 0;
-      void publishProgress() {
-        reportedBytes = downloadedBytes;
-        progressStopwatch.reset();
-        progress.value = progress.value.copyWith(
-          downloadedBytes: downloadedBytes,
-        );
-      }
+  /// The client that the last video preview reads through.
+  SftpClient? _videoSftp;
 
-      await ref
-          .read(remoteFileServiceProvider)
-          .downloadFile(
-            sftp: sftp,
-            remotePath: remotePath,
-            localPath: cacheFile.path,
-            maxBytes: maxRemoteVideoPreviewBytes,
-            cancelToken: cancelToken,
-            onProgress: (bytes) async {
-              downloadedBytes = bytes;
-              if (downloadedBytes - reportedBytes >=
-                      _videoPreviewProgressByteInterval ||
-                  progressStopwatch.elapsed >= _videoPreviewProgressInterval) {
-                publishProgress();
-                await Future<void>.delayed(Duration.zero);
-              }
-            },
-          );
-      if (downloadedBytes != reportedBytes) {
-        publishProgress();
-      }
-      return _CachedRemoteVideo(
-        localFile: cacheFile,
-        downloadedBytes: downloadedBytes,
-      );
-    } on Object {
-      await _deleteCachedRemoteVideoFile(cacheFile);
-      rethrow;
+  /// The browser's SFTP client, or a new one in its place when it has closed
+  /// or [failure] says that it stopped answering.
+  Future<SftpClient> _sftpForVideo(Object? failure) async {
+    final current = _sftp;
+    if (current != null &&
+        !SftpClient.isClientClosed(current) &&
+        // The browser may have replaced the client that failed.
+        (failure == null ||
+            !identical(current, _videoSftp) ||
+            !_shouldReconnectSftpAfterDirectoryError(failure))) {
+      return _videoSftp = current;
     }
+    final connectionId = _connectionId ?? widget.connectionId;
+    final session = connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+    if (session == null) throw const SocketException('Not connected');
+    session.discardSftpClient(current);
+    final sftp = await _openSftpClient(session);
+    if (mounted && identical(_sftp, current)) setState(() => _sftp = sftp);
+    return _videoSftp = sftp;
   }
 
   String _sanitizeVideoCacheFileName(String filename) {
@@ -3767,21 +3675,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         .replaceAll(RegExp('-+'), '-')
         .replaceAll(RegExp(r'^-+|-+$'), '');
     return sanitized.isEmpty ? 'video' : sanitized;
-  }
-
-  String _describePreviewError(Object? error) {
-    if (error is RemoteFileDownloadLimitException) {
-      return remoteVideoPreviewTooLargeMessage(sizeBytes: error.byteCount);
-    }
-    if (error is RemoteFileDownloadCancelledException) {
-      return 'Cancelled';
-    }
-    DiagnosticsLogService.instance.warning(
-      'sftp.preview',
-      'video_failed',
-      fields: {'errorType': error.runtimeType},
-    );
-    return 'Try downloading the file to play it locally.';
   }
 
   /// Opens a brand-new remote text file named [fileName] in the editor and
@@ -4620,14 +4513,42 @@ class _RemoteVideoDownloadProgress {
       );
 }
 
-class _CachedRemoteVideo {
-  const _CachedRemoteVideo({
-    required this.localFile,
-    required this.downloadedBytes,
-  });
+/// A video that is already on this device, for tests of the preview.
+class _LocalVideoSource implements RemoteVideoSource {
+  _LocalVideoSource(this.localFile);
 
+  @override
   final File localFile;
-  final int downloadedBytes;
+
+  @override
+  Uri get uri => localFile.uri;
+
+  @override
+  int get sizeBytes => 0;
+
+  @override
+  ValueListenable<Object?> get failure => const AlwaysStoppedAnimation(null);
+
+  @override
+  bool get isComplete => true;
+
+  @override
+  Future<File> complete({
+    void Function(int bytes)? onProgress,
+    RemoteFileDownloadCancelToken? cancelToken,
+  }) async => localFile;
+
+  @override
+  Future<bool> isServing() async => true;
+
+  @override
+  Future<void> restart() async {}
+
+  @override
+  Future<void> reconnect(SftpClient sftp) async {}
+
+  @override
+  Future<void> close() async {}
 }
 
 Future<void> _deleteCachedRemoteVideoFile(File file) async {
@@ -4638,66 +4559,46 @@ Future<void> _deleteCachedRemoteVideoFile(File file) async {
   }
 }
 
-class _RemoteVideoCacheDialogResult {
-  const _RemoteVideoCacheDialogResult.success(this.cacheResult)
-    : error = null,
-      cancelled = false;
-
-  const _RemoteVideoCacheDialogResult.failure(this.error)
-    : cacheResult = null,
-      cancelled = false;
-
-  const _RemoteVideoCacheDialogResult.cancelled()
-    : cacheResult = null,
-      error = null,
-      cancelled = true;
-
-  final _CachedRemoteVideo? cacheResult;
-  final Object? error;
-  final bool cancelled;
-}
-
-class _RemoteVideoCachingDialog extends StatefulWidget {
-  const _RemoteVideoCachingDialog({
+/// Shows how much of the video has arrived until [download] settles, and
+/// closes then. The dialog's result is whether the user cancelled.
+class _RemoteVideoDownloadDialog extends StatefulWidget {
+  const _RemoteVideoDownloadDialog({
     required this.fileName,
     required this.progressListenable,
-    required this.downloadFuture,
-    required this.onCancel,
+    required this.download,
   });
 
   final String fileName;
   final ValueListenable<_RemoteVideoDownloadProgress> progressListenable;
-  final Future<_CachedRemoteVideo> downloadFuture;
-  final VoidCallback onCancel;
+  final Future<void> download;
 
   @override
-  State<_RemoteVideoCachingDialog> createState() =>
-      _RemoteVideoCachingDialogState();
+  State<_RemoteVideoDownloadDialog> createState() =>
+      _RemoteVideoDownloadDialogState();
 }
 
-class _RemoteVideoCachingDialogState extends State<_RemoteVideoCachingDialog> {
+class _RemoteVideoDownloadDialogState
+    extends State<_RemoteVideoDownloadDialog> {
   var _completed = false;
 
-  void _complete(_RemoteVideoCacheDialogResult result) {
+  void _complete({bool cancelled = false}) {
     if (_completed || !mounted) return;
     _completed = true;
-    Navigator.of(context).pop(result);
+    Navigator.of(context).pop(cancelled);
   }
 
   @override
   void initState() {
     super.initState();
-    widget.downloadFuture.then<void>(
-      (cacheResult) =>
-          _complete(_RemoteVideoCacheDialogResult.success(cacheResult)),
-      onError: (Object error, StackTrace _) =>
-          _complete(_RemoteVideoCacheDialogResult.failure(error)),
+    widget.download.then<void>(
+      (_) => _complete(),
+      onError: (Object _, StackTrace _) => _complete(),
     );
   }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Loading video preview'),
+    title: const Text('Downloading video'),
     content: ValueListenableBuilder<_RemoteVideoDownloadProgress>(
       valueListenable: widget.progressListenable,
       builder: (context, progress, _) => Column(
@@ -4726,11 +4627,7 @@ class _RemoteVideoCachingDialogState extends State<_RemoteVideoCachingDialog> {
     ),
     actions: [
       TextButton(
-        onPressed: () {
-          if (_completed) return;
-          _complete(const _RemoteVideoCacheDialogResult.cancelled());
-          widget.onCancel();
-        },
+        onPressed: () => _complete(cancelled: true),
         child: const Text('Cancel'),
       ),
     ],
@@ -4740,61 +4637,157 @@ class _RemoteVideoCachingDialogState extends State<_RemoteVideoCachingDialog> {
 class _RemoteVideoViewerScreen extends StatefulWidget {
   const _RemoteVideoViewerScreen({
     required this.fileName,
-    required this.localFile,
     required this.remotePath,
     required this.sizeBytes,
+    this.openSource,
+    this.openSftp,
+    this.initialSource,
     this.modifiedAt,
     this.mimeType,
     this.initialError,
-    this.controllerFactory = VideoPlayerController.file,
+    this.controllerFactory = VideoPlayerController.networkUrl,
   });
 
   final String fileName;
-  final File localFile;
   final String remotePath;
   final int sizeBytes;
+
+  /// Opens the video when there is no [initialSource], after the given failure
+  /// of an earlier try.
+  final Future<RemoteVideoSource> Function(Object? failure)? openSource;
+
+  /// Finds a working SFTP client after the given failure.
+  final Future<SftpClient> Function(Object? failure)? openSftp;
+  final RemoteVideoSource? initialSource;
   final DateTime? modifiedAt;
   final String? mimeType;
   final String? initialError;
-  final VideoPlayerController Function(File file) controllerFactory;
+  final VideoPlayerController Function(Uri uri) controllerFactory;
 
   @override
   State<_RemoteVideoViewerScreen> createState() =>
       _RemoteVideoViewerScreenState();
 }
 
-class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
+class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
+    with WidgetsBindingObserver {
   static const _minVideoHeight = 120.0;
 
   /// The space above the video and around its controls.
   static const _videoMargins = 16.0 + 12 + 16;
 
+  RemoteVideoSource? _source;
   VideoPlayerController? _controller;
+  ModalRoute<Object?>? _route;
+
+  /// The player cannot show the video; saving it may still help.
   String? _error;
+
+  /// The rest of the video cannot load; trying again may help.
+  String? _connectionError;
+  Object? _openFailure;
+
+  /// Where a video that has to load again carries on.
+  var _position = Duration.zero;
+  var _playing = false;
+  var _restoring = false;
+  var _loads = 0;
   var _fullScreen = false;
   var _keepCachedFile = false;
   var _activeExports = 0;
-  var _deleteCachedFileOnExportComplete = false;
+  var _disposed = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _error = widget.initialError;
+    if (widget.initialSource case final source?) _adopt(source);
     if (_error == null) {
-      unawaited(_initializeController());
+      unawaited(_load());
     }
   }
 
-  Future<void> _initializeController() async {
-    final controller = widget.controllerFactory(widget.localFile);
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(_checkServer());
+  }
+
+  void _adopt(RemoteVideoSource source) {
+    _source = source;
+    source.failure.addListener(_handleSourceFailure);
+  }
+
+  /// Carries on after the system took the server's socket away while the app
+  /// was suspended.
+  Future<void> _checkServer() async {
+    final source = _source;
+    if (source == null || _error != null || _connectionError != null) return;
+    if (await source.isServing() || !mounted) return;
+    await _load(restart: true);
+  }
+
+  /// Opens the video, or continues with it where it was after a lost
+  /// connection or, with [restart], a lost server.
+  Future<void> _load({bool restart = false}) async {
+    final load = ++_loads;
+    bool current() => mounted && load == _loads;
+    final previous = _controller;
+    _restoring = true;
+    if (previous != null) {
+      _leaveFullScreen();
+      setState(() => _controller = null);
+      previous.removeListener(_handleVideoValueChanged);
+      unawaited(previous.dispose());
+    }
+    if (_connectionError != null) setState(() => _connectionError = null);
+
+    var source = _source;
+    try {
+      if (source == null) {
+        source = await widget.openSource!(_openFailure);
+        if (!current()) {
+          await _discardSource(source);
+          return;
+        }
+        _adopt(source);
+      } else if (source.failure.value case final failure?) {
+        final sftp = await widget.openSftp!(failure);
+        await source.reconnect(sftp);
+      } else if (restart) {
+        await source.restart();
+      }
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
+      if (!current()) return;
+      setState(() {
+        _openFailure = error;
+        _connectionError = _openMessage(error);
+      });
+      return;
+    }
+    if (!current()) return;
+
+    final controller = widget.controllerFactory(source.uri);
     _controller = controller..addListener(_handleVideoValueChanged);
     try {
       await controller.initialize();
-      if (!mounted) {
-        return;
-      }
+      if (!current()) return;
+      if (_position > Duration.zero) await controller.seekTo(_position);
+      if (!current()) return;
+      if (_playing) await controller.play();
+      if (!current()) return;
+      _restoring = false;
       setState(() {});
     } on Object catch (error, stackTrace) {
+      // A player cut off by a lost connection is not a broken video.
+      if (!current() || source.failure.value != null) return;
       FlutterError.reportError(
         FlutterErrorDetails(
           exception: error,
@@ -4803,12 +4796,43 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
           context: ErrorDescription('while initializing remote video preview'),
         ),
       );
-      if (mounted) {
-        setState(() {
-          _error = _playbackErrorMessage(error);
-        });
-      }
+      setState(() => _error = _playbackErrorMessage(error));
     }
+  }
+
+  String _openMessage(Object error) => switch (error) {
+    RemoteFileDownloadLimitException(:final byteCount) =>
+      remoteVideoPreviewTooLargeMessage(sizeBytes: byteCount),
+    RemoteVideoChangedException() =>
+      'The file changed on the host. Go back and open it again.',
+    SftpStatusError(code: SftpStatusCode.noSuchFile) =>
+      'The file is no longer on the host.',
+    SftpStatusError(code: SftpStatusCode.permissionDenied) =>
+      'The host does not allow reading this file.',
+    FileSystemException() =>
+      'This device could not store the video. Free some space, then try again.',
+    _ => 'Check the connection, then try again.',
+  };
+
+  void _handleSourceFailure() {
+    final failure = _source?.failure.value;
+    if (failure == null || !mounted) return;
+    setState(() => _connectionError = _openMessage(failure));
+    _leaveFullScreenWhenStalled();
+  }
+
+  void _leaveFullScreen() {
+    final route = _route;
+    if (!_fullScreen || route == null || !route.isActive) return;
+    Navigator.of(context).popUntil((candidate) => candidate == route);
+  }
+
+  /// Full screen shows no message, so leave it once the part of the video that
+  /// arrived before the connection broke has played.
+  void _leaveFullScreenWhenStalled() {
+    final value = _controller?.value;
+    if (_connectionError == null || value == null) return;
+    if (value.isBuffering || !value.isPlaying) _leaveFullScreen();
   }
 
   void _handleVideoValueChanged() {
@@ -4818,20 +4842,35 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
     }
     final value = controller.value;
     if (value.hasError) {
-      final message = _playbackErrorMessage(
-        value.errorDescription ?? 'Unknown playback error',
-      );
-      if (_error != message) {
-        setState(() {
-          _error = message;
-        });
+      // The message about the connection says more.
+      if (_connectionError != null || _source?.failure.value != null) {
+        setState(() {});
+        return;
       }
+      unawaited(_handlePlayerError(value.errorDescription));
       return;
     }
+    if (!_restoring && value.isInitialized) {
+      _position = value.position;
+      _playing = value.isPlaying;
+    }
+    if (_fullScreen) _leaveFullScreenWhenStalled();
     // Full screen covers this page, so its position can wait.
     if (_error == null && !_fullScreen) {
       setState(() {});
     }
+  }
+
+  Future<void> _handlePlayerError(String? description) async {
+    final load = _loads;
+    final serving = await (_source?.isServing() ?? Future.value(true));
+    if (!mounted || load != _loads || _connectionError != null) return;
+    // Playing on after a suspension can fail before the app resumes.
+    if (!serving) return _load(restart: true);
+    final message = _playbackErrorMessage(
+      description ?? 'Unknown playback error',
+    );
+    if (_error != message) setState(() => _error = message);
   }
 
   Future<void> _openFullScreen(VideoPlayerController controller) async {
@@ -4848,37 +4887,45 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
 
   @override
   void dispose() {
+    _disposed = true;
+    WidgetsBinding.instance.removeObserver(this);
     final controller = _controller;
-    if (controller != null) {
-      controller.removeListener(_handleVideoValueChanged);
-      unawaited(_disposeControllerAndCachedFile(controller));
-    } else if (!_keepCachedFile) {
-      if (_activeExports > 0) {
-        _deleteCachedFileOnExportComplete = true;
-      } else {
-        unawaited(_deleteCachedRemoteVideoFile(widget.localFile));
-      }
-    }
+    controller?.removeListener(_handleVideoValueChanged);
+    unawaited(_disposePlayback(controller));
     super.dispose();
   }
 
-  Future<void> _disposeControllerAndCachedFile(
-    VideoPlayerController controller,
-  ) async {
-    await controller.dispose();
-    if (!_keepCachedFile) {
-      if (_activeExports > 0) {
-        _deleteCachedFileOnExportComplete = true;
-      } else {
-        await _deleteCachedRemoteVideoFile(widget.localFile);
-      }
-    }
+  Future<void> _disposePlayback(VideoPlayerController? controller) async {
+    await controller?.dispose();
+    // An export still reads the source; it cleans up when it ends.
+    if (_activeExports == 0) await _releaseSource();
+  }
+
+  Future<void> _releaseSource() async {
+    final source = _source;
+    if (source == null) return;
+    _source = null;
+    source.failure.removeListener(_handleSourceFailure);
+    await _discardSource(source, keepFile: _keepCachedFile);
+  }
+
+  static Future<void> _discardSource(
+    RemoteVideoSource source, {
+    bool keepFile = false,
+  }) async {
+    await source.close();
+    if (!keepFile) await _deleteCachedRemoteVideoFile(source.localFile);
   }
 
   @override
   Widget build(BuildContext context) {
     final error = _error;
+    final connectionError = _connectionError;
     final controller = _controller;
+    final canPlay =
+        controller != null &&
+        controller.value.isInitialized &&
+        !controller.value.hasError;
 
     return Scaffold(
       appBar: VerticalBarAppBar(
@@ -4896,9 +4943,73 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
         bottom: false,
         child: error != null
             ? _buildErrorBody(context, error)
-            : controller == null || !controller.value.isInitialized
-            ? _buildLoadingBody(context)
-            : _buildPlayerBody(context, controller),
+            : canPlay
+            ? _buildPlayerBody(context, controller)
+            : connectionError != null
+            ? _buildConnectionErrorBody(context, connectionError)
+            : _buildLoadingBody(context),
+      ),
+    );
+  }
+
+  Widget _buildConnectionErrorBody(BuildContext context, String message) =>
+      ListView(
+        padding: const EdgeInsets.all(24),
+        children: [
+          Icon(
+            Icons.cloud_off_outlined,
+            size: 64,
+            color: Theme.of(context).colorScheme.error,
+          ),
+          const SizedBox(height: 16),
+          Text(
+            'Could not load the video',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          const SizedBox(height: 8),
+          Text(message, textAlign: TextAlign.center),
+          const SizedBox(height: 24),
+          Center(
+            child: FilledButton.icon(
+              onPressed: () => unawaited(_load()),
+              icon: const Icon(Icons.refresh),
+              label: const Text('Try again'),
+            ),
+          ),
+          const SizedBox(height: 24),
+          _buildMetadataCard(context),
+        ],
+      );
+
+  /// Sits under a video whose buffered part may still be playing.
+  Widget _buildConnectionBanner(BuildContext context, String message) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: scheme.errorContainer,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  'The rest of the video cannot load. $message',
+                  style: TextStyle(color: scheme.onErrorContainer),
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: () => unawaited(_load()),
+              style: TextButton.styleFrom(
+                foregroundColor: scheme.onErrorContainer,
+              ),
+              child: const Text('Try again'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -4953,18 +5064,25 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
                 heightFactor: 1,
                 child: AspectRatio(
                   aspectRatio: videoValue.aspectRatio,
-                  child: VideoPlayer(controller),
+                  child: VideoWithBuffering(
+                    controller: controller,
+                    loading: _connectionError == null,
+                  ),
                 ),
               ),
             ),
           ),
           const SizedBox(height: 12),
+          if (_connectionError != null) ...[
+            _buildConnectionBanner(context, _connectionError!),
+            const SizedBox(height: 12),
+          ],
           VideoPlaybackControls(
             value: videoValue,
             onPlayPause: () => unawaited(
               videoValue.isPlaying ? controller.pause() : controller.play(),
             ),
-            onSeek: (position) => unawaited(controller.seekTo(position)),
+            onSeek: controller.seekTo,
             onToggleFullScreen: () => unawaited(_openFullScreen(controller)),
           ),
           const SizedBox(height: 16),
@@ -4994,8 +5112,8 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
       Text(error, textAlign: TextAlign.center),
       const SizedBox(height: 16),
       Text(
-        'The cached file is still available. Save it locally or open/share it '
-        'with another app that supports this codec.',
+        'You can still save the video, or open/share it with another app that '
+        'supports this codec.',
         textAlign: TextAlign.center,
         style: Theme.of(context).textTheme.bodyMedium,
       ),
@@ -5029,25 +5147,86 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
         mainAxisSize: MainAxisSize.min,
         children: [
           _InfoRow('Path', widget.remotePath),
-          _InfoRow('Size', formatRemoteFileSize(widget.sizeBytes)),
+          _InfoRow(
+            'Size',
+            formatRemoteFileSize(
+              widget.sizeBytes > 0
+                  ? widget.sizeBytes
+                  : _source?.sizeBytes ?? widget.sizeBytes,
+            ),
+          ),
           if (widget.modifiedAt != null)
             _InfoRow(
               'Modified',
               widget.modifiedAt!.toString().split('.').first,
             ),
           _InfoRow('MIME', widget.mimeType ?? 'Unknown'),
-          _InfoRow('Cached copy', widget.localFile.path),
+          if (_source case final source? when source.isComplete)
+            _InfoRow('Cached copy', source.localFile.path),
         ],
       ),
     ),
   );
 
+  /// Fetches what the player has not asked for. Null when cancelled.
+  Future<File?> _completeCopy(RemoteVideoSource source) async {
+    if (source.isComplete) return source.localFile;
+    final total = source.sizeBytes;
+    final progress = ValueNotifier(
+      _RemoteVideoDownloadProgress(
+        remotePath: widget.remotePath,
+        downloadedBytes: 0,
+        totalBytes: total,
+      ),
+    );
+    final cancelToken = RemoteFileDownloadCancelToken();
+    final sinceUpdate = Stopwatch()..start();
+    var closed = false;
+    final download = source.complete(
+      cancelToken: cancelToken,
+      onProgress: (bytes) {
+        if (closed ||
+            (bytes < total &&
+                sinceUpdate.elapsed < _videoPreviewProgressInterval)) {
+          return;
+        }
+        sinceUpdate.reset();
+        progress.value = progress.value.copyWith(downloadedBytes: bytes);
+      },
+    )..ignore();
+    final cancelled = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => _RemoteVideoDownloadDialog(
+        fileName: widget.fileName,
+        progressListenable: progress,
+        download: download,
+      ),
+    );
+    // The page may have closed under the dialog, which ends it without a
+    // result.
+    closed = true;
+    progress.dispose();
+    if (cancelled ?? true) {
+      cancelToken.cancel();
+      return null;
+    }
+    return download;
+  }
+
   Future<void> _exportCachedCopy({bool share = false}) async {
+    final source = _source;
+    if (source == null) return;
     _activeExports++;
     try {
+      if (source.failure.value case final failure?) {
+        await source.reconnect(await widget.openSftp!(failure));
+      }
+      final file = await _completeCopy(source);
+      if (file == null || !mounted) return;
       final result = await _exportLocalFile(
         context,
-        file: widget.localFile,
+        file: file,
         fileName: widget.fileName,
         mimeType: widget.mimeType,
         share: share,
@@ -5062,7 +5241,8 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
           context,
         ).showSnackBar(const SnackBar(content: Text('Open/share cancelled')));
       }
-    } on Exception catch (error) {
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
       DiagnosticsLogService.instance.warning(
         'sftp.preview',
         'export_failed',
@@ -5077,17 +5257,13 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
       }
     } finally {
       _activeExports--;
-      if (_activeExports == 0 &&
-          _deleteCachedFileOnExportComplete &&
-          !_keepCachedFile) {
-        unawaited(_deleteCachedRemoteVideoFile(widget.localFile));
-      }
+      if (_activeExports == 0 && _disposed) unawaited(_releaseSource());
     }
   }
 
   String _playbackErrorMessage(Object _) =>
-      'This platform could not decode or play the video. Try saving or '
-      'opening the cached copy in another app.';
+      'This platform could not decode or play the video. Try saving it or '
+      'opening it in another app.';
 }
 
 class _RemoteImageViewerScreen extends StatelessWidget {

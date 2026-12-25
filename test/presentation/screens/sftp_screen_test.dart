@@ -83,36 +83,6 @@ class _MockSftpClient extends Mock implements SftpClient {
   }
 }
 
-class _ControlledDownloadService extends RemoteFileService {
-  final started = Completer<void>();
-  final completion = Completer<void>();
-  RemoteFileDownloadCancelToken? cancelToken;
-
-  @override
-  Future<void> downloadFile({
-    required SftpClient sftp,
-    required String remotePath,
-    required String localPath,
-    FutureOr<void> Function(int downloadedBytes)? onProgress,
-    int? maxBytes,
-    RemoteFileDownloadCancelToken? cancelToken,
-  }) async {
-    this.cancelToken = cancelToken;
-    File(localPath).writeAsBytesSync([1, 2, 3]);
-    started.complete();
-    await completion.future;
-  }
-}
-
-class _PopObserver extends NavigatorObserver {
-  int pops = 0;
-
-  @override
-  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
-    pops++;
-  }
-}
-
 class _SftpFilePicker extends FilePickerPlatform {
   List<PlatformFile> files = [];
   Uri? saveDestination;
@@ -256,7 +226,6 @@ Widget _buildSftpTestApp({
   required Widget child,
   RemoteFileService? remoteFileService,
   MonetizationService? monetizationService,
-  NavigatorObserver? observer,
   bool receiveShares = false,
   TestActiveSessionsNotifier? active,
   List<Override> overrides = const [],
@@ -285,7 +254,6 @@ Widget _buildSftpTestApp({
         ? (_, child) => IncomingShareBridge(child: child!)
         : null,
     home: child,
-    navigatorObservers: [?observer],
   ),
 );
 
@@ -939,99 +907,6 @@ void main() {
             await tester.pumpAndSettle();
             expect(find.text('/fallback/notes.txt'), findsOneWidget);
           }
-          expect(tester.takeException(), isNull);
-        },
-      );
-    }
-
-    for (final fails in [false, true]) {
-      testWidgets(
-        'video cancellation pops once when download ${fails ? 'fails' : 'succeeds'} during exit',
-        (tester) async {
-          final directory = Directory.systemTemp.createTempSync(
-            'sftp-cache-test-',
-          );
-          addTearDown(() => directory.deleteSync(recursive: true));
-          const channel = MethodChannel('plugins.flutter.io/path_provider');
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            channel,
-            (_) async => directory.path,
-          );
-          addTearDown(
-            () => tester.binding.defaultBinaryMessenger
-                .setMockMethodCallHandler(channel, null),
-          );
-          final sshClient = ClosableMockSshClient();
-          final sftp = _MockSftpClient();
-          final session = _sftpSession(sshClient);
-          addTearDown(session.close);
-          when(sshClient.sftp).thenAnswer((_) async => sftp);
-          when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
-          when(() => sftp.listdir('/home/demo'))
-              .thenAnswer((_) async => [_fileEntry('clip.mp4', size: 3)]);
-          // Create completers in the runAsync zone where they are awaited.
-          final service = (await tester.runAsync(
-            () async => _ControlledDownloadService(),
-          ))!;
-          final observer = _PopObserver();
-          await tester.pumpWidget(
-            _buildSftpTestApp(
-              session: session,
-              remoteFileService: service,
-              observer: observer,
-              child: Builder(
-                builder: (context) => Scaffold(
-                  body: TextButton(
-                    onPressed: () => Navigator.of(context).push<void>(
-                      MaterialPageRoute(
-                        builder: (_) =>
-                            const SftpScreen(hostId: 1, connectionId: 7),
-                      ),
-                    ),
-                    child: const Text('Open browser'),
-                  ),
-                ),
-              ),
-            ),
-          );
-          await tester.tap(find.text('Open browser'));
-          await tester.pumpAndSettle();
-          await tester.runAsync(() async {
-            await tester.tap(find.text('clip.mp4'));
-            await service.started.future.timeout(const Duration(seconds: 5));
-          });
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 200));
-          expect(find.text('Loading video preview'), findsOneWidget);
-          await tester.tap(find.text('Cancel'));
-          expect(observer.pops, 1);
-          expect(
-            () => service.cancelToken!.throwIfCancelled(),
-            throwsA(isA<RemoteFileDownloadCancelledException>()),
-          );
-          await tester.runAsync(() async {
-            if (fails) {
-              service.completion.completeError(
-                const FileSystemException('write failed'),
-              );
-            } else {
-              service.completion.complete();
-            }
-            // Real time: the cancelled download's continuation must run
-            // before the next frame is pumped. Keep headroom for loaded CI
-            // shards.
-            await Future<void>.delayed(const Duration(milliseconds: 200));
-          });
-          await tester.pump();
-          expect(observer.pops, 1);
-          expect(find.text('Loading video preview'), findsOneWidget);
-          await tester.pumpAndSettle();
-          expect(find.byType(SftpScreen), findsOneWidget);
-          expect(find.text('Video preview cancelled'), findsOneWidget);
-          expect(
-            directory.listSync(recursive: true).whereType<File>(),
-            isEmpty,
-          );
           expect(tester.takeException(), isNull);
         },
       );
@@ -2173,10 +2048,10 @@ void main() {
     }
 
     testWidgets(
-      'video cancellation owns a failed remote close and removes cache',
+      'leaving a video that is still opening closes it and removes its cache',
       (tester) async {
         final directory = Directory.systemTemp.createTempSync(
-          'sftp-cancel-test-',
+          'sftp-video-leave-test-',
         );
         addTearDown(() => directory.deleteSync(recursive: true));
         const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -2195,54 +2070,57 @@ void main() {
           entries: [_fileEntry('movie.mp4', size: 10)],
         );
         final file = MockSftpFile();
-        final signals = (await tester.runAsync(
+        final (:stating, :attrs, :closed) = (await tester.runAsync(
           () async => (
-            reading: Completer<void>(),
-            stream: StreamController<Uint8List>(),
+            stating: Completer<void>(),
+            attrs: Completer<SftpFileAttrs>(),
+            closed: Completer<void>(),
           ),
         ))!;
-        final reading = signals.reading;
-        final stream = signals.stream;
         when(() => sftp.open('/home/demo/movie.mp4'))
             .thenAnswer((_) async => file);
-        when(file.read).thenAnswer((_) {
-          reading.complete();
-          return stream.stream;
+        when(file.stat).thenAnswer((_) {
+          stating.complete();
+          return attrs.future;
         });
+        when(
+          () => file.readBytes(
+            length: any(named: 'length'),
+            offset: any(named: 'offset'),
+          ),
+        ).thenAnswer((_) async => Uint8List(10));
         when(file.close).thenAnswer((_) async {
-          stream.addError(SSHStateError('read closed'));
-          await stream.close();
+          closed.complete();
           // ignore: only_throw_errors, dartssh2 models SSH errors as interfaces.
           throw SSHStateError('close failed');
         });
         await tester.runAsync(() async {
           await tester.tap(find.text('movie.mp4'));
-          await reading.future.timeout(const Duration(seconds: 5));
+          await tester.pump();
+          await stating.future.timeout(const Duration(seconds: 5));
         });
+        // The page is there at once; no dialog stands in front of it.
         await tester.pump();
-        final cachedFile = directory
-            .listSync(recursive: true)
-            .whereType<File>()
-            .single;
-        expect(find.text('Loading video preview'), findsOneWidget);
-        // Subscribe before cancellation so cache deletion is the completion
-        // signal even when it happens before the dialog's exit animation.
-        late Future<FileSystemEvent> deleted;
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.text('Preparing video playback…'), findsOneWidget);
+        expect(find.byType(AlertDialog), findsNothing);
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.text('Preparing video playback…'), findsNothing);
         await tester.runAsync(() async {
-          deleted = cachedFile.parent
-              .watch(events: FileSystemEvent.delete)
-              .firstWhere((event) => event.path == cachedFile.path)
-              .timeout(const Duration(seconds: 5));
-          await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
-          await deleted;
+          attrs.complete(SftpFileAttrs(size: 10));
+          await closed.future.timeout(const Duration(seconds: 5));
+          final cache = Directory(
+            '${directory.path}/monkeyssh-sftp-video-preview',
+          );
+          for (var i = 0; i < 200; i++) {
+            if (cache.listSync().isEmpty) break;
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(cache.listSync(), isEmpty);
         });
-        await tester.pumpAndSettle();
-        expect(find.text('Video preview cancelled'), findsOneWidget);
-        expect(find.text('Loading video preview'), findsNothing);
         expect(find.text('movie.mp4'), findsOneWidget);
-        expect(directory.listSync(recursive: true).whereType<File>(), isEmpty);
-        verify(file.close).called(1);
-        expect(stream.hasListener, isFalse);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
       },
