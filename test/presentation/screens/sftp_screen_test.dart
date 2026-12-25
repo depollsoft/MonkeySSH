@@ -952,6 +952,10 @@ void main() {
             'sftp-cache-test-',
           );
           addTearDown(() => directory.deleteSync(recursive: true));
+          // Only a missing cleanup or message takes this long.
+          const hangGuard = Duration(seconds: 20);
+          Iterable<File> partialFiles() =>
+              directory.listSync(recursive: true).whereType<File>();
           const channel = MethodChannel('plugins.flutter.io/path_provider');
           tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
             channel,
@@ -1017,21 +1021,29 @@ void main() {
             } else {
               service.completion.complete();
             }
-            // Real time: the cancelled download's continuation must run
-            // before the next frame is pumped. Keep headroom for loaded CI
-            // shards.
-            await Future<void>.delayed(const Duration(milliseconds: 200));
+            // The cancelled download deletes its partial file on the real
+            // disk, before the next frame is pumped.
+            final waited = Stopwatch()..start();
+            while (partialFiles().isNotEmpty && waited.elapsed < hangGuard) {
+              await Future<void>.delayed(const Duration(milliseconds: 5));
+            }
           });
           await tester.pump();
           expect(observer.pops, 1);
           expect(find.text('Loading video preview'), findsOneWidget);
           await tester.pumpAndSettle();
           expect(find.byType(SftpScreen), findsOneWidget);
-          expect(find.text('Video preview cancelled'), findsOneWidget);
-          expect(
-            directory.listSync(recursive: true).whereType<File>(),
-            isEmpty,
-          );
+          final message = find.text('Video preview cancelled');
+          // The last of the real disk work ends at its own pace.
+          final waited = Stopwatch()..start();
+          while (message.evaluate().isEmpty && waited.elapsed < hangGuard) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump();
+          }
+          expect(message, findsOneWidget);
+          expect(partialFiles(), isEmpty);
           expect(tester.takeException(), isNull);
         },
       );
