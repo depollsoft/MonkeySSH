@@ -78,7 +78,8 @@ class AcpRemoteImageCache {
   }
 
   void _add(String path, _CachedImage image) {
-    if (image.bytes.length > budgetBytes) return;
+    // Empty files would add entries that the budget never drops.
+    if (image.bytes.isEmpty || image.bytes.length > budgetBytes) return;
     // Another load of the same image can have finished first.
     _remove(path);
     _images[path] = image;

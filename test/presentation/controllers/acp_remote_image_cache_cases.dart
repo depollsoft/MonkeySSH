@@ -126,6 +126,13 @@ void registerPresentationControllersAcpRemoteImageCacheTests() {
       }
     });
 
+    test('does not keep an empty file', () async {
+      host.write('/empty.png', 0);
+      expect(await read('/empty.png'), isEmpty);
+      expect(await read('/empty.png'), isEmpty);
+      expect(host.downloads, hasLength(2));
+    });
+
     test('refuses an oversized file, declared or not', () async {
       host.write('/big.png', 81);
       expect(await read('/big.png'), isNull);
