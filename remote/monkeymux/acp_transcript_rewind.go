@@ -235,6 +235,11 @@ type acpTranscriptUnitKey struct {
 type acpTranscriptUnit struct {
 	first uint64
 	last  uint64
+	// newest is the entry of it that came last, and recurs whether one came
+	// after a later message of the user in the same part. A load can replay
+	// answers of several turns under one ID.
+	newest uint64
+	recurs bool
 }
 
 // placeTranscriptLocked returns where the unit each entry of sessionID's
@@ -262,6 +267,7 @@ func (b *acpBridge) placeConversationsLocked(include func(sessionID string) bool
 		start uint64
 	}
 	open := make(map[string]message)
+	lastSaid := make(map[string]uint64)
 	for _, entry := range b.transcript.entries {
 		if !acpConversationKind(entry.kind) || !include(entry.sessionID) ||
 			b.stagedLoadLocked(entry) != nil {
@@ -285,7 +291,10 @@ func (b *acpBridge) placeConversationsLocked(include func(sessionID string) bool
 				unit.last = start
 			default:
 				start = unit.last
+				unit.recurs = unit.recurs || (strings.HasPrefix(entry.kind, "agent_") &&
+					lastSaid[entry.sessionID] > unit.newest)
 			}
+			unit.newest = entry.serial
 			units[key] = unit
 			delete(open, entry.sessionID)
 		} else {
@@ -296,6 +305,9 @@ func (b *acpBridge) placeConversationsLocked(include func(sessionID string) bool
 			open[entry.sessionID] = message{entry.kind, start}
 		}
 		placed[entry] = start
+		if strings.HasPrefix(entry.kind, "user_message") && !entry.promptText().subagent {
+			lastSaid[entry.sessionID] = entry.serial
+		}
 		if entry.prompt || entry.sent {
 			lastPrompts[entry.sessionID] = start
 		}

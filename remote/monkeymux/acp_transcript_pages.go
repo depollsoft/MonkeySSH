@@ -450,7 +450,7 @@ func (b *acpBridge) historyIndexLocked(request acpHistoryRequest) acpHistoryRepl
 		if anchor.ID != "" {
 			unit, known := units.units[request.SessionID][acpTranscriptUnitKey{anchor.Entity, anchor.ID}]
 			// One that goes on in another place is not in one place.
-			start, found = unit.first, known && unit.first == unit.last &&
+			start, found = unit.first, known && unit.first == unit.last && !unit.recurs &&
 				!b.viewMayLackLocked(request.SessionID, unit.first, units)
 		} else if text := acpHistoryPromptText(anchor.Prompt); text != "" {
 			for _, prompt := range prompts {

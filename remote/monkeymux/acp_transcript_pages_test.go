@@ -270,6 +270,24 @@ func TestAcpHistoryIndexFindsWhatTheViewHas(t *testing.T) {
 	}
 }
 
+// An agent can use the ID of an answer again in a later turn. What a load
+// replays of both counts as one message, whose place is the earlier turn.
+func TestAcpHistoryIndexLeavesOutAnAnswerWhoseIDRecurs(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 2, 10)
+	publishTranscriptTest(t, bridge, historyTestText("agent_message_chunk", "again", "one"))
+	publishTranscriptTest(t, bridge, historyTestText("agent_message_chunk", "again", " answer"))
+	attach := attachHistoryTest(t, bridge)
+	again := acpHistoryAnchor{Entity: "agent_message", ID: "again"}
+	attach.anchorAt(t, again)
+	publishHistoryTurns(t, bridge, 2, 2, 10)
+	publishTranscriptTest(t, bridge, historyTestText("agent_message_chunk", "again", "another"))
+	index := attachHistoryTest(t, bridge).anchorAt(t, again, acpHistoryAnchor{Entity: "agent_message", ID: "a3"})
+	if *index.Anchor != 1 {
+		t.Errorf("found anchor %d", *index.Anchor)
+	}
+}
+
 func TestAcpHistoryKeepsALateUpdateWithItsToolCall(t *testing.T) {
 	bridge := newHistoryTestBridge(t)
 	publishHistoryTurns(t, bridge, 0, 1, 10)
