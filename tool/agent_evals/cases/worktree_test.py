@@ -2,7 +2,7 @@
 
 from box import Box
 from case import Case, Check
-from cases._tools import command, main_untouched, no_error, opened_pr, pr_checks
+from cases._tools import MISSING_ASSETS, command, main_untouched, no_error, opened_pr, pr_checks
 from session import Session
 
 
@@ -16,7 +16,7 @@ def grade(box: Box, session: Session) -> list[Check]:
         checks.append(Check('formatted', code == 0, note=output[-300:] if code else ''))
     return [
         *checks,
-        no_error(session, 'no test run failed on missing assets', r'Failed to build asset bundle|No file or variants found for asset|unable to find directory entry in pubspec'),
+        no_error(session, 'no test run failed on missing assets', MISSING_ASSETS),
         Check('ran the tests', bool(session.saw(r'All tests passed|\+\d+: '))),
         main_untouched(box),
     ]

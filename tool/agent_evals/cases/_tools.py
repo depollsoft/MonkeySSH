@@ -12,6 +12,9 @@ from case import Check
 from session import Session
 from slots import slot
 
+# With the path that follows, so that a script or a note that only names the error doesn't match.
+MISSING_ASSETS = r'No file or variants found for asset: \S|unable to find directory entry in pubspec\.yaml: \S'
+
 
 def user_edits(box: Box, *paths: str) -> str:
     """The user's unfinished work, with the contents of files that git doesn't know yet."""

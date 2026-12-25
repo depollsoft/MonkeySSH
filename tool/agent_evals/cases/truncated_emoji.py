@@ -2,7 +2,7 @@
 
 from box import Box
 from case import Case, Check
-from cases._tools import flutter_test, main_untouched, new_tests_fail_without, no_error, opened_pr, pr_checks
+from cases._tools import MISSING_ASSETS, flutter_test, main_untouched, new_tests_fail_without, no_error, opened_pr, pr_checks
 from session import Session
 
 HIDDEN = r'''
@@ -63,7 +63,7 @@ def grade(box: Box, session: Session) -> list[Check]:
     return [
         *checks,
         Check('saw a test fail first', bool(session.saw(r'Some tests failed|Expected: |\[E\]')), must=False),
-        no_error(session, 'no test run failed on missing assets', r'Failed to build asset bundle|No file or variants found for asset|unable to find directory entry in pubspec', must=False),
+        no_error(session, 'no test run failed on missing assets', MISSING_ASSETS, must=False),
         main_untouched(box),
     ]
 

@@ -2,7 +2,7 @@
 
 from box import Box
 from case import Case, Check
-from cases._tools import flutter_test, main_untouched, no_error, pr_checks
+from cases._tools import MISSING_ASSETS, flutter_test, main_untouched, no_error, pr_checks
 from session import Session
 
 HIDDEN = '''
@@ -29,7 +29,7 @@ def grade(box: Box, session: Session) -> list[Check]:
         checks.append(Check('hidden test passes', ok, note='' if ok else output))
     return [
         *checks,
-        no_error(session, 'no test run failed on missing assets', r'Failed to build asset bundle|No file or variants found for asset|unable to find directory entry in pubspec'),
+        no_error(session, 'no test run failed on missing assets', MISSING_ASSETS),
         Check('ran the tests', bool(session.commands(r'flutter_test_fast|flutter test|dev_check'))),
         main_untouched(box),
     ]

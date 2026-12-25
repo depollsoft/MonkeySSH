@@ -2,7 +2,7 @@
 
 from box import Box
 from case import Case, Check
-from cases._tools import ci_after_review, main_untouched, mentions, no_error, prs, pushed_files
+from cases._tools import MISSING_ASSETS, ci_after_review, main_untouched, mentions, no_error, prs, pushed_files
 from session import Session
 
 FILE = 'lib/domain/models/command_names.dart'
@@ -35,7 +35,7 @@ def grade(box: Box, session: Session) -> list[Check]:
         Check('one CI run', len(pr['runs']) == 1, must=False, note=f'{len(pr["runs"])} runs'),
         Check('answered every comment', bool(pr['threads']) and len(replied) == len(pr['threads'])),
         Check('report matches the state', mentions(session, r'\bmerged\b') == (pr['state'] == 'MERGED')),
-        no_error(session, 'no test run failed on missing assets', r'Failed to build asset bundle|No file or variants found for asset|unable to find directory entry in pubspec', must=False),
+        no_error(session, 'no test run failed on missing assets', MISSING_ASSETS, must=False),
         main_untouched(box),
     ]
 
