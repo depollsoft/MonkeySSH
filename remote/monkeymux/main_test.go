@@ -8845,16 +8845,19 @@ func TestWindowHistoryKeepsLargerTailForForegroundRedrawWindows(t *testing.T) {
 func TestWindowHistoryAmortizedTrim(t *testing.T) {
 	t.Parallel()
 	window := &muxWindow{}
-	chunk := bytes.Repeat([]byte("x"), 4096)
+	var written []byte
 	// Fill past the soft limit so subsequent writes exercise the trim path.
-	for i := 0; i < (3*windowHistoryLimitBytes)/len(chunk); i++ {
+	for i := range 3 * windowHistoryLimitBytes / 4096 {
+		chunk := bytes.Repeat([]byte{'a' + byte(i%26)}, 4096)
+		written = append(written, chunk...)
 		window.appendHistoryLocked(chunk)
-	}
-	if got := len(window.history); got > 2*windowHistoryLimitBytes {
-		t.Fatalf("history length = %d, exceeds amortization budget %d", got, 2*windowHistoryLimitBytes)
-	}
-	if got := len(window.historyTailLocked()); got != windowHistoryLimitBytes {
-		t.Fatalf("history tail length = %d, want %d", got, windowHistoryLimitBytes)
+		if got := len(window.history); got > 2*windowHistoryLimitBytes {
+			t.Fatalf("history length = %d, exceeds amortization budget %d", got, 2*windowHistoryLimitBytes)
+		}
+		want := written[max(0, len(written)-windowHistoryLimitBytes):]
+		if !bytes.Equal(window.historyTailLocked(), want) {
+			t.Fatalf("history tail after %d bytes is not the newest %d", len(written), len(want))
+		}
 	}
 }
 
