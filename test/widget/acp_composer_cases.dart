@@ -17,9 +17,6 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
-import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
-import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
-import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
@@ -27,13 +24,10 @@ import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tooltip_finder.dart';
 import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
-
-class _FakeConnector extends Fake implements AcpBridgeConnector {}
-
-class _FakeRecent extends Fake implements AcpRecentSessionsService {}
 
 class _UploadStub implements AcpAttachmentUploader {
   _UploadStub({this.gate, this.started});
@@ -66,35 +60,6 @@ class _UploadStub implements AcpAttachmentUploader {
       sizeBytes: totalBytes ?? 0,
       mimeType: mimeType,
     );
-  }
-}
-
-class _RecordingManager extends AcpSessionManager {
-  _RecordingManager()
-    : super(
-        connector: _FakeConnector(),
-        recentSessions: _FakeRecent(),
-        isProUnlocked: () => true,
-      );
-
-  int promptCount = 0;
-  int cancelCount = 0;
-  List<AcpContentBlock>? lastPrompt;
-
-  @override
-  Future<AcpPromptResult> prompt(
-    AcpSessionKey key,
-    List<AcpContentBlock> content, {
-    void Function(String localMessageId)? onQueued,
-  }) async {
-    promptCount++;
-    lastPrompt = List<AcpContentBlock>.of(content);
-    return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
-  }
-
-  @override
-  Future<void> cancelPrompt(AcpSessionKey key) async {
-    cancelCount++;
   }
 }
 
@@ -192,7 +157,7 @@ Future<void> _pump(
 }
 
 AcpComposerController _makeController(
-  _RecordingManager manager, {
+  RecordingAcpSessionManager manager, {
   AcpSessionState? session,
   AcpAttachmentPreparationService preparationService =
       const AcpAttachmentPreparationService(),
@@ -203,11 +168,102 @@ AcpComposerController _makeController(
   initialSession: session ?? _session(),
 );
 
+const _buildCommand = AcpAvailableCommand(name: 'build', description: 'Build');
+const _debugCommand = AcpAvailableCommand(name: 'debug', description: 'Debug');
+const _deployCommand = AcpAvailableCommand(
+  name: 'deploy',
+  description: 'Deploy the build',
+);
+const _reviewCommand = AcpAvailableCommand(
+  name: 'review',
+  description: 'Review changes',
+);
+
+/// A composer holding [draft] while a turn that takes steering streams.
+(QueuedAcpSessionManager, AcpComposerController) _steerableComposer(
+  String draft, {
+  int activeTurnToken = 0,
+}) {
+  final manager = QueuedAcpSessionManager();
+  final controller = AcpComposerController(
+    manager: manager,
+    sessionKey: _key(),
+    initialSession: _session(
+      promptStatus: AcpPromptStatus.streaming,
+      activeTurnToken: activeTurnToken,
+      supportsSteering: true,
+    ),
+  )..setText(draft);
+  addTearDown(controller.dispose);
+  return (manager, controller);
+}
+
+/// Pumps a steerable composer with [draft] and an image that must be uploaded.
+/// The upload completes `started` and then waits for `gate`.
+Future<
+  ({
+    Completer<void> started,
+    Completer<void> gate,
+    AcpSessionState session,
+    QueuedAcpSessionManager manager,
+    AcpComposerController controller,
+    List<String> steered,
+    List<(AcpSessionKey, String)> fallbacks,
+  })
+>
+_pumpGatedUploadSteer(WidgetTester tester, {String draft = ''}) async {
+  final started = Completer<void>();
+  final gate = Completer<void>();
+  final session = _session(
+    promptStatus: AcpPromptStatus.streaming,
+    activeTurnToken: 1,
+    promptCapabilities: const AcpPromptCapabilities(image: true),
+    supportsSteering: true,
+  );
+  final manager = QueuedAcpSessionManager();
+  final controller =
+      AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: session,
+          preparationService: const AcpAttachmentPreparationService(
+            limits: AcpAttachmentLimits(maxImageBytes: 2),
+          ),
+          uploaderBuilder: () => _UploadStub(gate: gate, started: started),
+        )
+        ..setText(draft)
+        ..addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'large.png',
+            bytes: Uint8List.fromList(const [1, 2, 3]),
+            mimeType: 'image/png',
+          ),
+        );
+  addTearDown(controller.dispose);
+  final steered = <String>[];
+  final fallbacks = <(AcpSessionKey, String)>[];
+  await _pump(
+    tester,
+    controller,
+    onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
+    onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
+  );
+  return (
+    started: started,
+    gate: gate,
+    session: session,
+    manager: manager,
+    controller: controller,
+    steered: steered,
+    fallbacks: fallbacks,
+  );
+}
+
 /// Registers tests from acp_composer_test.dart.
 void registerWidgetAcpComposerTests() {
   group('acp_composer', () {
     test('share admission honors only an existing upload approval and waits for Send', () async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       addTearDown(manager.dispose);
       final uploaded = Completer<void>();
       var reads = 0;
@@ -271,7 +327,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('send is disabled empty and enabled after typing', (
       tester,
     ) async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       final controller = _makeController(manager);
       addTearDown(controller.dispose);
       await _pump(tester, controller);
@@ -300,7 +356,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets(
       'Markdown hints leave the prompt editable and send its source',
       (tester) async {
-        final manager = _RecordingManager();
+        final manager = RecordingAcpSessionManager();
         final controller = _makeController(manager);
         addTearDown(controller.dispose);
         await _pump(tester, controller);
@@ -346,7 +402,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('Markdown keeps composing text underlined while editing', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(tester, controller);
       await tester.enterText(find.byType(TextField), '**typing');
@@ -384,7 +440,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets(
       'Markdown ignores escapes, identifiers, code and shell commands',
       (tester) async {
-        final controller = _makeController(_RecordingManager())
+        final controller = _makeController(RecordingAcpSessionManager())
           ..setShellCommandHandler((_, {required sendToAgent}) => true);
         addTearDown(controller.dispose);
         await _pump(tester, controller);
@@ -420,7 +476,8 @@ void registerWidgetAcpComposerTests() {
       'Markdown preserves blank lines, nested styles and very long drafts',
       (tester) async {
         const draft = '\n\n***nested***\r\n\n` &amp; `\n';
-        final controller = _makeController(_RecordingManager())..setText(draft);
+        final controller = _makeController(RecordingAcpSessionManager())
+          ..setText(draft);
         addTearDown(controller.dispose);
         await _pump(tester, controller);
         final span = draftSpan(tester);
@@ -444,7 +501,7 @@ void registerWidgetAcpComposerTests() {
         '${oversizedImage ? 'oversized image' : 'unsupported arbitrary file'} '
         'immediately offers private upload',
         (tester) async {
-          final manager = _RecordingManager();
+          final manager = RecordingAcpSessionManager();
           final controller =
               _makeController(
                 manager,
@@ -490,7 +547,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('streaming with an empty draft uses one primary Stop control', (
       tester,
     ) async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       final controller = _makeController(
         manager,
         session: _session(promptStatus: AcpPromptStatus.streaming),
@@ -508,7 +565,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('Cmd/Ctrl+Enter sends from a hardware keyboard', (
       tester,
     ) async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       final controller = _makeController(manager)..setText('ship it');
       addTearDown(controller.dispose);
       await _pump(tester, controller);
@@ -525,7 +582,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('plain Enter leaves sending to Cmd/Ctrl+Enter by default', (
       tester,
     ) async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       final controller = _makeController(manager)..setText('ship it');
       addTearDown(controller.dispose);
       await _pump(tester, controller);
@@ -539,7 +596,7 @@ void registerWidgetAcpComposerTests() {
 
     group('with Enter set to send', () {
       testWidgets('plain Enter sends once, even when held', (tester) async {
-        final manager = _RecordingManager();
+        final manager = RecordingAcpSessionManager();
         final controller = _makeController(manager)..setText('ship it');
         addTearDown(controller.dispose);
         await _pump(tester, controller, enterSends: true);
@@ -558,7 +615,7 @@ void registerWidgetAcpComposerTests() {
       });
 
       testWidgets('numpad Enter sends', (tester) async {
-        final manager = _RecordingManager();
+        final manager = RecordingAcpSessionManager();
         final controller = _makeController(manager)..setText('ship it');
         addTearDown(controller.dispose);
         await _pump(tester, controller, enterSends: true);
@@ -577,7 +634,7 @@ void registerWidgetAcpComposerTests() {
         testWidgets('${modifier.keyLabel} + Enter adds a line at the caret', (
           tester,
         ) async {
-          final manager = _RecordingManager();
+          final manager = RecordingAcpSessionManager();
           final controller = _makeController(manager)
             ..setText('ship it', caret: 4);
           addTearDown(controller.dispose);
@@ -598,7 +655,7 @@ void registerWidgetAcpComposerTests() {
       }
 
       testWidgets('Cmd/Ctrl+Enter still sends', (tester) async {
-        final manager = _RecordingManager();
+        final manager = RecordingAcpSessionManager();
         final controller = _makeController(manager)..setText('ship it');
         addTearDown(controller.dispose);
         await _pump(tester, controller, enterSends: true);
@@ -613,7 +670,7 @@ void registerWidgetAcpComposerTests() {
       });
 
       testWidgets('Enter on an empty draft adds no line', (tester) async {
-        final manager = _RecordingManager();
+        final manager = RecordingAcpSessionManager();
         final controller = _makeController(manager);
         addTearDown(controller.dispose);
         await _pump(tester, controller, enterSends: true);
@@ -629,14 +686,10 @@ void registerWidgetAcpComposerTests() {
       testWidgets('Enter accepts the open slash picker instead of sending', (
         tester,
       ) async {
-        final manager = _RecordingManager();
+        final manager = RecordingAcpSessionManager();
         final controller = _makeController(
           manager,
-          session: _session(
-            commands: const [
-              AcpAvailableCommand(name: 'debug', description: 'Debug'),
-            ],
-          ),
+          session: _session(commands: const [_debugCommand]),
         );
         addTearDown(controller.dispose);
         await _pump(tester, controller, enterSends: true);
@@ -654,14 +707,10 @@ void registerWidgetAcpComposerTests() {
       testWidgets('Shift+Enter adds a line past an open slash picker', (
         tester,
       ) async {
-        final manager = _RecordingManager();
+        final manager = RecordingAcpSessionManager();
         final controller = _makeController(
           manager,
-          session: _session(
-            commands: const [
-              AcpAvailableCommand(name: 'debug', description: 'Debug'),
-            ],
-          ),
+          session: _session(commands: const [_debugCommand]),
         );
         addTearDown(controller.dispose);
         await _pump(tester, controller, enterSends: true);
@@ -683,7 +732,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets(
       'Enter with the on-screen Ctrl armed sends instead of a newline',
       (tester) async {
-        final manager = _RecordingManager();
+        final manager = RecordingAcpSessionManager();
         final controller = _makeController(manager)..setText('ship it');
         addTearDown(controller.dispose);
         var armed = true;
@@ -727,15 +776,8 @@ void registerWidgetAcpComposerTests() {
       'slash picker appears and touch selection inserts the command',
       (tester) async {
         final controller = _makeController(
-          _RecordingManager(),
-          session: _session(
-            commands: const [
-              AcpAvailableCommand(
-                name: 'deploy',
-                description: 'Deploy the build',
-              ),
-            ],
-          ),
+          RecordingAcpSessionManager(),
+          session: _session(commands: const [_deployCommand]),
         );
         addTearDown(controller.dispose);
         await _pump(tester, controller);
@@ -783,7 +825,7 @@ void registerWidgetAcpComposerTests() {
         AcpAvailableCommand(name: 'deploy', description: 'Deploy the build'),
       ];
       final controller = _makeController(
-        _RecordingManager(),
+        RecordingAcpSessionManager(),
         session: _session(commands: commands),
       );
       addTearDown(controller.dispose);
@@ -818,7 +860,7 @@ void registerWidgetAcpComposerTests() {
     ) async {
       final controller =
           _makeController(
-            _RecordingManager(),
+            RecordingAcpSessionManager(),
             preparationService: const AcpAttachmentPreparationService(
               limits: AcpAttachmentLimits(maxCount: 1),
             ),
@@ -847,7 +889,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('uses the proportional body style for prompt input', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(tester, controller);
 
@@ -865,13 +907,8 @@ void registerWidgetAcpComposerTests() {
       tester,
     ) async {
       final controller = _makeController(
-        _RecordingManager(),
-        session: _session(
-          commands: const [
-            AcpAvailableCommand(name: 'build', description: 'Build'),
-            AcpAvailableCommand(name: 'debug', description: 'Debug'),
-          ],
-        ),
+        RecordingAcpSessionManager(),
+        session: _session(commands: const [_buildCommand, _debugCommand]),
       );
       addTearDown(controller.dispose);
       await _pump(tester, controller);
@@ -892,13 +929,9 @@ void registerWidgetAcpComposerTests() {
       tester,
     ) async {
       final controller = _makeController(
-        _RecordingManager(),
+        RecordingAcpSessionManager(),
         session: _session(
-          commands: const [
-            AcpAvailableCommand(name: 'build', description: 'Build'),
-            AcpAvailableCommand(name: 'debug', description: 'Debug'),
-            AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
-          ],
+          commands: const [_buildCommand, _debugCommand, _deployCommand],
         ),
       );
       addTearDown(controller.dispose);
@@ -922,15 +955,11 @@ void registerWidgetAcpComposerTests() {
     testWidgets('toolbar arrows, tab and enter drive the slash picker', (
       tester,
     ) async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       final controller = _makeController(
         manager,
         session: _session(
-          commands: const [
-            AcpAvailableCommand(name: 'build', description: 'Build'),
-            AcpAvailableCommand(name: 'debug', description: 'Debug'),
-            AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
-          ],
+          commands: const [_buildCommand, _debugCommand, _deployCommand],
         ),
       );
       addTearDown(controller.dispose);
@@ -975,19 +1004,8 @@ void registerWidgetAcpComposerTests() {
       'mid-prompt slash picker completes at the caret without clobbering text',
       (tester) async {
         final controller = _makeController(
-          _RecordingManager(),
-          session: _session(
-            commands: const [
-              AcpAvailableCommand(
-                name: 'deploy',
-                description: 'Deploy the build',
-              ),
-              AcpAvailableCommand(
-                name: 'review',
-                description: 'Review changes',
-              ),
-            ],
-          ),
+          RecordingAcpSessionManager(),
+          session: _session(commands: const [_deployCommand, _reviewCommand]),
         );
         addTearDown(controller.dispose);
         await _pump(tester, controller);
@@ -1028,15 +1046,8 @@ void registerWidgetAcpComposerTests() {
       'autocomplete',
       (tester) async {
         final controller = _makeController(
-          _RecordingManager(),
-          session: _session(
-            commands: const [
-              AcpAvailableCommand(
-                name: 'deploy',
-                description: 'Deploy the build',
-              ),
-            ],
-          ),
+          RecordingAcpSessionManager(),
+          session: _session(commands: const [_deployCommand]),
         );
         addTearDown(controller.dispose);
         await _pump(tester, controller);
@@ -1076,15 +1087,8 @@ void registerWidgetAcpComposerTests() {
       'picker',
       (tester) async {
         final controller = _makeController(
-          _RecordingManager(),
-          session: _session(
-            commands: const [
-              AcpAvailableCommand(
-                name: 'deploy',
-                description: 'Deploy the build',
-              ),
-            ],
-          ),
+          RecordingAcpSessionManager(),
+          session: _session(commands: const [_deployCommand]),
         );
         addTearDown(controller.dispose);
         final focus = AcpComposerFocusController();
@@ -1117,7 +1121,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('large system paste becomes a removable text chip', (
       tester,
     ) async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       final controller = _makeController(manager);
       addTearDown(controller.dispose);
       await _pump(tester, controller);
@@ -1141,7 +1145,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('focus controller collapses extended-keyboard large paste', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       final focusController = AcpComposerFocusController();
       addTearDown(controller.dispose);
       await _pump(tester, controller, focusController: focusController);
@@ -1156,7 +1160,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('focus controller attaches extended-keyboard clipboard image', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       final focusController = AcpComposerFocusController();
       addTearDown(controller.dispose);
       await _pump(tester, controller, focusController: focusController);
@@ -1172,7 +1176,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('Android keyboard rich image becomes an attachment', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(tester, controller);
       final field = tester.widget<TextField>(find.byType(TextField));
@@ -1194,7 +1198,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('add menu adds an attachment shown in the strip', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       final actions = AcpComposerAttachmentActions(
         pickFiles: (_) async => [
@@ -1221,7 +1225,7 @@ void registerWidgetAcpComposerTests() {
     });
 
     testWidgets('a failing picker shows an attachment error', (tester) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       final actions = AcpComposerAttachmentActions(
         pickFiles: (_) async => throw PlatformException(code: 'already_active'),
@@ -1244,7 +1248,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('offers audio files only to audio-capable agents', (
       tester,
     ) async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       final withoutAudio = _makeController(manager);
       addTearDown(withoutAudio.dispose);
       var audioPicks = 0;
@@ -1289,7 +1293,7 @@ void registerWidgetAcpComposerTests() {
 
     testWidgets('an audio-only picker leaves the add button disabled without '
         'audio support', (tester) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(
         tester,
@@ -1309,7 +1313,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('oversize audio offers the explicit upload fallback', (
       tester,
     ) async {
-      final manager = _RecordingManager();
+      final manager = RecordingAcpSessionManager();
       final controller = _makeController(
         manager,
         session: _session(
@@ -1345,7 +1349,7 @@ void registerWidgetAcpComposerTests() {
     });
 
     testWidgets('error banner surfaces a dismissable message', (tester) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(tester, controller);
 
@@ -1371,7 +1375,7 @@ void registerWidgetAcpComposerTests() {
         ThemeData.light(useMaterial3: true),
         ThemeData.dark(useMaterial3: true),
       ]) {
-        final controller = _makeController(_RecordingManager());
+        final controller = _makeController(RecordingAcpSessionManager());
         addTearDown(controller.dispose);
         await _pump(
           tester,
@@ -1387,7 +1391,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('uses compact circles in a shorter composer toolbar', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(
         tester,
@@ -1418,9 +1422,9 @@ void registerWidgetAcpComposerTests() {
     testWidgets('rebinds to a replacement controller in didUpdateWidget', (
       tester,
     ) async {
-      final controllerA = _makeController(_RecordingManager())
+      final controllerA = _makeController(RecordingAcpSessionManager())
         ..setText('from A');
-      final controllerB = _makeController(_RecordingManager())
+      final controllerB = _makeController(RecordingAcpSessionManager())
         ..setText('from B');
       addTearDown(controllerA.dispose);
       addTearDown(controllerB.dispose);
@@ -1443,7 +1447,7 @@ void registerWidgetAcpComposerTests() {
       tester,
     ) async {
       final controller = _makeController(
-        _RecordingManager(),
+        RecordingAcpSessionManager(),
         session: _session(promptStatus: AcpPromptStatus.streaming),
       )..setText('steer next');
       addTearDown(controller.dispose);
@@ -1599,17 +1603,10 @@ void registerWidgetAcpComposerTests() {
     testWidgets(
       'swiping up or holding from queue can choose either queue or steer',
       (tester) async {
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            activeTurnToken: 5,
-            supportsSteering: true,
-          ),
-        )..setText('first');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer(
+          'first',
+          activeTurnToken: 5,
+        );
         final steered = <(AcpSessionKey, String, int?)>[];
         await _pump(
           tester,
@@ -1669,16 +1666,7 @@ void registerWidgetAcpComposerTests() {
       'releasing in place, lifting off the menu, cancelling, or swiping down '
       'sends nothing',
       (tester) async {
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            supportsSteering: true,
-          ),
-        )..setText('keep me');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer('keep me');
         final steered = <String>[];
         await _pump(
           tester,
@@ -1736,31 +1724,9 @@ void registerWidgetAcpComposerTests() {
     testWidgets(
       'send options menu ticks haptics on open, row changes, and release',
       (tester) async {
-        final haptics = <String>[];
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-              if (call.method == 'HapticFeedback.vibrate') {
-                haptics.add(call.arguments as String);
-              }
-              return null;
-            });
-        addTearDown(
-          () => TestDefaultBinaryMessengerBinding
-              .instance
-              .defaultBinaryMessenger
-              .setMockMethodCallHandler(SystemChannels.platform, null),
-        );
+        final haptics = recordPlatformCalls('HapticFeedback.vibrate');
 
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            supportsSteering: true,
-          ),
-        )..setText('tick test');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer('tick test');
         await _pump(
           tester,
           controller,
@@ -1787,16 +1753,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets(
       'send options menu opens beside the button when it cannot fit above',
       (tester) async {
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            supportsSteering: true,
-          ),
-        )..setText('landscape');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer('landscape');
         final steered = <String>[];
         await _pump(
           tester,
@@ -1834,16 +1791,7 @@ void registerWidgetAcpComposerTests() {
       'send options menu fits narrower side space or declines without '
       'overlapping the button',
       (tester) async {
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            supportsSteering: true,
-          ),
-        )..setText('narrow');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer('narrow');
         final steered = <String>[];
         await _pump(
           tester,
@@ -1919,16 +1867,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('send options menu respects safe-area and keyboard insets', (
       tester,
     ) async {
-      final manager = QueuedAcpSessionManager();
-      final controller = AcpComposerController(
-        manager: manager,
-        sessionKey: _key(),
-        initialSession: _session(
-          promptStatus: AcpPromptStatus.streaming,
-          supportsSteering: true,
-        ),
-      )..setText('insets');
-      addTearDown(controller.dispose);
+      final (manager, controller) = _steerableComposer('insets');
       final steered = <String>[];
       await _pump(
         tester,
@@ -1993,16 +1932,7 @@ void registerWidgetAcpComposerTests() {
       'send options menu preserves accessibility text scaling and drag '
       'hit-testing',
       (tester) async {
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            supportsSteering: true,
-          ),
-        )..setText('large text');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer('large text');
         final steered = <String>[];
         await _pump(
           tester,
@@ -2051,16 +1981,7 @@ void registerWidgetAcpComposerTests() {
     );
 
     testWidgets('tapping queue still queues without steering', (tester) async {
-      final manager = QueuedAcpSessionManager();
-      final controller = AcpComposerController(
-        manager: manager,
-        sessionKey: _key(),
-        initialSession: _session(
-          promptStatus: AcpPromptStatus.streaming,
-          supportsSteering: true,
-        ),
-      )..setText('follow up');
-      addTearDown(controller.dispose);
+      final (manager, controller) = _steerableComposer('follow up');
       final steered = <String>[];
       await _pump(
         tester,
@@ -2363,39 +2284,16 @@ void registerWidgetAcpComposerTests() {
       'slow steer leaves the message queued when another turn starts',
       (tester) async {
         // Turn changes during a gated upload after confirmation.
-        final started = Completer<void>();
-        final gate = Completer<void>();
-        final sessionA = _session(
-          promptStatus: AcpPromptStatus.streaming,
-          activeTurnToken: 1,
-          promptCapabilities: const AcpPromptCapabilities(image: true),
-          supportsSteering: true,
-        );
-        final manager = QueuedAcpSessionManager();
-        final controller =
-            AcpComposerController(
-              manager: manager,
-              sessionKey: _key(),
-              initialSession: sessionA,
-              preparationService: const AcpAttachmentPreparationService(
-                limits: AcpAttachmentLimits(maxImageBytes: 2),
-              ),
-              uploaderBuilder: () => _UploadStub(gate: gate, started: started),
-            )..addAttachment(
-              AcpAttachmentCandidate.memory(
-                name: 'large.png',
-                bytes: Uint8List.fromList(const [1, 2, 3]),
-                mimeType: 'image/png',
-              ),
-            );
-        addTearDown(controller.dispose);
-        final steered = <String>[];
-        final fallbacks = <(AcpSessionKey, String)>[];
-        await _pump(
+        final (
+          :started,
+          :gate,
+          session: sessionA,
+          :manager,
+          :controller,
+          :steered,
+          :fallbacks,
+        ) = await _pumpGatedUploadSteer(
           tester,
-          controller,
-          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
-          onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
         );
 
         await chooseSendOptionByHold(tester, 'Steer now');
@@ -2457,42 +2355,17 @@ void registerWidgetAcpComposerTests() {
     testWidgets(
       'slow steer preserves the draft when sending pauses during upload',
       (tester) async {
-        final started = Completer<void>();
-        final gate = Completer<void>();
-        final sessionA = _session(
-          promptStatus: AcpPromptStatus.streaming,
-          activeTurnToken: 1,
-          promptCapabilities: const AcpPromptCapabilities(image: true),
-          supportsSteering: true,
-        );
-        final manager = QueuedAcpSessionManager();
-        final controller =
-            AcpComposerController(
-                manager: manager,
-                sessionKey: _key(),
-                initialSession: sessionA,
-                preparationService: const AcpAttachmentPreparationService(
-                  limits: AcpAttachmentLimits(maxImageBytes: 2),
-                ),
-                uploaderBuilder: () =>
-                    _UploadStub(gate: gate, started: started),
-              )
-              ..setText('keep across handoff')
-              ..addAttachment(
-                AcpAttachmentCandidate.memory(
-                  name: 'large.png',
-                  bytes: Uint8List.fromList(const [1, 2, 3]),
-                  mimeType: 'image/png',
-                ),
-              );
-        addTearDown(controller.dispose);
-        final steered = <String>[];
-        final fallbacks = <(AcpSessionKey, String)>[];
-        await _pump(
+        final (
+          :started,
+          :gate,
+          session: sessionA,
+          :manager,
+          :controller,
+          :steered,
+          :fallbacks,
+        ) = await _pumpGatedUploadSteer(
           tester,
-          controller,
-          onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
-          onSteerFallbackToQueue: (key, id) => fallbacks.add((key, id)),
+          draft: 'keep across handoff',
         );
 
         await chooseSendOptionByHold(tester, 'Steer now');
@@ -2521,13 +2394,17 @@ void registerWidgetAcpComposerTests() {
       tester,
     ) async {
       // Session rebinds during a gated upload.
-      final started = Completer<void>();
-      final gate = Completer<void>();
-      final sessionA = _session(
-        promptStatus: AcpPromptStatus.streaming,
-        activeTurnToken: 1,
-        promptCapabilities: const AcpPromptCapabilities(image: true),
-        supportsSteering: true,
+      final (
+        :started,
+        :gate,
+        session: _,
+        :manager,
+        :controller,
+        :steered,
+        fallbacks: _,
+      ) = await _pumpGatedUploadSteer(
+        tester,
+        draft: 'for session 1',
       );
       final replacementKey = AcpSessionKey.of(
         hostId: 1,
@@ -2541,32 +2418,6 @@ void registerWidgetAcpComposerTests() {
         activeTurnToken: 1,
         promptCapabilities: const AcpPromptCapabilities(image: true),
         supportsSteering: true,
-      );
-      final manager = QueuedAcpSessionManager();
-      final controller =
-          AcpComposerController(
-              manager: manager,
-              sessionKey: _key(),
-              initialSession: sessionA,
-              preparationService: const AcpAttachmentPreparationService(
-                limits: AcpAttachmentLimits(maxImageBytes: 2),
-              ),
-              uploaderBuilder: () => _UploadStub(gate: gate, started: started),
-            )
-            ..setText('for session 1')
-            ..addAttachment(
-              AcpAttachmentCandidate.memory(
-                name: 'large.png',
-                bytes: Uint8List.fromList(const [1, 2, 3]),
-                mimeType: 'image/png',
-              ),
-            );
-      addTearDown(controller.dispose);
-      final steered = <String>[];
-      await _pump(
-        tester,
-        controller,
-        onSteerQueuedPrompt: (_, id, {expectedTurnToken}) => steered.add(id),
       );
 
       await chooseSendOptionByHold(tester, 'Steer now');
@@ -2627,17 +2478,10 @@ void registerWidgetAcpComposerTests() {
       'escape',
       (tester) async {
         final semantics = tester.ensureSemantics();
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            activeTurnToken: 4,
-            supportsSteering: true,
-          ),
-        )..setText('steer by keyboard');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer(
+          'steer by keyboard',
+          activeTurnToken: 4,
+        );
         final steered = <(AcpSessionKey, String, int?)>[];
         await _pump(
           tester,
@@ -2752,17 +2596,10 @@ void registerWidgetAcpComposerTests() {
       'custom semantics actions dismiss an open sticky send options menu',
       (tester) async {
         final semantics = tester.ensureSemantics();
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            activeTurnToken: 7,
-            supportsSteering: true,
-          ),
-        )..setText('steer via custom action');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer(
+          'steer via custom action',
+          activeTurnToken: 7,
+        );
         final steered = <(AcpSessionKey, String, int?)>[];
         await _pump(
           tester,
@@ -2838,16 +2675,7 @@ void registerWidgetAcpComposerTests() {
       'escape dismisses a right-click send options menu without stealing '
       'editor focus',
       (tester) async {
-        final manager = QueuedAcpSessionManager();
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(
-            promptStatus: AcpPromptStatus.streaming,
-            supportsSteering: true,
-          ),
-        )..setText('ordinary draft');
-        addTearDown(controller.dispose);
+        final (manager, controller) = _steerableComposer('ordinary draft');
         final focus = AcpComposerFocusController();
         await _pump(
           tester,
@@ -3015,7 +2843,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('adds no extra keyboard inset padding under a Scaffold', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       useViewSize(tester, const Size(400, 800));
 
@@ -3051,7 +2879,7 @@ void registerWidgetAcpComposerTests() {
     });
 
     testWidgets('add menu opens above the plus button', (tester) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(
         tester,
@@ -3089,7 +2917,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('focus promotes the unified surface border to the accent', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(tester, controller);
 
@@ -3111,7 +2939,8 @@ void registerWidgetAcpComposerTests() {
     testWidgets('input and actions share one upward-growing composer surface', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager())..setText('send');
+      final controller = _makeController(RecordingAcpSessionManager())
+        ..setText('send');
       addTearDown(controller.dispose);
       await _pump(
         tester,
@@ -3153,7 +2982,7 @@ void registerWidgetAcpComposerTests() {
     testWidgets('multiline input grows upward while toolbar stays anchored', (
       tester,
     ) async {
-      final controller = _makeController(_RecordingManager());
+      final controller = _makeController(RecordingAcpSessionManager());
       addTearDown(controller.dispose);
       await _pump(tester, controller, size: const Size(360, 700));
       await tester.tap(find.byType(TextField));
@@ -3187,7 +3016,7 @@ void registerWidgetAcpComposerTests() {
       testWidgets(
         '${key ?? 'ordinary selection'} preserves the field caret before insertion',
         (tester) async {
-          final controller = _makeController(_RecordingManager());
+          final controller = _makeController(RecordingAcpSessionManager());
           final focusController = AcpComposerFocusController();
           addTearDown(controller.dispose);
           await _pump(tester, controller, focusController: focusController);
@@ -3238,7 +3067,7 @@ void registerWidgetAcpComposerTests() {
       testWidgets('folds to add, one line and send until focused', (
         tester,
       ) async {
-        final controller = _makeController(_RecordingManager())
+        final controller = _makeController(RecordingAcpSessionManager())
           ..setText('first line\nsecond line');
         final focusController = AcpComposerFocusController();
         addTearDown(controller.dispose);
@@ -3293,7 +3122,7 @@ void registerWidgetAcpComposerTests() {
         tester,
       ) async {
         final controller = _makeController(
-          _RecordingManager(),
+          RecordingAcpSessionManager(),
           session: _session(
             promptCapabilities: const AcpPromptCapabilities(image: true),
           ),
@@ -3329,7 +3158,7 @@ void registerWidgetAcpComposerTests() {
       testWidgets(
         'a menu opened from a control keeps it open and delivers the choice',
         (tester) async {
-          final controller = _makeController(_RecordingManager());
+          final controller = _makeController(RecordingAcpSessionManager());
           final focusController = AcpComposerFocusController();
           addTearDown(controller.dispose);
           String? chosen;
@@ -3369,7 +3198,7 @@ void registerWidgetAcpComposerTests() {
       testWidgets('focus moving from the field to a control keeps it open', (
         tester,
       ) async {
-        final controller = _makeController(_RecordingManager());
+        final controller = _makeController(RecordingAcpSessionManager());
         addTearDown(controller.dispose);
         final pillFocus = FocusNode(debugLabel: 'pill');
         addTearDown(pillFocus.dispose);
@@ -3399,7 +3228,7 @@ void registerWidgetAcpComposerTests() {
       testWidgets('large text grows the folded row instead of cutting it', (
         tester,
       ) async {
-        final controller = _makeController(_RecordingManager())
+        final controller = _makeController(RecordingAcpSessionManager())
           ..setText('draft');
         addTearDown(controller.dispose);
         tester.platformDispatcher.textScaleFactorTestValue = 2;
@@ -3439,7 +3268,7 @@ void registerWidgetAcpComposerTests() {
         addTearDown(
           tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
         );
-        final controller = _makeController(_RecordingManager());
+        final controller = _makeController(RecordingAcpSessionManager());
         final focusController = AcpComposerFocusController();
         addTearDown(controller.dispose);
         await _pump(tester, controller, focusController: focusController);
@@ -3457,7 +3286,7 @@ void registerWidgetAcpComposerTests() {
       testWidgets('a desktop keeps the full composer without focus', (
         tester,
       ) async {
-        final controller = _makeController(_RecordingManager());
+        final controller = _makeController(RecordingAcpSessionManager());
         addTearDown(controller.dispose);
         await _pump(tester, controller, controls: controls);
 
@@ -3469,7 +3298,7 @@ void registerWidgetAcpComposerTests() {
       testWidgets('showKeyboard reopens the keyboard over a focused composer', (
         tester,
       ) async {
-        final controller = _makeController(_RecordingManager());
+        final controller = _makeController(RecordingAcpSessionManager());
         var focusChanges = 0;
         final focusController = AcpComposerFocusController()
           ..onFocusChanged = () => focusChanges++;
@@ -3507,7 +3336,7 @@ void registerWidgetAcpComposerTests() {
           final keyboard = SystemKeyboardVisibilityController.instance
             ..debugSetVisible(visible: false);
           addTearDown(() => keyboard.debugSetVisible(visible: null));
-          final controller = _makeController(_RecordingManager());
+          final controller = _makeController(RecordingAcpSessionManager());
           final focusController = AcpComposerFocusController();
           addTearDown(controller.dispose);
           await _pump(tester, controller, focusController: focusController);
@@ -3539,7 +3368,7 @@ void registerWidgetAcpComposerTests() {
             keyboard.debugSetVisible(visible: null);
             tester.view.resetViewInsets();
           });
-          final controller = _makeController(_RecordingManager());
+          final controller = _makeController(RecordingAcpSessionManager());
           final focusController = AcpComposerFocusController();
           addTearDown(controller.dispose);
           await _pump(tester, controller, focusController: focusController);
@@ -3563,7 +3392,7 @@ void registerWidgetAcpComposerTests() {
           final keyboard = SystemKeyboardVisibilityController.instance
             ..debugSetVisible(visible: false);
           addTearDown(() => keyboard.debugSetVisible(visible: null));
-          final controller = _makeController(_RecordingManager());
+          final controller = _makeController(RecordingAcpSessionManager());
           final focusController = AcpComposerFocusController();
           addTearDown(controller.dispose);
           await _pump(tester, controller, focusController: focusController);
@@ -3608,7 +3437,7 @@ void registerWidgetAcpComposerTests() {
           final keyboard = SystemKeyboardVisibilityController.instance
             ..debugSetVisible(visible: false);
           addTearDown(() => keyboard.debugSetVisible(visible: null));
-          final controller = _makeController(_RecordingManager());
+          final controller = _makeController(RecordingAcpSessionManager());
           final focusController = AcpComposerFocusController();
           addTearDown(controller.dispose);
           await _pump(
