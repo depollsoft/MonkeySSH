@@ -773,3 +773,30 @@ func TestCachedListWindowsAnswersBeforeRefreshingMetadata(t *testing.T) {
 		t.Fatalf("expected the refresh to follow as window_updated, got %+v", updated)
 	}
 }
+
+// The app reads directories from this list to decide whether a git worktree is
+// still in use before it offers to remove it, so they must not wait for the
+// refresh.
+func TestCachedListWindowsReportsADirectoryChangeJustBefore(t *testing.T) {
+	t.Parallel()
+	server := newWindowLayoutTestServer(t, 2)
+	peer, _, _ := connectLayoutControlPeer(t, server)
+	server.mu.Lock()
+	windowID := server.windows[1].id
+	server.mu.Unlock()
+
+	for _, directory := range []string{"/work/first", "/work/first-worktrees/fix"} {
+		server.handleWindowOutput(windowID, []byte("\x1b]7;file://"+directory+"\x07"))
+		peer.send(controlMessage{ID: directory, Type: "list_windows", Cached: true})
+		for {
+			response := peer.readNext()
+			if response.Type != "window_list" || response.ID != directory {
+				continue
+			}
+			if got := response.Windows[1].CurrentPath; got != directory {
+				t.Fatalf("currentPath = %q, want %q", got, directory)
+			}
+			break
+		}
+	}
+}
