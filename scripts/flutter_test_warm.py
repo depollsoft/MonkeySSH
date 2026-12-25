@@ -50,6 +50,7 @@ except ImportError:  # Windows
 
 SCRIPT = Path(__file__).resolve()
 WORK_DIR = Path('build') / 'test_warm'
+ASSET_BUNDLE = Path('build') / 'unit_test_assets'
 IDLE_SECONDS = 600
 MAX_SERVERS = 2
 # More files than this are not a targeted run.
@@ -58,15 +59,12 @@ MAX_COMPILER_KB = 3_000_000
 START_WAIT = 90.0
 COMPILE_WAIT = 120.0
 EVICT_WAIT = 30.0
+RECENTLY_USED = 120.0
 # Annotations for a whole file are read by the `test` package's own loader.
 FILE_ANNOTATION = re.compile(
     r'@\s*(?:\w+\s*\.\s*)?(TestOn|Timeout|Skip|Tags|Retry|OnPlatform)\b')
 # The only thing in dart_test.yaml that changes nothing: names of tags.
 HARMLESS_CONFIG = re.compile(r'\s*(#.*)?|tags:\s*|  [\w-]+:\s*(\{\})?\s*')
-
-# An entry of a list in pubspec.yaml, with or without a key, quotes and a comment.
-ASSET_LINE = re.compile(
-    r'''\s*-\s*(?:(?:asset|path):\s*)?(?:"([^"]+)"|'([^']+)'|([^\s"'#][^#]*?))\s*(?:\s#.*)?''')
 
 # Matches no file, not even a missing one, so the file counts as changed.
 UNKNOWN = ()
@@ -277,25 +275,30 @@ def socket_path(root: Path) -> Path:
     return runtime_dir() / f'{hashlib.sha256(str(root).encode()).hexdigest()[:20]}.sock'
 
 
-def asset_files(root: Path) -> list[Path]:
-    """Return what the pubspec bundles, without needing a YAML parser."""
-    found: set[Path] = set()
-    for line in (root / 'pubspec.yaml').read_text(encoding='utf-8').splitlines():
-        match = ASSET_LINE.fullmatch(line)
-        path = root / (match[1] or match[2] or match[3]) if match else None
-        if path and path.is_dir():
-            files = [child for child in path.iterdir() if child.is_file()]
-        elif path and path.is_file():
-            files = [path]
-        else:
+def asset_state(root: Path) -> list[str]:
+    """Describe the sources of the assets that Flutter bundled for tests."""
+    bundle, state, folders = root / ASSET_BUNDLE, [], set()
+    for built in sorted(bundle.rglob('*')):
+        if built.is_dir():
             continue
-        found.update(files)
-        # Flutter adds the variants for other screen densities by itself.
-        folder = path if path.is_dir() else path.parent
-        for variant in folder.iterdir():
-            if re.fullmatch(r'[\d.]+x', variant.name) and variant.is_dir():
-                found.update(child for child in variant.iterdir() if child.is_file())
-    return sorted(found)
+        name = unquote(built.relative_to(bundle).as_posix())
+        # An asset has the same path in the bundle as in its package.
+        sources = [root / name]
+        if name.startswith('packages/'):
+            _, package, rest = name.split('/', 2)
+            local = root / 'third_party' / package
+            sources = [local / rest, local / 'lib' / rest]
+        for source in sources:
+            state.append(f'{name}={signature(source)}')
+            if source.parent != root and source.parent.is_dir():
+                folders.add(source.parent)
+    # A new file can belong to the bundle as well, also as a variant for other
+    # screen densities, which Flutter looks for in folders such as `2.0x`.
+    for folder in sorted(folders):
+        for child in sorted(folder.iterdir()):
+            names = [child] if child.is_file() else sorted(child.iterdir()) if child.name.endswith('x') else []
+            state += [str(name) for name in names if not name.name.startswith('.')]
+    return state
 
 
 def fingerprint(root: Path, flutter_root: Path) -> str:
@@ -306,14 +309,15 @@ def fingerprint(root: Path, flutter_root: Path) -> str:
         root / 'dart_test.yaml',
         root / '.dart_tool' / 'package_config.json', *sorted(root.glob('third_party/*/pubspec.yaml')),
         cache / 'flutter_tools.stamp', cache / 'engine.stamp', cache / 'engine-dart-sdk.stamp',
+        # What the launcher makes the stamps from after the SDK was updated.
+        flutter_root / 'bin' / 'internal' / 'engine.version',
     ]
     digest = hashlib.sha256()
     for path in files:
         # By content: every `flutter` command, in any worktree, writes engine.stamp again.
         content = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
         digest.update(f'{path}={content}\n'.encode())
-    for path in asset_files(root):
-        digest.update(f'{path}={signature(path)}\n'.encode())
+    digest.update('\n'.join(asset_state(root)).encode())
     return digest.hexdigest()
 
 
@@ -351,8 +355,9 @@ class Compiler:
         packages = {}
         for package in json.loads(config.read_text(encoding='utf-8'))['packages']:
             uri = package['rootUri']
-            base = Path(unquote(urlparse(uri).path)) if ':' in uri else config.parent / uri
-            packages[package['name']] = Path(os.path.normpath(base / package.get('packageUri', '')))
+            base = Path(unquote(urlparse(uri).path)) if ':' in uri else config.parent / unquote(uri)
+            packages[package['name']] = Path(
+                os.path.normpath(base / unquote(package.get('packageUri', ''))))
         return packages
 
     def _path(self, uri: str) -> str | None:
@@ -550,7 +555,7 @@ class Server:
                     busy = self.lock.locked()
                     reply = {'idle': 0 if busy else time.monotonic() - self.used}
                 elif request['op'] == 'stop':
-                    self.stopping, reply = True, {'pid': os.getpid()}
+                    self.stopping, reply = True, {}
                 elif request['fingerprint'] != self.fingerprint:
                     self.stopping, reply = True, {'stale': True}
                 else:
@@ -577,12 +582,8 @@ class Server:
         self.path.unlink(missing_ok=True)
         identity = None
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            # One at a time over all worktrees, or two could both see one free place.
-            with open(runtime_dir() / 'admission', 'a') as admission:
-                fcntl.flock(admission, fcntl.LOCK_EX)
-                make_room()
-                listener.bind(str(self.path))
-                listener.listen(16)
+            listener.bind(str(self.path))
+            listener.listen(16)
             identity = signature(self.path)[3]
             listener.settimeout(1)
             try:
@@ -619,19 +620,34 @@ def ask(path: Path, request: dict, timeout: float) -> dict | None:
         return None
 
 
-def make_room() -> None:
-    """Stop the compilers unused for longest, so that one more fits the limit."""
-    idle = []
-    for path in runtime_dir().glob('*.sock'):
-        reply = ask(path, {'op': 'idle'}, 2)
-        if reply is not None:
-            idle.append((reply['idle'], path))
-    for _, path in sorted(idle, reverse=True)[:max(0, len(idle) - MAX_SERVERS + 1)]:
-        stopped = ask(path, {'op': 'stop'}, 2) or {}
-        # Its compiler holds the memory until it has ended.
-        deadline = time.monotonic() + EVICT_WAIT
-        while running(stopped.get('pid', 0)) and time.monotonic() < deadline:
-            time.sleep(0.1)
+def take_slot():
+    """Take one of the few places for a compiler, from an idle one if need be.
+
+    The place is a file lock held until this process ends, so there can never be
+    more compilers than places.
+    """
+    slots = [open(runtime_dir() / f'slot-{index}', 'a') for index in range(MAX_SERVERS)]
+    deadline = None
+    while deadline is None or time.monotonic() < deadline:
+        for slot in slots:
+            try:
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            return slot
+        if deadline is None:
+            idle = []
+            for path in runtime_dir().glob('*.sock'):
+                reply = ask(path, {'op': 'idle'}, 2)
+                if reply is not None:
+                    idle.append((reply['idle'], path))
+            # Worktrees in use at the same time must not keep stopping each other's.
+            if not idle or max(idle)[0] < RECENTLY_USED:
+                break
+            ask(max(idle)[1], {'op': 'stop'}, 2)
+            deadline = time.monotonic() + EVICT_WAIT
+        time.sleep(0.1)
+    raise Unsupported('other worktrees are using the compilers')
 
 
 def serve(root: Path) -> int:
@@ -644,7 +660,13 @@ def serve(root: Path) -> int:
     lock.truncate(0)
     lock.write(str(os.getpid()))
     lock.flush()
-    Server(root).serve(lock)
+    try:
+        slot = take_slot()  # Held for as long as this process lives.
+        Server(root).serve(lock)
+        slot.close()
+    except Unsupported as reason:
+        print(reason, file=sys.stderr)  # To its log. Runs stay normal ones.
+        return 1
     return 0
 
 

@@ -69,6 +69,7 @@ class CompilerTest(unittest.TestCase):
             (self.root / name).mkdir(parents=True)
         (self.root / '.dart_tool' / 'package_config.json').write_text(json.dumps({'packages': [
             {'name': 'app', 'rootUri': '../', 'packageUri': 'lib/'},
+            {'name': 'spaced', 'rootUri': '../third_party/local%20dep/', 'packageUri': 'lib/'},
             {'name': 'elsewhere', 'rootUri': 'file:///opt/elsewhere', 'packageUri': 'lib/'},
         ]}))
         self.library = self.root / 'lib' / 'a.dart'
@@ -111,6 +112,17 @@ class CompilerTest(unittest.TestCase):
         self.library.write_text('two')
         os.utime(self.library, ns=(before.st_atime_ns, before.st_mtime_ns))
         self.assertEqual(self.sent()[2], ['package:app/a.dart'])
+
+    def test_notices_an_edit_in_a_package_whose_path_is_escaped(self):
+        source = self.root / 'third_party' / 'local dep' / 'lib' / 'c.dart'
+        source.parent.mkdir(parents=True)
+        source.write_text('one')
+        time.sleep(0.02)
+        self.sources('package:spaced/c.dart')
+        self.sent()
+        self.assertEqual(self.sent()[2], [])
+        source.write_text('two')
+        self.assertEqual(self.sent()[2], ['package:spaced/c.dart'])
 
     def test_notices_a_deleted_file(self):
         self.sent()
@@ -221,27 +233,33 @@ class ArgumentsTest(unittest.TestCase):
                 self.assertEqual(warm.run_warm(self.root, args), want)
             normal.assert_called_once_with(['--name', '^a b', '--no-pub', '--concurrency=2', 'test/b_test.dart'])
 
-    def test_fingerprint_follows_packages_and_assets(self):
-        (self.root / 'art').mkdir()
-        (self.root / 'art' / 'one.png').write_text('1')
-        (self.root / 'pubspec.yaml').write_text('flutter:\n  assets:\n    - art/\n')
+    def test_fingerprint_follows_packages_and_the_sdk(self):
+        (self.root / 'pubspec.yaml').write_text('')
+        (self.root / 'bin' / 'internal').mkdir(parents=True)
+        seen = {warm.fingerprint(self.root, self.root)}
+        for path in ('pubspec.lock', 'pubspec_overrides.yaml', 'bin/internal/engine.version'):
+            (self.root / path).write_text('missing')
+            seen.add(warm.fingerprint(self.root, self.root))
+        self.assertEqual(len(seen), 4)
+
+    def test_fingerprint_follows_bundled_assets(self):
+        for name in ('art/my one.png', 'third_party/pack/lib/x.txt'):
+            (self.root / name).parent.mkdir(parents=True)
+            (self.root / name).write_text('1')
+        for name in ('art/my%20one.png', 'packages/pack/x.txt', 'AssetManifest.bin'):
+            built = self.root / 'build' / 'unit_test_assets' / name
+            built.parent.mkdir(parents=True, exist_ok=True)
+            built.touch()
+        (self.root / 'pubspec.yaml').write_text('')
         seen = {warm.fingerprint(self.root, self.root)}
         self.assertEqual(seen, {warm.fingerprint(self.root, self.root)})
-        for path, text in (('art/one.png', '22'), ('art/two.png', '1'), ('pubspec.lock', 'x'),
-                           ('pubspec_overrides.yaml', 'x')):
-            (self.root / path).write_text(text)
+        (self.root / 'art' / '2.0x').mkdir()
+        for name in ('art/my one.png', 'art/two.png', 'art/2.0x/my one.png', 'third_party/pack/lib/x.txt'):
+            (self.root / name).write_text('22')
             seen.add(warm.fingerprint(self.root, self.root))
-        self.assertEqual(len(seen), 5)
-
-    def test_finds_every_bundled_asset(self):
-        for name in ('art/one.png', 'art/2.0x/one.png', 'art/notes/x.txt', 'dir/a.txt', 'dir/3x/a.txt', 'my font.ttf', 'q#.txt'):
-            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.root / name).touch()
-        (self.root / 'pubspec.yaml').write_text(
-            'flutter:\n  assets:\n    - art/one.png # needed\n    - path: dir/\n    - "q#.txt"\n'
-            '  fonts:\n    - family: A\n      fonts:\n        - asset: my font.ttf\n')
-        found = [path.relative_to(self.root).as_posix() for path in warm.asset_files(self.root)]
-        self.assertEqual(found, ['art/2.0x/one.png', 'art/one.png', 'dir/3x/a.txt', 'dir/a.txt', 'my font.ttf', 'q#.txt'])
+        (self.root / 'art' / 'my one.png').unlink()
+        seen.add(warm.fingerprint(self.root, self.root))
+        self.assertEqual(len(seen), 6)
 
     def test_fingerprint_ignores_a_stamp_written_again(self):
         (self.root / 'pubspec.yaml').write_text('')
@@ -267,7 +285,7 @@ class ServersTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def start(self, name, prepare='lambda root: ([], [], {})'):
+    def start(self, name, prepare='lambda root: ([], [], {})', recent=120):
         """Start a server whose preparation is replaced, for its own package."""
         root = self.folder / name
         root.mkdir()
@@ -279,6 +297,7 @@ class ServersTest(unittest.TestCase):
             f'warm.runtime_dir = lambda: pathlib.Path({str(self.folder)!r})\n'
             'warm.find_flutter_root = lambda: warm.runtime_dir()\n'
             f'warm.prepare = {prepare}\n'
+            f'warm.RECENTLY_USED = {recent}\n'
             f'sys.exit(warm.serve(pathlib.Path({str(root)!r})))\n')
         process = subprocess.Popen([sys.executable, '-c', code])
         self.addCleanup(process.wait)
@@ -291,14 +310,21 @@ class ServersTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
 
+    def answers(self, root):
+        return warm.ask(warm.socket_path(root), {'op': 'idle'}, 2) is not None
+
     def test_servers_that_start_together_keep_to_the_limit(self):
         started = [self.start(f'app{i}') for i in range(4)]
-
-        def ready():
-            return [warm.ask(warm.socket_path(root), {'op': 'idle'}, 2) is not None for root, _ in started]
-
         self.wait_for(lambda: sum(process.poll() is not None for _, process in started) == 2)
-        self.wait_for(lambda: sum(ready()) == warm.MAX_SERVERS)
+        self.wait_for(lambda: sum(self.answers(root) for root, _ in started) == warm.MAX_SERVERS)
+
+    def test_a_new_server_replaces_the_one_idle_for_longest(self):
+        started = []
+        for name in ('first', 'second', 'third'):
+            started.append(self.start(name, recent=0))
+            self.wait_for(lambda: self.answers(started[-1][0]))
+        self.assertEqual(started[0][1].wait(10), 0)
+        self.assertTrue(self.answers(started[1][0]))
 
     def test_stop_reaches_a_server_that_is_still_preparing(self):
         root, process = self.start('app', 'lambda root: time.sleep(60)')
