@@ -1484,6 +1484,7 @@ class WorkflowContractsTest(unittest.TestCase):
             'CACHE_PROBE_RESULT': 'skipped',
             'MONKEYMUX_ASSETS_RESULT': 'skipped',
             'WARM_LINUX_FLUTTER_RESULT': 'skipped',
+            'WARM_LINUX_TESTS_RESULT': 'skipped',
             'CHECK_RESULT': 'skipped',
             'TOOLING_RESULT': 'skipped',
             'TEST_RESULT': 'skipped',
