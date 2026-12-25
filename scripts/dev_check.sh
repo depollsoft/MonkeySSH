@@ -318,7 +318,7 @@ run_tests() {
 
     if [[ "${#test_targets[@]}" -gt 0 ]]; then
       echo "Running ${#test_targets[@]} mapped Flutter test file(s) (-j $CPUS --no-pub)..."
-      flutter test --no-pub -j "$CPUS" "${test_targets[@]}"
+      python3 "$REPO_ROOT/scripts/flutter_test_fast.py" --no-pub -j "$CPUS" "${test_targets[@]}"
       ran_any=true
     else
       echo "No direct Flutter test mapping found for changed Dart files; pass test paths to 'flutter test --no-pub' if needed."
