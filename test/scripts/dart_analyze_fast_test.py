@@ -263,7 +263,7 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
         self._warm_up()
         address = json.loads(
             dart_analyze_fast.socket_path_for(self.pkg).read_text(encoding='utf-8'))
-        for token in ({}, {'token': 'wrong'}):
+        for token in ({}, {'token': 'wrong'}, {'token': '\ud800'}, {'token': [1]}):
             with socket.create_connection(('127.0.0.1', address['port']), timeout=5) as sock:
                 dart_analyze_fast._send_json(sock, {'action': 'shutdown', **token})
                 reply = json.loads(dart_analyze_fast._recv_line(sock))

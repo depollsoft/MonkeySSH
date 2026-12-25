@@ -755,7 +755,8 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
                     continue
 
                 if token is not None and not secrets.compare_digest(
-                    str(req.get('token', '')).encode(), token.encode()
+                    # JSON can carry lone surrogates, which strict UTF-8 rejects.
+                    str(req.get('token', '')).encode(errors='replace'), token.encode()
                 ):
                     _send_json(conn, {'ok': False, 'error': 'bad token'})
                     continue
