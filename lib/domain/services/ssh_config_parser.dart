@@ -1076,7 +1076,7 @@ SshConfigDocument parseSshConfig(String text) {
           lineNumber,
           keywordAsWritten,
           SshConfigSkipKind.unsupported,
-          'Not imported. Turn on Forward SSH agent in the host’s settings.',
+          'Not imported. Set Forward SSH agent in the host’s settings.',
         );
       default:
         skip(
