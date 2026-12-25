@@ -60,12 +60,22 @@ class CiTestKernelTest(unittest.TestCase):
         self.write('lib/edited.dart', "part 'piece.dart'; // Edited.\n")
         self.write('lib/added.dart', 'const b = 2;\n')
         self.track()
-        self.write('lib/untracked.dart', 'const c = 3;\n')
-        # A checkout dates every file later than the restored kernel.
-        for path in (self.root / 'lib').iterdir():
-            os.utime(path)
-        kernel.use(self.root, self.saved)
-        self.assertEqual(self.newer_than_kernel(), {'edited.dart', 'added.dart', 'untracked.dart'})
+        self.write('.gitignore', 'lib/generated.dart\n')
+        for name in ('untracked', 'generated'):
+            self.write(f'lib/{name}.dart', 'const c = 3;\n')
+        compiled = (self.saved / 'abc.dill').stat().st_mtime
+        expected = {'edited.dart', 'added.dart', 'untracked.dart', 'generated.dart'}
+        # The checkout can be younger than the kernel, or older when `main`
+        # published the kernel meanwhile.
+        for checkout in (compiled + 60, compiled - 60):
+            with self.subTest(checkout=checkout - compiled):
+                for path in (self.root / 'lib').iterdir():
+                    os.utime(path, (checkout, checkout))
+                (self.root / kernel.CACHE / 'abc.dill').unlink(missing_ok=True)
+                (self.saved / 'abc.dill').write_text('kernel')
+                os.utime(self.saved / 'abc.dill', (compiled, compiled))
+                kernel.use(self.root, self.saved)
+                self.assertEqual(self.newer_than_kernel(), expected)
 
     def test_compiles_every_library_and_leaves_no_test_behind(self):
         self.build()

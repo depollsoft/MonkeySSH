@@ -643,6 +643,7 @@ jobs:
           path: build/ci-test-kernel
           key: test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}-newest
           restore-keys: test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}-
+          lookup-only: ${{ github.event_name != 'pull_request' }}
 
       - uses: $/.github/actions/flutter-setup
         with:

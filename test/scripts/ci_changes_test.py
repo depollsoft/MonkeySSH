@@ -1331,6 +1331,8 @@ class WorkflowContractsTest(unittest.TestCase):
         # The merge queue is the gate and compiles everything itself.
         kernel_use = next(s for s in jobs['test']['steps'] if 'ci_test_kernel.py use' in s.get('run', ''))
         self.assertEqual(kernel_use['if'], "github.event_name == 'pull_request'")
+        self.assertEqual(kernel_restore['with']['lookup-only'],
+                         "${{ github.event_name != 'pull_request' }}")
         linux_locks = cache_probe.all_pubspec_lock_paths(ROOT)
         self.assertIn('pubspec.lock', linux_locks)
         self.assertIn('third_party/xterm/pubspec.lock', linux_locks)

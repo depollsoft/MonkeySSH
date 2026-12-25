@@ -6,9 +6,9 @@
 
 `flutter test` compiles the whole app before its first test, in every shard. It
 can start from an earlier kernel, and then compiles only the source files that
-are newer than it. A fresh checkout makes every file newer. So `build` records
-a hash of each Dart file, and `use` dates the files that still have the same
-hash before the kernel. Any file it does not recognise is compiled again.
+are newer than it. So `build` records a hash of each Dart file. `use` dates the
+files that still have the same hash before the kernel and all others after it,
+because `main` may have published the kernel after this checkout was made.
 
 The caller's cache key must cover the Flutter version and pubspec.lock, because
 the files of packages outside the repository are not recorded.
@@ -30,9 +30,9 @@ ENTRY = Path('test/ci_test_kernel_entry_test.dart')
 HASHES = 'sources.json'
 
 
-def hashes(root):
+def hashes(root, *options):
     files = subprocess.run(
-        ['git', 'ls-files', '-z', '--', '*.dart'],
+        ['git', 'ls-files', '-z', *options, '--', '*.dart'],
         cwd=root, check=True, stdout=subprocess.PIPE).stdout.decode().split('\0')
     return {
         name: hashlib.sha256((root / name).read_bytes()).hexdigest()
@@ -88,6 +88,9 @@ def use(root, directory):
         return
     for name in unchanged:
         os.utime(root / name, (before, before))
+    # Untracked and ignored files too: generated code is compiled as well.
+    for name in hashes(root, '--cached', '--others').keys() - set(unchanged):
+        os.utime(root / name)
     (root / CACHE).mkdir(parents=True, exist_ok=True)
     shutil.move(kernels[0], root / CACHE / kernels[0].name)
     print(f'Starting from a compiled app. {summary}')
