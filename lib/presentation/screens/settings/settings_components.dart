@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/theme.dart';
+import '../../../domain/services/settings_service.dart';
 
 /// Top-level settings categories presented on the Settings hub and rail.
 enum SettingsCategory {
@@ -177,12 +178,7 @@ class SettingsGroupCard extends StatelessWidget {
 /// Consistent icon slot for settings rows, without a second card surface.
 class SettingsIconBadge extends StatelessWidget {
   /// Creates a [SettingsIconBadge].
-  const SettingsIconBadge({
-    required this.icon,
-    this.accent = false,
-    this.warning = false,
-    super.key,
-  });
+  const SettingsIconBadge({required this.icon, this.accent = false, super.key});
 
   /// Icon glyph to display.
   final IconData icon;
@@ -191,18 +187,11 @@ class SettingsIconBadge extends StatelessWidget {
   /// active selection or Pro status).
   final bool accent;
 
-  /// Highlights the icon container with caution amber when attention is needed.
-  final bool warning;
-
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final secondary = settingsSecondaryColor(context);
-    final foregroundColor = warning
-        ? colorScheme.onTertiaryContainer
-        : accent
-        ? colorScheme.onPrimaryContainer
-        : secondary;
+    final foregroundColor = accent ? colorScheme.onPrimaryContainer : secondary;
     return SizedBox.square(
       dimension: 28,
       child: Icon(icon, size: 23, color: foregroundColor),
@@ -250,11 +239,6 @@ class SettingsValuePill extends StatelessWidget {
         colorScheme.onTertiaryContainer,
         colorScheme.tertiary.withAlpha(80),
       ),
-      SettingsPillTone.error => (
-        colorScheme.errorContainer,
-        colorScheme.onErrorContainer,
-        colorScheme.error.withAlpha(80),
-      ),
     };
 
     return Container(
@@ -296,9 +280,6 @@ enum SettingsPillTone {
 
   /// Caution amber status.
   warning,
-
-  /// Error red status.
-  error,
 }
 
 /// Interactive category row on the Settings hub.
@@ -315,7 +296,6 @@ class SettingsHubTile extends StatelessWidget {
     this.showChevron = true,
     this.selected = false,
     this.accentIcon = false,
-    this.warningIcon = false,
     super.key,
   });
 
@@ -346,9 +326,6 @@ class SettingsHubTile extends StatelessWidget {
   /// Uses accent styling for the leading icon badge.
   final bool accentIcon;
 
-  /// Uses caution amber styling for the leading icon badge.
-  final bool warningIcon;
-
   /// Tap callback.
   final VoidCallback onTap;
 
@@ -372,11 +349,7 @@ class SettingsHubTile extends StatelessWidget {
           constraints: const BoxConstraints(minHeight: 60),
           child: Row(
             children: [
-              SettingsIconBadge(
-                icon: icon,
-                accent: accentIcon || selected,
-                warning: warningIcon,
-              ),
+              SettingsIconBadge(icon: icon, accent: accentIcon || selected),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
@@ -432,15 +405,14 @@ class SettingsHubTile extends StatelessWidget {
 }
 
 /// Reusable switch row wired to a boolean Riverpod [NotifierProvider].
-class SettingsSwitchRow<N extends Notifier<bool>> extends ConsumerWidget {
+class SettingsSwitchRow<N extends BooleanSettingsNotifier>
+    extends ConsumerWidget {
   /// Creates a [SettingsSwitchRow].
   const SettingsSwitchRow({
     required this.provider,
     required this.icon,
     required this.title,
     required this.subtitle,
-    required this.setEnabled,
-    this.badge,
     super.key,
   });
 
@@ -456,27 +428,13 @@ class SettingsSwitchRow<N extends Notifier<bool>> extends ConsumerWidget {
   /// Concise description.
   final String subtitle;
 
-  /// Optional inline badge placed beside [title].
-  final Widget? badge;
-
-  /// Callback invoked when toggled.
-  final Future<void> Function(N, {required bool enabled}) setEnabled;
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final secondary = settingsSecondaryColor(context);
     return SwitchListTile(
       secondary: Icon(icon, size: 22, color: secondary),
-      title: badge == null
-          ? Text(title)
-          : Row(
-              children: [
-                Flexible(child: Text(title)),
-                const SizedBox(width: 8),
-                badge!,
-              ],
-            ),
+      title: Text(title),
       subtitle: Text(
         subtitle,
         style: theme.textTheme.bodySmall?.copyWith(
@@ -486,7 +444,7 @@ class SettingsSwitchRow<N extends Notifier<bool>> extends ConsumerWidget {
       ),
       value: ref.watch(provider),
       onChanged: (value) =>
-          unawaited(setEnabled(ref.read(provider.notifier), enabled: value)),
+          unawaited(ref.read(provider.notifier).setEnabled(enabled: value)),
     );
   }
 }

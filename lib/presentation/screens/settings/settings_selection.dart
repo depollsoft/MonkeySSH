@@ -1,126 +1,51 @@
+// ignore_for_file: public_member_api_docs
+
 import 'package:material_ui/material_ui.dart';
 
 /// A stable destination shared by the search index and its actual control.
 /// Keep it independent of the visible label, which can change with app state.
 enum SettingsControl {
-  /// Theme.
   theme,
-
-  /// Use terminal themes for app.
   terminalPalette,
-
-  /// Light mode theme.
   lightTheme,
-
-  /// Dark mode theme.
   darkTheme,
-
-  /// Font family.
   fontFamily,
-
-  /// Font size.
   fontSize,
-
-  /// Cursor style.
   cursor,
-
-  /// Keep screen awake.
   keepAwake,
-
-  /// Reconnect open hosts on launch.
   autoReconnectOpenHosts,
-
-  /// Confirm before closing mux windows.
   confirmClose,
-
-  /// Shell completion popups.
   shellCompletions,
-
-  /// Battery optimization.
   battery,
-
-  /// Clickable file paths.
   paths,
-
-  /// Path link underlines.
   underlinePaths,
-
-  /// Preview HTML by default.
   htmlPreview,
-
-  /// Open forwarded links in app.
   openLinks,
-
-  /// Remote can update clipboard.
   copyClipboard,
-
-  /// Remote can read clipboard.
   readClipboard,
-
-  /// Tap to show keyboard.
   tapKeyboard,
-
-  /// Keyboard shortcuts.
   shortcuts,
-
-  /// Agent window mode.
   agentMode,
-
-  /// Agent update indicators.
   agentUpdates,
-
-  /// Enter sends message.
   chatEnterSends,
-
-  /// Custom agents.
   customAgents,
-
-  /// MCP servers.
   mcpServers,
-
-  /// Bell sound.
   bell,
-
-  /// Desktop notifications.
   desktopNotifications,
 
   /// Per-host presets, mute and individual alerts.
   hostAlerts,
-
-  /// Notify me when the app is closed.
   push,
-
-  /// Send test notification.
   sendTest,
-
-  /// App lock & PIN.
   appLock,
-
-  /// Biometric authentication.
   biometric,
-
-  /// Auto-lock timeout.
   autoLock,
-
-  /// Hide screen in app switcher.
   privacyCover,
-
-  /// Share analytics and crash reports.
   analytics,
-
-  /// Nearby sync.
   nearbySync,
-
-  /// Export app data.
   exportData,
-
-  /// Import app data.
   importData,
-
-  /// Diagnostics log.
   diagnostics,
-
-  /// App version & licenses.
   about,
 }
 

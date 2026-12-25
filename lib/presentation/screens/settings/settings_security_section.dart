@@ -19,32 +19,13 @@ final _privacyPolicyUri = Uri.parse(
   'https://github.com/depollsoft/MonkeySSH/blob/main/docs/privacy-policy.md',
 );
 
-final _biometricSettingsStateProvider =
-    FutureProvider.autoDispose<_BiometricSettingsState>((ref) async {
-      final authService = ref.watch(authServiceProvider);
-      final availability = await authService.getBiometricAvailability();
-      final isEnabled = await authService.isBiometricEnabled();
+final _biometricSettingsStateProvider = FutureProvider.autoDispose((ref) async {
+  final authService = ref.watch(authServiceProvider);
+  final availability = await authService.getBiometricAvailability();
+  final isEnabled = await authService.isBiometricEnabled();
 
-      return _BiometricSettingsState(
-        availability: availability,
-        isEnabled: isEnabled,
-      );
-    });
-
-class _BiometricSettingsState {
-  const _BiometricSettingsState({
-    required this.availability,
-    required this.isEnabled,
-  });
-
-  final BiometricAvailability availability;
-  final bool isEnabled;
-
-  bool get canAuthenticateWithBiometrics =>
-      availability.canAuthenticateWithBiometrics;
-
-  bool get needsBiometricEnrollment => availability.needsBiometricEnrollment;
-}
+  return (availability: availability, isEnabled: isEnabled);
+});
 
 /// Security & Privacy category body: app lock (PIN, biometrics, auto-lock)
 /// and opt-in telemetry controls.
@@ -71,7 +52,8 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
     );
 
     final showRecheckBiometrics = biometricSettings.maybeWhen(
-      data: (state) => isAuthConfigured && state.needsBiometricEnrollment,
+      data: (state) =>
+          isAuthConfigured && state.availability.needsBiometricEnrollment,
       orElse: () => false,
     );
 
@@ -178,9 +160,11 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
                       ),
                     ),
                     value:
-                        state.isEnabled && state.canAuthenticateWithBiometrics,
+                        state.isEnabled &&
+                        state.availability.canAuthenticateWithBiometrics,
                     onChanged:
-                        state.canAuthenticateWithBiometrics && isAuthConfigured
+                        state.availability.canAuthenticateWithBiometrics &&
+                            isAuthConfigured
                         ? (value) =>
                               unawaited(_toggleBiometric(context, ref, value))
                         : null,

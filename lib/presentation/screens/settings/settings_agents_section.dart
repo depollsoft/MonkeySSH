@@ -115,8 +115,6 @@ class AgentsSettingsBody extends ConsumerWidget {
                           'adds a line and ⌘ + Enter sends'
                     : 'Shift or Alt + Enter adds a line; otherwise Enter '
                           'adds a line and Ctrl + Enter sends',
-                setEnabled: (notifier, {required enabled}) =>
-                    notifier.setEnabled(enabled: enabled),
               ).forSetting(SettingsControl.chatEnterSends),
             ],
           ),
