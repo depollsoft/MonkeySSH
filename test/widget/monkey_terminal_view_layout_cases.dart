@@ -27,6 +27,73 @@ Color _rawRgbaPixel(ByteData data, int width, int x, int y) {
   );
 }
 
+MonkeyTerminalPainter _painter(TerminalTheme theme, [double? fontSize]) =>
+    MonkeyTerminalPainter(
+      theme: theme,
+      textStyle: fontSize == null
+          ? const TerminalStyle()
+          : TerminalStyle(fontSize: fontSize),
+      textScaler: TextScaler.noScaling,
+    );
+
+/// The pixels that [paint] leaves on a [background] of [width] by [height].
+Future<ByteData> _render(
+  int width,
+  int height,
+  Color background,
+  void Function(Canvas canvas) paint,
+) async {
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder)
+    ..drawRect(
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+      Paint()..color = background,
+    );
+  paint(canvas);
+  final image = await recorder.endRecording().toImage(width, height);
+  return (await image.toByteData())!;
+}
+
+/// Draws every cell of [line] on its own, without style runs.
+void _paintPerCell(
+  MonkeyTerminalPainter painter,
+  Canvas canvas,
+  BufferLine line, {
+  double y = 0,
+}) {
+  final cellData = CellData.empty();
+  for (var i = 0; i < line.length; i++) {
+    line.getCellData(i, cellData);
+    painter.paintCellForeground(
+      canvas,
+      Offset(i * painter.cellSize.width, y),
+      cellData,
+    );
+  }
+}
+
+/// Renders one cell of [sequence] with its underline.
+Future<ByteData> _renderUnderlined(
+  String sequence,
+  TerminalTheme theme,
+  double fontSize,
+) {
+  final terminal = Terminal()
+    ..resize(1, 1)
+    ..write(sequence);
+  final painter = _painter(theme, fontSize);
+  return _render(
+    painter.cellSize.width.ceil(),
+    // Add headroom below the cell so a curly underline that dips into the
+    // descender space is captured (it is drawn in a separate overlay pass).
+    painter.cellSize.height.ceil() + 8,
+    theme.background,
+    (canvas) => painter
+      ..paintLine(canvas, Offset.zero, terminal.buffer.lines[0])
+      ..paintLineCellUnderlines(canvas, Offset.zero, terminal.buffer.lines[0]),
+  );
+}
+
 void registerMonkeyTerminalViewLayoutTests() {
   group('monkey_terminal_view_layout', () {
     for (final index in [11, 226]) {
@@ -476,24 +543,19 @@ void registerMonkeyTerminalViewLayoutTests() {
           final terminal = Terminal()
             ..resize(1, 1)
             ..write(sequence);
-          final painter = MonkeyTerminalPainter(
-            theme: theme,
-            textStyle: const TerminalStyle(fontSize: 20),
-            textScaler: TextScaler.noScaling,
-          );
+          final painter = _painter(theme, 20);
           final width = painter.cellSize.width.ceil();
           final height = painter.cellSize.height.ceil();
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-              Paint()..color = theme.background,
-            );
-
-          painter.paintLine(canvas, Offset.zero, terminal.buffer.lines[0]);
-
-          final image = await recorder.endRecording().toImage(width, height);
-          final byteData = (await image.toByteData())!;
+          final byteData = await _render(
+            width,
+            height,
+            theme.background,
+            (canvas) => painter.paintLine(
+              canvas,
+              Offset.zero,
+              terminal.buffer.lines[0],
+            ),
+          );
           var count = 0;
           for (var y = 0; y < height; y++) {
             for (var x = 0; x < width; x++) {
@@ -520,25 +582,18 @@ void registerMonkeyTerminalViewLayoutTests() {
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
         // One painter shared across renders so its per-line picture cache is
         // exercised (a fresh painter per render would always miss).
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(fontSize: 20),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme, 20);
         final terminal = Terminal()..resize(4, 1);
 
         Future<int> foregroundPixels(BufferLine line) async {
           final width = (painter.cellSize.width * 4).ceil();
           final height = painter.cellSize.height.ceil();
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-              Paint()..color = theme.background,
-            );
-          painter.paintLineForegrounds(canvas, Offset.zero, line);
-          final image = await recorder.endRecording().toImage(width, height);
-          final byteData = (await image.toByteData())!;
+          final byteData = await _render(
+            width,
+            height,
+            theme.background,
+            (canvas) => painter.paintLineForegrounds(canvas, Offset.zero, line),
+          );
           var count = 0;
           for (var i = 0; i + 4 <= byteData.lengthInBytes; i += 4) {
             final pixel = Color.fromARGB(
@@ -580,11 +635,7 @@ void registerMonkeyTerminalViewLayoutTests() {
 
       test('style-run batching matches per-cell foreground rendering', () async {
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(fontSize: 20),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme, 20);
         const columns = 24;
         // A line that forces several run breaks: a colored run, a bold color
         // change, an undrawn gap space, a decorated (SGR 4/58) cell, and a wide
@@ -600,36 +651,21 @@ void registerMonkeyTerminalViewLayoutTests() {
         final width = (painter.cellSize.width * columns).ceil();
         final height = painter.cellSize.height.ceil();
 
-        Future<ByteData> render(void Function(Canvas) paint) async {
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-              Paint()..color = theme.background,
-            );
-          paint(canvas);
-          final image = await recorder.endRecording().toImage(width, height);
-          return (await image.toByteData())!;
-        }
-
         // Reference: draw every cell individually, the pre-batching behaviour.
         // Wide-glyph spacer cells are empty, so paintCellForeground draws
         // nothing for them and the wide glyph is drawn once at its own column.
-        final reference = await render((canvas) {
-          final cellData = CellData.empty();
-          final cellWidth = painter.cellSize.width;
-          for (var i = 0; i < line.length; i++) {
-            line.getCellData(i, cellData);
-            painter.paintCellForeground(
-              canvas,
-              Offset(i * cellWidth, 0),
-              cellData,
-            );
-          }
-        });
+        final reference = await _render(
+          width,
+          height,
+          theme.background,
+          (canvas) => _paintPerCell(painter, canvas, line),
+        );
 
         // Batched: the production foreground pass with style-run coalescing.
-        final batched = await render(
+        final batched = await _render(
+          width,
+          height,
+          theme.background,
           (canvas) => painter.paintLineForegrounds(canvas, Offset.zero, line),
         );
 
@@ -649,11 +685,7 @@ void registerMonkeyTerminalViewLayoutTests() {
 
       test('coalesces consecutive same-style cells into one run paragraph', () async {
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(fontSize: 20),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme, 20);
         // Four distinct glyphs sharing one style: batching must cache a single
         // 4-glyph run paragraph, not one paragraph per cell. (Without coalescing
         // these would be four separate length-1 runs, i.e. four cache entries.)
@@ -684,11 +716,7 @@ void registerMonkeyTerminalViewLayoutTests() {
       test('style-run batching falls back to per-cell for complex scripts '
           'and emoji', () async {
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(fontSize: 20),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme, 20);
         const columns = 32;
         // Cells that must NOT be coalesced into a run: a cursive-joining script
         // (Arabic, which would connect when concatenated but is drawn isolated
@@ -703,33 +731,18 @@ void registerMonkeyTerminalViewLayoutTests() {
         final width = (painter.cellSize.width * columns).ceil();
         final height = painter.cellSize.height.ceil();
 
-        Future<ByteData> render(void Function(Canvas) paint) async {
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-              Paint()..color = theme.background,
-            );
-          paint(canvas);
-          final image = await recorder.endRecording().toImage(width, height);
-          return (await image.toByteData())!;
-        }
-
         // Reference: every cell drawn individually (the pre-batching path).
-        final reference = await render((canvas) {
-          final cellData = CellData.empty();
-          final cellWidth = painter.cellSize.width;
-          for (var i = 0; i < line.length; i++) {
-            line.getCellData(i, cellData);
-            painter.paintCellForeground(
-              canvas,
-              Offset(i * cellWidth, 0),
-              cellData,
-            );
-          }
-        });
+        final reference = await _render(
+          width,
+          height,
+          theme.background,
+          (canvas) => _paintPerCell(painter, canvas, line),
+        );
 
-        final batched = await render(
+        final batched = await _render(
+          width,
+          height,
+          theme.background,
           (canvas) => painter.paintLineForegrounds(canvas, Offset.zero, line),
         );
 
@@ -742,11 +755,7 @@ void registerMonkeyTerminalViewLayoutTests() {
 
       test('box-drawing stays per-cell so TUI borders keep the monospace grid', () async {
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(fontSize: 20),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme, 20);
         // Rounded Codex-style frame: corners + a long horizontal rule. Platform
         // monospace faces often fall back for U+2500–U+257F; coalescing them into
         // one paragraph drifts the right border off the verticals.
@@ -763,40 +772,18 @@ void registerMonkeyTerminalViewLayoutTests() {
         final width = (painter.cellSize.width * columns).ceil();
         final height = (painter.cellSize.height * 2).ceil();
 
-        Future<ByteData> render(void Function(Canvas) paint) async {
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-              Paint()..color = theme.background,
-            );
-          paint(canvas);
-          final image = await recorder.endRecording().toImage(width, height);
-          return (await image.toByteData())!;
-        }
-
-        final reference = await render((canvas) {
-          final cellData = CellData.empty();
-          final cellWidth = painter.cellSize.width;
-          final cellHeight = painter.cellSize.height;
-          for (final entry in [
-            (line: topLine, y: 0.0),
-            (line: midLine, y: cellHeight),
-          ]) {
-            for (var i = 0; i < entry.line.length; i++) {
-              entry.line.getCellData(i, cellData);
-              painter.paintCellForeground(
-                canvas,
-                Offset(i * cellWidth, entry.y),
-                cellData,
-              );
-            }
-          }
+        final reference = await _render(width, height, theme.background, (
+          canvas,
+        ) {
+          _paintPerCell(painter, canvas, topLine);
+          _paintPerCell(painter, canvas, midLine, y: painter.cellSize.height);
         });
 
         expect(painter.runParagraphCacheLength, 0);
 
-        final batched = await render((canvas) {
+        final batched = await _render(width, height, theme.background, (
+          canvas,
+        ) {
           painter
             ..paintLineForegrounds(canvas, Offset.zero, topLine)
             ..paintLineForegrounds(
@@ -821,36 +808,6 @@ void registerMonkeyTerminalViewLayoutTests() {
       test('colored underline (SGR 58) tints the underline', () async {
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
 
-        Future<ByteData> render(String sequence) async {
-          final terminal = Terminal()
-            ..resize(1, 1)
-            ..write(sequence);
-          final painter = MonkeyTerminalPainter(
-            theme: theme,
-            textStyle: const TerminalStyle(fontSize: 20),
-            textScaler: TextScaler.noScaling,
-          );
-          final width = painter.cellSize.width.ceil();
-          // Add headroom below the cell so a curly underline that dips into the
-          // descender space is captured (it is drawn in a separate overlay pass).
-          final height = painter.cellSize.height.ceil() + 8;
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-              Paint()..color = theme.background,
-            );
-          painter
-            ..paintLine(canvas, Offset.zero, terminal.buffer.lines[0])
-            ..paintLineCellUnderlines(
-              canvas,
-              Offset.zero,
-              terminal.buffer.lines[0],
-            );
-          final image = await recorder.endRecording().toImage(width, height);
-          return (await image.toByteData())!;
-        }
-
         bool hasRedDominantPixel(ByteData data) {
           for (var i = 0; i + 4 <= data.lengthInBytes; i += 4) {
             final r = data.getUint8(i);
@@ -865,8 +822,16 @@ void registerMonkeyTerminalViewLayoutTests() {
         }
 
         // Same white glyph + underline; only SGR 58 changes the underline color.
-        final whiteUnderline = await render('\x1b[37;4mx');
-        final redUnderline = await render('\x1b[37;4;58:2::255:0:0mx');
+        final whiteUnderline = await _renderUnderlined(
+          '\x1b[37;4mx',
+          theme,
+          20,
+        );
+        final redUnderline = await _renderUnderlined(
+          '\x1b[37;4;58:2::255:0:0mx',
+          theme,
+          20,
+        );
 
         expect(
           hasRedDominantPixel(whiteUnderline),
@@ -883,36 +848,6 @@ void registerMonkeyTerminalViewLayoutTests() {
       test('underline styles render distinctly', () async {
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
 
-        Future<ByteData> render(String sequence) async {
-          final terminal = Terminal()
-            ..resize(1, 1)
-            ..write(sequence);
-          final painter = MonkeyTerminalPainter(
-            theme: theme,
-            textStyle: const TerminalStyle(fontSize: 24),
-            textScaler: TextScaler.noScaling,
-          );
-          final width = painter.cellSize.width.ceil();
-          // Add headroom below the cell so a curly underline that dips into the
-          // descender space is captured (it is drawn in a separate overlay pass).
-          final height = painter.cellSize.height.ceil() + 8;
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-              Paint()..color = theme.background,
-            );
-          painter
-            ..paintLine(canvas, Offset.zero, terminal.buffer.lines[0])
-            ..paintLineCellUnderlines(
-              canvas,
-              Offset.zero,
-              terminal.buffer.lines[0],
-            );
-          final image = await recorder.endRecording().toImage(width, height);
-          return (await image.toByteData())!;
-        }
-
         bool bytesEqual(ByteData a, ByteData b) {
           if (a.lengthInBytes != b.lengthInBytes) return false;
           for (var i = 0; i < a.lengthInBytes; i++) {
@@ -923,11 +858,11 @@ void registerMonkeyTerminalViewLayoutTests() {
 
         // A blank cell under a single underline: only the underline differs
         // between styles, so each style must produce a different image.
-        final single = await render('\x1b[4m ');
-        final curly = await render('\x1b[4:3m ');
-        final dotted = await render('\x1b[4:4m ');
-        final dashed = await render('\x1b[4:5m ');
-        final double = await render('\x1b[21m ');
+        final single = await _renderUnderlined('\x1b[4m ', theme, 24);
+        final curly = await _renderUnderlined('\x1b[4:3m ', theme, 24);
+        final dotted = await _renderUnderlined('\x1b[4:4m ', theme, 24);
+        final dashed = await _renderUnderlined('\x1b[4:5m ', theme, 24);
+        final double = await _renderUnderlined('\x1b[21m ', theme, 24);
 
         expect(bytesEqual(single, curly), isFalse, reason: 'curly != single');
         expect(bytesEqual(single, dotted), isFalse, reason: 'dotted != single');
@@ -942,37 +877,23 @@ void registerMonkeyTerminalViewLayoutTests() {
         () async {
           final terminal = Terminal()..resize(8, 1);
           final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
-          final painter = MonkeyTerminalPainter(
-            theme: theme,
-            textStyle: const TerminalStyle(fontSize: 20),
-            textScaler: TextScaler.noScaling,
-          );
+          final painter = _painter(theme, 20);
           final cellSize = painter.cellSize;
           final imageWidth = (cellSize.width * 8).ceil();
           final imageHeight = cellSize.height.ceil();
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(
-                0,
-                0,
-                imageWidth.toDouble(),
-                imageHeight.toDouble(),
-              ),
-              Paint()..color = const Color(0xFFFF0000),
-            );
-
-          painter.paintLine(canvas, Offset.zero, terminal.buffer.lines[0]);
-
-          final image = await recorder.endRecording().toImage(
+          final byteData = await _render(
             imageWidth,
             imageHeight,
+            const Color(0xFFFF0000),
+            (canvas) => painter.paintLine(
+              canvas,
+              Offset.zero,
+              terminal.buffer.lines[0],
+            ),
           );
-          final byteData = await image.toByteData();
-          expect(byteData, isNotNull);
 
           final sample = _rawRgbaPixel(
-            byteData!,
+            byteData,
             imageWidth,
             imageWidth ~/ 2,
             imageHeight ~/ 2,
@@ -1155,35 +1076,23 @@ void registerMonkeyTerminalViewLayoutTests() {
             ..resize(12, 2)
             ..write('\x1b[38;2;215;119;87m ▐\x1b[48;2;0;0;0m▛███▜\x1b[49m▌');
           final theme = TerminalThemes.defaultLightTheme.toXtermTheme();
-          final painter = MonkeyTerminalPainter(
-            theme: theme,
-            textStyle: const TerminalStyle(fontSize: 32),
-            textScaler: TextScaler.noScaling,
-          );
+          final painter = _painter(theme, 32);
           final cellSize = painter.cellSize;
           final imageWidth = (cellSize.width * 12).ceil() + 2;
           final imageHeight = cellSize.height.ceil() + 2;
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)
-            ..drawRect(
-              Rect.fromLTWH(
-                0,
-                0,
-                imageWidth.toDouble(),
-                imageHeight.toDouble(),
-              ),
-              Paint()..color = theme.background,
-            );
-          painter.paintLine(canvas, Offset.zero, terminal.buffer.lines[0]);
-          final image = await recorder.endRecording().toImage(
+          final byteData = await _render(
             imageWidth,
             imageHeight,
+            theme.background,
+            (canvas) => painter.paintLine(
+              canvas,
+              Offset.zero,
+              terminal.buffer.lines[0],
+            ),
           );
-          final byteData = await image.toByteData();
-          expect(byteData, isNotNull);
 
           Color sample(double x, double y) => _rawRgbaPixel(
-            byteData!,
+            byteData,
             imageWidth,
             math.max(0, math.min(imageWidth - 1, x.round())),
             math.max(0, math.min(imageHeight - 1, y.round())),
@@ -1223,32 +1132,20 @@ void registerMonkeyTerminalViewLayoutTests() {
           ..resize(40, 2)
           ..write('\x1b[48;2;208;218;217m main \x1b[49m and more text');
         final theme = TerminalThemes.defaultLightTheme.toXtermTheme();
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme);
         final cellSize = painter.cellSize;
         final imageWidth = (cellSize.width * terminal.viewWidth).ceil();
         final imageHeight = cellSize.height.ceil();
-        final recorder = ui.PictureRecorder();
-        final canvas = Canvas(recorder)
-          ..drawRect(
-            Rect.fromLTWH(0, 0, imageWidth.toDouble(), imageHeight.toDouble()),
-            Paint()..color = theme.background,
-          );
-
-        painter.paintLine(canvas, Offset.zero, terminal.buffer.lines[0]);
-
-        final image = await recorder.endRecording().toImage(
+        final byteData = await _render(
           imageWidth,
           imageHeight,
+          theme.background,
+          (canvas) =>
+              painter.paintLine(canvas, Offset.zero, terminal.buffer.lines[0]),
         );
-        final byteData = await image.toByteData();
-        expect(byteData, isNotNull);
 
         Color sample(int column) => _rawRgbaPixel(
-          byteData!,
+          byteData,
           imageWidth,
           ((column + 0.5) * cellSize.width).round(),
           (cellSize.height / 2).round(),
@@ -1270,32 +1167,20 @@ void registerMonkeyTerminalViewLayoutTests() {
           ..resize(40, 2)
           ..write(promptRow);
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme);
         final cellSize = painter.cellSize;
         final imageWidth = (cellSize.width * terminal.viewWidth).ceil();
         final imageHeight = cellSize.height.ceil();
-        final recorder = ui.PictureRecorder();
-        final canvas = Canvas(recorder)
-          ..drawRect(
-            Rect.fromLTWH(0, 0, imageWidth.toDouble(), imageHeight.toDouble()),
-            Paint()..color = theme.background,
-          );
-
-        painter.paintLine(canvas, Offset.zero, terminal.buffer.lines[0]);
-
-        final image = await recorder.endRecording().toImage(
+        final byteData = await _render(
           imageWidth,
           imageHeight,
+          theme.background,
+          (canvas) =>
+              painter.paintLine(canvas, Offset.zero, terminal.buffer.lines[0]),
         );
-        final byteData = await image.toByteData();
-        expect(byteData, isNotNull);
 
         Color sample(int column) => _rawRgbaPixel(
-          byteData!,
+          byteData,
           imageWidth,
           ((column + 0.5) * cellSize.width).round(),
           (cellSize.height / 2).round(),
@@ -1312,11 +1197,7 @@ void registerMonkeyTerminalViewLayoutTests() {
           ..resize(24, 2)
           ..write('\x1b[90mforeground only');
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme);
         final cellData = CellData.empty();
         terminal.buffer.lines[0].getCellData(0, cellData);
 
@@ -1336,11 +1217,7 @@ void registerMonkeyTerminalViewLayoutTests() {
           ..resize(24, 2)
           ..write('\x1b[96mforeground only');
         final theme = TerminalThemes.defaultDarkTheme.toXtermTheme();
-        final painter = MonkeyTerminalPainter(
-          theme: theme,
-          textStyle: const TerminalStyle(),
-          textScaler: TextScaler.noScaling,
-        );
+        final painter = _painter(theme);
         final cellData = CellData.empty();
         terminal.buffer.lines[0].getCellData(0, cellData);
 
