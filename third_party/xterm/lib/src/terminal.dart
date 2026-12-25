@@ -4054,8 +4054,13 @@ class _PendingKittyPlaceholder {
     final sameImage = previous != null &&
         previous.foreground == foreground &&
         previous.underlineColor == underlineColor;
-    row = sameImage ? previous.row : 0;
-    col = sameImage ? previous.col + 1 : 0;
+    final continuesRow = sameImage &&
+        identical(previous.anchor.line, anchor.line) &&
+        previous.anchor.x == anchor.x - 1;
+    row = continuesRow ? previous.row : 0;
+    col = continuesRow ? previous.col + 1 : 0;
+    // The MonkeyMux screen model, which must find the same image, carries the
+    // high byte over from any earlier cell of the image.
     highByte = sameImage ? previous.highByte : 0;
   }
 
