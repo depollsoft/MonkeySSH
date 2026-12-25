@@ -63,6 +63,16 @@ class _BiometricSupportedAuthService extends AuthService {
       );
 }
 
+Future<void> _pumpSetup(WidgetTester tester, AuthService service) async {
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [authServiceProvider.overrideWithValue(service)],
+      child: const MaterialApp(home: AuthSetupScreen()),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
 /// Registers tests from auth_setup_screen_test.dart.
 void registerWidgetAuthSetupScreenTests() {
   group('auth_setup_screen', () {
@@ -99,17 +109,7 @@ void registerWidgetAuthSetupScreenTests() {
       testWidgets(
         'requires six digits to advance via ${keyboard ? 'keyboard' : 'Next'}',
         (tester) async {
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                authServiceProvider.overrideWithValue(
-                  _BiometricAvailableAuthService(),
-                ),
-              ],
-              child: const MaterialApp(home: AuthSetupScreen()),
-            ),
-          );
-          await tester.pumpAndSettle();
+          await _pumpSetup(tester, _BiometricAvailableAuthService());
           await tester.tap(find.text('PIN Code'));
           await tester.pumpAndSettle();
           final nextButton = find.widgetWithText(ElevatedButton, 'Next');
@@ -155,17 +155,7 @@ void registerWidgetAuthSetupScreenTests() {
     testWidgets('explains when biometrics are supported but not enrolled', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(
-              _BiometricSupportedAuthService(),
-            ),
-          ],
-          child: const MaterialApp(home: AuthSetupScreen()),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpSetup(tester, _BiometricSupportedAuthService());
 
       expect(find.text('Biometrics not ready'), findsOneWidget);
       expect(
@@ -202,15 +192,7 @@ void registerWidgetAuthSetupScreenTests() {
         final reportedErrors = <FlutterErrorDetails>[];
         final originalOnError = FlutterError.onError;
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              authServiceProvider.overrideWithValue(_ThrowingPinService()),
-            ],
-            child: const MaterialApp(home: AuthSetupScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await _pumpSetup(tester, _ThrowingPinService());
         await tester.tap(find.text('PIN Code'));
         await tester.pumpAndSettle();
 

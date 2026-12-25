@@ -5,26 +5,18 @@ import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
-import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/connection_attempt_dialog.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
-
-const _freeMonetizationState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.unavailable,
-  entitlements: MonetizationEntitlements.free(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
 
 /// Stalls until the caller cancels, mirroring an unresponsive SSH endpoint.
 class _StalledSshService extends SshService {
@@ -83,6 +75,54 @@ Host _host() => testHost(
   createdAt: DateTime(2024),
 );
 
+/// Shows a button that connects to [_host]. Returns a reader for the result.
+Future<SshConnectionResult? Function()> _pumpLauncher(
+  WidgetTester tester,
+  List<Override> overrides,
+) async {
+  SshConnectionResult? result;
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        monetizationStateProvider.overrideWith(
+          (ref) => Stream.value(freeMonetizationState),
+        ),
+        ...overrides,
+      ],
+      child: MaterialApp(
+        home: Scaffold(
+          body: Consumer(
+            builder: (context, ref, _) => TextButton(
+              onPressed: () async {
+                result = await connectToHostWithProgressDialog(
+                  context,
+                  ref,
+                  _host(),
+                );
+              },
+              child: const Text('Connect'),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  return () => result;
+}
+
+/// Overrides that connect through [service] without a saved host.
+List<Override> _stalled(_StalledSshService service) {
+  final hosts = MockHostRepository();
+  when(() => hosts.getById(any())).thenAnswer((_) async => null);
+  final monetization = MockMonetizationService();
+  when(() => monetization.currentState).thenReturn(freeMonetizationState);
+  return [
+    sshServiceProvider.overrideWithValue(service),
+    hostRepositoryProvider.overrideWithValue(hosts),
+    monetizationServiceProvider.overrideWithValue(monetization),
+  ];
+}
+
 void main() {
   group('connectToHostWithProgressDialog', () {
     for (final failure in <String, Object>{
@@ -101,33 +141,9 @@ void main() {
         tester,
       ) async {
         final sessions = _FailingActiveSessionsNotifier();
-        SshConnectionResult? result;
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              activeSessionsProvider.overrideWith(() => sessions),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(_freeMonetizationState),
-              ),
-            ],
-            child: MaterialApp(
-              home: Scaffold(
-                body: Consumer(
-                  builder: (context, ref, _) => TextButton(
-                    onPressed: () async {
-                      result = await connectToHostWithProgressDialog(
-                        context,
-                        ref,
-                        _host(),
-                      );
-                    },
-                    child: const Text('Connect'),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
+        final result = await _pumpLauncher(tester, [
+          activeSessionsProvider.overrideWith(() => sessions),
+        ]);
         await tester.pump();
         await tester.tap(find.text('Connect'));
         await tester.pump();
@@ -152,7 +168,7 @@ void main() {
         }
         if (failure.value is SshConnectionCancelledException) {
           expect(find.byType(AlertDialog), findsNothing);
-          expect(result?.cancelled, isTrue);
+          expect(result()?.cancelled, isTrue);
           expect(sessions.getConnectionAttempt(_host().id), isNull);
           return;
         }
@@ -166,49 +182,15 @@ void main() {
         await tester.tap(find.text('Close'));
         await tester.pumpAndSettle();
         expect(find.byType(AlertDialog), findsNothing);
-        expect(result?.success, isFalse);
-        expect(result?.cancelled, isFalse);
+        expect(result()?.success, isFalse);
+        expect(result()?.cancelled, isFalse);
         expect(sessions.getConnectionAttempt(_host().id), isNull);
       });
     }
 
     testWidgets('Cancel leaves a second share pending', (tester) async {
       final sshService = _StalledSshService();
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
-      final monetizationService = MockMonetizationService();
-      when(() => monetizationService.currentState)
-          .thenReturn(_freeMonetizationState);
-
-      SshConnectionResult? result;
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            sshServiceProvider.overrideWithValue(sshService),
-            hostRepositoryProvider.overrideWithValue(hostRepository),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_freeMonetizationState),
-            ),
-          ],
-          child: MaterialApp(
-            home: Scaffold(
-              body: Consumer(
-                builder: (context, ref, _) => TextButton(
-                  onPressed: () async {
-                    result = await connectToHostWithProgressDialog(
-                      context,
-                      ref,
-                      _host(),
-                    );
-                  },
-                  child: const Text('Connect'),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
+      final result = await _pumpLauncher(tester, _stalled(sshService));
 
       final notifier = ProviderScope.containerOf(
         tester.element(find.text('Connect')),
@@ -231,9 +213,9 @@ void main() {
       expect(share.isCancelled, isFalse);
       share.cancel();
       expect((await previous).cancelled, isTrue);
-      expect(result, isNotNull);
-      expect(result!.cancelled, isTrue);
-      expect(result!.success, isFalse);
+      expect(result(), isNotNull);
+      expect(result()!.cancelled, isTrue);
+      expect(result()!.success, isFalse);
       expect(find.byType(AlertDialog), findsNothing);
     });
 
@@ -241,43 +223,7 @@ void main() {
       'cancelled authentication closes without reporting a Flutter error',
       (tester) async {
         final sshService = _StalledSshService(abortAuthentication: true);
-        final hostRepository = MockHostRepository();
-        when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
-        final monetizationService = MockMonetizationService();
-        when(() => monetizationService.currentState)
-            .thenReturn(_freeMonetizationState);
-
-        SshConnectionResult? result;
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              sshServiceProvider.overrideWithValue(sshService),
-              hostRepositoryProvider.overrideWithValue(hostRepository),
-              monetizationServiceProvider.overrideWithValue(
-                monetizationService,
-              ),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(_freeMonetizationState),
-              ),
-            ],
-            child: MaterialApp(
-              home: Scaffold(
-                body: Consumer(
-                  builder: (context, ref, _) => TextButton(
-                    onPressed: () async {
-                      result = await connectToHostWithProgressDialog(
-                        context,
-                        ref,
-                        _host(),
-                      );
-                    },
-                    child: const Text('Connect'),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
+        final result = await _pumpLauncher(tester, _stalled(sshService));
 
         final reports = <FlutterErrorDetails>[];
         final previousOnError = FlutterError.onError;
@@ -297,9 +243,9 @@ void main() {
 
         FlutterError.onError = previousOnError;
         expect(reports, isEmpty);
-        expect(result, isNotNull);
-        expect(result!.cancelled, isTrue);
-        expect(result!.success, isFalse);
+        expect(result(), isNotNull);
+        expect(result()!.cancelled, isTrue);
+        expect(result()!.success, isFalse);
         expect(find.byType(AlertDialog), findsNothing);
       },
     );
@@ -308,41 +254,7 @@ void main() {
       tester,
     ) async {
       final sshService = _StalledSshService();
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
-      final monetizationService = MockMonetizationService();
-      when(() => monetizationService.currentState)
-          .thenReturn(_freeMonetizationState);
-
-      SshConnectionResult? result;
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            sshServiceProvider.overrideWithValue(sshService),
-            hostRepositoryProvider.overrideWithValue(hostRepository),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_freeMonetizationState),
-            ),
-          ],
-          child: MaterialApp(
-            home: Scaffold(
-              body: Consumer(
-                builder: (context, ref, _) => TextButton(
-                  onPressed: () async {
-                    result = await connectToHostWithProgressDialog(
-                      context,
-                      ref,
-                      _host(),
-                    );
-                  },
-                  child: const Text('Connect'),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
+      final result = await _pumpLauncher(tester, _stalled(sshService));
 
       await tester.tap(find.text('Connect'));
       await tester.pump();
@@ -358,8 +270,8 @@ void main() {
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
 
-      expect(result, isNotNull);
-      expect(result!.cancelled, isTrue);
+      expect(result(), isNotNull);
+      expect(result()!.cancelled, isTrue);
       expect(find.byType(AlertDialog), findsNothing);
     });
   });
