@@ -408,9 +408,10 @@ func TestCodexIdentityHookTrustedHash(t *testing.T) {
 	}
 	// Characters serde_json leaves literal must not be HTML-escaped, and a
 	// different timeout is a different identity.
-	plain, html := codexIdentityHookTrustedHash("a<b>&c", 5), codexIdentityHookTrustedHash("a\\u003cb\\u003e\\u0026c", 5)
-	if plain == html {
-		t.Fatal("HTML-escaped and literal commands hashed alike")
+	identity := `{"event_name":"session_start","hooks":[{"async":false,"command":"a<b>&c","timeout":5,"type":"command"}]}`
+	want := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(identity)))
+	if got := codexIdentityHookTrustedHash("a<b>&c", 5); got != want {
+		t.Errorf("hash of a command with <, > and & = %s, want %s", got, want)
 	}
 	if codexIdentityHookTrustedHash("x", 5) == codexIdentityHookTrustedHash("x", 6) {
 		t.Fatal("timeout is not part of the trust identity")
