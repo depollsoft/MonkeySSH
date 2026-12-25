@@ -450,6 +450,17 @@ class _AppReviewDemoSftpClient implements SftpClient {
   Future<void> rename(String oldPath, String newPath) async {
     final oldNormalized = _normalizeDemoSftpPath(oldPath);
     final newNormalized = _normalizeDemoSftpPath(newPath);
+    if (newNormalized == oldNormalized) return;
+    // As on a real host, a folder cannot move into itself, and only a file
+    // replaces a file, and a folder an empty one.
+    if (!_exists(oldNormalized) ||
+        newNormalized.startsWith('$oldNormalized/') ||
+        _exists(newNormalized) &&
+            (_files.containsKey(oldNormalized) !=
+                    _files.containsKey(newNormalized) ||
+                _children(newNormalized).isNotEmpty)) {
+      _refuse();
+    }
     bool moves(String path) =>
         path == oldNormalized || path.startsWith('$oldNormalized/');
     String moved(String path) =>

@@ -208,7 +208,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         Future<String> themeCommand() async {
           await service.refreshTerminalTheme(
             session,
-            'main',
+            'tmux -u work',
             TerminalThemes.dracula,
           );
           return commands.last;
@@ -220,8 +220,14 @@ void registerDomainServicesTmuxServiceControlModeTests() {
 
         await service.foregroundSessionNameOrThrow(session);
         final afterLookup = await themeCommand();
-        expect(afterLookup, contains('/opt/homebrew/bin/tmux -u list-panes'));
-        expect(afterLookup, isNot(matches(RegExp('(?<!/)tmux -u '))));
+        const lookup = "PATH='/opt/homebrew/bin':\"\$PATH\"; ";
+        expect(afterLookup, contains(lookup));
+        expect(
+          afterLookup.indexOf(lookup),
+          lessThan(afterLookup.indexOf('tmux -u list-panes')),
+        );
+        // The session's name is not a call.
+        expect(afterLookup, contains("'tmux -u work'"));
       });
 
       test('parses foreground client names for control refresh', () {

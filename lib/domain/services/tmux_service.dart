@@ -2518,10 +2518,10 @@ class TmuxService implements RemoteMultiplexerService {
     final prefixedCommand = cachedPath == null
         ? utf8Command
         : utf8Command.trimLeft().startsWith('tmux ')
-        // What follows the call is its arguments, such as a window's command.
         ? utf8Command.replaceFirst('tmux -u ', '$cachedPath -u ')
-        // A script calls tmux several times.
-        : utf8Command.replaceAll('tmux -u ', '$cachedPath -u ');
+        // A script calls tmux several times. Its calls stay as they are,
+        // because a quoted session name may read like one.
+        : '${_pathLookupPrefix(cachedPath)}$utf8Command';
     // Sourcing the login-shell profile can be slow (hundreds of ms when a
     // user's ~/.zprofile is heavy), and a single window switch issues several
     // exec commands. Once the tmux binary path is cached we only need the
@@ -2540,6 +2540,14 @@ class TmuxService implements RemoteMultiplexerService {
     return '$profilePrefix$tmuxPathSetup'
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8; '
         '$prefixedCommand';
+  }
+
+  /// Makes the shell find the program at [executable] first.
+  String _pathLookupPrefix(String executable) {
+    final slash = executable.lastIndexOf('/');
+    return slash <= 0
+        ? ''
+        : 'PATH=${shellEscapePosix(executable.substring(0, slash))}:"\$PATH"; ';
   }
 
   String _forceUtf8TmuxCommand(String command) {

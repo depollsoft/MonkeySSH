@@ -269,6 +269,23 @@ void registerAppReviewDemoSshServiceTests() {
         '$notes/old/a.txt',
         mode: SftpFileOpenMode.create,
       )).close();
+      await sftp.mkdir('/home/reviewer/full');
+      await sftp.mkdir('/home/reviewer/full/old');
+      for (final target in [
+        '$notes/old/notes',
+        '/home/reviewer/full',
+        '$notes/old/a.txt',
+      ]) {
+        await expectLater(
+          sftp.rename(notes, target),
+          throwsA(isA<SftpStatusError>()),
+          reason: target,
+        );
+      }
+      expect((await sftp.listdir('$notes/old')).map((file) => file.filename), [
+        'a.txt',
+      ]);
+      expect(await sftp.listdir('/home/reviewer/full/old'), isEmpty);
       await sftp.rename(notes, '/home/reviewer/plans');
       expect(await RemoteFileService.exists(sftp, notes), isFalse);
       expect(
