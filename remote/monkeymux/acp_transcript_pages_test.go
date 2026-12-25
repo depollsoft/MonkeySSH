@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strings"
@@ -379,6 +381,56 @@ func TestAcpHistoryIndexListsEveryPrompt(t *testing.T) {
 	}
 	if runes > acpHistoryIndexRunes {
 		t.Errorf("the index has %d characters", runes)
+	}
+}
+
+func TestAcpHistoryIndexStaysWithinAWireFrame(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	prompts := make([]acpHistoryPrompt, 3*acpHistoryIndexPrompts)
+	for index := range prompts {
+		text := make([]rune, acpHistoryPromptMinRunes)
+		for at := range text {
+			text[at] = rune(0x4E00 + random.IntN(0x5000))
+		}
+		prompts[index] = acpHistoryPrompt{Start: uint64(index), Text: string(text)}
+	}
+	listed := acpHistoryListedPrompts(prompts)
+	if first, last := listed[0].Start, listed[len(listed)-1].Start; int(last) != len(prompts)-1 ||
+		int(last-first) != acpHistoryIndexPrompts-1 {
+		t.Errorf("lists prompts %d to %d", first, last)
+	}
+	body, err := gzipAcpHistory(acpHistoryReply{Prompts: listed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := base64.StdEncoding.EncodedLen(len(body)); size > acpMaxFrameBytes*9/10 {
+		t.Errorf("the index takes %d bytes", size)
+	}
+}
+
+func TestAcpHistoryPageBoundsWhatStandsInForManyUpdates(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call", `"toolCallId":"build","title":"Build"`))
+	const count = 5000
+	output := strings.Repeat("x", 3000)
+	for step := range count {
+		publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update",
+			fmt.Sprintf(`"toolCallId":"build","rawOutput":"step %d %s"`, step, output)))
+	}
+	attach := attachHistoryTest(t, bridge)
+	page := attach.request(acpHistoryRequest{Op: "page", Epoch: attach.request(acpHistoryRequest{Op: "index"}).Epoch})
+	size := 0
+	for _, frame := range page.Frames {
+		size += len(frame)
+	}
+	if size > acpHistoryPageMaxBytes+acpHistoryStandInsMaxBytes {
+		t.Errorf("the page holds %d bytes", size)
+	}
+	if !bytes.Contains(page.Frames[0], []byte(`"title":"Build"`)) {
+		t.Errorf("the page starts with %.200s", page.Frames[0])
+	}
+	if last := page.Frames[len(page.Frames)-1]; !bytes.Contains(last, []byte(fmt.Sprintf("step %d ", count-1))) {
+		t.Errorf("the page ends with %.200s", last)
 	}
 }
 

@@ -37,7 +37,10 @@ const (
 	// tell the messages that MonkeyMux wrote.
 	acpHistoryIndexRunes     = 5000 * acpHistoryPromptRunes
 	acpHistoryPromptMinRunes = 64
-	acpHistoryAnchorsMax     = 64
+	// acpHistoryIndexPrompts bounds how many it lists, the newest, so that it
+	// fits in one wire frame. The ones before are reached by scrolling.
+	acpHistoryIndexPrompts = 40000
+	acpHistoryAnchorsMax   = 64
 )
 
 type acpHistoryRequest struct {
@@ -469,6 +472,13 @@ func (b *acpBridge) historyIndexLocked(request acpHistoryRequest) acpHistoryRepl
 			break
 		}
 	}
+	reply.Prompts = acpHistoryListedPrompts(prompts)
+	return reply
+}
+
+// acpHistoryListedPrompts returns what an index has room for of prompts.
+func acpHistoryListedPrompts(prompts []acpHistoryPrompt) []acpHistoryPrompt {
+	prompts = prompts[max(0, len(prompts)-acpHistoryIndexPrompts):]
 	if count := len(prompts); count*acpHistoryPromptRunes > acpHistoryIndexRunes {
 		limit := max(acpHistoryIndexRunes/count, acpHistoryPromptMinRunes)
 		for index := range prompts {
@@ -477,8 +487,7 @@ func (b *acpBridge) historyIndexLocked(request acpHistoryRequest) acpHistoryRepl
 			}
 		}
 	}
-	reply.Prompts = prompts
-	return reply
+	return prompts
 }
 
 // acpHistorySpan is the size of one unit and of what belongs to it.
@@ -613,6 +622,7 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 	}
 	reply.Frames = make([]json.RawMessage, 0, len(frames))
 	noted := map[string]bool{}
+	standIns := 0
 	for index, frame := range frames {
 		if frame.spilled.file != nil {
 			frame.data, _ = frame.spilled.read()
@@ -624,6 +634,11 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 			}
 			noted[frame.kind] = true
 			frame.data = acpHistoryStandIn(frame.data)
+			// The first has what a tool call is, and later updates replace the
+			// rest.
+			if standIns += len(frame.data); standIns > acpHistoryStandInsMaxBytes {
+				continue
+			}
 		}
 		if frame.data != nil {
 			reply.Frames = append(reply.Frames, frame.data)
@@ -641,7 +656,9 @@ const (
 	acpHistoryLeftOutNote = "[Part of this is too large to show here.]"
 	// acpHistoryStandInMaxBytes bounds what is left of an update without its
 	// content, and acpHistoryStandInFieldMaxBytes each field that stays.
-	acpHistoryStandInMaxBytes      = 16 * 1024
+	acpHistoryStandInMaxBytes = 16 * 1024
+	// acpHistoryStandInsMaxBytes bounds all of them in a page.
+	acpHistoryStandInsMaxBytes     = 1024 * 1024
 	acpHistoryStandInFieldMaxBytes = 4 * 1024
 )
 
