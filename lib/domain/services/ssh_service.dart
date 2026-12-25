@@ -5372,15 +5372,16 @@ class SshSession {
     if (sanitizedTitle == _windowTitle) {
       return;
     }
+    final hadTitle = _windowTitle != null;
     _windowTitle = sanitizedTitle;
-    DiagnosticsLogService.instance.debug(
-      'ssh.metadata',
-      'window_title_changed',
-      fields: {
-        'connectionId': connectionId,
-        'hasTitle': sanitizedTitle != null,
-      },
-    );
+    _runtime._recordWindowTitleChange();
+    if (hadTitle != (sanitizedTitle != null)) {
+      DiagnosticsLogService.instance.debug(
+        'ssh.metadata',
+        'window_title_changed',
+        fields: {'connectionId': connectionId, 'hasTitle': !hadTitle},
+      );
+    }
     _notifyMetadataChanged(titleOnly: true);
   }
 
@@ -5389,15 +5390,15 @@ class SshSession {
     if (sanitizedIconName == _iconName) {
       return;
     }
+    final hadIcon = _iconName != null;
     _iconName = sanitizedIconName;
-    DiagnosticsLogService.instance.debug(
-      'ssh.metadata',
-      'icon_name_changed',
-      fields: {
-        'connectionId': connectionId,
-        'hasIcon': sanitizedIconName != null,
-      },
-    );
+    if (hadIcon != (sanitizedIconName != null)) {
+      DiagnosticsLogService.instance.debug(
+        'ssh.metadata',
+        'icon_name_changed',
+        fields: {'connectionId': connectionId, 'hasIcon': !hadIcon},
+      );
+    }
     _notifyMetadataChanged(titleOnly: true);
   }
 
