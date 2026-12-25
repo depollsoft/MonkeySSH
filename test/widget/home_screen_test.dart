@@ -15,6 +15,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
@@ -400,6 +401,14 @@ Snippet _buildSnippet({
   sortOrder: sortOrder,
 );
 
+/// A connected workspace and the services its badge on the home screen reads.
+typedef _WorkspaceBadge = ({
+  SshSession session,
+  _MutableActiveSessionsNotifier sessions,
+  MockTmuxService tmux,
+  MockMonkeyMuxService monkeyMux,
+});
+
 /// A display pose with a system vertical bar: the window size, its safe area,
 /// the bar, and the fold.
 typedef _DuoPose = ({
@@ -504,6 +513,28 @@ void main() {
       child: child ?? MaterialApp(home: HomeScreen(initialTab: initialTab)),
     ),
   );
+
+  /// Pumps the home screen with [hosts] saved and nothing connected.
+  Future<void> pumpIdleHome(
+    WidgetTester tester, {
+    List<Host> hosts = const [],
+    Size size = const Size(400, 800),
+    MediaQueryData mediaQueryData = const MediaQueryData(),
+  }) async {
+    final db = openTestDatabase();
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        size: size,
+        mediaQueryData: mediaQueryData,
+        overrides: [
+          activeSessionsProvider.overrideWith(_TestActiveSessionsNotifier.new),
+          allHostsProvider.overrideWith((ref) => Stream.value(hosts)),
+        ],
+      ),
+    );
+    await tester.pump();
+  }
 
   for (final tab in [HomeScreenTab.hosts, HomeScreenTab.keys]) {
     testWidgets(
@@ -644,23 +675,7 @@ void main() {
     testWidgets('keeps navigation destinations above the system bar', (
       tester,
     ) async {
-      final db = openTestDatabase();
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          mediaQueryData: insetMediaQueryData,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
+      await pumpIdleHome(tester, mediaQueryData: insetMediaQueryData);
 
       final scaffoldRect = tester.getRect(find.byType(Scaffold).first);
       final hostsDestinationRect = tester.getRect(find.text('Hosts').last);
@@ -674,23 +689,7 @@ void main() {
     testWidgets('does not shrink the home content for a stale keyboard inset', (
       tester,
     ) async {
-      final db = openTestDatabase();
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          mediaQueryData: insetMediaQueryData,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
+      await pumpIdleHome(tester, mediaQueryData: insetMediaQueryData);
 
       final scaffold = tester.widget<Scaffold>(find.byType(Scaffold).first);
       final bodyRect = tester.getRect(find.byWidget(scaffold.body!));
@@ -861,30 +860,16 @@ void main() {
     }
 
     testWidgets('keeps rows clear of a side status bar strip', (tester) async {
-      final db = openTestDatabase();
       useViewSize(tester, const Size(466, 678));
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          size: const Size(466, 678),
-          mediaQueryData: const MediaQueryData(
-            padding: sideStripPadding,
-            viewPadding: sideStripPadding,
-          ),
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
+      await pumpIdleHome(
+        tester,
+        hosts: [_buildHost(id: 1, label: 'Alpha', sortOrder: 0)],
+        size: const Size(466, 678),
+        mediaQueryData: const MediaQueryData(
+          padding: sideStripPadding,
+          viewPadding: sideStripPadding,
         ),
       );
-      await tester.pump();
 
       expect(
         tester.getRect(findTooltip('Host actions')).right,
@@ -901,28 +886,15 @@ void main() {
     testWidgets('keeps the wide sidebar whole beside a side strip', (
       tester,
     ) async {
-      final db = openTestDatabase();
       useViewSize(tester, const Size(951, 669));
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          size: const Size(951, 669),
-          mediaQueryData: const MediaQueryData(
-            padding: sideStripPadding,
-            viewPadding: sideStripPadding,
-          ),
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
+      await pumpIdleHome(
+        tester,
+        size: const Size(951, 669),
+        mediaQueryData: const MediaQueryData(
+          padding: sideStripPadding,
+          viewPadding: sideStripPadding,
         ),
       );
-      await tester.pump();
 
       // The sidebar keeps its full width; only the content clears the strip.
       expect(tester.takeException(), isNull);
@@ -1035,71 +1007,6 @@ void main() {
       edge: SystemVerticalBarEdge.right,
       itemColumn: Rect.fromLTRB(396, 174, 440, 644),
     );
-
-    testWidgets('puts the tabs and Settings in the vertical bar', (
-      tester,
-    ) async {
-      final db = openTestDatabase();
-      tester.view
-        ..physicalSize = outerDisplay
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          size: outerDisplay,
-          mediaQueryData: const MediaQueryData(
-            padding: outerPadding,
-            viewPadding: outerPadding,
-          ),
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-            allKeysProvider.overrideWith(
-              (ref) => Stream.value(const <SshKey>[]),
-            ),
-          ],
-          child: MaterialApp(
-            builder: (context, navigator) =>
-                SystemVerticalBarScope(bar: verticalBar, child: navigator!),
-            home: const HomeScreen(),
-          ),
-        ),
-      );
-      await tester.pump();
-
-      // No bars across the top and bottom: the list gets the full height.
-      expect(find.byType(NavigationBar), findsNothing);
-      expect(find.byType(AppBar), findsNothing);
-      expect(tester.getRect(find.byType(PanelHeader)).top, 0);
-      expect(
-        tester.getRect(find.byType(PanelHeader)).right,
-        lessThanOrEqualTo(466 - 84),
-      );
-
-      final settings = tester.getRect(findTooltip('Settings'));
-      expect(settings.top, 174);
-      expect(settings.center.dx, verticalBar.itemColumn.center.dx);
-      final tabs = tester.getRect(find.byType(VerticalBarTabs));
-      expect(tabs.bottom, 644);
-      expect(tabs.center.dx, verticalBar.itemColumn.center.dx);
-
-      Finder panelTitled(String title) => find.byWidgetPredicate(
-        (widget) => widget is MonoHeaderTitle && widget.title == title,
-      );
-      expect(panelTitled('hosts'), findsOneWidget);
-      await tester.tap(find.text('Keys'));
-      await tester.pump();
-      expect(panelTitled('keys'), findsOneWidget);
-      expect(panelTitled('hosts'), findsNothing);
-    });
 
     const closed = (
       size: outerDisplay,
@@ -1274,6 +1181,41 @@ void main() {
         );
       }
     }
+
+    testWidgets('puts the tabs and Settings in the vertical bar', (
+      tester,
+    ) async {
+      await pumpInPose(
+        tester,
+        closed,
+        hosts: [_buildHost(id: 1, label: 'Alpha', sortOrder: 0)],
+      );
+
+      // No bars across the top and bottom: the list gets the full height.
+      expect(find.byType(NavigationBar), findsNothing);
+      expect(find.byType(AppBar), findsNothing);
+      expect(tester.getRect(find.byType(PanelHeader)).top, 0);
+      expect(
+        tester.getRect(find.byType(PanelHeader)).right,
+        lessThanOrEqualTo(466 - 84),
+      );
+
+      final settings = tester.getRect(findTooltip('Settings'));
+      expect(settings.top, 174);
+      expect(settings.center.dx, verticalBar.itemColumn.center.dx);
+      final tabs = tester.getRect(find.byType(VerticalBarTabs));
+      expect(tabs.bottom, 644);
+      expect(tabs.center.dx, verticalBar.itemColumn.center.dx);
+
+      Finder panelTitled(String title) => find.byWidgetPredicate(
+        (widget) => widget is MonoHeaderTitle && widget.title == title,
+      );
+      expect(panelTitled('hosts'), findsOneWidget);
+      await tester.tap(find.text('Keys'));
+      await tester.pump();
+      expect(panelTitled('keys'), findsOneWidget);
+      expect(panelTitled('hosts'), findsNothing);
+    });
 
     testWidgets('keeps Settings and the tabs in the bar across a book fold', (
       tester,
@@ -1827,52 +1769,21 @@ void main() {
   });
 
   group('HomeScreen empty states', () {
-    testWidgets('hosts empty state offers first-run actions', (tester) async {
+    /// Pumps the home screen with host Alpha and [sessions], where a terminal
+    /// opens as a page that adds its route to [openedRoutes].
+    Future<GoRouter> pumpHomeWithTerminalRoute(
+      WidgetTester tester,
+      _MutableActiveSessionsNotifier sessions,
+      List<String> openedRoutes, {
+      HomeScreenTab initialTab = HomeScreenTab.connections,
+    }) async {
       final db = openTestDatabase();
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-
-      expect(find.text('no hosts yet'), findsOneWidget);
-      expect(find.text('Import config'), findsNothing);
-      expect(find.text('Paste SSH URL'), findsOneWidget);
-      expect(find.text('Try local test host'), findsNothing);
-    });
-
-    testWidgets('repeated connection taps push one terminal route', (
-      tester,
-    ) async {
-      final db = openTestDatabase();
-      final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(
-            connectionId: 7,
-            hostId: 1,
-            state: SshConnectionState.connecting,
-          ),
-        ],
-      );
       final router = GoRouter(
         initialLocation: '/',
         routes: [
           GoRoute(
             path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
+            builder: (context, state) => HomeScreen(initialTab: initialTab),
           ),
           GoRoute(
             path: '/terminal/:hostId',
@@ -1890,7 +1801,7 @@ void main() {
           db: db,
           stubLaunchPresets: false,
           overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
+            activeSessionsProvider.overrideWith(() => sessions),
             allHostsProvider.overrideWith(
               (ref) => Stream.value([
                 _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
@@ -1902,6 +1813,37 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
+      return router;
+    }
+
+    testWidgets('hosts empty state offers first-run actions', (tester) async {
+      await pumpIdleHome(tester);
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text('no hosts yet'), findsOneWidget);
+      expect(find.text('Import config'), findsNothing);
+      expect(find.text('Paste SSH URL'), findsOneWidget);
+      expect(find.text('Try local test host'), findsNothing);
+    });
+
+    testWidgets('repeated connection taps push one terminal route', (
+      tester,
+    ) async {
+      final openedRoutes = <String>[];
+      final sessionsNotifier = _MutableActiveSessionsNotifier(
+        initialConnections: [
+          _buildActiveConnection(
+            connectionId: 7,
+            hostId: 1,
+            state: SshConnectionState.connecting,
+          ),
+        ],
+      );
+      final router = await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
+      );
 
       final connectionPosition = tester.getCenter(find.text('Alpha'));
       await tester.tapAt(connectionPosition);
@@ -1921,7 +1863,6 @@ void main() {
     testWidgets('terminal opens again after the route is removed via go()', (
       tester,
     ) async {
-      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -1932,42 +1873,11 @@ void main() {
           ),
         ],
       );
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) => _RecordingTerminalPage(
-              route: state.uri.toString(),
-              openedRoutes: openedRoutes,
-            ),
-          ),
-        ],
+      final router = await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
       );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          stubLaunchPresets: false,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.tapAt(tester.getCenter(find.text('Alpha')));
       await tester.pumpAndSettle();
@@ -1992,7 +1902,6 @@ void main() {
     });
 
     testWidgets('connections preview tap opens terminal route', (tester) async {
-      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -2005,42 +1914,11 @@ void main() {
           ),
         ],
       );
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) => _RecordingTerminalPage(
-              route: state.uri.toString(),
-              openedRoutes: openedRoutes,
-            ),
-          ),
-        ],
+      final router = await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
       );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          stubLaunchPresets: false,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
       final previewed = ProviderScope.containerOf(
         tester.element(find.byType(HomeScreen)),
       ).read(previewedConnectionsProvider);
@@ -2086,7 +1964,6 @@ void main() {
     testWidgets('arrows and Return open a connection from the keyboard', (
       tester,
     ) async {
-      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -2102,42 +1979,11 @@ void main() {
           ),
         ],
       );
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) => _RecordingTerminalPage(
-              route: state.uri.toString(),
-              openedRoutes: openedRoutes,
-            ),
-          ),
-        ],
+      final router = await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
       );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          stubLaunchPresets: false,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       // The list holds focus on open: Up starts at the last connection.
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
@@ -2251,7 +2097,6 @@ void main() {
     );
 
     testWidgets('hosts preview tap opens terminal route', (tester) async {
-      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -2264,38 +2109,12 @@ void main() {
           ),
         ],
       );
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(path: '/', builder: (context, state) => const HomeScreen()),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) => _RecordingTerminalPage(
-              route: state.uri.toString(),
-              openedRoutes: openedRoutes,
-            ),
-          ),
-        ],
+      await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
+        initialTab: HomeScreenTab.hosts,
       );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          stubLaunchPresets: false,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.tap(
         find
@@ -2472,7 +2291,6 @@ void main() {
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(400, 500));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final db = openTestDatabase();
         final openedRoutes = <String>[];
         final sessionsNotifier = _MutableActiveSessionsNotifier(
           initialConnections: [
@@ -2486,38 +2304,12 @@ void main() {
               ),
           ],
         );
-        final router = GoRouter(
-          initialLocation: '/',
-          routes: [
-            GoRoute(path: '/', builder: (context, state) => const HomeScreen()),
-            GoRoute(
-              path: '/terminal/:hostId',
-              builder: (context, state) => _RecordingTerminalPage(
-                route: state.uri.toString(),
-                openedRoutes: openedRoutes,
-              ),
-            ),
-          ],
+        await pumpHomeWithTerminalRoute(
+          tester,
+          sessionsNotifier,
+          openedRoutes,
+          initialTab: HomeScreenTab.hosts,
         );
-        addTearDown(router.dispose);
-
-        await tester.pumpWidget(
-          buildMobileHomeScreen(
-            db: db,
-            stubLaunchPresets: false,
-            overrides: [
-              activeSessionsProvider.overrideWith(() => sessionsNotifier),
-              allHostsProvider.overrideWith(
-                (ref) => Stream.value([
-                  _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-                ]),
-              ),
-            ],
-            child: MaterialApp.router(routerConfig: router),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
 
         await tester.ensureVisible(find.text('Alpha'));
         await tester.tap(find.text('Alpha'));
@@ -2551,21 +2343,10 @@ void main() {
   });
 
   testWidgets('context menu triggers expose semantics labels', (tester) async {
-    final db = openTestDatabase();
-
-    await tester.pumpWidget(
-      buildMobileHomeScreen(
-        db: db,
-        overrides: [
-          activeSessionsProvider.overrideWith(_TestActiveSessionsNotifier.new),
-          allHostsProvider.overrideWith(
-            (ref) =>
-                Stream.value([_buildHost(id: 1, label: 'Alpha', sortOrder: 0)]),
-          ),
-        ],
-      ),
+    await pumpIdleHome(
+      tester,
+      hosts: [_buildHost(id: 1, label: 'Alpha', sortOrder: 0)],
     );
-    await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(
@@ -3019,30 +2800,80 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  /// Alpha's connection to workspace [name], for [pumpWorkspaceBadge].
+  _WorkspaceBadge workspaceBadge(
+    String name, {
+    RemoteMuxBackend backend = RemoteMuxBackend.monkeyMux,
+  }) {
+    final session = _badgeSession()
+      ..remoteMuxBackend = backend
+      ..remoteMuxSessionName = name;
+    return (
+      session: session,
+      sessions: _MutableActiveSessionsNotifier(
+        initialConnections: [
+          _buildActiveConnection(
+            connectionId: 7,
+            hostId: 1,
+            remoteMuxBackend: backend,
+            remoteMuxSessionName: name,
+          ),
+        ],
+        initialSessions: [session],
+      ),
+      tmux: MockTmuxService(),
+      monkeyMux: _homeMonkeyMuxService(),
+    );
+  }
+
+  /// Opens Connections, where [badge] lists the windows of its workspace.
+  Future<void> pumpWorkspaceBadge(
+    WidgetTester tester,
+    _WorkspaceBadge badge, {
+    List<AcpSessionState> chats = const [],
+    List overrides = const [],
+  }) async {
+    final db = openTestDatabase();
+    final acpManager = FakeAcpSessionManager(sessions: chats);
+    addTearDown(acpManager.dispose);
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          activeSessionsProvider.overrideWith(() => badge.sessions),
+          allHostsProvider.overrideWith(
+            (ref) => Stream.value([
+              _buildHost(
+                id: 1,
+                label: 'Alpha',
+                sortOrder: 0,
+                tmuxSessionName: badge.session.remoteMuxSessionName,
+                remoteMuxBackend: badge.session.remoteMuxBackend,
+              ),
+            ]),
+          ),
+          tmuxServiceProvider.overrideWithValue(badge.tmux),
+          monkeyMuxServiceProvider.overrideWithValue(badge.monkeyMux),
+          acpSessionManagerProvider.overrideWithValue(acpManager),
+          ...overrides,
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('Connections').first);
+    await tester.pump();
+    await tester.pumpAndSettle();
+  }
+
   for (final backend in [RemoteMuxBackend.tmux, RemoteMuxBackend.monkeyMux]) {
     testWidgets(
       '${backend.name} badge switches and closes using the stable window ID',
       (tester) async {
-        final db = openTestDatabase();
-        final tmuxService = MockTmuxService();
-        final monkeyMuxService = _homeMonkeyMuxService();
-        final acpManager = FakeAcpSessionManager();
-        addTearDown(acpManager.dispose);
         const sessionName = 'work';
-        final session = _badgeSession()
-          ..remoteMuxBackend = backend
-          ..remoteMuxSessionName = sessionName;
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
-          initialConnections: [
-            _buildActiveConnection(
-              connectionId: 7,
-              hostId: 1,
-              remoteMuxBackend: backend,
-              remoteMuxSessionName: sessionName,
-            ),
-          ],
-          initialSessions: [session],
-        );
+        final badge = workspaceBadge(sessionName, backend: backend);
+        final session = badge.session;
+        final tmuxService = badge.tmux;
+        final monkeyMuxService = badge.monkeyMux;
         final watchWindows = backend == RemoteMuxBackend.monkeyMux
             ? () => monkeyMuxService.watchWindowChanges(session, sessionName)
             : () => tmuxService.watchWindowChanges(session, sessionName);
@@ -3085,32 +2916,7 @@ void main() {
         when(selectWindow).thenAnswer((_) async {});
         when(killWindow).thenAnswer((_) async {});
 
-        await tester.pumpWidget(
-          buildMobileHomeScreen(
-            db: db,
-            overrides: [
-              activeSessionsProvider.overrideWith(() => sessionsNotifier),
-              allHostsProvider.overrideWith(
-                (ref) => Stream.value([
-                  _buildHost(
-                    id: 1,
-                    label: 'Alpha',
-                    sortOrder: 0,
-                    tmuxSessionName: sessionName,
-                    remoteMuxBackend: backend,
-                  ),
-                ]),
-              ),
-              tmuxServiceProvider.overrideWithValue(tmuxService),
-              monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-              acpSessionManagerProvider.overrideWithValue(acpManager),
-            ],
-          ),
-        );
-        await tester.pump();
-        await tester.tap(find.text('Connections').first);
-        await tester.pump();
-        await tester.pumpAndSettle();
+        await pumpWorkspaceBadge(tester, badge);
         expect(
           find.text('Set up agent chat'),
           backend == RemoteMuxBackend.monkeyMux ? findsOneWidget : findsNothing,
@@ -3161,27 +2967,12 @@ void main() {
     'closing the last MonkeyMux window from the badge offers its worktree '
     'even when the close loses its answer',
     (tester) async {
-      final db = openTestDatabase();
-      final tmuxService = MockTmuxService();
-      final monkeyMuxService = _homeMonkeyMuxService();
-      final acpManager = FakeAcpSessionManager();
-      addTearDown(acpManager.dispose);
       const sessionName = 'work';
       const worktreePath = '/work/project.worktrees/agent';
-      final session = _badgeSession()
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = sessionName;
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(
-            connectionId: 7,
-            hostId: 1,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            remoteMuxSessionName: sessionName,
-          ),
-        ],
-        initialSessions: [session],
-      );
+      final badge = workspaceBadge(sessionName);
+      final session = badge.session;
+      final tmuxService = badge.tmux;
+      final monkeyMuxService = badge.monkeyMux;
       final worktree = AgentWorktreeRecord(
         hostId: 1,
         repository: '/work/project',
@@ -3222,34 +3013,14 @@ void main() {
       when(() => tmuxService.clearCache(7)).thenAnswer((_) async {});
       when(() => monkeyMuxService.clearCache(7)).thenAnswer((_) async {});
 
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(
-                  id: 1,
-                  label: 'Alpha',
-                  sortOrder: 0,
-                  tmuxSessionName: sessionName,
-                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-                ),
-              ]),
-            ),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            acpSessionManagerProvider.overrideWithValue(acpManager),
-            agentWorktreeRegistryProvider.overrideWithValue(registry),
-            agentWorktreeServiceProvider.overrideWithValue(worktrees),
-          ],
-        ),
+      await pumpWorkspaceBadge(
+        tester,
+        badge,
+        overrides: [
+          agentWorktreeRegistryProvider.overrideWithValue(registry),
+          agentWorktreeServiceProvider.overrideWithValue(worktrees),
+        ],
       );
-      await tester.pump();
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-      await tester.pumpAndSettle();
       expect(find.text('$sessionName · 1 window'), findsOneWidget);
 
       final row = find
@@ -3263,13 +3034,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Remove worktree?'), findsOneWidget);
-      expect(sessionsNotifier.disconnectedConnectionIds, isEmpty);
+      expect(badge.sessions.disconnectedConnectionIds, isEmpty);
 
       await tester.tap(find.byKey(agentWorktreeRemoveButtonKey));
       await tester.pumpAndSettle();
 
       expect(worktrees.removed, [worktree]);
-      expect(sessionsNotifier.disconnectedConnectionIds, [7]);
+      expect(badge.sessions.disconnectedConnectionIds, [7]);
       expect(
         find.text(
           'Terminal window action failed. Check the session and try again.',
@@ -3403,35 +3174,11 @@ void main() {
   testWidgets(
     'connection badge includes native windows in MonkeyMux window list',
     (tester) async {
-      final db = openTestDatabase();
-      final tmuxService = MockTmuxService();
-      final monkeyMuxService = _homeMonkeyMuxService();
-
-      final acpManager = FakeAcpSessionManager(
-        sessions: [
-          fakeAcpSession(
-            title: 'Native task',
-            providerLabel: 'Copilot CLI',
-            cwd: '/home/dev/project',
-          ),
-        ],
-      );
-      addTearDown(acpManager.dispose);
       const sessionName = 'mmux-work';
-      final session = _badgeSession()
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = sessionName;
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(
-            connectionId: 7,
-            hostId: 1,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            remoteMuxSessionName: sessionName,
-          ),
-        ],
-        initialSessions: [session],
-      );
+      final badge = workspaceBadge(sessionName);
+      final session = badge.session;
+      final tmuxService = badge.tmux;
+      final monkeyMuxService = badge.monkeyMux;
 
       when(
         () => monkeyMuxService.watchWindowChanges(
@@ -3452,32 +3199,17 @@ void main() {
         ],
       );
 
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(
-                  id: 1,
-                  label: 'Alpha',
-                  sortOrder: 0,
-                  tmuxSessionName: sessionName,
-                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-                ),
-              ]),
-            ),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            acpSessionManagerProvider.overrideWithValue(acpManager),
-          ],
-        ),
+      await pumpWorkspaceBadge(
+        tester,
+        badge,
+        chats: [
+          fakeAcpSession(
+            title: 'Native task',
+            providerLabel: 'Copilot CLI',
+            cwd: '/home/dev/project',
+          ),
+        ],
       );
-      await tester.pump();
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-      await tester.pumpAndSettle();
 
       expect(find.text('$sessionName · 2 windows'), findsOneWidget);
       expect(find.text('Native task'), findsOneWidget);
@@ -3513,27 +3245,10 @@ void main() {
   testWidgets(
     'connection badge shows tool icon and native badge for untracked native windows',
     (tester) async {
-      final db = openTestDatabase();
-      final tmuxService = MockTmuxService();
-      final monkeyMuxService = _homeMonkeyMuxService();
-      final acpManager = FakeAcpSessionManager();
-      addTearDown(acpManager.dispose);
-
       const sessionName = 'mmux-work';
-      final session = _badgeSession()
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = sessionName;
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(
-            connectionId: 7,
-            hostId: 1,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            remoteMuxSessionName: sessionName,
-          ),
-        ],
-        initialSessions: [session],
-      );
+      final badge = workspaceBadge(sessionName);
+      final session = badge.session;
+      final monkeyMuxService = badge.monkeyMux;
 
       const untrackedNativeWindow = TmuxWindow(
         index: 1,
@@ -3563,32 +3278,7 @@ void main() {
         ],
       );
 
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(
-                  id: 1,
-                  label: 'Alpha',
-                  sortOrder: 0,
-                  tmuxSessionName: sessionName,
-                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-                ),
-              ]),
-            ),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            acpSessionManagerProvider.overrideWithValue(acpManager),
-          ],
-        ),
-      );
-      await tester.pump();
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-      await tester.pumpAndSettle();
+      await pumpWorkspaceBadge(tester, badge);
 
       expect(find.text('$sessionName · 2 windows'), findsOneWidget);
 
