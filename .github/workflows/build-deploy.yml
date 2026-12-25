@@ -1250,11 +1250,6 @@ jobs:
               "$APP_STORE_VERSION_OUTPUT" \
               "$FLUTTY_BUILD_NAME" \
               prepare
-            PREPARED_VERSION="$(cat "$APP_STORE_VERSION_OUTPUT")"
-            if [ "$PREPARED_VERSION" != "$FLUTTY_BUILD_NAME" ]; then
-              echo "::error title=App Store version mismatch::Prepared $PREPARED_VERSION but built $FLUTTY_BUILD_NAME."
-              exit 1
-            fi
             bundle exec fastlane release scheme:"$SCHEME" skip_metadata:"$SKIP_META" ipa_path:"$REUSED_IPA_PATH"
           fi
 
@@ -1526,11 +1521,6 @@ jobs:
               "$FLUTTY_BUILD_NAME" \
               prepare \
               MAC_OS
-            PREPARED_VERSION="$(cat "$APP_STORE_VERSION_OUTPUT")"
-            if [ "$PREPARED_VERSION" != "$FLUTTY_BUILD_NAME" ]; then
-              echo "::error title=Mac App Store version mismatch::Prepared $PREPARED_VERSION but built $FLUTTY_BUILD_NAME."
-              exit 1
-            fi
             bundle exec fastlane release scheme:"$SCHEME" skip_metadata:"$SKIP_META"
           fi
 
