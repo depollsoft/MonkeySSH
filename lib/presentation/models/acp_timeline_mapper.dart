@@ -3289,7 +3289,7 @@ String _cleanPatchHeaderPath(
 
 String? _extractV2PatchPath(String section) {
   final usesAb = RegExp(
-    r'^diff --git\s+"?a/[^\s"]+"?\s+"?b/[^\s"]+"?',
+    r'^diff --git\s+"?a/.+\s"?b/.+$',
     multiLine: true,
   ).hasMatch(section);
 
