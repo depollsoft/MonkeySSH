@@ -934,10 +934,10 @@ class TmuxNewWindowAction extends TmuxNavigatorAction {
 /// Start a native ACP session in a new MonkeyMux window.
 class TmuxNewAcpSessionAction extends TmuxNavigatorAction {
   /// Creates a native ACP session for a provider supported by MonkeyMux.
-  const TmuxNewAcpSessionAction({this.providerId});
+  const TmuxNewAcpSessionAction({required this.providerId});
 
-  /// Stable ACP provider identifier selected for launch, or null to choose one.
-  final String? providerId;
+  /// Stable ACP provider identifier selected for launch.
+  final String providerId;
 }
 
 /// Open an existing native ACP session from the MonkeyMux window navigator.

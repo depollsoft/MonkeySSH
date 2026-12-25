@@ -569,10 +569,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     final detectedSensitiveKeyboardPrompt =
         _isMobilePlatform &&
         terminalCursorMayFollowSensitivePrompt(_terminal) &&
-        terminalTextLooksLikeSensitiveInputPrompt(
-          promptTextBeforeCursor,
-          stripEscapeSequences: false,
-        );
+        terminalTextLooksLikeSensitiveInputPrompt(promptTextBeforeCursor);
     final currentStartLine = _isMobilePlatform
         ? _currentWrappedLineStartLine()
         : null;

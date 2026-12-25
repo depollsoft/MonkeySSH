@@ -204,6 +204,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     _isPollingRemoteClipboard = true;
     try {
       final remoteText = await _readRemoteClipboardText(session);
+      if (remoteText == null) return;
       if (!_ownsClipboardSync(session, generation)) return;
       if (!shouldApplyRemoteClipboardTextToLocal(
         remoteText: remoteText,
@@ -214,21 +215,15 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         recentLocalClipboardAt: _recentLocalClipboardAt,
         now: DateTime.now(),
       )) {
-        if (remoteText != null) {
-          _setLastObservedRemoteClipboardText(remoteText);
-        }
+        _setLastObservedRemoteClipboardText(remoteText);
         return;
       }
 
-      final remoteClipboardText = remoteText;
-      if (remoteClipboardText == null) {
-        return;
-      }
-      await Clipboard.setData(ClipboardData(text: remoteClipboardText));
+      await Clipboard.setData(ClipboardData(text: remoteText));
       if (!_ownsClipboardSync(session, generation)) return;
-      _setLastObservedRemoteClipboardText(remoteClipboardText);
-      _lastObservedLocalClipboardText = remoteClipboardText;
-      _lastAppliedLocalClipboardText = remoteClipboardText;
+      _setLastObservedRemoteClipboardText(remoteText);
+      _lastObservedLocalClipboardText = remoteText;
+      _lastAppliedLocalClipboardText = remoteText;
     } on PlatformException {
       return;
     } on Object catch (error) {
@@ -576,9 +571,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
       final initialPasteMode = await _resolveSettledTerminalPasteMode();
       if (initialPasteMode == null || !mounted) {
-        if (mounted) {
-          _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
-        }
+        _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
         return;
       }
       var pasteMode = initialPasteMode;
@@ -642,9 +635,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
           final refreshedPasteMode = await _resolveSettledTerminalPasteMode();
           if (refreshedPasteMode == null || !mounted) {
-            if (mounted) {
-              _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
-            }
+            _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
             return;
           }
           if (!_validateTerminalPasteMode(
@@ -817,9 +808,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   ) async {
     final pasteMode = await _resolveSettledTerminalPasteMode();
     if (pasteMode == null || !mounted) {
-      if (mounted) {
-        _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
-      }
+      _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
       return null;
     }
     final session = pasteMode.session;
@@ -900,9 +889,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       stillEnabled: stillEnabled,
     );
     if (result == KittyClipboardPasteEventResult.skipped) {
-      if (mounted) {
-        _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
-      }
+      _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
       return null;
     }
     if (result == KittyClipboardPasteEventResult.disabled) {
@@ -953,7 +940,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       pickerType: pickerRequest.pickerType,
       itemLabelSingular: pickerRequest.itemLabelSingular,
       itemLabelPlural: pickerRequest.itemLabelPlural,
-      allowMultiple: pickerRequest.allowMultiple,
       failureContext: pickerRequest.failureContext,
     );
   }
@@ -971,7 +957,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       pickerType: pickerRequest.pickerType,
       itemLabelSingular: pickerRequest.itemLabelSingular,
       itemLabelPlural: pickerRequest.itemLabelPlural,
-      allowMultiple: pickerRequest.allowMultiple,
       failureContext: pickerRequest.failureContext,
     );
   }
@@ -1035,7 +1020,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     required FileType pickerType,
     required String itemLabelSingular,
     required String itemLabelPlural,
-    required bool allowMultiple,
     required String failureContext,
   }) async {
     try {
@@ -1125,10 +1109,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       rethrow;
     }
   }
-
-  Future<({String name, Uint8List bytes})> _readAndroidClipboardContentUri(
-    String uri,
-  ) => ref.read(clipboardContentServiceProvider).readContentUri(uri);
 
   Future<bool> _confirmClipboardUpload({
     required String title,
@@ -1327,19 +1307,16 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         : delivery.deliveredSegmentCount == 0
         ? 0
         : sendablePathCount;
-    final stopReason = delivery.stopReason;
-    if (stopReason != null &&
-        stopReason != TerminalAttachmentPasteStopReason.unavailable) {
-      final event = switch (stopReason) {
-        TerminalAttachmentPasteStopReason.contextChanged =>
-          'attachment_input_stopped_context_changed',
-        TerminalAttachmentPasteStopReason.windowChanged =>
-          'attachment_input_stopped_window_changed',
-        TerminalAttachmentPasteStopReason.interveningInput =>
-          'attachment_input_stopped_intervening_input',
-        TerminalAttachmentPasteStopReason.unavailable =>
-          'attachment_input_stopped_unavailable',
-      };
+    final event = switch (delivery.stopReason) {
+      null || TerminalAttachmentPasteStopReason.unavailable => null,
+      TerminalAttachmentPasteStopReason.contextChanged =>
+        'attachment_input_stopped_context_changed',
+      TerminalAttachmentPasteStopReason.windowChanged =>
+        'attachment_input_stopped_window_changed',
+      TerminalAttachmentPasteStopReason.interveningInput =>
+        'attachment_input_stopped_intervening_input',
+    };
+    if (event != null) {
       DiagnosticsLogService.instance.warning(
         'terminal.clipboard',
         event,
@@ -1385,7 +1362,9 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
             'Clipboard file URIs are not supported on this platform yet',
           );
         }
-        final file = await _readAndroidClipboardContentUri(localPath);
+        final file = await ref
+            .read(clipboardContentServiceProvider)
+            .readContentUri(localPath);
         files.add(AppPlatformFile(name: file.name, bytes: file.bytes));
       } else {
         files.add(
@@ -1404,11 +1383,10 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   }
 
   /// Uploads [imageBytes] and pastes its remote path into [inputTarget], the
-  /// input target the paste was asked for in, or by default the one current
-  /// once the upload is confirmed.
+  /// input target the paste was asked for in.
   Future<bool> _pasteClipboardImage(
     Uint8List imageBytes, {
-    Object? inputTarget,
+    required Object inputTarget,
   }) async {
     final shouldUpload = await _confirmClipboardUpload(
       title: 'Upload clipboard image?',
@@ -1422,7 +1400,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     }
 
     final inputGeneration = _terminalUserInputGeneration;
-    final target = inputTarget ?? _terminalInputTarget;
     final pasteMode = await _resolveSettledTerminalPasteMode();
     final uploadGeneration = _beginPasteUpload(
       TerminalPasteUploadProgress(
@@ -1464,7 +1441,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       [remotePath.path],
       windows: remotePath.windows,
       inputGeneration: inputGeneration,
-      inputTarget: target,
+      inputTarget: inputTarget,
       pasteMode: pasteMode,
     );
     if (!mounted) {
@@ -1639,9 +1616,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   }
 
   Future<bool> _confirmDesktopInsertedText(String text) async {
-    if (text.length <= 1) {
-      return true;
-    }
     if (!_shouldReviewTerminalCommandInsertion) {
       return true;
     }
@@ -1749,7 +1723,11 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       );
       return;
     }
-    final substitution = await _substituteVariables(context, snippet);
+    final substitution = await promptSnippetVariables(
+      context,
+      snippetName: snippet.name,
+      command: snippet.command,
+    );
     if (!mounted || substitution == null || substitution.command.isEmpty) {
       return;
     }
@@ -1783,7 +1761,11 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       return;
     }
 
-    final substitution = await _substituteVariables(context, snippet);
+    final substitution = await promptSnippetVariables(
+      context,
+      snippetName: snippet.name,
+      command: snippet.command,
+    );
     _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
     if (substitution == null || substitution.command.isEmpty) {
       return;
@@ -2026,21 +2008,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       await _pasteKeyboardToolbarSnippet(result);
     }
   }
-
-  /// Shows dialog for variable substitution if snippet has variables.
-  Future<
-    ({
-      String command,
-      bool hadVariableSubstitution,
-      Map<String, String> values,
-    })?
-  >
-  _substituteVariables(BuildContext context, Snippet snippet) =>
-      promptSnippetVariables(
-        context,
-        snippetName: snippet.name,
-        command: snippet.command,
-      );
 
   // Capture every configured hop, including parent identities. A changed
   // upstream address need not change the destination's own jumpHostId.

@@ -48,9 +48,6 @@ class TerminalPathVerifier {
   /// Clock used to expire transport backoff.
   final DateTime Function() now;
 
-  /// Whether the owning screen still accepts verification results.
-  bool get mounted => _isMounted();
-
   /// Session that owns the cached SFTP transport.
   SshSession? get verificationSession => _terminalPathVerificationSession;
 
@@ -78,13 +75,11 @@ class TerminalPathVerifier {
   bool _isTerminalPathVerificationBatchScheduled = false;
   Timer? _terminalPathVerificationBatchTimer;
   String _terminalPathCacheKey(String terminalPath) =>
-      '${_currentTerminalPathCacheScope()}:$terminalPath';
-
-  String _currentTerminalPathCacheScope() => currentScope();
+      '${currentScope()}:$terminalPath';
 
   /// Drops cached and queued paths when the directory or connection changes.
   void syncVerifiedTerminalPathCacheScope() {
-    final nextScope = _currentTerminalPathCacheScope();
+    final nextScope = currentScope();
     if (_terminalPathCacheScope == nextScope) {
       return;
     }
@@ -298,8 +293,8 @@ class TerminalPathVerifier {
         scope: scope,
       ),
     );
-    if (!mounted ||
-        scope != _currentTerminalPathCacheScope() ||
+    if (!_isMounted() ||
+        scope != currentScope() ||
         !identical(sftp, _terminalPathVerificationSftp) ||
         !identical(_activeSession(), _terminalPathVerificationSession)) {
       return null;
@@ -316,8 +311,8 @@ class TerminalPathVerifier {
     try {
       return await operation().timeout(_terminalPathVerificationTimeout);
     } on Object catch (error) {
-      if (mounted &&
-          scope == _currentTerminalPathCacheScope() &&
+      if (_isMounted() &&
+          scope == currentScope() &&
           identical(_activeSession(), _terminalPathVerificationSession) &&
           identical(sftp, _terminalPathVerificationSftp)) {
         _handleTerminalPathVerificationSftpFailure(sftp, error);
@@ -415,7 +410,7 @@ class TerminalPathVerifier {
       _terminalPathVerificationBatchTimer = null;
       Duration? nextDelay;
       try {
-        if (!mounted) {
+        if (!_isMounted()) {
           _pendingTerminalPathVerifications.clear();
           _activeTerminalPathVerificationKey = null;
           return;
@@ -423,7 +418,7 @@ class TerminalPathVerifier {
         nextDelay = await _verifyPendingTerminalFilePaths();
       } finally {
         _isTerminalPathVerificationBatchScheduled = false;
-        if (mounted && _pendingTerminalPathVerifications.isNotEmpty) {
+        if (_isMounted() && _pendingTerminalPathVerifications.isNotEmpty) {
           _scheduleTerminalPathVerificationBatch(
             nextDelay ?? _terminalPathVerificationBatchDelay,
           );
@@ -455,11 +450,11 @@ class TerminalPathVerifier {
       return null;
     }
 
-    final scope = _currentTerminalPathCacheScope();
+    final scope = currentScope();
     final workingDirectory = this.workingDirectory();
     bool ownsScope() =>
-        mounted &&
-        scope == _currentTerminalPathCacheScope() &&
+        _isMounted() &&
+        scope == currentScope() &&
         identical(session, _activeSession());
     var cacheChanged = false;
     try {
@@ -548,8 +543,8 @@ class TerminalPathVerifier {
     bool exact = false,
   }) async {
     bool ownsScope() =>
-        mounted &&
-        scope == _currentTerminalPathCacheScope() &&
+        _isMounted() &&
+        scope == currentScope() &&
         identical(sftp, _terminalPathVerificationSftp) &&
         identical(_activeSession(), _terminalPathVerificationSession);
     if (!ownsScope()) return null;
@@ -644,14 +639,14 @@ class TerminalPathVerifier {
   }) async {
     syncVerifiedTerminalPathCacheScope();
     final cacheKey = exact
-        ? '${_currentTerminalPathCacheScope()}:exact:$terminalPath'
+        ? '${currentScope()}:exact:$terminalPath'
         : _terminalPathCacheKey(terminalPath);
     final cachedPath = _verifiedTerminalPathCache[cacheKey];
     if (cachedPath != null) {
       return cachedPath.exists ? cachedPath.resolvedPath : null;
     }
 
-    final scope = _currentTerminalPathCacheScope();
+    final scope = currentScope();
     final workingDirectory = this.workingDirectory();
     final session = _activeSession();
     final isExplicitPath = !exact && isExplicitTerminalFilePath(terminalPath);
@@ -679,8 +674,8 @@ class TerminalPathVerifier {
         exact: exact,
       );
     } on TimeoutException {
-      if (!mounted ||
-          scope != _currentTerminalPathCacheScope() ||
+      if (!_isMounted() ||
+          scope != currentScope() ||
           !identical(session, _activeSession())) {
         return null;
       }
@@ -689,8 +684,8 @@ class TerminalPathVerifier {
       }
       return null;
     } on SftpStatusError catch (error) {
-      if (!mounted ||
-          scope != _currentTerminalPathCacheScope() ||
+      if (!_isMounted() ||
+          scope != currentScope() ||
           !identical(session, _activeSession())) {
         return null;
       }
@@ -702,8 +697,8 @@ class TerminalPathVerifier {
       }
       return null;
     } on Object catch (error, stackTrace) {
-      if (!mounted ||
-          scope != _currentTerminalPathCacheScope() ||
+      if (!_isMounted() ||
+          scope != currentScope() ||
           !identical(session, _activeSession())) {
         return null;
       }

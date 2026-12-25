@@ -406,7 +406,9 @@ void registerWidgetTerminalTextInputHandlerTests() {
       test('only checks the prompt-like text before the cursor', () {
         expect(
           terminalTextLooksLikeSensitiveInputPrompt(
-            'Last login: Sun May 3\n\x1B[31mPassword:\x1B[0m ',
+            stripTerminalPromptEscapeSequences(
+              'Last login: Sun May 3\n\x1B[31mPassword:\x1B[0m ',
+            ),
           ),
           isTrue,
         );
