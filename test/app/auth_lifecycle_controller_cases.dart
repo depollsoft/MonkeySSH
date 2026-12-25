@@ -51,11 +51,15 @@ void registerAuthLifecycleControllerTests() {
       await database.close();
     });
 
+    Future<void> unlock() async {
+      container.read(authStateProvider);
+      await pumpEventQueue();
+      await container.read(authStateProvider.notifier).unlockWithPin('1234');
+    }
+
     group('AuthLifecycleController', () {
       test('locks on resume after the auto-lock timeout elapses', () async {
-        container.read(authStateProvider);
-        await pumpEventQueue();
-        await container.read(authStateProvider.notifier).unlockWithPin('1234');
+        await unlock();
 
         final controller = container.read(authLifecycleControllerProvider);
         await controller.handleLifecycleStateChanged(AppLifecycleState.paused);
@@ -69,11 +73,7 @@ void registerAuthLifecycleControllerTests() {
       test(
         'locks on resume after timing out from an inactive-only transition',
         () async {
-          container.read(authStateProvider);
-          await pumpEventQueue();
-          await container
-              .read(authStateProvider.notifier)
-              .unlockWithPin('1234');
+          await unlock();
 
           final controller = container.read(authLifecycleControllerProvider);
           await controller.handleLifecycleStateChanged(
@@ -90,9 +90,7 @@ void registerAuthLifecycleControllerTests() {
       );
 
       test('does not lock on resume before the timeout elapses', () async {
-        container.read(authStateProvider);
-        await pumpEventQueue();
-        await container.read(authStateProvider.notifier).unlockWithPin('1234');
+        await unlock();
 
         final controller = container.read(authLifecycleControllerProvider);
         await controller.handleLifecycleStateChanged(AppLifecycleState.hidden);
@@ -104,9 +102,7 @@ void registerAuthLifecycleControllerTests() {
       });
 
       test('treats zero timeout as intentionally disabled', () async {
-        container.read(authStateProvider);
-        await pumpEventQueue();
-        await container.read(authStateProvider.notifier).unlockWithPin('1234');
+        await unlock();
         await container
             .read(autoLockTimeoutNotifierProvider.notifier)
             .setTimeout(0);
@@ -121,9 +117,7 @@ void registerAuthLifecycleControllerTests() {
       });
 
       test('clears repository decrypt caches when auto-locking', () async {
-        container.read(authStateProvider);
-        await pumpEventQueue();
-        await container.read(authStateProvider.notifier).unlockWithPin('1234');
+        await unlock();
 
         final hostRepository = container.read(hostRepositoryProvider);
         final keyRepository = container.read(keyRepositoryProvider);

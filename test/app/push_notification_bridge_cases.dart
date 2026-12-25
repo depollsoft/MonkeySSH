@@ -19,6 +19,11 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 
+import '../helpers/app_lifecycle.dart';
+import '../helpers/fake_push_messaging_gateway.dart';
+import '../support/settings_import_test_helpers.dart'
+    show MockAuthStateNotifier;
+
 class _TerminalNotifications extends TerminalNotificationsNotifier {
   _TerminalNotifications({required this.enabled});
 
@@ -65,60 +70,6 @@ class _ActivityNotifications extends LocalNotificationService {
     delivered.removeWhere(gone.contains);
     return gone;
   }
-}
-
-class _UnlockedAuth extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.notConfigured;
-}
-
-class _Gateway implements PushMessagingGateway {
-  final messages = StreamController<PushRemoteMessage>.broadcast();
-  final opened = StreamController<PushRemoteMessage>.broadcast();
-  PushRemoteMessage? initial;
-
-  Future<void> close() async {
-    await messages.close();
-    await opened.close();
-  }
-
-  @override
-  Stream<PushRemoteMessage> get onMessage => messages.stream;
-
-  @override
-  Stream<PushRemoteMessage> get onMessageOpenedApp => opened.stream;
-
-  @override
-  Future<PushRemoteMessage?> getInitialMessage() async => initial;
-
-  @override
-  Stream<String> get onRegistered => const Stream<String>.empty();
-
-  @override
-  Future<void> unregisterInstallation({bool forRepair = false}) async {}
-
-  @override
-  Future<void> deleteInstallation() async {}
-
-  @override
-  Future<bool> hasPermission() async => false;
-
-  @override
-  Future<String?> registerInstallation() async => null;
-
-  @override
-  Future<PushRegistration> register({
-    required String fid,
-    required String platform,
-    String? deviceId,
-    bool appNotifications = false,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<bool> requestPermission() async => false;
-
-  @override
-  Future<void> setAutoInitEnabled({required bool enabled}) async {}
 }
 
 class _Controller extends PushNotificationController {
@@ -203,7 +154,7 @@ final _routerHolder = NotifierProvider<_RouterHolder, GoRouter>(
   _RouterHolder.new,
 );
 
-Future<(_Gateway, _Controller, GoRouter)> _pump(
+Future<(FakePushMessagingGateway, _Controller, GoRouter)> _pump(
   WidgetTester tester, {
   bool available = true,
   PushRemoteMessage? initial,
@@ -215,7 +166,7 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
   LocalNotificationService? notifications,
   Stream<MonkeyMuxSessionWindowState>? windowStates,
 }) async {
-  final gateway = _Gateway()..initial = initial;
+  final gateway = FakePushMessagingGateway()..initial = initial;
   addTearDown(gateway.close);
   final controller = _Controller()..target = target;
   final router = _router();
@@ -226,7 +177,7 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
         pushMessagingGatewayProvider.overrideWithValue(gateway),
         pushNotificationControllerProvider.overrideWith(() => controller),
         routerProvider.overrideWithValue(router),
-        authStateProvider.overrideWith(_UnlockedAuth.new),
+        authStateProvider.overrideWith(MockAuthStateNotifier.new),
         hostNotificationPrefsReaderProvider.overrideWithValue(
           readPrefs ?? (_) async => prefs,
         ),
@@ -373,7 +324,7 @@ void registerAppPushNotificationBridgeTests() {
     });
 
     testWidgets('watching follows the router the app rebuilds', (tester) async {
-      final gateway = _Gateway();
+      final gateway = FakePushMessagingGateway();
       addTearDown(gateway.close);
       final controller = _Controller();
       await tester.pumpWidget(
@@ -383,7 +334,7 @@ void registerAppPushNotificationBridgeTests() {
             pushMessagingGatewayProvider.overrideWithValue(gateway),
             pushNotificationControllerProvider.overrideWith(() => controller),
             routerProvider.overrideWith((ref) => ref.watch(_routerHolder)),
-            authStateProvider.overrideWith(_UnlockedAuth.new),
+            authStateProvider.overrideWith(MockAuthStateNotifier.new),
             hostNotificationPrefsReaderProvider.overrideWithValue(
               (_) async => const HostNotificationPrefs(),
             ),
@@ -483,17 +434,9 @@ void registerAppPushNotificationBridgeTests() {
       expect(find.textContaining('terminal /terminal/4?'), findsNothing);
 
       notifications.activityPayload = 'sealed';
-      for (final state in [
-        AppLifecycleState.inactive,
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-        await tester.pump();
-      }
+      sendToBackground(tester);
+      await tester.pump();
+      returnToForeground(tester);
       await tester.pumpAndSettle();
       expect(find.textContaining('terminal /terminal/4?'), findsOneWidget);
     });
@@ -515,6 +458,16 @@ void registerAppPushNotificationBridgeTests() {
       windowId: '@3',
     );
 
+    const bridge = '0123456789abcdef0123456789abcdef';
+    PushPageFocus viewing(String window, {String? chat}) => (
+      hostId: 4,
+      connectionId: 21,
+      sessionName: 'main',
+      windowId: window,
+      bridgeId: chat == null ? null : bridge,
+      acpSessionId: chat,
+    );
+
     testWidgets('switching windows dismisses the finished turn and drops '
         'a later delivery for the same window', (tester) async {
       final (gateway, controller, router) = await _pump(
@@ -525,15 +478,9 @@ void registerAppPushNotificationBridgeTests() {
       await tester.pumpAndSettle();
       final focus =
           ProviderScope.containerOf(
-            tester.element(find.byType(PushNotificationBridge)),
-          ).read(pushPageFocusProvider(router.state.pageKey).notifier)..report((
-            bridgeId: null,
-            acpSessionId: null,
-            hostId: 4,
-            connectionId: 21,
-            sessionName: 'main',
-            windowId: '@2',
-          ));
+              tester.element(find.byType(PushNotificationBridge)),
+            ).read(pushPageFocusProvider(router.state.pageKey).notifier)
+            ..report(viewing('@2'));
       await tester.pump();
       // This route did not carry the connection the terminal opened.
       expect(controller.connections.last, 21);
@@ -541,14 +488,7 @@ void registerAppPushNotificationBridgeTests() {
       await tester.pumpAndSettle();
       expect(find.text(pushForegroundMessage(finished.kind)), findsOneWidget);
 
-      focus.report((
-        bridgeId: null,
-        acpSessionId: null,
-        hostId: 4,
-        connectionId: 21,
-        sessionName: 'main',
-        windowId: '@3',
-      ));
+      focus.report(viewing('@3'));
       await tester.pumpAndSettle();
       expect(find.byType(SnackBar), findsNothing);
       gateway.messages.add(_message);
@@ -585,23 +525,15 @@ void registerAppPushNotificationBridgeTests() {
         );
         unawaited(router.push<void>('/terminal/4?connectionId=21'));
         await tester.pumpAndSettle();
-        final focus = ProviderScope.containerOf(
-          tester.element(find.byType(PushNotificationBridge)),
-        ).read(pushPageFocusProvider(router.state.pageKey).notifier);
-        const bridge = '0123456789abcdef0123456789abcdef';
-        PushPageFocus viewing(String? id) => (
-          hostId: 4,
-          connectionId: 21,
-          sessionName: 'main',
-          windowId: '@3',
-          bridgeId: id == null ? null : bridge,
-          acpSessionId: id,
-        );
-        focus.report(viewing(''));
+        final focus =
+            ProviderScope.containerOf(
+                tester.element(find.byType(PushNotificationBridge)),
+              ).read(pushPageFocusProvider(router.state.pageKey).notifier)
+              ..report(viewing('@3', chat: ''));
         await tester.pump();
         expect(controller.connections.last, isNull);
         expect(controller.visibility.last, (true, null));
-        focus.report(viewing('chat-a'));
+        focus.report(viewing('@3', chat: 'chat-a'));
         await tester.pump();
         expect(controller.chats.last, pushNativeChat(bridge, 'chat-a'));
         expect(controller.connections.last, 21);
@@ -616,7 +548,7 @@ void registerAppPushNotificationBridgeTests() {
         gateway.messages.add(_message);
         await tester.pumpAndSettle();
         expect(find.byType(SnackBar), findsOneWidget);
-        focus.report(viewing(null));
+        focus.report(viewing('@3'));
         await tester.pumpAndSettle();
         expect(controller.chats.last, isNull);
         expect(find.byType(SnackBar), findsNothing);
@@ -626,7 +558,6 @@ void registerAppPushNotificationBridgeTests() {
     testWidgets('only the native agent open in chat consumes its turn', (
       tester,
     ) async {
-      const bridge = '0123456789abcdef0123456789abcdef';
       const native = PushNavigationTarget(
         hostId: 4,
         kind: PushEventKind.finished,
@@ -765,21 +696,13 @@ void registerAppPushNotificationBridgeTests() {
       ).read(pushPageFocusProvider(router.state.pageKey).notifier);
       for (final window in ['@2', '@3']) {
         expect(find.byType(SnackBar), findsOneWidget);
-        focus.report((
-          bridgeId: null,
-          acpSessionId: null,
-          hostId: 4,
-          connectionId: 21,
-          sessionName: 'main',
-          windowId: window,
-        ));
+        focus.report(viewing(window));
         await tester.pumpAndSettle();
       }
       expect(find.byType(SnackBar), findsNothing);
     });
 
     group('delivered notifications', () {
-      const bridge = '0123456789abcdef0123456789abcdef';
       final bell = DeliveredNotification.local(
         1,
         payload: const TmuxAlertNotificationPayload(
@@ -868,15 +791,6 @@ void registerAppPushNotificationBridgeTests() {
           ).read(pushPageFocusProvider(router.state.pageKey).notifier),
         );
       }
-
-      PushPageFocus viewing(String window, {String? chat}) => (
-        hostId: 4,
-        connectionId: 21,
-        sessionName: 'main',
-        windowId: window,
-        bridgeId: chat == null ? null : bridge,
-        acpSessionId: chat,
-      );
 
       testWidgets('opening a window removes what was delivered for it', (
         tester,
@@ -982,13 +896,7 @@ void registerAppPushNotificationBridgeTests() {
         notifications.delivered = [];
         focus.report(viewing('@3'));
         await tester.pumpAndSettle();
-        for (final state in [
-          AppLifecycleState.inactive,
-          AppLifecycleState.hidden,
-          AppLifecycleState.paused,
-        ]) {
-          tester.binding.handleAppLifecycleStateChanged(state);
-        }
+        sendToBackground(tester);
         await tester.pumpAndSettle();
         // Nothing is removed while the window is not on screen.
         notifications.delivered = [bell, push, otherPush];
@@ -998,13 +906,7 @@ void registerAppPushNotificationBridgeTests() {
         focus.report(viewing('@3'));
         await tester.pumpAndSettle();
 
-        for (final state in [
-          AppLifecycleState.hidden,
-          AppLifecycleState.inactive,
-          AppLifecycleState.resumed,
-        ]) {
-          tester.binding.handleAppLifecycleStateChanged(state);
-        }
+        returnToForeground(tester);
         await tester.pumpAndSettle();
         expect(notifications.removed, [bell, push]);
       });
@@ -1417,22 +1319,10 @@ void registerAppPushNotificationBridgeTests() {
       tester,
     ) async {
       final (_, controller, _) = await _pump(tester, target: target);
-      for (final state in [
-        AppLifecycleState.inactive,
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      sendToBackground(tester);
       await tester.pump();
       expect(controller.visibility.last, (false, null));
-      for (final state in [
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      returnToForeground(tester);
       await tester.pump();
       expect(controller.visibility.last.$1, isTrue);
     });

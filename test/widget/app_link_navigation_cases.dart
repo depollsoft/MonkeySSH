@@ -34,6 +34,7 @@ import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../helpers/fake_push_messaging_gateway.dart';
 import '../helpers/mocks.dart';
 import '../helpers/recording_diagnostics_logger.dart';
 
@@ -72,52 +73,6 @@ class _InstantSessions extends ActiveSessionsNotifier {
     connects.add((hostId: hostId, forceNew: forceNew));
     return const SshConnectionResult(success: true, connectionId: 42);
   }
-}
-
-/// Push messages a test taps on.
-class _PushGateway implements PushMessagingGateway {
-  // Closed by the test group's tearDown.
-  // ignore: close_sinks
-  final opened = StreamController<PushRemoteMessage>.broadcast();
-
-  @override
-  Stream<PushRemoteMessage> get onMessage =>
-      const Stream<PushRemoteMessage>.empty();
-
-  @override
-  Stream<PushRemoteMessage> get onMessageOpenedApp => opened.stream;
-
-  @override
-  Future<PushRemoteMessage?> getInitialMessage() async => null;
-
-  @override
-  Stream<String> get onRegistered => const Stream<String>.empty();
-
-  @override
-  Future<void> unregisterInstallation({bool forRepair = false}) async {}
-
-  @override
-  Future<void> deleteInstallation() async {}
-
-  @override
-  Future<bool> hasPermission() async => false;
-
-  @override
-  Future<String?> registerInstallation() async => null;
-
-  @override
-  Future<PushRegistration> register({
-    required String fid,
-    required String platform,
-    String? deviceId,
-    bool appNotifications = false,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<bool> requestPermission() async => false;
-
-  @override
-  Future<void> setAutoInitEnabled({required bool enabled}) async {}
 }
 
 /// Resolves every tap to [target].
@@ -334,7 +289,7 @@ void registerWidgetAppLinkNavigationTests() {
     Future<_TestAuth> pumpBridge(
       WidgetTester tester, {
       AuthState authState = AuthState.notConfigured,
-      _PushGateway? push,
+      FakePushMessagingGateway? push,
     }) async {
       final auth = _TestAuth(authState);
       Widget app = AppLinkNavigationBridge(
@@ -621,10 +576,10 @@ void registerWidgetAppLinkNavigationTests() {
     });
 
     group('with push notifications', () {
-      late _PushGateway push;
+      late FakePushMessagingGateway push;
 
-      setUp(() => push = _PushGateway());
-      tearDown(() => push.opened.close());
+      setUp(() => push = FakePushMessagingGateway());
+      tearDown(() => push.close());
 
       var message = 0;
       void tapPush() => push.opened.add(

@@ -4,6 +4,42 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/notification_navigation.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 
+/// Shows the settings screen in an app with home, settings and terminal routes,
+/// and records every terminal location it opens.
+Future<({GoRouter router, List<Uri> locations})> _pumpNotificationRouter(
+  WidgetTester tester,
+) async {
+  final locations = <Uri>[];
+  final router = GoRouter(
+    initialLocation: '/settings',
+    routes: [
+      GoRoute(
+        path: '/',
+        builder: (context, state) => Scaffold(
+          body: Text('home:${state.uri.queryParameters['tab'] ?? 'hosts'}'),
+        ),
+      ),
+      GoRoute(
+        path: '/settings',
+        builder: (context, state) => const Scaffold(body: Text('settings')),
+      ),
+      GoRoute(
+        path: '/terminal/:hostId',
+        builder: (context, state) {
+          locations.add(state.uri);
+          return Scaffold(
+            body: Text('terminal:${state.pathParameters['hostId']}'),
+          );
+        },
+      ),
+    ],
+  );
+  addTearDown(router.dispose);
+  await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+  await tester.pumpAndSettle();
+  return (router: router, locations: locations);
+}
+
 void registerNotificationNavigationTests() {
   group('notification_navigation', () {
     testWidgets(
@@ -70,35 +106,7 @@ void registerNotificationNavigationTests() {
     testWidgets('tmux alert opens terminal above the connections screen', (
       tester,
     ) async {
-      final terminalLocations = <String>[];
-      final router = GoRouter(
-        initialLocation: '/settings',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) => Scaffold(
-              body: Text('home:${state.uri.queryParameters['tab'] ?? 'hosts'}'),
-            ),
-          ),
-          GoRoute(
-            path: '/settings',
-            builder: (context, state) => const Scaffold(body: Text('settings')),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) {
-              terminalLocations.add(state.uri.toString());
-              return Scaffold(
-                body: Text('terminal:${state.pathParameters['hostId']}'),
-              );
-            },
-          ),
-        ],
-      );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(MaterialApp.router(routerConfig: router));
-      await tester.pumpAndSettle();
+      final (:router, :locations) = await _pumpNotificationRouter(tester);
 
       expect(find.text('settings'), findsOneWidget);
 
@@ -118,7 +126,7 @@ void registerNotificationNavigationTests() {
       expect(find.text('terminal:12'), findsOneWidget);
       expect(router.canPop(), isTrue);
       expect(
-        terminalLocations.single,
+        locations.single.toString(),
         '/terminal/12?connectionId=34&tmuxSession=work&tmuxWindow=5&tmuxWindowId=%409&notificationTap=tap-1',
       );
 
@@ -133,37 +141,7 @@ void registerNotificationNavigationTests() {
       testWidgets(
         'ACP $kind opens its terminal above connections on every tap',
         (tester) async {
-          final locations = <Uri>[];
-          final router = GoRouter(
-            initialLocation: '/settings',
-            routes: [
-              GoRoute(
-                path: '/',
-                builder: (context, state) => Scaffold(
-                  body: Text(
-                    'home:${state.uri.queryParameters['tab'] ?? 'hosts'}',
-                  ),
-                ),
-              ),
-              GoRoute(
-                path: '/settings',
-                builder: (context, state) =>
-                    const Scaffold(body: Text('settings')),
-              ),
-              GoRoute(
-                path: '/terminal/:hostId',
-                builder: (context, state) {
-                  locations.add(state.uri);
-                  return Scaffold(
-                    body: Text('terminal:${state.pathParameters['hostId']}'),
-                  );
-                },
-              ),
-            ],
-          );
-          addTearDown(router.dispose);
-          await tester.pumpWidget(MaterialApp.router(routerConfig: router));
-          await tester.pumpAndSettle();
+          final (:router, :locations) = await _pumpNotificationRouter(tester);
           for (final tap in ['first', 'repeat']) {
             openAcpNotificationStack(
               router: router,
@@ -197,35 +175,7 @@ void registerNotificationNavigationTests() {
     testWidgets('terminal notification opens terminal above connections', (
       tester,
     ) async {
-      final terminalLocations = <String>[];
-      final router = GoRouter(
-        initialLocation: '/settings',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) => Scaffold(
-              body: Text('home:${state.uri.queryParameters['tab'] ?? 'hosts'}'),
-            ),
-          ),
-          GoRoute(
-            path: '/settings',
-            builder: (context, state) => const Scaffold(body: Text('settings')),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) {
-              terminalLocations.add(state.uri.toString());
-              return Scaffold(
-                body: Text('terminal:${state.pathParameters['hostId']}'),
-              );
-            },
-          ),
-        ],
-      );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(MaterialApp.router(routerConfig: router));
-      await tester.pumpAndSettle();
+      final (:router, :locations) = await _pumpNotificationRouter(tester);
 
       openTerminalNotificationStack(
         router: router,
@@ -237,7 +187,7 @@ void registerNotificationNavigationTests() {
       expect(find.text('terminal:7'), findsOneWidget);
       expect(router.canPop(), isTrue);
       expect(
-        terminalLocations.single,
+        locations.single.toString(),
         '/terminal/7?connectionId=21&notificationTap=tap-2',
       );
 
@@ -250,35 +200,7 @@ void registerNotificationNavigationTests() {
     testWidgets('terminal notification with mux window opens that window', (
       tester,
     ) async {
-      final terminalLocations = <String>[];
-      final router = GoRouter(
-        initialLocation: '/settings',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) => Scaffold(
-              body: Text('home:${state.uri.queryParameters['tab'] ?? 'hosts'}'),
-            ),
-          ),
-          GoRoute(
-            path: '/settings',
-            builder: (context, state) => const Scaffold(body: Text('settings')),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) {
-              terminalLocations.add(state.uri.toString());
-              return Scaffold(
-                body: Text('terminal:${state.pathParameters['hostId']}'),
-              );
-            },
-          ),
-        ],
-      );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(MaterialApp.router(routerConfig: router));
-      await tester.pumpAndSettle();
+      final (:router, :locations) = await _pumpNotificationRouter(tester);
 
       openTerminalNotificationStack(
         router: router,
@@ -296,7 +218,7 @@ void registerNotificationNavigationTests() {
       expect(find.text('terminal:7'), findsOneWidget);
       expect(router.canPop(), isTrue);
       expect(
-        terminalLocations.single,
+        locations.single.toString(),
         '/terminal/7?connectionId=21&tmuxSession=work&tmuxWindow=3&tmuxWindowId=%409&notificationTap=tap-3',
       );
 

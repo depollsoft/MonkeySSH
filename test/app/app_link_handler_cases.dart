@@ -18,6 +18,7 @@ import 'package:monkeyssh/presentation/widgets/app_link_preset_sheet.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/recording_diagnostics_logger.dart';
+import '../helpers/test_fixtures.dart';
 
 class _MockRecentSessions extends Mock implements AcpRecentSessionsService {}
 
@@ -64,26 +65,13 @@ Host _host({
   String username = 'deploy',
   int port = 22,
   int? autoConnectSnippetId,
-}) => Host(
+}) => testHost(
   id: id,
   label: label,
   hostname: hostname,
   username: username,
   port: port,
-  isFavorite: false,
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
   autoConnectSnippetId: autoConnectSnippetId,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 AcpRecentSessionRef _chat({

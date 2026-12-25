@@ -14,13 +14,10 @@ import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 
 import '../helpers/mocks.dart';
+import '../support/settings_import_test_helpers.dart'
+    show MockAuthStateNotifier;
 
 class _MockBuildContext extends Mock implements BuildContext {}
-
-class _UnlockedAuthStateNotifier extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.notConfigured;
-}
 
 void registerRouterTests() {
   group('router', () {
@@ -301,16 +298,12 @@ void registerRouterTests() {
         'only the matching inbox target overrides remembered chat focus',
         () {
           final router = container.read(routerProvider);
-          final route = router.configuration.routes
-              .whereType<GoRoute>()
-              .singleWhere((r) => r.name == Routes.terminal);
           const target = TerminalNotificationPayload(
             hostId: 1,
             connectionId: 7,
           );
           TerminalScreen open(int id, {Object? extra}) => _terminalScreenFor(
             router: router,
-            route: route,
             uri: Uri.parse('/terminal/1?connectionId=$id'),
             extra: extra,
           );
@@ -322,9 +315,6 @@ void registerRouterTests() {
 
       test('terminal route drops preferred connectionId when processGeneration is stale', () {
         final router = container.read(routerProvider);
-        final route = router.configuration.routes
-            .whereType<GoRoute>()
-            .singleWhere((r) => r.name == Routes.terminal);
         const staleTarget = TerminalNotificationPayload(
           hostId: 1,
           connectionId: 7,
@@ -333,7 +323,6 @@ void registerRouterTests() {
 
         final stale = _terminalScreenFor(
           router: router,
-          route: route,
           uri: Uri.parse(
             '/terminal/1?connectionId=7&processGeneration=stale-generation',
           ),
@@ -345,7 +334,6 @@ void registerRouterTests() {
 
         final current = _terminalScreenFor(
           router: router,
-          route: route,
           uri: Uri.parse(
             '/terminal/1?connectionId=7'
             '&processGeneration=$currentNotificationProcessGeneration',
@@ -366,7 +354,7 @@ void registerRouterTests() {
           final unlockedContainer = ProviderContainer(
             overrides: [
               authServiceProvider.overrideWithValue(authService),
-              authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
+              authStateProvider.overrideWith(MockAuthStateNotifier.new),
             ],
           );
           addTearDown(unlockedContainer.dispose);
@@ -412,18 +400,13 @@ void registerRouterTests() {
 
       test('terminal route keys distinguish expand tmux requests', () {
         final router = container.read(routerProvider);
-        final terminalRoute = router.configuration.routes
-            .whereType<GoRoute>()
-            .singleWhere((route) => route.name == Routes.terminal);
 
         final collapsed = _terminalScreenFor(
           router: router,
-          route: terminalRoute,
           uri: Uri.parse('/terminal/1?connectionId=7'),
         );
         final expanded = _terminalScreenFor(
           router: router,
-          route: terminalRoute,
           uri: Uri.parse('/terminal/1?connectionId=7&expandTmux=1'),
         );
 
@@ -432,12 +415,8 @@ void registerRouterTests() {
 
       test('native notification route builds an embedded terminal target and refreshes each tap', () {
         final router = container.read(routerProvider);
-        final route = router.configuration.routes
-            .whereType<GoRoute>()
-            .singleWhere((route) => route.name == Routes.terminal);
         TerminalScreen screen(String query) => _terminalScreenFor(
           router: router,
-          route: route,
           uri: Uri.parse(
             '/terminal/7?p=builtin%3Api&b=bridge-1&s=session-1&$query',
           ),
@@ -457,12 +436,8 @@ void registerRouterTests() {
         'terminal route accepts empty session id while setup is in progress',
         () {
           final router = container.read(routerProvider);
-          final route = router.configuration.routes
-              .whereType<GoRoute>()
-              .singleWhere((route) => route.name == Routes.terminal);
           final screen = _terminalScreenFor(
             router: router,
-            route: route,
             uri: Uri.parse('/terminal/7?p=builtin%3Api&b=bridge-1&s='),
           );
           expect(screen.initialNativeAcpSessionKey?.hostId, 7);
@@ -514,14 +489,10 @@ void registerRouterTests() {
 
       test('push native notification route forwards valid bridge id and session ref', () {
         final router = container.read(routerProvider);
-        final route = router.configuration.routes
-            .whereType<GoRoute>()
-            .singleWhere((route) => route.name == Routes.terminal);
         const bridgeId = '0123456789abcdef0123456789abcdef';
         final sessionRef = 'f' * 64;
         final valid = _terminalScreenFor(
           router: router,
-          route: route,
           uri: Uri.parse(
             '/terminal/7?connectionId=2&tmuxSession=main&tmuxWindow=0'
             '&tmuxWindowId=%403&b=$bridgeId&sr=$sessionRef&notificationTap=1',
@@ -533,7 +504,6 @@ void registerRouterTests() {
 
         final invalid = _terminalScreenFor(
           router: router,
-          route: route,
           uri: Uri.parse('/terminal/7?b=not-a-bridge&sr=bad&notificationTap=2'),
         );
         expect(invalid.initialNativeAcpBridgeId, isNull);
@@ -552,9 +522,6 @@ void registerRouterTests() {
 
       test('share launches mark terminal and embedded agent routes only', () {
         final router = container.read(routerProvider);
-        final route = router.configuration.routes
-            .whereType<GoRoute>()
-            .singleWhere((route) => route.name == Routes.terminal);
         for (final location in [
           '/terminal/3',
           buildAgentChatLocation(
@@ -567,18 +534,12 @@ void registerRouterTests() {
           final uri = Uri.parse(location);
           final shared = _terminalScreenFor(
             router: router,
-            route: route,
             uri: uri,
             extra: incomingShareLaunch,
           );
-          final normal = _terminalScreenFor(
-            router: router,
-            route: route,
-            uri: uri,
-          );
+          final normal = _terminalScreenFor(router: router, uri: uri);
           final handoff = _terminalScreenFor(
             router: router,
-            route: route,
             uri: uri,
             extra: const {incomingShareLaunch: 'handoff-id'},
           );
@@ -593,12 +554,8 @@ void registerRouterTests() {
 
       test('link-opened terminal routes review automation and refresh', () {
         final router = container.read(routerProvider);
-        final route = router.configuration.routes
-            .whereType<GoRoute>()
-            .singleWhere((route) => route.name == Routes.terminal);
         TerminalScreen screen(String query) => _terminalScreenFor(
           router: router,
-          route: route,
           uri: Uri.parse('/terminal/3?$query'),
         );
 
@@ -717,10 +674,12 @@ void registerRouterTests() {
 
 TerminalScreen _terminalScreenFor({
   required GoRouter router,
-  required GoRoute route,
   required Uri uri,
   Object? extra,
 }) {
+  final route = router.configuration.routes.whereType<GoRoute>().singleWhere(
+    (route) => route.name == Routes.terminal,
+  );
   final page = route.pageBuilder!(
     _MockBuildContext(),
     GoRouterState(
