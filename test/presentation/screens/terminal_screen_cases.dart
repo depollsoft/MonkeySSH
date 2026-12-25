@@ -1753,7 +1753,6 @@ void registerTerminalScreenTests({
             remoteText: '',
             lastObservedRemoteText: null,
             lastObservedLocalText: 'alpha',
-            lastAppliedRemoteText: null,
             recentLocalClipboardText: null,
             recentLocalClipboardAt: null,
             now: DateTime(2026),
@@ -1770,7 +1769,6 @@ void registerTerminalScreenTests({
             remoteText: 'stale remote',
             lastObservedRemoteText: 'older remote',
             lastObservedLocalText: 'older local',
-            lastAppliedRemoteText: null,
             recentLocalClipboardText: 'fresh local',
             recentLocalClipboardAt: now.subtract(const Duration(seconds: 1)),
             now: now,
@@ -1789,7 +1787,6 @@ void registerTerminalScreenTests({
               remoteText: 'fresh remote',
               lastObservedRemoteText: 'older remote',
               lastObservedLocalText: 'older local',
-              lastAppliedRemoteText: null,
               recentLocalClipboardText: 'local',
               recentLocalClipboardAt: now.subtract(const Duration(seconds: 10)),
               now: now,
@@ -2886,6 +2883,77 @@ void registerTerminalScreenTests({
             reason:
                 'an unsupported poll must stop both timers, not just flag it',
           );
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
+        'text copied again after another copy still syncs both ways',
+        (tester) async {
+          var device = 'start';
+          var remote = 'start';
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            (call) async {
+              if (call.method == 'Clipboard.setData') {
+                device = (call.arguments as Map)['text'] as String;
+              }
+              return call.method == 'Clipboard.getData'
+                  ? {'text': device}
+                  : null;
+            },
+          );
+          addTearDown(
+            () => tester.binding.defaultBinaryMessenger
+                .setMockMethodCallHandler(SystemChannels.platform, null),
+          );
+          when(() => sshClient.execute(any())).thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            final written = RegExp("flutty_clipboard_payload='([^']*)'")
+                .firstMatch(command)
+                ?.group(1);
+            if (written != null) remote = utf8.decode(base64Decode(written));
+            final output = written == null
+                ? base64Encode(utf8.encode(remote))
+                : '';
+            final channel = _MockShellChannel();
+            when(() => channel.stdout).thenAnswer(
+              (_) => Stream.value(Uint8List.fromList(utf8.encode(output))),
+            );
+            when(() => channel.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.done).thenAnswer((_) async {});
+            return channel;
+          });
+          Future<void> sync() async {
+            for (var tick = 0; tick < 3; tick++) {
+              await tester.pump(const Duration(seconds: 1));
+              await _settle(tester);
+            }
+          }
+
+          await pumpScreen(
+            tester,
+            sharedClipboard: true,
+            sharedClipboardLocalRead: true,
+          );
+          await _settle(tester);
+
+          device = 'first';
+          await sync();
+          expect(remote, 'first');
+          remote = 'second';
+          await sync();
+          expect(device, 'second');
+          remote = 'first';
+          await sync();
+          expect(device, 'first');
+          device = 'second';
+          await sync();
+          expect(remote, 'second');
+
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
         },

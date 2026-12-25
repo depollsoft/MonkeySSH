@@ -152,7 +152,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       if (localText == null ||
           localText == _lastObservedLocalClipboardText ||
           localText == _lastObservedRemoteClipboardText ||
-          localText == _lastAppliedLocalClipboardText ||
           !RemoteClipboardSyncService.canSyncText(localText)) {
         _lastObservedLocalClipboardText = localText;
         return;
@@ -170,7 +169,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       }
       _lastObservedLocalClipboardText = localText;
       _setLastObservedRemoteClipboardText(localText);
-      _lastAppliedRemoteClipboardText = localText;
     } on Object catch (error) {
       if (!_ownsClipboardSync(session, generation)) return;
       _handleSharedClipboardRemoteCommandFailure(
@@ -209,7 +207,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         remoteText: remoteText,
         lastObservedRemoteText: _lastObservedRemoteClipboardText,
         lastObservedLocalText: _lastObservedLocalClipboardText,
-        lastAppliedRemoteText: _lastAppliedRemoteClipboardText,
         recentLocalClipboardText: _recentLocalClipboardText,
         recentLocalClipboardAt: _recentLocalClipboardAt,
         now: DateTime.now(),
@@ -228,7 +225,9 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       if (!_ownsClipboardSync(session, generation)) return;
       _setLastObservedRemoteClipboardText(remoteClipboardText);
       _lastObservedLocalClipboardText = remoteClipboardText;
-      _lastAppliedLocalClipboardText = remoteClipboardText;
+      // Newer than any copy made in the app, which may now come back.
+      _recentLocalClipboardText = null;
+      _recentLocalClipboardAt = null;
     } on PlatformException {
       return;
     } on Object catch (error) {

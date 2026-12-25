@@ -656,7 +656,6 @@ bool shouldApplyRemoteClipboardTextToLocal({
   required String? remoteText,
   required String? lastObservedRemoteText,
   required String? lastObservedLocalText,
-  required String? lastAppliedRemoteText,
   required String? recentLocalClipboardText,
   required DateTime? recentLocalClipboardAt,
   required DateTime now,
@@ -666,8 +665,7 @@ bool shouldApplyRemoteClipboardTextToLocal({
     return false;
   }
   if (remoteText == lastObservedRemoteText ||
-      remoteText == lastObservedLocalText ||
-      remoteText == lastAppliedRemoteText) {
+      remoteText == lastObservedLocalText) {
     return false;
   }
   if (recentLocalClipboardText != null && recentLocalClipboardAt != null) {
@@ -1336,8 +1334,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : RemoteClipboardSyncService.computeTextHash(text);
   }
 
-  String? _lastAppliedLocalClipboardText;
-  String? _lastAppliedRemoteClipboardText;
   String? _recentLocalClipboardText;
   DateTime? _recentLocalClipboardAt;
   bool _isTerminalSizeRefreshQueued = false;
