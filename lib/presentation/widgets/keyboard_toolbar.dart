@@ -1775,11 +1775,12 @@ class TerminalToolbarDispatcher {
         TerminalKey.arrowRight => true,
         _ => false,
       };
-      terminal.textInput(
-        isArrow && modifier.isNotEmpty
-            ? '\x1b[1;$modifier${legacySequence[2]}'
-            : legacySequence,
-      );
+      if (isArrow && modifier.isNotEmpty) {
+        terminal.textInput('\x1b[1;$modifier${legacySequence[2]}');
+      } else {
+        // The key table follows application cursor-key mode.
+        terminal.keyInput(key);
+      }
     }
     onKeyPressed?.call();
     if (consumeOneShot) {
