@@ -57,11 +57,16 @@ MAX_FILES = 8
 MAX_COMPILER_KB = 3_000_000
 START_WAIT = 90.0
 COMPILE_WAIT = 120.0
+EVICT_WAIT = 30.0
 # Annotations for a whole file are read by the `test` package's own loader.
 FILE_ANNOTATION = re.compile(
     r'@\s*(?:\w+\s*\.\s*)?(TestOn|Timeout|Skip|Tags|Retry|OnPlatform)\b')
 # The only thing in dart_test.yaml that changes nothing: names of tags.
 HARMLESS_CONFIG = re.compile(r'\s*(#.*)?|tags:\s*|  [\w-]+:\s*(\{\})?\s*')
+
+# An entry of a list in pubspec.yaml, with or without a key, quotes and a comment.
+ASSET_LINE = re.compile(
+    r'''\s*-\s*(?:(?:asset|path):\s*)?(?:"([^"]+)"|'([^']+)'|([^\s"'#][^#]*?))\s*(?:\s#.*)?''')
 
 # Matches no file, not even a missing one, so the file counts as changed.
 UNKNOWN = ()
@@ -127,6 +132,8 @@ void _error(String name, Object error, StackTrace trace) {
 Future<bool> _run(LiveTest live, {bool counts = true}) async {
   _line(live.test.name);
   var late = false;
+  // What the test prints, and why it is skipped.
+  live.onMessage.listen((message) => Zone.root.print(message.text));
   live.onError.listen((e) {
     // An error after the test completed still fails the run.
     if (late) _failed++;
@@ -246,13 +253,15 @@ def signature(path: str | Path) -> tuple[int, ...] | None:
 
 
 def running(pid: int) -> bool:
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         pass
-    return pid > 0
+    return True
 
 
 def runtime_dir() -> Path:
@@ -270,15 +279,23 @@ def socket_path(root: Path) -> Path:
 
 def asset_files(root: Path) -> list[Path]:
     """Return what the pubspec bundles, without needing a YAML parser."""
-    found: list[Path] = []
+    found: set[Path] = set()
     for line in (root / 'pubspec.yaml').read_text(encoding='utf-8').splitlines():
-        match = re.match(r'\s*-\s*(?:asset:\s*|path:\s*)?["\']?([\w./-]+)["\']?\s*$', line)
-        path = root / match[1] if match else None
+        match = ASSET_LINE.fullmatch(line)
+        path = root / (match[1] or match[2] or match[3]) if match else None
         if path and path.is_dir():
-            found += sorted(child for child in path.iterdir() if child.is_file())
+            files = [child for child in path.iterdir() if child.is_file()]
         elif path and path.is_file():
-            found.append(path)
-    return found
+            files = [path]
+        else:
+            continue
+        found.update(files)
+        # Flutter adds the variants for other screen densities by itself.
+        folder = path if path.is_dir() else path.parent
+        for variant in folder.iterdir():
+            if re.fullmatch(r'[\d.]+x', variant.name) and variant.is_dir():
+                found.update(child for child in variant.iterdir() if child.is_file())
+    return sorted(found)
 
 
 def fingerprint(root: Path, flutter_root: Path) -> str:
@@ -476,7 +493,7 @@ def prepare(root: Path) -> tuple[list[str], list[str], dict[str, str]]:
     recorded.unlink(missing_ok=True)
     test.write_text(_PRIME_TEST % json.dumps(str(recorded)), encoding='utf-8')
     run = subprocess.run(
-        ['flutter', 'test', '-v', str(test)], cwd=root, stdin=subprocess.DEVNULL,
+        ['flutter', 'test', '--no-pub', '-v', str(test)], cwd=root, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8',
         errors='replace')
     if run.returncode or not recorded.is_file():
@@ -533,7 +550,7 @@ class Server:
                     busy = self.lock.locked()
                     reply = {'idle': 0 if busy else time.monotonic() - self.used}
                 elif request['op'] == 'stop':
-                    self.stopping, reply = True, {}
+                    self.stopping, reply = True, {'pid': os.getpid()}
                 elif request['fingerprint'] != self.fingerprint:
                     self.stopping, reply = True, {'stale': True}
                 else:
@@ -557,13 +574,16 @@ class Server:
                 break
         else:
             raise Unsupported('the package kept changing')
-        make_room()
         self.path.unlink(missing_ok=True)
         identity = None
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            listener.bind(str(self.path))
+            # One at a time over all worktrees, or two could both see one free place.
+            with open(runtime_dir() / 'admission', 'a') as admission:
+                fcntl.flock(admission, fcntl.LOCK_EX)
+                make_room()
+                listener.bind(str(self.path))
+                listener.listen(16)
             identity = signature(self.path)[3]
-            listener.listen(16)
             listener.settimeout(1)
             try:
                 while not self.stopping:
@@ -607,16 +627,23 @@ def make_room() -> None:
         if reply is not None:
             idle.append((reply['idle'], path))
     for _, path in sorted(idle, reverse=True)[:max(0, len(idle) - MAX_SERVERS + 1)]:
-        ask(path, {'op': 'stop'}, 2)
+        stopped = ask(path, {'op': 'stop'}, 2) or {}
+        # Its compiler holds the memory until it has ended.
+        deadline = time.monotonic() + EVICT_WAIT
+        while running(stopped.get('pid', 0)) and time.monotonic() < deadline:
+            time.sleep(0.1)
 
 
 def serve(root: Path) -> int:
-    lock = open(socket_path(root).with_suffix('.lock'), 'w')
+    lock = open(socket_path(root).with_suffix('.lock'), 'a')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return 0  # Another one is starting or running.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    lock.truncate(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
     Server(root).serve(lock)
     return 0
 
@@ -765,6 +792,14 @@ def starting(root: Path) -> bool:
         return True
 
 
+def stop(root: Path) -> None:
+    if ask(socket_path(root), {'op': 'stop'}, 5) is None and starting(root):
+        # Still preparing, so nothing answers yet. It holds the lock, so the ID is its own.
+        content = socket_path(root).with_suffix('.lock').read_text(encoding='utf-8')
+        if content.isdigit():
+            os.kill(int(content), signal.SIGTERM)
+
+
 def wait_until_ready(root: Path) -> None:
     """Wait for a background process that is still preparing, if there is one."""
     deadline = time.monotonic() + START_WAIT
@@ -787,7 +822,7 @@ def main(argv: list[str]) -> int:
             return serve(Path(argv[1]))
         root = Path.cwd().resolve()
         if argv == ['--stop']:
-            ask(socket_path(root), {'op': 'stop'}, 5)
+            stop(root)
             return 0
         if not (root / 'pubspec.yaml').is_file() or re.search(r'[\s,\]]', str(root)):
             raise Unsupported('not a package directory whose path can be read back')

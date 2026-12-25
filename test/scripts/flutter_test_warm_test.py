@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -232,6 +233,16 @@ class ArgumentsTest(unittest.TestCase):
             seen.add(warm.fingerprint(self.root, self.root))
         self.assertEqual(len(seen), 5)
 
+    def test_finds_every_bundled_asset(self):
+        for name in ('art/one.png', 'art/2.0x/one.png', 'art/notes/x.txt', 'dir/a.txt', 'dir/3x/a.txt', 'my font.ttf', 'q#.txt'):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).touch()
+        (self.root / 'pubspec.yaml').write_text(
+            'flutter:\n  assets:\n    - art/one.png # needed\n    - path: dir/\n    - "q#.txt"\n'
+            '  fonts:\n    - family: A\n      fonts:\n        - asset: my font.ttf\n')
+        found = [path.relative_to(self.root).as_posix() for path in warm.asset_files(self.root)]
+        self.assertEqual(found, ['art/2.0x/one.png', 'art/one.png', 'dir/3x/a.txt', 'dir/a.txt', 'my font.ttf', 'q#.txt'])
+
     def test_fingerprint_ignores_a_stamp_written_again(self):
         (self.root / 'pubspec.yaml').write_text('')
         stamp = self.root / 'bin' / 'cache' / 'engine.stamp'
@@ -244,6 +255,58 @@ class ArgumentsTest(unittest.TestCase):
         self.assertEqual(warm.fingerprint(self.root, self.root), before)
         stamp.write_text('def')
         self.assertNotEqual(warm.fingerprint(self.root, self.root), before)
+
+
+@unittest.skipIf(os.name == 'nt', 'Windows uses flutter_test_fast.py')
+class ServersTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir='/tmp')
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        patch = mock.patch.object(warm, 'runtime_dir', return_value=self.folder)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def start(self, name, prepare='lambda root: ([], [], {})'):
+        """Start a server whose preparation is replaced, for its own package."""
+        root = self.folder / name
+        root.mkdir()
+        (root / 'pubspec.yaml').touch()
+        code = (
+            'import importlib.util, pathlib, sys, time\n'
+            f'spec = importlib.util.spec_from_file_location("warm", {str(SCRIPT)!r})\n'
+            'warm = importlib.util.module_from_spec(spec); spec.loader.exec_module(warm)\n'
+            f'warm.runtime_dir = lambda: pathlib.Path({str(self.folder)!r})\n'
+            'warm.find_flutter_root = lambda: warm.runtime_dir()\n'
+            f'warm.prepare = {prepare}\n'
+            f'sys.exit(warm.serve(pathlib.Path({str(root)!r})))\n')
+        process = subprocess.Popen([sys.executable, '-c', code])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return root, process
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 20
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
+    def test_servers_that_start_together_keep_to_the_limit(self):
+        started = [self.start(f'app{i}') for i in range(4)]
+
+        def ready():
+            return [warm.ask(warm.socket_path(root), {'op': 'idle'}, 2) is not None for root, _ in started]
+
+        self.wait_for(lambda: sum(process.poll() is not None for _, process in started) == 2)
+        self.wait_for(lambda: sum(ready()) == warm.MAX_SERVERS)
+
+    def test_stop_reaches_a_server_that_is_still_preparing(self):
+        root, process = self.start('app', 'lambda root: time.sleep(60)')
+        lock = warm.socket_path(root).with_suffix('.lock')
+        self.wait_for(lambda: lock.exists() and lock.read_text())
+        warm.stop(root)
+        self.assertEqual(process.wait(10), 0)
+        self.assertFalse(warm.starting(root))
 
 
 class CommandsTest(unittest.TestCase):
