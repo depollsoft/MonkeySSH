@@ -1,7 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +9,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handler.dart';
 import 'package:xterm/xterm.dart';
+
+import 'helpers/live_ssh_terminal_helpers.dart';
 
 const _tmuxSessionName = 'flutty-touch-scroll';
 const _sshPort = String.fromEnvironment('FLUTTY_SCROLL_SSH_PORT');
@@ -22,15 +23,12 @@ const _tmuxBinary = String.fromEnvironment(
   defaultValue: '/Users/depoll/homebrew/bin/tmux',
 );
 
-String get _deviceReachableHost =>
-    Platform.isAndroid ? '10.0.2.2' : '127.0.0.1';
-
 int get _parsedSshPort => int.parse(_sshPort);
 
 String get _privateKeyPem => utf8.decode(base64Decode(_sshPrivateKeyBase64));
 
 Future<SSHClient> _openSshClient() async {
-  final socket = await SSHSocket.connect(_deviceReachableHost, _parsedSshPort);
+  final socket = await SSHSocket.connect(deviceReachableHost, _parsedSshPort);
   final client = SSHClient(
     socket,
     username: _sshUser,
@@ -87,23 +85,6 @@ Future<void> _waitForRemoteCondition(
     await Future<void>.delayed(step);
   }
   fail(description ?? 'Timed out waiting for remote condition');
-}
-
-Future<void> _waitForLocalCondition(
-  WidgetTester tester,
-  bool Function() predicate, {
-  Duration timeout = const Duration(seconds: 20),
-  Duration step = const Duration(milliseconds: 100),
-  String? description,
-}) async {
-  final end = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(end)) {
-    await tester.pump(step);
-    if (predicate()) {
-      return;
-    }
-  }
-  fail(description ?? 'Timed out waiting for local condition');
 }
 
 class _TerminalHarness extends StatelessWidget {
@@ -188,10 +169,10 @@ void main() {
       description: 'Timed out waiting for tmux client attachment',
     );
 
-    await _waitForLocalCondition(
+    await pumpUntil(
       tester,
       () => terminal.mouseMode.reportScroll,
-      description: 'Timed out waiting for local tmux mouse reporting',
+      description: 'local tmux mouse reporting',
     );
 
     expect(

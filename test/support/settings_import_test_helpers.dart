@@ -2,6 +2,8 @@
 
 import 'dart:io' show Directory, File;
 
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,12 +12,35 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+
+/// A full migration package for the passphrase `1234` that holds one host,
+/// 'Imported Host'.
+Future<String> createImportedHostMigrationPayload({String? password}) async {
+  final db = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(db.close);
+  final encryptionService = SecretEncryptionService.forTesting();
+  final hostRepository = HostRepository(db, encryptionService);
+  await hostRepository.insert(
+    HostsCompanion.insert(
+      label: 'Imported Host',
+      hostname: 'imported.example.com',
+      username: 'importer',
+      password: Value.absentIfNull(password),
+    ),
+  );
+  return SecureTransferService(
+    db,
+    KeyRepository(db, encryptionService),
+    hostRepository,
+  ).createFullMigrationPayload(transferPassphrase: '1234');
+}
 
 void setFakeFilePickerResult({required List<PlatformFile> result}) {
   final previous = FilePickerPlatform.instance;

@@ -14,7 +14,6 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
-import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart' as monkey_themes;
 import 'package:monkeyssh/domain/services/host_key_prompt_handler_provider.dart';
@@ -26,6 +25,7 @@ import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/src/ui/palette_builder.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
+import '../test/helpers/test_fixtures.dart';
 import 'helpers/live_ssh_terminal_helpers.dart';
 import 'helpers/terminal_theme_assertion_helpers.dart';
 
@@ -62,17 +62,6 @@ bool get _hasValidationEnvironment =>
     _opencodePlainCommand.isNotEmpty &&
     _codexTmuxSession.isNotEmpty &&
     _opencodeTmuxSession.isNotEmpty;
-
-String get _deviceReachableHost =>
-    Platform.isAndroid ? '10.0.2.2' : '127.0.0.1';
-
-MonetizationState _proMonetizationState() => const MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.pro(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
 
 void main() {
   final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -157,62 +146,45 @@ void main() {
           .remainder(46656)
           .toRadixString(36);
 
-      await _assertThemeSwitchReadable(
-        tester,
-        binding,
-        terminal.container,
-        proofCase: proofCase,
-        suffix: suffix,
-        step: const _ProofThemeStep(
+      for (final step in const [
+        _ProofThemeStep(
           mode: ThemeMode.dark,
           id: 'dark-readable',
           tokenInfix: 'd1',
           theme: monkey_themes.TerminalThemes.defaultDarkTheme,
           maxBackgroundLuminance: 0.45,
         ),
-      );
-      await _assertThemeSwitchReadable(
-        tester,
-        binding,
-        terminal.container,
-        proofCase: proofCase,
-        suffix: suffix,
-        step: const _ProofThemeStep(
+        _ProofThemeStep(
           mode: ThemeMode.light,
           id: 'light-readable',
           tokenInfix: 'l1',
           theme: monkey_themes.TerminalThemes.defaultLightTheme,
           minBackgroundLuminance: 0.55,
         ),
-      );
-      await _assertThemeSwitchReadable(
-        tester,
-        binding,
-        terminal.container,
-        proofCase: proofCase,
-        suffix: suffix,
-        step: const _ProofThemeStep(
+        _ProofThemeStep(
           mode: ThemeMode.dark,
           id: 'dark-readable-again',
           tokenInfix: 'd2',
           theme: monkey_themes.TerminalThemes.defaultDarkTheme,
           maxBackgroundLuminance: 0.45,
         ),
-      );
-      await _assertThemeSwitchReadable(
-        tester,
-        binding,
-        terminal.container,
-        proofCase: proofCase,
-        suffix: suffix,
-        step: const _ProofThemeStep(
+        _ProofThemeStep(
           mode: ThemeMode.light,
           id: 'light-readable-again',
           tokenInfix: 'l2',
           theme: monkey_themes.TerminalThemes.defaultLightTheme,
           minBackgroundLuminance: 0.55,
         ),
-      );
+      ]) {
+        await _assertThemeSwitchReadable(
+          tester,
+          binding,
+          terminal.container,
+          proofCase: proofCase,
+          suffix: suffix,
+          step: step,
+        );
+      }
     });
   }
 }
@@ -428,7 +400,7 @@ Future<({ProviderContainer container})> _pumpProofTerminal(
   final hostId = await hostRepository.insert(
     HostsCompanion.insert(
       label: '${proofCase.label} proof',
-      hostname: _deviceReachableHost,
+      hostname: deviceReachableHost,
       port: const Value(_sshPort),
       username: _sshUser,
       keyId: Value(keyId),
@@ -449,7 +421,7 @@ Future<({ProviderContainer container})> _pumpProofTerminal(
         (_) async => HostKeyTrustDecision.trust,
       ),
       monetizationStateProvider.overrideWith(
-        (ref) => Stream<MonetizationState>.value(_proMonetizationState()),
+        (ref) => Stream.value(proMonetizationState),
       ),
     ],
   );

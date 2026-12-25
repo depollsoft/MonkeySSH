@@ -58,32 +58,9 @@ void main() {
           ),
         );
 
-        final sourceDb = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(sourceDb.close);
-        final sourceEncryptionService = SecretEncryptionService.forTesting();
-        final sourceHostRepository = HostRepository(
-          sourceDb,
-          sourceEncryptionService,
+        final encodedPayload = await createImportedHostMigrationPayload(
+          password: 'hunter2',
         );
-        final sourceKeyRepository = KeyRepository(
-          sourceDb,
-          sourceEncryptionService,
-        );
-        await sourceHostRepository.insert(
-          HostsCompanion.insert(
-            label: 'Imported Host',
-            hostname: 'imported.example.com',
-            username: 'importer',
-            password: const Value('hunter2'),
-          ),
-        );
-        final sourceTransferService = SecureTransferService(
-          sourceDb,
-          sourceKeyRepository,
-          sourceHostRepository,
-        );
-        final encodedPayload = await sourceTransferService
-            .createFullMigrationPayload(transferPassphrase: '1234');
 
         final transferService = SecureTransferService(
           db,

@@ -18,6 +18,8 @@ import 'package:monkeyssh/domain/services/host_key_verification.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
+import 'helpers/live_ssh_terminal_helpers.dart';
+
 const _testHost = String.fromEnvironment('TEST_SSH_HOST');
 const _testPort = int.fromEnvironment('TEST_SSH_PORT');
 const _testUsername = String.fromEnvironment('TEST_SSH_USERNAME');
@@ -74,7 +76,12 @@ void main() {
         ),
       );
 
-      final client = await _connectVerifierClient();
+      final client = await connectSshClient(
+        host: _testHost,
+        port: _testPort,
+        username: _testUsername,
+        privateKeyBase64: _testPrivateKeyBase64,
+      );
       addTearDown(client.close);
 
       final container = ProviderContainer(
@@ -95,7 +102,7 @@ void main() {
         ),
       );
 
-      await _pumpUntilConnected(tester);
+      await pumpUntilConnected(tester, description: 'the SSH connection');
 
       const localText = 'local-device-copy';
       await Clipboard.setData(const ClipboardData(text: localText));
@@ -117,50 +124,13 @@ void main() {
   );
 }
 
-Future<void> _pumpUntilConnected(WidgetTester tester) async {
-  for (var i = 0; i < 60; i += 1) {
-    await tester.pump(const Duration(milliseconds: 250));
-    if (find.text('Connecting...').evaluate().isEmpty) {
-      break;
-    }
-  }
-  expect(find.textContaining('Failed to start shell'), findsNothing);
-  expect(find.textContaining('Connection failed'), findsNothing);
-}
-
-Future<SSHClient> _connectVerifierClient() async {
-  final socket = await SSHSocket.connect(_testHost, _testPort);
-  final privateKey = utf8.decode(base64Decode(_testPrivateKeyBase64));
-  return SSHClient(
-    socket,
-    username: _testUsername,
-    onVerifyHostKey: (_, _) => true,
-    identities: SSHKeyPair.fromPem(privateKey),
-  );
-}
-
 Future<void> _writeRemoteClipboard(SSHClient client, String text) async {
   final session = await client.execute("printf %s '$text' | pbcopy");
-  await _drainSession(session);
+  await drainSshSession(session);
 }
 
 Future<String> _readRemoteClipboard(SSHClient client) async {
   final session = await client.execute('pbpaste');
-  final output = await _drainSession(session);
+  final output = await drainSshSession(session);
   return output.trimRight();
-}
-
-Future<String> _drainSession(SSHSession session) async {
-  final stdout = StringBuffer();
-  final stderr = StringBuffer();
-  final stdoutFuture = session.stdout
-      .cast<List<int>>()
-      .transform(utf8.decoder)
-      .forEach(stdout.write);
-  final stderrFuture = session.stderr
-      .cast<List<int>>()
-      .transform(utf8.decoder)
-      .forEach(stderr.write);
-  await Future.wait<void>([stdoutFuture, stderrFuture, session.done]);
-  return stdout.toString().isNotEmpty ? stdout.toString() : stderr.toString();
 }

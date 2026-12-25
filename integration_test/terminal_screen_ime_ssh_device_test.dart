@@ -16,6 +16,8 @@ import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/xterm.dart';
 
+import 'helpers/live_ssh_terminal_helpers.dart';
+
 const _deleteDetectionMarker = '\u200B\u200B';
 const _testHost = String.fromEnvironment('TEST_SSH_HOST');
 const _testPort = int.fromEnvironment('TEST_SSH_PORT');
@@ -88,10 +90,10 @@ void main() {
       ),
     );
 
-    await _pumpUntilConnected(tester);
+    await pumpUntilConnected(tester, description: 'the SSH connection');
     await _focusTerminal(tester);
 
-    final terminal = _terminalFromView(tester);
+    final terminal = terminalFromView(tester);
 
     await _runRemoteEchoCase(
       tester,
@@ -191,24 +193,10 @@ void main() {
   }, skip: !_hasSshImeTestConfig);
 }
 
-Future<void> _pumpUntilConnected(WidgetTester tester) async {
-  for (var i = 0; i < 120; i += 1) {
-    await tester.pump(const Duration(milliseconds: 250));
-    if (find.text('Connecting...').evaluate().isEmpty) {
-      break;
-    }
-  }
-  expect(find.textContaining('Failed to start shell'), findsNothing);
-  expect(find.textContaining('Connection failed'), findsNothing);
-}
-
 Future<void> _focusTerminal(WidgetTester tester) async {
   await tester.tap(find.byType(MonkeyTerminalView));
   await tester.pump();
 }
-
-Terminal _terminalFromView(WidgetTester tester) =>
-    tester.widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView)).terminal;
 
 Future<void> _updateTerminalEditingValue(
   WidgetTester tester,
@@ -238,57 +226,19 @@ Future<void> _runRemoteEchoCase(
     'print(line.replace(" ", "_")); print("OK"); '
     'sys.stdout.flush()\'\r',
   );
-  await _waitForTerminalText(
+  await waitForTerminalText(
     tester,
-    terminal,
+    () => terminal,
     readyMarker,
-    description: 'Timed out waiting for remote SSH echo program startup',
+    description: 'remote SSH echo program startup',
   );
 
   await input();
 
-  await _waitForTerminalText(
+  await waitForTerminalText(
     tester,
-    terminal,
+    () => terminal,
     '$resultMarker\n$normalizedExpectedResult',
-    description: 'Timed out waiting for SSH IME result $resultMarker',
+    description: 'SSH IME result $resultMarker',
   );
-}
-
-Future<void> _waitForTerminalText(
-  WidgetTester tester,
-  Terminal terminal,
-  String expected, {
-  required String description,
-  Duration timeout = const Duration(seconds: 20),
-  Duration step = const Duration(milliseconds: 100),
-}) async {
-  final end = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(end)) {
-    await tester.pump(step);
-    if (_terminalBufferText(terminal).contains(expected)) {
-      return;
-    }
-  }
-  fail(
-    '$description\nCurrent terminal text:\n${_terminalBufferText(terminal)}',
-  );
-}
-
-String _terminalBufferText(Terminal terminal) {
-  final logicalLines = <StringBuffer>[];
-
-  for (var index = 0; index < terminal.buffer.lines.length; index += 1) {
-    final line = terminal.buffer.lines[index];
-    final text = line.getText(0, terminal.buffer.viewWidth);
-    if (line.isWrapped && logicalLines.isNotEmpty) {
-      logicalLines.last.write(text);
-      continue;
-    }
-    logicalLines.add(StringBuffer(text));
-  }
-
-  return logicalLines
-      .map((line) => line.toString().replaceFirst(RegExp(r' +$'), ''))
-      .join('\n');
 }
