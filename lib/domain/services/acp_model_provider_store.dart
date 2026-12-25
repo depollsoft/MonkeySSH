@@ -53,17 +53,40 @@ class AcpModelProviderStore {
   /// Malformed rows are skipped. A setting whose header value cannot be
   /// decrypted (for example after a restore onto another device) comes back
   /// with that value empty and [AcpModelProviderOverride.hasUnreadableSecrets].
+  /// With [strict], a corrupt saved route must not be mistaken for no route.
   Future<List<AcpModelProviderOverride>> read(
     int hostId,
-    String agentId,
-  ) async {
+    String agentId, {
+    bool strict = false,
+  }) async {
     final overrides = <AcpModelProviderOverride>[];
     final seen = <String>{};
-    for (final entry in _decodeRaw(
-      await _settings.getString(_key(hostId, agentId)),
-    )) {
+    final raw = await _settings.getString(_key(hostId, agentId));
+    if (raw == null) return const [];
+    final entries = strict
+        ? (jsonDecode(raw) as List).cast<AcpJsonMap>()
+        : _decodeRaw(raw);
+    if (strict && entries.length > kAcpModelProviderMaxOverrides) {
+      throw const AcpModelProviderException('Too many saved providers.');
+    }
+    for (final entry in entries) {
       final override = await _decodeEntry(entry);
-      if (override == null || !seen.add(override.providerId)) continue;
+      if (override == null || !seen.add(override.providerId)) {
+        if (strict) {
+          throw const AcpModelProviderException('Invalid saved provider.');
+        }
+        continue;
+      }
+      if (strict && !override.disabled) {
+        final headers = entry['headers'];
+        if (headers is! List ||
+            headers.length != override.headers.length ||
+            AcpModelProviderValidation.override(override) != null) {
+          throw const AcpModelProviderException(
+            'Invalid saved provider settings.',
+          );
+        }
+      }
       overrides.add(override);
       if (overrides.length >= kAcpModelProviderMaxOverrides) break;
     }
@@ -189,10 +212,10 @@ class AcpModelProviderStore {
 /// Sends the settings saved for [agentId] on [hostId] to a newly started
 /// agent process through [client], before any session starts.
 ///
-/// Does nothing when the agent does not advertise `providers`. A setting
-/// whose header values cannot be decrypted is skipped. Returns how many
-/// settings could not be applied; it never throws. Only counts and error
-/// types are logged, never ids, URLs, or headers.
+/// Returns the number of settings that could not be applied. With
+/// [requireSavedRouting], failure to read settings also counts as a failure,
+/// and an agent without provider support must have no saved overrides.
+/// Ordinary launches keep their best-effort behavior.
 Future<int> applySavedAcpModelProviders({
   required AcpModelProviderStore store,
   required AcpClient client,
@@ -200,22 +223,26 @@ Future<int> applySavedAcpModelProviders({
   required String agentId,
   required DiagnosticsLogger diagnostics,
   bool Function()? cancelled,
+  bool requireSavedRouting = false,
 }) async {
+  final supportsProviders =
+      client.initialization?.agentCapabilities.providers ?? false;
   if (cancelled?.call() == true ||
-      !(client.initialization?.agentCapabilities.providers ?? false)) {
+      (!supportsProviders && !requireSavedRouting)) {
     return 0;
   }
   List<AcpModelProviderOverride> overrides;
   try {
-    overrides = await store.read(hostId, agentId);
+    overrides = await store.read(hostId, agentId, strict: requireSavedRouting);
   } on Object catch (error) {
     diagnostics.warning(
       'acp.providers',
       'saved_read_failed',
       fields: {'errorType': error.runtimeType},
     );
-    return 0;
+    return requireSavedRouting ? 1 : 0;
   }
+  if (!supportsProviders) return overrides.length;
   var failed = 0;
   var applied = 0;
   for (final override in overrides) {

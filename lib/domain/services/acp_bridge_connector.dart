@@ -10,11 +10,13 @@ import 'acp_client_capability_service.dart';
 import 'acp_executable_probe.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_json_rpc_connection.dart';
+import 'acp_ssh_exec_transport.dart';
 import 'host_agent_features_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
 import 'monkeymux_service.dart';
 import 'remote_file_service.dart';
+import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 
 /// Normalizes an already-absolute working directory path into the canonical
@@ -365,11 +367,24 @@ abstract interface class AcpTerminalWindowPromoteConnector {
   });
 }
 
+/// Opens an independent ACP process without creating a MonkeyMux window.
+abstract interface class AcpSideChatConnector {
+  /// Runs the approved adapter in a short-lived SSH exec channel.
+  Future<AcpClient> openSideChatClient({
+    required int hostId,
+    required String providerId,
+    required List<String> launchArgv,
+    required String cwd,
+    required bool Function() cancelled,
+  });
+}
+
 /// Production [AcpBridgeConnector] backed by [MonkeyMuxAcpBridgeService] and
 /// the typed ACP JSON-RPC client.
 final class MonkeyMuxAcpBridgeConnector
     implements
         AcpBridgeConnector,
+        AcpSideChatConnector,
         AcpInPlaceBridgeReplacementConnector,
         AcpTerminalWindowPromoteConnector,
         AcpUnattachedBridgeStopConnector {
@@ -429,6 +444,72 @@ final class MonkeyMuxAcpBridgeConnector
         return OrchestratorMcpHandshakeLease.unverified();
       }
     };
+  }
+
+  @override
+  Future<AcpClient> openSideChatClient({
+    required int hostId,
+    required String providerId,
+    required List<String> launchArgv,
+    required String cwd,
+    required bool Function() cancelled,
+  }) async {
+    final session = await _sessionResolver(hostId);
+    final windows = session.remoteIsWindows;
+    final builtin = acpBuiltinProviderForId(providerId);
+    if (windows &&
+        builtin == null &&
+        acpWindowsCustomLaunchProblem(
+              label: providerId,
+              argv: launchArgv,
+              providerId: providerId,
+            ) !=
+            null) {
+      throw const AcpProtocolException('Unsupported Windows launch');
+    }
+    // Reuse the parent's approved adapter without queuing a discovery probe
+    // behind its own attachments. Keep mandatory compatibility checks.
+    final argv =
+        builtin != null &&
+            (builtin.supportCheck?.failClosed ?? false) &&
+            !hasVerifiedBuiltinAcpSupport(session, builtin, launchArgv.first)
+        ? await resolveBuiltinAcpRestartLaunchArgv(
+            session,
+            builtin,
+            launchArgv,
+            monkeyMux: _monkeyMux,
+            invalidateCache: false,
+          )
+        : launchArgv;
+    final command = buildMonkeyMuxAcpProviderCommand(
+      argv,
+      isWindows: windows,
+      providerId: providerId,
+      workingDirectory: cwd,
+    );
+    final exec = await openSideChatSshChannel(
+      session.connectionId,
+      () => openSshExec(
+        session.executeWhileAuthorized(
+          windows
+              ? command
+              : buildMonkeyMuxAcpPosixShellCommand(
+                  command,
+                  scriptName: 'monkeyssh-side-chat',
+                ),
+          cancelled,
+        ),
+        defaultRequestTimeout,
+      ),
+    );
+    var requestId = 0;
+    return AcpClient(
+      AcpJsonRpcConnection(
+        transport: AcpSshExecTransport(exec, destroyOnClose: true),
+        requestIdFactory: () => ++requestId,
+        defaultRequestTimeout: defaultRequestTimeout,
+      ),
+    );
   }
 
   @override

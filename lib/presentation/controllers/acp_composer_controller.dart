@@ -247,6 +247,7 @@ class AcpComposerController extends ChangeNotifier {
     AcpAttachmentUploader? Function()? uploaderBuilder,
     AcpSessionState? initialSession,
     AcpShellCommandHandler? onShellCommand,
+    this.onSideChat,
   }) : _manager = manager,
        _sessionKey = sessionKey,
        _preparationService = preparationService,
@@ -270,6 +271,28 @@ class AcpComposerController extends ChangeNotifier {
   List<AcpAvailableCommand> _clientCommands = const <AcpAvailableCommand>[];
   void Function(AcpAvailableCommand command)? _onClientCommand;
   AcpShellCommandHandler? _onShellCommand;
+
+  /// Opens a separate conversation. False leaves the draft for another try.
+  final Future<bool> Function(String question)? onSideChat;
+  bool _openingSideChat = false;
+
+  static const _sideCommands = [
+    AcpAvailableCommand(
+      name: 'ask',
+      description: 'Ask a question in a side chat',
+    ),
+    AcpAvailableCommand(name: 'btw', description: 'Ask in a side chat'),
+    AcpAvailableCommand(name: 'wtf', description: 'Ask in a side chat'),
+    AcpAvailableCommand(name: 'side', description: 'Ask in a side chat'),
+  ];
+
+  /// A leading side command must never enter the main prompt or steer queue.
+  bool get isSideChat {
+    if (onSideChat == null) return false;
+    final name = _leadingCommandName?.toLowerCase();
+    return name != null && _sideCommands.any((command) => command.name == name);
+  }
+
   var _sendingPaused = false;
   var _text = '';
   var _caret = 0;
@@ -468,6 +491,7 @@ class AcpComposerController extends ChangeNotifier {
       canSend &&
       !isEditingQueuedPrompt &&
       !isShellCommandMode &&
+      !isSideChat &&
       _clientCommandForDraft() == null &&
       (_session?.canSteerQueuedPrompt ?? false);
 
@@ -758,7 +782,7 @@ class AcpComposerController extends ChangeNotifier {
         _session?.remoteWriter != null) {
       return 'Finish editing or sending first.';
     }
-    if (isShellCommandMode || _clientCommandForDraft() != null) {
+    if (isShellCommandMode || isSideChat || _clientCommandForDraft() != null) {
       return 'Finish the current command first.';
     }
     if (file != null) {
@@ -997,12 +1021,16 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// The client command the draft's leading `/token` names, if any.
-  AcpAvailableCommand? _clientCommandForDraft() {
+  String? get _leadingCommandName {
     final text = _text.trimLeft();
     if (!text.startsWith('/')) return null;
     final end = text.indexOf(RegExp(r'\s'));
-    final name = text.substring(1, end < 0 ? text.length : end);
+    return text.substring(1, end < 0 ? text.length : end);
+  }
+
+  AcpAvailableCommand? _clientCommandForDraft() {
+    final name = _leadingCommandName;
+    if (name == null) return null;
     return _clientCommands.where((command) => command.name == name).firstOrNull;
   }
 
@@ -1267,6 +1295,37 @@ class AcpComposerController extends ChangeNotifier {
     }
     final editingMessageId = _editingQueuedMessageId;
     final preservedBlocks = _editingPreservedBlocks;
+    if (isSideChat) {
+      if (_openingSideChat) return false;
+      if (editingMessageId != null ||
+          _attachments.isNotEmpty ||
+          !isSessionReady) {
+        _setError(
+          const AcpComposerError(
+            AcpComposerErrorKind.send,
+            'Ask a side question in a connected chat with a new text-only draft.',
+          ),
+        );
+        return false;
+      }
+      final draft = _text;
+      final question = draft
+          .trimLeft()
+          .substring(1 + _leadingCommandName!.length)
+          .trim();
+      final key = _sessionKey;
+      _openingSideChat = true;
+      try {
+        final used = await onSideChat!(question);
+        if (used && !_disposed && key == _sessionKey && _text == draft) {
+          _error = null;
+          setText('');
+        }
+        return used;
+      } finally {
+        _openingSideChat = false;
+      }
+    }
     // Both kinds of shell run leave staged attachments for the next prompt.
     if (editingMessageId == null) {
       if (isShellCommandMode) {
@@ -2095,9 +2154,22 @@ class AcpComposerController extends ChangeNotifier {
     final clientCommands = isEditingQueuedPrompt || !isLeadingCommand
         ? const <AcpAvailableCommand>[]
         : _clientCommands;
-    final clientNames = {for (final command in clientCommands) command.name};
+    final sideCommands =
+        onSideChat != null && isLeadingCommand && !isEditingQueuedPrompt
+        ? _sideCommands
+        : const <AcpAvailableCommand>[];
+    final clientNames = {
+      for (final command in clientCommands) command.name,
+      for (final command in sideCommands) command.name,
+    };
     _slashCommands = matchSlashCommands(query.query, [
       ...clientCommands,
+      // Keep one entry for / and offer the aliases as the user types them.
+      for (final command in sideCommands)
+        if (command == _sideCommands.first ||
+            (query.query.isNotEmpty &&
+                command.name.startsWith(query.query.toLowerCase())))
+          command,
       for (final command
           in _session?.availableCommands ?? const <AcpAvailableCommand>[])
         if (!clientNames.contains(command.name)) command,

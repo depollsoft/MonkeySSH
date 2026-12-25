@@ -17,8 +17,10 @@ import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 
 MonkeyMuxAcpBridgeService _unusedBridgeService() => MonkeyMuxAcpBridgeService(
@@ -33,6 +35,128 @@ MonkeyMuxAcpBridgeService _unusedBridgeService() => MonkeyMuxAcpBridgeService(
 /// Registers tests from acp_bridge_connector_test.dart.
 void registerDomainServicesAcpBridgeConnectorTests() {
   group('acp_bridge_connector', () {
+    test(
+      'side chat quotes the approved launch and releases its SSH channel',
+      () async {
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        final session = SshSession(
+          connectionId: 42,
+          hostId: 42,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.test',
+            port: 22,
+            username: 'dev',
+          ),
+        );
+        final commands = <String>[];
+        final channel = MockSessionWithChannel();
+        final done = Completer<void>();
+        final stdout = StreamController<Uint8List>();
+        when(() => channel.stdout).thenAnswer((_) => stdout.stream);
+        when(() => channel.stderr).thenAnswer((_) => const Stream.empty());
+        when(() => channel.done).thenAnswer((_) => done.future);
+        when(channel.close).thenAnswer((_) => done.complete());
+        when(
+          () => client.execute(
+            any(),
+            pty: any(named: 'pty'),
+            cancelled: any(named: 'cancelled'),
+          ),
+        ).thenAnswer((call) async {
+          commands.add(call.positionalArguments.single as String);
+          return channel;
+        });
+        final connector = MonkeyMuxAcpBridgeConnector(
+          bridgeService: _unusedBridgeService(),
+          sessionResolver: (_) async => session,
+        );
+        final main = MockSessionWithChannel();
+        final mainDone = Completer<void>();
+        when(() => main.done).thenAnswer((_) => mainDone.future);
+        await openNativeChatSshChannel(42, () async => main);
+        addTearDown(mainDone.complete);
+        final side = await connector.openSideChatClient(
+          hostId: 42,
+          providerId: 'custom:agent',
+          launchArgv: const ['agent', 'acp', 'two words'],
+          cwd: '/my project',
+          cancelled: () => false,
+        );
+        final command = decodeMonkeyMuxLoginShellSafeCommand(commands.single)
+            .last;
+        expect(command, contains("cd -- '/my project'"));
+        expect(command, endsWith("exec 'agent' 'acp' 'two words'"));
+        final probe = session.runQueuedExec(() async => 'ready');
+        await pumpEventQueue();
+        expect(pendingQueuedSshExecCountForTesting(42), 0);
+        expect(await probe, 'ready');
+        await side.close();
+        await stdout.close();
+        verify(channel.close).called(1);
+        verify(channel.channel.destroy).called(1);
+      },
+    );
+
+    test('a verified side adapter needs no discovery slot after its path cache expires', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      final session = SshSession(
+        connectionId: 49,
+        hostId: 49,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'example.test',
+          port: 22,
+          username: 'dev',
+        ),
+      );
+      for (var i = 0; i < 2; i++) {
+        final attachment = MockSessionWithChannel();
+        final end = Completer<void>();
+        when(() => attachment.done).thenAnswer((_) => end.future);
+        await openNativeChatSshChannel(49, () async => attachment);
+        addTearDown(end.complete);
+      }
+      // Only the support verification is cached. Discovery would need a
+      // command slot that neither open attachment can yield.
+      markBuiltinAcpSupportVerified(
+        session,
+        acpAntigravityProvider,
+        '/bin/agy',
+      );
+      final channel = MockSessionWithChannel();
+      final done = Completer<void>();
+      final stdout = StreamController<Uint8List>();
+      when(() => channel.stdout).thenAnswer((_) => stdout.stream);
+      when(() => channel.stderr).thenAnswer((_) => const Stream.empty());
+      when(() => channel.done).thenAnswer((_) => done.future);
+      when(channel.close).thenAnswer((_) => done.complete());
+      when(
+        () => client.execute(
+          any(),
+          pty: any(named: 'pty'),
+          cancelled: any(named: 'cancelled'),
+        ),
+      ).thenAnswer((_) async => channel);
+      final connector = MonkeyMuxAcpBridgeConnector(
+        bridgeService: _unusedBridgeService(),
+        sessionResolver: (_) async => session,
+      );
+      final side = await connector.openSideChatClient(
+        hostId: 49,
+        providerId: acpAntigravityProvider.id,
+        launchArgv: const ['/bin/agy', 'acp'],
+        cwd: '/repo',
+        cancelled: () => false,
+      );
+      expect(pendingQueuedSshExecCountForTesting(49), 0);
+      await side.close();
+      await stdout.close();
+      verify(channel.channel.destroy).called(1);
+    });
+
     test(
       'restoring Antigravity rejects an alias without built-in ACP',
       () async {
