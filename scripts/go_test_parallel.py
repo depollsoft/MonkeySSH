@@ -78,8 +78,9 @@ def failure_output(output: str) -> str:
 
 def run_shard(binary: Path, pattern: str, workers: int, timeout: str) -> tuple[int, str]:
     proc = subprocess.run(
-        [str(binary), '-test.v', f'-test.parallel={workers}', f'-test.timeout={timeout}',
-         '-test.run', pattern],
+        # Like `go test`, fail when a test ends the process with os.Exit(0).
+        [str(binary), '-test.paniconexit0', '-test.v', f'-test.parallel={workers}',
+         f'-test.timeout={timeout}', '-test.run', pattern],
         cwd=PACKAGE_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding='utf-8', errors='replace',
     )

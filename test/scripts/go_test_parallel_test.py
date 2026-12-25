@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -49,6 +50,11 @@ class GoTestParallelTest(unittest.TestCase):
         self.assertIn('about to stop', kept)
         self.assertIn('goroutine 1 [running]', kept)
         self.assertEqual(kept.count('panic: '), 1)
+
+    def test_a_test_that_exits_the_process_fails_as_under_go_test(self):
+        with mock.patch.object(runner.subprocess, 'run') as run:
+            runner.run_shard(Path('monkeymux.test'), '^(TestA|TestB)$/child', 1, '8m')
+        self.assertIn('-test.paniconexit0', run.call_args.args[0])
 
 
 if __name__ == '__main__':
