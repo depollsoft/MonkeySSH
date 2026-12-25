@@ -59,7 +59,6 @@ class OnMainTest(unittest.TestCase):
     def test_refuses_paths_that_lead_out_of_the_copy(self):
         file = self.repo / 'file.txt'
         for args in (
-            ['--dir', str(self.repo / 'scripts'), 'git', 'status'],
             ['--dir', '..', 'git', 'status'],
             ['git', 'log', str(file)],
             ['git', 'log', file.as_posix()],
@@ -70,6 +69,11 @@ class OnMainTest(unittest.TestCase):
             self.assertNotIn('Checking out', done.stderr)
         beside = f'{self.repo}.worktrees/other'
         self.assertEqual(self.on_main(sys.executable, '-c', 'import sys; print(sys.argv[1])', beside).stdout.strip(), beside)
+
+    def test_an_absolute_folder_means_the_same_folder_of_the_copy(self):
+        show = [sys.executable, '-c', 'print(open("../file.txt").read())']
+        for folder in (self.repo / 'scripts', f'{self.repo}/../{self.repo.name}/scripts'):
+            self.assertEqual(self.on_main('--dir', str(folder), *show).stdout.strip(), 'from main')
 
     @unittest.skipUnless(os.name == 'nt', 'only a batch file drops characters')
     def test_refuses_a_pattern_that_lost_its_caret(self):

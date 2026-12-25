@@ -8,8 +8,8 @@ It answers "does this fail on main too?" and "how was it before my change?"
 without touching your edits, this worktree's index or the stash list, which all
 worktrees of a clone share. The copy is a temporary worktree of the commit this
 branch started from (`--ref` picks another) and is removed afterwards. Give
-paths relative to the repository: an absolute one would lead back to this
-checkout, so it is refused.
+the command paths relative to the repository: an absolute one would lead back
+to this checkout, so it is refused.
 
 With pyenv on Windows, `python3` is a batch file that drops every `^` from its
 arguments. Write `-run NONE` for no tests, not `-run '^$'`, which would arrive
@@ -74,18 +74,19 @@ def main() -> int:
         parser.error('name the command to run')
     if os.name == 'nt' and '$' in args.command:
         parser.error("an argument arrived as `$`. The python3 of pyenv drops `^`, so write `-run NONE` instead of `-run '^$'`")
-    root = Path(git('rev-parse', '--show-toplevel'))
-    for word in (args.dir, *args.command):
+    root = Path(git('rev-parse', '--show-toplevel')).resolve()
+    folder = (root / args.dir).resolve()
+    if not folder.is_relative_to(root):
+        parser.error(f'--dir {args.dir} is outside the repository')
+    for word in args.command:
         if names_checkout(word, root):
             parser.error(f'{word} is in this checkout, not in the copy of main. Give the path relative to the repository')
-    if not (root / args.dir).resolve().is_relative_to(root.resolve()):
-        parser.error(f'--dir {args.dir} is outside the repository')
     with clean_copy(args.ref) as tree:
         if any('flutter' in word for word in args.command):
             prepare_checkout(tree)
         print(f'Running {shlex.join(args.command)}', file=sys.stderr, flush=True)
         program = shutil.which(args.command[0]) or args.command[0]
-        return subprocess.run([program, *args.command[1:]], cwd=tree / args.dir, env={**os.environ}).returncode
+        return subprocess.run([program, *args.command[1:]], cwd=tree / folder.relative_to(root), env={**os.environ}).returncode
 
 
 if __name__ == '__main__':
