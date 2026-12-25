@@ -8,10 +8,11 @@ makes agents work better, and not only read better.
 python3 evals/agent/run.py                    # all cases, 5 runs each, 4 at a time
 python3 evals/agent/run.py --split tune -n 3  # only the cases you may tune against
 python3 evals/agent/run.py --root ../other    # test another checkout's instructions
+python3 evals/agent/run.py --agent codex      # replay against Codex instead
 ```
 
-The runs use Claude Code (`claude -p`) with your own login, so they count against
-your subscription. It needs macOS and zsh, where these failures happen.
+The runs use Claude Code (`claude -p`) or Codex (`codex exec`) with your own login, so
+they count against your subscription. It needs macOS and zsh, where these failures happen.
 
 ## How a case works
 
@@ -21,6 +22,11 @@ under test from `--root` (`AGENTS.md`, `docs/agents`, the `SKILL.md` files and
 fake `flutter` that answers like the real one and logs each call. Bash runs in
 Claude Code's sandbox: no network, and writes only inside the scratch directory. The
 sandbox does not cover the file tools, so permission rules limit those to the checkout.
+
+Codex runs in its own `workspace-write` sandbox with the same limits, without your
+`config.toml`, and its events are translated so that the same checks score both. Its
+sandbox keeps `.git` read-only, so it cannot commit, and it still sees skills in
+`~/.agents/skills`.
 
 | File in `cases/<name>/` | What it is |
 |---|---|

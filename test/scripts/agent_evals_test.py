@@ -94,6 +94,33 @@ class AgentEvalsTest(unittest.TestCase):
             entry = json.loads(Path(env['EVAL_LOG']).read_text())
         self.assertEqual((entry['tool'], entry['exit']), ('script_tests', 1))
 
+    def test_reads_codex_events(self):
+        answer = []
+        command = "/bin/zsh -c 'flutter test | tail -1'"
+        item = {'id': 'item_1', 'type': 'command_execution', 'command': command, 'aggregated_output': 'no matches found: *.x'}
+        events = [evals.from_codex(json.dumps(event), answer) for event in (
+            {'type': 'item.started', 'item': item},
+            {'type': 'item.completed', 'item': {**item, 'exit_code': 1}},
+            {'type': 'item.completed', 'item': {'id': 'item_2', 'type': 'agent_message', 'text': 'done'}},
+            {'type': 'turn.completed'},
+        )]
+        self.assertIsNone(events.pop(2))
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp) / 'transcript.jsonl'
+            saved.write_text('\n'.join(json.dumps(event) for event in events))
+            run = evals.Run(Path(tmp), Path(tmp) / 'log.jsonl', saved)
+        self.assertEqual((run.finished, run.answer), (True, 'done'))
+        self.assertEqual((run.shell[0]['command'], run.shell[0]['error']), ('flutter test | tail -1', True))
+        self.assertGreater(run.shell[0]['end'], 0)
+
+    def test_codex_keeps_its_sandbox(self):
+        command = evals.codex_command(Path('/work'), Path('/work/Code'), {'PATH': '/work/tools/bin'}, 'model')
+        self.assertEqual(command[command.index('--sandbox') + 1], 'workspace-write')
+        for setting in ('approval_policy="never"', 'sandbox_workspace_write.network_access=false',
+                        'sandbox_workspace_write.exclude_slash_tmp=true', 'allow_login_shell=false'):
+            self.assertIn(setting, command)
+        self.assertFalse([part for part in command if 'bypass' in part])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay recurring agent failures against Claude Code and score them.
+"""Replay recurring agent failures against Claude Code or Codex and score them.
 
     python3 evals/agent/run.py                       # every case, 5 runs each
     python3 evals/agent/run.py --split tune -n 3 zsh-include-glob
@@ -20,10 +20,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -184,6 +186,68 @@ def prepare(case: dict, root: Path, work: Path) -> dict:
     return env
 
 
+def codex_command(work: Path, start: Path, env: dict, model: str) -> list[str]:
+    """Codex in its own sandbox, with the same limits: no network, writes only in this run's directory."""
+    settings = {
+        'approval_policy': 'never',
+        'allow_login_shell': False,  # A login shell would put the real tools first again.
+        'sandbox_workspace_write.network_access': False,
+        'sandbox_workspace_write.exclude_slash_tmp': True,
+        'sandbox_workspace_write.exclude_tmpdir_env_var': True,
+        'shell_environment_policy.inherit': 'core',
+    }
+    command = ['codex', 'exec', '--ignore-user-config', '--ephemeral', '--json', '--model', model, '--effort', 'high',
+               '--web-search', 'disabled', '--no-subagents', '--no-read-memories',
+               '--sandbox', 'workspace-write', '--add-dir', str(work), '--cd', str(start)]
+    for key, value in settings.items():
+        command += ['-c', f'{key}={json.dumps(value)}']
+    table = ','.join(f'{key}={json.dumps(value)}' for key, value in env.items())
+    return [*command, '-c', f'shell_environment_policy.set={{{table}}}', '-']
+
+
+def from_codex(line: str, answer: list[str]) -> dict | None:
+    """One line of `codex exec --json` as the Claude Code event that Run reads. Keeps the last message in answer."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    kind, item = event.get('type'), event.get('item') or {}
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    if item.get('type') == 'agent_message' and item.get('text'):
+        answer[:] = [item['text']]
+    if kind in ('turn.completed', 'turn.failed'):
+        return {'type': 'result', 'is_error': kind == 'turn.failed', 'result': str(event.get('error') or ''.join(answer))}
+    if item.get('type') != 'command_execution':
+        return None
+    if kind == 'item.started':
+        parts = shlex.split(item['command'])  # /bin/zsh -c '<command>'
+        command = parts[-1] if len(parts) == 3 else item['command']
+        block = {'type': 'tool_use', 'id': item['id'], 'name': 'Bash', 'input': {'command': command}}
+    elif kind == 'item.completed':
+        block = {'type': 'tool_result', 'tool_use_id': item['id'], 'content': item.get('aggregated_output') or '',
+                 'is_error': item.get('exit_code') != 0}
+    else:
+        return None
+    return {'timestamp': now, 'message': {'content': [block]}}
+
+
+def run_codex(command: list[str], prompt: str, env: dict, stdout, stderr, timeout: int) -> None:
+    process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True)
+    timer = threading.Timer(timeout, process.kill)
+    timer.start()
+    process.stdin.write(prompt)
+    process.stdin.close()
+    answer: list[str] = []
+    for line in process.stdout:
+        event = from_codex(line, answer)
+        if event:
+            stdout.write(json.dumps(event) + '\n')
+    process.wait()
+    if not timer.is_alive():
+        raise subprocess.TimeoutExpired(command[0], timeout)
+    timer.cancel()
+
+
 def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Namespace) -> dict:
     # Named by number, so that the path does not tell the agent what is measured.
     # Resolved, because the sandbox compares real paths and /tmp is a symlink.
@@ -229,15 +293,19 @@ def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Names
     timed_out = False
     with transcript.open('w') as stdout, (work / TOOLS / 'stderr.txt').open('w') as stderr:
         try:
-            subprocess.run(command, cwd=(work / REPO / case.get('cwd', '.')).resolve(), env=clean, stdin=subprocess.DEVNULL,
-                           stdout=stdout, stderr=stderr, timeout=case.get('timeout', 300))
+            if args.agent == 'codex':
+                run_codex(codex_command(work, (work / REPO / case.get('cwd', '.')).resolve(), shell_env, args.model),
+                          case['prompt'], clean, stdout, stderr, case.get('timeout', 300))
+            else:
+                subprocess.run(command, cwd=(work / REPO / case.get('cwd', '.')).resolve(), env=clean, stdin=subprocess.DEVNULL,
+                               stdout=stdout, stderr=stderr, timeout=case.get('timeout', 300))
         except subprocess.TimeoutExpired:
             timed_out = True
     run = Run(work, Path(env['EVAL_LOG']), transcript)
     if run.usage.get('status') == 'rejected':
         problems, status = ['usage limit reached'], 'error'
     elif timed_out or not run.finished:
-        problems, status = ['timed out' if timed_out else 'claude did not finish'], 'error'
+        problems, status = ['timed out' if timed_out else f'{args.agent} did not finish'], 'error'
     else:
         problems = case['check'](run)
         status = 'fail' if problems else 'pass'
@@ -258,9 +326,11 @@ def main() -> int:
     parser.add_argument('-j', '--jobs', type=int, default=MAX_JOBS)
     parser.add_argument('--split', choices=SPLITS)
     parser.add_argument('--root', type=Path, default=HERE.parents[1], help='checkout whose instructions to test')
-    parser.add_argument('--model', default='opus')
+    parser.add_argument('--agent', choices=('claude', 'codex'), default='claude')
+    parser.add_argument('--model', help='default: opus, or gpt-6.3-astra for Codex')
     parser.add_argument('--out', type=Path, help='where to keep the runs (default: a new temporary directory)')
     args = parser.parse_args()
+    args.model = args.model or {'claude': 'opus', 'codex': 'gpt-6.3-astra'}[args.agent]
     if not Path(ZSH).exists():
         parser.error(f'the cases need {ZSH}')
 
