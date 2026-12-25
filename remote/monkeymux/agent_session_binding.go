@@ -18,6 +18,10 @@ const (
 // agentSessionStoreClock times store reads; tests replace it.
 var agentSessionStoreClock = time.Now
 
+// processCommandLineForBinding is nil on Windows, which has no foreground
+// process group either. Every refresh scans there; that starts no process.
+var processCommandLineForBinding = processCommandLine
+
 // All binding state is owned by muxServer.mu. Store reads and process probes
 // happen outside that lock; their results are checked against the live watch.
 type agentSessionWatch struct {
@@ -31,12 +35,27 @@ type agentSessionWatch struct {
 	firstSeen             map[string]time.Time
 	processPIDs, toolPIDs map[int]bool
 	done, exited          bool
-	// The agent that the last scan found running this window's known session,
-	// and the pane's foreground process group at that scan. While both hold,
-	// a refresh need not scan again. This is not pid, which a window bound by
-	// a hook leaves at 0 and which decides when a scan retires the watch.
-	settledPID, settledForeground int
-	settledStarted                time.Time
+	// The agent that the last scan found running this window's known session.
+	// Its pid is not watch.pid, which a window bound by a hook leaves at 0 and
+	// which decides when a scan retires the watch.
+	settled settledAgent
+}
+
+// settledAgent identifies the agent of a known session, so that a refresh can
+// tell without a scan that the pane still runs it.
+type settledAgent struct {
+	pid     int
+	started time.Time
+	// An agent can exec another program in place.
+	command []string
+	// The pane's foreground process group: an agent can keep running,
+	// suspended, while another one starts in its pane.
+	foreground int
+}
+
+func (a settledAgent) running() bool {
+	return processStartedAtForMetadata(a.pid).Equal(a.started) &&
+		slices.Equal(processCommandLineForBinding(a.pid), a.command)
 }
 
 func (w *agentSessionWatch) pollInterval() time.Duration {
@@ -581,8 +600,8 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		// once so later refreshes can follow the registry without scanning.
 	}
 	if exact && !followChanges && watch != nil && !watch.exited && watch.tool == tool &&
-		watch.settledPID > 0 && watch.settledForeground == foreground {
-		pid, started := watch.settledPID, watch.settledStarted
+		watch.settled.pid > 0 && watch.settled.foreground == foreground {
+		settled := watch.settled
 		// A scan also releases the sessions of agents that ended in other
 		// windows, so all of those must still be running too.
 		var others []int
@@ -592,7 +611,7 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 			}
 		}
 		s.mu.Unlock()
-		if processStartedAtForMetadata(pid).Equal(started) && !slices.ContainsFunc(others, func(other int) bool {
+		if settled.running() && !slices.ContainsFunc(others, func(other int) bool {
 			return processStartedAtForMetadata(other).IsZero()
 		}) {
 			return
@@ -602,7 +621,7 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 			s.mu.Unlock()
 			return
 		}
-		watch.settledPID = 0
+		watch.settled = settledAgent{}
 	}
 	panePIDs := map[int]struct{}{}
 	for _, window := range s.windows {
@@ -639,16 +658,21 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 	needsBaseline := watch == nil || watch.tool != tool || (watch.pid != 0 && watch.pid != process.pid) || watch.exited
 	if !needsBaseline && w.agentSessionIdentityExact && !followChanges {
 		s.mu.Unlock()
-		started := processStartedAtForMetadata(process.pid)
+		settled := settledAgent{
+			pid:        process.pid,
+			started:    processStartedAtForMetadata(process.pid),
+			command:    processCommandLineForBinding(process.pid),
+			foreground: foreground,
+		}
 		// A process that started after this refresh did may have taken the pid
 		// of the scanned one.
-		if started.IsZero() || started.After(now) {
+		if settled.started.IsZero() || settled.started.After(now) || len(settled.command) == 0 {
 			return
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.windowByIDLocked(windowID) == w && w.agentSessionWatch == watch {
-			watch.settledPID, watch.settledStarted, watch.settledForeground = process.pid, started, foreground
+			watch.settled = settled
 		}
 		return
 	}

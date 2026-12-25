@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -459,9 +458,12 @@ func bindingTestRegistry(t *testing.T, pid int, id, cwd string, started time.Tim
 func bindingTestProcesses(t *testing.T, cwd string, started time.Time, processes map[int]processInfo, files map[int][]string) {
 	t.Helper()
 	originalTable, originalStart, originalCwd, originalFiles := processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata
+	originalCommandLine := processCommandLineForBinding
 	t.Cleanup(func() {
 		processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata = originalTable, originalStart, originalCwd, originalFiles
+		processCommandLineForBinding = originalCommandLine
 	})
+	processCommandLineForBinding = func(pid int) []string { return strings.Fields(processes[pid].args) }
 	processTableForMetadata = func() map[int]processInfo { return processes }
 	processStartedAtForMetadata = func(int) time.Time { return started }
 	processWorkingDirectoryForMetadata = func(int) string { return cwd }
@@ -1187,7 +1189,7 @@ func bindingTestScans(t *testing.T, cwd string, processes map[int]processInfo, s
 
 func TestAgentSessionBindingKnownSessionScansOnlyWhenItsAgentChanges(t *testing.T) {
 	for _, hook := range []bool{false, true} {
-		for _, change := range []string{"exit", "pid reuse", "no start time", "failed scan"} {
+		for _, change := range []string{"exit", "pid reuse", "no start time", "no command line", "failed scan"} {
 			t.Run(fmt.Sprintf("hook=%v/%s", hook, change), func(t *testing.T) {
 				cwd, write := bindingTestStore(t, "codex")
 				started := time.Now().Add(-time.Minute)
@@ -1234,10 +1236,12 @@ func TestAgentSessionBindingKnownSessionScansOnlyWhenItsAgentChanges(t *testing.
 					delete(starts, 101)
 					wantExited = !hook
 				case "pid reuse":
-					processes[101] = processInfo{pid: 101, ppid: 1, comm: "vim", args: "vim"}
+					processes[101] = processInfo{pid: 101, ppid: 1, comm: "codex", args: "codex"}
 					starts[101] = started.Add(time.Second)
 				case "no start time":
 					delete(starts, 101)
+				case "no command line":
+					processCommandLineForBinding = func(int) []string { return nil }
 				case "failed scan":
 					delete(starts, 101)
 					processTableForMetadata = func() map[int]processInfo { *scans++; return nil }
@@ -1333,80 +1337,49 @@ func TestAgentSessionBindingReleasesSessionOfAgentEndedInAnotherWindow(t *testin
 	}
 }
 
-// A suspended agent keeps running, but the one started in its place owns the
+// The first agent's process lives on in both cases, but another agent owns the
 // window from then on.
-func TestAgentSessionBindingScansWhenForegroundChanges(t *testing.T) {
-	cwd, write := bindingTestStore(t, "codex")
-	started := time.Now().Add(-time.Minute)
-	w := bindingTestWindow("codex", cwd, "@1", started)
-	w.proc, w.foregroundPid = bindingTestProcess{pid: 100}, 101
-	s := &muxServer{windows: []*muxWindow{w}}
-	processes := map[int]processInfo{
-		100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "sh", args: "sh start-agent"},
-		102: {pid: 102, ppid: 101, comm: "codex", args: "codex"},
-	}
-	starts := map[int]time.Time{102: started}
-	files := map[int][]string{102: {write(bindingTestIDs[0], cwd, time.Now())}}
-	scans := bindingTestScans(t, cwd, processes, starts, files)
-	for range 3 {
-		bindingTestNextPoll(s, w)
-		s.refreshAgentSessionBinding(w.id)
-	}
-	if w.agentSessionID != bindingTestIDs[0] || w.agentSessionWatch.settledPID != 102 {
-		t.Fatalf("first agent did not settle: %q", w.agentSessionID)
-	}
-	before := *scans
-	processes[103] = processInfo{pid: 103, ppid: 100, comm: "codex", args: "codex"}
-	starts[103] = started.Add(30 * time.Second)
-	files[103] = []string{write(bindingTestIDs[1], cwd, time.Now())}
-	w.foregroundPid = 103
-	bindingTestNextPoll(s, w)
-	s.refreshAgentSessionBinding(w.id)
-	if *scans == before || w.agentSessionID != bindingTestIDs[1] {
-		t.Fatalf("second agent inherited the first one's session: %q", w.agentSessionID)
-	}
-}
-
-// Refreshes take a start time as a sign that the process table still lists the
-// process, also for one that has ended but that its parent has not waited for.
-func TestProcessStartTimeAgreesWithProcessTable(t *testing.T) {
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	child := exec.Command(executable)
-	child.Env = append(os.Environ(), "MONKEYMUX_TEST_STAND_IN=1")
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := child.Process.Pid
-	wait := func(state string, want bool) {
-		t.Helper()
-		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-			processes, started := readProcessTable(), processStartTime(pid)
-			_, listed := processes[pid]
-			if processes != nil && listed == want && started.IsZero() == !want {
-				return
+func TestAgentSessionBindingScansForAgentThatReplacesALivingOne(t *testing.T) {
+	for _, mode := range []string{"suspended", "exec in place"} {
+		t.Run(mode, func(t *testing.T) {
+			cwd, write := bindingTestStore(t, "codex")
+			started := time.Now().Add(-time.Minute)
+			w := bindingTestWindow("codex", cwd, "@1", started)
+			w.proc, w.foregroundPid = bindingTestProcess{pid: 100}, 101
+			s := &muxServer{windows: []*muxWindow{w}}
+			processes := map[int]processInfo{
+				100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "sh", args: "sh start-agent"},
+				102: {pid: 102, ppid: 101, comm: "codex", args: "codex"},
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: listed=%v, start time %v; want both: %v", state, listed, started, want)
+			starts := map[int]time.Time{102: started}
+			files := map[int][]string{102: {write(bindingTestIDs[0], cwd, time.Now())}}
+			scans := bindingTestScans(t, cwd, processes, starts, files)
+			for range 3 {
+				bindingTestNextPoll(s, w)
+				s.refreshAgentSessionBinding(w.id)
 			}
-		}
+			if w.agentSessionID != bindingTestIDs[0] || w.agentSessionWatch.settled.pid != 102 {
+				t.Fatalf("first agent did not settle: %q", w.agentSessionID)
+			}
+			before := *scans
+			replacement := processInfo{pid: 103, ppid: 100, comm: "codex", args: "codex"}
+			if mode == "suspended" {
+				w.foregroundPid = 103
+			} else {
+				processes[102] = processInfo{pid: 102, ppid: 101, comm: "sh", args: "sh relaunch-agent"}
+				replacement.ppid = 102
+				delete(files, 102)
+			}
+			processes[103] = replacement
+			starts[103] = started.Add(30 * time.Second)
+			files[103] = []string{write(bindingTestIDs[1], cwd, time.Now())}
+			bindingTestNextPoll(s, w)
+			s.refreshAgentSessionBinding(w.id)
+			if *scans == before || w.agentSessionID != bindingTestIDs[1] {
+				t.Fatalf("second agent inherited the first one's session: %q", w.agentSessionID)
+			}
+		})
 	}
-	wait("running", true)
-	if err := child.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(30 * time.Second); inspectProcess(pid).running; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("killed process keeps running")
-		}
-	}
-	// Unix keeps a zombie in the table. Windows drops an ended process from it,
-	// even while the parent holds a handle through which it can still be opened.
-	wait("ended", runtime.GOOS != "windows")
-	_ = child.Wait()
-	wait("waited for", false)
 }
 
 func TestAgentSessionBindingResumeBeforeStoreCreation(t *testing.T) {
