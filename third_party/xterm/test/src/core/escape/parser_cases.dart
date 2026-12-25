@@ -279,10 +279,10 @@ void registerEscapeParserTests() {
         verify(parser.handler.designateCharset(3, 'B'.codeUnitAt(0)));
       });
 
-      test('caps the number of CSI parameters without hanging', () {
+      test('caps the number of CSI parameters', () {
         final parser = EscapeParser(MockEscapeHandler());
-        final huge = '\x1b[${List.filled(5000, '1').join(';')}m';
-        expect(() => parser.write(huge), returnsNormally);
+        parser.write('\x1b[${List.filled(5000, '1').join(';')}m');
+        verify(parser.handler.setCursorBold()).called(256);
       });
 
       test('caps the number of colon sub-parameters', () {
