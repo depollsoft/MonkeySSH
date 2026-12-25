@@ -406,7 +406,7 @@ String _attachExecutable(String path, {required bool windows}) {
   if (match == null ||
       version == null ||
       _compareMonkeyMuxSemver(version, (0, 1, 312)) < 0) {
-    return _monkeyMuxQuoteArg(path, windows: windows);
+    return _helperExecutable(path, windows: windows);
   }
   final current = '${match[1]}/current/${match[3]}/monkeymux';
   return '/bin/zsh -fc ${shellEscapePosix(_macAttachScript)} monkeymux '
@@ -2928,7 +2928,7 @@ class MonkeyMuxService
       return false;
     }
     final command =
-        '${_monkeyMuxQuoteArg(installation.executablePath, windows: installation.isWindows)} '
+        '${_helperExecutable(installation.executablePath, windows: installation.isWindows)} '
         'set-orchestrator-mcp ${_orchestratorMode(enabled, unverified, installation.version)}';
     final exitCode = await session.runQueuedExec(() async {
       final channel = await openSshExec(
@@ -3247,7 +3247,7 @@ class MonkeyMuxService
     }
     final windows = installation.isWindows;
     final command =
-        '${_monkeyMuxQuoteArg(installation.executablePath, windows: windows)} '
+        '${_helperExecutable(installation.executablePath, windows: windows)} '
         'recovery-info ${_monkeyMuxQuoteArg(sessionName, windows: windows)}';
     // Only an explicit null means it is safe to start fresh. A banner,
     // malformed output, or a lost channel says nothing about saved windows.
@@ -3280,7 +3280,7 @@ class MonkeyMuxService
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     final command =
-        '${_monkeyMuxQuoteArg(installation.executablePath, windows: installation.isWindows)} '
+        '${_helperExecutable(installation.executablePath, windows: installation.isWindows)} '
         'version';
     try {
       final version = await session.runQueuedExec(
@@ -5874,6 +5874,18 @@ AgentLaunchTool? _agentToolFromMonkeyMuxMetadata(String? value) =>
 String _monkeyMuxQuoteArg(String value, {required bool windows}) =>
     windows ? _windowsQuoteArg(value) : shellEscapePosix(value);
 
+/// The start of a command that runs the helper at [path].
+///
+/// A Windows host's default shell is cmd.exe or PowerShell, and nothing tells
+/// which. PowerShell only runs a quoted path after its `&` operator, while
+/// cmd.exe reads `&` as a separator and rejects it at the start of a command.
+/// Both accept it after `pushd;`, which prints nothing in a new shell and stays
+/// in the same folder.
+String _helperExecutable(String path, {required bool windows}) {
+  final quoted = _monkeyMuxQuoteArg(path, windows: windows);
+  return windows && quoted.startsWith('"') ? 'pushd;& $quoted' : quoted;
+}
+
 /// Whitespace, plus the characters that cmd.exe or PowerShell reads as syntax
 /// unless they are inside double quotes.
 final _windowsShellSpecial = RegExp(r"[ \t&|<>^();,'{}@#]");
@@ -5930,7 +5942,7 @@ String _buildMonkeyMuxControlCommand(
   String sessionName,
 ) {
   final windows = installation.isWindows;
-  return '${_monkeyMuxQuoteArg(installation.executablePath, windows: windows)} '
+  return '${_helperExecutable(installation.executablePath, windows: windows)} '
       'control --json '
       '${_monkeyMuxQuoteArg(sessionName, windows: windows)}';
 }

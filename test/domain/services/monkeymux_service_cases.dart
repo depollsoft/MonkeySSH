@@ -371,7 +371,7 @@ exit 17
         // backslash-escaped so CommandLineToArgvW recovers the exact argument.
         expect(
           command,
-          r'"C:\Program Files\mm\monkeymux.exe" attach --quiet '
+          r'pushd;& "C:\Program Files\mm\monkeymux.exe" attach --quiet '
           '--update-policy never '
           r'--cwd "C:\src\my app\\" --name "Codex agent" '
           r'--command "python -c \"print(1)\"" workspace',
@@ -4517,7 +4517,7 @@ exit 17
         expect(updated, isTrue);
         expect(commands, hasLength(2));
         expect(commands.first, startsWith('powershell '));
-        expect(commands.last, '"$winNewer" set-orchestrator-mcp off');
+        expect(commands.last, 'pushd;& "$winNewer" set-orchestrator-mcp off');
       });
     });
 
@@ -4690,7 +4690,12 @@ exit 17
             );
 
         expect(version, '0.1.90');
-        expect(commands.single, r'"C:\Program Files\mm\monkeymux.exe" version');
+        // PowerShell needs the call operator before a quoted path, and cmd.exe
+        // needs a command before that operator.
+        expect(
+          commands.single,
+          r'pushd;& "C:\Program Files\mm\monkeymux.exe" version',
+        );
       });
 
       test('returns null when the probe produces no output', () async {
