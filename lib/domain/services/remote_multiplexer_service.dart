@@ -15,17 +15,10 @@ import 'tmux_service.dart';
 @immutable
 class MonkeyMuxWindowLayoutException implements Exception {
   /// Creates a layout exception with a concise user-facing [message].
-  const MonkeyMuxWindowLayoutException(
-    this.message, {
-    this.isTransportError = false,
-  });
+  const MonkeyMuxWindowLayoutException(this.message);
 
   /// Concise explanation suitable for transient UI feedback.
   final String message;
-
-  /// Whether the failure came from a timeout or dropped connection rather than
-  /// a definitive server rejection.
-  final bool isTransportError;
 
   @override
   String toString() => 'MonkeyMuxWindowLayoutException: $message';

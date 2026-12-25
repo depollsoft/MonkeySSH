@@ -54,10 +54,6 @@ const _monkeyMuxSessionStdinCloseTimeout = Duration(milliseconds: 250);
 /// connection instead of retrying.
 const _windowListWatchdogTimeout = Duration(seconds: 30);
 
-/// Deadline for opening the shared control channel.
-///
-/// An SSH channel open carries no deadline of its own, so a wedged open would
-/// otherwise leave every later command awaiting the same dead start attempt.
 /// Capability advertised by MonkeyMux servers whose `run_command` handler
 /// accepts `stdin`, `timeoutMs`, and `keepPartialOutput`.
 const monkeyMuxRunCommandOptionsCapability = 'run-command-options-v1';
@@ -85,7 +81,6 @@ const _monkeyMuxMinOrchestratorMcpVersion = (0, 1, 300);
   if (trimmed == null || trimmed.isEmpty) return null;
   if (!_monkeyMuxHelperVersionPattern.hasMatch(trimmed)) return null;
   final parts = trimmed.split('.');
-  if (parts.length < 3) return null;
   final major = int.tryParse(parts[0]);
   final minor = int.tryParse(parts[1]);
   final patch = int.tryParse(parts[2].split(RegExp('[^0-9]')).first);
@@ -132,6 +127,10 @@ const monkeyMuxWindowPromoteDemoteCapability = 'window-promote-demote-v1';
 /// Maximum per-command timeout accepted by MonkeyMux `run_command`.
 const monkeyMuxMaxRunCommandTimeout = Duration(seconds: 120);
 
+/// Deadline for opening the shared control channel.
+///
+/// An SSH channel open carries no deadline of its own, so a wedged open would
+/// otherwise leave every later command awaiting the same dead start attempt.
 const _controlChannelOpenTimeout = Duration(seconds: 20);
 
 var _controlRequestSequence = 0;
@@ -1750,14 +1749,11 @@ class MonkeyMuxService
       while (state.layoutMutationQueue.isNotEmpty) {
         final mutation = state.layoutMutationQueue.removeFirst();
         if (!identical(_states[key]?.runtimeToken, mutation.runtimeToken)) {
-          if (!mutation.completer.isCompleted) {
-            mutation.completer.completeError(
-              const MonkeyMuxWindowLayoutException(
-                'Could not confirm window order. Refreshing…',
-                isTransportError: true,
-              ),
-            );
-          }
+          mutation.completer.completeError(
+            const MonkeyMuxWindowLayoutException(
+              'Could not confirm window order. Refreshing…',
+            ),
+          );
           continue;
         }
         final intent = mutation.intent;
@@ -1788,9 +1784,7 @@ class MonkeyMuxService
             requestId: intent.requestId,
           );
           if (!identical(_states[key]?.runtimeToken, mutation.runtimeToken)) {
-            if (!mutation.completer.isCompleted) {
-              mutation.completer.complete();
-            }
+            mutation.completer.complete();
             continue;
           }
           final settled = state.layoutController.settleIntentSuccess(
@@ -1808,9 +1802,7 @@ class MonkeyMuxService
               orderRevision: state.layoutController.confirmedOrderRevision,
             );
           }
-          if (!mutation.completer.isCompleted) {
-            mutation.completer.complete();
-          }
+          mutation.completer.complete();
         } on _MonkeyMuxControlCommandException catch (error, stackTrace) {
           if (identical(_states[key]?.runtimeToken, mutation.runtimeToken)) {
             final rolledBack = state.layoutController
@@ -1823,30 +1815,23 @@ class MonkeyMuxService
               );
             }
           }
-          if (!mutation.completer.isCompleted) {
-            mutation.completer.completeError(
-              MonkeyMuxWindowLayoutException(
-                formatMonkeyMuxLayoutError(error, isServerError: true),
-              ),
-              stackTrace,
-            );
-          }
+          mutation.completer.completeError(
+            MonkeyMuxWindowLayoutException(
+              formatMonkeyMuxLayoutError(error, isServerError: true),
+            ),
+            stackTrace,
+          );
         } on Object catch (error, stackTrace) {
           final layoutError = MonkeyMuxWindowLayoutException(
             formatMonkeyMuxLayoutError(error, isServerError: false),
-            isTransportError: true,
           );
-          if (!mutation.completer.isCompleted) {
-            mutation.completer.completeError(layoutError, stackTrace);
-          }
+          mutation.completer.completeError(layoutError, stackTrace);
           if (identical(_states[key]?.runtimeToken, mutation.runtimeToken)) {
             // Outcome on the server is unknown: fail any queued edits that
             // depended on this projection and resync from the daemon.
             while (state.layoutMutationQueue.isNotEmpty) {
               final queued = state.layoutMutationQueue.removeFirst();
-              if (!queued.completer.isCompleted) {
-                queued.completer.completeError(layoutError, stackTrace);
-              }
+              queued.completer.completeError(layoutError, stackTrace);
             }
             final reset = state.layoutController.settleUnknownTransportError();
             final displayed = reset.displayed;
@@ -2720,7 +2705,7 @@ class MonkeyMuxService
   /// spawning a second detached helper process.
   ///
   /// When [replaceBridgeId] is provided, verifies that the active workspace
-  /// control channel is attached and advertises `window-restart-v1` before
+  /// control channel is attached and advertises `window-restart` before
   /// requesting in-place replacement. [replacementPolicy] resolves the
   /// current host setting once the control channel is ready.
   ///
@@ -3821,7 +3806,7 @@ class MonkeyMuxService
     if (liveIds != null) {
       state.lastReportedLiveWindowIds = liveIds;
     }
-    if (shouldEmit && !_sessionWindowStates.isClosed) {
+    if (shouldEmit) {
       _sessionWindowStates.add(
         MonkeyMuxSessionWindowState(
           hostId: hostId,
@@ -3848,7 +3833,7 @@ class MonkeyMuxService
     final trimmedBridge = bridgeId?.trim();
     final hasWindow = trimmedWindow != null && trimmedWindow.isNotEmpty;
     final hasBridge = trimmedBridge != null && trimmedBridge.isNotEmpty;
-    if ((!hasWindow && !hasBridge) || _sessionWindowStates.isClosed) return;
+    if (!hasWindow && !hasBridge) return;
     _sessionWindowStates.add(
       MonkeyMuxSessionWindowState(
         hostId: session.hostId,
@@ -3883,8 +3868,7 @@ class _QueuedMonkeyMuxLayoutMutation {
 }
 
 /// Everything the service tracks for one (connection, session) pair, so a
-/// cache clear or server replacement resets a single object instead of a
-/// dozen parallel maps.
+/// cache clear or server replacement resets a single object.
 class _MonkeyMuxSessionState {
   _MonkeyMuxWindowChangeObserver? observer;
 
@@ -3975,14 +3959,11 @@ class _MonkeyMuxSessionState {
   void _failLayoutMutationQueue() {
     while (layoutMutationQueue.isNotEmpty) {
       final queued = layoutMutationQueue.removeFirst();
-      if (!queued.completer.isCompleted) {
-        queued.completer.completeError(
-          const MonkeyMuxWindowLayoutException(
-            'Could not confirm window order. Refreshing…',
-            isTransportError: true,
-          ),
-        );
-      }
+      queued.completer.completeError(
+        const MonkeyMuxWindowLayoutException(
+          'Could not confirm window order. Refreshing…',
+        ),
+      );
     }
   }
 
@@ -4205,8 +4186,6 @@ const _asyncControlCommands = {
 const _windowEdits = {
   'select_window',
   'close_window',
-  'kill_window',
-  'rename_window',
   'inject_input',
   'replay_active_window',
   'pin_window',
@@ -4232,7 +4211,6 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
     return _oneShotRunCommandResponseTimeout;
   }
   return _asyncControlCommands.contains(request['type']) ||
-          request['type'] == 'push_test' ||
           request['type'] == 'push_test_targeted'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
@@ -4398,26 +4376,9 @@ Future<void> _closeMonkeyMuxSession(
     );
   }
 
-  _closeSshSessionBestEffort(
-    session,
-    connectionId: connectionId,
-    category: category,
-    operation: operation,
-  );
-}
-
-class _MonkeyMuxControlCommandException extends MonkeyMuxInstallException {
-  const _MonkeyMuxControlCommandException(super.message);
-}
-
-void _closeSshSessionBestEffort(
-  SSHSession session, {
-  required int connectionId,
-  required String category,
-  required String operation,
-}) {
-  void logFailure(Object error) {
-    DiagnosticsLogService.instance.warning(
+  runZonedGuarded(
+    session.close,
+    (error, _) => DiagnosticsLogService.instance.warning(
       category,
       'session_close_failed',
       fields: {
@@ -4425,10 +4386,12 @@ void _closeSshSessionBestEffort(
         'operation': operation,
         'errorType': error.runtimeType,
       },
-    );
-  }
+    ),
+  );
+}
 
-  runZonedGuarded(session.close, (error, _) => logFailure(error));
+class _MonkeyMuxControlCommandException extends MonkeyMuxInstallException {
+  const _MonkeyMuxControlCommandException(super.message);
 }
 
 class _MonkeyMuxWindowChangeObserver {
@@ -4618,8 +4581,7 @@ class _MonkeyMuxWindowChangeObserver {
   /// Whether the helper this observer attached to is the Windows build.
   bool get runsOnWindows => _installation?.isWindows ?? false;
 
-  bool get isControlChannelReady =>
-      !_disposed && !_controller.isClosed && _controlSession != null;
+  bool get isControlChannelReady => !_disposed && _controlSession != null;
 
   /// The current control connection; a reconnection replaces it.
   Object? get controlConnection => _controlSession;
@@ -4660,7 +4622,7 @@ class _MonkeyMuxWindowChangeObserver {
     bool allowEmpty = false,
     bool authoritativeAgentMetadata = false,
   }) {
-    if (_disposed || _controller.isClosed || (!allowEmpty && windows.isEmpty)) {
+    if (_disposed || (!allowEmpty && windows.isEmpty)) {
       return;
     }
     _controller.add(
@@ -5070,7 +5032,7 @@ class _MonkeyMuxWindowChangeObserver {
             stateRevision: response.stateRevision,
             appliedRequestId: response.appliedRequestId,
           );
-          if (displayed != null && !_controller.isClosed) {
+          if (displayed != null) {
             _controller.add(
               TmuxWindowListEvent(
                 displayed,
@@ -5102,7 +5064,7 @@ class _MonkeyMuxWindowChangeObserver {
       case 'window_updated':
       case 'window_added':
         final window = response.window;
-        if (window != null && !_controller.isClosed) {
+        if (window != null) {
           final result = onWindowSnapshot(
             window,
             serverId: response.serverId ?? _connectionStatus?.serverId,
@@ -5137,7 +5099,7 @@ class _MonkeyMuxWindowChangeObserver {
           stateRevision: response.stateRevision,
           appliedRequestId: response.appliedRequestId,
         );
-        if (displayed != null && !_controller.isClosed) {
+        if (displayed != null) {
           _controller.add(
             TmuxWindowListEvent(
               displayed,
@@ -5163,9 +5125,7 @@ class _MonkeyMuxWindowChangeObserver {
             ]);
           }
         }
-        if (!_controller.isClosed) {
-          _controller.add(const TmuxWindowReloadEvent());
-        }
+        _controller.add(const TmuxWindowReloadEvent());
       case 'acp_stream_data':
         _acpStreams[response.stream]?._deliver(
           response.data ?? '',
@@ -5233,19 +5193,14 @@ class _MonkeyMuxWindowChangeObserver {
       if (doneSubscription != null) doneSubscription.cancel(),
     ]);
     if (controlSession != null) {
-      await _closeControlSession(controlSession, operation: 'observer_cleanup');
+      await _closeMonkeyMuxSession(
+        controlSession,
+        connectionId: session.connectionId,
+        category: 'monkeymux.watch',
+        operation: 'observer_cleanup',
+      );
     }
   }
-
-  Future<void> _closeControlSession(
-    SSHSession controlSession, {
-    required String operation,
-  }) => _closeMonkeyMuxSession(
-    controlSession,
-    connectionId: session.connectionId,
-    category: 'monkeymux.watch',
-    operation: operation,
-  );
 
   bool get _isSessionClientClosed {
     try {
@@ -5258,7 +5213,6 @@ class _MonkeyMuxWindowChangeObserver {
   void _scheduleReconnect() {
     if (_disposed ||
         _isSessionClientClosed ||
-        _controller.isClosed ||
         !_hasListeners ||
         _controlSession != null ||
         _startFuture != null ||
@@ -5275,10 +5229,7 @@ class _MonkeyMuxWindowChangeObserver {
     _reconnectAttempts += 1;
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
-      if (_disposed ||
-          _isSessionClientClosed ||
-          _controller.isClosed ||
-          !_hasListeners) {
+      if (_disposed || _isSessionClientClosed || !_hasListeners) {
         return;
       }
       unawaited(_ensureStarted());
@@ -5296,7 +5247,6 @@ class _MonkeyMuxWindowChangeObserver {
   Future<void> dispose() => _disposeFuture ??= _dispose();
 
   Future<void> _dispose() async {
-    if (_disposed) return;
     _disposed = true;
     session.previewed.removeListener(onPreviewedChanged);
     _reconnectTimer?.cancel();
@@ -5313,9 +5263,7 @@ class _MonkeyMuxWindowChangeObserver {
       unawaited(listener.close());
     }
     _statusListeners.clear();
-    if (!_controller.isClosed) {
-      await _controller.close();
-    }
+    await _controller.close();
     onDispose();
   }
 }

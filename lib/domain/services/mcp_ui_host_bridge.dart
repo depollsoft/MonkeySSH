@@ -64,27 +64,11 @@ final class McpUiReportedSize {
   int get hashCode => Object.hash(width, height);
 }
 
-/// Host metadata advertised in the `ui/initialize` response.
-@immutable
-final class McpUiHostInfo {
-  /// Creates host metadata.
-  const McpUiHostInfo({this.name = 'monkeyssh', this.version = '1.0.0'});
-
-  /// Host application name.
-  final String name;
-
-  /// Host application version string.
-  final String version;
-
-  /// Encodes this metadata to JSON.
-  AcpJsonMap toJson() => <String, Object?>{'name': name, 'version': version};
-}
-
 /// Pure-Dart SEP-1865 (`2026-01-26`) Host <-> View JSON-RPC 2.0 state machine
 /// with a legacy `@mcp-ui` `postMessage` adapter.
 ///
 /// Enforces the normative handshake gate: host-to-view notifications
-/// (`tool-input-partial`, `tool-input`, `tool-result`, `tool-cancelled`,
+/// (`tool-input`, `tool-result`, `tool-cancelled`,
 /// `host-context-changed`) are buffered until the view sends
 /// `ui/notifications/initialized`, then flushed in order.
 ///
@@ -97,7 +81,6 @@ final class McpUiHostBridge {
   McpUiHostBridge({
     required void Function(Map<String, Object?> message) sendToView,
     required McpUiHostContext initialHostContext,
-    this.hostInfo = const McpUiHostInfo(),
     this.onOpenLink,
     this.onSendMessage,
     this.onUpdateModelContext,
@@ -106,15 +89,10 @@ final class McpUiHostBridge {
     this.onRequestDisplayMode,
     this.onSizeChanged,
     this.onRequestTeardown,
-    this.onLogMessage,
-    this.onNotify,
   }) : _sendToView = sendToView,
        _hostContext = initialHostContext;
 
   final void Function(Map<String, Object?> message) _sendToView;
-
-  /// Host identity advertised during `ui/initialize`.
-  final McpUiHostInfo hostInfo;
 
   /// Invoked for validated `http:`/`https:` links from `ui/open-link` or
   /// legacy `link`. Return `true` when approved and opened, `false` when
@@ -151,18 +129,10 @@ final class McpUiHostBridge {
   /// `ui/notifications/request-teardown`.
   final void Function()? onRequestTeardown;
 
-  /// Invoked when the view emits a `notifications/message` log notification.
-  final void Function(String level, String? logger, Object? data)? onLogMessage;
-
-  /// Invoked when a legacy `@mcp-ui` view emits a `notify` message.
-  final void Function(String message)? onNotify;
-
   McpUiHostContext _hostContext;
   bool _initializeReceived = false;
   bool _initialized = false;
   bool _disposed = false;
-  AcpJsonMap? _appInfo;
-  AcpJsonMap? _appCapabilities;
   int _nextHostRequestId = 1;
   final List<Map<String, Object?>> _pendingNotifications =
       <Map<String, Object?>>[];
@@ -172,33 +142,8 @@ final class McpUiHostBridge {
   /// Latest host context.
   McpUiHostContext get hostContext => _hostContext;
 
-  /// Whether the view has sent `ui/initialize`.
-  bool get hasReceivedInitialize => _initializeReceived;
-
-  /// Whether the normative `ui/notifications/initialized` handshake has
-  /// completed and host-to-view notifications are flowing live.
-  bool get isInitialized => _initialized;
-
   /// Whether this bridge has been torn down or disposed.
   bool get isDisposed => _disposed;
-
-  /// App metadata reported in `ui/initialize`, if received.
-  AcpJsonMap? get appInfo => _appInfo;
-
-  /// App capabilities reported in `ui/initialize`, if received.
-  AcpJsonMap? get appCapabilities => _appCapabilities;
-
-  /// Number of host-to-view notifications currently queued awaiting
-  /// `ui/notifications/initialized`.
-  int get pendingNotificationCount => _pendingNotifications.length;
-
-  /// Sends (or queues before initialization) `ui/notifications/tool-input-partial`.
-  void sendToolInputPartial(Map<String, Object?> arguments) {
-    _sendOrQueueNotification(
-      'ui/notifications/tool-input-partial',
-      <String, Object?>{'arguments': arguments},
-    );
-  }
 
   /// Sends (or queues before initialization) `ui/notifications/tool-input`.
   void sendToolInput(Map<String, Object?> arguments) {
@@ -328,11 +273,12 @@ final class McpUiHostBridge {
       case 'ui/initialize':
         if (!hasId) return;
         _initializeReceived = true;
-        _appInfo = AcpJson.objectField(params, 'appInfo');
-        _appCapabilities = AcpJson.objectField(params, 'appCapabilities');
         _sendResult(id!, <String, Object?>{
           'protocolVersion': kMcpUiProtocolVersion,
-          'hostInfo': hostInfo.toJson(),
+          'hostInfo': const <String, Object?>{
+            'name': 'monkeyssh',
+            'version': '1.0.0',
+          },
           'hostCapabilities': _buildHostCapabilities(),
           'hostContext': _hostContext.toJson(),
         });
@@ -344,10 +290,6 @@ final class McpUiHostBridge {
         _handleSizeChanged(params);
       case 'ui/notifications/request-teardown':
         onRequestTeardown?.call();
-      case 'notifications/message':
-        final level = AcpJson.string(params, 'level') ?? 'info';
-        final logger = AcpJson.string(params, 'logger');
-        onLogMessage?.call(level, logger, params['data']);
       case 'ui/request-display-mode':
         if (!hasId) return;
         await _handleRequestDisplayMode(id!, params);
@@ -436,7 +378,7 @@ final class McpUiHostBridge {
       return;
     }
     final rawUrl = AcpJson.string(params, 'url');
-    final uri = rawUrl == null ? null : sanitizeMcpUiExternalUrl(rawUrl);
+    final uri = rawUrl == null ? null : validateMcpUiExternalUrl(rawUrl);
     if (uri == null) {
       _sendError(id, -32602, 'Only http and https URLs are allowed');
       return;
@@ -609,16 +551,11 @@ final class McpUiHostBridge {
         _handleSizeChanged(payload);
       case 'notify':
         sendLegacyAck();
-        final text = AcpJson.string(payload, 'message')?.trim();
-        if (text != null && text.isNotEmpty) {
-          onNotify?.call(text);
-          onLogMessage?.call('info', 'mcp-ui', text);
-        }
         sendLegacyResponse(response: const <String, Object?>{'ok': true});
       case 'link':
         sendLegacyAck();
         final rawUrl = AcpJson.string(payload, 'url');
-        final uri = rawUrl == null ? null : sanitizeMcpUiExternalUrl(rawUrl);
+        final uri = rawUrl == null ? null : validateMcpUiExternalUrl(rawUrl);
         if (uri == null) {
           sendLegacyResponse(error: 'Only http and https URLs are allowed');
           return;

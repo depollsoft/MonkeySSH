@@ -136,10 +136,10 @@ exec /bin/sh -c "$2"
 
         expect(await run(buildAgentToolDetectionCommand()), contains(cli));
         expect(await run('${remoteProfilePathPrefix}command -v copilot'), cli);
-        final paths = parseMonkeyMuxAcpExecutableProbeOutput(
+        final paths = parseMonkeyMuxAcpExecutableProbeResult(
           await run(buildMonkeyMuxAcpExecutableProbeCommand({'copilot'})),
           {'copilot'},
-        );
+        ).paths;
         expect(paths['copilot'], cli);
         final launch = buildMonkeyMuxAcpProviderCommand(const [
           '/bin/sh',
