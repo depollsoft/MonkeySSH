@@ -1220,7 +1220,7 @@ void main() {
             '"notices":[{"provider":"Anthropic","status":"rateLimited"}]}',
           );
         });
-    final service = _unlockedManagementService(_MockDiscovery());
+    final service = _unlockedManagementService();
     final session = _remoteSession(client);
     final runtimes = [
       AgentRuntimeInfo(
@@ -1838,7 +1838,6 @@ void main() {
           when(() => client.remoteVersion).thenReturn(
             windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.9',
           );
-          when(() => discovery.invalidateSession(session)).thenReturn(null);
           when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
             invocation,
           ) async {
@@ -3276,7 +3275,6 @@ EOF
       'automatic update checks include CLIs and standalone adapters',
       () async {
         final client = MockSshClient();
-        final discovery = _MockDiscovery();
         final session = _remoteSession(client);
         when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
         var executeCount = 0;
@@ -3292,8 +3290,9 @@ EOF
               return _execOutput(output.toString());
             });
 
-        final runtimes = await _unlockedManagementService(discovery)
-            .checkForUpdates(session);
+        final runtimes = await _unlockedManagementService().checkForUpdates(
+          session,
+        );
 
         expect(
           runtimes.map((runtime) => runtime.definition.id),
@@ -3342,10 +3341,8 @@ EOF
       'refresh batches installed metadata into a second SSH channel',
       () async {
         final client = MockSshClient();
-        final discovery = _MockDiscovery();
         final session = _remoteSession(client);
         when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-        when(() => discovery.invalidateSession(session)).thenReturn(null);
         var executeCount = 0;
         when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
           invocation,
@@ -3377,8 +3374,7 @@ EOF
           );
         });
 
-        final runtimes = await _unlockedManagementService(discovery)
-            .refreshAll(session);
+        final runtimes = await _unlockedManagementService().refreshAll(session);
 
         final copilot = runtimes.firstWhere(
           (runtime) => runtime.definition.id == 'cli:copilot',
@@ -4838,8 +4834,10 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               '__monkeyssh_agent_runtime_end__\n',
             );
           });
-      final smRuntime = await _unlockedManagementService(_MockDiscovery())
-          .inspect(smSession, selfManagedDef);
+      final smRuntime = await _unlockedManagementService().inspect(
+        smSession,
+        selfManagedDef,
+      );
       expect(smRuntime.detectionSource, 'PATH');
       expect(smRuntime.managedByPackageManager, isTrue);
 
