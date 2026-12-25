@@ -66,12 +66,11 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
 ///
 /// Returns `null` when the user dismisses the sheet, leaves the upgrade flow
 /// without unlocking, or the owning widget is gone.
-Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
+Future<T?> resolveAcpConcurrencyBlock<T>(
   BuildContext context,
   WidgetRef ref,
   AcpConcurrencyRequiresChoice decision, {
-  required Future<AcpSessionLaunchResult?> Function(List<AcpSessionKey> replace)
-  relaunch,
+  required Future<T?> Function(List<AcpSessionKey> replace) relaunch,
   bool allowStopAndContinue = true,
   ShareRouteRegistration? registerShareRoute,
   Future<void>? cancellation,
@@ -154,8 +153,8 @@ class _ConcurrencyChoiceSheet extends StatelessWidget {
                 ? 'You already have $blockingCount connected native $label. '
                       'Free includes one at a time — stop it to continue, or '
                       'unlock Pro to keep several connected and switch instantly.'
-                : 'Free includes one connected native chat at a time. Forking '
-                      'keeps the parent connected, so creating a child requires Pro.',
+                : 'Free includes one connected native chat at a time. '
+                      'A second chat keeps the parent connected and requires Pro.',
             style: textTheme.bodyMedium?.copyWith(
               color: colorScheme.onSurfaceVariant,
             ),

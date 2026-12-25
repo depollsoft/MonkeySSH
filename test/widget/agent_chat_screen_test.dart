@@ -43,9 +43,12 @@ import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
+import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_side_chat.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
@@ -88,6 +91,7 @@ import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handler.dart';
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
+import '../helpers/acp_test_fakes.dart' show FakeAcpTransport;
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/prompt_rail.dart';
@@ -99,6 +103,38 @@ import '../support/fake_git_working_tree_service.dart';
 import '../support/memory_settings_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
+
+class _SideChatManager extends FakeAcpSessionManager {
+  _SideChatManager(AcpSessionState source)
+    : super(sessions: [source], isProUnlocked: true);
+
+  bool sideClosed = false;
+  bool rejectProviders = false;
+  final agent = FakeAcpTransport(
+    sessionIdPrefix: 'side-',
+    autoReplyPrompt: true,
+    onRequest: (agent, id, method, params) {
+      if (method == 'session/prompt') {
+        agent.notify('session/update', {
+          'sessionId': 'side-1',
+          'update': {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'A separate answer'},
+          },
+        });
+      }
+      return false;
+    },
+  );
+
+  @override
+  AcpSideChat createSideChat(AcpSessionKey key) => AcpSideChat(
+    currentSource: () => state.byKeyValue(key.value),
+    onClose: () => sideClosed = true,
+    applyProviders: (_) async => rejectProviders ? 1 : 0,
+    connect: (_) async => AcpClient(AcpJsonRpcConnection(transport: agent)),
+  );
+}
 
 class _RetryProviderSignInManager extends FakeAcpSessionManager {
   _RetryProviderSignInManager({
@@ -5703,6 +5739,187 @@ void main() {
 
     expect(manager.deleted, isEmpty);
     expect(find.byType(AcpComposer), findsOneWidget);
+  });
+
+  group('side chat', () {
+    Widget sideChatScreen(
+      FakeAcpSessionManager manager, {
+      bool embedded = false,
+    }) => _wrap(
+      manager,
+      embedded: embedded,
+      overrides: [
+        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+      ],
+    );
+
+    Finder draft() => find.descendant(
+      of: find.byType(AcpComposer),
+      matching: find.byType(TextField),
+    );
+
+    testWidgets('asks during a turn and sends follow-ups only to the side', (
+      tester,
+    ) async {
+      final manager = _SideChatManager(
+        fakeAcpSession(promptStatus: AcpPromptStatus.streaming),
+      );
+      await tester.pumpWidget(sideChatScreen(manager, embedded: true));
+      await tester.pump();
+      await tester.enterText(draft(), '/btw Why this approach?');
+      await tester.pump();
+      expect(findTooltip('Queue message'), findsNothing);
+      await tester.tap(findTooltip('Ask in side chat'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.text('Why this approach?'), findsOneWidget);
+      expect(
+        find.textContaining('A separate answer', findRichText: true),
+        findsOneWidget,
+      );
+      expect(manager.sentPrompts, isEmpty);
+      final prompts = manager.agent.paramsFor('session/prompt');
+      final blocks = prompts.single['prompt']! as List;
+      final prompt = (blocks.last as Map)['text'];
+      expect(prompt, endsWith('Why this approach?'));
+      expect(prompt, isNot(contains('/btw')));
+
+      final field = find.widgetWithText(TextField, 'Ask a follow-up');
+      await tester.enterText(field, 'And why now?');
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('And why now?'), findsOneWidget);
+      await tester.tap(findTooltip('Send side question'));
+      await tester.pump();
+      expect(manager.sideClosed, isFalse);
+      expect(prompts, hasLength(2));
+      expect(prompts.last['sessionId'], 'side-1');
+      expect(manager.agent.paramsFor('session/new'), hasLength(1));
+      await tester.tap(findTooltip('Close side chat'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(manager.sideClosed, isTrue);
+      expect(manager.sentPrompts, isEmpty);
+      expect(manager.stopped, isEmpty);
+      expect(tester.widget<TextField>(draft()).controller!.text, isEmpty);
+      expect(
+        find.textContaining('A separate answer', findRichText: true),
+        findsNothing,
+      );
+    });
+
+    testWidgets('opening from the add menu keeps an unrelated draft', (
+      tester,
+    ) async {
+      final manager = _SideChatManager(fakeAcpSession());
+      await tester.pumpWidget(sideChatScreen(manager));
+      await tester.pumpAndSettle();
+      await tester.enterText(draft(), 'Main draft');
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Add to prompt'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Side chat'));
+      await tester.pumpAndSettle();
+      expect(find.text('Ask a side question'), findsOneWidget);
+      expect(manager.agent.methods, isEmpty);
+      // A landscape keyboard leaves only 140 logical pixels for the sheet.
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(740, 360)
+        ..viewInsets = const FakeViewPadding(bottom: 220);
+      await tester.pumpAndSettle();
+      expect(findTooltip('Send side question').hitTestable(), findsOneWidget);
+      expect(findTooltip('Close side chat').hitTestable(), findsOneWidget);
+      await tester.tap(findTooltip('Close side chat'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(draft()).controller!.text, 'Main draft');
+      expect(manager.sentPrompts, isEmpty);
+    });
+
+    for (final providerFailure in [false, true]) {
+      testWidgets(
+        'a failed side launch keeps the draft and explains the failure (provider settings: $providerFailure)',
+        (tester) async {
+          final manager = _SideChatManager(fakeAcpSession())
+            ..rejectProviders = providerFailure
+            ..agent.failInitialize = !providerFailure;
+          await tester.pumpWidget(sideChatScreen(manager));
+          await tester.pumpAndSettle();
+          await tester.enterText(draft(), '/wtf What failed?');
+          await tester.pump();
+          await tester.tap(findTooltip('Ask in side chat'));
+          await tester.pump();
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pumpAndSettle();
+          expect(
+            find.textContaining(
+              providerFailure
+                  ? 'Check Model providers'
+                  : 'Couldn’t finish this side chat',
+            ),
+            findsOneWidget,
+          );
+          await tester.tap(findTooltip('Close side chat'));
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<TextField>(draft()).controller!.text,
+            '/wtf What failed?',
+          );
+          expect(manager.sentPrompts, isEmpty);
+          expect(manager.agent.methods, ['initialize']);
+        },
+      );
+    }
+
+    testWidgets('an upgrade never stops the parent or consumes the question', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
+      await tester.pumpWidget(sideChatScreen(manager));
+      await tester.pumpAndSettle();
+      await tester.enterText(draft(), '/ask how long?');
+      await tester.pump();
+      await tester.tap(findTooltip('Ask in side chat'));
+      await tester.pumpAndSettle();
+      expect(find.text('Stop and continue free'), findsNothing);
+      await tester.tap(find.text('Not now'));
+      await tester.pumpAndSettle();
+      expect(manager.stopped, isEmpty);
+      expect(manager.sentPrompts, isEmpty);
+      expect(
+        tester.widget<TextField>(draft()).controller!.text,
+        '/ask how long?',
+      );
+    });
+
+    testWidgets('aliases insert as leading commands and match whole tokens', (
+      tester,
+    ) async {
+      final manager = _SideChatManager(fakeAcpSession());
+      await tester.pumpWidget(sideChatScreen(manager));
+      await tester.pumpAndSettle();
+      final controller = tester
+          .widget<AcpComposer>(find.byType(AcpComposer))
+          .controller;
+      for (final alias in ['ask', 'wtf', 'btw', 'side']) {
+        controller.setText('/$alias');
+        controller.selectSlashCommand(controller.slashCommands.first);
+        expect(controller.text, '/$alias ');
+        expect(controller.isSideChat, isTrue);
+        expect(controller.canSteerDraft, isFalse);
+      }
+      controller.setText('  /ASK\twhat happened?');
+      expect(controller.isSideChat, isTrue);
+      for (final text in ['/askmore', '/side/file', 'explain /wtf']) {
+        controller.setText(text);
+        expect(controller.isSideChat, isFalse);
+      }
+      expect(manager.agent.methods, isEmpty);
+    });
   });
 
   group('resume in place', () {

@@ -48,6 +48,18 @@ MonkeySSH supports Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, H
 
 Native Codex chats use the host's `codex` executable so they can use the same models as the terminal. Set `CODEX_PATH` in your host's shell profile to select a specific executable. If the variable is unset and MonkeySSH can't find `codex`, the `codex-acp` adapter uses its bundled copy. Open a new native window to pick up a change.
 
+### Ask a side question
+
+In native chat, choose **+ → Side chat** or send `/ask Why did you choose that approach?`
+The aliases `/btw`, `/wtf`, and `/side` work the same way. Ask follow-ups in the
+sheet and close it to return to the main chat. The main task keeps running.
+
+Side chats use a second live session (Pro) on the same host with the same
+agent. MonkeySSH sends a snapshot of recent conversation context with the
+first question, including relevant command output and file changes. It leaves
+queued messages and drafts out. Side chats are text-only and decline ACP
+permission requests. The agent may use its own tools and keep session history.
+
 ## Feature overview
 
 | Area | What you get |
@@ -75,7 +87,7 @@ The preview runs inline and local JavaScript. Follow links within the site or co
 
 MonkeySSH Pro is a monthly or annual subscription. It unlocks:
 
-- parallel native chats with instant switching and session forks
+- parallel native chats with instant switching, session forks, and side chats
 - agent launch presets and recent terminal-session discovery
 - Agent Management, automatic update checks, and usage rings for supported agents
 - SSH agent forwarding

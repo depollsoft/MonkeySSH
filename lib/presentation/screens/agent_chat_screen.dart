@@ -96,6 +96,7 @@ import '../widgets/acp_auth_accounts.dart';
 import '../widgets/acp_auth_method_sheet.dart';
 import '../widgets/acp_chat_typography.dart';
 import '../widgets/acp_composer.dart';
+import '../widgets/acp_concurrency_choice.dart';
 import '../widgets/acp_config_option_controls.dart';
 import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_elicitation_surface.dart';
@@ -119,6 +120,7 @@ import '../widgets/acp_rename_session_dialog.dart';
 import '../widgets/acp_resource_text_sheet.dart';
 import '../widgets/acp_session_presentation.dart';
 import '../widgets/acp_session_switcher.dart';
+import '../widgets/acp_side_chat_sheet.dart';
 import '../widgets/acp_status_entry.dart';
 import '../widgets/acp_subagent_controls.dart';
 import '../widgets/acp_subagent_window.dart';
@@ -573,6 +575,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       uploaderBuilder: _buildUploader,
       initialSession: manager.state.byKeyValue(_key.value),
       onShellCommand: _runInlineTerminalCommand,
+      onSideChat: _openSideChat,
     );
     _syncClientCommands();
     _syncSwitchAgents(manager.state.byKeyValue(_key.value));
@@ -5720,6 +5723,43 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         if (mounted) _showSnack(error.message);
       case AcpSessionLaunchBlocked():
         break;
+    }
+  }
+
+  Future<bool> _openSideChat(String question) async {
+    final manager = ref.read(acpSessionManagerProvider);
+    final key = _key;
+    final lease = manager.liveSessionLease(key);
+    if (_sessionChanging || lease == null) {
+      _showSnack('Connect to this agent first.');
+      return false;
+    }
+    try {
+      if (manager.sideChatBlock case final block?) {
+        final unlocked = await resolveAcpConcurrencyBlock<bool>(
+          context,
+          ref,
+          block,
+          allowStopAndContinue: false,
+          relaunch: (_) async => manager.sideChatBlock == null,
+        );
+        if (unlocked != true) return false;
+      }
+      if (!mounted ||
+          _key != key ||
+          _sessionChanging ||
+          !identical(manager.liveSessionLease(key), lease)) {
+        return false;
+      }
+      return await showAcpSideChatSheet(
+        context,
+        agent: manager.state.byKeyValue(key.value)!.providerLabel,
+        chat: manager.createSideChat(key),
+        question: question,
+      );
+    } on Object {
+      _showSnack('Couldn’t open a side chat. Try again.');
+      return false;
     }
   }
 
