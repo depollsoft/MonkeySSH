@@ -656,7 +656,6 @@ bool shouldApplyRemoteClipboardTextToLocal({
   required String? remoteText,
   required String? lastObservedRemoteText,
   required String? lastObservedLocalText,
-  required String? recentLocalClipboardText,
   required DateTime? recentLocalClipboardAt,
   required DateTime now,
   Duration recentLocalClipboardProtection = _recentLocalClipboardProtection,
@@ -668,14 +667,8 @@ bool shouldApplyRemoteClipboardTextToLocal({
       remoteText == lastObservedLocalText) {
     return false;
   }
-  if (recentLocalClipboardText != null && recentLocalClipboardAt != null) {
-    final isProtectedRecentLocalWrite =
-        now.difference(recentLocalClipboardAt) < recentLocalClipboardProtection;
-    if (remoteText == recentLocalClipboardText || isProtectedRecentLocalWrite) {
-      return false;
-    }
-  }
-  return true;
+  return recentLocalClipboardAt == null ||
+      now.difference(recentLocalClipboardAt) >= recentLocalClipboardProtection;
 }
 
 /// What to tell the user when [action] failed with [error].
@@ -1362,7 +1355,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : RemoteClipboardSyncService.computeTextHash(text);
   }
 
-  String? _recentLocalClipboardText;
   DateTime? _recentLocalClipboardAt;
   bool _isTerminalSizeRefreshQueued = false;
   bool _pendingTerminalSizeRefreshForcesDisplayRefresh = false;

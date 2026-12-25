@@ -275,6 +275,7 @@ void registerAppReviewDemoSshServiceTests() {
         '$notes/old/notes',
         '/home/reviewer/full',
         '$notes/old/a.txt',
+        '/home/reviewer/missing/notes',
       ]) {
         await expectLater(
           sftp.rename(notes, target),

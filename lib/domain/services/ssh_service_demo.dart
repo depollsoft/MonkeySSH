@@ -451,9 +451,11 @@ class _AppReviewDemoSftpClient implements SftpClient {
     final oldNormalized = _normalizeDemoSftpPath(oldPath);
     final newNormalized = _normalizeDemoSftpPath(newPath);
     if (newNormalized == oldNormalized) return;
+    final parent = newNormalized.substring(0, newNormalized.lastIndexOf('/'));
     // As on a real host, a folder cannot move into itself, and only a file
     // replaces a file, and a folder an empty one.
     if (!_exists(oldNormalized) ||
+        !_directories.contains(parent.isEmpty ? '/' : parent) ||
         newNormalized.startsWith('$oldNormalized/') ||
         _exists(newNormalized) &&
             (_files.containsKey(oldNormalized) !=

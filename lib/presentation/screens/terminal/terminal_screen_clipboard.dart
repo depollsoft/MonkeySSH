@@ -207,7 +207,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         remoteText: remoteText,
         lastObservedRemoteText: _lastObservedRemoteClipboardText,
         lastObservedLocalText: _lastObservedLocalClipboardText,
-        recentLocalClipboardText: _recentLocalClipboardText,
         recentLocalClipboardAt: _recentLocalClipboardAt,
         now: DateTime.now(),
       )) {
@@ -225,9 +224,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       if (!_ownsClipboardSync(session, generation)) return;
       _setLastObservedRemoteClipboardText(remoteClipboardText);
       _lastObservedLocalClipboardText = remoteClipboardText;
-      // Newer than any copy made in the app, which may now come back.
-      _recentLocalClipboardText = null;
-      _recentLocalClipboardAt = null;
     } on PlatformException {
       return;
     } on Object catch (error) {
@@ -401,7 +397,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   }
 
   Future<void> _writeLocalClipboardText(String text) async {
-    _recentLocalClipboardText = text;
     _recentLocalClipboardAt = DateTime.now();
     await Clipboard.setData(ClipboardData(text: text));
   }
