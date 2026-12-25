@@ -35,26 +35,20 @@ import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/mono_header_title.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_layout_controls.dart';
-import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/mux_window_navigator.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
-Finder _windowsHeader() => find.byWidgetPredicate(
-  (widget) => widget is PanelHeader && widget.title == 'windows',
-);
-
-class _AlwaysConfirmCloseNotifier extends ConfirmMuxWindowCloseNotifier {
-  @override
-  bool build() => true;
-
-  @override
-  Future<void> setEnabled({required bool enabled}) async {
-    state = enabled;
-  }
+/// Shows keyboard focus as on a desktop until the test ends.
+void _useKeyboardHighlight() {
+  final previousStrategy = FocusManager.instance.highlightStrategy;
+  FocusManager.instance.highlightStrategy =
+      FocusHighlightStrategy.alwaysTraditional;
+  addTearDown(() => FocusManager.instance.highlightStrategy = previousStrategy);
 }
 
 class _FakeLayoutMuxService
@@ -297,7 +291,7 @@ Future<void> _pumpNavigatorSheet(
         acpSessionManagerProvider.overrideWithValue(manager),
         acpSessionManagerStateProvider.overrideWith((ref) => manager.states),
         confirmMuxWindowCloseNotifierProvider.overrideWith(
-          _AlwaysConfirmCloseNotifier.new,
+          AlwaysConfirmCloseNotifier.new,
         ),
       ],
       child: MaterialApp(
@@ -463,7 +457,7 @@ void main() {
         initialWindows: mux.windows,
       );
       final heading = find.descendant(
-        of: _windowsHeader(),
+        of: windowsHeader(),
         matching: find.byType(MonoHeaderTitle),
       );
       expect(heading, findsOneWidget);
@@ -471,7 +465,7 @@ void main() {
         find.byKey(const ValueKey('mux-shortcuts-toggle')),
         find.byKey(const ValueKey('mux-navigator-arrange-button')),
         find.descendant(
-          of: _windowsHeader(),
+          of: windowsHeader(),
           matching: find.widgetWithIcon(IconButton, Icons.close),
         ),
       ]) {
@@ -553,7 +547,7 @@ void main() {
 
         expect(mux.pinCalls, [(windowId: '@3', pinned: true)]);
         expect(action, isNull);
-        expect(_windowsHeader(), findsOneWidget);
+        expect(windowsHeader(), findsOneWidget);
         expect(
           find.byKey(const ValueKey('tmux-window-pin-indicator-@3')),
           findsOneWidget,
@@ -579,7 +573,7 @@ void main() {
 
         expect(find.text('Done'), findsOneWidget);
         // Sheet still open.
-        expect(_windowsHeader(), findsOneWidget);
+        expect(windowsHeader(), findsOneWidget);
       },
     );
 
@@ -611,12 +605,7 @@ void main() {
         ]);
         addTearDown(mux.dispose);
 
-        final previousStrategy = FocusManager.instance.highlightStrategy;
-        FocusManager.instance.highlightStrategy =
-            FocusHighlightStrategy.alwaysTraditional;
-        addTearDown(() {
-          FocusManager.instance.highlightStrategy = previousStrategy;
-        });
+        _useKeyboardHighlight();
 
         TmuxNavigatorAction? action;
         await _pumpNavigatorSheet(
@@ -696,12 +685,12 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
         expect(find.text('Arrange'), findsOneWidget);
-        expect(_windowsHeader(), findsOneWidget);
+        expect(windowsHeader(), findsOneWidget);
 
         // Second Escape closes the sheet.
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
-        expect(_windowsHeader(), findsNothing);
+        expect(windowsHeader(), findsNothing);
       },
     );
 
@@ -753,12 +742,7 @@ void main() {
       (tester) async {
         final semantics = tester.ensureSemantics();
 
-        final previousStrategy = FocusManager.instance.highlightStrategy;
-        FocusManager.instance.highlightStrategy =
-            FocusHighlightStrategy.alwaysTraditional;
-        addTearDown(() {
-          FocusManager.instance.highlightStrategy = previousStrategy;
-        });
+        _useKeyboardHighlight();
 
         final mux = _FakeLayoutMuxService([
           _win('@1', 0, 'alpha', active: true),
@@ -920,12 +904,7 @@ void main() {
     testWidgets(
       'restores keyboard focus after moving a row across partitions without relying on FocusNode.debugLabel',
       (tester) async {
-        final previousStrategy = FocusManager.instance.highlightStrategy;
-        FocusManager.instance.highlightStrategy =
-            FocusHighlightStrategy.alwaysTraditional;
-        addTearDown(() {
-          FocusManager.instance.highlightStrategy = previousStrategy;
-        });
+        _useKeyboardHighlight();
 
         final mux = _FakeLayoutMuxService([
           _win('@1', 0, 'alpha', active: true),
@@ -959,12 +938,7 @@ void main() {
     testWidgets(
       'preserves row element and keyboard focus across remote reorders in both pinned and unpinned partitions',
       (tester) async {
-        final previousStrategy = FocusManager.instance.highlightStrategy;
-        FocusManager.instance.highlightStrategy =
-            FocusHighlightStrategy.alwaysTraditional;
-        addTearDown(() {
-          FocusManager.instance.highlightStrategy = previousStrategy;
-        });
+        _useKeyboardHighlight();
 
         final mux = _FakeLayoutMuxService([
           _win('@1', 0, 'pin-a', active: true, pinned: true),
@@ -1240,7 +1214,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Opened modal sheet directly in Arrange mode ("windows" + "Done").
-        expect(_windowsHeader(), findsOneWidget);
+        expect(windowsHeader(), findsOneWidget);
         expect(find.text('Done'), findsOneWidget);
       },
     );
@@ -1444,7 +1418,7 @@ Future<_BarHostResult> _pumpBarHost(
         hostNotificationPrefsProvider(7)
             .overrideWith((ref) => Stream.value(const HostNotificationPrefs())),
         confirmMuxWindowCloseNotifierProvider.overrideWith(
-          _AlwaysConfirmCloseNotifier.new,
+          AlwaysConfirmCloseNotifier.new,
         ),
       ],
       child: MaterialApp(

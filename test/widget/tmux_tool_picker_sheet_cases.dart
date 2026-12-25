@@ -339,63 +339,64 @@ void registerTmuxToolPickerSheetTests() {
       });
 
       test('liveMonkeyMuxAgentSessions skips exited terminal agents and includes initialized built-in native ACP windows', () {
+        const windows = <TmuxWindow>[
+          // Exited terminal agent retaining stale metadata (agentResumable: false).
+          TmuxWindow(
+            index: 0,
+            name: 'claude',
+            isActive: false,
+            currentCommand: 'zsh',
+            agentTool: AgentLaunchTool.claudeCode,
+            activeAgentSessionId: 'exited-claude-id',
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            agentResumable: false,
+          ),
+          // Live terminal Pi session.
+          TmuxWindow(
+            index: 1,
+            name: 'pi',
+            isActive: false,
+            currentCommand: 'pi',
+            agentTool: AgentLaunchTool.pi,
+            activeAgentSessionId: 'live-pi-id',
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            agentSessionTitle: 'Live Pi task',
+          ),
+          // Initialized built-in native ACP Codex window (no terminal fields).
+          TmuxWindow(
+            index: 2,
+            name: 'Codex',
+            isActive: true,
+            currentPath: '/repo',
+            nativeAcpBridgeId: 'bridge-codex',
+            nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+            nativeAcpSessionId: 'native-codex-id',
+            agentSessionTitle: 'Native Codex task',
+          ),
+          // Non-resumable built-in native ACP OpenClaw window.
+          TmuxWindow(
+            index: 3,
+            name: 'OpenClaw',
+            isActive: false,
+            nativeAcpBridgeId: 'bridge-openclaw',
+            nativeAcpProviderId: AcpBuiltinProviderIds.openClaw,
+            nativeAcpSessionId: 'native-openclaw-id',
+          ),
+          // Custom provider native window (no canonical built-in tool).
+          TmuxWindow(
+            index: 4,
+            name: 'Custom agent',
+            isActive: false,
+            nativeAcpBridgeId: 'bridge-custom',
+            nativeAcpProviderId: 'custom:goose',
+            nativeAcpSessionId: 'native-custom-id',
+          ),
+        ];
+
         final sessions = liveMonkeyMuxAgentSessions(
           RemoteMuxBackend.monkeyMux,
-          const <TmuxWindow>[
-            // Exited terminal agent retaining stale metadata (agentResumable: false).
-            TmuxWindow(
-              index: 0,
-              name: 'claude',
-              isActive: false,
-              currentCommand: 'zsh',
-              agentTool: AgentLaunchTool.claudeCode,
-              activeAgentSessionId: 'exited-claude-id',
-              activeAgentSessionConfidence: AgentSessionConfidence.high,
-              agentResumable: false,
-            ),
-            // Live terminal Pi session.
-            TmuxWindow(
-              index: 1,
-              name: 'pi',
-              isActive: false,
-              currentCommand: 'pi',
-              agentTool: AgentLaunchTool.pi,
-              activeAgentSessionId: 'live-pi-id',
-              activeAgentSessionConfidence: AgentSessionConfidence.high,
-              agentSessionTitle: 'Live Pi task',
-            ),
-            // Initialized built-in native ACP Codex window (no terminal fields).
-            TmuxWindow(
-              index: 2,
-              name: 'Codex',
-              isActive: true,
-              currentPath: '/repo',
-              nativeAcpBridgeId: 'bridge-codex',
-              nativeAcpProviderId: AcpBuiltinProviderIds.codex,
-              nativeAcpSessionId: 'native-codex-id',
-              agentSessionTitle: 'Native Codex task',
-            ),
-            // Non-resumable built-in native ACP OpenClaw window.
-            TmuxWindow(
-              index: 3,
-              name: 'OpenClaw',
-              isActive: false,
-              nativeAcpBridgeId: 'bridge-openclaw',
-              nativeAcpProviderId: AcpBuiltinProviderIds.openClaw,
-              nativeAcpSessionId: 'native-openclaw-id',
-            ),
-            // Custom provider native window (no canonical built-in tool).
-            TmuxWindow(
-              index: 4,
-              name: 'Custom agent',
-              isActive: false,
-              nativeAcpBridgeId: 'bridge-custom',
-              nativeAcpProviderId: 'custom:goose',
-              nativeAcpSessionId: 'native-custom-id',
-            ),
-          ],
+          windows,
         );
-
         expect(
           sessions.map((s) => (s.tool, s.sessionId, s.summary)).toList(),
           const [
@@ -404,30 +405,8 @@ void registerTmuxToolPickerSheetTests() {
           ],
         );
         expect(
-          liveMonkeyMuxResumableAgentTools(
-            RemoteMuxBackend.monkeyMux,
-            const <TmuxWindow>[
-              TmuxWindow(
-                index: 0,
-                name: 'claude',
-                isActive: false,
-                currentCommand: 'zsh',
-                agentTool: AgentLaunchTool.claudeCode,
-                activeAgentSessionId: 'exited-claude-id',
-                activeAgentSessionConfidence: AgentSessionConfidence.high,
-                agentResumable: false,
-              ),
-              TmuxWindow(
-                index: 2,
-                name: 'Codex',
-                isActive: true,
-                nativeAcpBridgeId: 'bridge-codex',
-                nativeAcpProviderId: AcpBuiltinProviderIds.codex,
-                nativeAcpSessionId: 'native-codex-id',
-              ),
-            ],
-          ),
-          const [AgentLaunchTool.codex],
+          liveMonkeyMuxResumableAgentTools(RemoteMuxBackend.monkeyMux, windows),
+          const [AgentLaunchTool.pi, AgentLaunchTool.codex],
         );
       });
 

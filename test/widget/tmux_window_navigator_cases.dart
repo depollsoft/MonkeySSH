@@ -60,32 +60,18 @@ import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_status_badge.dart';
-import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 import 'package:monkeyssh/presentation/widgets/premium_badge.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/mux_window_navigator.dart';
 import '../helpers/notification_fakes.dart';
 import '../helpers/powershell_test_helpers.dart';
 import '../helpers/tap_visible.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
-
-Finder _windowsHeader() => find.byWidgetPredicate(
-  (widget) => widget is PanelHeader && widget.title == 'windows',
-);
-
-class _TestConfirmMuxWindowCloseNotifier extends ConfirmMuxWindowCloseNotifier {
-  @override
-  bool build() => true;
-
-  @override
-  Future<void> setEnabled({required bool enabled}) async {
-    state = enabled;
-  }
-}
 
 class _ConfirmCloseHost extends ConsumerStatefulWidget {
   const _ConfirmCloseHost();
@@ -354,7 +340,7 @@ void registerTmuxWindowNavigatorTests() {
         ProviderScope(
           overrides: [
             confirmMuxWindowCloseNotifierProvider.overrideWith(
-              _TestConfirmMuxWindowCloseNotifier.new,
+              AlwaysConfirmCloseNotifier.new,
             ),
           ],
           child: const MaterialApp(home: _ConfirmCloseHost()),
@@ -1226,11 +1212,21 @@ void registerTmuxWindowNavigatorTests() {
       late _MockTmuxService defaultTmux;
       late SshSession session;
       late AppDatabase db;
+      setUpAll(() => registerFallbackValue(_navigatorSession()));
       setUp(() {
         db = openTestDatabase();
         discovery = _MockAgentSessionDiscoveryService();
         defaultTmux = _MockTmuxService();
         session = _navigatorSession();
+        when(
+          () => _discoverAnySessions(
+            discovery,
+            any(),
+            workingDirectory: '/explicit',
+          ),
+        ).thenAnswer(
+          (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+        );
         when(() => defaultTmux.detectInstalledAgentTools(session)).thenAnswer(
           (_) async => const <AgentLaunchTool>{
             AgentLaunchTool.claudeCode,
@@ -1285,6 +1281,25 @@ void registerTmuxWindowNavigatorTests() {
           ),
         ),
       );
+      Future<void> openHistory(WidgetTester tester, String agent) async {
+        await tester.tap(find.text('History'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(agent));
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> showArchived(WidgetTester tester) async {
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(
+              const ValueKey<String>('ai-session-picker-archive-filter'),
+            ),
+            matching: find.text('Archived'),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
       for (final inBar in [false, true]) {
         for (final (mode, forcePicker) in [
           (AgentWindowModePreference.preferNative, false),
@@ -1312,18 +1327,6 @@ void registerTmuxWindowNavigatorTests() {
                 summary: 'Live-only work',
               );
               when(
-                () => discovery.discoverSessionsStream(
-                  session,
-                  workingDirectory: '/explicit',
-                  maxPerTool: any(named: 'maxPerTool'),
-                  toolName: any(named: 'toolName'),
-                  tools: any(named: 'tools'),
-                ),
-              ).thenAnswer(
-                (_) =>
-                    Stream.value(DiscoveredSessionsResult(sessions: const [])),
-              );
-              when(
                 () => discovery.buildResumeCommand(info, startInYoloMode: true),
               ).thenReturn('codex --yolo resume live-session');
               TmuxNavigatorAction? action;
@@ -1339,18 +1342,13 @@ void registerTmuxWindowNavigatorTests() {
               );
               await tester.pumpAndSettle();
               verifyNever(
-                () => discovery.discoverSessionsStream(
+                () => _discoverAnySessions(
+                  discovery,
                   session,
                   workingDirectory: '/explicit',
-                  maxPerTool: any(named: 'maxPerTool'),
-                  toolName: any(named: 'toolName'),
-                  tools: any(named: 'tools'),
                 ),
               );
-              await tester.tap(find.text('History'));
-              await tester.pumpAndSettle();
-              await tester.tap(find.text('Codex'));
-              await tester.pumpAndSettle();
+              await openHistory(tester, 'Codex');
               final expectedNative =
                   (mode == AgentWindowModePreference.preferNative) !=
                   forcePicker;
@@ -1386,18 +1384,9 @@ void registerTmuxWindowNavigatorTests() {
         testWidgets(
           'forwards windows flag to buildResumeCommand on Windows hosts inBar=$inBar',
           (tester) async {
-            final winClient = MockSshClient();
-            when(() => winClient.remoteVersion)
-                .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-            session = SshSession(
+            session = _navigatorSession(
               connectionId: 2,
-              hostId: 1,
-              client: winClient,
-              config: const SshConnectionConfig(
-                hostname: 'example.com',
-                port: 22,
-                username: 'demo',
-              ),
+              remoteVersion: 'SSH-2.0-OpenSSH_for_Windows_9.5',
             );
             when(() => defaultTmux.detectInstalledAgentTools(session))
                 .thenAnswer(
@@ -1420,17 +1409,6 @@ void registerTmuxWindowNavigatorTests() {
               summary: 'Windows live work',
             );
             when(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: '/explicit',
-                maxPerTool: any(named: 'maxPerTool'),
-                toolName: any(named: 'toolName'),
-                tools: any(named: 'tools'),
-              ),
-            ).thenAnswer(
-              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
-            );
-            when(
               () => discovery.buildResumeCommand(
                 info,
                 startInYoloMode: true,
@@ -1449,10 +1427,7 @@ void registerTmuxWindowNavigatorTests() {
             );
             await tester.pumpAndSettle();
 
-            await tester.tap(find.text('History'));
-            await tester.pumpAndSettle();
-            await tester.tap(find.text('Codex'));
-            await tester.pumpAndSettle();
+            await openHistory(tester, 'Codex');
             await tester.tap(find.text('Windows live work'));
             await tester.pumpAndSettle();
 
@@ -1476,18 +1451,9 @@ void registerTmuxWindowNavigatorTests() {
         testWidgets(
           'resolves secondary executables before rendering resume commands inBar=$inBar',
           (tester) async {
-            final winClient = MockSshClient();
-            when(() => winClient.remoteVersion)
-                .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-            session = SshSession(
+            session = _navigatorSession(
               connectionId: 22,
-              hostId: 1,
-              client: winClient,
-              config: const SshConnectionConfig(
-                hostname: 'example.com',
-                port: 22,
-                username: 'demo',
-              ),
+              remoteVersion: 'SSH-2.0-OpenSSH_for_Windows_9.5',
             );
             final tmux = _MockTmuxService();
             when(() => tmux.detectInstalledAgentTools(session)).thenAnswer(
@@ -1507,12 +1473,10 @@ void registerTmuxWindowNavigatorTests() {
             );
             final realDiscovery = AgentSessionDiscoveryService();
             when(
-              () => discovery.discoverSessionsStream(
+              () => _discoverAnySessions(
+                discovery,
                 session,
                 workingDirectory: '/explicit',
-                maxPerTool: any(named: 'maxPerTool'),
-                toolName: any(named: 'toolName'),
-                tools: any(named: 'tools'),
               ),
             ).thenAnswer(
               (invocation) => Stream.value(
@@ -1553,10 +1517,7 @@ void registerTmuxWindowNavigatorTests() {
             );
             await tester.pumpAndSettle();
 
-            await tester.tap(find.text('History'));
-            await tester.pumpAndSettle();
-            await tester.tap(find.text('OpenCode'));
-            await tester.pumpAndSettle();
+            await openHistory(tester, 'OpenCode');
             await tester.tap(find.text('Windows OpenCode 2 session'));
             await tester.pumpAndSettle();
 
@@ -1768,15 +1729,7 @@ void registerTmuxWindowNavigatorTests() {
             await tester.pump();
 
             expect(find.text('Detecting installed CLIs…'), findsOneWidget);
-            verifyNever(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: any(named: 'workingDirectory'),
-                maxPerTool: any(named: 'maxPerTool'),
-                toolName: any(named: 'toolName'),
-                tools: any(named: 'tools'),
-              ),
-            );
+            verifyNever(() => _discoverAnySessions(discovery, session));
 
             completer.complete(const <AgentLaunchTool>{
               AgentLaunchTool.openclaw,
@@ -1787,15 +1740,7 @@ void registerTmuxWindowNavigatorTests() {
               find.text('No installed agents with resumable sessions.'),
               findsOneWidget,
             );
-            verifyNever(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: any(named: 'workingDirectory'),
-                maxPerTool: any(named: 'maxPerTool'),
-                toolName: any(named: 'toolName'),
-                tools: any(named: 'tools'),
-              ),
-            );
+            verifyNever(() => _discoverAnySessions(discovery, session));
           },
         );
 
@@ -1827,16 +1772,6 @@ void registerTmuxWindowNavigatorTests() {
                     AgentLaunchTool.pi,
                   };
                 });
-            when(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: '/explicit',
-                maxPerTool: any(named: 'maxPerTool'),
-                tools: any(named: 'tools'),
-              ),
-            ).thenAnswer(
-              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
-            );
 
             await tester.pumpWidget(
               recentHost(
@@ -1914,16 +1849,6 @@ void registerTmuxWindowNavigatorTests() {
                 AgentLaunchTool.claudeCode,
                 AgentLaunchTool.pi,
               },
-            );
-            when(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: '/explicit',
-                maxPerTool: any(named: 'maxPerTool'),
-                tools: any(named: 'tools'),
-              ),
-            ).thenAnswer(
-              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
             );
             const liveWindow = TmuxWindow(
               index: 1,
@@ -2007,18 +1932,6 @@ void registerTmuxWindowNavigatorTests() {
               ..sessionStatuses = {'ses-open': AcpSessionStatus.open};
             addTearDown(acpManager.dispose);
 
-            when(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: '/explicit',
-                maxPerTool: any(named: 'maxPerTool'),
-                toolName: any(named: 'toolName'),
-                tools: any(named: 'tools'),
-              ),
-            ).thenAnswer(
-              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
-            );
-
             TmuxNavigatorAction? action;
             await tester.pumpWidget(
               recentHost(
@@ -2039,10 +1952,7 @@ void registerTmuxWindowNavigatorTests() {
             );
             await tester.pumpAndSettle();
 
-            await tester.tap(find.text('History'));
-            await tester.pumpAndSettle();
-            await tester.tap(find.text('Codex'));
-            await tester.pumpAndSettle();
+            await openHistory(tester, 'Codex');
 
             expect(
               find.byKey(
@@ -2064,15 +1974,7 @@ void registerTmuxWindowNavigatorTests() {
             await tester.pumpAndSettle();
             expect(acpManager.archivedRemote, [(acpKey.value, 'ses-open')]);
 
-            await tester.tap(
-              find.descendant(
-                of: find.byKey(
-                  const ValueKey<String>('ai-session-picker-archive-filter'),
-                ),
-                matching: find.text('Archived'),
-              ),
-            );
-            await tester.pumpAndSettle();
+            await showArchived(tester);
             expect(
               acpManager.storedSessionArchiveFilters.last,
               AcpSessionArchiveFilter.only,
@@ -2128,17 +2030,6 @@ void registerTmuxWindowNavigatorTests() {
               ];
             addTearDown(acpManager.dispose);
 
-            when(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: '/explicit',
-                maxPerTool: any(named: 'maxPerTool'),
-                toolName: any(named: 'toolName'),
-                tools: any(named: 'tools'),
-              ),
-            ).thenAnswer(
-              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
-            );
             const archivedInfo = ToolSessionInfo(
               toolName: 'Codex',
               sessionId: 'ses-old-archived',
@@ -2168,25 +2059,14 @@ void registerTmuxWindowNavigatorTests() {
             );
             await tester.pumpAndSettle();
 
-            await tester.tap(find.text('History'));
-            await tester.pumpAndSettle();
-            await tester.tap(find.text('Codex'));
-            await tester.pumpAndSettle();
+            await openHistory(tester, 'Codex');
 
             expect(find.text('current'), findsOneWidget);
             await tester.tap(find.text('Current Codex chat'));
             await tester.pumpAndSettle();
             expect(action, isNull);
 
-            await tester.tap(
-              find.descendant(
-                of: find.byKey(
-                  const ValueKey<String>('ai-session-picker-archive-filter'),
-                ),
-                matching: find.text('Archived'),
-              ),
-            );
-            await tester.pumpAndSettle();
+            await showArchived(tester);
             await tester.tap(find.text('Old archived work'));
             await tester.pumpAndSettle();
 
@@ -2267,18 +2147,6 @@ void registerTmuxWindowNavigatorTests() {
                   );
             addTearDown(acpManager.dispose);
 
-            when(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: '/explicit',
-                maxPerTool: any(named: 'maxPerTool'),
-                toolName: any(named: 'toolName'),
-                tools: any(named: 'tools'),
-              ),
-            ).thenAnswer(
-              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
-            );
-
             TmuxNavigatorAction? action;
             await tester.pumpWidget(
               recentHost(
@@ -2302,10 +2170,7 @@ void registerTmuxWindowNavigatorTests() {
             );
             await tester.pumpAndSettle();
 
-            await tester.tap(find.text('History'));
-            await tester.pumpAndSettle();
-            await tester.tap(find.text('Codex'));
-            await tester.pumpAndSettle();
+            await openHistory(tester, 'Codex');
 
             // Backing session hides its archive button, and the unrelated
             // bridge's session is not merged into this bridge's picker.
@@ -2345,15 +2210,7 @@ void registerTmuxWindowNavigatorTests() {
 
             // Picking an archived session when unarchive fails shows the error
             // and aborts terminal resume.
-            await tester.tap(
-              find.descendant(
-                of: find.byKey(
-                  const ValueKey<String>('ai-session-picker-archive-filter'),
-                ),
-                matching: find.text('Archived'),
-              ),
-            );
-            await tester.pumpAndSettle();
+            await showArchived(tester);
             await tester.tap(find.text('Broken archived work'));
             await tester.pumpAndSettle();
 
@@ -2398,17 +2255,6 @@ void registerTmuxWindowNavigatorTests() {
               ];
             addTearDown(acpManager.dispose);
 
-            when(
-              () => discovery.discoverSessionsStream(
-                session,
-                workingDirectory: '/explicit',
-                maxPerTool: any(named: 'maxPerTool'),
-                toolName: any(named: 'toolName'),
-                tools: any(named: 'tools'),
-              ),
-            ).thenAnswer(
-              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
-            );
             const activeHermesInfo = ToolSessionInfo(
               toolName: 'Hermes',
               sessionId: 'ses-hermes-active',
@@ -2450,10 +2296,7 @@ void registerTmuxWindowNavigatorTests() {
             );
             await tester.pumpAndSettle();
 
-            await tester.tap(find.text('History'));
-            await tester.pumpAndSettle();
-            await tester.tap(find.text('Hermes'));
-            await tester.pumpAndSettle();
+            await openHistory(tester, 'Hermes');
 
             // Still-open terminal window is NOT re-injected into an
             // authoritative archive-filtered Active listing on reopen.
@@ -2505,7 +2348,7 @@ void registerTmuxWindowNavigatorTests() {
               ),
               if (confirmWindowClose != null)
                 confirmMuxWindowCloseNotifierProvider.overrideWith(
-                  _TestConfirmMuxWindowCloseNotifier.new,
+                  AlwaysConfirmCloseNotifier.new,
                 ),
               acpSessionManagerProvider.overrideWithValue(resolvedAcpManager),
               acpProvidersProvider.overrideWith(
@@ -3045,6 +2888,34 @@ void registerTmuxWindowNavigatorTests() {
                   MuxWindowNotification(seq: first + i, payload: payloads[i]),
               ],
             );
+        // Its program waits for the user to allow something.
+        TmuxWindow waiting({
+          bool isActive = false,
+          String? flags,
+          List<MuxWindowNotification> pending = const [],
+        }) => TmuxWindow(
+          index: 2,
+          id: '@2',
+          name: 'claude',
+          isActive: isActive,
+          flags: flags,
+          programStatus: const TerminalProgramStatus(
+            state: TerminalProgramState.blocked,
+            kind: TerminalProgramBlockedKind.permission,
+          ),
+          pendingNotifications: pending,
+        );
+        AcpChatActionsController attachedActions(Object owner) {
+          final actions = AcpChatActionsController();
+          addTearDown(actions.dispose);
+          return actions..attach(
+            owner,
+            openSearch: () {},
+            exportTranscript: () {},
+            resumeSession: () {},
+          );
+        }
+
         Future<void> show(WidgetTester tester, List<TmuxWindow> windows) async {
           events.add(TmuxWindowListEvent([shell, ...windows]));
           await tester.pumpAndSettle();
@@ -3380,16 +3251,8 @@ void registerTmuxWindowNavigatorTests() {
             addTearDown(composer.dispose);
             final usage = StreamController<AgentUsageRings?>.broadcast();
             addTearDown(usage.close);
-            final actions = AcpChatActionsController();
-            addTearDown(actions.dispose);
             final owner = Object();
-            actions
-              ..attach(
-                owner,
-                openSearch: () {},
-                exportTranscript: () {},
-                resumeSession: () {},
-              )
+            final actions = attachedActions(owner)
               ..updateActivityChip(
                 owner,
                 AcpChatActivityChip(
@@ -3466,17 +3329,9 @@ void registerTmuxWindowNavigatorTests() {
               sessions: [fakeAcpSession(key: nativeKey)],
             );
             addTearDown(acpManager.dispose);
-            final actions = AcpChatActionsController();
             final owner = Object();
             var chipTaps = 0;
-            addTearDown(actions.dispose);
-            actions
-              ..attach(
-                owner,
-                openSearch: () {},
-                exportTranscript: () {},
-                resumeSession: () {},
-              )
+            final actions = attachedActions(owner)
               ..updateActivityChip(
                 owner,
                 AcpChatActivityChip(
@@ -3613,16 +3468,8 @@ void registerTmuxWindowNavigatorTests() {
             );
             addTearDown(acpManager.dispose);
 
-            final actions = AcpChatActionsController();
             final owner = Object();
-            addTearDown(actions.dispose);
-            actions
-              ..attach(
-                owner,
-                openSearch: () {},
-                exportTranscript: () {},
-                resumeSession: () {},
-              )
+            final actions = attachedActions(owner)
               ..updateActivityChip(
                 owner,
                 AcpChatActivityChip(
@@ -3729,20 +3576,7 @@ void registerTmuxWindowNavigatorTests() {
           tester,
         ) async {
           await pumpBar(tester);
-          await show(tester, [
-            const TmuxWindow(
-              index: 2,
-              id: '@2',
-              name: 'claude',
-              isActive: false,
-              flags: '!',
-              programStatus: TerminalProgramStatus(
-                state: TerminalProgramState.blocked,
-                kind: TerminalProgramBlockedKind.permission,
-              ),
-            ),
-            ringing('@3', []),
-          ]);
+          await show(tester, [waiting(flags: '!'), ringing('@3', [])]);
           expect(notifications.shown.map((n) => (n.id, n.body)), [
             (
               buildWindowNotificationId(
@@ -3767,20 +3601,7 @@ void registerTmuxWindowNavigatorTests() {
           tester,
         ) async {
           await pumpBar(tester);
-          await show(tester, [
-            const TmuxWindow(
-              index: 2,
-              id: '@2',
-              name: 'claude',
-              isActive: false,
-              flags: '!',
-              programStatus: TerminalProgramStatus(
-                state: TerminalProgramState.blocked,
-                kind: TerminalProgramBlockedKind.permission,
-              ),
-            ),
-            ringing('@3', []),
-          ]);
+          await show(tester, [waiting(flags: '!'), ringing('@3', [])]);
           expect(notifications.shown, hasLength(2));
           await tester.pumpWidget(const SizedBox());
           expect(notifications.cleared, [
@@ -3817,16 +3638,8 @@ void registerTmuxWindowNavigatorTests() {
             agent('@2', ['9;Working on it']),
           ]);
           await show(tester, [
-            const TmuxWindow(
-              index: 2,
-              id: '@2',
-              name: 'claude',
-              isActive: false,
-              programStatus: TerminalProgramStatus(
-                state: TerminalProgramState.blocked,
-                kind: TerminalProgramBlockedKind.permission,
-              ),
-              pendingNotifications: [
+            waiting(
+              pending: const [
                 MuxWindowNotification(seq: 1, payload: '9;Working on it'),
                 MuxWindowNotification(seq: 2, payload: '9;Needs approval'),
               ],
@@ -3849,46 +3662,17 @@ void registerTmuxWindowNavigatorTests() {
         testWidgets('viewing a still-waiting window clears its kept bell', (
           tester,
         ) async {
-          const waiting = TerminalProgramStatus(
-            state: TerminalProgramState.blocked,
-            kind: TerminalProgramBlockedKind.permission,
-          );
           await pumpBar(tester);
-          await show(tester, [
-            const TmuxWindow(
-              index: 2,
-              id: '@2',
-              name: 'claude',
-              isActive: false,
-              flags: '!',
-              programStatus: waiting,
-            ),
-          ]);
+          await show(tester, [waiting(flags: '!')]);
           await tester.pumpWidget(const SizedBox());
           expect(notifications.cleared, isEmpty);
 
           // Reopened, the window still waits; once it is the one on screen,
           // its kept bell goes.
           await pumpBar(tester);
-          await show(tester, [
-            const TmuxWindow(
-              index: 2,
-              id: '@2',
-              name: 'claude',
-              isActive: false,
-              programStatus: waiting,
-            ),
-          ]);
+          await show(tester, [waiting()]);
           expect(notifications.cleared, isEmpty);
-          await show(tester, [
-            const TmuxWindow(
-              index: 2,
-              id: '@2',
-              name: 'claude',
-              isActive: true,
-              programStatus: waiting,
-            ),
-          ]);
+          await show(tester, [waiting(isActive: true)]);
           expect(notifications.cleared, [
             buildWindowNotificationId(
               session.hostId,
@@ -4381,12 +4165,12 @@ void registerTmuxWindowNavigatorTests() {
           );
           await tester.tap(find.text('Open'));
           await tester.pumpAndSettle();
-          expect(_windowsHeader(), findsOneWidget);
+          expect(windowsHeader(), findsOneWidget);
 
           await tester.sendKeyEvent(LogicalKeyboardKey.escape);
           await tester.pumpAndSettle();
 
-          expect(_windowsHeader(), findsNothing);
+          expect(windowsHeader(), findsNothing);
           expect(closed, isTrue);
           expect(selected, isNull);
         });
@@ -4449,7 +4233,7 @@ void registerTmuxWindowNavigatorTests() {
           expect(find.textContaining('“$title”'), findsOneWidget);
           await tester.tap(find.text('Cancel'));
           await tester.pumpAndSettle();
-          expect(_windowsHeader(), findsOneWidget);
+          expect(windowsHeader(), findsOneWidget);
         },
       );
 
@@ -4552,7 +4336,6 @@ void registerTmuxWindowNavigatorTests() {
         'loads AI session providers only after expanding the section',
         (tester) async {
           const tmuxSessionName = 'main';
-          final db = openTestDatabase();
 
           when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
             (_) async => const <AgentLaunchTool>{AgentLaunchTool.claudeCode},
@@ -4560,56 +4343,14 @@ void registerTmuxWindowNavigatorTests() {
 
           when(() => tmuxService.listWindows(session, tmuxSessionName))
               .thenAnswer((_) async => windows);
-          when(
-            () => discoveryService.discoverSessionsStream(
-              session,
-              workingDirectory: any(named: 'workingDirectory'),
-              maxPerTool: any(named: 'maxPerTool'),
-              toolName: any(named: 'toolName'),
-              tools: any(named: 'tools'),
-            ),
-          ).thenAnswer(
-            (_) => Stream<DiscoveredSessionsResult>.value(
-              DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
-            ),
-          );
+          when(() => _discoverAnySessions(discoveryService, session))
+              .thenAnswer(
+                (_) => Stream<DiscoveredSessionsResult>.value(
+                  DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+                ),
+              );
 
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                databaseProvider.overrideWithValue(db),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                agentLaunchPresetServiceProvider.overrideWithValue(
-                  presetService,
-                ),
-                agentSessionDiscoveryServiceProvider.overrideWithValue(
-                  discoveryService,
-                ),
-              ],
-              child: MaterialApp(
-                home: Scaffold(
-                  body: Consumer(
-                    builder: (context, ref, _) => TextButton(
-                      onPressed: () {
-                        unawaited(
-                          showTmuxNavigator(
-                            context: context,
-                            session: session,
-                            tmuxSessionName: tmuxSessionName,
-                            remoteMuxBackend: RemoteMuxBackend.tmux,
-                            remoteMultiplexerService: tmuxService,
-                            isProUser: true,
-                            startClisInYoloMode: false,
-                          ),
-                        );
-                      },
-                      child: const Text('Open'),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          );
+          await pumpNavigatorHost(tester, tmuxSessionName: tmuxSessionName);
 
           await tester.tap(find.text('Open'));
           await tester.pumpAndSettle();
@@ -4623,22 +4364,9 @@ void registerTmuxWindowNavigatorTests() {
           expect(find.text('Claude Code'), findsOneWidget);
           expect(find.byIcon(Icons.expand_more), findsOneWidget);
           expect(find.byIcon(Icons.expand_less), findsNothing);
-          verifyNever(
-            () => discoveryService.discoverSessionsStream(
-              session,
-              workingDirectory: any(named: 'workingDirectory'),
-              maxPerTool: any(named: 'maxPerTool'),
-              toolName: any(named: 'toolName'),
-              tools: any(named: 'tools'),
-            ),
-          );
+          verifyNever(() => _discoverAnySessions(discoveryService, session));
           verifyNever(() => tmuxService.detectInstalledAgentTools(session));
 
-          await tester.scrollUntilVisible(
-            find.text('Recent terminal sessions'),
-            160,
-            scrollable: find.byType(Scrollable).last,
-          );
           await tester.pump();
           await tester.tap(find.text('Recent terminal sessions'));
           await tester.pumpAndSettle();
@@ -4647,11 +4375,9 @@ void registerTmuxWindowNavigatorTests() {
           verify(() => tmuxService.detectInstalledAgentTools(session))
               .called(1);
           verify(
-            () => discoveryService.discoverSessionsStream(
+            () => _discoverAnySessions(
+              discoveryService,
               session,
-              workingDirectory: any(named: 'workingDirectory'),
-              maxPerTool: any(named: 'maxPerTool'),
-              toolName: any(named: 'toolName'),
               tools: [AgentLaunchTool.claudeCode],
             ),
           ).called(1);
@@ -4683,13 +4409,7 @@ void registerTmuxWindowNavigatorTests() {
           when(() => tmuxService.listWindows(session, tmuxSessionName))
               .thenAnswer((_) async => piWindows);
           when(
-            () => discoveryService.discoverSessionsStream(
-              session,
-              workingDirectory: any(named: 'workingDirectory'),
-              maxPerTool: any(named: 'maxPerTool'),
-              toolName: any(named: 'toolName'),
-              tools: any(named: 'tools'),
-            ),
+            () => _discoverAnySessions(discoveryService, session),
           ).thenAnswer(
             (invocation) => Stream<DiscoveredSessionsResult>.value(
               DiscoveredSessionsResult(
@@ -4749,15 +4469,9 @@ void registerTmuxWindowNavigatorTests() {
 
         when(() => tmuxService.listWindows(session, tmuxSessionName))
             .thenAnswer((_) async => windows);
-        when(
-          () => discoveryService.discoverSessionsStream(
-            session,
-            workingDirectory: any(named: 'workingDirectory'),
-            maxPerTool: any(named: 'maxPerTool'),
-            toolName: any(named: 'toolName'),
-            tools: any(named: 'tools'),
-          ),
-        ).thenAnswer((invocation) {
+        when(() => _discoverAnySessions(discoveryService, session)).thenAnswer((
+          invocation,
+        ) {
           final toolName = invocation.namedArguments[#toolName] as String?;
           return Stream<DiscoveredSessionsResult>.value(
             DiscoveredSessionsResult(
@@ -4823,21 +4537,11 @@ void registerTmuxWindowNavigatorTests() {
             (true, AgentLaunchTool.openCode, 'opencode2'),
             (false, AgentLaunchTool.copilotCli, 'github-copilot'),
           ]) {
-            final client = MockSshClient();
-            when(() => client.remoteVersion).thenReturn(
-              windows
+            final testSession = _navigatorSession(
+              connectionId: windows ? 301 : 302,
+              remoteVersion: windows
                   ? 'SSH-2.0-OpenSSH_for_Windows_9.5'
                   : 'SSH-2.0-OpenSSH_9.6',
-            );
-            final testSession = SshSession(
-              connectionId: windows ? 301 : 302,
-              hostId: 1,
-              client: client,
-              config: const SshConnectionConfig(
-                hostname: 'example.com',
-                port: 22,
-                username: 'demo',
-              ),
             );
             final mockTmux = _MockTmuxService();
             when(() => mockTmux.detectInstalledAgentTools(testSession))
@@ -5924,7 +5628,7 @@ void registerTmuxWindowNavigatorTests() {
 
           await tester.tap(find.text('Synchronized panel title'));
           await tester.pumpAndSettle();
-          expect(_windowsHeader(), findsNothing);
+          expect(windowsHeader(), findsNothing);
           if (showsChat) {
             // Re-tapping this row must not redirect to the bridge's first fork.
             expect(selected, isNull);
@@ -5964,8 +5668,25 @@ Widget _pickerHost(Future<void> Function(BuildContext) open) => MaterialApp(
   ),
 );
 
-SshSession _navigatorSession() =>
-    testSshSession(MockSshClient(), username: 'demo');
+SshSession _navigatorSession({int connectionId = 1, String? remoteVersion}) {
+  final client = MockSshClient();
+  when(() => client.remoteVersion).thenReturn(remoteVersion);
+  return testSshSession(client, connectionId: connectionId, username: 'demo');
+}
+
+/// A history scan of [session] for any agent, for `when` and `verify`.
+Stream<DiscoveredSessionsResult> _discoverAnySessions(
+  AgentSessionDiscoveryService discovery,
+  SshSession session, {
+  String? workingDirectory,
+  List<AgentLaunchTool>? tools,
+}) => discovery.discoverSessionsStream(
+  session,
+  workingDirectory: workingDirectory ?? any(named: 'workingDirectory'),
+  maxPerTool: any(named: 'maxPerTool'),
+  toolName: any(named: 'toolName'),
+  tools: tools ?? any(named: 'tools'),
+);
 
 List<AcpPlanEntry> _halfFinishedPlan(AcpPlanPriority nextPriority) => [
   const AcpPlanEntry(
