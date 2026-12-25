@@ -6,6 +6,13 @@ import 'package:crypto/crypto.dart' as crypto;
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 
+/// Derives a key with the platform's own code, or returns null if it cannot.
+typedef Pbkdf2NativeDerivation = Uint8List? Function({
+  required Uint8List password,
+  required Uint8List salt,
+  required int iterations,
+});
+
 /// Derives a 32-byte key with PBKDF2-HMAC-SHA256 (RFC 8018).
 ///
 /// Apple platforms run it in CommonCrypto, which uses the CPU's SHA-256
@@ -16,12 +23,10 @@ Uint8List derivePbkdf2Sha256({
   required Uint8List password,
   required Uint8List salt,
   required int iterations,
+  @visibleForTesting
+  Pbkdf2NativeDerivation native = derivePbkdf2Sha256WithCommonCrypto,
 }) =>
-    derivePbkdf2Sha256WithCommonCrypto(
-      password: password,
-      salt: salt,
-      iterations: iterations,
-    ) ??
+    native(password: password, salt: salt, iterations: iterations) ??
     derivePbkdf2Sha256InDart(
       password: password,
       salt: salt,

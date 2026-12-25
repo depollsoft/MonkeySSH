@@ -96,13 +96,43 @@ void registerPbkdf2Sha256Tests() {
             salt: salt,
             iterations: iterations,
           );
-          if (Platform.isMacOS) {
+          if (Platform.isMacOS || Platform.isIOS) {
             expect(_hex(native!), expected, reason: reason);
           } else {
             expect(native, isNull);
           }
         }
       }
+    });
+
+    test('uses the native key, and Dart only when there is none', () {
+      final password = utf8.encode('password');
+      final salt = utf8.encode('salt');
+      final nativeKey = Uint8List(32)..fillRange(0, 32, 7);
+      Uint8List derive(Uint8List? nativeResult) => derivePbkdf2Sha256(
+        password: password,
+        salt: salt,
+        iterations: 2,
+        native: ({required password, required salt, required iterations}) =>
+            nativeResult,
+      );
+      expect(derive(nativeKey), nativeKey);
+      expect(
+        derive(null),
+        derivePbkdf2Sha256InDart(password: password, salt: salt, iterations: 2),
+      );
+    });
+
+    test('returns no native key when CommonCrypto refuses the call', () {
+      // CommonCrypto rejects zero rounds.
+      expect(
+        derivePbkdf2Sha256WithCommonCrypto(
+          password: utf8.encode('password'),
+          salt: utf8.encode('salt'),
+          iterations: 0,
+        ),
+        isNull,
+      );
     });
   });
 }
