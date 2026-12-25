@@ -929,6 +929,12 @@ func TestHandoffTaskSendSwitchesOptionsAndKeepsSessionOnError(t *testing.T) {
 	if !strings.Contains(call2, `"configId":"mode"`) || !strings.Contains(call2, `"value":"code"`) {
 		t.Fatalf("task_send call2 = %s", call2)
 	}
+
+	// The next task starts with the agent's own defaults, not this task's.
+	text, isErr = rig.call("list_agents", `{"agent":"codex"}`)
+	if isErr || !strings.Contains(text, "gpt-5.4 [default]") || !strings.Contains(text, "plan [default]") {
+		t.Fatalf("list_agents = %q (err %v)", text, isErr)
+	}
 }
 
 func TestHandoffTaskSendSwitchesBackAModeTheAgentChanged(t *testing.T) {

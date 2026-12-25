@@ -1194,7 +1194,6 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 	}
 	s.mu.Lock()
 	task.sessionOpts.setSelectCurrent(spec.optionID, cmp.Or(reported, targetID))
-	s.recordKnownOptionsLocked(task.agent.ID, task.sessionOpts)
 	s.mu.Unlock()
 	return ""
 }
@@ -1256,7 +1255,6 @@ func (s *handoffBridgeState) applyHandoffBoolConfigOption(
 	}
 	s.mu.Lock()
 	task.sessionOpts.setBoolCurrent(opt.id, targetBool)
-	s.recordKnownOptionsLocked(task.agent.ID, task.sessionOpts)
 	s.mu.Unlock()
 	return ""
 }
