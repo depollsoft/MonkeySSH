@@ -785,8 +785,13 @@ func TestCachedListWindowsReportsADirectoryChangeJustBefore(t *testing.T) {
 	windowID := server.windows[1].id
 	server.mu.Unlock()
 
-	for _, directory := range []string{"/work/first", "/work/first-worktrees/fix"} {
-		server.handleWindowOutput(windowID, []byte("\x1b]7;file://"+directory+"\x07"))
+	for _, uri := range []string{"file:///C:/work/first", "file:///C:/work/first-worktrees/fix"} {
+		// Windows and Unix hosts write the same directory differently.
+		directory := pathFromOsc7(uri)
+		if directory == "" {
+			t.Fatalf("no directory in %q", uri)
+		}
+		server.handleWindowOutput(windowID, []byte("\x1b]7;"+uri+"\x07"))
 		peer.send(controlMessage{ID: directory, Type: "list_windows", Cached: true})
 		for {
 			response := peer.readNext()
