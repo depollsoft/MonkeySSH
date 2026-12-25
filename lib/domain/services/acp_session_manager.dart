@@ -764,88 +764,23 @@ class AcpSessionManager {
             ? AcpPermissionPolicy.yolo
             : AcpPermissionPolicy.ask);
 
-    return _promoteResolved(
-      hostId: hostId,
-      connectionId: connectionId,
-      windowId: windowId,
-      promoteConnector: promoteConnector,
-      launch: resolved,
-      cwd: workingDirectory.value!,
-      workspace: resolvedWorkspace.value!,
-      permissionPolicy: resolvedPolicy,
-      confirmInstall: confirmInstall,
-      chooseAuthentication: chooseAuthentication,
+    return _startWithinLimit(
+      '\u0000promote',
       replace: replace,
-      onSessionPublished: onSessionPublished,
-    );
-  }
-
-  Future<AcpSessionLaunchResult> _promoteResolved({
-    required int hostId,
-    required int? connectionId,
-    required String windowId,
-    required AcpTerminalWindowPromoteConnector promoteConnector,
-    required _ResolvedLaunch launch,
-    required String cwd,
-    required _ResolvedWorkspace workspace,
-    required AcpPermissionPolicy permissionPolicy,
-    required MonkeyMuxInstallConfirmation? confirmInstall,
-    required AcpAuthenticationChooser? chooseAuthentication,
-    required List<AcpSessionKey> replace,
-    required ValueChanged<AcpSessionKey>? onSessionPublished,
-  }) async {
-    try {
-      await _stopSessions(replace);
-    } on Object catch (error) {
-      return AcpSessionLaunchFailed(null, _mapBridgeError(error));
-    }
-
-    return _runOnBridges<AcpSessionLaunchResult>(
-      const <AcpBridgeKey>[],
-      () async {
-        final decision = _evaluate('\u0000promote');
-        if (_blockedByStartingLaunch(decision)) {
-          return _Continue(
-            _reservationsChanged().then(
-              (_) => _promoteResolved(
-                hostId: hostId,
-                connectionId: connectionId,
-                windowId: windowId,
-                promoteConnector: promoteConnector,
-                launch: launch,
-                cwd: cwd,
-                workspace: workspace,
-                permissionPolicy: permissionPolicy,
-                confirmInstall: confirmInstall,
-                chooseAuthentication: chooseAuthentication,
-                replace: const <AcpSessionKey>[],
-                onSessionPublished: onSessionPublished,
-              ),
-            ),
-          );
-        }
-        if (decision is AcpConcurrencyRequiresChoice) {
-          return _Done(AcpSessionLaunchBlocked(decision));
-        }
-
-        final reservation = _reserveSlot();
-        return _Continue(
-          _promoteBridgeAndAttach(
-            hostId: hostId,
-            connectionId: connectionId,
-            windowId: windowId,
-            promoteConnector: promoteConnector,
-            launch: launch,
-            cwd: cwd,
-            workspace: workspace,
-            permissionPolicy: permissionPolicy,
-            confirmInstall: confirmInstall,
-            chooseAuthentication: chooseAuthentication,
-            onSessionPublished: onSessionPublished,
-            reservation: reservation,
-          ),
-        );
-      },
+      start: (reservation) => _promoteBridgeAndAttach(
+        hostId: hostId,
+        connectionId: connectionId,
+        windowId: windowId,
+        promoteConnector: promoteConnector,
+        launch: resolved,
+        cwd: workingDirectory.value!,
+        workspace: resolvedWorkspace.value!,
+        permissionPolicy: resolvedPolicy,
+        confirmInstall: confirmInstall,
+        chooseAuthentication: chooseAuthentication,
+        onSessionPublished: onSessionPublished,
+        reservation: reservation,
+      ),
     );
   }
 
@@ -1006,8 +941,7 @@ class AcpSessionManager {
     );
   }
 
-  /// Starts a resolved launch on a fresh bridge: stops [replace], checks the
-  /// concurrency limit, and sets the session up outside the queue.
+  /// Starts a resolved launch on a fresh bridge, within the concurrency limit.
   Future<AcpSessionLaunchResult> _launchResolved({
     required int hostId,
     required _ResolvedLaunch launch,
@@ -1025,6 +959,37 @@ class AcpSessionManager {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     AcpPendingHandoffContext? pendingHandoffContext,
+  }) => _startWithinLimit(
+    existingSessionId == null ? '\u0000new' : '\u0000resume',
+    replace: replace,
+    cancelled: cancelled,
+    start: (reservation) => _startBridgeAndSession(
+      cancelled: cancelled,
+      hostId: hostId,
+      launch: launch,
+      cwd: cwd,
+      confirmInstall: confirmInstall,
+      chooseAuthentication: chooseAuthentication,
+      existingSessionId: existingSessionId,
+      permissionPolicy: permissionPolicy,
+      preserveHostYoloPermissions: preserveHostYoloPermissions,
+      workspace: workspace,
+      unarchiveFirst: unarchiveFirst,
+      fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+      hadConfirmedHistory: hadConfirmedHistory,
+      pendingHandoffContext: pendingHandoffContext,
+      onSessionPublished: onSessionPublished,
+      reservation: reservation,
+    ),
+  );
+
+  /// Stops [replace], checks the concurrency limit for [candidate], and runs
+  /// [start] outside the queue, holding a slot until its session is tracked.
+  Future<AcpSessionLaunchResult> _startWithinLimit(
+    String candidate, {
+    required List<AcpSessionKey> replace,
+    required Future<AcpSessionLaunchResult> Function(_SlotReservation) start,
+    bool Function()? cancelled,
   }) async {
     try {
       await _stopSessions(replace, cancelled: cancelled);
@@ -1040,30 +1005,15 @@ class AcpSessionManager {
             AcpSessionLaunchFailed(null, acpBackgroundReconnectDeferred),
           );
         }
-        final decision = _evaluate(
-          existingSessionId == null ? '\u0000new' : '\u0000resume',
-        );
+        final decision = _evaluate(candidate);
         if (_blockedByStartingLaunch(decision)) {
           return _Continue(
             _reservationsChanged().then(
-              (_) => _launchResolved(
-                cancelled: cancelled,
-                hostId: hostId,
-                launch: launch,
-                cwd: cwd,
-                workspace: workspace,
-                existingSessionId: existingSessionId,
-                permissionPolicy: permissionPolicy,
-                preserveHostYoloPermissions: preserveHostYoloPermissions,
-                confirmInstall: confirmInstall,
-                chooseAuthentication: chooseAuthentication,
+              (_) => _startWithinLimit(
+                candidate,
                 replace: const <AcpSessionKey>[],
-                unarchiveFirst: unarchiveFirst,
-                fallbackToFreshSessionOnMissing:
-                    fallbackToFreshSessionOnMissing,
-                hadConfirmedHistory: hadConfirmedHistory,
-                pendingHandoffContext: pendingHandoffContext,
-                onSessionPublished: onSessionPublished,
+                start: start,
+                cancelled: cancelled,
               ),
             ),
           );
@@ -1071,29 +1021,7 @@ class AcpSessionManager {
         if (decision is AcpConcurrencyRequiresChoice) {
           return _Done(AcpSessionLaunchBlocked(decision));
         }
-
-        // The bridge start, the agent's setup and any history load run
-        // outside the queue, holding this slot until the session is tracked.
-        return _Continue(
-          _startBridgeAndSession(
-            cancelled: cancelled,
-            hostId: hostId,
-            launch: launch,
-            cwd: cwd,
-            confirmInstall: confirmInstall,
-            chooseAuthentication: chooseAuthentication,
-            existingSessionId: existingSessionId,
-            permissionPolicy: permissionPolicy,
-            preserveHostYoloPermissions: preserveHostYoloPermissions,
-            workspace: workspace,
-            unarchiveFirst: unarchiveFirst,
-            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
-            hadConfirmedHistory: hadConfirmedHistory,
-            pendingHandoffContext: pendingHandoffContext,
-            onSessionPublished: onSessionPublished,
-            reservation: _reserveSlot(),
-          ),
-        );
+        return _Continue(start(_reserveSlot()));
       },
     );
   }
@@ -10068,24 +9996,13 @@ class _SessionController {
       final mapped = _mapPromptError(failure!);
       if (running || justEnded) {
         if (running) _stopDetachedTurnMonitor();
-        _backgroundWork.endAgentTurn();
-        final restoreModel =
-            rollbackModel && _state.activeModel == turnModelChange.activeModel;
-        _update(
-          (s) => s.copyWith(
-            backgroundWork: _effectiveBackgroundWork(),
-            status: mapped.kind.requiresAuthentication
-                ? AcpConnectionStatus.authenticationRequired
-                : s.status,
-            pendingAuthentication: mapped.kind.requiresAuthentication,
-            promptStatus: AcpPromptStatus.idle,
-            activeModel: restoreModel ? turnModelChange.previousModel : null,
-            clearActiveModel:
-                restoreModel && turnModelChange.previousModel == null,
-            error: mapped,
-            timeline: timeline,
-          ),
-          syncActiveModel: !restoreModel,
+        _publishPromptFailure(
+          mapped,
+          timeline: timeline,
+          undoneModelChange:
+              rollbackModel && _state.activeModel == turnModelChange.activeModel
+              ? turnModelChange
+              : null,
         );
       } else if (refused) {
         final restoreModel =
@@ -15489,40 +15406,22 @@ class _SessionController {
         turn.recordError(seq, mapped);
       }
       if (!_disposed) {
-        _update(
-          (s) => s.copyWith(
-            status: mapped.kind.requiresAuthentication
-                ? AcpConnectionStatus.authenticationRequired
-                : s.status,
-            pendingAuthentication: mapped.kind.requiresAuthentication,
-            error: recordTurnError ? mapped : null,
-            activeModel: rollbackModel ? modelChange.previousModel : null,
-            clearActiveModel:
-                rollbackModel && modelChange.previousModel == null,
-            timeline: rolledBackTimeline,
-          ),
-          syncActiveModel: !rollbackModel,
+        _publishPromptFailure(
+          mapped,
+          timeline: rolledBackTimeline,
+          undoneModelChange: rollbackModel ? modelChange : null,
+          endsTurn: false,
+          showsError: recordTurnError,
         );
       }
       if (turn.finish(seq) && !turn.detachedOrigin) {
         _finalizeConcurrentV1Turn(turn, promptAttachment);
       }
     } else {
-      _backgroundWork.endAgentTurn();
-      _update(
-        (s) => s.copyWith(
-          backgroundWork: _effectiveBackgroundWork(),
-          status: mapped.kind.requiresAuthentication
-              ? AcpConnectionStatus.authenticationRequired
-              : s.status,
-          pendingAuthentication: mapped.kind.requiresAuthentication,
-          promptStatus: AcpPromptStatus.idle,
-          activeModel: rollbackModel ? modelChange.previousModel : null,
-          clearActiveModel: rollbackModel && modelChange.previousModel == null,
-          error: mapped,
-          timeline: rolledBackTimeline,
-        ),
-        syncActiveModel: !rollbackModel,
+      _publishPromptFailure(
+        mapped,
+        timeline: rolledBackTimeline,
+        undoneModelChange: rollbackModel ? modelChange : null,
       );
     }
     if (!queued.completer.isCompleted) {
@@ -15535,6 +15434,36 @@ class _SessionController {
         stackTrace,
       );
     }
+  }
+
+  /// Shows that a prompt failed with [error]. Without [endsTurn], other
+  /// prompts keep its turn open.
+  void _publishPromptFailure(
+    AcpSessionError error, {
+    AcpTimeline? timeline,
+    _TurnModelChange? undoneModelChange,
+    bool endsTurn = true,
+    bool showsError = true,
+  }) {
+    if (endsTurn) _backgroundWork.endAgentTurn();
+    final needsAuthentication = error.kind.requiresAuthentication;
+    _update(
+      (s) => s.copyWith(
+        backgroundWork: endsTurn ? _effectiveBackgroundWork() : null,
+        status: needsAuthentication
+            ? AcpConnectionStatus.authenticationRequired
+            : null,
+        pendingAuthentication: needsAuthentication,
+        promptStatus: endsTurn ? AcpPromptStatus.idle : null,
+        activeModel: undoneModelChange?.previousModel,
+        clearActiveModel:
+            undoneModelChange != null &&
+            undoneModelChange.previousModel == null,
+        error: showsError ? error : null,
+        timeline: timeline,
+      ),
+      syncActiveModel: undoneModelChange == null,
+    );
   }
 
   void _finalizeConcurrentV1Turn(
@@ -15569,18 +15498,7 @@ class _SessionController {
         ),
       );
     } else if (turn.lastError case final mapped?) {
-      _backgroundWork.endAgentTurn();
-      _update(
-        (s) => s.copyWith(
-          backgroundWork: _effectiveBackgroundWork(),
-          status: mapped.kind.requiresAuthentication
-              ? AcpConnectionStatus.authenticationRequired
-              : s.status,
-          pendingAuthentication: mapped.kind.requiresAuthentication,
-          promptStatus: AcpPromptStatus.idle,
-          error: mapped,
-        ),
-      );
+      _publishPromptFailure(mapped);
     } else {
       _backgroundWork.endAgentTurn();
       _update(
@@ -16187,19 +16105,9 @@ class _SessionController {
         return;
       }
       _applyReceivedSessionUpdates();
-      final mapped = _mapPromptError(error);
-      _backgroundWork.endAgentTurn();
-      _update(
-        (s) => s.copyWith(
-          backgroundWork: _effectiveBackgroundWork(),
-          status: mapped.kind.requiresAuthentication
-              ? AcpConnectionStatus.authenticationRequired
-              : s.status,
-          pendingAuthentication: mapped.kind.requiresAuthentication,
-          promptStatus: AcpPromptStatus.idle,
-          error: mapped,
-          timeline: _timelineBuilder.snapshot(),
-        ),
+      _publishPromptFailure(
+        _mapPromptError(error),
+        timeline: _timelineBuilder.snapshot(),
       );
       if (!queued.completer.isCompleted) {
         queued.completer.completeError(
@@ -16551,22 +16459,12 @@ class _SessionController {
           }
           final AcpPromptResult result;
           if (ackOrResult.isAsyncAck && v2Turn != null) {
-            v2Turn.inserted = true;
-            if (v2Turn.bufferedFastIdleOutcome case final fastOutcome?) {
-              if (identical(_pendingV2Turn, v2Turn)) {
-                _pendingV2Turn = null;
-              }
-              v2Turn.settle(fastOutcome);
-            }
             final outcome = await v2Turn.completer.future;
             if (outcome.error case final turnError?) {
               Error.throwWithStackTrace(turnError, StackTrace.current);
             }
             result = outcome.result!;
           } else {
-            if (identical(_pendingV2Turn, v2Turn)) {
-              _pendingV2Turn = null;
-            }
             result = ackOrResult;
           }
           if (trackingHandoffDelivery && _handoffDeliveryInFlight) {
@@ -17697,9 +17595,6 @@ class _SessionController {
   /// in-place bridge replacement request.
   Future<void> _suspendForBridgeReplacement() async {
     _stopDetachedTurnMonitor();
-    _failPendingV2Turn(const AcpConnectionClosedException());
-    _liveRootExecutionState = null;
-    _appliedRootExecutionState = null;
     _unpromptedTurnGeneration++;
     _copilotBridge?.reset();
     await _cancelSubscriptions();
@@ -18721,9 +18616,6 @@ class _SessionController {
     _endCatchUp();
     _backgroundWork.dispose();
     _stopDetachedTurnMonitor();
-    _failPendingV2Turn(const AcpConnectionClosedException());
-    _liveRootExecutionState = null;
-    _appliedRootExecutionState = null;
     _unpromptedTurnGeneration++;
     _copilotBridge?.reset();
     while (_promptQueue.isNotEmpty) {
