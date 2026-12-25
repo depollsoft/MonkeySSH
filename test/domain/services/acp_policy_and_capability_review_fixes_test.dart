@@ -166,11 +166,6 @@ void main() {
             name: 'Always',
             kind: AcpPermissionOptionKind.allowAlways,
           ),
-          AcpPermissionOption(
-            id: 'reject',
-            name: 'Reject',
-            kind: AcpPermissionOptionKind.rejectOnce,
-          ),
         ],
       );
 
@@ -426,6 +421,18 @@ void main() {
       expect(transport.responseFor('p-chunk-ok')?['result'], {
         'outcome': {'outcome': 'selected', 'optionId': 'once'},
       });
+
+      // clearTrackedToolCalls drops tracked state for ended synthetic sessions.
+      service
+        ..observeToolCallUpdate(
+          'copilot-task:sub-1',
+          const AcpToolCallUpdate(
+            toolCallId: 'sub-call',
+            toolKind: AcpToolKind.edit,
+            locations: [AcpToolLocation(path: '/workspace/sub.dart')],
+          ),
+        )
+        ..clearTrackedToolCalls('copilot-task:sub-1');
     });
   });
 
