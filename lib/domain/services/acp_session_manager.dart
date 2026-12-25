@@ -9628,12 +9628,14 @@ class _SessionController {
     }
     // Shown once the conversation has loaded, unless that already has it.
     String? messageId;
-    if (_historyLoadDone == null &&
-        content.isNotEmpty &&
-        peer?.queueId == null) {
+    if (content.isNotEmpty && peer?.queueId == null) {
       // The conversation may be here already, and then takes the answer
-      // before the prompt is shown. A load replaces both.
-      _applyReceivedSessionUpdates();
+      // before the prompt is shown. A load that brings it replaces both.
+      if (_loadingTimelineBuilder == null) {
+        _applyReceivedSessionUpdates();
+      } else {
+        _applyLoadReplayedTail();
+      }
       messageId = _appendRemotePrompt(content, peer);
     }
     if (_heldRemotePrompts.length >= _maxHeldRemotePrompts) {
@@ -9641,7 +9643,10 @@ class _SessionController {
       final placed = _heldRemotePrompts.indexWhere(
         (prompt) => prompt.messageId != null,
       );
-      if (placed < 0) return;
+      if (placed < 0) {
+        _historyGap = true;
+        return;
+      }
       final prompt = _heldRemotePrompts.removeAt(placed);
       if (placed < _heldRemotePromptsBeforeLoad) _heldRemotePromptsBeforeLoad--;
       _rememberPeerPrompt(prompt.requestId, prompt.messageId);
@@ -9652,6 +9657,15 @@ class _SessionController {
       peer: peer,
       messageId: messageId,
     ));
+  }
+
+  /// Puts what the attach replayed ahead of a load into the conversation that
+  /// the load may replace.
+  void _applyLoadReplayedTail() {
+    for (final notification in _loadReplayedTail) {
+      _applyUpdateToTimeline(notification, _timelineBuilder);
+    }
+    _loadReplayedTail.clear();
   }
 
   /// Keeps which message a withdrawal of [requestId] takes out.
@@ -10307,9 +10321,11 @@ class _SessionController {
     }
     var shown = false;
     for (final (index, prompt) in held.indexed) {
+      final placed = prompt.messageId;
       // The load has what the host asked before it was answered, though it
       // may read differently there.
-      if (index < firstNew || (index < beforeLoad && prompt.peer == null)) {
+      if ((placed == null || !_timelineBuilder.hasUserMessage(placed)) &&
+          (index < firstNew || (index < beforeLoad && prompt.peer == null))) {
         continue;
       }
       shown = true;
@@ -12481,9 +12497,7 @@ class _SessionController {
       if (!revoked && (!loaded || historyLost || !hasHistory)) {
         // The load did not bring the conversation: keep what the bridge
         // replayed.
-        for (final notification in replayedTail) {
-          _applyUpdateToTimeline(notification, _timelineBuilder);
-        }
+        _applyLoadReplayedTail();
       }
       if (!revoked &&
           loaded &&
@@ -12572,11 +12586,7 @@ class _SessionController {
           _rewoundChildren.removeAll(_childrenBackInLoad ?? const {});
         }
         _childrenBackInLoad = null;
-        if (!hasHistory) _heldRemotePromptsBeforeLoad = 0;
       } else if (!revoked && replayed != null) {
-        // The conversation that stays has none of the prompts that came
-        // meanwhile.
-        _heldRemotePromptsBeforeLoad = 0;
         // Only the local answers survive a discarded replay. An adopted
         // replay already has them in order among the provider's messages.
         _timelineBuilder.retainQuestionResponsesFrom(replayed);
@@ -18842,10 +18852,7 @@ class _SessionController {
     if (abandonedLoad != null) {
       // Until then the conversation stays as it was, with the tail the load
       // held back, and takes later output itself.
-      for (final notification in _loadReplayedTail) {
-        _applyUpdateToTimeline(notification, _timelineBuilder);
-      }
-      _loadReplayedTail.clear();
+      _applyLoadReplayedTail();
       _loadingTimelineBuilder = null;
       _loadingChildLabels = null;
       _deferredLoadLabelFields = null;
