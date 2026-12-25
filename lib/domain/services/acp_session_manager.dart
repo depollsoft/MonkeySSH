@@ -14748,7 +14748,10 @@ class _SessionController {
           fields: {'errorType': error.runtimeType},
         );
       }
-      if (!superseded()) {
+      final shows = !superseded();
+      // Before the chat changes, which saves it: one that waits is not saved.
+      if (identical(waiting, _rewoundRest)) _rewoundRest = null;
+      if (shows) {
         _takeRewoundRest(
           rest,
           placed: placed,
@@ -14758,7 +14761,6 @@ class _SessionController {
           known: rest == null ? const {} : known,
         );
       }
-      if (identical(waiting, _rewoundRest)) _rewoundRest = null;
       done.complete();
     }());
   }
