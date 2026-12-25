@@ -129,6 +129,7 @@ import '../../helpers/fake_wakelock_plus_platform.dart';
 import '../../helpers/mocks.dart' show MockSSHSession;
 import '../../helpers/prompt_rail.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
+import '../../helpers/test_slice.dart';
 import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
 import '../../support/fake_agent_worktree.dart';
@@ -1441,7 +1442,16 @@ TextEditingValue _editingValue(String text, {required int selectionOffset}) =>
       ),
     );
 
-void registerTerminalScreenTests({required int partIndex}) {
+/// Registers one part of the suite, or one of the [slices] of that part.
+void registerTerminalScreenTests({
+  required int partIndex,
+  int slice = 0,
+  int slices = 1,
+}) {
+  final tests = TestSlice(slice, count: slices);
+  final test = tests.test;
+  final testWidgets = tests.testWidgets;
+
   setUpAll(() {
     registerFallbackValue(const SSHPtyConfig());
     registerFallbackValue(const HostsCompanion());
