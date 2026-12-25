@@ -739,6 +739,10 @@ void main() {
       start(turns: 200);
       view();
       await settle();
+      history.rest();
+      final prompts = history.restedSize;
+      view();
+      await settle();
       reads('Prompt 195', nearStart: true);
       await settle();
       for (var page = 0; page < 25; page++) {
@@ -746,7 +750,7 @@ void main() {
         await settle();
       }
       expect(rowsOf(view()), turns(65, 200));
-      final before = history.size;
+      final before = history.view(session).session.timeline;
       final anchor = view().entries.firstWhere(
         (row) => describe(row) == 'Prompt 98',
       );
@@ -755,7 +759,10 @@ void main() {
       final rows = rowsOf(view());
       expect(rows, turns(80, 115));
       expect(history.isDetached, isTrue);
-      expect(history.size, lessThan(before ~/ 3));
+      expect(
+        history.restedSize - prompts,
+        lessThan(domain.approximateTimelineBytes(before) ~/ 3),
+      );
       expect(dotsOf(view()), allPrompts(200));
 
       // It goes on both ways from there.
@@ -777,6 +784,135 @@ void main() {
       expect(rowsOf(view()), turns(30, 40));
       expect(history.isDetached, isFalse);
     });
+  });
+
+  group('a chat that leaves the screen', () {
+    /// The reader is at turn 31, on a page that ends where the live timeline
+    /// starts.
+    Future<void> readBack({int turns = 40, String row = 'Prompt 31'}) async {
+      start(turns: turns);
+      view();
+      await settle();
+      reads('Prompt 35', nearStart: true);
+      await settle();
+      reads(row);
+    }
+
+    test('does not get what was on its way', () async {
+      await readBack();
+      final answers = host.gate = Completer<void>();
+      reads('Prompt 31', nearStart: true);
+      final opening = open(3);
+      await settle();
+      history.rest();
+      final size = history.restedSize;
+      answers.complete();
+      host.gate = null;
+      await opening;
+      await settle();
+      expect(rowsOf(view()), turns(30, 40));
+      expect(history.restedSize, size);
+
+      // It asks anew once it is back.
+      await catchUp();
+      reads('Prompt 31', nearStart: true);
+      await catchUp();
+      expect(rowsOf(view()), turns(25, 40));
+      await open(3);
+      expect(rowsOf(view()).first, 'Prompt 3');
+    });
+
+    test('lets go of the live timeline that is not next to it', () async {
+      await readBack();
+      await open(3);
+      final page = view().entries.first.id;
+      history
+        ..show(firstRow: page, lastRow: page, nearStart: false, nearEnd: false)
+        ..rest();
+      final size = history.restedSize;
+
+      // However long the rest of the conversation is.
+      FakeHistoryHost.apply(live, [
+        {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'long',
+          'content': {'type': 'text', 'text': 'x' * 100000},
+        },
+      ]);
+      session = FakeHistoryHost.session(live.snapshot());
+      expect(rowsOf(view()).first, 'Prompt 3');
+      history.rest();
+      expect(history.restedSize, size);
+    });
+
+    test('counts the live timeline that is next to it', () async {
+      await readBack(row: 'Prompt 34');
+      history.rest();
+      final size = history.restedSize;
+      FakeHistoryHost.apply(live, [
+        {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'long',
+          'content': {'type': 'text', 'text': 'x' * 100000},
+        },
+      ]);
+      session = FakeHistoryHost.session(live.snapshot());
+      view();
+      history.rest();
+      expect(history.isDetached, isFalse);
+      expect(history.restedSize, greaterThan(size + 100000));
+    });
+
+    test('counts the list of prompts', () async {
+      final sizes = <int>[];
+      for (final turns in [40, 240]) {
+        start(turns: turns);
+        view();
+        await settle();
+        history.rest();
+        sizes.add(history.restedSize);
+      }
+      expect(sizes.last - sizes.first, greaterThan(200 * 'Prompt 1'.length));
+    });
+
+    for (final (what, isDetached) in [
+      ('on an older page', true),
+      ('at the newest messages', false),
+    ]) {
+      test('notices a new copy and a rewind $what', () async {
+        for (final isCopy in [true, false]) {
+          start(hasCursors: true);
+          view();
+          await settle();
+          if (isDetached) {
+            await open(10);
+            reads('Prompt 11');
+          } else {
+            reads('Answer 39');
+          }
+          final lost = history.lostPlaces;
+          history.rest();
+          if (isCopy) {
+            live = host.live(turns: 3);
+          } else {
+            FakeHistoryHost.apply(live, host.rewind(turns: 38));
+          }
+          session = FakeHistoryHost.session(live.snapshot());
+          await catchUp();
+          if (isDetached) {
+            expect(rowsOf(view()), turns(10, 15));
+            expect(history.lostPlaces, lost);
+            await readOn();
+            expect(rowsOf(view()), turns(10, isCopy ? 40 : 38));
+          } else {
+            expect(rowsOf(view()), isCopy ? turns(37, 40) : turns(35, 38));
+            // Messages that are gone cannot be gone back to.
+            expect(history.lostPlaces, isCopy ? lost : lost + 1);
+          }
+          expect(dotsOf(view()), allPrompts(isCopy ? 40 : 38));
+        }
+      });
+    }
   });
 
   group('the chats that are not on screen', () {
@@ -839,7 +975,7 @@ void main() {
       addTearDown(one.dispose);
       chats = chats.take(1).toList();
       await readAll(one);
-      final size = one.of(chats.single.key).size;
+      final size = one.of(chats.single.key).restedSize;
       expect(size, greaterThan(0));
 
       chats = manager.state.sessions.toList();
@@ -847,6 +983,36 @@ void main() {
       addTearDown(histories.dispose);
       await readAll(histories);
       expect(kept(histories), [17, 18, 19]);
+    });
+
+    test('leave their room once their session is gone', () async {
+      final histories = AcpChatHistories(manager);
+      await readAll(histories);
+      final size = histories.of(chats.first.key).restedSize;
+      histories.dispose();
+
+      final few = AcpChatHistories(manager, maxHiddenBytes: size * 3);
+      addTearDown(few.dispose);
+      chats = chats.take(3).toList();
+      await readAll(few);
+      manager.emit(AcpSessionManagerState(sessions: chats.sublist(0, 2)));
+      // The one viewed last has no session any more.
+      final gone = few.of(chats.last.key);
+      final more = chats.first.copyWith(
+        key: AcpSessionKey.of(
+          hostId: 1,
+          providerId: 'claude',
+          bridgeId: 'another',
+          acpSessionId: FakeHistoryHost.sessionId,
+        ),
+      );
+      manager.emit(AcpSessionManagerState(sessions: [...chats.take(2), more]));
+      final before = chats;
+      chats = [more];
+      await readAll(few);
+      chats = before;
+      expect(kept(few), containsAll([0, 1]));
+      expect(few.of(chats.last.key), isNot(same(gone)));
     });
 
     test('are forgotten with their session', () async {
