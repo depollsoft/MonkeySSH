@@ -404,7 +404,6 @@ void main() {
               hostLabel: host.label,
               providerLabel: 'Codex',
               since: DateTime(2026),
-              tracked: true,
             ),
         ],
       );

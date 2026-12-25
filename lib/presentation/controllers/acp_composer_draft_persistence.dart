@@ -21,9 +21,9 @@ const Duration kAcpComposerDraftSaveDelay = Duration(milliseconds: 750);
 /// sends, empties or dismisses it, even across composers for the same
 /// session. Restoring never sends anything.
 ///
-/// Edits, caret moves included, are saved [saveDelay] after the user stops,
-/// and at once when the app leaves the foreground or the composer goes away.
-/// An emptied draft, including one just accepted by
+/// Edits, caret moves included, are saved [kAcpComposerDraftSaveDelay] after
+/// the user stops, and at once when the app leaves the foreground or the
+/// composer goes away. An emptied draft, including one just accepted by
 /// [AcpComposerController.send], is deleted straight away.
 ///
 /// Nothing is written until the saved draft has been read, so an empty
@@ -34,16 +34,12 @@ class AcpComposerDraftPersistence {
   AcpComposerDraftPersistence({
     required AcpComposerController controller,
     required AcpComposerDraftStore store,
-    this.saveDelay = kAcpComposerDraftSaveDelay,
   }) : _controller = controller,
        _store = store,
        _identity = AcpComposerDraftIdentity.of(controller.sessionKey);
 
   final AcpComposerController _controller;
   final AcpComposerDraftStore _store;
-
-  /// Delay after the last edit before saving.
-  final Duration saveDelay;
 
   AcpComposerDraftIdentity _identity;
   AppLifecycleListener? _lifecycle;
@@ -207,7 +203,7 @@ class AcpComposerDraftPersistence {
     }
     _dirty = true;
     _saveTimer?.cancel();
-    _saveTimer = Timer(saveDelay, () => unawaited(flush()));
+    _saveTimer = Timer(kAcpComposerDraftSaveDelay, () => unawaited(flush()));
   }
 
   bool _sameAttachments(List<AcpAttachmentDraft> attachments) {

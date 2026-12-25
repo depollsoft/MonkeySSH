@@ -363,10 +363,6 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
     if (widget.entry.status == AcpStreamStatus.streaming) {
       return _expanded ? 'Thinking…' : (_summary ?? 'Thinking…');
     }
-    final title = widget.entry.title?.trim();
-    if (title != null && title.isNotEmpty) {
-      return title;
-    }
     if (_expanded) {
       return 'Thinking';
     }

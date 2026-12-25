@@ -201,9 +201,6 @@ final class AcpOngoingAgentNode {
       agent.statusLabel.trim().toLowerCase() == 'needs input' ||
       items.any((item) => item.phase == AcpActivityPhase.needsInput) ||
       subagents.any((child) => child.needsInput);
-
-  /// Whether this node has any nested child subagents or subtasks.
-  bool get hasChildren => subagents.isNotEmpty || items.isNotEmpty;
 }
 
 /// Partition of the ongoing activity panel into root decisions, nested
@@ -229,10 +226,6 @@ final class AcpOngoingActivityTree {
   /// Ongoing root work items (tools, terminals, background commands, watches,
   /// schedules) that do not belong to a listed subagent.
   final List<AcpOngoingItem> rootWork;
-
-  /// Whether there is nothing to render.
-  bool get isEmpty =>
-      rootDecisions.isEmpty && agents.isEmpty && rootWork.isEmpty;
 }
 
 int _phasePriority(AcpActivityPhase phase) => switch (phase) {
@@ -533,7 +526,7 @@ List<AcpOngoingItem> acpOngoingActivity(
           toolOwnerGroups[toolCall.id] = ownerGroupId;
         }
         if (session.liveTools.containsKey(toolCall.id) ||
-            acpIsBackgroundActivity(session, toolCall.id)) {
+            session.backgroundWork.containsToolCall(toolCall.id)) {
           toolRows[toolCall.id] = (
             title: reasonOf(toolCall.id) ?? toolCall.title,
             owner: ownerLabel,
@@ -660,7 +653,7 @@ List<AcpOngoingItem> acpOngoingActivity(
   for (final entry in session.liveTools.entries) {
     final tool = entry.value;
     if (session.childStates[tool.sessionId]?.status == 'idle' ||
-        acpIsBackgroundActivity(session, entry.key) ||
+        session.backgroundWork.containsToolCall(entry.key) ||
         blockedTools.contains(entry.key) ||
         attachedTools.contains(entry.key) ||
         tool.terminalIds.any(

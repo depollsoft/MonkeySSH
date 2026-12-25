@@ -32,8 +32,7 @@ final class AcpChoiceSections {
 }
 
 /// Converts an [AcpSelectConfigOption] into flat [AcpQuickChoice] entries that
-/// preserve each grouped item's [AcpQuickChoice.group] and
-/// [AcpQuickChoice.name].
+/// preserve each grouped item's [AcpQuickChoice.group].
 ///
 /// [AcpQuickChoice.label] stays the item name so compact pills and summaries
 /// show the model rather than a long provider prefix, while pickers and
@@ -130,7 +129,6 @@ List<AcpQuickChoice> inferAcpModelChoiceGroups(List<AcpQuickChoice> choices) {
             split.group,
           ),
           group: split.group,
-          name: split.name,
         )
       else
         choices[i],
@@ -176,7 +174,6 @@ AcpQuickChoice _groupedChoice({
     label: itemName,
     description: description,
     group: groupName.isEmpty ? null : groupName,
-    name: itemName,
   );
 }
 

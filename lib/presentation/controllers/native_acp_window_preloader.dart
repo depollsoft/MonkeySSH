@@ -835,9 +835,6 @@ class NativeAcpWindowPreloader {
     return indexA.compareTo(indexB);
   }
 
-  /// Whether a client other than this device holds the input. A lease of
-  /// this device's own earlier connection is taken back. Device labels are
-  /// coarse, so one of two devices of the same kind can pass for the other.
   /// Records why a window was left unattached. The reason is one of this
   /// file's own labels, never anything from the host.
   void _logSkipped(int hostId, String reason) => _diagnostics.debug(
@@ -846,6 +843,9 @@ class NativeAcpWindowPreloader {
     fields: {'hostId': hostId, 'reason': reason},
   );
 
+  /// Whether a client other than this device holds the input. A lease of
+  /// this device's own earlier connection is taken back. Device labels are
+  /// coarse, so one of two devices of the same kind can pass for the other.
   bool _heldByAnotherDevice(MonkeyMuxAcpBridgeMetadata bridge) {
     final writer = bridge.writer;
     // A device that shares the chat is joined, not displaced.

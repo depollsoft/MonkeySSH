@@ -51,7 +51,6 @@ WaitingOnYouItem _item({
   int hostId = 2,
   String? sessionId,
   String title = 'Fix the flaky test',
-  bool tracked = true,
 }) => WaitingOnYouItem(
   reason: reason,
   key: AcpSessionKey.of(
@@ -65,7 +64,6 @@ WaitingOnYouItem _item({
   providerLabel: 'Claude Code',
   cwdSummary: '…/api',
   since: DateTime(2026, 1, 1, 11, 55),
-  tracked: tracked,
 );
 
 Widget _harness({
@@ -149,9 +147,12 @@ void registerWidgetConnectionsWaitingSectionTests() {
       expect(_chevron, findsNWidgets(2));
 
       await tester.tap(find.text('Fix the flaky test'));
-      expect(opened, [permission.chatLocation]);
+      expect(opened, [permission.terminalLocation()]);
       await tester.tap(_chevron.last);
-      expect(opened, [permission.chatLocation, signIn.chatLocation]);
+      expect(opened, [
+        permission.terminalLocation(),
+        signIn.terminalLocation(),
+      ]);
     });
 
     testWidgets(
@@ -278,7 +279,6 @@ void registerWidgetConnectionsWaitingSectionTests() {
           providerLabel: 'Codex',
           cwdSummary: '…/billing-service',
           since: DateTime(2026, 1, 1, 11, 56),
-          tracked: false,
         );
         await tester.pumpWidget(_harness(items: [item], opened: []));
         final details = tester.renderObject<RenderParagraph>(
@@ -304,7 +304,7 @@ void registerWidgetConnectionsWaitingSectionTests() {
     group('opening an untracked session', () {
       late MockMonkeyMuxService monkeyMux;
       late Completer<List<TmuxWindow>> windows;
-      final item = _item(tracked: false, reason: AttentionReason.hostRequest);
+      final item = _item(reason: AttentionReason.hostRequest);
 
       // Created inside each test body so the completion runs in the test's
       // fake-async zone.

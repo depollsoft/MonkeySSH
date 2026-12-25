@@ -212,11 +212,7 @@ final class HostBridgeMetadata {
 /// Polling stops as soon as the last watcher leaves; the snapshot is kept for
 /// [connectionAttentionRetainAfterHidden] so a closing dialog does not flash
 /// rows, then dropped.
-final connectionBridgeMetadataProvider = _bridgePollerProvider;
-
-// Keep the poller's lifecycle API private to this file. Consumers can share
-// or wrap the public snapshot without adding a second poller.
-final _bridgePollerProvider =
+final connectionBridgeMetadataProvider =
     NotifierProvider.autoDispose<
       ConnectionBridgeMetadataNotifier,
       HostBridgeMetadata
@@ -550,7 +546,6 @@ final class WaitingOnYouItem extends WaitingEntry {
     required super.title,
     required super.providerLabel,
     required super.since,
-    required this.tracked,
     this.cwdSummary,
     this.request,
     this.reported = false,
@@ -562,9 +557,6 @@ final class WaitingOnYouItem extends WaitingEntry {
 
   /// Short working-directory summary, when known.
   final String? cwdSummary;
-
-  /// Whether the app tracks this session.
-  final bool tracked;
 
   /// Exact live decision to reveal, never passed in a URI.
   final AcpRequestFocus? request;
@@ -579,20 +571,11 @@ final class WaitingOnYouItem extends WaitingEntry {
   Object get identity => (key, request, reason, reported);
 
   @override
-  Object get _signature => (
-    super._signature,
-    cwdSummary,
-    tracked,
-    alsoNeedsInput,
-    request?.toolAction,
-  );
+  Object get _signature =>
+      (super._signature, cwdSummary, alsoNeedsInput, request?.toolAction);
 
   @override
   AgentLaunchTool? get tool => agentToolForBuiltinAcpProviderId(key.providerId);
-
-  /// The session inside its owning terminal, where its MonkeyMux window and
-  /// pending request are shown.
-  String get chatLocation => terminalLocation();
 
   /// The session inside the MonkeyMux window on [connectionId] (when known)
   /// that hosts its bridge, the same destination a notification tap resolves
@@ -717,7 +700,6 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
           providerLabel: session.providerLabel,
           cwdSummary: acpCwdSummary(session.cwd),
           since: request?.since ?? session.lastActivityAt,
-          tracked: true,
           request: request,
         ),
       );
@@ -790,7 +772,6 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
             providerLabel: session?.providerLabel ?? label,
             cwdSummary: cwd == null ? null : acpCwdSummary(cwd),
             since: bridge.lastActivity,
-            tracked: session != null,
             reported: true,
             alsoNeedsInput: reasons.length > 1,
           ),
@@ -1368,14 +1349,16 @@ HostBridges _scopeHostBridges(
 // spans every metadata, session and window update during that visit. Reading
 // the notifier here adds no second subscription to the shared poller.
 final _inboxVisitProvider = Provider.autoDispose<void>((ref) {
-  ref.read(_bridgePollerProvider.notifier)._beginInboxVisit();
+  ref.read(connectionBridgeMetadataProvider.notifier)._beginInboxVisit();
 });
 
 HostBridgeMetadata _inboxBridges(Ref ref, Map<int, SshSession> connections) {
   if (connections.isEmpty) return HostBridgeMetadata.empty;
   final metadata = ref.watch(connectionBridgeMetadataProvider);
   ref.watch(_inboxVisitProvider);
-  final generation = ref.read(_bridgePollerProvider.notifier)._generation;
+  final generation = ref
+      .read(connectionBridgeMetadataProvider.notifier)
+      ._generation;
   // A replacement connection to the same host must wait for its own poll.
   return HostBridgeMetadata({
     for (final entry in metadata.hosts.entries)

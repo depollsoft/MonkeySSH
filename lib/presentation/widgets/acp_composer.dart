@@ -22,6 +22,7 @@ import 'acp_attachment_strip.dart';
 import 'acp_chat_typography.dart';
 import 'acp_composer_text_controller.dart';
 import 'acp_floating_surface.dart';
+import 'acp_markdown_virtualization.dart' show shouldCollapseAcpUserText;
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
@@ -740,7 +741,7 @@ class _AcpComposerState extends State<AcpComposer>
       suffix++;
     }
     final inserted = next.substring(prefix, next.length - suffix);
-    return shouldCollapseAcpComposerPaste(inserted)
+    return shouldCollapseAcpUserText(inserted)
         ? (start: prefix, text: inserted)
         : null;
   }
@@ -915,7 +916,7 @@ class _AcpComposerState extends State<AcpComposer>
         _controller.supportsShellCommands && next.startsWith('!');
     if (collapseLargePaste &&
         !isShellDraft &&
-        shouldCollapseAcpComposerPaste(text) &&
+        shouldCollapseAcpUserText(text) &&
         _controller.addPastedText(text)) {
       _focusNode.requestFocus();
       return;

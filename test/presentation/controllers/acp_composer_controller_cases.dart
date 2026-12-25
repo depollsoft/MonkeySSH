@@ -214,12 +214,14 @@ AcpComposerController _controller(
   AcpAttachmentPreparationService? preparation,
   AcpAttachmentUploader? Function()? uploaderBuilder,
   AcpSessionState? session,
+  AcpShellCommandHandler? onShellCommand,
 }) => AcpComposerController(
   manager: manager,
   sessionKey: _key(),
   preparationService: preparation ?? const AcpAttachmentPreparationService(),
   uploaderBuilder: uploaderBuilder,
   initialSession: session ?? _session(),
+  onShellCommand: onShellCommand,
 );
 
 Uint8List _png() => Uint8List.fromList(<int>[
@@ -1181,17 +1183,15 @@ void registerPresentationControllersAcpComposerControllerTests() {
       test('suppresses slash autocomplete in shell mode and non-collapsed '
           'selections', () {
         final manager = RecordingAcpSessionManager();
-        final controller =
-            _controller(
-                manager,
-                session: _session(
-                  commands: const [
-                    AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
-                  ],
-                ),
-              )
-              ..setShellCommandHandler((_, {required sendToAgent}) => true)
-              ..setText('!ls /dep');
+        final controller = _controller(
+          manager,
+          session: _session(
+            commands: const [
+              AcpAvailableCommand(name: 'deploy', description: 'Deploy'),
+            ],
+          ),
+          onShellCommand: (_, {required sendToAgent}) => true,
+        )..setText('!ls /dep');
         addTearDown(controller.dispose);
 
         expect(controller.isShellCommandMode, isTrue);

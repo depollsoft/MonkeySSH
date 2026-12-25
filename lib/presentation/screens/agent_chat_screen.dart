@@ -6589,9 +6589,8 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
   Widget _choiceItem(
     AcpQuickChoice choice,
     ThemeData theme,
-    ButtonStyle itemStyle, {
-    bool inGroup = false,
-  }) {
+    ButtonStyle itemStyle,
+  ) {
     final scheme = theme.colorScheme;
     final hasDescription = (choice.description ?? '').trim().isNotEmpty;
     return TextFieldTapRegion(
@@ -6617,7 +6616,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              inGroup ? choice.name ?? choice.label : choice.label,
+              choice.label,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: scheme.onSurface,
               ),
@@ -6748,7 +6747,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                 ),
                 if (group.name == openGroup)
                   for (final choice in group.choices)
-                    _choiceItem(choice, theme, itemStyle, inGroup: true),
+                    _choiceItem(choice, theme, itemStyle),
               ]
             else
               for (final (index, group) in sections.groups.indexed) ...[
@@ -6764,7 +6763,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                   firstSection: index == 0 && sections.ungrouped.isEmpty,
                 ),
                 for (final choice in group.choices)
-                  _choiceItem(choice, theme, itemStyle, inGroup: true),
+                  _choiceItem(choice, theme, itemStyle),
               ],
           ],
           if (hasScope) ...[

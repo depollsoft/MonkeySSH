@@ -26,7 +26,6 @@ void main() {
       final choices = acpSelectConfigChoices(option, inferModelGroups: true);
       expect(choices, hasLength(2));
       expect(choices.first.label, 'gpt-6.2');
-      expect(choices.first.name, 'gpt-6.2');
       expect(choices.first.group, 'ChatGPT or Codex Subscription');
     });
 
@@ -55,7 +54,6 @@ void main() {
       final choices = acpLegacyModelChoices(state);
       expect(choices[0].group, 'ChatGPT or Codex Subscription');
       expect(choices[0].label, 'gpt-6.2-codex');
-      expect(choices[0].name, 'gpt-6.2-codex');
       expect(choices[0].description, isNull);
       expect(choices[1].group, 'ChatGPT or Codex Subscription');
       expect(choices[1].label, 'gpt-6.2-codex-mini');
@@ -124,12 +122,8 @@ void main() {
   });
 
   group('groupAcpChoices', () {
-    AcpQuickChoice grouped(String group, int i) => AcpQuickChoice(
-      value: '$group/$i',
-      label: 'model-$i',
-      group: group,
-      name: 'model-$i',
-    );
+    AcpQuickChoice grouped(String group, int i) =>
+        AcpQuickChoice(value: '$group/$i', label: 'model-$i', group: group);
 
     test('keeps a single large group non-collapsible', () {
       final sections = groupAcpChoices([

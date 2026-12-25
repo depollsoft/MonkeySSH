@@ -1055,7 +1055,6 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
     required String command,
     required AcpInlineTerminalProcessStarter start,
     String? cwd,
-    String? anchorEntryId,
     List<AcpTimelineEntry> entries = const [],
     bool sendToAgent = false,
   }) {
@@ -1077,7 +1076,7 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
             sendToAgent: sendToAgent,
             command: command,
             cwd: cwd,
-            anchorEntryId: anchorEntryId ?? anchor?.id,
+            anchorEntryId: anchor?.id,
             start: start,
             fallbackStartDelay: fallbackStartDelay,
           )
@@ -1218,13 +1217,6 @@ final acpInlineTerminalsProvider = Provider<AcpInlineTerminalRegistry>((ref) {
   });
   return registry;
 });
-
-/// Finds the conversation entry ID that a newly launched inline terminal
-/// should anchor after, skipping trailing plan/usage/status metadata and
-/// queued prompts so the terminal stays in chronological order as later turns
-/// arrive.
-String? resolveAcpInlineTerminalAnchorId(List<AcpTimelineEntry> entries) =>
-    entries.where(_isConversationEntry).lastOrNull?.id;
 
 bool _isConversationEntry(AcpTimelineEntry entry) => switch (entry) {
   AcpUsageEntry() ||

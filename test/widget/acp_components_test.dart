@@ -786,8 +786,7 @@ void main() {}
             const AcpThoughtView(
               entry: AcpThoughtEntry(
                 id: 'th1',
-                markdown: 'secret reasoning here',
-                title: 'Analysis',
+                markdown: 'Analysis\n\nsecret reasoning here',
               ),
             ),
           ),
