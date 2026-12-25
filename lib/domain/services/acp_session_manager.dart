@@ -6932,7 +6932,7 @@ class _BridgeAttachment {
   bool deliveredWholeConversation(String sessionId) =>
       _session.deliveredWholeConversation(sessionId);
   bool agentHasOpen(String sessionId) => _session.agentHasOpen(sessionId);
-  int get replayedBytes => _session.replayedBytes;
+  int replayedBytes(String sessionId) => _session.replayedBytes(sessionId);
   MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
       _session.handshakeMetadata;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
@@ -8854,7 +8854,7 @@ class _SessionController {
         _freshBridge ||
         !_openedBlank ||
         !identical(_openedAttachment, attachment) ||
-        attachment.replayedBytes < _longConversationBytes ||
+        attachment.replayedBytes(_key.acpSessionId) < _longConversationBytes ||
         // All of it can belong to another chat on this bridge.
         _timelineBuilder.isEmpty) {
       return false;
@@ -8869,7 +8869,7 @@ class _SessionController {
     _diagnostics.info(
       'acp.session',
       'opened_from_tail',
-      fields: {'replayedBytes': attachment.replayedBytes},
+      fields: {'replayedBytes': attachment.replayedBytes(_key.acpSessionId)},
     );
     return true;
   }
