@@ -230,7 +230,6 @@ def classify(paths):
                 'scripts/ci_test_timings.json',
                 '.github/actions/fetch-monkeymux-assets/action.yml',
             }
-            or path.startswith('web/')
         )
     return result
 

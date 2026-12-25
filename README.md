@@ -117,7 +117,7 @@ Firebase Analytics and Crashlytics are compiled only into telemetry-enabled buil
 
 ## Platforms
 
-Store releases target iPhone, iPhone Duo, iPad, Android, and macOS (Mac App Store and TestFlight). The repository also carries Windows, Linux, and web targets.
+Store releases target iPhone, iPhone Duo, iPad, Android, and macOS (Mac App Store and TestFlight). The repository also carries Windows and Linux targets.
 
 ## Development
 
