@@ -5874,6 +5874,10 @@ AgentLaunchTool? _agentToolFromMonkeyMuxMetadata(String? value) =>
 String _monkeyMuxQuoteArg(String value, {required bool windows}) =>
     windows ? _windowsQuoteArg(value) : shellEscapePosix(value);
 
+/// Whitespace, plus the characters that cmd.exe or PowerShell reads as syntax
+/// unless they are inside double quotes.
+final _windowsShellSpecial = RegExp(r"[ \t&|<>^();,'{}@#]");
+
 /// Quotes [value] as a single Windows argument following the
 /// CommandLineToArgvW / C runtime rules (the same algorithm as Go's
 /// `syscall.EscapeArg`). Backslashes are only significant immediately before a
@@ -5881,18 +5885,15 @@ String _monkeyMuxQuoteArg(String value, {required bool windows}) =>
 /// quote) is doubled. This correctly handles values containing spaces, embedded
 /// double quotes (for example `python -c "print(1)"`) and trailing backslashes
 /// (for example `C:\src\`), which naive `"$value"` wrapping would corrupt.
+///
+/// Unlike `syscall.EscapeArg`, it also quotes a value that holds a character
+/// cmd.exe or PowerShell acts on, such as the `&` in `C:\R&D`, because the
+/// host's default shell reads the command line first.
 String _windowsQuoteArg(String value) {
   if (value.isEmpty) {
     return '""';
   }
-  var needsQuotes = false;
-  for (var i = 0; i < value.length; i++) {
-    final unit = value.codeUnitAt(i);
-    if (unit == 0x20 || unit == 0x09) {
-      needsQuotes = true;
-      break;
-    }
-  }
+  final needsQuotes = _windowsShellSpecial.hasMatch(value);
   final buffer = StringBuffer();
   if (needsQuotes) {
     buffer.write('"');

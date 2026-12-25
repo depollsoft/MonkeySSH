@@ -388,6 +388,25 @@ exit 17
         expect(command, r'C:\mm\monkeymux.exe attach --quiet work');
       });
 
+      test('quotes Windows arguments that hold shell syntax', () {
+        String quoted(String directory) => buildMonkeyMuxAttachCommand(
+          executablePath: r'C:\mm\monkeymux.exe',
+          sessionName: 'work',
+          workingDirectory: directory,
+          windows: true,
+        );
+
+        // cmd.exe splits an unquoted C:\R&D at the ampersand and loses the
+        // session name; PowerShell rejects it, and reads ; ( ) { } , ' @ # too.
+        for (final character in "&|<>^();,'{}@#".split('')) {
+          expect(
+            quoted('C:\\R${character}D'),
+            r'C:\mm\monkeymux.exe attach --quiet '
+            '--cwd "C:\\R${character}D" work',
+          );
+        }
+      });
+
       test('emits --orchestrator-mcp only when explicitly set', () {
         expect(
           buildMonkeyMuxAttachCommand(
