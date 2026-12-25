@@ -15,6 +15,7 @@ import 'package:monkeyssh/presentation/screens/snippets_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tap_visible.dart';
 import '../helpers/tooltip_finder.dart';
 
 void _callReorderItemCallback(
@@ -594,10 +595,7 @@ void registerWidgetSnippetsScreenTests() {
               find.widgetWithText(TextFormField, 'Command'),
               '{key:esc}{key:esc}',
             );
-            await tester.ensureVisible(find.byIcon(Icons.save));
-            await tester.pumpAndSettle();
-            await tester.tap(find.byIcon(Icons.save));
-            await tester.pumpAndSettle();
+            await tapVisible(tester, find.byIcon(Icons.save));
             expect(find.text('Snippets'), findsOneWidget);
 
             // The next launch retries the upgrade.
@@ -623,10 +621,7 @@ void registerWidgetSnippetsScreenTests() {
           await pumpEditor(tester, snippetId: id);
 
           expect(find.text(r'f(\{key:1})'), findsOneWidget);
-          await tester.ensureVisible(find.byIcon(Icons.save));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byIcon(Icons.save));
-          await tester.pumpAndSettle();
+          await tapVisible(tester, find.byIcon(Icons.save));
           expect(find.text('Snippets'), findsOneWidget);
           expect((await repository.getById(id))!.command, r'f(\{key:1})');
         });

@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/widgets/host_notifications_section.dart';
 
 import '../../helpers/permission_channel_test_helper.dart';
+import '../../helpers/tap_visible.dart';
 import '../../helpers/view_size.dart';
 
 class _FakeController extends PushNotificationController {
@@ -110,10 +111,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
         findsNothing,
       );
       final customize = find.text('Customize');
-      await tester.ensureVisible(customize);
-      await tester.pumpAndSettle();
-      await tester.tap(customize);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, customize);
       expect(
         tester
             .widget<SwitchListTile>(
@@ -369,10 +367,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       expect(calls.single.method, 'openAppSettings');
       expect(controller.enableCalls, 0);
       expect(tester.takeException(), isNull);
-      await tester.ensureVisible(find.text('Check again'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Check again'));
-      await tester.pumpAndSettle();
+      await tapVisible(tester, find.text('Check again'));
       expect(controller.enableCalls, 0);
       await tester.ensureVisible(find.text('Turn on'));
       await tester.pumpAndSettle();
@@ -406,10 +401,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       expect(find.byType(FilledButton), findsNothing);
       // Recovery stays visible even with the individual switches collapsed.
       final customize = find.byKey(const ValueKey('host-notify-customize'));
-      await tester.ensureVisible(customize);
-      await tester.pumpAndSettle();
-      await tester.tap(customize);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, customize);
       expect(
         tester.getTopLeft(find.text('Open Settings')).dy,
         lessThan(

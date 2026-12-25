@@ -21,6 +21,7 @@ import 'package:monkeyssh/presentation/widgets/adaptive_button_row.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
 import '../../helpers/permission_channel_test_helper.dart';
+import '../../helpers/tap_visible.dart';
 import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier, testHost;
 import '../../helpers/view_size.dart';
 import '../../support/settings_import_test_helpers.dart' show FakeAuthService;
@@ -482,10 +483,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
           ),
         );
         final tile = find.byKey(const ValueKey('push-settings-test'));
-        await tester.ensureVisible(tile);
-        await tester.pumpAndSettle();
-        await tester.tap(tile);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, tile);
         await tester.ensureVisible(tile);
         await tester.pumpAndSettle();
         final via = find.text('Via gpu-rig');

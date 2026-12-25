@@ -8,6 +8,7 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
+import '../helpers/tap_visible.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/view_size.dart';
 
@@ -127,10 +128,7 @@ void main() {
             );
             expect(result(PushTestOutcome.sent), findsOneWidget);
             controller.failNext = true;
-            await tester.ensureVisible(test);
-            await tester.pumpAndSettle();
-            await tester.tap(test);
-            await tester.pumpAndSettle();
+            await tapVisible(tester, test);
             expect(result(PushTestOutcome.failed), findsOneWidget);
             expect(result(PushTestOutcome.sent), findsNothing);
             expect(tester.widget<ListTile>(test).enabled, isTrue);

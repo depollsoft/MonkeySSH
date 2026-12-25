@@ -47,6 +47,7 @@ import 'package:url_launcher_platform_interface/link.dart';
 // ignore: depend_on_referenced_packages
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
+import '../helpers/tap_visible.dart';
 import '../helpers/view_size.dart';
 import '../support/settings_import_test_helpers.dart';
 
@@ -1405,11 +1406,7 @@ void main() {
       await _openCategory(tester, SettingsCategory.notifications);
       expect(find.text('Custom'), findsOneWidget);
       Future<void> choose(String label) async {
-        final item = find.text(label).last;
-        await tester.ensureVisible(item);
-        await tester.pumpAndSettle();
-        await tester.tap(item);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, find.text(label).last);
       }
 
       await choose('Dev box');

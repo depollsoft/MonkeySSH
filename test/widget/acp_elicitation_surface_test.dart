@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_choices.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 
+import '../helpers/tap_visible.dart';
 import '../helpers/tooltip_finder.dart';
 
 AcpSessionElicitation _item(String key, Map<String, Object?> params) =>
@@ -179,13 +180,6 @@ Widget _host(
   ),
 );
 
-Future<void> _tap(WidgetTester tester, Finder finder) async {
-  await tester.ensureVisible(finder);
-  await tester.pumpAndSettle();
-  await tester.tap(finder);
-  await tester.pumpAndSettle();
-}
-
 /// Option rows on the page in view; the sheet keeps hidden pages mounted.
 Finder _tile(String label) =>
     find.widgetWithText(AcpChoiceTile, label).hitTestable();
@@ -227,18 +221,18 @@ void main() {
     expect(find.text('refactor/payments'), findsOneWidget);
     expect(find.bySemanticsLabel('Strategy, required'), findsOneWidget);
 
-    await _tap(tester, find.text('Send'));
+    await tapVisible(tester, find.text('Send'));
     expect(find.text('Choose an option'), findsOneWidget);
     expect(calls.log, isEmpty);
 
-    await _tap(tester, _tile('safe'));
+    await tapVisible(tester, _tile('safe'));
     await tester.enterText(find.byType(TextField).at(1), '9');
-    await _tap(tester, find.text('Send'));
+    await tapVisible(tester, find.text('Send'));
     expect(find.text('Use 3 or less'), findsOneWidget);
     expect(calls.log, isEmpty);
 
     await tester.enterText(find.byType(TextField).at(1), '2');
-    await _tap(tester, find.text('Send'));
+    await tapVisible(tester, find.text('Send'));
     expect(calls.accepted.single.$1, 's:form');
     expect(calls.accepted.single.$2, {
       'strategy': 'safe',
@@ -280,15 +274,15 @@ void main() {
     );
 
     // A required yes/no needs a choice; the empty required note does not.
-    await _tap(tester, find.text('Send'));
+    await tapVisible(tester, find.text('Send'));
     expect(find.text('Choose yes or no'), findsOneWidget);
     expect(calls.log, isEmpty);
 
-    await _tap(tester, no.first);
+    await tapVisible(tester, no.first);
     // An optional answer can be picked and then cleared again.
-    await _tap(tester, yes.last);
-    await _tap(tester, yes.last);
-    await _tap(tester, find.text('Send'));
+    await tapVisible(tester, yes.last);
+    await tapVisible(tester, yes.last);
+    await tapVisible(tester, find.text('Send'));
     expect(calls.accepted.single.$2, {'note': '', 'confirm': false});
   });
 
@@ -316,7 +310,7 @@ void main() {
     await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
     expect(find.text('fix/payments'), findsOneWidget);
-    await _tap(tester, find.text('Skip').last);
+    await tapVisible(tester, find.text('Skip').last);
     expect(calls.log, ['decline:s:form']);
     expect(find.text('Send'), findsNothing);
   });
@@ -335,33 +329,33 @@ void main() {
     expect(find.text('Please answer the following questions.'), findsOneWidget);
     expect(find.text('Already deployed for the queue.'), findsOneWidget);
 
-    await _tap(tester, _tile('Redis'));
+    await tapVisible(tester, _tile('Redis'));
     await tester.enterText(
       find.widgetWithText(TextField, 'Add a note (optional)'),
       'Use the cache cluster',
     );
-    await _tap(tester, find.text('Next'));
+    await tapVisible(tester, find.text('Next'));
     expect(_shown('Which platforms first?'), findsOneWidget);
     expect(_shown('Which session store?'), findsNothing);
-    await _tap(tester, _tile('Android'));
-    await _tap(tester, _tile('Other'));
+    await tapVisible(tester, _tile('Android'));
+    await tapVisible(tester, _tile('Other'));
     await tester.enterText(
       find.widgetWithText(TextField, 'Write your answer'),
       'Linux',
     );
     final review = find.widgetWithText(FilledButton, 'Review');
-    await _tap(tester, review);
+    await tapVisible(tester, review);
     expect(_shown('Review your answers'), findsOneWidget);
     expect(_shown('Redis'), findsOneWidget);
     expect(_shown('Note: Use the cache cluster'), findsOneWidget);
     expect(_shown('Android, Linux'), findsOneWidget);
 
     // A review row goes back to its question, which kept its answer.
-    await _tap(tester, _shown('Redis'));
+    await tapVisible(tester, _shown('Redis'));
     expect(tester.widget<AcpChoiceTile>(_tile('Redis')).selected, isTrue);
-    await _tap(tester, find.text('Next'));
-    await _tap(tester, review);
-    await _tap(tester, find.text('Send answers'));
+    await tapVisible(tester, find.text('Next'));
+    await tapVisible(tester, review);
+    await tapVisible(tester, find.text('Send answers'));
     expect(calls.accepted.single.$2, {
       'question_0': 'Redis',
       'question_0_custom': 'Use the cache cluster',
@@ -382,12 +376,12 @@ void main() {
       find.widgetWithText(TextField, 'Add a note (optional)'),
       'Cap batches at 5k rows',
     );
-    await _tap(tester, find.text('Send answer'));
+    await tapVisible(tester, find.text('Send answer'));
     expect(find.text('Choose an option'), findsOneWidget);
     expect(calls.log, isEmpty);
 
-    await _tap(tester, _tile('None of the above'));
-    await _tap(tester, find.text('Send answer'));
+    await tapVisible(tester, _tile('None of the above'));
+    await tapVisible(tester, find.text('Send answer'));
     expect(calls.accepted.single.$2, {
       'migration': 'None of the above',
       'migration_note': 'Cap batches at 5k rows',
@@ -399,13 +393,13 @@ void main() {
     await tester.pumpWidget(_host(calls, items: [_codexQuestion()]));
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    await _tap(tester, _tile('Online'));
-    await _tap(tester, find.text('Send answer'));
+    await tapVisible(tester, _tile('Online'));
+    await tapVisible(tester, find.text('Send answer'));
     expect(find.text('Couldn’t send your answer. Try again.'), findsOneWidget);
     expect(tester.widget<AcpChoiceTile>(_tile('Online')).selected, isTrue);
 
     calls.acceptError = null;
-    await _tap(tester, find.text('Send answer'));
+    await tapVisible(tester, find.text('Send answer'));
     expect(calls.accepted.single.$2, {'migration': 'Online'});
   });
 
@@ -432,7 +426,7 @@ void main() {
     await tester.pumpWidget(_host(calls, items: [_codexQuestion()]));
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    await _tap(tester, _tile('Online'));
+    await tapVisible(tester, _tile('Online'));
     // Tab reaches the close button first; Enter closes rather than sends.
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();
@@ -468,7 +462,7 @@ void main() {
     await tester.pumpWidget(_host(calls, items: [_codexQuestion()]));
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    await _tap(tester, _tile('Online'));
+    await tapVisible(tester, _tile('Online'));
     await tester.tap(find.text('Send answer'));
     await tester.pump();
     await tester.tap(findTooltip('Answer later'));
@@ -583,10 +577,10 @@ void main() {
       find.widgetWithText(FilledButton, 'Next').hitTestable(),
       findsOneWidget,
     );
-    await _tap(tester, find.widgetWithText(AcpChoiceTile, 'Redis').first);
+    await tapVisible(tester, find.widgetWithText(AcpChoiceTile, 'Redis').first);
     expect(tester.widget<AcpChoiceTile>(_tile('Redis')).selected, isTrue);
     // Later pages start with their own question.
-    await _tap(tester, find.text('Next'));
+    await tapVisible(tester, find.text('Next'));
     expect(_shown('Which platforms first?'), findsOneWidget);
   });
 

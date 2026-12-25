@@ -138,6 +138,7 @@ import '../../helpers/mocks.dart'
 import '../../helpers/notification_fakes.dart';
 import '../../helpers/platform_channel_recorder.dart';
 import '../../helpers/prompt_rail.dart';
+import '../../helpers/tap_visible.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/test_slice.dart';
@@ -25160,10 +25161,7 @@ void registerTerminalScreenTests({
             ),
           );
           final expand = find.text('Show all 25 windows');
-          await tester.ensureVisible(expand);
-          await tester.pumpAndSettle();
-          await tester.tap(expand);
-          await tester.pumpAndSettle();
+          await tapVisible(tester, expand);
           final last = find.text('window 25 with a long descriptive name');
           await tester.ensureVisible(last);
           await tester.pumpAndSettle();

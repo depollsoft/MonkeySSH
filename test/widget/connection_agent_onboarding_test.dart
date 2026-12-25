@@ -41,6 +41,7 @@ import 'package:monkeyssh/presentation/widgets/connection_window_status.dart';
 import '../helpers/app_lifecycle.dart';
 import '../helpers/mocks.dart';
 import '../helpers/permission_channel_test_helper.dart';
+import '../helpers/tap_visible.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
@@ -359,10 +360,7 @@ void main() {
       expect(find.text(host.label), findsOneWidget);
       expect(manager.starts, isEmpty);
       final start = find.widgetWithText(FilledButton, 'Start session');
-      await tester.ensureVisible(start);
-      await tester.pumpAndSettle();
-      await tester.tap(start);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, start);
       expect(manager.starts.single.hostId, host.id);
       expect(find.text('chat 1 bridge-1'), findsOneWidget);
       await tester.binding.handlePopRoute();
@@ -616,10 +614,7 @@ void main() {
         findsNothing,
       );
       final test = find.byKey(const ValueKey('push-settings-test'));
-      await tester.ensureVisible(test);
-      await tester.pumpAndSettle();
-      await tester.tap(test);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, test);
       expect(
         find
             .descendant(

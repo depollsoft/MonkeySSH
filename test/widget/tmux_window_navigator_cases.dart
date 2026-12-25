@@ -68,6 +68,7 @@ import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
 import '../helpers/mocks.dart';
 import '../helpers/notification_fakes.dart';
 import '../helpers/powershell_test_helpers.dart';
+import '../helpers/tap_visible.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
@@ -5560,10 +5561,7 @@ void registerTmuxWindowNavigatorTests() {
         final upgrade = find.byKey(
           const ValueKey('recent-terminal-sessions-upgrade'),
         );
-        await tester.ensureVisible(upgrade);
-        await tester.pumpAndSettle();
-        await tester.tap(upgrade);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, upgrade);
         expect(selected, isA<TmuxUpgradeAction>());
         expect(
           (selected! as TmuxUpgradeAction).feature,

@@ -17,6 +17,7 @@ import 'package:monkeyssh/presentation/screens/settings/settings_notifications_s
 import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
+import '../helpers/tap_visible.dart';
 import '../helpers/view_size.dart';
 import '../support/settings_import_test_helpers.dart';
 
@@ -145,10 +146,7 @@ Future<void> _checkChoices(
     final tile = tester.widget<SwitchListTile>(choice);
     expect(tile.value, id == 1);
     expect(tile.onChanged, isNotNull);
-    await tester.ensureVisible(choice);
-    await tester.pumpAndSettle();
-    await tester.tap(choice);
-    await tester.pumpAndSettle();
+    await tapVisible(tester, choice);
     expect(tester.widget<SwitchListTile>(choice).value, id == 2);
     final host = await (db.select(
       db.hosts,
@@ -182,10 +180,7 @@ Future<void> _checkChoices(
   final recovered = tester.widget<SwitchListTile>(_choice(2));
   expect(recovered.value, isTrue);
   expect(recovered.onChanged, isNotNull);
-  await tester.ensureVisible(_choice(2));
-  await tester.pumpAndSettle();
-  await tester.tap(_choice(2));
-  await tester.pumpAndSettle();
+  await tapVisible(tester, _choice(2));
   expectOff();
   expect(tester.takeException(), isNull);
 }

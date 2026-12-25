@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/monkeymux_offer_sheet.dart';
 
+import '../helpers/tap_visible.dart';
 import '../helpers/view_size.dart';
 import 'terminal_port_forwards_sheet_cases.dart';
 import 'tmux_alert_tracker_cases.dart';
@@ -42,10 +43,7 @@ void main() {
         findsOne,
       );
       final action = find.byKey(ValueKey(buttonKey));
-      await tester.ensureVisible(action);
-      await tester.pumpAndSettle();
-      await tester.tap(action);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, action);
       return result;
     }
 
