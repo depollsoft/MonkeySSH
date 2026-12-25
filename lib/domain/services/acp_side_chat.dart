@@ -70,18 +70,56 @@ final class AcpSideChat {
       );
     }
     if (_cancelled) throw const AcpConnectionClosedException();
-    final result = await client.newSession(cwd: source.cwd);
-    final id = result.sessionId;
-    if (id == null || id.trim().isEmpty || id == source.key.acpSessionId) {
-      throw const AcpProtocolException('Expected an independent session');
-    }
-    // Reuse the active model when offered, never modes or permission settings.
     final model = source.activeModel?.id;
+    // Some agents send their model choices before session/new returns the
+    // session id. Keep just the latest model information for each candidate.
+    AcpSelectConfigOption? modelOption(List<AcpSessionConfigOption> options) =>
+        options
+            .whereType<AcpSelectConfigOption>()
+            .where(isAcpModelConfigOption)
+            .firstOrNull;
+    const maxSetupSessions = 16;
+    final earlyOptions = <String, AcpSelectConfigOption?>{};
+    final earlyModels = <String, String>{};
+    final setup = client.updates.listen((event) {
+      if (model == null ||
+          event.isReplay ||
+          acpMetaIsSubagentTurn(event.update.meta)) {
+        return;
+      }
+      final id = event.sessionId;
+      switch (event.update) {
+        case AcpConfigOptionsUpdate(:final options):
+          earlyOptions[id] = modelOption(options);
+          if (earlyOptions.length > maxSetupSessions) {
+            earlyOptions.remove(earlyOptions.keys.first);
+          }
+        case AcpCurrentModelUpdate(:final modelId):
+          earlyModels[id] = modelId;
+          if (earlyModels.length > maxSetupSessions) {
+            earlyModels.remove(earlyModels.keys.first);
+          }
+        default:
+          break;
+      }
+    });
+    final AcpSessionSetupResult result;
+    try {
+      result = await client.newSession(cwd: source.cwd);
+    } finally {
+      unawaited(setup.cancel());
+    }
+    // Session ids are local to each agent process. Isolation comes from
+    // the separate transport, even if both processes return the same id.
+    final id = result.sessionId;
+    if (id == null || id.trim().isEmpty) {
+      throw const AcpProtocolException('Missing side chat session id');
+    }
+    // A config update replaces the full list, even when it clears the model.
     if (model != null && !_cancelled) {
-      final option = result.configOptions
-          .whereType<AcpSelectConfigOption>()
-          .where(isAcpModelConfigOption)
-          .firstOrNull;
+      final option = earlyOptions.containsKey(id)
+          ? earlyOptions[id]
+          : modelOption(result.configOptions);
       if (option != null &&
           option.currentValue != model &&
           option.offers(model)) {
@@ -92,7 +130,7 @@ final class AcpSideChat {
         );
       } else if (result.models case final models?
           when option == null &&
-              models.currentModelId != model &&
+              (earlyModels[id] ?? models.currentModelId) != model &&
               models.availableModels.any((entry) => entry.id == model)) {
         await client.setModel(sessionId: id, modelId: model);
       }
@@ -152,15 +190,29 @@ final class AcpSideChat {
     final id = _sessionId!;
     final timeline = AcpTimelineBuilder();
     final idle = Completer<AcpStopReason>();
+    var sent = false;
+    var acknowledged = false;
+    AcpStopReason? earlyIdle;
     var hasText = false;
     final updates = client.updates.listen((event) {
       if (_closed || event.sessionId != id || event.isReplay) return;
       final update = event.update;
       if (acpMetaIsSubagentTurn(update.meta)) return;
-      if (update is AcpStateUpdate &&
-          update.state == AcpSessionExecutionState.idle &&
-          !idle.isCompleted) {
-        idle.complete(update.stopReason ?? AcpStopReason.endTurn);
+      if (update is AcpStateUpdate) {
+        if (!sent || idle.isCompleted) return;
+        if (update.state == AcpSessionExecutionState.running ||
+            update.state == AcpSessionExecutionState.requiresAction) {
+          // A fresh running transition invalidates the previous idle.
+          earlyIdle = null;
+        } else if (update.state == AcpSessionExecutionState.idle) {
+          final stop = update.stopReason ?? AcpStopReason.endTurn;
+          if (acknowledged) {
+            idle.complete(stop);
+          } else {
+            earlyIdle = stop;
+          }
+        }
+        return;
       }
       if (update.kind != 'agent_message_chunk' &&
           update.kind != 'agent_message') {
@@ -193,6 +245,15 @@ final class AcpSideChat {
         sessionId: id,
         content: content,
         idempotencyKey: client.isV2 ? const Uuid().v4() : null,
+        onSent: () => sent = true,
+        onResponseReceived: (response) {
+          // Observe the ack in wire order, before the next frame can run.
+          if (!response.isAsyncAck) return;
+          acknowledged = true;
+          if (earlyIdle case final stop? when !idle.isCompleted) {
+            idle.complete(stop);
+          }
+        },
       );
       final stop = result.isAsyncAck ? await idle.future : result.stopReason;
       if (!hasText || stop == AcpStopReason.error) {

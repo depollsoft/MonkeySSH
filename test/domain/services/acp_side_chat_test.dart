@@ -44,6 +44,12 @@ void _say(FakeAcpTransport agent, String text, {String? id}) =>
       },
     });
 
+void _state(FakeAcpTransport agent, String state) =>
+    agent.notify('session/update', {
+      'sessionId': 'side-1',
+      'update': {'sessionUpdate': 'state_update', 'state': state},
+    });
+
 AcpSideChat _chat(FakeAcpTransport transport, {AcpSessionState? source}) =>
     AcpSideChat(
       currentSource: () => source ?? fakeAcpSession(),
@@ -175,6 +181,66 @@ void main() {
     },
   );
 
+  for (final (scenario, nextState) in [
+    ('before dispatch', null),
+    ('superseded by running', 'running'),
+    ('superseded by requires_action', 'requires_action'),
+    ('fast completion', null),
+  ]) {
+    test('v2 idle $scenario', () async {
+      final request = Completer<Object>();
+      final agent = FakeAcpTransport(
+        sessionIdPrefix: 'side-',
+        onRequest: (transport, id, method, params) {
+          if (method == 'initialize') {
+            transport.reply(id, {
+              'protocolVersion': 2,
+              'info': {'name': 'agent', 'version': '2'},
+              'capabilities': <String, Object?>{},
+            });
+            return true;
+          }
+          if (method == 'session/prompt') {
+            // Still inside transport.write, before the onSent callback.
+            if (scenario == 'before dispatch') _state(transport, 'idle');
+            request.complete(id);
+            return true;
+          }
+          return false;
+        },
+      );
+      final chat = _chat(agent);
+      addTearDown(chat.close);
+      final answers = <String>[];
+      var done = false;
+      final response = chat
+          .ask('Question', answers.add)
+          .whenComplete(() => done = true);
+      final id = await request.future;
+      await pumpEventQueue();
+      if (scenario == 'fast completion') {
+        _say(agent, 'Fast answer');
+        _state(agent, 'idle');
+        agent.reply(id, {'messageId': 'm'});
+        await response;
+        expect(answers, ['Fast answer']);
+        return;
+      }
+      if (nextState != null) {
+        _state(agent, 'idle');
+        _state(agent, nextState);
+      }
+      _say(agent, 'First');
+      agent.reply(id, {'messageId': 'm'});
+      await pumpEventQueue();
+      expect(done, isFalse);
+      _say(agent, ' and last');
+      _state(agent, 'idle');
+      await response;
+      expect(answers.last, 'First and last');
+    });
+  }
+
   test('v2 acknowledgement waits for the final replacement and idle', () async {
     final ack = Completer<void>();
     final agent = FakeAcpTransport(
@@ -272,6 +338,99 @@ void main() {
   );
 
   test(
+    'uses the side session’s early config update before prompting',
+    () async {
+      final agent = FakeAcpTransport(
+        autoReplyPrompt: true,
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            for (final sessionId in ['side-1', 'other']) {
+              transport.notify('session/update', {
+                'sessionId': sessionId,
+                'update': {
+                  'sessionUpdate': 'config_option_update',
+                  'configOptions': [
+                    {
+                      'type': 'select',
+                      'category': 'model',
+                      'id': 'model-$sessionId',
+                      'currentValue': 'base',
+                      'options': [
+                        {'value': 'chosen'},
+                      ],
+                    },
+                  ],
+                },
+              });
+            }
+            transport.reply(id, {'sessionId': 'side-1'});
+            return true;
+          }
+          if (method == 'session/prompt') _say(transport, 'Answer');
+          return false;
+        },
+      );
+      final chat = _chat(
+        agent,
+        source: fakeAcpSession().copyWith(
+          activeModel: const AcpActiveModel(id: 'chosen', label: 'Chosen'),
+        ),
+      );
+      addTearDown(chat.close);
+      await chat.ask('Why?', (_) {});
+      expect(agent.methods, [
+        'initialize',
+        'session/new',
+        'session/set_config_option',
+        'session/prompt',
+      ]);
+      expect(
+        agent.paramsFor('session/set_config_option').single['configId'],
+        'model-side-1',
+      );
+    },
+  );
+
+  test('a setup-time legacy model update avoids a redundant switch', () async {
+    final agent = FakeAcpTransport(
+      autoReplyPrompt: true,
+      onRequest: (transport, id, method, params) {
+        if (method == 'session/new') {
+          transport
+            ..notify('session/update', {
+              'sessionId': 'side-1',
+              'update': {
+                'sessionUpdate': 'current_model_update',
+                'currentModelId': 'chosen',
+              },
+            })
+            ..reply(id, {
+              'sessionId': 'side-1',
+              'models': {
+                'currentModelId': 'base',
+                'availableModels': [
+                  {'modelId': 'chosen'},
+                ],
+              },
+            });
+          return true;
+        }
+        if (method == 'session/prompt') _say(transport, 'Answer');
+        return false;
+      },
+    );
+    final chat = _chat(
+      agent,
+      source: fakeAcpSession().copyWith(
+        activeModel: const AcpActiveModel(id: 'chosen', label: 'Chosen'),
+      ),
+    );
+    addTearDown(chat.close);
+    await chat.ask('Why?', (_) {});
+    expect(agent.methods, ['initialize', 'session/new', 'session/prompt']);
+  });
+
+  test(
     'a rejected provider setting prevents disclosure of the conversation',
     () async {
       final agent = FakeAcpTransport();
@@ -289,8 +448,38 @@ void main() {
     },
   );
 
-  test('a reused parent id is never prompted or cancelled', () async {
-    final agent = FakeAcpTransport();
+  test(
+    'an independent agent may use the same session id as the parent',
+    () async {
+      final agent = FakeAcpTransport(
+        autoReplyPrompt: true,
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/prompt') {
+            _say(transport, 'Isolated answer', id: fakeAcpKey().acpSessionId);
+          }
+          return false;
+        },
+      );
+      final chat = _chat(agent);
+      addTearDown(chat.close);
+      final answers = <String>[];
+      await chat.ask('Question', answers.add);
+      expect(answers, ['Isolated answer']);
+      expect(
+        agent.paramsFor('session/prompt').single['sessionId'],
+        fakeAcpKey().acpSessionId,
+      );
+    },
+  );
+
+  test('an empty session id is never prompted or cancelled', () async {
+    final agent = FakeAcpTransport(
+      onRequest: (transport, id, method, params) {
+        if (method != 'session/new') return false;
+        transport.reply(id, {'sessionId': '  '});
+        return true;
+      },
+    );
     final chat = _chat(agent);
     await expectLater(
       chat.ask('Question', (_) {}),
