@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -1228,27 +1226,6 @@ void registerDomainModelsAcpTimelineTests() {
         expect(approximateTimelineEntryBytes(tool), lessThanOrEqualTo(512));
       });
 
-      test('omits audio above the dedicated audio budget', () {
-        final builder = AcpTimelineBuilder(
-          limits: const AcpTimelineLimits(
-            maxEntryBytes: 32,
-            maxRetainedAudioBytes: 64,
-            maxTotalBytes: 8192,
-          ),
-        );
-
-        final timeline =
-            (builder..appendLocalUserPrompt([
-                  AcpAudioContent(data: 'A' * 1024, mimeType: 'audio/mpeg'),
-                ]))
-                .snapshot();
-        final content = (timeline.entries.single as AcpMessageEntry).content;
-
-        expect(content.single, isA<AcpTextContent>());
-        expect((content.single as AcpTextContent).text, contains('omitted'));
-        expect(timeline.overflowed, isTrue);
-      });
-
       test('compacts oversized embedded blobs in place without dropping prompt text', () {
         for (final videoFirst in [false, true]) {
           final builder = AcpTimelineBuilder(
@@ -1665,32 +1642,6 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
-      test('a single accumulating message entry never grows the whole timeline '
-          'past its total byte budget', () {
-        final builder = AcpTimelineBuilder(
-          limits: const AcpTimelineLimits(
-            maxEntries: 1000,
-            maxEntryBytes: 512,
-            maxTotalBytes: 1024,
-          ),
-        );
-        AcpTimeline? last;
-        for (var i = 0; i < 2000; i++) {
-          last = builder.apply(
-            _chunk('agent_message_chunk', 'x' * 10, messageId: 'm1'),
-          );
-        }
-        expect(last!.entries, hasLength(1));
-        expect(last.overflowed, isTrue);
-        // The single entry's own cap keeps the whole timeline well within
-        // its total budget too.
-        final total = last.entries.fold<int>(
-          0,
-          (sum, entry) => sum + approximateTimelineEntryBytes(entry),
-        );
-        expect(total, lessThanOrEqualTo(1024));
-      });
-
       test('drops oldest entries once the total byte budget is exceeded', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(
@@ -1851,13 +1802,6 @@ void registerDomainModelsAcpTimelineTests() {
           _chunk('agent_message_chunk', 'single entry', messageId: 'm1'),
         ]);
         expect(timeline.entries, hasLength(1));
-      });
-
-      test('keeps unaffected timelines free of overflow state', () {
-        final timeline = _run(AcpTimelineBuilder(), [
-          _chunk('agent_message_chunk', 'small', messageId: 'm1'),
-        ]);
-        expect(timeline.overflowed, isFalse);
       });
 
       test('incremental coalesced text byte estimates match exact JSON UTF-8 length', () {

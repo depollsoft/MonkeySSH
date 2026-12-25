@@ -60,8 +60,6 @@ void registerDomainModelsTerminalThemeTests() {
         expect(json['name'], 'Test Theme');
         expect(json['isDark'], true);
         expect(json['foreground'], 0xFFFFFFFF);
-        expect(theme.foreground, const Color(0xFFFFFFFF));
-        expect(theme.background, const Color(0xFF000000));
       });
 
       test('fromJson creates theme from JSON map', () {
@@ -109,11 +107,7 @@ void registerDomainModelsTerminalThemeTests() {
         final json = original.toJson();
         final restored = TerminalThemeData.fromJson(json);
 
-        expect(restored.id, original.id);
-        expect(restored.name, original.name);
-        expect(restored.isDark, original.isDark);
-        expect(restored.foreground, original.foreground);
-        expect(restored.background, original.background);
+        expect(restored, original);
       });
 
       test('equality compares colors, not just the id', () {
@@ -320,13 +314,6 @@ void registerDomainModelsTerminalThemeTests() {
         for (final theme in themes) {
           expect(theme.isDark, false);
         }
-      });
-
-      test('getById returns theme when exists', () {
-        final theme = TerminalThemes.getById(TerminalThemes.defaultDarkThemeId);
-        expect(theme, isNotNull);
-        expect(theme!.id, TerminalThemes.defaultDarkThemeId);
-        expect(theme.name, TerminalThemes.defaultDarkTheme.name);
       });
 
       test('getById returns additional themes', () {

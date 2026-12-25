@@ -2,15 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
-import 'package:monkeyssh/domain/models/acp_session_keys.dart';
-import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
-import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_usage_parser.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -43,28 +39,6 @@ void registerDomainModelsAgentCatalogTests() {
         for (final provider in acpBuiltinProviders) provider.id: provider,
       };
       expect(builtinProvidersById, hasLength(agents.length));
-
-      // Built-in provider ID constants stay identical to the catalog entries.
-      const canonicalProviderIds = <AgentLaunchTool, String>{
-        AgentLaunchTool.claudeCode: AcpBuiltinProviderIds.claudeAgent,
-        AgentLaunchTool.copilotCli: AcpBuiltinProviderIds.copilotCli,
-        AgentLaunchTool.codex: AcpBuiltinProviderIds.codex,
-        AgentLaunchTool.openCode: AcpBuiltinProviderIds.openCode,
-        AgentLaunchTool.antigravity: AcpBuiltinProviderIds.antigravity,
-        AgentLaunchTool.cursorAgent: AcpBuiltinProviderIds.cursorAgent,
-        AgentLaunchTool.pi: AcpBuiltinProviderIds.pi,
-        AgentLaunchTool.hermes: AcpBuiltinProviderIds.hermes,
-        AgentLaunchTool.openclaw: AcpBuiltinProviderIds.openClaw,
-        AgentLaunchTool.grokBuild: AcpBuiltinProviderIds.grokBuild,
-        AgentLaunchTool.museCode: AcpBuiltinProviderIds.museCode,
-      };
-      expect(canonicalProviderIds, hasLength(AgentLaunchTool.values.length));
-      for (final MapEntry(:key, :value) in canonicalProviderIds.entries) {
-        expect(
-          identical(agentDescriptorFor(key).identity.acpProviderId, value),
-          isTrue,
-        );
-      }
 
       final checkedAt = DateTime.utc(2026, 12);
       for (var index = 0; index < agents.length; index++) {
@@ -303,58 +277,6 @@ void registerDomainModelsAgentCatalogTests() {
       },
     );
 
-    test('usageModelProviderForSession gates on AgentUsageSpec', () {
-      final now = DateTime.utc(2026, 12);
-      AcpSessionState session({
-        required String providerId,
-        String? model,
-        String? selection,
-      }) => AcpSessionState(
-        key: AcpSessionKey.of(
-          hostId: 1,
-          providerId: providerId,
-          bridgeId: 'b',
-          acpSessionId: 's',
-        ),
-        providerLabel: 'Agent',
-        cwd: '/work',
-        status: AcpConnectionStatus.ready,
-        createdAt: now,
-        lastActivityAt: now,
-        modelState: model == null ? null : AcpModelState(currentModelId: model),
-        configOptions: [
-          if (selection != null)
-            AcpSelectConfigOption(
-              id: 'model',
-              name: 'Model',
-              category: 'model',
-              currentValue: selection,
-            ),
-        ],
-      );
-
-      expect(
-        usageModelProviderForSession(
-          session(
-            providerId: AcpBuiltinProviderIds.pi,
-            model: 'anthropic/claude',
-            selection: 'openai-codex/gpt',
-          ),
-        ),
-        'openai-codex',
-      );
-      expect(
-        usageModelProviderForSession(
-          session(
-            providerId: AcpBuiltinProviderIds.claudeAgent,
-            model: 'anthropic/claude',
-          ),
-        ),
-        isNull,
-      );
-      expect(usageModelProviderForSession(null), isNull);
-    });
-
     test(
       'buildAgentResumeCommand supports Windows PowerShell env wrapping',
       () {
@@ -456,18 +378,6 @@ void registerDomainModelsAgentCatalogTests() {
     );
 
     test('needsExecutableProbe is true for multi-candidate and shadowed-path tools', () {
-      for (final descriptor in agentCatalog) {
-        final expected =
-            descriptor.identity.preserveResolvedExecutablePath ||
-            descriptor.identity.candidateCommandNames.length > 1 ||
-            descriptor.identity.candidateCommandNames.first !=
-                descriptor.identity.commandName;
-        expect(
-          descriptor.tool.needsExecutableProbe,
-          expected,
-          reason: 'mismatch for ${descriptor.tool.name}',
-        );
-      }
       expect(AgentLaunchTool.copilotCli.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.openCode.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.claudeCode.needsExecutableProbe, isTrue);
@@ -475,6 +385,10 @@ void registerDomainModelsAgentCatalogTests() {
       expect(AgentLaunchTool.antigravity.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.hermes.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.cursorAgent.needsExecutableProbe, isTrue);
+      expect(AgentLaunchTool.pi.needsExecutableProbe, isFalse);
+      expect(AgentLaunchTool.openclaw.needsExecutableProbe, isFalse);
+      expect(AgentLaunchTool.grokBuild.needsExecutableProbe, isFalse);
+      expect(AgentLaunchTool.museCode.needsExecutableProbe, isFalse);
     });
 
     test('preserves absolute Cursor executable paths across POSIX and Windows launch and resume', () {

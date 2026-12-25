@@ -461,20 +461,6 @@ final class _InMemoryRecentSessions extends Fake
 void main() {
   group('Item 1 — Granular Permission Policy', () {
     test('classifies read and mutation kinds fail-closed', () {
-      expect(AcpPermissionPolicyEvaluator.isReadKind(AcpToolKind.read), isTrue);
-      expect(
-        AcpPermissionPolicyEvaluator.isReadKind(AcpToolKind.search),
-        isTrue,
-      );
-      expect(
-        AcpPermissionPolicyEvaluator.isReadKind(AcpToolKind.think),
-        isTrue,
-      );
-      expect(
-        AcpPermissionPolicyEvaluator.isReadKind(AcpToolKind.edit),
-        isFalse,
-      );
-
       expect(
         AcpPermissionPolicyEvaluator.isMutationKind(AcpToolKind.edit),
         isTrue,

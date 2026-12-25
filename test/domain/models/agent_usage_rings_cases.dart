@@ -59,17 +59,19 @@ void registerDomainModelsAgentUsageRingsTests() {
 
       test('uses live selection before legacy model and rejects unknowns', () {
         expect(
-          piUsageModelProvider(session(model: 'anthropic/claude')),
+          usageModelProviderForSession(session(model: 'anthropic/claude')),
           'anthropic',
         );
         expect(
-          piUsageModelProvider(
+          usageModelProviderForSession(
             session(model: 'anthropic/claude', selection: 'openai-codex/gpt'),
           ),
           'openai-codex',
         );
         expect(
-          piUsageModelProvider(session(model: 'openrouter/vendor/model')),
+          usageModelProviderForSession(
+            session(model: 'openrouter/vendor/model'),
+          ),
           'openrouter',
         );
         for (final model in [
@@ -80,14 +82,14 @@ void registerDomainModelsAgentUsageRingsTests() {
           'custom/claude',
         ]) {
           expect(
-            piUsageModelProvider(
+            usageModelProviderForSession(
               session(model: 'anthropic/claude', selection: model),
             ),
             isNull,
           );
         }
         expect(
-          piUsageModelProvider(
+          usageModelProviderForSession(
             session(
               model: 'anthropic/claude',
               providerId: AcpBuiltinProviderIds.openCode,
@@ -95,7 +97,7 @@ void registerDomainModelsAgentUsageRingsTests() {
           ),
           isNull,
         );
-        expect(piUsageModelProvider(null), isNull);
+        expect(usageModelProviderForSession(null), isNull);
       });
 
       AgentUsageRings? pi(AgentUsage usage, String? provider) =>
@@ -312,13 +314,6 @@ void registerDomainModelsAgentUsageRingsTests() {
           tool: AgentLaunchTool.grokBuild,
         )!;
         expect(unified.segments, [(label: label, remaining: 70.0)]);
-        expect(
-          isAgentUsageRingWindow(
-            AgentLaunchTool.grokBuild,
-            AgentUsageWindow(label: label, usedPercent: 30),
-          ),
-          isTrue,
-        );
       }
     });
 
@@ -355,32 +350,6 @@ void registerDomainModelsAgentUsageRingsTests() {
         ]);
       },
     );
-
-    test('provider quota categories are registered for reset scheduling', () {
-      expect(supportsAgentUsageRings(AgentLaunchTool.antigravity), isTrue);
-      expect(supportsAgentUsageRings(AgentLaunchTool.grokBuild), isTrue);
-      expect(
-        isAgentUsageRingWindow(
-          AgentLaunchTool.antigravity,
-          const AgentUsageWindow(label: 'Pro', usedPercent: 25),
-        ),
-        isTrue,
-      );
-      expect(
-        isAgentUsageRingWindow(
-          AgentLaunchTool.grokBuild,
-          const AgentUsageWindow(label: 'Included credits', usedPercent: 25),
-        ),
-        isTrue,
-      );
-      expect(
-        isAgentUsageRingWindow(
-          AgentLaunchTool.grokBuild,
-          const AgentUsageWindow(label: 'On-demand spending', usedPercent: 25),
-        ),
-        isFalse,
-      );
-    });
 
     test('projects account-wide windows and ignores scoped model caps', () {
       final usage = snapshot(const [

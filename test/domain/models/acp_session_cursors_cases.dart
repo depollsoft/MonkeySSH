@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_cursors.dart';
@@ -362,7 +360,8 @@ void registerDomainModelsAcpSessionCursorsTests() {
           },
           {
             'prompt': [
-              {'type': 'text', 'text': 'Add tests for '},
+              {'type': 'text', 'text': 'Add '},
+              {'type': 'text', 'text': 'tests for '},
               {
                 'type': 'resource_link',
                 'uri': 'file:///repo/parser.rs',
@@ -370,11 +369,12 @@ void registerDomainModelsAcpSessionCursorsTests() {
               },
             ],
           },
+          'not an object',
         ],
       }) as AcpPromptSuggestionsUpdate;
       expect(update.suggestions, hasLength(1));
       expect(update.suggestions.single.text, 'Add tests for ');
-      expect(update.suggestions.single.prompt, hasLength(2));
+      expect(update.suggestions.single.prompt, hasLength(3));
     });
   });
 }

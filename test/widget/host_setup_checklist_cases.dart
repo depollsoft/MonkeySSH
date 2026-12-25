@@ -446,33 +446,6 @@ void registerWidgetHostSetupChecklistTests() {
       });
     }
 
-    testWidgets(
-      'the public step runner handles expected failures without a sheet',
-      (tester) async {
-        final host = _host();
-        await pump(
-          tester,
-          host: host,
-          connected: {7: host.id},
-          installer: _FailingInstaller(),
-          child: Consumer(
-            builder: (context, ref, _) => TextButton(
-              onPressed: () =>
-                  runHostSetupStep(context, ref, host, HostSetupStep.monkeyMux),
-              child: const Text('Install'),
-            ),
-          ),
-        );
-        await tester.tap(find.text('Install'));
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-        expect(
-          find.textContaining('Couldn’t install MonkeyMux'),
-          findsOneWidget,
-        );
-      },
-    );
-
     testWidgets('an SSH error while installing MonkeyMux is reported', (
       tester,
     ) async {

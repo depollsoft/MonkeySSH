@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
@@ -63,16 +61,6 @@ void registerDomainModelsAcpProviderTests() {
     group('built-in providers', () {
       test('acpBuiltinProviders contains every verified adapter', () {
         expect(acpBuiltinProviders, hasLength(11));
-        expect(acpBuiltinProviders, contains(acpCopilotCliProvider));
-        expect(acpBuiltinProviders, contains(acpClaudeAgentProvider));
-        expect(acpBuiltinProviders, contains(acpCodexProvider));
-        expect(acpBuiltinProviders, contains(acpOpenCodeProvider));
-        expect(acpBuiltinProviders, contains(acpCursorAgentProvider));
-        expect(acpBuiltinProviders, contains(acpAntigravityProvider));
-        expect(acpBuiltinProviders, contains(acpPiProvider));
-        expect(acpBuiltinProviders, contains(acpHermesProvider));
-        expect(acpBuiltinProviders, contains(acpOpenClawProvider));
-        expect(acpBuiltinProviders, contains(acpGrokBuildProvider));
       });
 
       test(
@@ -323,6 +311,10 @@ void registerDomainModelsAcpProviderTests() {
       });
 
       test('built-in providers expose terminal-auth command metadata', () {
+        expect(acpCopilotCliProvider.terminalAuthCommand?.argv, [
+          'copilot',
+          'login',
+        ]);
         expect(acpOpenCodeProvider.terminalAuthCommand, isNotNull);
         expect(acpClaudeAgentProvider.terminalAuthCommand?.argv, [
           'claude',
@@ -340,12 +332,6 @@ void registerDomainModelsAcpProviderTests() {
         expect(acpAntigravityProvider.terminalAuthCommand, isNotNull);
         expect(acpGrokBuildProvider.terminalAuthCommand, isNotNull);
         expect(acpPiProvider.terminalAuthCommand, isNull);
-      });
-
-      test('Copilot CLI terminal auth explicitly runs "copilot login"', () {
-        final terminalAuthCommand = acpCopilotCliProvider.terminalAuthCommand!;
-        expect(terminalAuthCommand.executable, 'copilot');
-        expect(terminalAuthCommand.arguments, ['login']);
       });
 
       test('only Codex hides the browser sign-in, which cannot finish '

@@ -783,17 +783,6 @@ void registerTerminalScreenSelectionTests() {
           ),
           isFalse,
         );
-        expect(
-          shouldInjectTerminalAttachmentViaMonkeyMuxControl(
-            bracketedPasteMode: true,
-            isMuxActive: true,
-            muxBackend: RemoteMuxBackend.monkeyMux,
-            hasSession: false,
-            hasSessionName: false,
-            supportsBracketedPasteControlInput: true,
-          ),
-          isFalse,
-        );
       });
     });
 

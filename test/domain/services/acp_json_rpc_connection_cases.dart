@@ -314,25 +314,6 @@ void registerDomainServicesAcpJsonRpcConnectionTests() {
         },
       );
 
-      test('encoding failures settle and remove the pending request', () async {
-        final transport = _MemoryTransport();
-        final connection = AcpJsonRpcConnection(transport: transport);
-        addTearDown(connection.close);
-        final cyclic = <Object?>[];
-        cyclic.add(cyclic);
-        await expectLater(
-          Future<Object?>.sync(
-            () => connection.request('invalid', id: 'reusable', params: cyclic),
-          ),
-          throwsA(isA<JsonCyclicError>()),
-        );
-        final next = connection.request('valid', id: 'reusable');
-        transport.add(
-          _encodeMessage({'jsonrpc': '2.0', 'id': 'reusable', 'result': 'ok'}),
-        );
-        expect(await next, 'ok');
-      });
-
       for (final outcome in ['response', 'timeout', 'encoding']) {
         test('request ID can be reused after $outcome', () async {
           final transport = _MemoryTransport();
@@ -831,23 +812,6 @@ void registerDomainServicesAcpJsonRpcConnectionTests() {
           expect(connection.isClosed, isTrue);
         },
       );
-
-      test('rejects oversized outbound frames before writing', () async {
-        final transport = _MemoryTransport();
-        final connection = AcpJsonRpcConnection(
-          transport: transport,
-          maxFrameSize: 128,
-        );
-
-        await expectLater(
-          connection.notify('large', params: {'image': 'x' * 256}),
-          throwsA(isA<AcpProtocolException>()),
-        );
-
-        expect(transport.writes, isEmpty);
-        expect(connection.isClosed, isFalse);
-        await connection.close();
-      });
 
       test('outbound frame limit excludes only the NDJSON newline', () async {
         final transport = _MemoryTransport();

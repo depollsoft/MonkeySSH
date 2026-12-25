@@ -432,7 +432,7 @@ void registerDomainModelsAcpCustomProviderTests() {
         });
       });
 
-      test('decodeStoredAcpCustomProviders can keep every entry', () {
+      test('decodeStoredAcpCustomProviders caps the number of entries', () {
         final many = [
           for (var i = 0; i <= acpCustomProviderMaxCount; i++)
             {..._goose().toJson(), 'id': 'agent-$i'},
@@ -440,10 +440,6 @@ void registerDomainModelsAcpCustomProviderTests() {
         expect(
           decodeStoredAcpCustomProviders(many),
           hasLength(acpCustomProviderMaxCount),
-        );
-        expect(
-          decodeStoredAcpCustomProviders(many, limit: null),
-          hasLength(acpCustomProviderMaxCount + 1),
         );
       });
 

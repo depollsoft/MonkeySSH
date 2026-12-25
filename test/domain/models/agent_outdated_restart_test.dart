@@ -182,7 +182,6 @@ void main() {
         session: _nativeSession(),
         installedVersion: '0.0.415',
       );
-      expect(offer, isNotNull);
       expect(offer!.agentLabel, 'Copilot CLI');
       expect(offer.runningVersion, '0.0.410');
       expect(offer.installedVersion, '0.0.415');
@@ -279,7 +278,6 @@ void main() {
         window: _terminalWindow(),
         installedVersion: '2.1.55',
       );
-      expect(offer, isNotNull);
       expect(offer!.agentLabel, 'Claude Code');
       expect(offer.runningVersion, '2.1.50');
       expect(offer.installedVersion, '2.1.55');
@@ -394,7 +392,6 @@ void main() {
         installedVersion: '2.1.55',
         fallbackRunningVersion: '2.1.50',
       );
-      expect(offer, isNotNull);
       expect(offer!.runningVersion, '2.1.50');
     });
 

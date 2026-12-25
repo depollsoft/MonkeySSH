@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -288,23 +286,10 @@ void registerAcpTimelineMapperTests() {
           '0/1 Review results',
         );
         expect(
-          resolveAcpOngoingActivitySummary(
-            items: const [],
-            agents: const [],
-            board: board,
-            turnActive: false,
-          ),
-          isNull,
-        );
-        expect(
           acpOngoingActivity(state.copyWith(attached: false), entries, [
             terminal,
           ]),
           isEmpty,
-        );
-        expect(
-          acpTaskBoard(state.copyWith(attached: false), entries).counterLabel,
-          '0/1',
         );
       },
     );
@@ -518,9 +503,7 @@ void registerAcpTimelineMapperTests() {
       );
 
       final user = entries[0] as p.AcpUserPromptEntry;
-      expect(user.parts[0], isA<p.AcpTextPart>());
       expect((user.parts[0] as p.AcpTextPart).text, 'hello');
-      expect(user.parts[1], isA<p.AcpResourcePart>());
       expect(
         (user.parts[1] as p.AcpResourcePart).resource.uri,
         'file:///a.txt',

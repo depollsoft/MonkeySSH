@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -312,7 +310,6 @@ void registerAcpSubagentPresentationTests() {
           {'type': 'session'},
         ],
       }).content!;
-      expect(content.first, isA<AcpToolSessionReference>());
       expect((content.first as AcpToolSessionReference).sessionId, 'child');
       expect(content.first.meta, {'k': 1});
       expect(content.last, isA<AcpUnknownToolContent>());
@@ -889,7 +886,6 @@ void registerAcpSubagentPresentationTests() {
       );
 
       final coord = mapped.whereType<p.AcpSubagentTranscriptEntry>().single;
-      expect(coord.entries.first, isA<p.AcpUserPromptEntry>());
       final coordPrompt = coord.entries.first as p.AcpUserPromptEntry;
       expect(coordPrompt.parts, hasLength(2));
       expect((coordPrompt.parts[0] as p.AcpTextPart).text, 'Audit the router');
@@ -906,7 +902,6 @@ void registerAcpSubagentPresentationTests() {
       final worker = coord.entries
           .whereType<p.AcpSubagentTranscriptEntry>()
           .single;
-      expect(worker.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
         ((worker.entries.first as p.AcpUserPromptEntry).parts.single
                 as p.AcpTextPart)
@@ -944,7 +939,6 @@ void registerAcpSubagentPresentationTests() {
       final beforeIncoming = mapAcpSessionTimeline(_session(builder.snapshot()))
           .whereType<p.AcpSubagentTranscriptEntry>()
           .single;
-      expect(beforeIncoming.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
         ((beforeIncoming.entries.first as p.AcpUserPromptEntry).parts.single
                 as p.AcpTextPart)
@@ -1200,7 +1194,6 @@ void registerAcpSubagentPresentationTests() {
       };
 
       final copilot = byId[acpChildGroup('copilot-task:tc-copilot')]!;
-      expect(copilot.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
         ((copilot.entries.first as p.AcpUserPromptEntry).parts.single
                 as p.AcpTextPart)
@@ -1210,7 +1203,6 @@ void registerAcpSubagentPresentationTests() {
       expect(copilot.entries[1], isA<p.AcpAssistantMessageEntry>());
 
       final legacy = byId['legacy-launch']!;
-      expect(legacy.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
         ((legacy.entries.first as p.AcpUserPromptEntry).parts.single
                 as p.AcpTextPart)
@@ -1220,7 +1212,6 @@ void registerAcpSubagentPresentationTests() {
       expect(legacy.entries[1], isA<p.AcpAssistantMessageEntry>());
 
       final codexChild = byId[acpChildGroup('codex-child')]!;
-      expect(codexChild.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
         ((codexChild.entries.first as p.AcpUserPromptEntry).parts.single
                 as p.AcpTextPart)
@@ -1232,7 +1223,6 @@ void registerAcpSubagentPresentationTests() {
       expect(sendOnly.entries.whereType<p.AcpUserPromptEntry>(), isEmpty);
 
       final directChild = byId[acpChildGroup('direct-child')]!;
-      expect(directChild.entries.first, isA<p.AcpUserPromptEntry>());
       expect(
         ((directChild.entries.first as p.AcpUserPromptEntry).parts.single
                 as p.AcpTextPart)

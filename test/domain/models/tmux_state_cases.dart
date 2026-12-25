@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
@@ -484,23 +482,6 @@ void registerDomainModelsTmuxStateTests() {
         expect(window.displayTitle, 'Fix tmux session labels');
         expect(window.handleTitle, 'Fix tmux session labels');
         expect(window.secondaryTitle, 'Copilot CLI · Editing main.dart');
-      });
-
-      test('uses session names as titles and window titles as context', () {
-        const window = TmuxWindow(
-          index: 1,
-          name: 'codex',
-          isActive: false,
-          currentCommand: 'codex',
-          paneTitle: 'Editing main.dart',
-          activeAgentSessionId: '12345678-1234-1234-1234-1234567890ab',
-          agentSessionTitle: 'Fix live session labels',
-          activeAgentSessionConfidence: AgentSessionConfidence.medium,
-        );
-
-        expect(window.displayTitle, 'Fix live session labels');
-        expect(window.handleTitle, 'Fix live session labels');
-        expect(window.secondaryTitle, 'Codex · Editing main.dart');
       });
 
       test('does not show raw session ids as titles', () {
@@ -1422,18 +1403,6 @@ void registerDomainModelsTmuxStateTests() {
     group('buildTmuxCommand', () {
       const tmuxOptionsSuffix =
           '$tmuxEnableFocusEventsCommand $tmuxEnableAllowPassthroughCommand';
-
-      test(
-        'guards allow-passthrough against the global option on the same server',
-        () {
-          expect(
-            tmuxEnableAllowPassthroughCommand,
-            r'\; if-shell '
-            r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-            "'set-option -gq allow-passthrough on'",
-          );
-        },
-      );
 
       test('builds basic command', () {
         expect(

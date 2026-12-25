@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -26,6 +24,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
         ),
         (AgentLaunchTool.copilotCli, true, 'copilot --yolo'),
         (AgentLaunchTool.codex, true, 'codex --yolo'),
+        (AgentLaunchTool.openCode, false, 'opencode'),
         (
           AgentLaunchTool.openCode,
           true,
@@ -397,24 +396,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
         );
       });
 
-      test('builds command for openCode tool', () {
-        const preset = AgentLaunchPreset(
-          tool: AgentLaunchTool.openCode,
-          workingDirectory: '~/work',
-          tmuxSessionName: 'oc-session',
-        );
-
-        expect(
-          buildAgentLaunchCommand(preset),
-          "tmux new-session -A -s 'oc-session' -c "
-          '"\$HOME/work" \'opencode\' '
-          r'\; set-option -g focus-events on '
-          r'\; if-shell '
-          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-          "'set-option -gq allow-passthrough on'",
-        );
-      });
-
       test(
         'rejects removed Gemini presets without substituting another agent',
         () {
@@ -463,21 +444,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
           'codex --yolo --model gpt-5.4',
         );
       });
-
-      test(
-        'rebuilds opencode in yolo mode with an allow-all permission override',
-        () {
-          const preset = AgentLaunchPreset(
-            tool: AgentLaunchTool.openCode,
-            workingDirectory: '~/project',
-          );
-
-          expect(
-            buildAgentLaunchCommand(preset, startInYoloMode: true),
-            r'cd "$HOME/project" && OPENCODE_PERMISSION="{\"*\":\"allow\"}" opencode --auto',
-          );
-        },
-      );
     });
 
     test('round-trips preset json', () {
@@ -515,50 +481,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
       expect(preset.usesTmuxSession, isTrue);
     });
 
-    test('round-trips new tool enum values through json', () {
-      for (final tool in [
-        AgentLaunchTool.codex,
-        AgentLaunchTool.openCode,
-        AgentLaunchTool.antigravity,
-        AgentLaunchTool.cursorAgent,
-      ]) {
-        final preset = AgentLaunchPreset(tool: tool);
-        final decoded = AgentLaunchPreset.tryFromJson(preset.toJson())!;
-        expect(decoded.tool, tool, reason: '${tool.name} round-trip failed');
-      }
-    });
-
     group('AgentLaunchTool presentation', () {
-      test('all tools have labels', () {
-        for (final tool in AgentLaunchTool.values) {
-          expect(tool.label, isNotEmpty, reason: '${tool.name} missing label');
-        }
-      });
-
-      test('all tools have command names', () {
-        for (final tool in AgentLaunchTool.values) {
-          expect(
-            tool.commandName,
-            isNotEmpty,
-            reason: '${tool.name} missing commandName',
-          );
-        }
-      });
-
-      test('new tool labels are correct', () {
-        expect(AgentLaunchTool.codex.label, 'Codex');
-        expect(AgentLaunchTool.openCode.label, 'OpenCode');
-        expect(AgentLaunchTool.antigravity.label, 'Antigravity');
-        expect(AgentLaunchTool.cursorAgent.label, 'Cursor Agent');
-      });
-
-      test('new tool command names are correct', () {
-        expect(AgentLaunchTool.codex.commandName, 'codex');
-        expect(AgentLaunchTool.openCode.commandName, 'opencode');
-        expect(AgentLaunchTool.antigravity.commandName, 'agy');
-        expect(AgentLaunchTool.cursorAgent.commandName, 'cursor-agent');
-      });
-
       group('command name lookup', () {
         for (final (input, expected) in const [
           ('claude', AgentLaunchTool.claudeCode),

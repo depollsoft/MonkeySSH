@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -169,7 +167,6 @@ void registerAcpTimelineTests() {
       test('image bytes are cloned, not aliased', () {
         final source = Uint8List.fromList([1, 2, 3]);
         final image = AcpImageContent(bytes: source);
-        expect(identical(image.bytes, source), isFalse);
         source[0] = 99;
         expect(image.bytes, [1, 2, 3]);
       });

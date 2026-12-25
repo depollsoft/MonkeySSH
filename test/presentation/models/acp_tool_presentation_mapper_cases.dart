@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
@@ -78,7 +76,6 @@ void registerAcpToolPresentationMapperTests() {
       expect(runningCall.isStreaming, isTrue);
       expect(runningCall.startedAt, started);
       expect(runningCall.completedAt, isNull);
-      expect(runningCall.presentation, isA<p.AcpCommandToolPresentation>());
       final livePres =
           runningCall.presentation! as p.AcpCommandToolPresentation;
       expect(livePres.command, 'flutter test test/widget_test.dart');
@@ -209,7 +206,6 @@ void registerAcpToolPresentationMapperTests() {
       expect(call.rawOutput, isNotNull);
       expect(call.diffs, hasLength(1));
       expect(call.diffs.single.path, 'lib/main.dart');
-      expect(call.presentation, isA<p.AcpEditToolPresentation>());
       final edit = call.presentation! as p.AcpEditToolPresentation;
       expect(edit.diffs, hasLength(1));
       expect(edit.addedLines, 2);
@@ -355,7 +351,6 @@ void registerAcpToolPresentationMapperTests() {
         ),
       );
       expect(call.subject, 'lib/domain/service.dart');
-      expect(call.presentation, isA<p.AcpReadToolPresentation>());
       final read = call.presentation! as p.AcpReadToolPresentation;
       expect(read.filePath, 'lib/domain/service.dart');
       expect(read.language, 'dart');
@@ -379,7 +374,6 @@ void registerAcpToolPresentationMapperTests() {
           ),
         );
         expect(viewImage.subject, '/tmp/screenshot.png');
-        expect(viewImage.presentation, isA<p.AcpReadToolPresentation>());
         expect(
           (viewImage.presentation! as p.AcpReadToolPresentation).filePath,
           '/tmp/screenshot.png',
@@ -396,7 +390,6 @@ void registerAcpToolPresentationMapperTests() {
           ),
         );
         expect(capitalizedPath.subject, '/tmp/diagram.png');
-        expect(capitalizedPath.presentation, isA<p.AcpReadToolPresentation>());
         expect(
           (capitalizedPath.presentation! as p.AcpReadToolPresentation).filePath,
           '/tmp/diagram.png',
@@ -412,7 +405,6 @@ void registerAcpToolPresentationMapperTests() {
             locations: const [AcpToolLocation(path: '/tmp/title-only.png')],
           ),
         );
-        expect(titleOnly.presentation, isA<p.AcpReadToolPresentation>());
         expect(
           (titleOnly.presentation! as p.AcpReadToolPresentation).filePath,
           '/tmp/title-only.png',
@@ -445,7 +437,6 @@ void registerAcpToolPresentationMapperTests() {
             ],
           ),
         );
-        expect(grepCall.presentation, isA<p.AcpSearchToolPresentation>());
         final search = grepCall.presentation! as p.AcpSearchToolPresentation;
         expect(search.pattern, 'terminal_output');
         expect(search.scopePath, 'lib/domain');
@@ -486,7 +477,6 @@ void registerAcpToolPresentationMapperTests() {
           ),
         );
         expect(fetchCall.subject, 'https://docs.flutter.dev/testing/overview');
-        expect(fetchCall.presentation, isA<p.AcpFetchToolPresentation>());
         final fetch = fetchCall.presentation! as p.AcpFetchToolPresentation;
         expect(fetch.url, 'https://docs.flutter.dev/testing/overview');
         expect(fetch.host, 'docs.flutter.dev');
@@ -523,7 +513,6 @@ void registerAcpToolPresentationMapperTests() {
             },
           ),
         );
-        expect(batchCall.presentation, isA<p.AcpBatchToolPresentation>());
         final batch = batchCall.presentation! as p.AcpBatchToolPresentation;
         expect(batch.summary, 'Checked 2 files');
         expect(batch.items, hasLength(2));
@@ -553,7 +542,6 @@ void registerAcpToolPresentationMapperTests() {
           rawOutput: const {'state': 'open', 'comments': 4},
         ),
       );
-      expect(mcpCall.presentation, isA<p.AcpStructuredToolPresentation>());
       final structured =
           mcpCall.presentation! as p.AcpStructuredToolPresentation;
       final byKey = {for (final field in structured.inputs) field.key: field};
@@ -862,7 +850,6 @@ void registerAcpToolPresentationMapperTests() {
           rawOutput: traceEnvelope,
         ),
       );
-      expect(plainVisible.presentation, isA<p.AcpStructuredToolPresentation>());
       final plainPres =
           plainVisible.presentation! as p.AcpStructuredToolPresentation;
       expect(plainPres.outputFields, isEmpty);
@@ -882,7 +869,6 @@ void registerAcpToolPresentationMapperTests() {
           rawOutput: traceEnvelope,
         ),
       );
-      expect(jsonVisible.presentation, isA<p.AcpStructuredToolPresentation>());
       final jsonPres =
           jsonVisible.presentation! as p.AcpStructuredToolPresentation;
       expect(jsonPres.outputFields.map((f) => f.key), ['matches']);

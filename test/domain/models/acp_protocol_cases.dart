@@ -639,31 +639,6 @@ void registerAcpProtocolTests() {
       expect(capabilities.toV2Json(), session);
     });
 
-    test('parses prompt suggestions, keeping only text and links', () {
-      final update = AcpSessionUpdate.fromJson({
-        'sessionUpdate': 'prompt_suggestions_update',
-        'suggestions': [
-          {
-            'prompt': [
-              {'type': 'text', 'text': 'Run the '},
-              {'type': 'text', 'text': 'tests'},
-            ],
-          },
-          {
-            'prompt': [
-              {'type': 'image', 'data': 'AA==', 'mimeType': 'image/png'},
-            ],
-          },
-          'not an object',
-        ],
-      });
-      expect(update, isA<AcpPromptSuggestionsUpdate>());
-      final suggestions = (update as AcpPromptSuggestionsUpdate).suggestions;
-      expect(suggestions, hasLength(1));
-      expect(suggestions.single.text, 'Run the tests');
-      expect(suggestions.single.prompt, hasLength(2));
-    });
-
     test('parses cursor updates with patch semantics', () {
       final first = AcpSessionUpdate.fromJson({
         'sessionUpdate': 'cursor_update',

@@ -11,7 +11,6 @@ void main() {
       final meta = McpUiToolMeta.tryFromMeta(const {
         'ui': {'resourceUri': 'ui://weather/card'},
       });
-      expect(meta, isNotNull);
       expect(meta!.resourceUri, 'ui://weather/card');
       expect(meta.visibility, const ['model', 'app']);
       expect(meta.isVisibleToModel, isTrue);
@@ -52,7 +51,6 @@ void main() {
         'ui/resourceUri': 'ui://legacy/widget',
         'ui/visibility': ['app'],
       });
-      expect(meta, isNotNull);
       expect(meta!.resourceUri, 'ui://legacy/widget');
       expect(meta.isVisibleToModel, isFalse);
       expect(meta.isVisibleToApp, isTrue);
@@ -153,7 +151,6 @@ void main() {
           },
         ],
       });
-      expect(fromText, isNotNull);
       expect(fromText!.kind, McpUiResourceKind.html);
       expect(fromText.html, '<html><body>Hi</body></html>');
       expect(fromText.isLegacyUiResource, isFalse);
@@ -167,7 +164,6 @@ void main() {
           blob: encoded,
         ),
       );
-      expect(fromBlob, isNotNull);
       expect(fromBlob!.html, '<h1>Blob</h1>');
       expect(fromBlob.isLegacyUiResource, isFalse);
     });
@@ -180,7 +176,6 @@ void main() {
           text: '<div>Legacy</div>',
         ),
       );
-      expect(uiHtml, isNotNull);
       expect(uiHtml!.isLegacyUiResource, isTrue);
       expect(uiHtml.kind, McpUiResourceKind.html);
 
@@ -202,7 +197,6 @@ void main() {
           text: '# comment\n\nhttps://example.com/dashboard?a=1\n',
         ),
       );
-      expect(valid, isNotNull);
       expect(valid!.kind, McpUiResourceKind.externalUrl);
       expect(valid.externalUrl, Uri.parse('https://example.com/dashboard?a=1'));
       expect(valid.isLegacyUiResource, isTrue);
@@ -350,9 +344,7 @@ void main() {
         },
         'timestampMs': 1700000000000,
       });
-      expect(event, isNotNull);
       final attachment = attachmentFromMcpUiToolEvent(event!);
-      expect(attachment, isNotNull);
       expect(attachment!.id, 'evt-1');
       expect(attachment.serverId, 'srv-1');
       expect(attachment.serverName, 'Weather');
