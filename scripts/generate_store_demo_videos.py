@@ -210,7 +210,7 @@ def _run_flutter_recording(
         cleanup.callback(store_screenshots.terminate_process, process, timeout=20)
         assert process.stdout is not None
 
-        recorder: _NativeScreenRecorder | None = None
+        recorder: _IosSimulatorRecorder | _AndroidScreenRecorder | None = None
         saw_done = False
         failure: str | None = None
         began = 0.0
@@ -505,7 +505,7 @@ def _recorder_for_target(
     target: store_screenshots.ScreenshotTarget,
     device_id: str,
     output_path: Path,
-) -> _NativeScreenRecorder:
+) -> _IosSimulatorRecorder | _AndroidScreenRecorder:
     if target.platform == 'ios':
         return _IosSimulatorRecorder(device_id=device_id, output_path=output_path)
     return _AndroidScreenRecorder(
@@ -515,15 +515,7 @@ def _recorder_for_target(
     )
 
 
-class _NativeScreenRecorder:
-    def start(self) -> None:
-        raise NotImplementedError
-
-    def stop(self) -> None:
-        raise NotImplementedError
-
-
-class _IosSimulatorRecorder(_NativeScreenRecorder):
+class _IosSimulatorRecorder:
     def __init__(self, *, device_id: str, output_path: Path) -> None:
         self._device_id = device_id
         self._output_path = output_path
@@ -574,7 +566,7 @@ class _IosSimulatorRecorder(_NativeScreenRecorder):
             )
 
 
-class _AndroidScreenRecorder(_NativeScreenRecorder):
+class _AndroidScreenRecorder:
     def __init__(
         self,
         *,

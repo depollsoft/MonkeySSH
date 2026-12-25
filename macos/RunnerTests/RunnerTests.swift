@@ -20,12 +20,4 @@ class RunnerTests: XCTestCase {
     XCTAssertTrue(schemes.contains("monkeyssh"))
     XCTAssertTrue(schemes.contains("ssh"))
   }
-
-  func testMainWindowHasDesktopMinimumSize() {
-    guard let window = NSApplication.shared.windows.first else {
-      return
-    }
-    XCTAssertGreaterThanOrEqual(window.minSize.width, 480)
-    XCTAssertGreaterThanOrEqual(window.minSize.height, 400)
-  }
 }

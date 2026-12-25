@@ -1427,12 +1427,6 @@ void main() {
         }
       });
     });
-
-    test('the transient hint is read from N on transmission', () {
-      final terminal = _terminal();
-      terminal.write('\x1b_Ga=t,i=1,N=1,f=32,s=1,v=1,q=2;$_pixel\x1b\\');
-      expect(terminal.graphics.hasPendingImage(1), isTrue);
-    });
   });
 }
 

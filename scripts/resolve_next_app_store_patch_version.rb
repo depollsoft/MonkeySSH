@@ -182,8 +182,8 @@ module AppStorePatchVersion
     platform:,
     version_loader:,
     version_creator:,
-    review_submission_items_loader: nil,
-    review_submission_item_deleter: nil,
+    review_submission_items_loader:,
+    review_submission_item_deleter:,
     review_cancellation_timeout_seconds: REVIEW_CANCELLATION_TIMEOUT_SECONDS,
     version_preparation_timeout_seconds: VERSION_PREPARATION_TIMEOUT_SECONDS,
     clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
@@ -291,22 +291,9 @@ module AppStorePatchVersion
     sleeper:,
     logger:
   )
-    if review_submission_items_loader.nil? || review_submission_item_deleter.nil?
-      raise ResolutionError,
-            'Review submission item callbacks are required to detach a ' \
-            "#{READY_FOR_REVIEW_STATE} App Store version"
-    end
-
-    ready_submissions = if app.respond_to?(:get_review_submissions)
-                          app.get_review_submissions(
-                            filter: {
-                              state: READY_FOR_REVIEW_STATE,
-                              platform: platform
-                            }
-                          )
-                        else
-                          [app.get_ready_review_submission(platform: platform)].compact
-                        end
+    ready_submissions = app.get_review_submissions(
+      filter: { state: READY_FOR_REVIEW_STATE, platform: platform }
+    )
     if ready_submissions.empty?
       raise ResolutionError,
             "App Store version #{version.version_string} is in " \

@@ -210,14 +210,13 @@ def fetch_minimal_sdk(
     dest: Path,
     *,
     include_firestore: bool = False,
-    url_template: str = SDK_URL_TEMPLATE,
     urlopen=urllib.request.urlopen,
 ) -> tuple[int, int]:
     """Download and extract only the minimal Windows x64 Release SDK files.
 
     Returns ``(file_count, total_downloaded_bytes)``.
     """
-    url = url_template.format(version=version)
+    url = SDK_URL_TEMPLATE.format(version=version)
     head_req = urllib.request.Request(url, method='HEAD')
     with urlopen(head_req, timeout=30) as resp:
         content_length = int(resp.headers['Content-Length'])

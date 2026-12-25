@@ -63,17 +63,12 @@ def _collect_local_sources(entry: Path, test_root: Path) -> list[Path]:
             continue
         seen.add(current)
         sources.append(current)
-        try:
-            text = current.read_text(encoding='utf-8', errors='replace')
-        except OSError:
-            continue
+        text = current.read_text(encoding='utf-8', errors='replace')
         for match in _IMPORT_RE.finditer(text):
             target = match.group(1)
             if target.startswith(('dart:', 'package:')):
                 continue
             candidate = (current.parent / target).resolve()
-            if not candidate.is_file():
-                continue
             try:
                 candidate.relative_to(resolved_root)
             except ValueError:
@@ -92,10 +87,7 @@ def _collect_local_sources(entry: Path, test_root: Path) -> list[Path]:
 
 def _source_weight(source: Path) -> int:
     """Estimate static structural weight of a single Dart test source file."""
-    try:
-        text = source.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        return 0
+    text = source.read_text(encoding='utf-8', errors='replace')
     unit_count = len(_TEST_RE.findall(text))
     widget_count = len(_TEST_WIDGETS_RE.findall(text))
     process_count = len(_PROCESS_RE.findall(text))
@@ -136,7 +128,7 @@ def estimate_weight(
             weight += raw // importers
         else:
             weight += raw
-    return max(weight, 1)
+    return weight
 
 
 def partition_shards(

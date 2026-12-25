@@ -121,18 +121,7 @@ Store releases target iPhone, iPhone Duo, iPad, Android, and macOS (Mac App Stor
 
 ## Development
 
-```bash
-./scripts/build_monkeymux_assets.sh
-flutter pub get
-dart run build_runner build
-flutter analyze
-dart format .
-flutter test
-```
-
-MonkeyMux executables are generated build outputs rather than Git-tracked
-files. The ensure script cross-compiles all supported remote-host targets with
-the pinned Go toolchain and skips the work when its inputs have not changed.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and pull requests.
 
 ### Android builds
 

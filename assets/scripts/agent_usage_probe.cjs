@@ -345,7 +345,7 @@ async function keychain(service, account) {
     return (await execFileText('security', ['find-generic-password', '-s', service,
       ...(account ? ['-a', account] : []), '-w'], {timeout: 2000, maxBuffer: 65536})).trim();
   } catch (error) {
-    if (error.code === 44 || error.status === 44) return null; // Keychain item not found.
+    if (error.code === 44) return null; // Keychain item not found.
     throw new Error('unavailable'); // Locked or inaccessible keychain.
   }
 }
@@ -936,11 +936,6 @@ async function antigravityLocal(ports, request = requestJson, deadline = Date.no
     label: active.length > 1 ? `Instance ${i + 1} · ${w.label}` : w.label}))) };
 }
 async function antigravity(executable = '', options = {}) {
-  if (Array.isArray(executable)) {
-    const result = await antigravityLocal(executable, typeof options === 'function' ? options : requestJson);
-    if (!executable.length) throw new Error('needsRunning');
-    return result;
-  }
   const {
     ports = antigravityPorts,
     request = requestJson,
@@ -1201,10 +1196,7 @@ async function openCodeAccounts(executable, run = runJson, versionHint = null) {
   let rows;
   try { rows = await run(executable, ['auth', 'export', '--standalone']); } catch {}
   if (!Array.isArray(rows)) {
-    if (hintedMajor != null) {
-      if (hintedMajor < 2) return null;
-      throw new Error('unavailable');
-    }
+    if (hintedMajor != null) throw new Error('unavailable');
     let version = '';
     try { version = await run(executable, ['--version'], String); } catch {}
     if (Number(/(\d+)\.\d+/.exec(version)?.[1]) < 2) return null;

@@ -254,13 +254,13 @@ platform :ios do
     end
   end
 
-  desc 'Sync certificates and profiles for a given type and app identifier'
   private_lane :check_match_persistence do
     require 'match'
     storage = Match::Storage::GitStorage
     storage.prepend(MatchGitPersistence) unless storage.ancestors.include?(MatchGitPersistence)
   end
 
+  desc 'Sync certificates and profiles for a given type and app identifier'
   private_lane :sync_certs do |options|
     app_id = options[:app_identifier]
     match_type = options[:type] || 'appstore'
@@ -335,7 +335,6 @@ platform :ios do
 
     profile_name = lambda do |identifier|
       ENV["sigh_#{identifier}_#{match_type}_profile-name"] ||
-        ENV["sigh_#{identifier}_#{match_type}_profile_name"] ||
         "match #{match_profile_prefix} #{identifier}"
     end
 
@@ -394,16 +393,10 @@ platform :ios do
     ]
   end
 
-  private_lane :firebase_release_notes do
-    notes = ENV['FLUTTY_DISTRIBUTION_RELEASE_NOTES'].to_s.strip
-    notes.empty? ? PreviewReleaseNotes.current(max_length: 16_000) : notes
-  end
-
   private_lane :resolved_profile_path do |options|
     app_id = options[:app_identifier]
     match_type = options[:type] || 'appstore'
-    profile_path = ENV["sigh_#{app_id}_#{match_type}_profile-path"] ||
-                   ENV["sigh_#{app_id}_#{match_type}_profile_path"]
+    profile_path = ENV["sigh_#{app_id}_#{match_type}_profile-path"]
 
     UI.user_error!("Missing installed provisioning profile path for #{app_id}") if profile_path.to_s.empty?
     UI.user_error!("Provisioning profile not found at #{profile_path} for #{app_id}") unless File.exist?(profile_path)
@@ -414,8 +407,7 @@ platform :ios do
   private_lane :resolved_certificate_name do |options|
     app_id = options[:app_identifier]
     match_type = options[:type] || 'appstore'
-    certificate_name = ENV["sigh_#{app_id}_#{match_type}_certificate-name"] ||
-                       ENV["sigh_#{app_id}_#{match_type}_certificate_name"]
+    certificate_name = ENV["sigh_#{app_id}_#{match_type}_certificate-name"]
 
     UI.user_error!("Missing installed certificate name for #{app_id}") if certificate_name.to_s.empty?
 
@@ -607,12 +599,6 @@ platform :ios do
     )
   end
 
-  desc 'Setup code signing for CI builds'
-  lane :setup_signing do |options|
-    app_id = options[:app_identifier] || 'xyz.depollsoft.monkeyssh.private'
-    sync_certs(app_identifier: app_id, type: 'appstore')
-  end
-
   desc 'Force-regenerate provisioning profiles for both bundle IDs and their ' \
        'app extensions, registering any extension bundle ID the developer ' \
        'portal does not have yet. Run this after enabling a new App ID ' \
@@ -664,7 +650,6 @@ platform :ios do
       app_identifier: app_ids,
       type: match_type,
       readonly: match_type == 'appstore' || match_readonly,
-      force_for_new_devices: match_type == 'adhoc' && !match_readonly,
     )
 
     resigned_ipa_path = unsigned_ipa_path
@@ -909,7 +894,7 @@ platform :ios do
       app: app_id,
       ipa_path: resolved_ipa_path(ipa_path: provided_ipa_path),
       groups: groups,
-      release_notes: firebase_release_notes,
+      release_notes: PreviewReleaseNotes.current(max_length: 16_000),
     )
   end
 
@@ -949,7 +934,6 @@ platform :ios do
     end
   end
 
-  desc 'Upload metadata, screenshots, previews, and an optional build'
   lane :check_metadata_editable do |options|
     patch_app_store_ready_for_review_lookup
     get_api_key
@@ -957,6 +941,7 @@ platform :ios do
     StoreMetadata.editable_version!(app, requested_version: options[:app_version])
   end
 
+  desc 'Upload metadata, screenshots, previews, and an optional build'
   lane :sync_metadata do |options|
     app_id = options[:app_identifier] || 'xyz.depollsoft.monkeyssh'
     app_version = options[:app_version].to_s
@@ -968,7 +953,6 @@ platform :ios do
     app_version = check_metadata_editable(app_identifier: app_id, app_version: app_version)
     include_media = StoreMetadata.include_media?(options)
 
-    patch_app_store_ready_for_review_lookup
     patch_deliver_review_attachment_fetch
     patch_deliver_review_information_sync
 

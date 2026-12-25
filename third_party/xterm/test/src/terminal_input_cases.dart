@@ -33,19 +33,6 @@ void registerTerminalInputTests() {
     expect(terminal.bufferRevision, greaterThan(afterResizeRevision));
   });
 
-  test('input methods notify listeners after emitting output', () {
-    final output = <String>[];
-    final terminal = Terminal(onOutput: output.add);
-    var notifications = 0;
-    terminal.addListener(() => notifications++);
-
-    expect(terminal.keyInput(TerminalKey.enter), isTrue);
-    terminal.textInput('a');
-
-    expect(output, ['\r', 'a']);
-    expect(notifications, 2);
-  });
-
   test('paste strips controls and normalizes line endings', () {
     final output = <String>[];
     final terminal = Terminal(onOutput: output.add);

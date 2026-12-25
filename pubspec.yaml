@@ -94,7 +94,6 @@ dependencies:
   # Network / connectivity
   network_info_plus: ^8.2.1
   wakelock_plus: ^1.8.0
-  sqlite3: ^3.6.0
   firebase_core: ^5.0.0
   firebase_analytics: ^13.0.0
   firebase_crashlytics: ^6.0.0
@@ -172,7 +171,6 @@ flutter:
     - assets/version_codenames.json
     - assets/fonts/OFL-Inter.txt
     - assets/fonts/OFL-JetBrainsMono.txt
-    # - assets/icons/
 
   fonts:
     - family: Inter

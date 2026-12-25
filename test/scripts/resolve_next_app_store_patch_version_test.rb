@@ -96,10 +96,6 @@ class FakeAppStoreApp
     []
   end
 
-  def get_ready_review_submission(platform:, includes: nil)
-    @ready_submissions.first
-  end
-
   def items_for_submission(submission_id)
     submission = @ready_submissions.find { |entry| entry.id == submission_id }
     submission ? submission.items.dup : []

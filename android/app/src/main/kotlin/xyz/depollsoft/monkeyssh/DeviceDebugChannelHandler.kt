@@ -192,12 +192,10 @@ object DeviceDebugChannelHandler {
         }
     }
 
-    /// Cancels the "tap to return" prompt.
     fun hideReturnPrompt(context: Context) {
         NotificationManagerCompat.from(context).cancel(RETURN_NOTIFICATION_ID)
     }
 
-    /// Posts the tappable "return to MonkeySSH" notification.
     private fun showReturnPrompt(
         context: Context,
         status: String,
@@ -348,11 +346,7 @@ object DeviceDebugChannelHandler {
             val direct = Intent()
                 .setClassName(SETTINGS_PACKAGE, className)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (direct.resolveActivity(context.packageManager) != null &&
-                launchSettingsIntent(context, direct)
-            ) {
-                return true
-            }
+            if (launchSettingsIntent(context, direct)) return true
         }
 
         val highlightArgs = Bundle().apply {
@@ -362,9 +356,6 @@ object DeviceDebugChannelHandler {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .putExtra(EXTRA_FRAGMENT_ARG_KEY, WIRELESS_DEBUGGING_PREFERENCE_KEY)
             .putExtra(EXTRA_SHOW_FRAGMENT_ARGS, highlightArgs)
-        if (developerOptions.resolveActivity(context.packageManager) == null) {
-            return false
-        }
         return launchSettingsIntent(context, developerOptions)
     }
 

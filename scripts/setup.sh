@@ -30,7 +30,6 @@ echo 'Setting up Flutty development environment...'
 
 mkdir -p "$HOOKS_DIR"
 
-# Install delegating git hooks
 echo "Installing git hooks into $HOOKS_DIR..."
 install_hook pre-commit
 install_hook pre-push

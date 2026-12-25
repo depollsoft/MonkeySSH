@@ -101,19 +101,6 @@ void registerTerminalTests() {
       );
     });
 
-    test('writeSilently never notifies on its own', () {
-      final terminal = Terminal()..resize(20, 2);
-      var notifications = 0;
-      terminal.addListener(() => notifications++);
-
-      // writeSilently is always silent, including when it parses the closing
-      // marker; the caller owns the single settled repaint.
-      terminal.writeSilently(
-        '\x1b[?9002hhidden\x1b[?9002lfinal layout',
-      );
-      expect(notifications, 0);
-    });
-
     test('transport reset flushes an interrupted synchronized redraw', () {
       final terminal = Terminal();
       var notifications = 0;

@@ -47,7 +47,6 @@ def run_suites(
     *,
     pattern: str = '*_test.py',
     jobs: int | None = None,
-    python_exe: str | None = None,
     repo_root: Path | None = None,
 ) -> tuple[int, list[tuple[str, int, float, str, str]]]:
     """Run all discovered test modules in parallel and return ``(exit_code, results)``."""
@@ -57,10 +56,9 @@ def run_suites(
     if not modules:
         return 1, []
 
-    exe = python_exe or sys.executable
     workers = max(1, min(jobs or (os.cpu_count() or 4), len(modules)))
     start_dir = resolved_dir.relative_to(root).as_posix()
-    tasks = [(exe, str(root), start_dir, mod.name) for mod in modules]
+    tasks = [(sys.executable, str(root), start_dir, mod.name) for mod in modules]
 
     results: list[tuple[str, int, float, str, str]] = []
     if workers == 1:

@@ -1,3 +1,6 @@
+/** Upper bound on tracked keys, so memory stays bounded. */
+const maxEntries = 10_000;
+
 /** Outcome of a rate limit check. */
 export interface RateLimitDecision {
   readonly allowed: boolean;
@@ -9,8 +12,6 @@ export interface RateLimitDecision {
 export interface TokenBucketOptions {
   readonly burst: number;
   readonly refillPerHour: number;
-  /** Upper bound on tracked keys, so memory stays bounded. */
-  readonly maxEntries?: number;
   readonly now?: () => number;
 }
 
@@ -27,14 +28,12 @@ interface Bucket {
 export class TokenBucketLimiter {
   private readonly burst: number;
   private readonly refillPerMs: number;
-  private readonly maxEntries: number;
   private readonly now: () => number;
   private readonly buckets = new Map<string, Bucket>();
 
   constructor(options: TokenBucketOptions) {
     this.burst = options.burst;
     this.refillPerMs = options.refillPerHour / 3_600_000;
-    this.maxEntries = options.maxEntries ?? 10_000;
     this.now = options.now ?? Date.now;
   }
 
@@ -52,7 +51,10 @@ export class TokenBucketLimiter {
     // Re-insert so iteration order tracks recency for eviction.
     this.buckets.delete(key);
     this.buckets.set(key, bucket);
-    this.evictIfNeeded();
+    if (this.buckets.size > maxEntries) {
+      const [oldest] = this.buckets.keys();
+      this.buckets.delete(oldest);
+    }
     if (bucket.tokens >= 1) {
       bucket.tokens -= 1;
       return { allowed: true, retryAfterSeconds: 0 };
@@ -72,21 +74,6 @@ export class TokenBucketLimiter {
     const bucket = this.buckets.get(key);
     if (bucket !== undefined) {
       bucket.tokens = Math.min(this.burst, bucket.tokens + 1);
-    }
-  }
-
-  /** Number of tracked keys, for tests. */
-  get size(): number {
-    return this.buckets.size;
-  }
-
-  private evictIfNeeded(): void {
-    while (this.buckets.size > this.maxEntries) {
-      const oldest = this.buckets.keys().next();
-      if (oldest.done === true) {
-        return;
-      }
-      this.buckets.delete(oldest.value);
     }
   }
 }

@@ -1104,37 +1104,16 @@ send totals include repeats and measure different operations.
 `ios/NotificationServiceExtension/` decrypts `p` before iOS shows the push and
 replaces the generic text. Android builds the same strings in Dart.
 
-| Kind | Title with a known `agent` | Title otherwise |
-| --- | --- | --- |
-| `permission` | "Claude Code needs approval" | "Approval needed" |
-| `input` | "Claude Code has a question" | "Input needed" |
-| `finished` | "Claude Code finished" | "Agent finished" |
-| `alert` | "Terminal alert" | "Terminal alert" |
-| `test` | "MonkeySSH" | "MonkeySSH" |
-
-Agent labels: `claude` Claude Code, `codex` Codex, `copilot` Copilot,
-`opencode` OpenCode, `antigravity` Antigravity, `cursor-agent` Cursor Agent,
-`pi` Pi, `hermes` Hermes, `openclaw` OpenClaw, `grok` Grok, `muse` Muse Code.
-The body is "Push notifications are working." for a test, otherwise
-"<host label> · <workspace>" when the app shared a label for `hostRef` (just the
-label when there is no workspace or the workspace is named after the host, as it is
-by default), and the generic body when it did not. The thread
-identifier becomes `hostRef`, so each host's notifications group together.
+The text is described under "Notification text" above and pinned in
+`push-notification-vectors.json`. The thread identifier becomes `hostRef`, so
+each host's notifications group together.
 `userInfo` is never changed, and any failure (no `p`, no keychain item, a
 payload that does not open) delivers the push as sent.
 
-The extension reads the device key and host labels from a keychain item the
-app writes through the `xyz.depollsoft.monkeyssh/push_notification_context`
-method channel (`write` with `{"json": ...}`, `delete`):
-
-| Attribute | Value |
-| --- | --- |
-| Class | generic password |
-| Service | `xyz.depollsoft.monkeyssh.push` |
-| Account | `notification-context-v1` |
-| Access group | `<AppIdentifierPrefix><app bundle id>.push` |
-| Accessible | after first unlock, this device only |
-| Data | `{"v": 1, "seed": "<base64url device private key>", "hosts": {"<hostRef>": "<label>"}}` |
+The extension reads the device key and host labels from the keychain item
+described under "Notification context" above. The app writes it through the
+`xyz.depollsoft.monkeyssh/push_notification_context` method channel (`write`
+with `{"json": ...}`, `delete`).
 
 Both targets name the access group in Info.plist (`MonkeySSHPushKeychainGroup`)
 and list it in `keychain-access-groups`. The app lists its own group,

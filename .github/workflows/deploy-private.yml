@@ -136,8 +136,6 @@ jobs:
       android-runner: ubicloud-standard-8
       build-ios: false
       build-android-apk: false
-      build-android-unsigned-aab: true
-      build-ios-unsigned-ipa: false
       monkeymux-assets-artifact-name: monkeymux-assets-main
       monkeymux-assets-reuse-existing: true
       deployment-concurrency-group: private-build-android-${{ github.run_id }}
@@ -220,9 +218,6 @@ jobs:
       source-branch: ${{ github.ref_name }}
       build-android: false
       build-ios: true
-      build-android-apk: false
-      build-android-unsigned-aab: false
-      build-ios-unsigned-ipa: true
       monkeymux-assets-artifact-name: monkeymux-assets-main
       monkeymux-assets-reuse-existing: true
       deployment-concurrency-group: private-build-ios-${{ github.run_id }}

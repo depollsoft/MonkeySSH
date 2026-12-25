@@ -591,20 +591,6 @@ func overshoot(_ value: CGFloat) -> CGFloat {
     return 1 + 2.70158 * rest * rest * rest + 1.70158 * rest * rest
 }
 
-/// An outline around part of the app.
-struct Outline: View {
-    let rect: CGRect
-    let line: CGFloat
-    let radius: CGFloat
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .strokeBorder(Color.green, lineWidth: line)
-            .frame(width: rect.width, height: rect.height)
-            .position(x: rect.midX, y: rect.midY)
-    }
-}
-
 /// A piece of the app, cut from the capture and held out in front of the device.
 struct Lifted: View {
     let capture: Capture

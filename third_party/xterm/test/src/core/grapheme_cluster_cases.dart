@@ -4,7 +4,7 @@ import 'package:test/test.dart';
 import 'package:xterm/xterm.dart';
 
 // Cases shared with the MonkeyMux screen model are in
-// grapheme_cluster_parity_test.dart; these cover what only the client keeps:
+// grapheme_cluster_parity_cases.dart; these cover what only the client keeps:
 // the cells' storage, text extraction and mode reports.
 
 const family = '\u{1F468}\u200D\u{1F469}'; // man ZWJ woman, two columns

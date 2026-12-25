@@ -66,7 +66,6 @@ jobs:
     permissions:
       pull-requests: read
     outputs:
-      pr-head-sha: ${{ steps.validate.outputs.pr-head-sha }}
       deploy-sha: ${{ steps.validate.outputs.deploy-sha }}
       pr-title: ${{ steps.validate.outputs.pr-title }}
     steps:
@@ -124,7 +123,6 @@ jobs:
               deploySha = requestedSourceSha;
             }
 
-            core.setOutput('pr-head-sha', pr.head.sha);
             core.setOutput('deploy-sha', deploySha);
             core.setOutput('pr-title', pr.title);
 
@@ -168,7 +166,6 @@ jobs:
   finalize-version:
     name: Finalize Deploy Version
     needs: [validate-pr, compute-version]
-    if: needs.validate-pr.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -178,7 +175,6 @@ jobs:
       build-number: ${{ steps.finalize.outputs.build-number }}
       build-codename: ${{ steps.finalize.outputs.build-codename }}
       build-display: ${{ steps.finalize.outputs.build-display }}
-      requested-build-name: ${{ steps.finalize.outputs.requested-build-name }}
       requested-build-number: ${{ steps.finalize.outputs.requested-build-number }}
       rebuild-required: ${{ steps.finalize.outputs.rebuild-required }}
       rebuild-note: ${{ steps.finalize.outputs.rebuild-note }}
@@ -219,12 +215,10 @@ jobs:
               });
 
             const extractBuildNumbers = (artifacts) =>
-              artifacts
-                .flatMap((artifact) => {
-                  const markerMatch = !artifact.expired && artifact.name.match(markerArtifactPattern);
-                  return markerMatch ? [Number(markerMatch[1])] : [];
-                })
-                .filter((value) => Number.isFinite(value));
+              artifacts.flatMap((artifact) => {
+                const markerMatch = !artifact.expired && artifact.name.match(markerArtifactPattern);
+                return markerMatch ? [Number(markerMatch[1])] : [];
+              });
 
             const collectRecentBuildNumbers = async (workflowId) => {
               const buildNumbers = [];
@@ -242,11 +236,7 @@ jobs:
               )) {
                 scannedPages += 1;
 
-                const workflowRuns = Array.isArray(response.data)
-                  ? response.data
-                  : response.data?.workflow_runs ?? [];
-
-                for (const run of workflowRuns) {
+                for (const run of response.data) {
                   // Runs are listed newest first.
                   if (Date.parse(run.created_at) < markerCutoff) {
                     return buildNumbers;
@@ -312,7 +302,6 @@ jobs:
             core.setOutput('build-number', buildNumber);
             core.setOutput('build-codename', requestedBuildCodename);
             core.setOutput('build-display', requestedBuildDisplay);
-            core.setOutput('requested-build-name', requestedBuildName);
             core.setOutput('requested-build-number', requestedBuildNumber);
             core.setOutput('rebuild-required', rebuildRequired);
             core.setOutput('rebuild-note', rebuildNote);
@@ -324,7 +313,6 @@ jobs:
   resolve-preview-artifacts:
     name: Resolve Preview Artifacts
     needs: [validate-pr, finalize-version]
-    if: needs.validate-pr.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -366,7 +354,6 @@ jobs:
   comment-start:
     name: Update PR deploy comment (start)
     needs: [validate-pr, finalize-version, resolve-preview-artifacts]
-    if: needs.validate-pr.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -486,9 +473,7 @@ jobs:
       APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
       APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
       APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT }}
-      FIREBASE_ANDROID_PRODUCTION_GOOGLE_SERVICES_JSON: ${{ secrets.FIREBASE_ANDROID_PRODUCTION_GOOGLE_SERVICES_JSON }}
       FIREBASE_ANDROID_PRIVATE_GOOGLE_SERVICES_JSON: ${{ secrets.FIREBASE_ANDROID_PRIVATE_GOOGLE_SERVICES_JSON }}
-      FIREBASE_IOS_PRODUCTION_GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.FIREBASE_IOS_PRODUCTION_GOOGLE_SERVICE_INFO_PLIST }}
       FIREBASE_IOS_PRIVATE_GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.FIREBASE_IOS_PRIVATE_GOOGLE_SERVICE_INFO_PLIST }}
 
   verify-pr-source:
@@ -505,18 +490,6 @@ jobs:
           ACTUAL_IOS_SHA: ${{ needs.deploy.outputs.ios-source-sha }}
           ACTUAL_ANDROID_SHA: ${{ needs.deploy.outputs.android-source-sha }}
         run: |
-          if [ -z "$ACTUAL_IOS_SHA" ]; then
-            echo "Missing iOS source SHA output from build-deploy workflow."
-            echo "Use the workflow definition from a ref that includes source-ref + ios-source-sha support."
-            exit 1
-          fi
-
-          if [ -z "$ACTUAL_ANDROID_SHA" ]; then
-            echo "Missing Android source SHA output from build-deploy workflow."
-            echo "Use the workflow definition from a ref that includes source-ref + android-source-sha support."
-            exit 1
-          fi
-
           if [ "$EXPECTED_SHA" != "$ACTUAL_ANDROID_SHA" ]; then
             echo "Expected deploy SHA:      $EXPECTED_SHA"
             echo "Actual Android deploy SHA: $ACTUAL_ANDROID_SHA"

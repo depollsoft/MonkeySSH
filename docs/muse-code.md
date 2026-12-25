@@ -42,21 +42,11 @@ Version probes set `MUSE_NO_AUTO_UPDATE=1`. Latest-version checks read Meta's
 stable-channel manifest. Updates use the launcher's synchronous update mode or
 Homebrew for a detected Homebrew installation.
 
-Muse account quotas are not available through a verified API, so Agent
-Management reports usage as not reported and does not display estimated rings.
-The adapter also has its own capability limits and host-version compatibility
+Agent Management shows Muse account limits, see [agent usage](agent-usage.md).
+The adapter has its own capability limits and host-version compatibility
 notes in its README. In particular, older terminal sessions using automatic
 approval review may need to resume in the terminal instead of native chat.
 
-Command and log contracts were checked against Muse 1.3.0-R3233.1. Local checks
-covered an isolated echo session and real SDK prompts against a local test
-server with adapter 0.6.0, including streamed replies, session listing, and
-history loading. These checks do not exercise paid Meta model requests. A check
-of adapter 0.11.0 against a stub Muse CLI covered initialization, sign-in
-methods, and session setup. It offers browser sign-in as a terminal method and
-`META_API_KEY` as an agent method, which succeeds only when that variable is
-already set in the adapter's environment.
-
-Windows integration is covered by command-generation, discovery, and PowerShell
-execution tests. The PowerShell fixtures ran on macOS; a live native Windows
-SSH session has not been exercised locally.
+The adapter offers browser sign-in as a terminal method and `META_API_KEY` as
+an agent method, which succeeds only when that variable is already set in the
+adapter's environment.

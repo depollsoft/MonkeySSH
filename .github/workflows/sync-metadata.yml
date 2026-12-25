@@ -71,7 +71,6 @@ jobs:
       ios_screenshots: ${{ steps.filter.outputs.ios_screenshots }}
       android: ${{ steps.filter.outputs.android }}
       android_screenshots: ${{ steps.filter.outputs.android_screenshots }}
-      app: ${{ steps.filter.outputs.app }}
       apps: ${{ steps.filter.outputs.apps }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -150,7 +149,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x scripts/store_assets.sh
           if [ '${{ inputs.use-validated-store-assets }}' = 'true' ]; then
             scripts/store_assets.sh download --run-id "$GITHUB_RUN_ID"
           else

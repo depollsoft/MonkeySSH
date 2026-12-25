@@ -326,33 +326,3 @@ Windows blocked or removed the helper.
    is judged afresh. Run it on Windows for several minutes before release.
 
 Do not turn off Defender or ask users to add an exclusion.
-
-## One-time Git history cleanup
-
-Removing the generated files in an ordinary commit stops future repository
-growth but does not remove their existing blobs. After this change is merged,
-an administrator can reclaim that space with a coordinated history rewrite.
-Announce a maintenance window first: every rewritten commit gets a new ID,
-open branches must be rebased or recreated, and existing clones should be
-replaced afterward.
-
-From a disposable mirror clone with `git-filter-repo` installed:
-
-```bash
-git clone --mirror https://github.com/depollsoft/MonkeySSH.git MonkeySSH-rewrite.git
-cd MonkeySSH-rewrite.git
-git filter-repo \
-  --path-glob 'assets/monkeymux/bin/**' \
-  --path assets/monkeymux/manifest.json \
-  --invert-paths
-git remote add origin https://github.com/depollsoft/MonkeySSH.git
-git push --force --all origin
-git push --force --tags origin
-```
-
-Before pushing, inspect the rewritten refs and verify that
-`remote/monkeymux/conpty/` is still present. Branch protection may need a
-temporary administrative exception. Do not use `git push --mirror` against
-GitHub because mirror clones can contain server-owned pull-request refs that
-GitHub rejects. GitHub can retain unreachable objects for a grace period, so
-the hosted size may not fall immediately.

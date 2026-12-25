@@ -59,7 +59,6 @@ const _sshHostKeyFingerprint = String.fromEnvironment(
 const _muxSessionName = String.fromEnvironment('STORE_SCREENSHOT_MUX_SESSION');
 const _workspacePath = String.fromEnvironment(
   'STORE_SCREENSHOT_WORKSPACE_PATH',
-  defaultValue: '/Users/Shared/monkeyssh-release-workspace',
 );
 // Window names scripts/store_demo_workspace.py gives the live workspace. The app
 // shows the title each agent gives its chat, so scenes look those up by name.
@@ -79,16 +78,7 @@ const _keyFingerprint = _onMac ? 'laptop-key' : 'phone-key';
 const _previewForwardName = 'Banana Stand';
 // The dev server's port on the capture host.
 const _previewPort = int.fromEnvironment('STORE_SCREENSHOT_PREVIEW_PORT');
-const _themeMode = String.fromEnvironment(
-  'STORE_SCREENSHOT_THEME_MODE',
-  defaultValue: 'dark',
-);
-const _postReadyCaptureDelay = Duration(
-  milliseconds: int.fromEnvironment(
-    'STORE_SCREENSHOT_SCENE_HOLD_MS',
-    defaultValue: 3000,
-  ),
-);
+const _postReadyCaptureDelay = Duration(seconds: 3);
 const _videoDemoMode = bool.fromEnvironment('STORE_SCREENSHOT_VIDEO_DEMO');
 const _fallbackOffer = MonetizationOffer(
   id: 'fallback',
@@ -207,8 +197,7 @@ Future<void> main() async {
     );
     exit(64);
   }
-  const muxSessionName = _muxSessionName;
-  if (muxSessionName.isEmpty) {
+  if (_muxSessionName.isEmpty) {
     stderr.writeln('STORE_SCREENSHOT_MUX_SESSION is required.');
     exit(64);
   }
@@ -234,7 +223,7 @@ Future<void> main() async {
     database,
     secrets,
     targetPlatform,
-    muxSessionName,
+    _muxSessionName,
   );
   final monetizationService = _createMonetizationService();
 
@@ -277,21 +266,6 @@ MonetizationService _createMonetizationService() {
   when(() => service.initialize()).thenAnswer((_) => Future<void>.value());
   when(service.refreshStoreEntitlement).thenAnswer((_) async {});
   when(() => service.canUseFeature(any())).thenAnswer((_) async => true);
-  when(() => service.purchaseOffer(any())).thenAnswer(
-    (_) async => const MonetizationActionResult.cancelled(
-      'Purchases are disabled for screenshots.',
-    ),
-  );
-  // ignore: unnecessary_lambdas
-  when(() => service.restorePurchases()).thenAnswer(
-    (_) => Future.value(
-      const MonetizationActionResult.cancelled(
-        'Restore is disabled for screenshots.',
-      ),
-    ),
-  );
-  // ignore: unnecessary_lambdas
-  when(() => service.dispose()).thenAnswer((_) => Future<void>.value());
   return service;
 }
 
@@ -400,11 +374,11 @@ Future<int> _seedDatabase(
       );
 
   final settings = SettingsService(database);
-  await settings.setString(SettingKeys.themeMode, _themeMode);
+  await settings.setString(SettingKeys.themeMode, 'dark');
   await settings.setInt(SettingKeys.terminalFontSize, 13);
   await settings.setBool(SettingKeys.terminalPathLinks, value: false);
-  // The manager scene probes explicitly; background update timers add noise
-  // while this capture flow navigates rapidly between routes.
+  // Background update timers add noise while this capture flow navigates
+  // rapidly between routes.
   await settings.setBool(SettingKeys.agentUpdateNotifications, value: false);
   return terminalHostId;
 }
@@ -430,19 +404,12 @@ class _StoreScreenshotFlow extends ConsumerStatefulWidget {
 }
 
 class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
-  Future<void>? _flow;
   int? _connectionId;
 
   @override
   void initState() {
     super.initState();
-    _flow = _runFlow();
-  }
-
-  @override
-  void dispose() {
-    unawaited(_flow?.catchError((_) {}));
-    super.dispose();
+    unawaited(_runFlow());
   }
 
   @override
@@ -587,8 +554,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     await _settle(const Duration(seconds: 4));
   }
 
-  /// Opens the folded tool calls of a finished answer, and the first edit in
-  /// them.
+  /// Opens the folded tool calls of a finished answer.
   Future<void> _expandToolCalls() async {
     await _tapAt(
       await _waitFor('The tool calls', () => _find(key: _toolCalls)),
@@ -1161,10 +1127,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   Future<void> _ensureMuxReady() async {
     final session = ref
         .read(activeSessionsProvider.notifier)
-        .getSession(_connectionId!);
-    if (session == null) {
-      throw StateError('SSH session not available for store demo.');
-    }
+        .getSession(_connectionId!)!;
     final muxService = ref.read(monkeyMuxServiceProvider);
     final deadline = DateTime.now().add(const Duration(seconds: 30));
     var windowCount = 0;
@@ -1208,9 +1171,6 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   var _nextPointer = 900;
 
   Future<void> _connect(int terminalHostId) async {
-    if (_connectionId != null) {
-      return;
-    }
     final result = await ref
         .read(activeSessionsProvider.notifier)
         .connect(terminalHostId);
