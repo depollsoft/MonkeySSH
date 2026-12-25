@@ -155,6 +155,27 @@ void registerPresentationControllersAcpRemoteImageCacheTests() {
       expect(host.downloads, hasLength(2));
     });
 
+    test('loads that share a failed download can try again', () async {
+      host
+        ..write('/a', 40)
+        ..failReads = true;
+      expect(await Future.wait([read('/a'), read('/a')]), [null, null]);
+      host.failReads = false;
+      expect(await read('/a'), hasLength(40));
+      expect(host.downloads, hasLength(2));
+    });
+
+    test('a file rewritten during a download is loaded on its own', () async {
+      host.write('/a', 40);
+      final first = read('/a');
+      await pumpEventQueue(times: 2);
+      host.write('/a', 40, fill: 2, modifyTime: 101);
+      expect((await read('/a'))!.first, 2);
+      await first;
+      host.downloads.clear();
+      expect((await read('/a'))!.first, 2);
+    });
+
     test('drops the least recently used images over the budget', () async {
       for (final name in ['/a', '/b', '/c']) {
         host.write(name, 40);
@@ -171,11 +192,13 @@ void registerPresentationControllersAcpRemoteImageCacheTests() {
       expect(host.downloads, ['/b']);
     });
 
-    test('counts an image loaded twice at once only once', () async {
+    test('loads of one image at the same time share a download', () async {
       host
         ..write('/a', 40)
         ..write('/b', 40);
-      await Future.wait([read('/a'), read('/a'), read('/a')]);
+      final loads = await Future.wait([read('/a'), read('/a'), read('/a')]);
+      expect(loads, everyElement(hasLength(40)));
+      expect(host.downloads, ['/a']);
       await read('/b');
       host.downloads.clear();
       await read('/a');

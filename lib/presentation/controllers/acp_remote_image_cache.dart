@@ -6,6 +6,14 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
+/// A download that every load of the same version of a file waits for.
+typedef _Download = ({
+  SftpClient sftp,
+  int? size,
+  int? modifyTime,
+  Future<Uint8List?> bytes,
+});
+
 typedef _CachedImage = ({Uint8List bytes, int modifyTime});
 
 /// Keeps the bytes of recently shown remote images.
@@ -24,6 +32,7 @@ class AcpRemoteImageCache {
   // Ordered from the least to the most recently used.
   final _images = <String, _CachedImage>{};
   var _retainedBytes = 0;
+  final _downloads = <String, _Download>{};
 
   /// The bytes of the file at [path], or null when it cannot be read or holds
   /// more than [maxBytes].
@@ -45,7 +54,27 @@ class AcpRemoteImageCache {
         return cached.bytes;
       }
 
-      final bytes = await _download(sftp, path, maxBytes);
+      final running = _downloads[path];
+      if (running != null &&
+          identical(running.sftp, sftp) &&
+          running.size == size &&
+          running.modifyTime == stat.modifyTime) {
+        return await running.bytes;
+      }
+
+      final download = (
+        sftp: sftp,
+        size: size,
+        modifyTime: stat.modifyTime,
+        bytes: _download(sftp, path, maxBytes),
+      );
+      _downloads[path] = download;
+      final Uint8List? bytes;
+      try {
+        bytes = await download.bytes;
+      } finally {
+        if (identical(_downloads[path], download)) _downloads.remove(path);
+      }
       final modifyTime = stat.modifyTime;
       // A length other than the one just reported means that the file changed
       // while it was read.
@@ -80,7 +109,7 @@ class AcpRemoteImageCache {
   void _add(String path, _CachedImage image) {
     // Empty files would add entries that the budget never drops.
     if (image.bytes.isEmpty || image.bytes.length > budgetBytes) return;
-    // Another load of the same image can have finished first.
+    // Another version of the file can have finished first.
     _remove(path);
     _images[path] = image;
     _retainedBytes += image.bytes.length;
