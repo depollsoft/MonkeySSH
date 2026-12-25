@@ -52,8 +52,10 @@ void main() {
     int maxEntries = 3000,
     Duration retryDelay = const Duration(milliseconds: 5),
     AcpEarlierMessages earlierMessages = AcpEarlierMessages.onHost,
+    void Function(FakeHistoryHost host)? then,
   }) {
     host = FakeHistoryHost(turns: turns);
+    then?.call(host);
     live = host.live(turns: liveTurns, maxEntries: liveMaxEntries);
     available = true;
     history = AcpChatHistory(
@@ -450,6 +452,78 @@ void main() {
       for (final row in turns(30, 40))
         if (row == 'Tool 31') '$row, again' else row,
     ]);
+  });
+
+  group('a subagent whose work is longer than a page', () {
+    const answers = 40;
+
+    void startLongSubagent() => start(
+      turns: 20,
+      then: (host) {
+        host.addSubagent(title: 'Scout', answer: 'Found 0');
+        for (var answer = 1; answer < answers; answer++) {
+          host.addSubagentAnswer(title: 'Scout', answer: 'Found $answer');
+        }
+        for (var turn = 0; turn < 8; turn++) {
+          host.addTurn();
+        }
+      },
+    );
+
+    Iterable<AcpSubagentTranscriptEntry> subagents() =>
+        view().entries.whereType<AcpSubagentTranscriptEntry>();
+
+    test('is shown where it started, with all of its work', () async {
+      startLongSubagent();
+      view();
+      await settle();
+      for (var asked = 0; asked < 20 && view().hasEarlier; asked++) {
+        // Never a row of its own while its start is not here.
+        final started = subagents().isNotEmpty;
+        expect(
+          rowsOf(view()).last,
+          'Answer 27',
+          reason: 'after $asked pages, started: $started',
+        );
+        final first = view().entries.first.id;
+        history.show(
+          firstRow: first,
+          lastRow: first,
+          nearStart: true,
+          nearEnd: false,
+        );
+        await settle();
+      }
+      expect(view().hasEarlier, isFalse);
+      final scout = subagents().single;
+      expect(
+        [for (final entry in scout.entries) describe(entry)],
+        [for (var answer = 0; answer < answers; answer++) 'Found $answer'],
+      );
+      final rows = view().entries;
+      expect(describe(rows[rows.indexOf(scout) - 1]), 'Answer 19');
+      expect(describe(rows[rows.indexOf(scout) + 1]), 'Prompt 20');
+    });
+
+    test('has the rest of its work once the reader goes on', () async {
+      startLongSubagent();
+      view();
+      await settle();
+      await open(18);
+      expect(subagents().single.entries.length, lessThan(answers));
+      for (var asked = 0; asked < 20 && view().hasLater; asked++) {
+        final last = view().entries.last.id;
+        history.show(
+          firstRow: last,
+          lastRow: last,
+          nearStart: false,
+          nearEnd: true,
+        );
+        await settle();
+      }
+      expect(view().hasLater, isFalse);
+      expect(subagents().single.entries, hasLength(answers));
+    });
   });
 
   test('asks again after a failure', () async {

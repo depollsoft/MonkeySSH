@@ -98,8 +98,10 @@ void main() {
     int liveTurns = 6,
     int liveMaxEntries = 2000,
     int maxEntries = 3000,
+    void Function(FakeHistoryHost host)? then,
   }) async {
     host = FakeHistoryHost(turns: turns);
+    then?.call(host);
     live = host.live(turns: liveTurns, maxEntries: liveMaxEntries);
     history = AcpChatHistory(
       request: host.request,
@@ -228,6 +230,37 @@ void main() {
     expect(onScreen(tester).first, 'Prompt 0');
     expect(promptRailStops(tester), (count: 60, current: 0));
     expect(chat.currentState!.shown.entries, hasLength(180));
+  });
+
+  testWidgets('scrolls past pages that hold only the work of a subagent', (
+    tester,
+  ) async {
+    await pumpChat(
+      tester,
+      turns: 30,
+      then: (host) {
+        host.addSubagent(title: 'Scout', answer: 'Found 0');
+        for (var answer = 1; answer < 200; answer++) {
+          host.addSubagentAnswer(title: 'Scout', answer: 'Found $answer');
+        }
+        for (var turn = 0; turn < 30; turn++) {
+          host.addTurn();
+        }
+      },
+    );
+    expect(onScreen(tester).last, 'Answer 59');
+    for (var i = 0; i < 60 && !onScreen(tester).contains('Prompt 0'); i++) {
+      await tester.drag(find.byType(AcpMessageThread), const Offset(0, 400));
+      await tester.pumpAndSettle();
+    }
+    expect(onScreen(tester).first, 'Prompt 0');
+    expect(
+      chat.currentState!.shown.entries
+          .whereType<AcpSubagentTranscriptEntry>()
+          .single
+          .entries,
+      hasLength(200),
+    );
   });
 
   testWidgets('a dot goes to a prompt that is not loaded', (tester) async {

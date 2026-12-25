@@ -259,7 +259,7 @@ AcpHistoryPage _readPage(({String body, String sessionId}) input) {
       for (final frame in frames)
         if (frame is Map<String, Object?>) frame,
   ];
-  final parents = _announcedChildren(frames, input.sessionId);
+  final parents = _childParents(answer, frames, input.sessionId);
   for (final frame in frames) {
     final owned = AcpHistoryAbsorber.appliedUpdate(
       frame,
@@ -291,12 +291,24 @@ AcpHistoryPage _readPage(({String body, String sessionId}) input) {
   );
 }
 
-/// The subagents that [frames] announce, each with the session it works for.
-Map<String, String> _announcedChildren(
+/// The subagents that [frames] are of, each with the session it works for:
+/// those the bridge names, which can have started on an earlier page, and those
+/// [frames] announce.
+Map<String, String> _childParents(
+  Map<String, Object?> answer,
   List<Map<String, Object?>> frames,
   String sessionId,
 ) {
-  final parents = <String, String>{};
+  final parents = <String, String>{
+    if (answer['parents'] case final Map<String, Object?> named)
+      for (final MapEntry(key: child, value: parent) in named.entries)
+        if (parent is String &&
+            parent.isNotEmpty &&
+            child.isNotEmpty &&
+            child != parent &&
+            child != sessionId)
+          child: parent,
+  };
   for (final frame in frames) {
     final params = AcpJson.object(frame['params']);
     final update = AcpJson.object(params?['update']);

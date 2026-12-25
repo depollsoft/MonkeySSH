@@ -772,7 +772,7 @@ class AcpChatHistory extends ChangeNotifier {
       }
     }
     final timeline = domain.AcpTimeline(
-      entries: entries,
+      entries: _atStart ? entries : _withOwnersHere(entries),
       queuedPrompts: _joined ? live.queuedPrompts : const [],
       overflowed: live.overflowed,
       source: live.source,
@@ -816,6 +816,50 @@ class AcpChatHistory extends ChangeNotifier {
       canLoad: canLoad,
       opened: _openedTarget(rows),
     );
+  }
+
+  /// Leaves out of [entries] what a page has of a subagent that started on one
+  /// which is not here yet. It is shown with that start, and would otherwise be
+  /// a row of its own below the newest message.
+  List<domain.AcpTimelineEntry> _withOwnersHere(
+    List<domain.AcpTimelineEntry> entries,
+  ) {
+    final owners = <String, String?>{
+      for (final entry in entries)
+        if (entry is domain.AcpToolCallEntry)
+          entry.toolCallId: _ownerOf(entry)
+        else if (entry case domain.AcpActivityRecord(kind: 'child', :final id))
+          domain.acpChildGroup(id): _ownerOf(entry),
+    };
+    bool isHere(domain.AcpTimelineEntry entry) {
+      var owner = _ownerOf(entry);
+      for (var depth = 0; owner != null && depth < 32; depth++) {
+        if (!owners.containsKey(owner)) return false;
+        owner = owners[owner];
+      }
+      return true;
+    }
+
+    return [
+      for (final (place, entry) in entries.indexed)
+        if (place >= _paged.length ||
+            !identical(entry, _paged[place]) ||
+            isHere(entry))
+          entry,
+    ];
+  }
+
+  /// The tool call or subagent that [entry] is a part of, if any.
+  static String? _ownerOf(domain.AcpTimelineEntry entry) {
+    final owner = switch (entry) {
+      domain.AcpMessageEntry(:final parentToolCallId) => parentToolCallId,
+      domain.AcpToolCallEntry(:final parentToolCallId) => parentToolCallId,
+      domain.AcpQuestionResponseEntry(:final parentToolCallId) =>
+        parentToolCallId,
+      domain.AcpActivityRecord(:final scope?) => domain.acpChildGroup(scope),
+      _ => null,
+    };
+    return owner == null || owner.isEmpty ? null : owner;
   }
 
   final _mapper = AcpTimelineMapperCache();

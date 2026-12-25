@@ -179,6 +179,28 @@ void main() {
       expect(said.parentToolCallId, isNotNull);
     });
 
+    test('has the work of a subagent that started on an earlier one', () async {
+      final page = await readAcpHistoryPage(
+        _body({
+          'epoch': 1,
+          'from': 5,
+          'to': 6,
+          'parents': {'grandchild': 'child', 'child': _session, 'bad': 1},
+          'frames': [
+            _frame(
+              _text('agent_message_chunk', 'Found it', id: 'c1'),
+              session: 'grandchild',
+            ),
+            _frame(_text('agent_message_chunk', 'Other'), session: 'bad'),
+          ],
+        }),
+        sessionId: _session,
+      );
+      expect(_messagesOf(page.timeline), ['Found it']);
+      final said = page.timeline.entries.single as AcpMessageEntry;
+      expect(acpChildSessionId(said.parentToolCallId), 'grandchild');
+    });
+
     test('can be of an earlier conversation, or empty', () async {
       final stale = await readAcpHistoryPage(
         _body({'epoch': 9, 'stale': true}),

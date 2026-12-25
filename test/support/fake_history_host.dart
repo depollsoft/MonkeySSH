@@ -98,21 +98,24 @@ class FakeHistoryHost {
 
   /// Has the last turn start a subagent, whose name and answer are [title]
   /// and [answer].
-  void addSubagent({required String title, required String answer}) =>
-      _updates.addAll([
-        {
-          'sessionUpdate': 'subagent_update',
-          'sessionId': title,
-          'title': title,
-          'state': {'state': 'idle'},
-        },
-        {
-          _childSession: title,
-          'sessionUpdate': 'agent_message_chunk',
-          'messageId': '$title-answer',
-          'content': {'type': 'text', 'text': answer},
-        },
-      ]);
+  void addSubagent({required String title, required String answer}) {
+    _updates.add({
+      'sessionUpdate': 'subagent_update',
+      'sessionId': title,
+      'title': title,
+      'state': {'state': 'idle'},
+    });
+    addSubagentAnswer(title: title, answer: answer);
+  }
+
+  /// Has the subagent called [title] say [answer].
+  void addSubagentAnswer({required String title, required String answer}) =>
+      _updates.add({
+        _childSession: title,
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': '$title-$answer',
+        'content': {'type': 'text', 'text': answer},
+      });
 
   /// Names, in an update, the subagent that sent it.
   static const _childSession = '_child';
@@ -232,6 +235,10 @@ class FakeHistoryHost {
       if (from > 0) 'from': from,
       if (to > 0) 'to': to,
       if (from == 0) 'first': true,
+      'parents': {
+        for (final update in _updates.getRange(from, to))
+          if (update[_childSession] case final String child) child: sessionId,
+      },
       'frames': [
         for (final update in _updates.getRange(from, to))
           {
