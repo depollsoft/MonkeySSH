@@ -92,14 +92,6 @@ abstract interface class RemoteMultiplexerService {
     String? extraFlags,
   });
 
-  /// Returns the active pane path, if available.
-  Future<String?> currentPanePath(
-    SshSession session,
-    String sessionName, {
-    SshExecPriority priority = SshExecPriority.normal,
-    String? extraFlags,
-  });
-
   /// Creates a new remote window.
   Future<void> createWindow(
     SshSession session,

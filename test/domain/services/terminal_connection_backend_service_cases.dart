@@ -309,17 +309,6 @@ class _FakeRemoteMultiplexerService implements RemoteMultiplexerService {
   }
 
   @override
-  Future<String?> currentPanePath(
-    SshSession session,
-    String sessionName, {
-    SshExecPriority priority = SshExecPriority.normal,
-    String? extraFlags,
-  }) async {
-    calls.add('path:$sessionName:$extraFlags');
-    return context?.currentPath;
-  }
-
-  @override
   Future<void> createWindow(
     SshSession session,
     String sessionName, {

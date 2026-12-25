@@ -238,12 +238,7 @@ class _MultiplexedTerminalConnectionBackend
   @override
   Future<String?> currentPanePath({
     SshExecPriority priority = SshExecPriority.normal,
-  }) => _remoteMultiplexer.currentPanePath(
-    _session,
-    _sessionName,
-    priority: priority,
-    extraFlags: _extraFlags,
-  );
+  }) async => (await currentPaneContext(priority: priority))?.currentPath;
 
   @override
   Future<TerminalClientCommandResult> runClientCommand(

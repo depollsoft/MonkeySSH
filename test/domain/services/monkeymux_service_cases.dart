@@ -3960,7 +3960,7 @@ exit 17
         // timestamp id, so the second overwrote the first in the pending map and
         // the first caller never received a response.
         final windowList = service.listWindows(session, 'work');
-        final panePath = service.currentPanePath(session, 'work');
+        final paneContext = service.currentPaneContext(session, 'work');
         await pumpEventQueue();
 
         expect(requests, hasLength(2));
@@ -3974,7 +3974,7 @@ exit 17
           );
         }
         await windowList;
-        await panePath;
+        await paneContext;
 
         await stdoutController.close();
         await service.clearCache(904);

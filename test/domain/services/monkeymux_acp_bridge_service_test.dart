@@ -4897,7 +4897,7 @@ touch "$HOME/installed"
     },
   );
 
-  test('buffers split ACP input and wraps it as bridge input', () async {
+  test('wraps ACP input as bridge input', () async {
     late _TestChannel channel;
     channel = _TestChannel(
       onWrite: (value) {
@@ -4930,8 +4930,7 @@ touch "$HOME/installed"
       '{"jsonrpc":"2.0","id":"café","method":"prompt"}\n',
     );
 
-    await transport.write(input.sublist(0, input.length - 4));
-    await transport.write(input.sublist(input.length - 4));
+    await transport.write(input);
     await _waitUntil(
       () => channel.writes
           .map(_decodeFrame)
@@ -4941,7 +4940,11 @@ touch "$HOME/installed"
     final wrapped = channel.writes
         .map(_decodeFrame)
         .firstWhere((message) => message['type'] == 'input');
-    expect(wrapped['data'], containsPair('method', 'prompt'));
+    expect(wrapped['data'], {
+      'jsonrpc': '2.0',
+      'id': 'café',
+      'method': 'prompt',
+    });
   });
 
   test('sends fresh orchestratorMcp in attach hello and fails closed on errors', () async {

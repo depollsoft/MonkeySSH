@@ -1293,21 +1293,6 @@ class TmuxService implements RemoteMultiplexerService {
     }
   }
 
-  /// Returns the active pane working directory for [sessionName], if tmux
-  /// reports one.
-  @override
-  Future<String?> currentPanePath(
-    SshSession session,
-    String sessionName, {
-    SshExecPriority priority = SshExecPriority.normal,
-    String? extraFlags,
-  }) async => (await currentPaneContext(
-    session,
-    sessionName,
-    priority: priority,
-    extraFlags: extraFlags,
-  ))?.currentPath;
-
   /// Returns active pane metadata for [sessionName], if tmux reports it.
   @override
   Future<TmuxPaneContext?> currentPaneContext(

@@ -1120,7 +1120,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         },
       );
 
-      test('currentPanePath reuses cached active window snapshots', () async {
+      test('currentPaneContext reuses cached window snapshots', () async {
         final client = _MockSshClient();
         final session = _buildSession(client, connectionId: 37);
         const service = TmuxService();
@@ -1136,10 +1136,8 @@ void registerDomainServicesTmuxServiceControlModeTests() {
 
         await service.listWindows(session, 'main');
 
-        final path = await service.currentPanePath(session, 'main');
         final context = await service.currentPaneContext(session, 'main');
 
-        expect(path, '/tmp/project');
         expect(context?.currentPath, '/tmp/project');
         expect(context?.currentCommand, 'copilot');
         expect(executeCalls, 1);

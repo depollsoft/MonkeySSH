@@ -178,14 +178,6 @@ class _FakeLayoutMuxService
   }) async => null;
 
   @override
-  Future<String?> currentPanePath(
-    SshSession session,
-    String sessionName, {
-    SshExecPriority priority = SshExecPriority.normal,
-    String? extraFlags,
-  }) async => null;
-
-  @override
   Future<String?> detectedVersion(
     SshSession session,
     String sessionName, {

@@ -1252,19 +1252,6 @@ class MonkeyMuxService
   }
 
   @override
-  Future<String?> currentPanePath(
-    SshSession session,
-    String sessionName, {
-    SshExecPriority priority = SshExecPriority.normal,
-    String? extraFlags,
-  }) async => (await currentPaneContext(
-    session,
-    sessionName,
-    priority: priority,
-    extraFlags: extraFlags,
-  ))?.currentPath;
-
-  @override
   Future<void> createWindow(
     SshSession session,
     String sessionName, {
@@ -2733,9 +2720,11 @@ class MonkeyMuxService
         exitCode: 0,
       );
     }
-    if (replaceBridgeId != null) {
-      final normalizedReplaceBridgeId = replaceBridgeId.trim();
-      if (!isValidMonkeyMuxAcpBridgeId(normalizedReplaceBridgeId)) {
+    var policy = (enabled: orchestratorMcp, unverified: unverified);
+    _MonkeyMuxWindowChangeObserver? observer;
+    final replacedBridgeId = replaceBridgeId?.trim();
+    if (replacedBridgeId != null) {
+      if (!isValidMonkeyMuxAcpBridgeId(replacedBridgeId)) {
         throw const MonkeyMuxAcpBridgeException(
           MonkeyMuxAcpBridgeErrorKind.invalidBridgeId,
           'The ACP bridge identifier is invalid.',
@@ -2749,13 +2738,13 @@ class MonkeyMuxService
         );
       }
       final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
-      final observer = _resolveObserver(session, sessionName, key);
+      observer = _resolveObserver(session, sessionName, key);
       final status = await observer.ensureConnectionStatus();
       // A live revoke can be queued during the initial ping. Read the
       // replacement policy after it and check the same channel is still live.
-      final policy = replacementPolicy == null
-          ? (enabled: orchestratorMcp, unverified: unverified)
-          : await replacementPolicy();
+      if (replacementPolicy != null) {
+        policy = await replacementPolicy();
+      }
       if (observer.isDisposed ||
           !observer.isControlChannelReady ||
           !identical(observer._connectionStatus, status) ||
@@ -2774,60 +2763,38 @@ class MonkeyMuxService
           'replacement.',
         );
       }
-      final _MonkeyMuxControlResponse response;
-      try {
-        response = await observer.runCommand(
-          {
-            'type': 'start_acp_bridge',
-            if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
-            // This device shows the bridge directly. Leave the shared terminal
-            // selected for the other attached clients.
-            'background': true,
-            'providerId': providerId,
-            'provider': provider,
-            'command': command,
-            'cwd': cwd,
-            'orchestratorMcp': ?(policy.unverified ? false : policy.enabled),
-            if (policy.unverified) 'orchestratorMcpUnverified': true,
-            'replaceBridgeId': normalizedReplaceBridgeId,
-            'resumeSessionId': ?resumeSessionId,
-          },
-          priority: priority,
-          cancelled: cancelled,
-        );
-      } on _MonkeyMuxControlCommandException catch (error) {
-        throw monkeyMuxAcpStartRefused(error.message);
-      }
-      return TerminalClientCommandResult(
-        output: response.data ?? '',
-        // The server omits a zero exit code (`omitempty`), so a reply without
-        // one is a success, not an unknown status.
-        exitCode: response.exitCode ?? 0,
-      );
     }
+    final payload = {
+      'type': 'start_acp_bridge',
+      if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
+      // This device shows the bridge directly. Leave the shared terminal
+      // selected for the other attached clients.
+      'background': true,
+      'providerId': providerId,
+      'provider': provider,
+      'command': command,
+      'cwd': cwd,
+      'orchestratorMcp': ?(policy.unverified ? false : policy.enabled),
+      if (policy.unverified) 'orchestratorMcpUnverified': true,
+      'replaceBridgeId': ?replacedBridgeId,
+      'resumeSessionId': ?resumeSessionId,
+    };
     final _MonkeyMuxControlResponse response;
     try {
-      response = await _runControlCommand(
-        session,
-        sessionName,
-        {
-          'type': 'start_acp_bridge',
-          if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
-          // This device shows the bridge directly. Leave the shared terminal
-          // selected for the other attached clients.
-          'background': true,
-          'providerId': providerId,
-          'provider': provider,
-          'command': command,
-          'cwd': cwd,
-          'orchestratorMcp': ?(unverified ? false : orchestratorMcp),
-          if (unverified) 'orchestratorMcpUnverified': true,
-          'resumeSessionId': ?resumeSessionId,
-        },
-        priority: priority,
-        useWorkspaceChannel: true,
-        cancelled: cancelled,
-      );
+      response = observer == null
+          ? await _runControlCommand(
+              session,
+              sessionName,
+              payload,
+              priority: priority,
+              useWorkspaceChannel: true,
+              cancelled: cancelled,
+            )
+          : await observer.runCommand(
+              payload,
+              priority: priority,
+              cancelled: cancelled,
+            );
     } on _MonkeyMuxControlCommandException catch (error) {
       // The server answered, and said why not. Anything else here is the
       // helper or the connection failing.

@@ -6469,7 +6469,7 @@ void registerTerminalScreenTests({
         ),
       ).thenAnswer((_) async => true);
       when(
-        () => tmuxService.currentPanePath(
+        () => tmuxService.currentPaneContext(
           session,
           tmuxSessionName,
           priority: any(named: 'priority'),
@@ -12299,7 +12299,7 @@ void registerTerminalScreenTests({
             ),
           ).called(1);
           verifyNever(
-            () => tmuxService.currentPanePath(
+            () => tmuxService.currentPaneContext(
               session,
               'work',
               priority: any(named: 'priority'),
@@ -14209,7 +14209,7 @@ void registerTerminalScreenTests({
           when(() => monkeyMuxService.listWindows(session, 'work'))
               .thenAnswer((_) async => const [terminalWindow]);
           when(
-            () => monkeyMuxService.currentPanePath(
+            () => monkeyMuxService.currentPaneContext(
               session,
               'work',
               extraFlags: any(named: 'extraFlags'),
@@ -22318,7 +22318,7 @@ void registerTerminalScreenTests({
             ),
           ).thenAnswer((_) async {});
           when(
-            () => mux.currentPanePath(
+            () => mux.currentPaneContext(
               session,
               'work',
               priority: any(named: 'priority'),
@@ -23589,7 +23589,7 @@ void registerTerminalScreenTests({
               ),
             ).thenAnswer((_) async {});
             when(
-              () => setup.monkeyMuxService.currentPanePath(
+              () => setup.monkeyMuxService.currentPaneContext(
                 session,
                 'work',
                 priority: any(named: 'priority'),
