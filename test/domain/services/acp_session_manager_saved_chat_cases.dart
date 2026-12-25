@@ -124,7 +124,10 @@ class _Attachment {
   late final FakeAcpTransport wire = FakeAcpTransport(
     agentCapabilities: const {
       'loadSession': true,
-      'sessionCapabilities': {'resume': <String, Object?>{}},
+      'sessionCapabilities': {
+        'resume': <String, Object?>{},
+        'archive': <String, Object?>{},
+      },
     },
     onRequest: (wire, id, method, params) async {
       switch (method) {
@@ -230,6 +233,9 @@ class _Connector extends FakeAcpBridgeConnector {
   /// Runs once the bridge was looked up and before the app attaches to it.
   void Function()? beforeConnect;
 
+  /// Whether a bridge can be stopped.
+  bool stops = true;
+
   /// How long a chat takes to stop listening to its bridge.
   Duration? unsubscribing;
 
@@ -240,6 +246,7 @@ class _Connector extends FakeAcpBridgeConnector {
     bool waitForExit = false,
     bool Function()? cancelled,
   }) async {
+    if (!stops) throw StateError('unreachable');
     await super.stopBridge(hostId, bridgeId);
     bridges.remove(bridgeId);
   }
@@ -1057,6 +1064,30 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       await manager.stopSession(key);
       expect(await store.read(key), isNull);
     });
+
+    for (final fromList in [true, false]) {
+      test('a chat archived ${fromList ? 'from the list' : 'while open'} '
+          'leaves no copy when its window cannot be stopped', () async {
+        await saved();
+        await open();
+        host.stops = false;
+        if (fromList) {
+          await manager.archiveRemoteSession(key, key.acpSessionId);
+        } else {
+          await manager.archiveSession(key);
+        }
+        expect(host.attachments.last.wire.methods, contains('session/archive'));
+        // Output that a chat is saved for, though this one is open still.
+        bridge
+          ..says('More', id: 'two')
+          ..rests();
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(state().attached, isTrue);
+        await restart();
+        await manager.loadSavedChats(1);
+        expect(showSaved(), isNull);
+      });
+    }
 
     test('a deleted host leaves no copy that was read', () async {
       await saved();

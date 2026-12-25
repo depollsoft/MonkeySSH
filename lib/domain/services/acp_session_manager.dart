@@ -3584,6 +3584,9 @@ class AcpSessionManager {
       }
       final archiving = () async {
         await controller.archiveRemoteSession();
+        // Also when its window cannot be stopped.
+        controller._savesCopies = false;
+        _forgetSavedChat(current);
         _forgetSessionFromPageCaches(
           hostId: current.hostId,
           providerId: current.providerId,
@@ -3673,6 +3676,12 @@ class AcpSessionManager {
       return controller._mapClientError(error);
     }
     _diagnostics.info('acp.session', 'session_archived');
+    for (final candidate in _controllers.values) {
+      final open = candidate.state.key;
+      if (open.bridge == key.bridge && open.acpSessionId == acpSessionId) {
+        candidate._savesCopies = false;
+      }
+    }
     _forgetSavedChat(
       AcpSessionKey.of(
         hostId: key.hostId,
