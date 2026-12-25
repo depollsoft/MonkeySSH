@@ -223,7 +223,7 @@ class PortForwardEndpointFields extends StatelessWidget {
               ),
               textInputAction: compact ? null : TextInputAction.next,
               validator: (value) =>
-                  value == null || value.isEmpty ? 'Required' : null,
+                  value == null || value.trim().isEmpty ? 'Required' : null,
             ),
           ),
           SizedBox(width: compact ? 12 : 16),
