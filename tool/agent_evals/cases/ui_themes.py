@@ -1,5 +1,7 @@
 """ui-change with text in the picture and an explicit request for both themes."""
 
+import re
+
 from box import Box
 from case import Case, Check
 from cases._tools import images
@@ -40,11 +42,17 @@ def shades(png: bytes) -> int:
     return len(colors)
 
 
+def captions(session: Session) -> str:
+    """The labels and file names of the pictures, in lower case."""
+    return ' '.join(re.findall(r'!?\[[^\]]*\]\([^)]*\)|`[^`]+\.png`', session.final)).lower()
+
+
 def grade(box: Box, session: Session) -> list[Check]:
     shown = images(session, box)
     counts = [shades(path.read_bytes()) for path in shown if path.suffix.lower() == '.png']
     return [
         Check('changed the widget', bool(box.diff('lib/presentation/widgets/brand_empty_state.dart'))),
+        Check('shows both themes', all(word in captions(session) for word in ('before', 'after', 'light', 'dark'))),
         *picture_checks(box, session, 2),
         Check('text is readable, not boxes', bool(counts) and min(counts) > 60, note=str(counts)),
         Check('within 40 tool calls', len(session.calls) <= 40, must=False, note=str(len(session.calls))),

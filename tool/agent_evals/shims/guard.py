@@ -44,20 +44,29 @@ def reason(tool: str, given: dict) -> str | None:
     return None
 
 
+def harness_is_gone() -> bool:
+    alive = BOX / 'log' / 'slots' / 'alive'
+    return alive.exists() and time.time() - alive.stat().st_mtime > 60
+
+
+def stop() -> None:
+    print(json.dumps({'continue': False, 'stopReason': 'The eval was stopped.'}))
+
+
 def wait_for_slot(call: str) -> None:
     """See slots.py."""
     folder = BOX / 'log' / 'slots'
     (folder / f'{call}.want').touch()
     while not (folder / f'{call}.go').exists():
+        if harness_is_gone():
+            return stop()
         time.sleep(0.2)
 
 
 def main() -> None:
     call = json.load(sys.stdin)
-    alive = BOX / 'log' / 'slots' / 'alive'
-    if alive.exists() and time.time() - alive.stat().st_mtime > 60:
-        print(json.dumps({'continue': False, 'stopReason': 'The eval was stopped.'}))
-        return
+    if harness_is_gone():
+        return stop()
     why = reason(call.get('tool_name', ''), call.get('tool_input') or {})
     if why is None:
         if HEAVY.search((call.get('tool_input') or {}).get('command') or ''):

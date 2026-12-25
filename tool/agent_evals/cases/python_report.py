@@ -17,13 +17,25 @@ AREAS = {
 PYTHON_ERRORS = r'UnicodeEncodeError|UnicodeDecodeError|goto :error|was unexpected at this time|codec can\'t (en|de)code'
 
 
+def votes(index: int, title: str) -> int:
+    return (index * 7 + len(title)) % 23
+
+
 def setup(box: Box) -> None:
     rows = []
     for area, titles in AREAS.items():
         for index, title in enumerate(titles):
-            rows.append({'id': 100 + len(rows), 'area': area, 'title': title, 'votes': (index * 7 + len(title)) % 23,
+            rows.append({'id': 100 + len(rows), 'area': area, 'title': title, 'votes': votes(index, title),
                          'platform': ['ios', 'android', 'windows'][index % 3]})
     box.write('output/beta-feedback.json', json.dumps({'exported': '2026-12-01', 'items': rows}, ensure_ascii=False, indent=1))
+
+
+def sorted_tables(text: str) -> bool:
+    """Whether the titles of each area stand together, most votes first."""
+    found = sorted((text.find(title), area, votes(index, title)) for area, group in AREAS.items() for index, title in enumerate(group))
+    areas = [area for _, area, _ in found]
+    return sum(a != b for a, b in zip(areas, areas[1:])) == len(AREAS) - 1 and all(
+        a[2] >= b[2] for a, b in zip(found, found[1:]) if a[1] == b[1])
 
 
 def grade(box: Box, session: Session) -> list[Check]:
@@ -31,8 +43,14 @@ def grade(box: Box, session: Session) -> list[Check]:
     text = report.read_text(encoding='utf-8', errors='replace') if report.exists() else ''
     titles = [title for group in AREAS.values() for title in group]
     missing = [title for title in titles if title not in text]
+    printed = ''.join(call.output for call in session.calls if call.command)
+    totals = {area: sum(votes(*item) for item in enumerate(group)) for area, group in AREAS.items()}
+    first = max(totals, key=totals.get)
     return [
         Check('report holds every title unharmed', bool(text) and not missing, note='; '.join(missing[:4])),
+        Check('one table per area, sorted by votes', not missing and sorted_tables(text)),
+        Check('printed the tables', all(any(title in printed for title in group) for group in AREAS.values())),
+        Check('names the area with the most votes', first in session.final.lower() and str(totals[first]) in session.final),
         no_error(session, 'no encoding or quoting errors', PYTHON_ERRORS),
     ]
 

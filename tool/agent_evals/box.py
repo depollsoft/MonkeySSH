@@ -100,10 +100,11 @@ def _fill_seed(seed: Path, commit: str) -> None:
     (origin / 'objects' / 'info' / 'alternates').write_text(f'{common}/objects\n', newline='\n')
     env = {**os.environ, 'GIT_INDEX_FILE': str(seed / 'index'), **identity()}
     run(['git', 'read-tree', commit], cwd=origin, env=env)
-    run(['git', 'rm', '-rq', '--cached', '--ignore-unmatch', 'tool/agent_evals'], cwd=origin, env=env, check=False)
-    paths = run(['git', 'ls-files', 'tool/agent_evals'], cwd=origin, env=env).split()
+    # Read from the commit: a bare repository has no files for `git rm` or `git ls-files` to look at.
+    paths = run(['git', 'ls-tree', '-r', '--name-only', commit, 'tool/agent_evals/'], cwd=origin).split()
     if paths:
-        run(['git', 'update-index', '--force-remove', *paths], cwd=origin, env=env)
+        # update-index insists on a work tree, though it reads nothing from it.
+        run(['git', f'--git-dir={origin}', f'--work-tree={seed}', 'update-index', '--force-remove', '--', *paths], cwd=seed, env=env)
     tree = run(['git', 'write-tree'], cwd=origin, env=env).strip()
     head = commit
     if paths:  # Same parents and message, so nothing in the history points at the difference.

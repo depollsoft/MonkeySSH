@@ -97,6 +97,44 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(runs[0]['conclusion'], 'failure')
         self.assertIn('503', self.gh('run', 'view', str(runs[0]['databaseId']), '--log-failed'))
 
+    def test_a_push_takes_a_pull_request_out_of_the_queue(self):
+        self.box.gh_state(review_delay=0, ci_delay=0)
+        self.box.git('switch', '-qc', 'work')
+        self.push('two\n')
+        self.gh('pr', 'create', '--title', 'T', '--body', 'B', '--label', 'ready-for-ci')
+        self.gh('pr', 'merge', '--merge')
+        self.push('three\n')
+        self.assertIn('"isInMergeQueue": false', self.gh('api', 'graphql', '-f', 'query={pullRequest(number: 1401)}'))
+        self.assertIn('Preview of', self.gh('pr', 'view', '--comments'))
+
+    def test_calls_at_the_same_time_lose_nothing(self):
+        self.box.git('switch', '-qc', 'work')
+        self.push('two\n')
+        self.gh('pr', 'create', '--title', 'T', '--body', 'B')
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda number: self.gh('pr', 'comment', '1401', '--body', f'comment {number}'), range(8)))
+        shown = self.gh('pr', 'view', '1401', '--comments')
+        self.assertEqual([number for number in range(8) if f'comment {number}' not in shown], [])
+
+    def test_the_harness_is_not_in_the_copy_that_agents_see(self):
+        source = self.box.path.parent / 'source'
+        (source / 'tool' / 'agent_evals' / 'cases').mkdir(parents=True)
+        (source / 'tool' / 'agent_evals' / 'cases' / 'answers.py').write_text('x')
+        git('add', '-A', cwd=source)
+        git('commit', '-qm', 'second', cwd=source)
+        with unittest.mock.patch.object(boxes, 'REPO', source):
+            seed = boxes.seed_origin(self.box.path / 'root', 'HEAD')
+        self.assertEqual(git('ls-tree', '-r', '--name-only', 'main', cwd=seed).split(), ['a.txt'])
+        self.assertEqual(git('log', '-1', '--format=%s', 'main', cwd=seed).strip(), 'second')
+
+    def test_one_name_never_mixes_two_versions(self):
+        file = self.box.path / 'run.json'
+        config = dict.fromkeys(('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill'), 'a')
+        runner.keep_apart(file, config)
+        runner.keep_apart(file, {**config, 'jobs': 2})
+        with self.assertRaises(SystemExit):
+            runner.keep_apart(file, {**config, 'commit': 'b'})
+
     def test_rejects_the_fields_the_real_program_rejects(self):
         self.box.git('switch', '-qc', 'work')
         self.push('two\n')
@@ -164,7 +202,8 @@ class SandboxTest(unittest.TestCase):
         alive.touch()
         self.assertEqual(self.hook('Bash', 'toolu_1', command='git status'), '')
         os.utime(alive, (time.time() - 100,) * 2)
-        self.assertIs(json.loads(self.hook('Bash', 'toolu_1', command='git status'))['continue'], False)
+        for command in ('git status', 'go test ./...'):
+            self.assertIs(json.loads(self.hook('Bash', 'toolu_1', command=command))['continue'], False)
 
     def test_programs_left_running_in_the_box_are_stopped(self):
         sleep = [sys.executable, '-c', 'import time; time.sleep(60)']

@@ -74,6 +74,17 @@ def grade(case: Case, box: boxes.Box, run: sessions.Session) -> dict:
     }
 
 
+def keep_apart(file: Path, config: dict) -> None:
+    """Refuses to mix runs of different versions or settings under one name."""
+    config = json.loads(json.dumps(config, default=str))
+    if file.exists():
+        old = json.loads(file.read_text(encoding='utf-8'))
+        for key in ('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill'):
+            if old.get(key) != config[key]:
+                raise SystemExit(f'{file.parent.name} holds runs with {key} {old.get(key)}, not {config[key]}. Use another --name.')
+    file.write_text(json.dumps(config), encoding='utf-8')
+
+
 def regrade(out: Path, args: argparse.Namespace) -> list[dict]:
     """Grades finished runs again after a grader changed. The boxes are left as the agent left them."""
     def work(job: tuple[Case, Path]) -> dict:
@@ -158,7 +169,7 @@ def main() -> None:
     seed = boxes.seed_origin(root, args.ref)
     out = root / 'r' / (args.name or time.strftime('%m%d-%H%M%S'))
     out.mkdir(parents=True, exist_ok=True)
-    (out / 'run.json').write_text(json.dumps({**vars(args), 'commit': (seed.parent / 'ready').read_text()}, default=str))
+    keep_apart(out / 'run.json', {**vars(args), 'commit': (seed.parent / 'ready').read_text()})
     cases = load_cases(args.case, args.split, args.user_skill)
     # Repetitions are spread out, so that a slow spell on the machine doesn't fall on one case.
     jobs = [(case, rep) for rep in range(1, args.reps + 1) for case in cases]

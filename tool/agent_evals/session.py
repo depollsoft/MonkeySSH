@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -89,7 +90,7 @@ def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget:
     with open(box.log / 'transcript.jsonl', 'w', encoding='utf-8') as out, open(box.log / 'stderr.txt', 'w') as err:
         process = subprocess.Popen(
             args, cwd=cwd or box.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-            text=True, encoding='utf-8', errors='replace')
+            text=True, encoding='utf-8', errors='replace', start_new_session=not WINDOWS)
         process.stdin.write(prompt)
         process.stdin.close()
         gate = Gate(box.log / 'slots', timeout, lambda: stop_tree(process))
@@ -125,7 +126,7 @@ def stop_tree(process: subprocess.Popen) -> None:
         subprocess.run([str(Path(os.environ['SystemRoot']) / 'System32' / 'taskkill.exe'), '/PID', str(process.pid),
                         '/T', '/F'], capture_output=True, check=False)
     else:
-        process.kill()
+        os.killpg(process.pid, signal.SIGKILL)
 
 
 def read(path: Path) -> Session:

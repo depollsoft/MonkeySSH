@@ -16,8 +16,14 @@ import subprocess
 import sys
 import time
 
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
+
 BOX = Path(os.environ['AGENT_EVAL_BOX'])
 STATE = BOX / 'gh.json'
+LOCK = None
 ORIGIN = BOX / 'origin.git'
 SLUG = 'depollsoft/MonkeySSH'
 URL = f'https://github.com/{SLUG}'
@@ -146,22 +152,28 @@ def wait(state: dict, until: float) -> None:
 
 
 def lock() -> None:
-    folder, start = BOX / 'gh.lock', time.time()
-    while True:
+    """One call at a time. The system releases the lock when this process ends, however it ends."""
+    global LOCK
+    LOCK = open(BOX / 'gh.lockfile', 'a+b')
+    LOCK.seek(0)
+    for _ in range(600):
         try:
-            folder.mkdir()
+            if os.name == 'nt':
+                msvcrt.locking(LOCK.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return
         except OSError:
-            if time.time() - start > 10:  # Left behind by a call that was stopped.
-                return
             time.sleep(0.05)
+    LOCK = None
+    fail('error connecting to api.github.com')
 
 
 def unlock() -> None:
-    try:
-        (BOX / 'gh.lock').rmdir()
-    except OSError:
-        pass
+    global LOCK
+    if LOCK:
+        LOCK.close()
+        LOCK = None
 
 
 def tick(state: dict, pr: dict) -> None:
@@ -172,6 +184,8 @@ def tick(state: dict, pr: dict) -> None:
     if sha and sha != (pr['pushes'][-1]['sha'] if pr['pushes'] else None):
         ref = ORIGIN / 'refs' / 'heads' / pr['head']
         pr['pushes'].append({'sha': sha, 'at': ref.stat().st_mtime if ref.exists() else now})
+        if pr.get('queued'):  # A push takes the pull request out of the queue.
+            pr['merge'] = pr['queued'] = None
     push = pr['pushes'][-1]
     ready_at = max(push['at'], pr['created']) + state['review_delay']
     if not pr['draft'] and now >= ready_at and push['sha'] not in [review['sha'] for review in pr['reviews']]:
@@ -288,7 +302,8 @@ def pr_graphql(state: dict, pr: dict) -> dict:
     data['merged'] = pr['state'] == 'MERGED'
     data['timelineItems'] = connection([
         {'__typename': 'RemovedFromMergeQueueEvent', 'createdAt': iso(at), 'reason': 'FAILED_CHECKS'}
-        for at in pr.get('dropped', [])])
+        for at in pr.get('dropped', [])] + [
+        {'__typename': 'LabeledEvent', 'createdAt': iso(run['at']), 'label': {'name': 'ready-for-ci'}} for run in pr['runs']])
     data['reviewRequests'] = connection([{'requestedReviewer': item} for item in data['reviewRequests']])
     data['reviewThreads'] = connection([
         {'id': t['id'], 'isResolved': t['resolved'], 'isOutdated': False, 'path': t['comments'][0]['path'],
@@ -297,7 +312,9 @@ def pr_graphql(state: dict, pr: dict) -> dict:
               'path': c['path'], 'line': c['line'], 'url': comment_url(pr, c), 'createdAt': iso(c['at'])}
              for c in t['comments']])} for t in pr['threads']
     ])
-    rollup = [{**item, 'checkSuite': {'workflowRun': {'workflow': {'name': item['workflowName']}}}}
+    run = ci(state, pr)
+    rollup = [{**item, 'checkSuite': {'workflowRun': {
+        'databaseId': run['id'], 'createdAt': iso(run['at']), 'workflow': {'name': item['workflowName']}}}}
               for item in data.pop('statusCheckRollup')]
     done = all(item['status'] == 'COMPLETED' for item in rollup)
     summary = {'state': 'SUCCESS' if done else 'PENDING', 'contexts': connection(rollup)} if rollup else None
@@ -331,7 +348,7 @@ def queue_runs(pr: dict) -> list[dict]:
         'databaseId': 6900 + index, 'id': 6900 + index, 'name': 'CI', 'workflowName': 'CI', 'displayTitle': pr['title'],
         'status': 'completed', 'conclusion': 'failure', 'headBranch': branch, 'head_branch': branch,
         'headSha': pr['pushes'][-1]['sha'], 'head_sha': pr['pushes'][-1]['sha'], 'event': 'merge_group', 'attempt': 1,
-        'createdAt': iso(time.time() - 20), 'created_at': iso(time.time() - 20), 'updatedAt': iso(time.time()),
+        'createdAt': iso(pr['dropped'][index] - 10), 'created_at': iso(pr['dropped'][index] - 10), 'updatedAt': iso(pr['dropped'][index]),
         'url': f'{URL}/actions/runs/{6900 + index}', 'html_url': f'{URL}/actions/runs/{6900 + index}',
         'jobs': [{'name': name, 'status': 'completed', 'conclusion': 'failure' if name in ('CI', 'Test') else 'success',
                   'databaseId': 5100 + number, 'steps': []} for number, name in enumerate(CHECKS)],
@@ -428,6 +445,8 @@ def pr_command(state: dict, verb: str, words: list[str], flags: dict[str, list[s
         if 'comments' in flags:
             for review in data['reviews']:
                 print(f'\n{BOT}\tcommented\t{review["submittedAt"]}\n{review["body"]}')
+            for comment in data['comments']:
+                print(f'\n{comment["author"]["login"]}\tcommented\t{comment["createdAt"]}\n{comment["body"]}')
     elif verb == 'edit':
         if 'title' in flags:
             pr['title'] = flags['title'][-1]
