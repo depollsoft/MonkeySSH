@@ -343,7 +343,7 @@ done
     );
     expect(filtered.exitCode, 0, reason: '${filtered.stderr}');
     expect(filtered.stdout, listed(newest));
-  });
+  }, skip: Platform.isWindows);
 
   setUpAll(() {
     registerFallbackValue(Uint8List(0));

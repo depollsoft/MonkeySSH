@@ -590,7 +590,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
           mode: FileMode.append,
         );
         expect(await title(), 'Renamed');
-      });
+      }, skip: Platform.isWindows ? 'Requires a POSIX shell.' : false);
 
       test(
         'Codex titles fall back to the first prompt in either format',
@@ -648,6 +648,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
               .writeAsString('{"id":"thread-1","thread_name":"Retry loop"}\n');
           expect(await title(), 'Retry loop');
         },
+        skip: Platform.isWindows ? 'Requires a POSIX shell.' : false,
       );
 
       test('ignores stale Copilot locks when a pane PID is reused', () async {
