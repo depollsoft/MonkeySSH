@@ -5,6 +5,7 @@
 - Analyze with `python3 scripts/dart_analyze_fast.py --fatal-infos [files]` instead of `flutter analyze`. It reports the same issues from a warm per-worktree server, in about a second instead of 5 to 40. The first call in a worktree starts the server; `--stop` ends it early.
 - On macOS, set `JAVA_HOME="$(/usr/libexec/java_home -v 17)"` before running `flutter build ...` or `./gradlew ...` for Android.
 - Run targeted tests with `python3 scripts/flutter_test_fast.py` instead of `flutter test`. It takes the same arguments and runs the same tests, but keeps the compiled app between small and large tests.
+- Run the MonkeyMux Go suite with `python3 scripts/go_test_parallel.py` (`--race`, `--run REGEXP`). It runs the same tests as `go test ./...` in under half the time and prints only failures.
 
 ## Material and Cupertino imports
 
@@ -76,190 +77,32 @@ now passes, so an emulation fix deletes its tests from that list. Locally, in
 
 ## Workflow lockfile
 
-Every workflow is onboarded to `.github/workflows/actions.lock`
-([workflow dependency lockfiles](https://docs.github.com/actions/concepts/security/workflow-dependency-lockfiles)),
-so `uses:` names a full release tag and the lockfile holds the commit that runs.
-After adding a workflow or adding, removing or retagging a `uses:` reference, run
-`gh actions-lock` (extension `github/gh-actions-lock`) and commit both the lockfile and the
-workflow rewrites. It writes same-repository actions as `uses: $/.github/actions/...`,
-which jactionlint accepts (upstream actionlint 1.7.12 does not).
-The `tooling` job fails when a workflow is missing from the lockfile. Dependabot updates
-lockfile entries for workflows that are already onboarded, but it never onboards new ones.
-Never edit the lockfile by hand.
+After adding a workflow or changing a `uses:` reference, run `gh actions-lock` and commit `.github/workflows/actions.lock` with it. Never edit that file by hand. Details: `docs/agents/ci-workflows.md`.
 
 ## Background steps in ci.yml
 
-Setup steps that touch disjoint paths (Apple cache restores, the Android SDK tool
-cache restores, the apt install, the Windows Node test) run with `background: true`
-and are joined by a named `wait:` before the first step that needs them. Keep
-`flutter-setup` in the foreground: it is the longest setup step, so the wait is
-short, and its `GITHUB_PATH` edit applies immediately. A composite action can be a
-background step but cannot declare one. Give every background step an `id`, never
-an `if:` (the runner does not document what `wait:` does for a skipped step, which
-is also why `build-deploy.yml` stays sequential), and keep each background step and
-its wait at the top level of `steps` so the workflow-structure tests still see
-them. `ci_changes_test.py` enforces the pairing. The `tooling` job lints with
-`jdx/jactionlint`; upstream `rhysd/actionlint` 1.7.12 rejects these keys.
-
-The runner truncates and rewrites `$GITHUB_EVENT_PATH` at the start of every step,
-inner steps of composite actions included ([actions/runner#4641](https://github.com/actions/runner/issues/4641)).
-An action that bundles `@actions/github` (`download-artifact`, `upload-artifact`,
-`setup-gradle`, `setup-node`, `github-script`) parses that file as it loads and
-fails with `SyntaxError: Unexpected end of JSON input` when another step starts at
-that moment. Such actions therefore never run in the background, and run in the
-foreground only before a background composite starts or after its `wait:`. A
-background shell step or single JS action rewrites the file only as it starts, so
-the foreground may overlap it, which is how the MonkeyMux payload download and
-`setup-gradle` overlap the apt installs and cache restores.
-`test_event_file_readers_never_overlap_background_steps` enforces this with a list
-of actions checked not to read the file; check a new action's bundle for
-`GITHUB_EVENT_PATH` before adding it there.
+Read `docs/agents/ci-workflows.md` before adding or moving a step in `ci.yml`. Steps with `background: true` need an `id`, a named `wait:` and no `if:`, and an action that reads the event file never runs next to one.
 
 ## iOS provisioning profiles after capability changes
 
-After enabling a new App ID capability in the Apple Developer portal (e.g. Access WiFi Information, Push Notifications, App Groups), the existing provisioning profiles in the match git repo are stale — they don't include the new entitlement, so signing with the new entitlements file in `ios/Runner/Runner.entitlements` will fail.
-
-The same applies after adding an app extension target: its bundle ID needs a profile before any signed build. `regenerate_profiles` registers missing extension bundle IDs (via the App Store Connect API) before running match.
-
-Refresh once via the **Regenerate iOS Provisioning Profiles** GitHub Actions workflow (`workflow_dispatch`), or run locally:
-
-```bash
-cd ios
-bundle exec fastlane regenerate_profiles            # both Private + Production
-bundle exec fastlane regenerate_profiles scheme:Private
-```
-
-For Firebase App Distribution, select `profile-type: adhoc` in that workflow,
-or run `bundle exec fastlane regenerate_profiles scheme:Private type:adhoc`.
-The default `appstore` profile type is for TestFlight and App Store builds.
-Preview distribution intentionally uses readonly match profiles; refresh them
-through this maintenance workflow when required.
-
-Local Xcode builds with automatic signing pick up the new entitlement on next build without any extra step (Xcode regenerates dev profiles via the developer portal automatically).
+After enabling an App ID capability or adding an app extension, run the **Regenerate iOS Provisioning Profiles** workflow, or signed builds fail. Details: `docs/agents/ios.md`.
 
 ## iOS scene lifecycle and iPhone Duo
 
-The iOS runner uses the UIScene lifecycle (`UIApplicationSceneManifest` with `SceneDelegate`), which the iOS 27 SDK requires for an app to launch. UIKit no longer calls `application(_:didFinishLaunchingWithOptions:)` with a URL, `application(_:open:options:)`, or `applicationDidEnterBackground`/`WillEnterForeground`. Register plugins and method channels in `AppDelegate.didInitializeImplicitFlutterEngine`, and handle URL opens and background/foreground in the `FlutterSceneLifeCycleDelegate` extension on `AppDelegate`.
+Read `docs/agents/ios.md` before changing `ios/Runner` or the layout of a screen. The rules that apply to every screen:
 
-iPhone Duo layout facts (iOS 27.1 simulator, hinge moved through Device Hub): the outer display is 466×678 pt and turns to 678×466; the inner display is 951×669 pt open wide and 669×951 turned upright. iOS 27.1 draws a **vertical bar** down one edge: a strip 84 pt wide that holds the camera, the status cluster (174 pt tall, 264 pt while a Live Activity shows in it), and, in native apps, the navigation and tab bar items. It runs down the right of the outer display in portrait (safe area right 84, bottom 34, top 0), down whichever side has the camera in landscape, and down the right of the inner display held wide; the inner display held upright has none (top 82, bottom 34). The fold is a 40 pt band (455.5–495.5 on either axis), reported flat when open and half-opened at Partially Open. The inner display's corners are rounded 55 pt; the outer display's 59 pt on the side away from the hinge and 8 pt beside it. Held wide, the inner display's safe area leaves its top-left corner bare on both sides (top 0, left 0), as does the outer display's far top corner when turned on its side. Propped up, the keyboard covers the whole bottom page: its inset reaches the top of the fold. Opening or closing the device moves the app to the other display and dismisses the keyboard. Native code reports the bar's item column (`UIView.edgeInsets(for: .bar(onEdge:extent: 44))`), the fold (`reservedRegions(kind: .division)`), and the window's corner radii (a hidden view with `containerConcentric` corners) over `xyz.depollsoft.monkeyssh/display_features` (`MainFlutterViewController`, `PlatformDisplayFeaturesController`); the reader is compiled only with the iOS 27.1 SDK (`#if canImport(UIKit, _version: 9127.0.85)`). Screens read the bar from `SystemVerticalBarScope` and fold layouts from `resolveDisplayFold(MediaQuery.of(context))`:
-- Wrap a screen's `AppBar` in `VerticalBarAppBar`; with a vertical bar its Back button and actions move into the bar and only the title stays across the top. When the bar runs short (keyboard up, Live Activity showing), the actions farthest from the thumb fold into a menu key, and with one key left Back folds in too; icon buttons, button-style actions, Back/Close and popup menus convert, other widgets stay as keys. Home and the connection screen lay out their own rails (`VerticalBarRail`, `VerticalBarTabs`).
-- A native chat's prompt rail (`AcpPromptRail`: one dot per sent message, dragged to pick one, over a line that jumps to the latest) stands in the bar between Back and the trailing keys. While a chat shows, `resolveTerminalVerticalBarCapacity` folds Files, then the extra keys key, into the menu until `AcpPromptRail.minHeight` (70 pt) is free, which happens only with the outer display on its side under a Live Activity. Back, the menu and the keyboard key never fold for it. Without that room (the keyboard covers the bar) it stands in the transcript's 12 pt right margin, where only a drag moves it so taps reach the text; the line takes taps in both places. In the bar, or in a wide window's gutter, it fades while the chat is not scrolling, no further than 3:1 contrast, and still takes touches; in the margin it goes away once the chat is back at the latest.
-- Open every modal bottom sheet with `useSafeArea: true` (a test enforces it). A sheet is at most 640 pt wide, so on the inner display it stops short of the bar; without the flag its content still pads by the bar's inset, and it does not line up with sheets that set it.
-- Give a Scaffold body side insets (`SafeArea(top: false, bottom: false)`) unless its scroll view already applies them; explicit list or form padding replaces the inset and puts content under the status cluster.
-- `PlatformDisplayFeaturesMediaQuery` widens `MediaQuery` padding around a corner the safe area leaves bare to `radius × (1 − 1/√2)` on both edges (16 pt for the inner display; `resolveDisplayCornerPadding`), so content that keeps to the padding clears the curve. Content placed at fixed window coordinates does not.
-- The system keyboard spans the whole outer display and covers the bottom of the bar; rails that hold keys end above it (`resolveVerticalBarColumn`).
-- Android foldables report folds through the engine; widget tests simulate one with `tester.view.displayFeatures` and a bar with `SystemVerticalBarScope`.
+- Wrap a screen's `AppBar` in `VerticalBarAppBar`.
+- Open every modal bottom sheet with `useSafeArea: true`.
+- Give a Scaffold body side insets (`SafeArea(top: false, bottom: false)`) unless its scroll view already applies them.
+- Read the bar from `SystemVerticalBarScope` and folds from `resolveDisplayFold(MediaQuery.of(context))`.
 
-To test a fold layout without moving the simulator's hinge, inject the fold with `PlatformDisplayFeaturesController.debugSetState` from a scratch entry point.
+## Manual testing
 
-## MonkeyMux Go tests on a Windows dev machine
-
-CI runs the MonkeyMux Go suite on both Linux and Windows (the `go-test` job), because the two platforms cover disjoint sets: most of the suite is `//go:build !windows` and needs `creack/pty` plus the `unixPty` type, while the ConPTY backend tests are `//go:build windows`.
-
-Run the suite locally with `python3 scripts/go_test_parallel.py` (`--race`, `--run REGEXP`). It runs the same tests as `go test ./...` in under half the time by splitting them over processes, and prints only failures.
-
-On a Windows workstation `go test ./...` in `remote/monkeymux` therefore only runs the ~17 portable + Windows-tagged tests. To run the full Linux set locally, use WSL:
-
-```powershell
-wsl --install Ubuntu-26.04 --no-launch   # WSL2 kernel ships with Windows; a clean machine may still require a reboot first
-```
-
-Then, once the distro is available (after a reboot if Windows prompts for one), install Go (the module needs the toolchain in `go.mod`, not the older apt package) and clone into the **Linux** filesystem:
-
-```bash
-curl -sSLO https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
-sudo tar -C /usr/local -xzf go1.27.4.linux-amd64.tar.gz
-echo 'export PATH=$PATH:/usr/local/go/bin' | sudo tee /etc/profile.d/go.sh
-sudo apt-get install -y build-essential   # cgo, needed for `go test -race`
-
-git clone --depth 1 --single-branch file:///mnt/c/path/to/MonkeySSH ~/MonkeySSH
-cd ~/MonkeySSH/remote/monkeymux && go test -race ./...
-```
-
-**Do not run the suite over `/mnt/c`.** The repository has no `.gitattributes` and Git for Windows checks out CRLF, so `gofmt -l` flags every file. `os.Symlink` also fails on `/mnt/c` without Developer Mode, and `TestAssignCopilotSessionsByWorkingDirectoryNormalizesPaths` has a `t.Skipf` guard, so that coverage is silently lost rather than reported. Cloning into the Linux filesystem gives an LF checkout and working symlinks. A local `file://` clone avoids needing GitHub credentials in the distro; use `--depth 1` because `.git` is several GB.
-
-## Manual testing: tmux navigation
-
-The tmux/MonkeyMux navigator feature requires a real SSH connection to a host running tmux or MonkeyMux. Use the setup script to create a local tmux test environment:
-
-```bash
-# Set up local SSH + tmux test environment
-./scripts/setup_tmux_test_env.sh
-
-# Run the app in a simulator
-flutter run --device-id <simulator-id>
-
-# When done, tear down
-./scripts/setup_tmux_test_env.sh teardown
-```
-
-The script generates a temporary SSH key, authorizes it for localhost, and creates a tmux session with 3 windows. Follow the on-screen instructions to add a host in the app and test the navigator. For MonkeyMux-specific validation, prefer a host configured with `remoteMuxBackend: monkeyMux` and verify window switching, new-window creation, recent agent sessions, alerts, and session-end recovery.
-
-## Manual testing: Android emulator local SSH
-
-For Android emulator validation against the Mac host, use `10.0.2.2` from the emulator to reach services bound to `127.0.0.1` on macOS. Run the private flavor with JDK 17:
-
-```bash
-JAVA_HOME="$(/usr/libexec/java_home -v 17)" \
-  flutter run -d emulator-5554 --debug --flavor private -t lib/main.dart
-```
-
-A no-auth Paramiko SSH server is useful for quick simulator testing, but make it behave like the Mac default SSH environment:
-
-- Use `/bin/zsh` for both shell channels and exec probes (`/bin/zsh -lc <command>`).
-- Set `SHELL=/bin/zsh`, `TERM=xterm-256color`, `COLORTERM=truecolor`, and include Homebrew in `PATH` (`/Users/depoll/homebrew/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
-- Do not launch `bash --noprofile --norc`; it hides Homebrew tools and does not match a normal Mac SSH session.
-- Build a clean environment instead of copying the agent process environment; inherited variables such as `TMUX` make TUIs think they are running inside tmux and can change their terminal protocol behavior.
-- Honor SSH `pty-req` and `window-change` dimensions by applying them to the local PTY with `TIOCSWINSZ`; otherwise TUIs such as Codex can think the terminal has an invalid size (for example 65,535 rows) and render a blank viewport.
-- For OpenCode system-theme testing, create a temp HOME with `.config/opencode/cli.json` containing `{"theme":{"mode":"system"}}` for V2, or `.config/opencode/tui.json` containing `{"theme":"system"}` for V1.
-
-In the app, create or seed a host with hostname `10.0.2.2`, the test server port (for example `2223`), the test username, and no password/key for no-auth. Leave auto-connect fields empty unless you specifically need to test Pro-gated auto-connect behavior. To start a TUI without fragile ADB text input, put a temporary zsh startup command such as `exec opencode` in the test HOME `.zshrc`, then remove it when done. V2 does not accept V1's `--pure` flag.
-
-Useful emulator commands:
-
-```bash
-ADB="$HOME/Library/Android/sdk/platform-tools/adb"
-"$ADB" shell cmd uimode night no      # light mode
-"$ADB" shell cmd uimode night yes     # dark mode
-"$ADB" exec-out screencap -p > /tmp/monkeyssh.png
-```
-
-ADB text injection is IME-dependent. Prefer separate key events for spaces (`adb shell input keyevent SPACE`) rather than relying on escaped spaces in `adb shell input text`.
-
-### Key gotchas for tmux over SSH exec channels
-
-- **PATH**: SSH exec channels use a minimal PATH that excludes Homebrew. The tmux service sources `~/.profile`, `~/.bash_profile`, and `~/.zprofile` before running commands.
-- **Format strings**: tmux's `-F` option does **not** interpret `\t` as tab. Use ASCII Unit Separator (`\x1f`) delimiters instead so window names and titles can still contain `|`.
-- **Environment variables**: Exec channels don't share the interactive shell's environment. Use `tmux list-sessions` / `tmux display-message` instead of `echo $TMUX`.
+Read `docs/agents/manual-testing.md` for a local SSH and tmux host (`scripts/setup_tmux_test_env.sh`), the Android emulator against this Mac, and the Linux Go tests on Windows.
 
 ## Store assets, screenshots, and demo videos
 
-Store listing **copy** lives under `ios/fastlane/metadata-*` and `android/fastlane/metadata-*` and stays in git. Keep production and private/beta copy aligned while preserving their distinct app names and beta wording. Validate text limits with:
-
-```bash
-python3 scripts/validate_app_store_metadata.py
-python3 scripts/validate_play_store_metadata.py
-```
-
-Regenerated store **media** (screenshots, App Previews, demo videos) is not committed. Publish it with `scripts/store_assets.sh publish` to the rolling `store-assets` GitHub Release; CI re-hosts the archive as Actions artifacts and Sync Store Metadata / production releases download it before Fastlane upload. Restore locally with `scripts/store_assets.sh download`.
-
-`store/scenes.json` holds the headline and detail of every screenshot page and video scene. `docs/store-assets-prompt.md` describes the pitch, the eight scenes, the voice (fun and a little edgy, plain benefit under the joke) and how the capture works. Read it before changing listing copy or media.
-
-```bash
-python3 scripts/generate_store_screenshots.py [ios|android|both|<target>] [--scene NAME] [--render-only]
-python3 scripts/generate_store_demo_videos.py [ios|android|both|<target>] [--compose-only]
-```
-
-- Everything inside a device frame is the real app on a simulator, an emulator or, for the Mac pages, the capture host, over a private local SSH server and MonkeyMux workspace with live Claude Code, Codex, Copilot CLI and OpenCode chats (`scripts/store_demo_workspace.py`). A capture must fail rather than fall back to a mockup. Do not add fixtures, redaction or capture flags to `lib/` beyond `lib/app/store_capture.dart`.
-- `scripts/render_store_screenshots.swift` draws the frame, headline, mascot and notes around the capture. Notes find their target by the text the app reported, so do not hard-code positions.
-- The demo workspace has its own `XDG_RUNTIME_DIR`. Without it, a capture shares `~/.monkeyssh/run` with the developer's own MonkeyMux workspaces and can change their settings.
-- iPhone Duo pages come from the iPhone Duo simulator. The generator moves the hinge with `hingectl` from the user-level iphone-duo-simulator skill (`STORE_SCREENSHOT_DUO_HINGECTL`, default `~/.agents/skills/iphone-duo-simulator/scripts/hingectl`), which needs no Accessibility permission and works while the Mac's screen is locked. Without it, the generator presses Device Hub's buttons through an Accessibility helper (`STORE_SCREENSHOT_AX_HELPER`, default `~/Library/Application Support/SimAXHelper/ax.py`), which needs Device Hub running and the screen unlocked; set `STORE_SCREENSHOT_DUO_HINGECTL` empty to use that path.
-- The Mac app draws its own window into a picture (`_drawMacWindow`; the debug-only `macos/Runner/StoreCapturePlugin.swift` adds web pages), so the screen can be locked. It runs under its own bundle ID, which keeps it away from an installed MonkeySSH, with an in-memory keychain. `both` includes the Mac; `ios` does not. Only a production release uploads the Mac pages.
-- Only a scene that is entirely Pro-only gets a Pro badge (`"pro": true`). One native chat at a time is free, so chat scenes stay unbadged.
-- `scripts/render_store_film.swift` draws the same look over the video recordings, and `scripts/render_store_music.swift` synthesizes their music. Scenes are cut to its beat (`VIDEO_SCENES` in `scripts/store_media.py`), and nothing cross-fades.
-- App Store Connect accepts App Previews only at the exact slot size (iPhone 886x1920, iPad 1200x1600), 15 to 30 seconds long, with an audio track. App Review rejects a device frame or a margin around the recording, so previews stay full screen with overlays. The Google Play promo is uploaded to YouTube by hand.
-
-Publish with `./scripts/store_assets.sh publish --generate all --platform both --sync`. For a guided end-to-end release (copy, media and optional ship), use the repo skill `/prepare-release` (`.agents/skills/prepare-release/SKILL.md`).
+Read `docs/agents/store-assets.md` and `docs/store-assets-prompt.md` before changing listing copy, screenshots or videos. Generated media is not committed; `scripts/store_assets.sh publish` uploads it. For a release, use the skill `/prepare-release`.
 
 ## Diagnostics logging
 
