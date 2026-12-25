@@ -213,10 +213,14 @@ class SecureTransferService {
     this._db,
     this._keyRepository,
     this._hostRepository, {
+    HostCliLaunchPreferencesService? hostCliLaunchPreferencesService,
     DiagnosticsLogger diagnosticsLogger = const NoopDiagnosticsLogger(),
     Future<void> Function()? onHostsChanged,
     TransferArgon2idProfile argon2idProfile = const TransferArgon2idProfile(),
-  }) : _argon2idProfile = argon2idProfile..validate(),
+  }) : _hostCliLaunchPreferencesService =
+           hostCliLaunchPreferencesService ??
+           HostCliLaunchPreferencesService(SettingsService(_db)),
+       _argon2idProfile = argon2idProfile..validate(),
        _diagnosticsLogger = diagnosticsLogger,
        _onHostsChanged = onHostsChanged;
 
@@ -224,6 +228,7 @@ class SecureTransferService {
   final AppDatabase _db;
   final KeyRepository _keyRepository;
   final HostRepository _hostRepository;
+  final HostCliLaunchPreferencesService _hostCliLaunchPreferencesService;
   final DiagnosticsLogger _diagnosticsLogger;
   final Future<void> Function()? _onHostsChanged;
 
@@ -1482,9 +1487,6 @@ class SecureTransferService {
 
   SettingsService get _settingsService => SettingsService(_db);
 
-  HostCliLaunchPreferencesService get _hostCliLaunchPreferencesService =>
-      HostCliLaunchPreferencesService(_settingsService);
-
   List<Map<String, dynamic>> _sortedJsonRecords(
     Iterable<Map<String, dynamic>> records,
   ) {
@@ -1721,6 +1723,10 @@ final secureTransferServiceProvider = Provider<SecureTransferService>(
     ref.watch(databaseProvider),
     ref.watch(keyRepositoryProvider),
     ref.watch(hostRepositoryProvider),
+    // Shares the app's settings cache, so an import shows without a restart.
+    hostCliLaunchPreferencesService: ref.watch(
+      hostCliLaunchPreferencesServiceProvider,
+    ),
     diagnosticsLogger: ref.watch(diagnosticsLoggerProvider),
     onHostsChanged: () => ref
         .read(activeSessionsProvider.notifier)

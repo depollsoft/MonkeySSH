@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/data/database/database.dart';
@@ -23,8 +24,10 @@ import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_offer_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/test_fixtures.dart';
 
 const _publicKeyA =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK a';
@@ -1574,6 +1577,50 @@ void main() {
 
       expect(importedPreferences.startInYoloMode, isTrue);
     });
+
+    test(
+      'the running app sees CLI launch preferences of an imported host',
+      () async {
+        final settings = SettingsService(db);
+        await settings.preload();
+        final container = ProviderContainer(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            settingsServiceProvider.overrideWithValue(settings),
+            keyRepositoryProvider.overrideWithValue(keyRepository),
+            hostRepositoryProvider.overrideWithValue(hostRepository),
+            activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final imported = await container
+            .read(secureTransferServiceProvider)
+            .importHostPayload(
+              TransferPayload(
+                type: TransferPayloadType.host,
+                schemaVersion: 1,
+                createdAt: DateTime.utc(2026),
+                data: {
+                  'host': {
+                    'label': 'Imported Host',
+                    'hostname': 'imported.example.com',
+                    'port': 22,
+                    'username': 'root',
+                  },
+                  'hostCliLaunchPreferences': const HostCliLaunchPreferences(
+                    startInYoloMode: true,
+                  ).toJson(),
+                },
+              ),
+            );
+
+        final preferences = await container
+            .read(hostCliLaunchPreferencesServiceProvider)
+            .getPreferencesForHost(imported.id);
+        expect(preferences.startInYoloMode, isTrue);
+      },
+    );
 
     test(
       'marks imported auto-connect commands for review before first run',
