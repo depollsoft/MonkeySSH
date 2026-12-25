@@ -7,9 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/remote_archive_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
+import '../../helpers/test_fixtures.dart';
 
 /// Directory tree standing in for the host, with just what extraction uses.
 class _TreeSftp extends Fake implements SftpClient {
@@ -428,16 +428,7 @@ void registerDomainServicesRemoteArchiveServiceTests() {
               commandLines.add(invocation.positionalArguments.single as String);
               return channel.exec;
             });
-        final session = SshSession(
-          connectionId: 41,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'demo.example.com',
-            port: 22,
-            username: 'demo',
-          ),
-        );
+        final session = testSshSession(client, connectionId: 41);
         addTearDown(session.close);
         final script = remoteArchiveScript(marker: 'MARK', [
           r"unzip -Z1 '/srv/it'\''s; rm -rf ~.zip'",
@@ -847,31 +838,7 @@ void registerDomainServicesRemoteArchiveServiceTests() {
         expect(scripts, 1);
       });
 
-      test(
-        'cleanup opens up folders inside the verified private folder',
-        () async {
-          final sftp = _TreeSftp(files: {'/srv/broken.tar.gz'});
-          final host = _FakeHost(
-            sftp,
-            names: 'a/\na/b.txt\n',
-            verbose:
-                'drwxr-xr-x me/me 0 2026-10-01 12:00 a/\n'
-                '-rw-r--r-- me/me 5 2026-10-01 12:00 a/b.txt\n',
-            extracted: ['a/', 'a/b.txt'],
-            extractExitCode: 2,
-          );
-
-          await expectLater(
-            extract(host, '/srv/broken.tar.gz', RemoteArchiveKind.tarGzip),
-            throwsA(isA<RemoteArchiveException>()),
-          );
-          final cleanup = host.cleanupScripts.single;
-          expect(cleanup, contains("[ \"\$1\" = '4242' ]"));
-          expect(cleanup, contains('chmod u+rwx'));
-        },
-      );
-
-      test('removes the private folder when extraction fails', () async {
+      Future<(_FakeHost, _TreeSftp)> failExtraction() async {
         final sftp = _TreeSftp(files: {'/srv/broken.tar.gz'});
         final host = _FakeHost(
           sftp,
@@ -882,11 +849,25 @@ void registerDomainServicesRemoteArchiveServiceTests() {
           extracted: ['a/', 'a/b.txt'],
           extractExitCode: 2,
         );
-
         await expectLater(
           extract(host, '/srv/broken.tar.gz', RemoteArchiveKind.tarGzip),
           throwsA(isA<RemoteArchiveException>()),
         );
+        return (host, sftp);
+      }
+
+      test(
+        'cleanup opens up folders inside the verified private folder',
+        () async {
+          final (host, _) = await failExtraction();
+          final cleanup = host.cleanupScripts.single;
+          expect(cleanup, contains("[ \"\$1\" = '4242' ]"));
+          expect(cleanup, contains('chmod u+rwx'));
+        },
+      );
+
+      test('removes the private folder when extraction fails', () async {
+        final (host, sftp) = await failExtraction();
         expect(host.steps.last, 'cleanup');
         expect(sftp.directories, {'/', '/srv'});
         expect(sftp.files, {'/srv/broken.tar.gz'});

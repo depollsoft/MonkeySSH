@@ -788,6 +788,24 @@ void registerDomainServicesSettingsServiceTests() {
       // The FutureProvider tests above provide coverage for the provider initialization.
 
       group('preload cache', () {
+        ProviderContainer containerFor(SettingsService service) {
+          final container = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              settingsServiceProvider.overrideWithValue(service),
+            ],
+          );
+          addTearDown(container.dispose);
+          return container;
+        }
+
+        // A new run of the app over the same database.
+        Future<ProviderContainer> restart() async {
+          final service = SettingsService(db);
+          await service.preload();
+          return containerFor(service);
+        }
+
         test('preloads non-draft settings, excludes large prefixes, and stays coherent on mutations', () async {
           await service.setString(SettingKeys.themeMode, 'dark');
           await service.setInt(SettingKeys.terminalFontSize, 18);
@@ -872,13 +890,7 @@ void registerDomainServicesSettingsServiceTests() {
           );
           await service.preload();
 
-          final container = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              settingsServiceProvider.overrideWithValue(service),
-            ],
-          );
-          addTearDown(container.dispose);
+          final container = containerFor(service);
 
           // Synchronous initial read returns persisted values immediately.
           expect(container.read(themeModeNotifierProvider), ThemeMode.dark);
@@ -925,13 +937,7 @@ void registerDomainServicesSettingsServiceTests() {
         });
 
         test('muxSidebarExpandedNotifierProvider persists across runs and serializes toggles', () async {
-          final container = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              settingsServiceProvider.overrideWithValue(service),
-            ],
-          );
-          addTearDown(container.dispose);
+          final container = containerFor(service);
 
           expect(container.read(muxSidebarExpandedNotifierProvider), isFalse);
 
@@ -944,15 +950,7 @@ void registerDomainServicesSettingsServiceTests() {
           expect(await service.getBool(SettingKeys.muxSidebarExpanded), isTrue);
 
           // A fresh SettingsService + ProviderContainer simulates a new run.
-          final restartedService = SettingsService(db);
-          await restartedService.preload();
-          final restartedContainer = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              settingsServiceProvider.overrideWithValue(restartedService),
-            ],
-          );
-          addTearDown(restartedContainer.dispose);
+          final restartedContainer = await restart();
           expect(
             restartedContainer.read(muxSidebarExpandedNotifierProvider),
             isTrue,
@@ -971,7 +969,9 @@ void registerDomainServicesSettingsServiceTests() {
           );
           await Future.wait([collapse, expand, finalCollapse]);
           expect(
-            await restartedService.getBool(SettingKeys.muxSidebarExpanded),
+            await restartedContainer
+                .read(settingsServiceProvider)
+                .getBool(SettingKeys.muxSidebarExpanded),
             isFalse,
           );
         });
@@ -994,13 +994,7 @@ void registerDomainServicesSettingsServiceTests() {
             () => debugDefaultTargetPlatformOverride = previousPlatform,
           );
 
-          final container = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              settingsServiceProvider.overrideWithValue(service),
-            ],
-          );
-          addTearDown(container.dispose);
+          final container = containerFor(service);
 
           expect(container.read(showKeyboardToolbarNotifierProvider), isFalse);
 
@@ -1014,15 +1008,7 @@ void registerDomainServicesSettingsServiceTests() {
             isTrue,
           );
 
-          final restartedService = SettingsService(db);
-          await restartedService.preload();
-          final restartedContainer = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              settingsServiceProvider.overrideWithValue(restartedService),
-            ],
-          );
-          addTearDown(restartedContainer.dispose);
+          final restartedContainer = await restart();
           expect(
             restartedContainer.read(showKeyboardToolbarNotifierProvider),
             isTrue,
@@ -1036,13 +1022,7 @@ void registerDomainServicesSettingsServiceTests() {
             () => debugDefaultTargetPlatformOverride = previousPlatform,
           );
 
-          final container = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              settingsServiceProvider.overrideWithValue(service),
-            ],
-          );
-          addTearDown(container.dispose);
+          final container = containerFor(service);
 
           expect(container.read(showKeyboardToolbarNotifierProvider), isTrue);
 
@@ -1062,15 +1042,7 @@ void registerDomainServicesSettingsServiceTests() {
             isFalse,
           );
 
-          final restartedService = SettingsService(db);
-          await restartedService.preload();
-          final restartedContainer = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              settingsServiceProvider.overrideWithValue(restartedService),
-            ],
-          );
-          addTearDown(restartedContainer.dispose);
+          final restartedContainer = await restart();
           expect(
             restartedContainer.read(showKeyboardToolbarNotifierProvider),
             isFalse,

@@ -171,10 +171,27 @@ void main() {
     random: random,
   ).extractHere(sftp: _LocalSftp(), archivePath: archive, kind: kind);
 
-  test('extracts a real archive and moves its folder up', () async {
+  // Packs project/main.dart into project.tar.gz.
+  void makeProjectArchive() {
     Directory('$root/src/project').createSync(recursive: true);
     File('$root/src/project/main.dart').writeAsStringSync('void main() {}');
     _run('tar -czf ../project.tar.gz project', inDirectory: '$root/src');
+  }
+
+  // Plays a listing that shows the link `docs` as a plain file.
+  RemoteCommandResult? listLinkAsFile(String script) {
+    if (!script.contains('tar -tf') && !script.contains('tar -tvf')) {
+      return null;
+    }
+    final marker = RegExp("m='([^']+)'").firstMatch(script)!.group(1);
+    final listing = script.contains('tar -tvf')
+        ? '-rw-r--r-- me/me 0 2026-10-01 12:00 docs'
+        : 'docs';
+    return RemoteCommandResult(exitCode: 0, stdout: '$listing\n$marker 0\n');
+  }
+
+  test('extracts a real archive and moves its folder up', () async {
+    makeProjectArchive();
 
     final result = await extract(
       '$root/project.tar.gz',
@@ -201,16 +218,7 @@ void main() {
     _run('tar -cf ../links.tar docs', inDirectory: '$root/src');
     // Play a listing that shows the link as a plain file, as unzip -Z does
     // for a zip whose link mode sits in an extra field.
-    host.fakeResult = (script) {
-      if (!script.contains('tar -tf') && !script.contains('tar -tvf')) {
-        return null;
-      }
-      final marker = RegExp("m='([^']+)'").firstMatch(script)!.group(1);
-      final listing = script.contains('tar -tvf')
-          ? '-rw-r--r-- me/me 0 2026-10-01 12:00 docs'
-          : 'docs';
-      return RemoteCommandResult(exitCode: 0, stdout: '$listing\n$marker 0\n');
-    };
+    host.fakeResult = listLinkAsFile;
 
     await expectLater(
       extract('$root/links.tar', RemoteArchiveKind.tar),
@@ -235,9 +243,7 @@ void main() {
   test(
     'a private folder swapped for a link is refused and the target kept',
     () async {
-      Directory('$root/src/project').createSync(recursive: true);
-      File('$root/src/project/a.txt').writeAsStringSync('a');
-      _run('tar -czf ../project.tar.gz project', inDirectory: '$root/src');
+      makeProjectArchive();
       final victim = Directory('${host.home.path}/victim')..createSync();
       File('${victim.path}/keep.txt').writeAsStringSync('precious');
       var swapped = false;
@@ -270,9 +276,7 @@ void main() {
   );
 
   test('a link planted at the private folder name is left alone', () async {
-    Directory('$root/src/project').createSync(recursive: true);
-    File('$root/src/project/a.txt').writeAsStringSync('a');
-    _run('tar -czf ../project.tar.gz project', inDirectory: '$root/src');
+    makeProjectArchive();
     final victim = Directory('${host.home.path}/victim')..createSync();
     final predict = Random(7);
     String hex() => predict.nextInt(1 << 32).toRadixString(16).padLeft(8, '0');
@@ -321,19 +325,7 @@ void main() {
       expect(build.exitCode, 0, reason: '${build.stderr}');
       // Play a listing that shows only a plain file, as the hidden-link test
       // does, so the shell-side check after extraction is what decides.
-      host.fakeResult = (script) {
-        if (!script.contains('tar -tf') && !script.contains('tar -tvf')) {
-          return null;
-        }
-        final marker = RegExp("m='([^']+)'").firstMatch(script)!.group(1);
-        final listing = script.contains('tar -tvf')
-            ? '-rw-r--r-- me/me 0 2026-10-01 12:00 docs'
-            : 'docs';
-        return RemoteCommandResult(
-          exitCode: 0,
-          stdout: '$listing\n$marker 0\n',
-        );
-      };
+      host.fakeResult = listLinkAsFile;
 
       try {
         await expectLater(
@@ -368,9 +360,7 @@ void main() {
   );
 
   test('an exported CDPATH does not break the private folder checks', () async {
-    Directory('$root/src/project').createSync(recursive: true);
-    File('$root/src/project/main.dart').writeAsStringSync('void main() {}');
-    _run('tar -czf ../project.tar.gz project', inDirectory: '$root/src');
+    makeProjectArchive();
     // With CDPATH set, POSIX `cd` prints the folder it changed to.
     host.environment = {'CDPATH': '.:${host.home.path}'};
 
@@ -386,9 +376,7 @@ void main() {
   test(
     'a first step whose reply is lost leaves no private folder behind',
     () async {
-      Directory('$root/src/project').createSync(recursive: true);
-      File('$root/src/project/a.txt').writeAsStringSync('a');
-      _run('tar -czf ../project.tar.gz project', inDirectory: '$root/src');
+      makeProjectArchive();
       var lost = false;
       final extractor = RemoteArchiveExtractor(
         runCommand:
