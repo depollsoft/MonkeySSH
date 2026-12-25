@@ -3,6 +3,9 @@
 
     python3 scripts/on_main.py flutter test test/foo_test.dart
     python3 scripts/on_main.py --dir remote/monkeymux go test -run Foo .
+    python3 scripts/on_main.py --dir remote/monkeymux <<'EOF'
+    go test -run '^(TestFoo|TestBar)$' .
+    EOF
 
 It answers "does this fail on main too?" and "how was it before my change?"
 without touching your edits, this worktree's index or the stash list, which all
@@ -11,9 +14,9 @@ branch started from (`--ref` picks another) and is removed afterwards. Give
 the command paths relative to the repository: an absolute one would lead back
 to this checkout, so it is refused.
 
-With pyenv on Windows, `python3` is a batch file that drops every `^` from its
-arguments. Write `-run NONE` for no tests, not `-run '^$'`, which would arrive
-as `$` and run them all.
+Without a command it runs the Bash script on standard input. Use that for
+patterns and for several lines: with pyenv on Windows, `python3` is a batch file
+that damages `^`, `|`, `&`, `<`, `>` and line breaks in its arguments.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from flutter_test_fast import prepare_checkout  # noqa: E402
+from flutter_test_fast import bash, prepare_checkout  # noqa: E402
 
 
 def git(*args: str, cwd: Path | None = None) -> str:
@@ -60,8 +63,11 @@ def clean_copy(ref: str | None = None) -> Iterator[Path]:
 
 def names_checkout(word: str, root: Path) -> bool:
     """Whether an argument holds an absolute path into this checkout."""
-    path, text = (str(value).replace('\\', '/').casefold() for value in (root, word))
-    return re.search(re.escape(path) + r'(?![^/\s"\';:,])', text) is not None
+    path = root.as_posix()
+    # Git Bash writes C:/x as /c/x.
+    places = [path, f'/{path[0]}{path[2:]}'] if root.drive else [path]
+    text = word.replace('\\', '/')
+    return any(re.search(re.escape(place) + r'(?![\w.-])', text, re.IGNORECASE) for place in places)
 
 
 def main() -> int:
@@ -70,23 +76,29 @@ def main() -> int:
     parser.add_argument('--dir', default='.', help='folder of the repository to run in')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if not args.command:
-        parser.error('name the command to run')
-    if os.name == 'nt' and '$' in args.command:
-        parser.error("an argument arrived as `$`. The python3 of pyenv drops `^`, so write `-run NONE` instead of `-run '^$'`")
+    if os.name == 'nt' and any(word == '$' or word.endswith('goto :error') for word in args.command):
+        parser.error('the python3 of pyenv damaged an argument. Give the command on standard input: on_main.py <<\'EOF\'')
+    words = args.command or [sys.stdin.buffer.read().decode('utf-8').strip()]
+    if not words[0]:
+        parser.error('name the command to run, or give a Bash script on standard input')
     root = Path(git('rev-parse', '--show-toplevel')).resolve()
     folder = (root / args.dir).resolve()
     if not folder.is_relative_to(root):
         parser.error(f'--dir {args.dir} is outside the repository')
-    for word in args.command:
+    for word in words:
         if names_checkout(word, root):
-            parser.error(f'{word} is in this checkout, not in the copy of main. Give the path relative to the repository')
+            parser.error(f'`{word}` names a path in this checkout, not in the copy of main. Give paths relative to the repository')
     with clean_copy(args.ref) as tree:
-        if any('flutter' in word for word in args.command):
+        if any('flutter' in word for word in words):
             prepare_checkout(tree)
-        print(f'Running {shlex.join(args.command)}', file=sys.stderr, flush=True)
-        program = shutil.which(args.command[0]) or args.command[0]
-        return subprocess.run([program, *args.command[1:]], cwd=tree / folder.relative_to(root), env={**os.environ}).returncode
+        print(f'Running {shlex.join(args.command) or words[0]}', file=sys.stderr, flush=True)
+        if args.command:
+            command = [shutil.which(words[0]) or words[0], *words[1:]]
+        else:
+            script = tree.parent / 'command.sh'
+            script.write_text(words[0] + '\n', encoding='utf-8', newline='\n')
+            command = [bash(), script.as_posix()]
+        return subprocess.run(command, cwd=tree / folder.relative_to(root)).returncode
 
 
 if __name__ == '__main__':

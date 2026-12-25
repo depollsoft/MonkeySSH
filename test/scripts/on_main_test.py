@@ -36,8 +36,8 @@ class OnMainTest(unittest.TestCase):
             ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args], cwd=self.repo, check=True,
             capture_output=True, text=True).stdout
 
-    def on_main(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, 'scripts/on_main.py', *args], cwd=self.repo, capture_output=True, text=True,
+    def on_main(self, *args: str, script: str = '') -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, 'scripts/on_main.py', *args], cwd=self.repo, capture_output=True, text=True, input=script,
                               env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
 
     def test_runs_on_the_code_the_branch_started_from_and_leaves_no_trace(self):
@@ -67,6 +67,9 @@ class OnMainTest(unittest.TestCase):
             done = self.on_main(*args)
             self.assertEqual(done.returncode, 2, args)
             self.assertNotIn('Checking out', done.stderr)
+        path = self.repo.as_posix()
+        for place in {path, f'/{path[0].lower()}{path[2:]}' if os.name == 'nt' else path}:
+            self.assertEqual(self.on_main(script=f'(cd {place}) && git status').returncode, 2, place)
         beside = f'{self.repo}.worktrees/other'
         self.assertEqual(self.on_main(sys.executable, '-c', 'import sys; print(sys.argv[1])', beside).stdout.strip(), beside)
 
@@ -75,12 +78,18 @@ class OnMainTest(unittest.TestCase):
         for folder in (self.repo / 'scripts', f'{self.repo}/../{self.repo.name}/scripts'):
             self.assertEqual(self.on_main('--dir', str(folder), *show).stdout.strip(), 'from main')
 
-    @unittest.skipUnless(os.name == 'nt', 'only a batch file drops characters')
-    def test_refuses_a_pattern_that_lost_its_caret(self):
-        done = self.on_main('go', 'test', '-run', '$')
-        self.assertEqual(done.returncode, 2)
-        self.assertIn('-run NONE', done.stderr)
-        self.assertNotIn('Checking out', done.stderr)
+    def test_runs_a_script_from_standard_input(self):
+        done = self.on_main('--dir', 'scripts', script="cat ../file.txt | grep -E '^(from|to) main$'\nexit 5\n")
+        self.assertEqual((done.returncode, done.stdout.strip()), (5, 'from main'))
+        self.assertEqual(self.on_main().returncode, 2)
+
+    @unittest.skipUnless(os.name == 'nt', 'only a batch file damages arguments')
+    def test_refuses_arguments_that_a_batch_file_damaged(self):
+        for args in (['go', 'test', '-run', '$'], ['bash', '-c', 'echo a ||  goto :error']):
+            done = self.on_main(*args)
+            self.assertEqual(done.returncode, 2)
+            self.assertIn('standard input', done.stderr)
+            self.assertNotIn('Checking out', done.stderr)
 
 
 if __name__ == '__main__':
