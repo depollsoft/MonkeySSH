@@ -92,7 +92,8 @@ class AcpChatHistory extends ChangeNotifier {
   /// reader.
   final int maxEntries;
 
-  /// About how much memory the pages may take.
+  /// About how much memory the pages may take, with what the live timeline
+  /// dropped after them.
   final int maxPagesBytes;
 
   /// How long after a failed request the next one may go out. Each failure in
@@ -417,6 +418,9 @@ class AcpChatHistory extends ChangeNotifier {
       return;
     }
     _keepBounds(fromEnd: false);
+    // A reader at the start of it all keeps their place, and the newest go.
+    // They would grow for as long as the reader stays, however near.
+    _keepBounds(fromEnd: true, rowsKept: 0);
   }
 
   /// Notes the prompts that came since the index did.
@@ -674,12 +678,19 @@ class AcpChatHistory extends ChangeNotifier {
   }
 
   /// Drops the far end of a run that has grown too long, as long as the rows
-  /// on screen and some around them stay.
-  void _keepBounds({required bool fromEnd}) {
+  /// on screen and [rowsKept] beyond them stay.
+  void _keepBounds({required bool fromEnd, int rowsKept = _rowsKept}) {
     bool tooLong() {
       final live = _joined ? _session!.timeline.entries.length : 0;
-      return _paged.length + _dropped.length + live > maxEntries ||
-          _pages.fold(0, (size, page) => size + page.size) > maxPagesBytes;
+      if (_paged.length + _dropped.length + live > maxEntries) return true;
+      final bytes = _pages.fold(0, (size, page) => size + page.size);
+      return bytes > maxPagesBytes ||
+          _dropped.fold(
+                bytes,
+                (size, entry) =>
+                    size + domain.approximateTimelineEntryBytes(entry),
+              ) >
+              maxPagesBytes;
     }
 
     while (_pages.isNotEmpty && tooLong()) {
@@ -706,7 +717,7 @@ class AcpChatHistory extends ChangeNotifier {
         return;
       }
       _listPaged();
-      if (_keepsVisible(fromEnd: fromEnd)) continue;
+      if (_keepsVisible(fromEnd: fromEnd, rowsKept: rowsKept)) continue;
       _pages
         ..clear()
         ..addAll(pages);
@@ -721,15 +732,15 @@ class AcpChatHistory extends ChangeNotifier {
     }
   }
 
-  bool _keepsVisible({required bool fromEnd}) {
+  bool _keepsVisible({required bool fromEnd, required int rowsKept}) {
     final visible = _visible;
     if (visible == null) return true;
     final rows = _compose(_session!).entries;
     if (fromEnd) {
       final last = rows.indexWhere((row) => row.id == visible.$2);
-      return last >= 0 && rows.length - last > _rowsKept;
+      return last >= 0 && rows.length - last > rowsKept;
     }
-    return rows.indexWhere((row) => row.id == visible.$1) >= _rowsKept;
+    return rows.indexWhere((row) => row.id == visible.$1) >= rowsKept;
   }
 
   /// What says that an entry of a page and one of the live timeline are the
@@ -900,27 +911,30 @@ class AcpChatHistory extends ChangeNotifier {
     List<domain.AcpTimelineEntry> entries, {
     required domain.AcpTimeline live,
     Iterable<domain.AcpMessageEntry> queuedPrompts = const [],
-  }) => domain.AcpTimeline(
-    entries: entries,
-    queuedPrompts: queuedPrompts,
-    overflowed: live.overflowed,
-    source: live.source,
-    cursors: live.cursors,
-    userMessageAliases: live.userMessageAliases,
-    childLabels: {
-      for (final page in pages) ...page.timeline.childLabels,
-      ...live.childLabels,
-    },
-    childRuntimes: {
-      for (final page in pages) ...page.timeline.childRuntimes,
-      ...live.childRuntimes,
-    },
-    terminals: {
-      for (final page in pages) ...page.timeline.terminals,
-      ...live.terminals,
-    },
-    legacyPlanUpdateSequence: live.legacyPlanUpdateSequence,
-  );
+  }) {
+    final terminals = {for (final page in pages) ...page.timeline.terminals};
+    for (final MapEntry(:key, :value) in live.terminals.entries) {
+      terminals[key] = terminals[key]?.continuedBy(value) ?? value;
+    }
+    return domain.AcpTimeline(
+      entries: entries,
+      queuedPrompts: queuedPrompts,
+      overflowed: live.overflowed,
+      source: live.source,
+      cursors: live.cursors,
+      userMessageAliases: live.userMessageAliases,
+      childLabels: {
+        for (final page in pages) ...page.timeline.childLabels,
+        ...live.childLabels,
+      },
+      childRuntimes: {
+        for (final page in pages) ...page.timeline.childRuntimes,
+        ...live.childRuntimes,
+      },
+      terminals: terminals,
+      legacyPlanUpdateSequence: live.legacyPlanUpdateSequence,
+    );
+  }
 
   /// Follows the subagent [launchId], if the pages have something of it: with
   /// what they have now and what the live timeline has got since, whether or

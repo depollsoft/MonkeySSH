@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -50,6 +52,7 @@ void main() {
     int liveTurns = 5,
     int liveMaxEntries = 2000,
     int maxEntries = 3000,
+    int maxPagesBytes = 24 * 1024 * 1024,
     Duration retryDelay = const Duration(milliseconds: 5),
     AcpEarlierMessages earlierMessages = AcpEarlierMessages.onHost,
     void Function(FakeHistoryHost host)? then,
@@ -62,6 +65,7 @@ void main() {
       request: host.request,
       available: () => available,
       maxEntries: maxEntries,
+      maxPagesBytes: maxPagesBytes,
       retryDelay: retryDelay,
     );
     addTearDown(history.dispose);
@@ -76,6 +80,12 @@ void main() {
   /// Waits for every request on its way to be answered.
   Future<void> settle() =>
       Future<void>.delayed(const Duration(milliseconds: 2));
+
+  /// The chat gets [updates].
+  void comes(List<Map<String, Object?>> updates) {
+    FakeHistoryHost.apply(live, updates);
+    session = FakeHistoryHost.session(live.snapshot());
+  }
 
   /// The agent goes on with a turn.
   void liveTurn() {
@@ -422,6 +432,42 @@ void main() {
     }
   });
 
+  for (final (what, maxEntries, maxPagesBytes, said) in [
+    ('entries', 60, 24 * 1024 * 1024, 'Said'),
+    ('bytes', 3000, 200 * 1024, 'Said ${'x' * 10000}'),
+  ]) {
+    test('lets go of the newest $what for a reader at the start', () async {
+      start(
+        turns: 15,
+        liveMaxEntries: 15,
+        maxEntries: maxEntries,
+        maxPagesBytes: maxPagesBytes,
+      );
+      view();
+      await settle();
+      while (view().hasEarlier) {
+        reads(rowsOf(view()).first, nearStart: true);
+        await settle();
+      }
+      reads('Prompt 0', nearStart: true);
+      var most = 0;
+      for (var message = 0; message < 200; message++) {
+        comes([
+          {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'said-$message',
+            'content': {'type': 'text', 'text': said},
+          },
+        ]);
+        most = math.max(most, view().entries.length);
+      }
+      expect(rowsOf(view()).first, 'Prompt 0');
+      expect(history.isDetached, isTrue);
+      expect(view().hasLater, isTrue);
+      expect(most, lessThan(100));
+    });
+  }
+
   test('starts anew when the host replaced the conversation', () async {
     start();
     view();
@@ -641,11 +687,6 @@ void main() {
       expect(view().hasEarlier, isFalse);
     }
 
-    void comes(List<Map<String, Object?>> updates) {
-      FakeHistoryHost.apply(live, updates);
-      session = FakeHistoryHost.session(live.snapshot());
-    }
-
     List<String> foundBy(AcpSubagentTranscriptEntry agent) => [
       for (final entry in agent.entries) describe(entry),
     ];
@@ -753,6 +794,28 @@ void main() {
         for (final row in before)
           if (row == 'Another') 'Another answer' else row,
       ]);
+    });
+
+    test('is all of the output of a terminal', () async {
+      Map<String, Object?> prints(String text) => {
+        'sessionUpdate': 'terminal_output_chunk',
+        'terminalId': 'terminal',
+        'data': base64.encode(utf8.encode(text)),
+      };
+      start(
+        then: (host) => host.replaceUpdate(4, {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': 'terminal',
+          'command': 'make',
+          'output': {'data': base64.encode(utf8.encode('one, '))},
+        }),
+      );
+      view();
+      await settle();
+      await open(0);
+      comes([prints('two')]);
+      final terminal = view().session.timeline.terminals.values.single;
+      expect((terminal.command, terminal.output), ('make', 'one, two'));
     });
 
     test('is one row when the start was dropped only now', () async {

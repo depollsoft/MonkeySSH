@@ -1431,6 +1431,7 @@ final class AcpDisplayTerminal {
     this.cwd,
     this.size,
     this.output = '',
+    this.hasWholeOutput = false,
     this.outputTruncated = false,
     this.exitStatus,
     this.canCancel = false,
@@ -1451,6 +1452,10 @@ final class AcpDisplayTerminal {
   /// Bounded UTF-8 decoded output (never logged).
   final String output;
 
+  /// Whether the agent sent all output so far at once, replacing what came
+  /// before, so that nothing goes before [output].
+  final bool hasWholeOutput;
+
   /// Whether earlier output was dropped to stay within memory limits.
   final bool outputTruncated;
 
@@ -1459,6 +1464,31 @@ final class AcpDisplayTerminal {
 
   /// Whether `terminal/cancel` is allowed for this terminal.
   final bool canCancel;
+
+  /// This terminal as it went on in [later], the same one from another
+  /// timeline, which can have begun after the first updates.
+  AcpDisplayTerminal continuedBy(AcpDisplayTerminal later) {
+    final repeated = later.hasWholeOutput
+        ? null
+        : _repeatedLength(output, later.output);
+    final joined = repeated == null
+        ? later.output
+        : '$output${later.output.substring(repeated)}';
+    final kept = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
+    return AcpDisplayTerminal(
+      terminalId: terminalId,
+      command: later.command ?? command,
+      cwd: later.cwd ?? cwd,
+      size: later.size ?? size,
+      output: kept,
+      hasWholeOutput: later.hasWholeOutput || hasWholeOutput,
+      outputTruncated:
+          (repeated == null ? later.outputTruncated : outputTruncated) ||
+          kept.length < joined.length,
+      exitStatus: later.exitStatus ?? exitStatus,
+      canCancel: later.canCancel,
+    );
+  }
 
   @override
   bool operator ==(Object other) =>
@@ -1469,6 +1499,7 @@ final class AcpDisplayTerminal {
           cwd == other.cwd &&
           size == other.size &&
           output == other.output &&
+          hasWholeOutput == other.hasWholeOutput &&
           outputTruncated == other.outputTruncated &&
           exitStatus == other.exitStatus &&
           canCancel == other.canCancel;
@@ -1480,6 +1511,7 @@ final class AcpDisplayTerminal {
     cwd,
     size,
     output,
+    hasWholeOutput,
     outputTruncated,
     exitStatus,
     canCancel,
@@ -4673,6 +4705,7 @@ class AcpTimelineBuilder {
     if (update.hasSize) state.size = update.size;
     if (update.hasOutput) {
       state.decoder.replaceBase64Snapshot(update.outputBase64);
+      state.hasWholeOutput = true;
     }
     if (update.hasExitStatus) {
       state.exitStatus = update.exitStatus;
@@ -5513,6 +5546,7 @@ final class _MutableDisplayTerminal {
   String? cwd;
   AcpTerminalSize? size;
   AcpDisplayTerminalExitStatus? exitStatus;
+  bool hasWholeOutput = false;
   bool canCancel = false;
 
   AcpDisplayTerminal snapshot() => AcpDisplayTerminal(
@@ -5521,6 +5555,7 @@ final class _MutableDisplayTerminal {
     cwd: cwd,
     size: size,
     output: decoder.output,
+    hasWholeOutput: hasWholeOutput,
     outputTruncated: decoder.truncated,
     exitStatus: exitStatus,
     canCancel: canCancel,

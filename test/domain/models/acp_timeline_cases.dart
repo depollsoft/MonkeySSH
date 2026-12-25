@@ -3765,6 +3765,66 @@ void registerDomainModelsAcpTimelineTests() {
         });
       }
 
+      for (final (what, updates) in [
+        (
+          'output in chunks',
+          [
+            {'command': 'make', 'cwd': '/repo'},
+            {'data': 'one\n'},
+            {'data': 'two\n'},
+            {'data': 'three\n'},
+            {
+              'exitStatus': {'exitCode': 0},
+            },
+          ],
+        ),
+        (
+          'output that the agent replaces',
+          [
+            {'command': 'top'},
+            {'data': 'first screen'},
+            {'output': 'second'},
+            {'data': ' screen'},
+          ],
+        ),
+      ]) {
+        test('has all of a terminal: $what', () {
+          AcpDisplayTerminal terminalOf(Iterable<Map<String, Object?>> parts) {
+            final builder = AcpTimelineBuilder();
+            for (final part in parts) {
+              final data = part['data'] as String?;
+              final output = part['output'] as String?;
+              builder.apply(
+                AcpSessionUpdate.fromJson({
+                  'sessionUpdate': data == null
+                      ? 'terminal_update'
+                      : 'terminal_output_chunk',
+                  'terminalId': 'terminal',
+                  ...part,
+                  if (data != null) 'data': base64.encode(utf8.encode(data)),
+                  if (output != null)
+                    'output': {'data': base64.encode(utf8.encode(output))},
+                }),
+              );
+            }
+            return builder.snapshot().terminals.values.single;
+          }
+
+          final whole = terminalOf(updates);
+          for (var through = 1; through <= updates.length; through++) {
+            for (var since = 0; since <= through; since++) {
+              if (since == updates.length) continue;
+              expect(
+                terminalOf(updates.take(through))
+                    .continuedBy(terminalOf(updates.skip(since))),
+                whole,
+                reason: 'the first $through and those from $since on',
+              );
+            }
+          }
+        });
+      }
+
       test('joins a text that repeats itself where most of it meets', () {
         final updates = [
           message('ab'),

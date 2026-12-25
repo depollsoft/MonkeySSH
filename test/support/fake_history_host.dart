@@ -133,6 +133,10 @@ class FakeHistoryHost {
     return [update];
   }
 
+  /// Has [update] in place of the one at [position].
+  void replaceUpdate(int position, Map<String, Object?> update) =>
+      _updates[position] = update;
+
   /// Names, in an update, the subagent that sent it.
   static const _childSession = '_child';
 

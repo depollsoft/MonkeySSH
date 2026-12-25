@@ -147,6 +147,7 @@ final class AcpTimelineRecord {
             'cwd': ?value.cwd,
             if (value.size case final size?) 'size': [size.cols, size.rows],
             if (value.output.isNotEmpty) 'output': value.output,
+            if (value.hasWholeOutput) 'whole': true,
             if (value.outputTruncated) 'truncated': true,
             'pending': ?terminalPendingBytes[key],
             if (value.exitStatus case final exit?)
@@ -301,6 +302,7 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
         ..exitStatus = exit == null
             ? null
             : AcpDisplayTerminalExitStatus.fromJson(exit)
+        ..hasWholeOutput = fields['whole'] == true
         ..canCancel = fields['canCancel'] == true
         ..decoder.restore(
           fields['output'] as String? ?? '',
