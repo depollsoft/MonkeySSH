@@ -342,7 +342,7 @@ class ServerSlot:
         address = self.holder_address()
         if address is None:
             return False
-        reply = request_daemon(Path(address), {'action': 'shutdown'}, timeout=3.0)
+        reply = request_daemon(Path(address), {'action': 'evict'}, timeout=3.0)
         return bool(reply and reply.get('ok'))
 
     def close(self) -> None:
@@ -937,13 +937,15 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
         meta_tmp = meta_path.with_suffix('.tmp')
         meta_tmp.write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
         meta_tmp.replace(meta_path)
+        slot.touch()  # The check that started this daemon comes next.
     except BaseException:
         if server_sock is not None:
             server_sock.close()
         _unlink_own_socket(sock_path, bound_inode)
+        # Without a bridge a server may still have started. Then the exit of this
+        # process ends it.
         if bridge is not None:
             bridge.shutdown()
-        if children_ended is not None:
             children_ended()
         raise
     finally:
@@ -1008,6 +1010,10 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
                 elif action == 'shutdown':
                     _reply(conn, {'ok': True})
                     stop_requested = True
+                elif action == 'evict':
+                    # A check may have come in since the other daemon looked.
+                    stop_requested = slot.idle_seconds() >= RECENTLY_USED
+                    _reply(conn, {'ok': stop_requested})
                 elif action == 'analyze':
                     if req.get('fingerprint') != fingerprint:
                         _reply(conn, {'ok': False, 'stale': True})

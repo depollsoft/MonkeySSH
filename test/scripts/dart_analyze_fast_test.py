@@ -90,6 +90,33 @@ class EndChildrenTest(unittest.TestCase):
         self.parent.kill()
         self.assertTrue(ends_within(self.child, 10), 'the child outlived its parent')
 
+    def test_a_daemon_that_fails_while_starting_leaves_no_server(self):
+        daemon = (
+            'import subprocess, sys\n'
+            'from pathlib import Path\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'import dart_analyze_fast\n'
+            'def fail_after_starting_the_server(root, dart_bin):\n'
+            "    server = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            '        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n'
+            '    print(server.pid, flush=True)\n'
+            "    raise RuntimeError('cannot start a thread')\n"
+            'dart_analyze_fast.AnalysisServerBridge = fail_after_starting_the_server\n'
+            "dart_analyze_fast.run_daemon(Path(sys.argv[2]), 'dart', 'fingerprint', 60)\n"
+        )
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as state:
+            result = subprocess.run(
+                [sys.executable, '-c', daemon, str(ROOT / 'scripts'), root],
+                env={**os.environ, 'DART_ANALYZE_DAEMON_STATE_DIR': state},
+                capture_output=True,
+                text=True,
+                start_new_session=True,
+                timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('cannot start a thread', result.stderr)
+            self.assertTrue(ends_within(int(result.stdout), 10), 'the server outlived its daemon')
+
     def test_a_process_that_ends_its_children_itself_exits_normally(self):
         self.parent.stdin.write('\n')
         self.parent.stdin.flush()
@@ -116,7 +143,7 @@ class ServerSlotTest(unittest.TestCase):
         self.addCleanup(lambda: [slot.close() for slot in self.held.values()])
 
     def _request(self, address: Path, payload: dict, timeout: float) -> dict:
-        self.assertEqual(payload, {'action': 'shutdown'})
+        self.assertEqual(payload, {'action': 'evict'})
         self.asked.append(address.name)
         self.held.pop(address.name).close()  # What the end of its process does.
         return {'ok': True}
@@ -487,6 +514,11 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
             # Used a moment ago: the check runs `dart analyze` instead.
             self._warm_up()
             self.assertEqual(self._run_fast('--status').returncode, 1)
+            # The holder checks again itself: it may have been used meanwhile.
+            address = Path(json.loads((self.state / 'slot-1.json').read_text())['socket'])
+            self.assertEqual(
+                dart_analyze_fast.request_daemon(address, {'action': 'evict'}, timeout=5),
+                {'ok': False})
             self.assertTrue(process_is_running(first['server_pid']))
             then = time.time() - 600
             os.utime(self.state / 'slot-1.json', (then, then))
