@@ -528,6 +528,23 @@ List<AcpDiff> extractAcpDiffsFromText(String output) {
   return single == null ? const <AcpDiff>[] : <AcpDiff>[single];
 }
 
+/// What [output] says before the first of [diffs], which
+/// [extractAcpDiffsFromText] found in it, or an empty string. A single unified
+/// diff holds the whole output, so nothing is before it.
+String textBeforeAcpDiffs(String output, List<AcpDiff> diffs) {
+  var start = output.indexOf(diffs.first.unifiedDiff);
+  if (start < 0) {
+    // A Codex patch is rewritten as unified diffs.
+    start = output.indexOf(_codexPatchStart);
+  }
+  return start <= 0 ? '' : output.substring(0, start).trimRight();
+}
+
+final _codexPatchStart = RegExp(
+  r'^\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)',
+  multiLine: true,
+);
+
 AcpDiff? _singleUnifiedDiff(String section) {
   if (!RegExp(r'^@@\s', multiLine: true).hasMatch(section)) return null;
   String? path;

@@ -268,16 +268,25 @@ void registerAcpToolPresentationMapperTests() {
       ('edit', AcpToolKind.edit),
       ('command', AcpToolKind.execute),
     ]) {
-      for (final (name, header) in [
-        ('git diffs', (String file) => 'diff --git a/$file b/$file\n'),
-        ('plain diffs', (String file) => ''),
+      String diff(String file) =>
+          '--- a/$file\n+++ b/$file\n@@ -1 +1 @@\n-one\n+two\n';
+      String patch(String file) => '*** Update File: $file\n@@\n-one\n+two\n';
+      for (final (name, output) in [
+        (
+          'git diffs',
+          'diff --git a/a.txt b/a.txt\n${diff('a.txt')}'
+              'diff --git a/b.txt b/b.txt\n${diff('b.txt')}',
+        ),
+        ('plain diffs', '${diff('a.txt')}${diff('b.txt')}'),
+        (
+          'Codex patches',
+          '*** Begin Patch\n${patch('a.txt')}${patch('b.txt')}*** End Patch',
+        ),
+        ('bare Codex patches', '${patch('a.txt')}${patch('b.txt')}'),
       ]) {
         test('keeps the text before several $name of a $tool call', () {
           // Neither line may count as an added line or name a file.
           const before = '+ git status\n+++ On branch main';
-          String diff(String file) =>
-              '${header(file)}--- a/$file\n+++ b/$file\n'
-              '@@ -1 +1 @@\n-one\n+two\n';
           final call = _mapOne(
             AcpToolCallEntry(
               toolCallId: 'status-and-diff',
@@ -286,9 +295,7 @@ void registerAcpToolPresentationMapperTests() {
               status: AcpToolStatus.completed,
               content: [
                 AcpToolContentBlock(
-                  content: AcpTextContent(
-                    '$before\n${diff('a.txt')}${diff('b.txt')}',
-                  ),
+                  content: AcpTextContent('$before\n$output'),
                 ),
               ],
             ),

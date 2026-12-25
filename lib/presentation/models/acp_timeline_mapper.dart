@@ -2455,14 +2455,9 @@ AcpToolCallEntry _mapToolCall(
     );
     if (synthesized.isNotEmpty) diffs.addAll(synthesized);
   }
-  // Several diffs are cut out of the output; the text before them, such as
-  // what `git status && git diff` prints first, is still the tool's output.
-  final diffStart = textualDiffs.isEmpty
-      ? 0
-      : selectedRawOutput!.indexOf(textualDiffs.first.unifiedDiff);
-  final textBeforeDiffs = diffStart > 0
-      ? selectedRawOutput!.substring(0, diffStart).trimRight()
-      : '';
+  final textBeforeDiffs = textualDiffs.isEmpty
+      ? ''
+      : textBeforeAcpDiffs(selectedRawOutput!, textualDiffs);
   final rawOutput = textualDiffs.isEmpty
       ? selectedRawOutput
       : textBeforeDiffs.isEmpty
