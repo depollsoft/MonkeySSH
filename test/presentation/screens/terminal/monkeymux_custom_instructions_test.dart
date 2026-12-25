@@ -1,15 +1,8 @@
-import 'dart:async';
 import 'dart:convert';
 
-import 'package:drift/native.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
-import 'package:monkeyssh/data/database/database.dart';
-import 'package:monkeyssh/domain/services/monetization_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
@@ -17,7 +10,7 @@ import 'package:monkeyssh/presentation/screens/terminal/monkeymux_custom_instruc
 import 'package:monkeyssh/presentation/widgets/syntax_highlight_controller.dart';
 
 import '../../../helpers/in_memory_sftp.dart';
-import '../../../helpers/test_fixtures.dart';
+import '../../../helpers/sftp_test_app.dart';
 import '../../../helpers/tooltip_finder.dart';
 
 const _home = '/home/demo';
@@ -39,63 +32,33 @@ _pumpPushedSftpEditor(
   for (final entry in files.entries) {
     server.writeFile(entry.key, utf8.encode(entry.value));
   }
-  final ssh = ClosableMockSshClient();
-  when(ssh.sftp).thenAnswer((_) async => server);
-  final session = SshSession(
-    connectionId: 7,
-    hostId: 1,
-    client: ssh,
-    config: const SshConnectionConfig(
-      hostname: 'demo.example.com',
-      port: 22,
-      username: 'demo',
-    ),
-  );
-  addTearDown(session.close);
-  final db = AppDatabase.forTesting(NativeDatabase.memory());
-  addTearDown(db.close);
-
+  final app = connectSftpHost(server).app;
   String? result;
   var popped = false;
 
   await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        databaseProvider.overrideWithValue(db),
-        activeSessionsProvider.overrideWith(
-          () => TestActiveSessionsNotifier(sessions: [session]),
-        ),
-        monetizationServiceProvider.overrideWithValue(
-          createMockMonetizationService(),
-        ),
-        monetizationStateProvider.overrideWith(
-          (ref) => Stream.value(freeMonetizationState),
-        ),
-      ],
-      child: MaterialApp(
-        theme: FluttyTheme.dark,
-        home: Builder(
-          builder: (context) => Scaffold(
-            body: Center(
-              child: ElevatedButton(
-                onPressed: () async {
-                  result = await Navigator.of(context).push<String>(
-                    MaterialPageRoute<String>(
-                      builder: (_) => SftpScreen(
-                        hostId: 1,
-                        connectionId: 7,
-                        initialPath: initialPath,
-                        initialWorkingDirectory: initialWorkingDirectory,
-                        openInEditor: openInEditor,
-                        createIfMissing: createIfMissing,
-                        showCloseButton: true,
-                      ),
+    app(
+      Builder(
+        builder: (context) => Scaffold(
+          body: Center(
+            child: ElevatedButton(
+              onPressed: () async {
+                result = await Navigator.of(context).push<String>(
+                  MaterialPageRoute<String>(
+                    builder: (_) => SftpScreen(
+                      hostId: 1,
+                      connectionId: 7,
+                      initialPath: initialPath,
+                      initialWorkingDirectory: initialWorkingDirectory,
+                      openInEditor: openInEditor,
+                      createIfMissing: createIfMissing,
+                      showCloseButton: true,
                     ),
-                  );
-                  popped = true;
-                },
-                child: const Text('Open'),
-              ),
+                  ),
+                );
+                popped = true;
+              },
+              child: const Text('Open'),
             ),
           ),
         ),
@@ -109,9 +72,38 @@ _pumpPushedSftpEditor(
   return (server: server, poppedResult: () => popped ? result : null);
 }
 
-Future<void> _tearDown(WidgetTester tester) async {
-  await tester.pumpWidget(const SizedBox.shrink());
-  await tester.pump(const Duration(seconds: 1));
+Future<void> _pumpScopeDialog(
+  WidgetTester tester, {
+  required String? projectDirectory,
+  required ValueChanged<MonkeyMuxCustomInstructionsScope?> onPicked,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: FluttyTheme.dark,
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: ElevatedButton(
+            onPressed: () async => onPicked(
+              await showMonkeyMuxCustomInstructionsScopeDialog(
+                context: context,
+                projectDirectory: projectDirectory,
+              ),
+            ),
+            child: const Text('Ask'),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Ask'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _enterAndSave(WidgetTester tester, String text) async {
+  await tester.enterText(remoteEditorField, text);
+  await tester.pump();
+  await tester.tap(find.text('Save'));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -146,28 +138,11 @@ void main() {
   group('showMonkeyMuxCustomInstructionsScopeDialog', () {
     testWidgets('lets the user choose project or user scope', (tester) async {
       MonkeyMuxCustomInstructionsScope? picked;
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: FluttyTheme.dark,
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: ElevatedButton(
-                onPressed: () async {
-                  picked = await showMonkeyMuxCustomInstructionsScopeDialog(
-                    context: context,
-                    projectDirectory: '/srv/repo',
-                  );
-                },
-                child: const Text('Ask'),
-              ),
-            ),
-          ),
-        ),
+      await _pumpScopeDialog(
+        tester,
+        projectDirectory: '/srv/repo',
+        onPicked: (scope) => picked = scope,
       );
-
-      await tester.tap(find.text('Ask'));
-      await tester.pumpAndSettle();
       expect(find.text('Custom instructions'), findsOneWidget);
       expect(find.text('/srv/repo/.agents/monkeymux.md'), findsOneWidget);
       expect(find.text('~/.agents/monkeymux.md'), findsOneWidget);
@@ -191,28 +166,11 @@ void main() {
       'disables project choice when no project directory is available',
       (tester) async {
         MonkeyMuxCustomInstructionsScope? picked;
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: ElevatedButton(
-                  onPressed: () async {
-                    picked = await showMonkeyMuxCustomInstructionsScopeDialog(
-                      context: context,
-                      projectDirectory: null,
-                    );
-                  },
-                  child: const Text('Ask'),
-                ),
-              ),
-            ),
-          ),
+        await _pumpScopeDialog(
+          tester,
+          projectDirectory: null,
+          onPicked: (scope) => picked = scope,
         );
-
-        await tester.tap(find.text('Ask'));
-        await tester.pumpAndSettle();
         expect(find.text('Current folder unavailable'), findsOneWidget);
 
         final projectTile = tester.widget<ListTile>(
@@ -245,12 +203,7 @@ void main() {
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
         expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
 
-        final editorField = tester.widget<TextField>(
-          find.descendant(
-            of: find.byType(RemoteTextEditorScreen),
-            matching: find.byType(TextField),
-          ),
-        );
+        final editorField = tester.widget<TextField>(remoteEditorField);
         expect(editorField.controller, isA<SyntaxHighlightController>());
         expect(editorField.controller?.text, '# Existing rule\n');
 
@@ -264,14 +217,14 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(
-          utf8.decode(harness.server.files[remotePath]!),
+          harness.server.text(remotePath),
           '# Updated rule\nKeep replies concise.\n',
         );
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
         expect(find.byType(SftpScreen), findsNothing);
         expect(harness.poppedResult(), 'Saved "monkeymux.md"');
 
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -296,7 +249,7 @@ void main() {
         expect(harness.server.files.containsKey(resolvedUserFile), isFalse);
         expect(find.byType(SftpScreen), findsNothing);
         expect(harness.poppedResult(), isNull);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -312,27 +265,17 @@ void main() {
           initialPath: userPath,
         );
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-        final editorField = find.descendant(
-          of: find.byType(RemoteTextEditorScreen),
-          matching: find.byType(TextField),
-        );
-        await tester.enterText(
-          editorField,
-          'Always run tests before commit.\n',
-        );
-        await tester.pump();
-        await tester.tap(find.text('Save'));
-        await tester.pumpAndSettle();
+        await _enterAndSave(tester, 'Always run tests before commit.\n');
 
         expect(harness.server.directories.contains(resolvedUserDir), isTrue);
         expect(
-          utf8.decode(harness.server.files[resolvedUserFile]!),
+          harness.server.text(resolvedUserFile),
           'Always run tests before commit.\n',
         );
         expect(find.byType(SftpScreen), findsNothing);
         expect(harness.poppedResult(), 'Created "monkeymux.md"');
 
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -350,7 +293,7 @@ void main() {
       expect(find.byType(SftpScreen), findsNothing);
       expect(harness.poppedResult(), contains('is not a directory'));
 
-      await _tearDown(tester);
+      await closeSftpApp(tester);
     });
 
     testWidgets(
@@ -364,24 +307,14 @@ void main() {
         );
 
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-        final editorField = find.descendant(
-          of: find.byType(RemoteTextEditorScreen),
-          matching: find.byType(TextField),
-        );
-        await tester.enterText(editorField, '# Updated root rule\n');
-        await tester.pump();
-        await tester.tap(find.text('Save'));
-        await tester.pumpAndSettle();
+        await _enterAndSave(tester, '# Updated root rule\n');
 
-        expect(
-          utf8.decode(harness.server.files[remotePath]!),
-          '# Updated root rule\n',
-        );
+        expect(harness.server.text(remotePath), '# Updated root rule\n');
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
         expect(find.byType(SftpScreen), findsNothing);
         expect(harness.poppedResult(), 'Saved "monkeymux.md"');
 
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -395,24 +328,14 @@ void main() {
         );
 
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-        final editorField = find.descendant(
-          of: find.byType(RemoteTextEditorScreen),
-          matching: find.byType(TextField),
-        );
-        await tester.enterText(editorField, '# New root rule\n');
-        await tester.pump();
-        await tester.tap(find.text('Save'));
-        await tester.pumpAndSettle();
+        await _enterAndSave(tester, '# New root rule\n');
 
-        expect(
-          utf8.decode(harness.server.files[remotePath]!),
-          '# New root rule\n',
-        );
+        expect(harness.server.text(remotePath), '# New root rule\n');
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
         expect(find.byType(SftpScreen), findsNothing);
         expect(harness.poppedResult(), 'Created "monkeymux.md"');
 
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
   });

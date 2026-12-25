@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:cross_file/cross_file.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,7 +9,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_logic.dart';
 
-class _MockXFile extends Mock implements XFile {}
+import '../../helpers/mocks.dart';
 
 /// Registers tests from sftp_browser_logic_test.dart.
 void registerPresentationScreensSftpBrowserLogicTests() {
@@ -428,7 +427,7 @@ void registerPresentationScreensSftpBrowserLogicTests() {
         7,
       );
 
-      final broken = _MockXFile();
+      final broken = MockXFile();
       when(broken.length).thenThrow(const FileSystemException('stat failed'));
       expect(
         await selectedUploadSizeBytes([

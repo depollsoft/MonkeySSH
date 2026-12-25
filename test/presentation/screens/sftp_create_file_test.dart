@@ -2,36 +2,25 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:drift/native.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
-import 'package:monkeyssh/app/theme.dart';
-import 'package:monkeyssh/data/database/database.dart';
-import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 import 'package:monkeyssh/presentation/widgets/syntax_highlight_controller.dart';
 
 import '../../helpers/in_memory_sftp.dart';
-import '../../helpers/test_fixtures.dart';
+import '../../helpers/sftp_test_app.dart';
 import '../../helpers/tooltip_finder.dart';
 
 const _home = '/home/demo';
-
-String _text(InMemorySftpClient server, String path) =>
-    utf8.decode(server.files[path]!);
 
 Future<InMemorySftpClient> _pumpSftp(
   WidgetTester tester, {
   Map<String, String> files = const {},
   Set<String> directories = const {},
   bool showHidden = true,
-  ThemeData? theme,
 }) async {
   final server = InMemorySftpClient();
   for (final dir in directories) {
@@ -40,45 +29,14 @@ Future<InMemorySftpClient> _pumpSftp(
   for (final entry in files.entries) {
     server.writeFile(entry.key, utf8.encode(entry.value));
   }
-  final ssh = ClosableMockSshClient();
-  when(ssh.sftp).thenAnswer((_) async => server);
-  final session = SshSession(
-    connectionId: 7,
-    hostId: 1,
-    client: ssh,
-    config: const SshConnectionConfig(
-      hostname: 'demo.example.com',
-      port: 22,
-      username: 'demo',
-    ),
-  );
-  addTearDown(session.close);
-  final db = AppDatabase.forTesting(NativeDatabase.memory());
-  addTearDown(db.close);
+  final host = connectSftpHost(server);
   if (!showHidden) {
-    await SettingsSftpBrowserViewStore(SettingsService(db))
+    await SettingsSftpBrowserViewStore(SettingsService(host.database))
         .save(1, const SftpBrowserViewSettings(showHidden: false));
   }
 
   await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        databaseProvider.overrideWithValue(db),
-        activeSessionsProvider.overrideWith(
-          () => TestActiveSessionsNotifier(sessions: [session]),
-        ),
-        monetizationServiceProvider.overrideWithValue(
-          createMockMonetizationService(),
-        ),
-        monetizationStateProvider.overrideWith(
-          (ref) => Stream.value(freeMonetizationState),
-        ),
-      ],
-      child: MaterialApp(
-        theme: theme ?? FluttyTheme.dark,
-        home: const SftpScreen(hostId: 1, connectionId: 7),
-      ),
-    ),
+    host.app(const SftpScreen(hostId: 1, connectionId: 7)),
   );
   await tester.pumpAndSettle();
   return server;
@@ -94,11 +52,6 @@ Future<void> _openNewFileSheet(WidgetTester tester) async {
 }
 
 final _newFileField = find.byKey(const ValueKey('sftpNewFileNameField'));
-
-Future<void> _tearDown(WidgetTester tester) async {
-  await tester.pumpWidget(const SizedBox.shrink());
-  await tester.pump(const Duration(seconds: 1));
-}
 
 void main() {
   group('SFTP new text file flow', () {
@@ -124,12 +77,7 @@ void main() {
         // Not written until the user explicitly saves.
         expect(server.files.containsKey('$_home/deploy.sh'), isFalse);
 
-        final editorField = tester.widget<TextField>(
-          find.descendant(
-            of: find.byType(RemoteTextEditorScreen),
-            matching: find.byType(TextField),
-          ),
-        );
+        final editorField = tester.widget<TextField>(remoteEditorField);
         expect(editorField.controller, isA<SyntaxHighlightController>());
 
         await tester.enterText(
@@ -143,12 +91,12 @@ void main() {
 
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
         expect(
-          _text(server, '$_home/deploy.sh'),
+          server.text('$_home/deploy.sh'),
           '#!/usr/bin/env bash\necho "deployed"\n',
         );
         expect(find.text('Created "deploy.sh"'), findsOneWidget);
         expect(find.text('deploy.sh'), findsOneWidget);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -173,13 +121,7 @@ void main() {
       expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
       expect(findTooltip('Preview'), findsOneWidget);
 
-      await tester.enterText(
-        find.descendant(
-          of: find.byType(RemoteTextEditorScreen),
-          matching: find.byType(TextField),
-        ),
-        '# Release notes\n',
-      );
+      await tester.enterText(remoteEditorField, '# Release notes\n');
       await tester.pump();
 
       await tester.tap(findTooltip('Preview'));
@@ -188,8 +130,8 @@ void main() {
 
       await tester.tap(find.widgetWithText(TextButton, 'Save'));
       await tester.pumpAndSettle();
-      expect(_text(server, '$_home/notes.md'), '# Release notes\n');
-      await _tearDown(tester);
+      expect(server.text('$_home/notes.md'), '# Release notes\n');
+      await closeSftpApp(tester);
     });
 
     testWidgets('can save an empty new file like .gitkeep', (tester) async {
@@ -209,7 +151,7 @@ void main() {
 
       expect(server.files['$_home/.gitkeep'], isEmpty);
       expect(find.text('Created ".gitkeep"'), findsOneWidget);
-      await _tearDown(tester);
+      await closeSftpApp(tester);
     });
 
     testWidgets(
@@ -231,7 +173,7 @@ void main() {
 
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
         expect(server.files.containsKey('$_home/unused.txt'), isFalse);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -288,14 +230,9 @@ void main() {
 
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
         expect(findTooltip('Edit $_home/readme.txt'), findsOneWidget);
-        final field = tester.widget<TextField>(
-          find.descendant(
-            of: find.byType(RemoteTextEditorScreen),
-            matching: find.byType(TextField),
-          ),
-        );
+        final field = tester.widget<TextField>(remoteEditorField);
         expect(field.controller!.text, 'already here\n');
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -324,7 +261,7 @@ void main() {
         );
         // Typed name is preserved so the user can adjust it.
         expect(find.text('race.txt'), findsOneWidget);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -342,13 +279,7 @@ void main() {
         await tester.tap(find.text('Create & edit'));
         await tester.pumpAndSettle();
 
-        await tester.enterText(
-          find.descendant(
-            of: find.byType(RemoteTextEditorScreen),
-            matching: find.byType(TextField),
-          ),
-          'port: 8080\n',
-        );
+        await tester.enterText(remoteEditorField, 'port: 8080\n');
         await tester.pump();
 
         // Another agent creates config.yaml before the user taps Save.
@@ -361,13 +292,13 @@ void main() {
         await tester.tap(find.text('Save as a copy'));
         await tester.pumpAndSettle();
 
-        expect(_text(server, '$_home/config.yaml'), 'port: 3000\n');
-        expect(_text(server, '$_home/config (copy).yaml'), 'port: 8080\n');
+        expect(server.text('$_home/config.yaml'), 'port: 3000\n');
+        expect(server.text('$_home/config (copy).yaml'), 'port: 8080\n');
         expect(
           find.text('Saved your edits as "config (copy).yaml"'),
           findsOneWidget,
         );
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -391,20 +322,14 @@ void main() {
         await tester.tap(find.text('Create & edit'));
         await tester.pumpAndSettle();
 
-        await tester.enterText(
-          find.descendant(
-            of: find.byType(RemoteTextEditorScreen),
-            matching: find.byType(TextField),
-          ),
-          'API_ENV=staging\n',
-        );
+        await tester.enterText(remoteEditorField, 'API_ENV=staging\n');
         await tester.pump();
         await tester.tap(find.widgetWithText(TextButton, 'Save'));
         await tester.pumpAndSettle();
 
-        expect(_text(server, '$_home/.env'), 'API_ENV=staging\n');
+        expect(server.text('$_home/.env'), 'API_ENV=staging\n');
         expect(find.text('.env'), findsOneWidget);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -425,20 +350,14 @@ void main() {
       await tester.tap(find.text('Create & edit'));
       await tester.pumpAndSettle();
 
-      await tester.enterText(
-        find.descendant(
-          of: find.byType(RemoteTextEditorScreen),
-          matching: find.byType(TextField),
-        ),
-        '# Hello\n',
-      );
+      await tester.enterText(remoteEditorField, '# Hello\n');
       await tester.pump();
       await tester.tap(find.widgetWithText(TextButton, 'Save'));
       await tester.pumpAndSettle();
 
-      expect(_text(server, '$_home/README.md'), '# Hello\n');
+      expect(server.text('$_home/README.md'), '# Hello\n');
       expect(find.text('README.md'), findsOneWidget);
-      await _tearDown(tester);
+      await closeSftpApp(tester);
     });
 
     testWidgets(
@@ -448,38 +367,8 @@ void main() {
         final server = _GatedInMemorySftpClient(
           statGates: {'$_home/slow.txt': statGate},
         )..writeFile('$_home/existing.txt', utf8.encode('hello\n'));
-        final ssh = ClosableMockSshClient();
-        when(ssh.sftp).thenAnswer((_) async => server);
-        final session = SshSession(
-          connectionId: 7,
-          hostId: 1,
-          client: ssh,
-          config: const SshConnectionConfig(
-            hostname: 'demo.example.com',
-            port: 22,
-            username: 'demo',
-          ),
-        );
-        addTearDown(session.close);
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-
         await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              activeSessionsProvider.overrideWith(
-                () => TestActiveSessionsNotifier(sessions: [session]),
-              ),
-              monetizationServiceProvider.overrideWithValue(
-                createMockMonetizationService(),
-              ),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(freeMonetizationState),
-              ),
-            ],
-            child: const MaterialApp(home: Scaffold(body: Text('home route'))),
-          ),
+          connectSftpHost(server).app(const Scaffold(body: Text('home route'))),
         );
         unawaited(
           tester
@@ -511,7 +400,7 @@ void main() {
         expect(find.byType(SftpScreen), findsOneWidget);
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
         expect(find.text('home route'), findsNothing);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -524,41 +413,10 @@ void main() {
               ..directories.add('$_home/sub')
               ..writeFile('$_home/readme.txt', utf8.encode('from home\n'))
               ..writeFile('$_home/sub/readme.txt', utf8.encode('from sub\n'));
-        final ssh = ClosableMockSshClient();
-        when(ssh.sftp).thenAnswer((_) async => server);
-        final session = SshSession(
-          connectionId: 7,
-          hostId: 1,
-          client: ssh,
-          config: const SshConnectionConfig(
-            hostname: 'demo.example.com',
-            port: 22,
-            username: 'demo',
-          ),
-        );
-        addTearDown(session.close);
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final app = connectSftpHost(server).app;
 
         await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              activeSessionsProvider.overrideWith(
-                () => TestActiveSessionsNotifier(sessions: [session]),
-              ),
-              monetizationServiceProvider.overrideWithValue(
-                createMockMonetizationService(),
-              ),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(freeMonetizationState),
-              ),
-            ],
-            child: MaterialApp(
-              theme: FluttyTheme.dark,
-              home: const SftpScreen(hostId: 1, connectionId: 7),
-            ),
-          ),
+          app(const SftpScreen(hostId: 1, connectionId: 7)),
         );
         await tester.pumpAndSettle();
 
@@ -566,26 +424,11 @@ void main() {
         // Trigger a navigation to /home/demo/sub via widget update while the
         // sheet is open, then let it finish loading so _currentPath moves.
         await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              activeSessionsProvider.overrideWith(
-                () => TestActiveSessionsNotifier(sessions: [session]),
-              ),
-              monetizationServiceProvider.overrideWithValue(
-                createMockMonetizationService(),
-              ),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(freeMonetizationState),
-              ),
-            ],
-            child: MaterialApp(
-              theme: FluttyTheme.dark,
-              home: const SftpScreen(
-                hostId: 1,
-                connectionId: 7,
-                initialPath: '$_home/sub',
-              ),
+          app(
+            const SftpScreen(
+              hostId: 1,
+              connectionId: 7,
+              initialPath: '$_home/sub',
             ),
           ),
         );
@@ -600,14 +443,9 @@ void main() {
 
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
         expect(findTooltip('Edit $_home/readme.txt'), findsOneWidget);
-        final field = tester.widget<TextField>(
-          find.descendant(
-            of: find.byType(RemoteTextEditorScreen),
-            matching: find.byType(TextField),
-          ),
-        );
+        final field = tester.widget<TextField>(remoteEditorField);
         expect(field.controller!.text, 'from home\n');
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
 
@@ -618,41 +456,10 @@ void main() {
         final server = _GatedInMemorySftpClient(
           listdirGates: {'$_home/sub': listdirGate},
         )..directories.add('$_home/sub');
-        final ssh = ClosableMockSshClient();
-        when(ssh.sftp).thenAnswer((_) async => server);
-        final session = SshSession(
-          connectionId: 7,
-          hostId: 1,
-          client: ssh,
-          config: const SshConnectionConfig(
-            hostname: 'demo.example.com',
-            port: 22,
-            username: 'demo',
-          ),
-        );
-        addTearDown(session.close);
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final app = connectSftpHost(server).app;
 
         await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              activeSessionsProvider.overrideWith(
-                () => TestActiveSessionsNotifier(sessions: [session]),
-              ),
-              monetizationServiceProvider.overrideWithValue(
-                createMockMonetizationService(),
-              ),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(freeMonetizationState),
-              ),
-            ],
-            child: MaterialApp(
-              theme: FluttyTheme.dark,
-              home: const SftpScreen(hostId: 1, connectionId: 7),
-            ),
-          ),
+          app(const SftpScreen(hostId: 1, connectionId: 7)),
         );
         await tester.pumpAndSettle();
 
@@ -661,26 +468,11 @@ void main() {
         expect(find.text('add to folder'), findsOneWidget);
 
         await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              activeSessionsProvider.overrideWith(
-                () => TestActiveSessionsNotifier(sessions: [session]),
-              ),
-              monetizationServiceProvider.overrideWithValue(
-                createMockMonetizationService(),
-              ),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(freeMonetizationState),
-              ),
-            ],
-            child: MaterialApp(
-              theme: FluttyTheme.dark,
-              home: const SftpScreen(
-                hostId: 1,
-                connectionId: 7,
-                initialPath: '$_home/sub',
-              ),
+          app(
+            const SftpScreen(
+              hostId: 1,
+              connectionId: 7,
+              initialPath: '$_home/sub',
             ),
           ),
         );
@@ -697,7 +489,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Create Folder'), findsNothing);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       },
     );
   });

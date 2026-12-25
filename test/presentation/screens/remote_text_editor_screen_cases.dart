@@ -34,6 +34,20 @@ Widget _buildRemoteEditorWithKeyboardInset({
   ),
 );
 
+Widget _editor(
+  TextEditingController controller, {
+  ScrollController? horizontalScrollController,
+  TargetPlatform? platform,
+}) => MaterialApp(
+  theme: platform == null ? null : ThemeData(platform: platform),
+  home: buildRemoteTextEditorScreenForTesting(
+    onSave: (_) async {},
+    fileName: 'notes.txt',
+    controller: controller,
+    horizontalScrollController: horizontalScrollController,
+  ),
+);
+
 class _WideTokenController extends TextEditingController {
   _WideTokenController({required super.text});
 
@@ -254,18 +268,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
     );
 
     group('RemoteTextEditorScreen caret-X cache', () {
-      Widget buildEditor({
-        required TextEditingController controller,
-        ScrollController? horizontalScrollController,
-      }) => MaterialApp(
-        home: buildRemoteTextEditorScreenForTesting(
-          onSave: (_) async {},
-          fileName: 'test.txt',
-          controller: controller,
-          horizontalScrollController: horizontalScrollController,
-        ),
-      );
-
       testWidgets('disposes measurement painters on replacement and teardown', (
         tester,
       ) async {
@@ -285,13 +287,13 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         addTearDown(first.dispose);
         addTearDown(second.dispose);
 
-        await tester.pumpWidget(buildEditor(controller: first));
+        await tester.pumpWidget(_editor(first));
         await tester.pumpAndSettle();
         // Text changes replace the cached content painter.
         first.text = 'a longer line with a different measured width';
         await tester.pumpAndSettle();
         // A controller change clears the cache before measuring again.
-        await tester.pumpWidget(buildEditor(controller: second));
+        await tester.pumpWidget(_editor(second));
         await tester.pumpAndSettle();
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pumpAndSettle();
@@ -307,7 +309,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           ..selection = const TextSelection.collapsed(offset: 2);
         addTearDown(controller.dispose);
 
-        await tester.pumpWidget(buildEditor(controller: controller));
+        await tester.pumpWidget(_editor(controller));
         await tester.pump();
 
         final state = tester.state(
@@ -333,10 +335,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           addTearDown(scrollController.dispose);
 
           await tester.pumpWidget(
-            buildEditor(
-              controller: controller,
-              horizontalScrollController: scrollController,
-            ),
+            _editor(controller, horizontalScrollController: scrollController),
           );
           await tester.pump();
 
@@ -458,15 +457,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           final controller = TextEditingController(text: 'alpha\nbeta');
           addTearDown(controller.dispose);
 
-          await tester.pumpWidget(
-            MaterialApp(
-              home: buildRemoteTextEditorScreenForTesting(
-                onSave: (_) async {},
-                fileName: 'notes.txt',
-                controller: controller,
-              ),
-            ),
-          );
+          await tester.pumpWidget(_editor(controller));
           await tester.pumpAndSettle();
 
           expect(
@@ -493,13 +484,9 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
 
           await tester.binding.setSurfaceSize(const Size(420, 720));
           await tester.pumpWidget(
-            MaterialApp(
-              home: buildRemoteTextEditorScreenForTesting(
-                onSave: (_) async {},
-                fileName: 'notes.txt',
-                controller: controller,
-                horizontalScrollController: horizontalScrollController,
-              ),
+            _editor(
+              controller,
+              horizontalScrollController: horizontalScrollController,
             ),
           );
           await tester.pumpAndSettle();
@@ -636,15 +623,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         });
 
         await tester.binding.setSurfaceSize(const Size(420, 720));
-        await tester.pumpWidget(
-          MaterialApp(
-            home: buildRemoteTextEditorScreenForTesting(
-              onSave: (_) async {},
-              fileName: 'notes.txt',
-              controller: controller,
-            ),
-          ),
-        );
+        await tester.pumpWidget(_editor(controller));
         await tester.pumpAndSettle();
 
         final renderEditableFinder = find.byElementPredicate(
@@ -672,14 +651,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         addTearDown(controller.dispose);
 
         await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.macOS),
-            home: buildRemoteTextEditorScreenForTesting(
-              onSave: (_) async {},
-              fileName: 'notes.txt',
-              controller: controller,
-            ),
-          ),
+          _editor(controller, platform: TargetPlatform.macOS),
         );
         await tester.pumpAndSettle();
 
@@ -704,14 +676,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         addTearDown(controller.dispose);
 
         await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.iOS),
-            home: buildRemoteTextEditorScreenForTesting(
-              onSave: (_) async {},
-              fileName: 'notes.txt',
-              controller: controller,
-            ),
-          ),
+          _editor(controller, platform: TargetPlatform.iOS),
         );
         await tester.pumpAndSettle();
 
@@ -726,14 +691,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           addTearDown(controller.dispose);
 
           await tester.pumpWidget(
-            MaterialApp(
-              theme: ThemeData(platform: TargetPlatform.iOS),
-              home: buildRemoteTextEditorScreenForTesting(
-                onSave: (_) async {},
-                fileName: 'notes.txt',
-                controller: controller,
-              ),
-            ),
+            _editor(controller, platform: TargetPlatform.iOS),
           );
           await tester.pumpAndSettle();
 

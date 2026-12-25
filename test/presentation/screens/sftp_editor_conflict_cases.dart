@@ -1,26 +1,17 @@
 import 'dart:convert';
 
-import 'package:drift/native.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
-import 'package:monkeyssh/data/database/database.dart';
-import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 
 import '../../helpers/in_memory_sftp.dart';
-import '../../helpers/test_fixtures.dart';
+import '../../helpers/sftp_test_app.dart';
 import '../../helpers/tooltip_finder.dart';
 
 const _notes = '/home/demo/notes.txt';
-
-String _text(InMemorySftpClient server, String path) =>
-    utf8.decode(server.files[path]!);
 
 /// Opens [filePath] in the editor by tapping it, or through a path link
 /// with [openFromLink], and types the phone's edit.
@@ -34,46 +25,18 @@ Future<InMemorySftpClient> _openNotesInEditor(
 }) async {
   final server = InMemorySftpClient()
     ..writeFile(filePath, utf8.encode(initialText));
-  final ssh = ClosableMockSshClient();
-  when(ssh.sftp).thenAnswer((_) async => server);
-  final session = SshSession(
-    connectionId: 7,
-    hostId: 1,
-    client: ssh,
-    config: const SshConnectionConfig(
-      hostname: 'demo.example.com',
-      port: 22,
-      username: 'demo',
-    ),
-  );
-  addTearDown(session.close);
-  final db = AppDatabase.forTesting(NativeDatabase.memory());
-  addTearDown(db.close);
+  final host = connectSftpHost(server);
   if (hideHiddenFiles) {
-    await SettingsSftpBrowserViewStore(SettingsService(db))
+    await SettingsSftpBrowserViewStore(SettingsService(host.database))
         .save(1, const SftpBrowserViewSettings(showHidden: false));
   }
 
   await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        databaseProvider.overrideWithValue(db),
-        activeSessionsProvider.overrideWith(
-          () => TestActiveSessionsNotifier(sessions: [session]),
-        ),
-        monetizationServiceProvider.overrideWithValue(
-          createMockMonetizationService(),
-        ),
-        monetizationStateProvider.overrideWith(
-          (ref) => Stream.value(freeMonetizationState),
-        ),
-      ],
-      child: MaterialApp(
-        home: SftpScreen(
-          hostId: 1,
-          connectionId: 7,
-          initialPath: openFromLink ? filePath : null,
-        ),
+    host.app(
+      SftpScreen(
+        hostId: 1,
+        connectionId: 7,
+        initialPath: openFromLink ? filePath : null,
       ),
     ),
   );
@@ -92,13 +55,7 @@ Future<InMemorySftpClient> _openNotesInEditor(
     await tester.pumpAndSettle();
   }
   expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-  await tester.enterText(
-    find.descendant(
-      of: find.byType(RemoteTextEditorScreen),
-      matching: find.byType(TextField),
-    ),
-    'line one\nfrom the phone\n',
-  );
+  await tester.enterText(remoteEditorField, 'line one\nfrom the phone\n');
   await tester.pump();
   return server;
 }
@@ -106,11 +63,6 @@ Future<InMemorySftpClient> _openNotesInEditor(
 Future<void> _tapSave(WidgetTester tester) async {
   await tester.tap(find.widgetWithText(TextButton, 'Save'));
   await tester.pumpAndSettle();
-}
-
-Future<void> _tearDown(WidgetTester tester) async {
-  await tester.pumpWidget(const SizedBox.shrink());
-  await tester.pump(const Duration(seconds: 1));
 }
 
 /// Registers tests from sftp_editor_conflict_test.dart.
@@ -126,8 +78,8 @@ void registerPresentationScreensSftpEditorConflictTests() {
         await _tapSave(tester);
 
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
-        expect(_text(server, _notes), 'line one\nfrom the phone\n${page * 79}');
-        await _tearDown(tester);
+        expect(server.text(_notes), 'line one\nfrom the phone\n${page * 79}');
+        await closeSftpApp(tester);
       });
 
       testWidgets('a stale listing cannot open a truncated file for editing', (
@@ -149,7 +101,7 @@ void registerPresentationScreensSftpEditorConflictTests() {
           findsOneWidget,
         );
         expect(server.writes, isEmpty);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       });
 
       testWidgets('an unchanged file saves with no extra prompt', (
@@ -180,19 +132,19 @@ void registerPresentationScreensSftpEditorConflictTests() {
           await _tapSave(tester);
 
           expect(find.text('File changed on the host'), findsOneWidget);
-          expect(_text(server, _notes), 'line one\nfrom the agent\n');
+          expect(server.text(_notes), 'line one\nfrom the agent\n');
 
           await tester.tap(find.text('Cancel'));
           await tester.pumpAndSettle();
           expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-          expect(_text(server, _notes), 'line one\nfrom the agent\n');
+          expect(server.text(_notes), 'line one\nfrom the agent\n');
 
           await _tapSave(tester);
           await tester.tap(find.text('Overwrite host file'));
           await tester.pumpAndSettle();
-          expect(_text(server, _notes), 'line one\nfrom the phone\n');
+          expect(server.text(_notes), 'line one\nfrom the phone\n');
           expect(find.byType(RemoteTextEditorScreen), findsNothing);
-          await _tearDown(tester);
+          await closeSftpApp(tester);
         },
       );
 
@@ -210,8 +162,8 @@ void registerPresentationScreensSftpEditorConflictTests() {
         await _tapSave(tester);
 
         expect(find.text('File changed on the host'), findsNothing);
-        expect(_text(server, _notes), 'line one\nfrom the phone\n');
-        await _tearDown(tester);
+        expect(server.text(_notes), 'line one\nfrom the phone\n');
+        await closeSftpApp(tester);
       });
 
       testWidgets('save as a copy writes beside the original only', (
@@ -224,9 +176,9 @@ void registerPresentationScreensSftpEditorConflictTests() {
         await tester.tap(find.text('Save as a copy'));
         await tester.pumpAndSettle();
 
-        expect(_text(server, _notes), 'line one\nfrom the agent\n');
+        expect(server.text(_notes), 'line one\nfrom the agent\n');
         expect(
-          _text(server, '/home/demo/notes (copy).txt'),
+          server.text('/home/demo/notes (copy).txt'),
           'line one\nfrom the phone\n',
         );
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
@@ -235,7 +187,7 @@ void registerPresentationScreensSftpEditorConflictTests() {
           findsOneWidget,
         );
         expect(find.text('notes (copy).txt'), findsOneWidget);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       });
 
       testWidgets('a saved copy stays in view when the filter leaves it out', (
@@ -252,12 +204,12 @@ void registerPresentationScreensSftpEditorConflictTests() {
         await tester.pumpAndSettle();
 
         expect(
-          _text(server, '/home/demo/notes (copy).txt'),
+          server.text('/home/demo/notes (copy).txt'),
           'line one\nfrom the phone\n',
         );
         expect(find.text('notes (copy).txt'), findsOneWidget);
         expect(find.text('notes.txt'), findsOneWidget);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       });
 
       testWidgets('a copy saved from a path link stays in view when hidden', (
@@ -277,11 +229,11 @@ void registerPresentationScreensSftpEditorConflictTests() {
         await tester.pumpAndSettle();
 
         expect(
-          _text(server, '/home/demo/.notes (copy).txt'),
+          server.text('/home/demo/.notes (copy).txt'),
           'line one\nfrom the phone\n',
         );
         expect(find.text('.notes (copy).txt'), findsOneWidget);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       });
 
       testWidgets('reload loads the host version and becomes the baseline', (
@@ -300,12 +252,7 @@ void registerPresentationScreensSftpEditorConflictTests() {
         await tester.tap(find.text('Discard and reload'));
         await tester.pumpAndSettle();
 
-        final field = tester.widget<TextField>(
-          find.descendant(
-            of: find.byType(RemoteTextEditorScreen),
-            matching: find.byType(TextField),
-          ),
-        );
+        final field = tester.widget<TextField>(remoteEditorField);
         expect(field.controller!.text, 'line one\nfrom the agent\n');
 
         // A save after reloading is checked against the reloaded version.
@@ -317,10 +264,10 @@ void registerPresentationScreensSftpEditorConflictTests() {
         await _tapSave(tester);
         expect(find.text('File changed on the host'), findsNothing);
         expect(
-          _text(server, _notes),
+          server.text(_notes),
           'line one\nfrom the agent\nand the phone\n',
         );
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       });
     });
   });

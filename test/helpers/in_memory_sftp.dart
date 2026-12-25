@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -25,6 +26,9 @@ class InMemorySftpClient extends Fake implements SftpClient {
 
   /// File contents by absolute path.
   final files = <String, Uint8List>{};
+
+  /// The file at [path] as UTF-8 text.
+  String text(String path) => utf8.decode(files[path]!);
 
   /// Permission bits by file path.
   final modes = <String, int>{};

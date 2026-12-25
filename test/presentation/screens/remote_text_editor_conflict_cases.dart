@@ -10,6 +10,7 @@ import 'package:monkeyssh/presentation/screens/remote_text_editor_conflict.dart'
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 
 import '../../helpers/tooltip_finder.dart';
+import '../../helpers/view_size.dart';
 
 /// Records what the editor asked the host to do.
 class _FakeHost {
@@ -616,10 +617,7 @@ void registerPresentationScreensRemoteTextEditorConflictTests() {
         ThemeData theme, {
         Size size = const Size(390, 844),
       }) async {
-        tester.view
-          ..physicalSize = size
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, size);
         await tester.pumpWidget(
           MaterialApp(
             theme: theme,
