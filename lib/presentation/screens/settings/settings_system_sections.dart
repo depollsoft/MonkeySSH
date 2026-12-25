@@ -114,81 +114,25 @@ class TransferSettingsBody extends ConsumerWidget {
     );
   }
 
-  Future<void> _exportMigration(BuildContext context, WidgetRef ref) async {
-    final hasAccess = await requireMonetizationFeatureAccess(
-      context: context,
-      ref: ref,
-      feature: MonetizationFeature.migrationImportExport,
-      blockedAction: 'Export encrypted app data',
-      blockedOutcome:
-          'Unlock Pro to package hosts, keys, snippets, and settings for '
-          'another device.',
-    );
-    if (!hasAccess || !context.mounted) {
-      return;
-    }
-    final container = ProviderScope.containerOf(context, listen: false);
-    final isAuthorized = await authorizeSensitiveTransferExport(
-      context: context,
-      authService: ref.read(authServiceProvider),
-      readAuthState: () => context.mounted
-          ? container.read(authStateProvider)
-          : AuthState.locked,
-      reason: 'Authenticate to export app data',
-    );
-    if (!context.mounted) {
-      return;
-    }
-    if (!isAuthorized) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Authentication required for export')),
-      );
-      return;
-    }
-
-    final transferPassphrase = await showTransferPassphraseDialog(
-      context: context,
-      title: 'Export passphrase',
-    );
-    if (!context.mounted || transferPassphrase == null) {
-      return;
-    }
-
-    try {
-      final payload = await ref
-          .read(secureTransferServiceProvider)
-          .createFullMigrationPayload(transferPassphrase: transferPassphrase);
-      if (!context.mounted) {
-        return;
-      }
-      await saveTransferPayloadToFile(
-        context: context,
-        payload: payload,
+  Future<void> _exportMigration(BuildContext context, WidgetRef ref) =>
+      exportEncryptedTransfer(
+        context,
+        ref,
+        feature: MonetizationFeature.migrationImportExport,
+        blockedAction: 'Export encrypted app data',
+        blockedOutcome:
+            'Unlock Pro to package hosts, keys, snippets, and settings for '
+            'another device.',
+        requiresAuthorization: true,
+        authorizationReason: 'Authenticate to export app data',
+        authorizationRequiredMessage: 'Authentication required for export',
+        passphraseTitle: 'Export passphrase',
         defaultFileName: 'monkeyssh-migration',
-        sharePositionOrigin: shareOriginFromContext(context),
+        errorLibrary: 'settings',
+        errorContext: 'while exporting app data',
+        buildPayload: (service, transferPassphrase) => service
+            .createFullMigrationPayload(transferPassphrase: transferPassphrase),
       );
-    } on FormatException catch (error) {
-      if (!context.mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(error.message)));
-    } on Exception catch (error) {
-      FlutterError.reportError(
-        FlutterErrorDetails(
-          exception: error,
-          library: 'settings',
-          context: ErrorDescription('while exporting app data'),
-        ),
-      );
-      if (!context.mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Export failed. Try again.')),
-      );
-    }
-  }
 
   Future<void> _importMigration(BuildContext context, WidgetRef ref) async {
     final hasAccess = await requireMonetizationFeatureAccess(

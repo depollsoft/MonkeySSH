@@ -30,7 +30,6 @@ import '../../domain/services/acp_inline_transcript_store.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/app_review_demo_service.dart';
-import '../../domain/services/auth_service.dart';
 import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/home_screen_shortcut_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
@@ -71,7 +70,6 @@ import '../widgets/connections_waiting_section.dart';
 import '../widgets/continue_session_tile.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
-import '../widgets/file_picker_helpers.dart';
 import '../widgets/host_setup_checklist.dart';
 import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
@@ -1483,97 +1481,6 @@ Future<void> _showContextMenuAtCenter(
   await showMenu(renderBox.localToGlobal(renderBox.size.center(Offset.zero)));
 }
 
-/// Shared Pro-gated, auth-gated, passphrase-protected export flow used by the
-/// host and key rows; only the copy and payload builder differ.
-Future<void> _exportEncryptedFile(
-  BuildContext context,
-  WidgetRef ref, {
-  required String blockedAction,
-  required String blockedOutcome,
-  required bool requiresAuthorization,
-  required String authorizationReason,
-  required String authorizationRequiredMessage,
-  required String passphraseTitle,
-  required String defaultFileName,
-  required String errorContext,
-  required Future<String> Function(
-    SecureTransferService service,
-    String transferPassphrase,
-  )
-  buildPayload,
-}) async {
-  final hasAccess = await requireMonetizationFeatureAccess(
-    context: context,
-    ref: ref,
-    feature: MonetizationFeature.encryptedTransfers,
-    blockedAction: blockedAction,
-    blockedOutcome: blockedOutcome,
-  );
-  if (!hasAccess || !context.mounted) {
-    return;
-  }
-  if (requiresAuthorization) {
-    final isAuthorized = await authorizeSensitiveTransferExport(
-      context: context,
-      authService: ref.read(authServiceProvider),
-      readAuthState: () => ref.read(authStateProvider),
-      reason: authorizationReason,
-    );
-    if (!context.mounted) {
-      return;
-    }
-    if (!isAuthorized) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(authorizationRequiredMessage)));
-      return;
-    }
-  }
-
-  final transferPassphrase = await showTransferPassphraseDialog(
-    context: context,
-    title: passphraseTitle,
-  );
-  if (!context.mounted || transferPassphrase == null) {
-    return;
-  }
-
-  try {
-    final payload = await buildPayload(
-      ref.read(secureTransferServiceProvider),
-      transferPassphrase,
-    );
-    if (!context.mounted) {
-      return;
-    }
-    await saveTransferPayloadToFile(
-      context: context,
-      payload: payload,
-      defaultFileName: sanitizeTransferFileBaseName(defaultFileName),
-      sharePositionOrigin: shareOriginFromContext(context),
-    );
-  } on FormatException catch (error) {
-    if (!context.mounted) {
-      return;
-    }
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(error.message)));
-  } on Exception catch (error) {
-    FlutterError.reportError(
-      FlutterErrorDetails(
-        exception: error,
-        library: 'home',
-        context: ErrorDescription(errorContext),
-      ),
-    );
-    if (!context.mounted) {
-      return;
-    }
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Export failed. Try again.')));
-  }
-}
-
 /// Watches [provider] while its enclosing route is current.
 ///
 /// The terminal route is non-opaque so predictive back can reveal Home, which
@@ -2153,9 +2060,10 @@ class _HostRow extends ConsumerWidget {
   }
 
   Future<void> _exportHostFile(BuildContext context, WidgetRef ref) =>
-      _exportEncryptedFile(
+      exportEncryptedTransfer(
         context,
         ref,
+        feature: MonetizationFeature.encryptedTransfers,
         blockedAction: 'Export encrypted host file',
         blockedOutcome:
             'Unlock Pro to share this host securely with another device.',
@@ -2166,6 +2074,7 @@ class _HostRow extends ConsumerWidget {
         passphraseTitle: 'Host transfer passphrase',
         defaultFileName:
             'host-${host.label.toLowerCase().replaceAll(' ', '-')}',
+        errorLibrary: 'home',
         errorContext: 'while exporting host data',
         buildPayload: (service, transferPassphrase) =>
             service.createHostPayload(
@@ -2756,9 +2665,10 @@ class SavedKeyRow extends ConsumerWidget {
   }
 
   Future<void> _exportKeyFile(BuildContext context, WidgetRef ref) =>
-      _exportEncryptedFile(
+      exportEncryptedTransfer(
         context,
         ref,
+        feature: MonetizationFeature.encryptedTransfers,
         blockedAction: 'Export encrypted key file',
         blockedOutcome:
             'Unlock Pro to move this SSH key securely to another device.',
@@ -2768,6 +2678,7 @@ class SavedKeyRow extends ConsumerWidget {
         passphraseTitle: 'Key transfer passphrase',
         defaultFileName:
             'key-${sshKey.name.toLowerCase().replaceAll(' ', '-')}',
+        errorLibrary: 'home',
         errorContext: 'while exporting key data',
         buildPayload: (service, transferPassphrase) => service.createKeyPayload(
           key: sshKey,
