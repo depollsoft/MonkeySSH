@@ -29,13 +29,8 @@ usage() {
 }
 
 detect_cpus() {
-  if command -v sysctl >/dev/null 2>&1; then
-    sysctl -n hw.ncpu 2>/dev/null || echo 4
-  elif command -v nproc >/dev/null 2>&1; then
-    nproc 2>/dev/null || echo 4
-  else
-    echo 4
-  fi
+  # Linux has sysctl too, but not hw.ncpu.
+  nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4
 }
 
 resolve_java17_home() {
