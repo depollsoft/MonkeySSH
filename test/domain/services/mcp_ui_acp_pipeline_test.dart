@@ -2,11 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
@@ -20,6 +19,8 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+
+import '../../helpers/test_fixtures.dart';
 
 final class _FakeMcpUiTransport implements AcpTransport {
   final _incoming = StreamController<List<int>>(sync: true);
@@ -487,8 +488,7 @@ void main() {
 
   group('AcpSessionManager MCP UI integration', () {
     test('wires tool events, resource reads, tool calls, and bounded model contexts', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final recentSessions = AcpRecentSessionsService(SettingsService(db));
       final transport = _FakeMcpUiTransport();
       final connector = _FakeBridgeConnector(transport);
@@ -609,20 +609,25 @@ void main() {
         '_meta': {'appOnlyToken': 'secret-view-data'},
       };
 
-      // Branch 1: incoming ACP completion has no attachments (incoming.isEmpty).
-      final builderEmptyIncoming = AcpTimelineBuilder()
+      // An app's result arrives between the start and the completion of its call.
+      AcpTimelineBuilder merged(
+        String branch, {
+        Map<String, Object?> startMeta = const {},
+        Map<String, Object?> completionMeta = const {},
+      }) => AcpTimelineBuilder()
         ..apply(
-          const AcpToolCallUpdate(
-            toolCallId: 'tc-branch-1',
+          AcpToolCallUpdate(
+            toolCallId: 'tc-branch-$branch',
             isInitial: true,
             title: 'Weather',
             name: 'weather_card',
             status: AcpToolStatus.inProgress,
+            meta: startMeta,
           ),
         )
         ..applyMcpUiToolEvent(
           McpUiToolEvent(
-            eventId: 'evt-b1',
+            eventId: 'evt-b$branch',
             serverId: 'srv-1',
             serverName: 'Weather',
             toolName: 'weather_card',
@@ -632,100 +637,42 @@ void main() {
           ),
         )
         ..apply(
-          const AcpToolCallUpdate(
-            toolCallId: 'tc-branch-1',
+          AcpToolCallUpdate(
+            toolCallId: 'tc-branch-$branch',
             status: AcpToolStatus.completed,
-            content: [
+            meta: completionMeta,
+            content: const [
               AcpToolContentBlock(
                 content: AcpTextContent('ACP text-only summary'),
               ),
             ],
           ),
         );
-      final entry1 =
-          builderEmptyIncoming.snapshot().entries.single as AcpToolCallEntry;
-      expect(entry1.mcpUiAttachments.single.toolResult, proxyResult);
 
+      // Branch 1: incoming ACP completion has no attachments (incoming.isEmpty).
+      final entry1 = merged('1').snapshot().entries.single as AcpToolCallEntry;
+      expect(entry1.mcpUiAttachments.single.toolResult, proxyResult);
       // Branch 2: incoming ACP completion carries a matching resourceUri.
-      final builderMatched = AcpTimelineBuilder()
-        ..apply(
-          const AcpToolCallUpdate(
-            toolCallId: 'tc-branch-2',
-            isInitial: true,
-            title: 'Weather',
-            name: 'weather_card',
-            status: AcpToolStatus.inProgress,
-            meta: {
-              'ui': {'resourceUri': 'ui://weather/card'},
-            },
-          ),
-        )
-        ..applyMcpUiToolEvent(
-          McpUiToolEvent(
-            eventId: 'evt-b2',
-            serverId: 'srv-1',
-            serverName: 'Weather',
-            toolName: 'weather_card',
-            phase: McpUiToolEventPhase.result,
-            resourceUri: 'ui://weather/card',
-            result: proxyResult,
-          ),
-        )
-        ..apply(
-          const AcpToolCallUpdate(
-            toolCallId: 'tc-branch-2',
-            status: AcpToolStatus.completed,
-            meta: {
-              'ui': {'resourceUri': 'ui://weather/card'},
-            },
-            content: [
-              AcpToolContentBlock(
-                content: AcpTextContent('ACP text-only summary'),
-              ),
-            ],
-          ),
-        );
+      const weatherCard = {
+        'ui': {'resourceUri': 'ui://weather/card'},
+      };
+      final builderMatched = merged(
+        '2',
+        startMeta: weatherCard,
+        completionMeta: weatherCard,
+      );
       final entry2 =
           builderMatched.snapshot().entries.single as AcpToolCallEntry;
       expect(entry2.mcpUiAttachments.single.toolResult, proxyResult);
 
       // Branch 3: incoming ACP completion carries a different resourceUri
       // while existing server-backed attachment is preserved.
-      final builderUnmatched = AcpTimelineBuilder()
-        ..apply(
-          const AcpToolCallUpdate(
-            toolCallId: 'tc-branch-3',
-            isInitial: true,
-            title: 'Weather',
-            name: 'weather_card',
-            status: AcpToolStatus.inProgress,
-          ),
-        )
-        ..applyMcpUiToolEvent(
-          McpUiToolEvent(
-            eventId: 'evt-b3',
-            serverId: 'srv-1',
-            serverName: 'Weather',
-            toolName: 'weather_card',
-            phase: McpUiToolEventPhase.result,
-            resourceUri: 'ui://weather/card',
-            result: proxyResult,
-          ),
-        )
-        ..apply(
-          const AcpToolCallUpdate(
-            toolCallId: 'tc-branch-3',
-            status: AcpToolStatus.completed,
-            meta: {
-              'ui': {'resourceUri': 'ui://weather/other'},
-            },
-            content: [
-              AcpToolContentBlock(
-                content: AcpTextContent('ACP text-only summary'),
-              ),
-            ],
-          ),
-        );
+      final builderUnmatched = merged(
+        '3',
+        completionMeta: const {
+          'ui': {'resourceUri': 'ui://weather/other'},
+        },
+      );
       final entry3 =
           builderUnmatched.snapshot().entries.single as AcpToolCallEntry;
       final serverBacked = entry3.mcpUiAttachments.firstWhere(
@@ -760,8 +707,7 @@ void main() {
     });
 
     test('routes MCP UI events to originating forked session across overlapping prompts and delayed results', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settings = SettingsService(db);
       final recentSessions = AcpRecentSessionsService(settings);
       final transport = _FakeMcpUiTransport()..holdPrompts = true;
@@ -826,18 +772,14 @@ void main() {
         });
       await Future<void>.delayed(Duration.zero);
 
-      final parentEntries = manager.state
-          .byKeyValue(parentKey.value)!
+      List<AcpToolCallEntry> toolCalls(AcpSessionKey key) => manager.state
+          .byKeyValue(key.value)!
           .timeline
           .entries
           .whereType<AcpToolCallEntry>()
           .toList();
-      final forkEntries = manager.state
-          .byKeyValue(forkKey.value)!
-          .timeline
-          .entries
-          .whereType<AcpToolCallEntry>()
-          .toList();
+      final parentEntries = toolCalls(parentKey);
+      final forkEntries = toolCalls(forkKey);
       expect(parentEntries, hasLength(1));
       expect(
         parentEntries.single.mcpUiAttachments.single.resourceUri,
@@ -898,18 +840,8 @@ void main() {
       });
       await Future<void>.delayed(Duration.zero);
 
-      final parentAfter = manager.state
-          .byKeyValue(parentKey.value)!
-          .timeline
-          .entries
-          .whereType<AcpToolCallEntry>()
-          .toList();
-      final forkAfter = manager.state
-          .byKeyValue(forkKey.value)!
-          .timeline
-          .entries
-          .whereType<AcpToolCallEntry>()
-          .toList();
+      final parentAfter = toolCalls(parentKey);
+      final forkAfter = toolCalls(forkKey);
       expect(parentAfter, hasLength(2));
       final delayedEntry = parentAfter.firstWhere(
         (e) => e.mcpUiAttachments.any(

@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -24,6 +23,7 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/widgets/connection_viewer.dart';
 
+import '../../helpers/fake_ssh_service.dart';
 import '../../support/fake_acp_session_manager.dart';
 
 class _MockHostRepository extends Mock implements HostRepository {}
@@ -31,8 +31,6 @@ class _MockHostRepository extends Mock implements HostRepository {}
 class _MockKeyRepository extends Mock implements KeyRepository {}
 
 class _MockKnownHostsRepository extends Mock implements KnownHostsRepository {}
-
-class _MockSshClient extends Mock implements SSHClient {}
 
 class _MockMonetizationService extends Mock implements MonetizationService {}
 
@@ -43,73 +41,6 @@ class _StaticTerminalThemeSettingsNotifier
     lightThemeId: 'default-light',
     darkThemeId: 'default-dark',
   );
-}
-
-class _FakeSshService extends SshService {
-  _FakeSshService({
-    required super.hostRepository,
-    required super.keyRepository,
-    required super.knownHostsRepository,
-  });
-
-  final Map<int, SshSession> _sessions = {};
-  int _nextId = 1;
-
-  @override
-  Map<int, SshSession> get sessions => Map.unmodifiable(_sessions);
-
-  @override
-  Iterable<SshSession> get allSessions => _sessions.values;
-
-  @override
-  SshSession? getSession(int connectionId) => _sessions[connectionId];
-
-  @override
-  Future<SshConnectionResult> connectToHost(
-    int hostId, {
-    ConnectionProgressCallback? onProgress,
-    bool useHostThemeOverrides = true,
-    SshConnectionCancellationToken? cancellationToken,
-  }) async {
-    final connectionId = _nextId++;
-    final client = _MockSshClient();
-    final done = Completer<void>();
-    when(() => client.done).thenAnswer((_) => done.future);
-    when(() => client.isClosed).thenReturn(false);
-    when(client.close).thenAnswer((_) async {
-      if (!done.isCompleted) done.complete();
-    });
-    when(client.disconnect).thenAnswer((_) async {
-      if (!done.isCompleted) done.complete();
-    });
-    final session = SshSession(
-      connectionId: connectionId,
-      hostId: hostId,
-      client: client,
-      config: SshConnectionConfig(
-        hostname: 'host-$hostId.example.com',
-        port: 22,
-        username: 'user',
-      ),
-    );
-    _sessions[connectionId] = session;
-    return SshConnectionResult(success: true, connectionId: connectionId);
-  }
-
-  @override
-  Future<void> disconnect(int connectionId) async {
-    final session = _sessions.remove(connectionId);
-    await session?.close();
-  }
-
-  @override
-  Future<void> disconnectAll() async {
-    final active = _sessions.values.toList(growable: false);
-    _sessions.clear();
-    for (final session in active) {
-      await session.close();
-    }
-  }
 }
 
 void main() {
@@ -139,7 +70,7 @@ void main() {
     final keyRepo = _MockKeyRepository();
     final knownHostsRepo = _MockKnownHostsRepository();
     when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
-    final fakeSshService = _FakeSshService(
+    final fakeSshService = FakeSshService(
       hostRepository: hostRepo,
       keyRepository: keyRepo,
       knownHostsRepository: knownHostsRepo,
@@ -275,7 +206,7 @@ void main() {
       when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
       final keyRepo = _MockKeyRepository();
       final knownHostsRepo = _MockKnownHostsRepository();
-      final sshService = _FakeSshService(
+      final sshService = FakeSshService(
         hostRepository: hostRepo,
         keyRepository: keyRepo,
         knownHostsRepository: knownHostsRepo,
@@ -373,7 +304,7 @@ void main() {
     final keyRepo = _MockKeyRepository();
     final knownHostsRepo = _MockKnownHostsRepository();
     when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
-    final fakeSshService = _FakeSshService(
+    final fakeSshService = FakeSshService(
       hostRepository: hostRepo,
       keyRepository: keyRepo,
       knownHostsRepository: knownHostsRepo,

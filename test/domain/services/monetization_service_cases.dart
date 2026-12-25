@@ -142,65 +142,25 @@ void registerDomainServicesMonetizationServiceTests() {
       group('buildMonetizationOffers', () {
         test('deduplicates Google Play base plans and keeps trial offers', () {
           final productDetails = GooglePlayProductDetails.fromProductDetails(
-            ProductDetailsWrapper(
-              description: 'MonkeySSH Pro subscription',
-              name: 'MonkeySSH Pro',
-              productId: MonetizationProductIds.androidPro,
-              productType: ProductType.subs,
-              title: 'MonkeySSH Pro',
-              subscriptionOfferDetails: [
-                _subscriptionOfferDetails(
-                  basePlanId: 'monthly',
-                  offerIdToken: 'monthly-base-token',
-                  pricingPhases: [
-                    _pricingPhase(
-                      formattedPrice: r'$5.00',
-                      priceAmountMicros: 5000000,
-                      billingPeriod: 'P1M',
-                      recurrenceMode: RecurrenceMode.infiniteRecurring,
-                    ),
-                  ],
-                ),
-                _subscriptionOfferDetails(
-                  basePlanId: 'monthly',
-                  offerId: 'free-trial',
-                  offerIdToken: 'monthly-trial-token',
-                  pricingPhases: [
-                    _pricingPhase(
-                      formattedPrice: 'Free',
-                      priceAmountMicros: 0,
-                      billingPeriod: 'P2W',
-                      recurrenceMode: RecurrenceMode.nonRecurring,
-                    ),
-                    _pricingPhase(
-                      formattedPrice: r'$5.00',
-                      priceAmountMicros: 5000000,
-                      billingPeriod: 'P1M',
-                      recurrenceMode: RecurrenceMode.infiniteRecurring,
-                    ),
-                  ],
-                ),
-                _subscriptionOfferDetails(
-                  basePlanId: 'annual',
-                  offerId: 'free-trial',
-                  offerIdToken: 'annual-trial-token',
-                  pricingPhases: [
-                    _pricingPhase(
-                      formattedPrice: 'Free',
-                      priceAmountMicros: 0,
-                      billingPeriod: 'P2W',
-                      recurrenceMode: RecurrenceMode.nonRecurring,
-                    ),
-                    _pricingPhase(
-                      formattedPrice: r'$50.00',
-                      priceAmountMicros: 50000000,
-                      billingPeriod: 'P1Y',
-                      recurrenceMode: RecurrenceMode.infiniteRecurring,
-                    ),
-                  ],
-                ),
-              ],
-            ),
+            _androidProduct([
+              _subscriptionOfferDetails(
+                basePlanId: 'monthly',
+                offerIdToken: 'monthly-base-token',
+                pricingPhases: [_monthlyPhase],
+              ),
+              _subscriptionOfferDetails(
+                basePlanId: 'monthly',
+                offerId: 'free-trial',
+                offerIdToken: 'monthly-trial-token',
+                pricingPhases: [_freeTrialPhase, _monthlyPhase],
+              ),
+              _subscriptionOfferDetails(
+                basePlanId: 'annual',
+                offerId: 'free-trial',
+                offerIdToken: 'annual-trial-token',
+                pricingPhases: [_freeTrialPhase, _annualPhase],
+              ),
+            ]),
           );
 
           final offers = buildMonetizationOffers(productDetails);
@@ -286,20 +246,13 @@ void registerDomainServicesMonetizationServiceTests() {
           when(() => productDetails.offerToken)
               .thenReturn('monthly-base-token');
           when(() => productDetails.productDetails).thenReturn(
-            ProductDetailsWrapper(
-              description: 'MonkeySSH Pro subscription',
-              name: 'MonkeySSH Pro',
-              productId: MonetizationProductIds.androidPro,
-              productType: ProductType.subs,
-              title: 'MonkeySSH Pro',
-              subscriptionOfferDetails: [
-                _subscriptionOfferDetails(
-                  basePlanId: 'monthly',
-                  offerIdToken: 'monthly-base-token',
-                  pricingPhases: const [],
-                ),
-              ],
-            ),
+            _androidProduct([
+              _subscriptionOfferDetails(
+                basePlanId: 'monthly',
+                offerIdToken: 'monthly-base-token',
+                pricingPhases: const [],
+              ),
+            ]),
           );
 
           final offers = buildMonetizationOffers([productDetails]);
@@ -310,27 +263,20 @@ void registerDomainServicesMonetizationServiceTests() {
         test('keeps a trailing currency code when no symbol is prefixed', () {
           final offers = buildMonetizationOffers(
             GooglePlayProductDetails.fromProductDetails(
-              ProductDetailsWrapper(
-                description: 'MonkeySSH Pro subscription',
-                name: 'MonkeySSH Pro',
-                productId: MonetizationProductIds.androidPro,
-                productType: ProductType.subs,
-                title: 'MonkeySSH Pro',
-                subscriptionOfferDetails: [
-                  _subscriptionOfferDetails(
-                    basePlanId: 'monthly',
-                    offerIdToken: 'monthly-base-token',
-                    pricingPhases: [
-                      _pricingPhase(
-                        formattedPrice: '5.00 USD',
-                        priceAmountMicros: 5000000,
-                        billingPeriod: 'P1M',
-                        recurrenceMode: RecurrenceMode.infiniteRecurring,
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+              _androidProduct([
+                _subscriptionOfferDetails(
+                  basePlanId: 'monthly',
+                  offerIdToken: 'monthly-base-token',
+                  pricingPhases: [
+                    _pricingPhase(
+                      formattedPrice: '5.00 USD',
+                      priceAmountMicros: 5000000,
+                      billingPeriod: 'P1M',
+                      recurrenceMode: RecurrenceMode.infiniteRecurring,
+                    ),
+                  ],
+                ),
+              ]),
             ),
           );
 
@@ -424,6 +370,7 @@ void registerDomainServicesMonetizationServiceTests() {
         });
 
         tearDown(() async {
+          debugDefaultTargetPlatformOverride = null;
           await purchaseController.close();
           await database.close();
         });
@@ -431,6 +378,7 @@ void registerDomainServicesMonetizationServiceTests() {
         MonetizationService buildService({
           SettingsService? store,
           DiagnosticsLogger? diagnostics,
+          Future<String> Function()? packageNameLoader,
           bool android = false,
           Duration purchaseTimeout = const Duration(seconds: 60),
           Duration restoreTimeout = const Duration(seconds: 45),
@@ -440,6 +388,7 @@ void registerDomainServicesMonetizationServiceTests() {
           final service = MonetizationService(
             store ?? settings,
             diagnostics: diagnostics,
+            packageNameLoader: packageNameLoader,
             inAppPurchase: inAppPurchase,
             androidPlatformAddition: android ? androidPlatformAddition : null,
             allowDebugUnlock: false,
@@ -454,7 +403,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         void useStore(TargetPlatform platform) {
           debugDefaultTargetPlatformOverride = platform;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           when(() => inAppPurchase.isAvailable()).thenAnswer((_) async => true);
           when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
             (_) async => ProductDetailsResponse(
@@ -669,7 +617,6 @@ void registerDomainServicesMonetizationServiceTests() {
         test('an Apple restore the store never answers keeps the cached unlock '
             'and permits a retry', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           await cacheUnlock(MonetizationProductIds.iosMonthlyProd);
           when(() => inAppPurchase.restorePurchases())
               .thenAnswer((_) => Completer<void>().future);
@@ -1046,7 +993,6 @@ void registerDomainServicesMonetizationServiceTests() {
         test('disposal ends a waiting restore and keeps the cached '
             'unlock', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           await cacheUnlock(MonetizationProductIds.iosMonthlyProd);
           when(() => inAppPurchase.restorePurchases()).thenAnswer((_) async {});
           final service = buildService();
@@ -1135,7 +1081,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('initializes cached entitlements from settings', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           final updatedAt = DateTime.utc(2026, 4, 10, 7);
           await settings.setBool(
             SettingKeys.monetizationProUnlocked,
@@ -1181,14 +1126,7 @@ void registerDomainServicesMonetizationServiceTests() {
           'canUseFeature reflects the cached Pro entitlement state',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
-            final freeService = MonetizationService(
-              settings,
-              inAppPurchase: inAppPurchase,
-              allowDebugUnlock: false,
-            );
-            addTearDown(freeService.dispose);
-
+            final freeService = buildService();
             await freeService.initialize();
             expect(
               await freeService.canUseFeature(
@@ -1202,13 +1140,7 @@ void registerDomainServicesMonetizationServiceTests() {
               value: true,
             );
 
-            final unlockedService = MonetizationService(
-              settings,
-              inAppPurchase: inAppPurchase,
-              allowDebugUnlock: false,
-            );
-            addTearDown(unlockedService.dispose);
-
+            final unlockedService = buildService();
             await unlockedService.initialize();
             expect(
               await unlockedService.canUseFeature(
@@ -1223,8 +1155,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'macOS uses the Apple storefront path for billing availability',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
             final service = buildService();
 
             await service.initialize();
@@ -1236,89 +1166,54 @@ void registerDomainServicesMonetizationServiceTests() {
           },
         );
 
-        test(
-          'production App Store builds query only production product IDs',
-          () async {
-            debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
-            when(() => inAppPurchase.isAvailable())
-                .thenAnswer((_) async => true);
-            when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
-              (_) async => ProductDetailsResponse(
-                productDetails: const [],
-                notFoundIDs: const [],
-              ),
-            );
+        for (final (flavor, packageName, productIds) in [
+          (
+            'production',
+            'xyz.depollsoft.monkeyssh',
+            [
+              MonetizationProductIds.iosMonthlyProd,
+              MonetizationProductIds.iosAnnualProd,
+              MonetizationProductIds.iosProLifetimeProd,
+            ],
+          ),
+          (
+            'private',
+            'xyz.depollsoft.monkeyssh.private',
+            [
+              MonetizationProductIds.iosMonthly,
+              MonetizationProductIds.iosAnnual,
+              MonetizationProductIds.iosProLifetime,
+            ],
+          ),
+        ]) {
+          test(
+            '$flavor App Store builds query only $flavor product IDs',
+            () async {
+              debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+              when(() => inAppPurchase.isAvailable())
+                  .thenAnswer((_) async => true);
+              when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
+                (_) async => ProductDetailsResponse(
+                  productDetails: const [],
+                  notFoundIDs: const [],
+                ),
+              );
 
-            final service = MonetizationService(
-              settings,
-              inAppPurchase: inAppPurchase,
-              allowDebugUnlock: false,
-              packageNameLoader: () async => 'xyz.depollsoft.monkeyssh',
-            );
-            addTearDown(service.dispose);
+              await buildService(packageNameLoader: () async => packageName)
+                  .initialize();
 
-            await service.initialize();
-
-            final queriedProductIds =
-                verify(() => inAppPurchase.queryProductDetails(captureAny()))
-                        .captured
-                        .single
-                    as Set<String>;
-            expect(
-              queriedProductIds,
-              unorderedEquals([
-                MonetizationProductIds.iosMonthlyProd,
-                MonetizationProductIds.iosAnnualProd,
-                MonetizationProductIds.iosProLifetimeProd,
-              ]),
-            );
-          },
-        );
-
-        test(
-          'private App Store builds query only private product IDs',
-          () async {
-            debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
-            when(() => inAppPurchase.isAvailable())
-                .thenAnswer((_) async => true);
-            when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
-              (_) async => ProductDetailsResponse(
-                productDetails: const [],
-                notFoundIDs: const [],
-              ),
-            );
-
-            final service = MonetizationService(
-              settings,
-              inAppPurchase: inAppPurchase,
-              allowDebugUnlock: false,
-              packageNameLoader: () async => 'xyz.depollsoft.monkeyssh.private',
-            );
-            addTearDown(service.dispose);
-
-            await service.initialize();
-
-            final queriedProductIds =
-                verify(() => inAppPurchase.queryProductDetails(captureAny()))
-                        .captured
-                        .single
-                    as Set<String>;
-            expect(
-              queriedProductIds,
-              unorderedEquals([
-                MonetizationProductIds.iosMonthly,
-                MonetizationProductIds.iosAnnual,
-                MonetizationProductIds.iosProLifetime,
-              ]),
-            );
-          },
-        );
+              final queriedProductIds =
+                  verify(() => inAppPurchase.queryProductDetails(captureAny()))
+                          .captured
+                          .single
+                      as Set<String>;
+              expect(queriedProductIds, unorderedEquals(productIds));
+            },
+          );
+        }
 
         test('catalog diagnostics record when the App Store omits the monthly plan', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           when(() => inAppPurchase.isAvailable()).thenAnswer((_) async => true);
           // The App Store returns only the annual product; the monthly product
           // is reported as not found (e.g. it is not in a returnable state in
@@ -1345,15 +1240,7 @@ void registerDomainServicesMonetizationServiceTests() {
           );
 
           final diagnostics = RecordingDiagnosticsLogger();
-          final service = MonetizationService(
-            settings,
-            inAppPurchase: inAppPurchase,
-            allowDebugUnlock: false,
-            packageNameLoader: () async => 'xyz.depollsoft.monkeyssh',
-            diagnostics: diagnostics,
-          );
-          addTearDown(service.dispose);
-
+          final service = buildService(diagnostics: diagnostics);
           await service.initialize();
 
           final catalogEntry = diagnostics.events.lastWhere(
@@ -1376,7 +1263,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'concurrent initialize calls wait for the same in-flight work',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             final availabilityCompleter = Completer<bool>();
             when(() => inAppPurchase.isAvailable())
                 .thenAnswer((_) => availabilityCompleter.future);
@@ -1430,8 +1316,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('lifetime purchase clears any stale activeOfferId carried over from a prior subscription', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
           // Simulate a user who previously had a subscription: pre-seed
           // the cached entitlement settings with an active subscription
           // product and offer.
@@ -1480,8 +1364,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('lifetime entitlement is preserved when a stale subscription transaction is replayed by the purchase stream', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
           final service = buildService();
 
           final lifetime = MockPurchaseDetails();
@@ -1523,8 +1405,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('Android reconcile promotes lifetime when a previously cached subscription has lapsed', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
           // Pre-seed cached entitlement as the now-defunct subscription.
           await settings.setBool(
             SettingKeys.monetizationProUnlocked,
@@ -1577,8 +1457,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('Android restore guards pending purchase completion', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
           when(() => inAppPurchase.isAvailable()).thenAnswer((_) async => true);
           when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
             (_) async => ProductDetailsResponse(
@@ -1630,7 +1508,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'restorePurchases keeps an already active lifetime entitlement',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             await settings.setBool(
               SettingKeys.monetizationProUnlocked,
               value: true,
@@ -1664,7 +1541,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'initialization retry retains one purchase listener and disposes it',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             when(() => inAppPurchase.isAvailable())
                 .thenAnswer((_) async => true);
             when(() => inAppPurchase.queryProductDetails(any()))
@@ -1714,8 +1590,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'purchaseOffer retries failed launches and persists the plan',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.android;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
             when(() => inAppPurchase.isAvailable())
                 .thenAnswer((_) async => true);
             when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
@@ -1808,7 +1682,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('purchaseOffer refuses recurring plans when lifetime is already active', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           await settings.setBool(
             SettingKeys.monetizationProUnlocked,
             value: true,
@@ -1852,8 +1725,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('Android stale checkout recovery honors lifetime before retrying a subscription', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
           when(() => inAppPurchase.isAvailable()).thenAnswer((_) async => true);
           when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
             (_) async => ProductDetailsResponse(
@@ -1918,8 +1789,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('purchaseOffer lets Android users retry with another plan after dismissing Play checkout', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
           when(() => inAppPurchase.isAvailable()).thenAnswer((_) async => true);
           when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
             (_) async => ProductDetailsResponse(
@@ -1983,8 +1852,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('restorePurchases refuses to start while another purchase is in progress', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
           when(() => inAppPurchase.isAvailable()).thenAnswer((_) async => true);
           when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
             (_) async => ProductDetailsResponse(
@@ -2021,7 +1888,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('initialization clears cached Android entitlement when Play has no active subscription', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           await settings.setBool(
             SettingKeys.monetizationProUnlocked,
             value: true,
@@ -2059,7 +1925,6 @@ void registerDomainServicesMonetizationServiceTests() {
             bool storeReachable = true,
           }) async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             await settings.setBool(
               SettingKeys.monetizationProUnlocked,
               value: true,
@@ -2225,7 +2090,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'Android restore reports a pending Play payment without unlocking',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.android;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             when(androidPlatformAddition.queryPastPurchases).thenAnswer(
               (_) async => QueryPurchaseDetailsResponse(
                 pastPurchases: [
@@ -2253,7 +2117,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'Android reconcile never promotes a pending lifetime purchase',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.android;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             await settings.setBool(
               SettingKeys.monetizationProUnlocked,
               value: true,
@@ -2291,7 +2154,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('Android restore does not unlock when Play rejects the acknowledgement', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           final purchase = _androidPastLifetimePurchase(
             purchaseTimeMillis: 1712732400000,
           )..pendingCompletePurchase = true;
@@ -2355,7 +2217,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'throwing restore preserves cached Pro and permits retry',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             final updatedAt = DateTime.utc(2026, 4, 10);
             await settings.setBool(
               SettingKeys.monetizationProUnlocked,
@@ -2416,7 +2277,6 @@ void registerDomainServicesMonetizationServiceTests() {
             'restore during entitlement clearing: ${productId ?? 'duplicate empty callbacks'}',
             () async {
               debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-              addTearDown(() => debugDefaultTargetPlatformOverride = null);
               final delayedSettings = _DelayedEntitlementSettings(database);
               final purchase = MockPurchaseDetails();
               if (productId != null) {
@@ -2505,7 +2365,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'restore timeout clears a stale cached store entitlement',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             await settings.setBool(
               SettingKeys.monetizationProUnlocked,
               value: true,
@@ -2539,7 +2398,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'restore timeout clears loading when a purchase update was observed',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             final purchase = _purchase(
               MonetizationProductIds.androidPro,
               PurchaseStatus.restored,
@@ -2578,7 +2436,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'restore timeout waits for a purchase that is still being applied',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             final purchase = _purchase(
               MonetizationProductIds.iosMonthlyProd,
               PurchaseStatus.restored,
@@ -2611,7 +2468,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'instead of blocking on the restore timeout',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
             await settings.setBool(
               SettingKeys.monetizationProUnlocked,
               value: true,
@@ -2654,7 +2510,6 @@ void registerDomainServicesMonetizationServiceTests() {
         test('restore finalizes immediately when StoreKit reports an empty '
             'purchase list', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
           await settings.setBool(
             SettingKeys.monetizationProUnlocked,
             value: true,
@@ -2692,8 +2547,6 @@ void registerDomainServicesMonetizationServiceTests() {
           'purchase finalization failure resolves the pending purchase',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.android;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
             when(() => inAppPurchase.isAvailable())
                 .thenAnswer((_) async => true);
             when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
@@ -2792,41 +2645,52 @@ PricingPhaseWrapper _pricingPhase({
   recurrenceMode: recurrenceMode,
 );
 
+final _monthlyPhase = _pricingPhase(
+  formattedPrice: r'$5.00',
+  priceAmountMicros: 5000000,
+  billingPeriod: 'P1M',
+  recurrenceMode: RecurrenceMode.infiniteRecurring,
+);
+
+final _annualPhase = _pricingPhase(
+  formattedPrice: r'$50.00',
+  priceAmountMicros: 50000000,
+  billingPeriod: 'P1Y',
+  recurrenceMode: RecurrenceMode.infiniteRecurring,
+);
+
+final _freeTrialPhase = _pricingPhase(
+  formattedPrice: 'Free',
+  priceAmountMicros: 0,
+  billingPeriod: 'P2W',
+  recurrenceMode: RecurrenceMode.nonRecurring,
+);
+
+ProductDetailsWrapper _androidProduct(
+  List<SubscriptionOfferDetailsWrapper> offers,
+) => ProductDetailsWrapper(
+  description: 'MonkeySSH Pro subscription',
+  name: 'MonkeySSH Pro',
+  productId: MonetizationProductIds.androidPro,
+  productType: ProductType.subs,
+  title: 'MonkeySSH Pro',
+  subscriptionOfferDetails: offers,
+);
+
 List<ProductDetails> _androidCatalogDetails() => [
   ...GooglePlayProductDetails.fromProductDetails(
-    ProductDetailsWrapper(
-      description: 'MonkeySSH Pro subscription',
-      name: 'MonkeySSH Pro',
-      productId: MonetizationProductIds.androidPro,
-      productType: ProductType.subs,
-      title: 'MonkeySSH Pro',
-      subscriptionOfferDetails: [
-        _subscriptionOfferDetails(
-          basePlanId: 'monthly',
-          offerIdToken: 'monthly-base-token',
-          pricingPhases: [
-            _pricingPhase(
-              formattedPrice: r'$5.00',
-              priceAmountMicros: 5000000,
-              billingPeriod: 'P1M',
-              recurrenceMode: RecurrenceMode.infiniteRecurring,
-            ),
-          ],
-        ),
-        _subscriptionOfferDetails(
-          basePlanId: 'annual',
-          offerIdToken: 'annual-base-token',
-          pricingPhases: [
-            _pricingPhase(
-              formattedPrice: r'$50.00',
-              priceAmountMicros: 50000000,
-              billingPeriod: 'P1Y',
-              recurrenceMode: RecurrenceMode.infiniteRecurring,
-            ),
-          ],
-        ),
-      ],
-    ),
+    _androidProduct([
+      _subscriptionOfferDetails(
+        basePlanId: 'monthly',
+        offerIdToken: 'monthly-base-token',
+        pricingPhases: [_monthlyPhase],
+      ),
+      _subscriptionOfferDetails(
+        basePlanId: 'annual',
+        offerIdToken: 'annual-base-token',
+        pricingPhases: [_annualPhase],
+      ),
+    ]),
   ),
 ];
 

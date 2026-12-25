@@ -3,12 +3,12 @@ import 'dart:convert';
 
 import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart' as crypto;
-import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show MethodChannel, appFlavor;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/app_metadata.dart';
@@ -33,6 +33,8 @@ import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 
+import '../../../helpers/fake_ssh_service.dart';
+import '../../../helpers/memory_push_context_store.dart';
 import '../../../helpers/recording_diagnostics_logger.dart';
 import '../../../helpers/telemetry_test_fakes.dart';
 
@@ -144,27 +146,17 @@ class _FakeGateway implements PushMessagingGateway {
 
 class _MemorySecretStore implements PushSecretStore {
   final values = <String, String>{};
+  bool failReads = false;
 
   @override
   Future<void> delete(String key) async => values.remove(key);
 
   @override
-  Future<String?> read(String key) async => values[key];
+  Future<String?> read(String key) async =>
+      failReads ? throw Exception('keychain unavailable') : values[key];
 
   @override
   Future<void> write(String key, String value) async => values[key] = value;
-}
-
-class _ThrowingSecretStore implements PushSecretStore {
-  @override
-  Future<void> delete(String key) async {}
-
-  @override
-  Future<String?> read(String key) async =>
-      throw Exception('keychain unavailable');
-
-  @override
-  Future<void> write(String key, String value) async {}
 }
 
 class _MockHostRepository extends Mock implements HostRepository {}
@@ -172,8 +164,6 @@ class _MockHostRepository extends Mock implements HostRepository {}
 class _MockKeyRepository extends Mock implements KeyRepository {}
 
 class _MockKnownHostsRepository extends Mock implements KnownHostsRepository {}
-
-class _MockSshClient extends Mock implements SSHClient {}
 
 class _RecordingMonkeyMuxService extends Mock implements MonkeyMuxService {
   final calls = <({int connectionId, String sessionName, String type})>[];
@@ -191,72 +181,6 @@ class _RecordingMonkeyMuxService extends Mock implements MonkeyMuxService {
       type: command['type']! as String,
     ));
     return const MonkeyMuxPushControlResult(ok: true);
-  }
-}
-
-class _FakePushSshService extends SshService {
-  _FakePushSshService({
-    required super.hostRepository,
-    required super.keyRepository,
-    required super.knownHostsRepository,
-  });
-
-  final Map<int, SshSession> _sessions = {};
-  int _nextId = 1;
-
-  @override
-  Map<int, SshSession> get sessions => Map.unmodifiable(_sessions);
-
-  @override
-  Iterable<SshSession> get allSessions => _sessions.values;
-
-  @override
-  SshSession? getSession(int connectionId) => _sessions[connectionId];
-
-  @override
-  Future<SshConnectionResult> connectToHost(
-    int hostId, {
-    ConnectionProgressCallback? onProgress,
-    bool useHostThemeOverrides = true,
-    SshConnectionCancellationToken? cancellationToken,
-  }) async {
-    final connectionId = _nextId++;
-    final client = _MockSshClient();
-    final done = Completer<void>();
-    when(() => client.done).thenAnswer((_) => done.future);
-    when(() => client.isClosed).thenReturn(false);
-    when(client.close).thenAnswer((_) async {
-      if (!done.isCompleted) done.complete();
-    });
-    when(client.disconnect).thenAnswer((_) async {
-      if (!done.isCompleted) done.complete();
-    });
-    _sessions[connectionId] = SshSession(
-      connectionId: connectionId,
-      hostId: hostId,
-      client: client,
-      config: SshConnectionConfig(
-        hostname: 'host-$hostId.example.com',
-        port: 22,
-        username: 'tester',
-      ),
-    );
-    return SshConnectionResult(success: true, connectionId: connectionId);
-  }
-
-  @override
-  Future<void> disconnect(int connectionId) async {
-    final session = _sessions.remove(connectionId);
-    await session?.close();
-  }
-
-  @override
-  Future<void> disconnectAll() async {
-    final active = _sessions.values.toList(growable: false);
-    _sessions.clear();
-    for (final session in active) {
-      await session.close();
-    }
   }
 }
 
@@ -386,25 +310,6 @@ class _FakeLink implements PushHostLink {
   }
 }
 
-class _MemoryContextStore implements PushNotificationContextStore {
-  String? stored;
-  int writes = 0;
-  Completer<void>? writeGate;
-
-  @override
-  Future<void> write(String encoded) async {
-    await writeGate?.future;
-    stored = encoded;
-    writes++;
-  }
-
-  @override
-  Future<String?> read() async => stored;
-
-  @override
-  Future<void> delete() async => stored = null;
-}
-
 class _PushSettings extends SettingsService {
   _PushSettings(super.database);
 
@@ -458,7 +363,7 @@ class _Harness {
   int linkReads = 0;
   final hostChanges = StreamController<void>.broadcast();
   bool terminalNotifications = true;
-  final context = _MemoryContextStore();
+  final context = MemoryPushContextStore();
 
   /// Saved host labels; absent ids get `host-<id>`.
   final hostLabels = <int, String>{};
@@ -473,6 +378,10 @@ class _Harness {
   bool localPresenceSupported = true;
   final alertListeners = <int>{};
   final bridgesByHost = <int, List<String>>{};
+
+  /// Overrides that provide the app's SSH sessions, for the real links to use
+  /// instead of [links].
+  List<Override>? sessionOverrides;
   ProviderContainer? _container;
 
   ProviderContainer get container => _container ??= ProviderContainer(
@@ -485,10 +394,13 @@ class _Harness {
       settingsServiceProvider.overrideWithValue(settings),
       diagnosticsLoggerProvider.overrideWithValue(logger),
       telemetryServiceProvider.overrideWithValue(telemetry),
-      pushHostLinksProvider.overrideWithValue(() {
-        linkReads++;
-        return List.of(links);
-      }),
+      if (sessionOverrides case final overrides?)
+        ...overrides
+      else
+        pushHostLinksProvider.overrideWithValue(() {
+          linkReads++;
+          return List.of(links);
+        }),
       pushHostIdsProvider.overrideWithValue(() async => hostIds()),
       pushHostSettingsProvider.overrideWithValue(() async {
         hostSettingsReads++;
@@ -574,6 +486,14 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
     setUp(() => h = _Harness());
     tearDown(() => h.dispose());
+
+    // The payload of the last command of one type that a link was sent.
+    Map<String, Object?> lastOf(_FakeLink link, String type) =>
+        link.commands.lastWhere((command) => command['type'] == type)['push']!
+            as Map<String, Object?>;
+
+    bool foregroundOf(_FakeLink link) =>
+        lastOf(link, 'push_presence')['foreground']! as bool;
 
     test('nothing contacts FCM or hosts before opt-in', () async {
       final link = _FakeLink(connectionId: 10, hostId: 1);
@@ -2041,12 +1961,6 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       h.controller.reportVisibility(foreground: true, viewedHostId: 2);
       await h.controller.syncNow();
 
-      bool foregroundOf(_FakeLink link) =>
-          (link.commands.lastWhere(
-                    (command) => command['type'] == 'push_presence',
-                  )['push']!
-                  as Map)['foreground']!
-              as bool;
       expect(foregroundOf(first), isFalse);
       expect(foregroundOf(second), isTrue);
 
@@ -2066,10 +1980,6 @@ void registerDomainServicesPushPushNotificationServiceTests() {
     });
 
     group('per-host notification settings', () {
-      Map<String, Object?> lastOf(_FakeLink link, String type) =>
-          link.commands.lastWhere((command) => command['type'] == type)['push']!
-              as Map<String, Object?>;
-
       test(
         'an unrelated blocked SSH sync cannot delay the device mute',
         () async {
@@ -2544,11 +2454,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           await h.start();
           await h.controller.enable();
           await h.controller.syncNow();
-          final registration =
-              link.commands.lastWhere(
-                    (command) => command['type'] == 'push_register',
-                  )['push']!
-                  as Map;
+          final registration = lastOf(link, 'push_register');
           expect(registration['events'], isEmpty);
           expect(registration['resumeEvents'], contains('attention'));
           expect(h.state.legacyMuteHostIds, isEmpty);
@@ -3159,9 +3065,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       final result = await h.controller.sendTestWithResult();
       expect(result.outcome, PushTestOutcome.sent);
       expect(result.hostId, link.hostId);
-      final registered =
-          link.commands.firstWhere((c) => c['type'] == 'push_register')['push']!
-              as Map;
+      final registered = lastOf(link, 'push_register');
       final testPush = link.commands.lastWhere(
         (c) => c['type'] == 'push_test_targeted',
       )['push'];
@@ -3751,30 +3655,21 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         await h.start();
         await h.controller.enable();
 
-        bool? viewing(_FakeLink link) {
-          final presence = link.commands.where(
-            (command) => command['type'] == 'push_presence',
-          );
-          return presence.isEmpty
-              ? null
-              : (presence.last['push']! as Map)['foreground'] as bool;
-        }
-
         h.controller.reportVisibility(
           foreground: true,
           viewedHostId: 1,
           viewedConnectionId: 11,
         );
         await h.controller.syncNow();
-        expect(viewing(first), isFalse);
-        expect(viewing(second), isTrue);
+        expect(foregroundOf(first), isFalse);
+        expect(foregroundOf(second), isTrue);
 
         // Without the connection id, two connections to one host are
         // ambiguous: neither suppresses pushes.
         h.controller.reportVisibility(foreground: true, viewedHostId: 1);
         await h.controller.syncNow();
-        expect(viewing(first), isFalse);
-        expect(viewing(second), isFalse);
+        expect(foregroundOf(first), isFalse);
+        expect(foregroundOf(second), isFalse);
       });
 
       test(
@@ -3842,51 +3737,14 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       );
 
       test('a secure storage failure leaves settings usable', () async {
-        final failing = _ThrowingSecretStore();
-        final harness = _Harness();
-        addTearDown(harness.dispose);
-        await harness.settings.setBool(
-          'push_notifications_enabled',
-          value: true,
+        h.secrets.failReads = true;
+        await h.settings.setBool('push_notifications_enabled', value: true);
+        await h.start();
+        expect(h.state.loaded, isTrue);
+        expect(h.state.enabled, isFalse);
+        final target = await h.controller.resolve(
+          const PushRemoteMessage(data: {'v': '1', 'p': 'AAAA'}),
         );
-        final container = ProviderContainer(
-          overrides: [
-            pushNotificationsAvailableProvider.overrideWithValue(true),
-            pushMessagingGatewayProvider.overrideWithValue(harness.gateway),
-            pushDeviceStoreProvider.overrideWithValue(
-              PushDeviceStore(secrets: failing),
-            ),
-            settingsServiceProvider.overrideWithValue(harness.settings),
-            diagnosticsLoggerProvider.overrideWithValue(harness.logger),
-            pushHostLinksProvider.overrideWithValue(() => const []),
-            pushHostIdsProvider.overrideWithValue(() async => [1]),
-            pushHostSettingsProvider.overrideWithValue(() async => {}),
-            pushHostChangesProvider.overrideWithValue(Stream<void>.empty),
-            pushHostPushWriterProvider.overrideWithValue(
-              (_, {required enabled}) async {},
-            ),
-            pushTerminalNotificationsEnabledProvider.overrideWithValue(
-              () => true,
-            ),
-            pushLocalBridgesProvider.overrideWithValue((_) => const []),
-            pushNotificationContextStoreProvider.overrideWithValue(
-              _MemoryContextStore(),
-            ),
-            pushHostLabelsProvider.overrideWithValue(() async => {}),
-            pushNotificationChannelInstallerProvider.overrideWithValue(
-              () async {},
-            ),
-          ],
-        );
-        addTearDown(container.dispose);
-        container.read(pushNotificationControllerProvider);
-        await pumpEventQueue();
-        final state = container.read(pushNotificationControllerProvider);
-        expect(state.loaded, isTrue);
-        expect(state.enabled, isFalse);
-        final target = await container
-            .read(pushNotificationControllerProvider.notifier)
-            .resolve(const PushRemoteMessage(data: {'v': '1', 'p': 'AAAA'}));
         expect(target, isNull);
       });
 
@@ -3918,12 +3776,6 @@ void registerDomainServicesPushPushNotificationServiceTests() {
     });
 
     group('review round 2', () {
-      Map<String, Object?> lastPresence(_FakeLink link) =>
-          link.commands.lastWhere(
-                (command) => command['type'] == 'push_presence',
-              )['push']!
-              as Map<String, Object?>;
-
       test('background presence claims only what the app will raise', () async {
         final mounted = _FakeLink(connectionId: 10, hostId: 1);
         final unmounted = _FakeLink(connectionId: 11, hostId: 2);
@@ -3936,12 +3788,12 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         await pumpEventQueue();
         await h.controller.syncNow();
 
-        expect(lastPresence(mounted)['local'], isTrue);
-        expect(lastPresence(mounted)['alerts'], isTrue);
-        expect(lastPresence(mounted)['bridges'], isEmpty);
-        expect(lastPresence(unmounted)['local'], isTrue);
-        expect(lastPresence(unmounted)['alerts'], isFalse);
-        expect(lastPresence(unmounted)['bridges'], [
+        expect(lastOf(mounted, 'push_presence')['local'], isTrue);
+        expect(lastOf(mounted, 'push_presence')['alerts'], isTrue);
+        expect(lastOf(mounted, 'push_presence')['bridges'], isEmpty);
+        expect(lastOf(unmounted, 'push_presence')['local'], isTrue);
+        expect(lastOf(unmounted, 'push_presence')['alerts'], isFalse);
+        expect(lastOf(unmounted, 'push_presence')['bridges'], [
           '0123456789abcdef0123456789abcdef',
         ]);
 
@@ -3949,7 +3801,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         h.alertListeners.clear();
         h.bridgesByHost.clear();
         await h.controller.syncNow();
-        expect(lastPresence(mounted)['local'], isFalse);
+        expect(lastOf(mounted, 'push_presence')['local'], isFalse);
         mounted.commands.clear();
         await h.controller.syncNow();
         expect(mounted.commands, isEmpty);
@@ -3978,13 +3830,13 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
         h.controller.reportVisibility(foreground: false);
         await h.controller.syncNow();
-        expect(lastPresence(link), isNot(contains('raised')));
+        expect(lastOf(link, 'push_presence'), isNot(contains('raised')));
         raise('alert:@2');
         await pumpEventQueue();
-        expect(lastPresence(link)['raised'], {'alert:@2': 0});
-        expect(lastPresence(other), isNot(contains('raised')));
+        expect(lastOf(link, 'push_presence')['raised'], {'alert:@2': 0});
+        expect(lastOf(other, 'push_presence'), isNot(contains('raised')));
         await h.controller.syncNow();
-        expect(lastPresence(link), isNot(contains('raised')));
+        expect(lastOf(link, 'push_presence'), isNot(contains('raised')));
 
         link.presenceFails = true;
         raise('alert:@3');
@@ -3995,12 +3847,12 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         h.now = h.now.add(const Duration(seconds: 3));
         link.presenceFails = false;
         await h.controller.syncNow();
-        expect(lastPresence(link)['raised'], {
+        expect(lastOf(link, 'push_presence')['raised'], {
           'alert:@3': 5000,
           'alert:@4': 3000,
         }, reason: 'A retry tells when each was raised, not when it is sent.');
         await h.controller.syncNow();
-        expect(lastPresence(link), isNot(contains('raised')));
+        expect(lastOf(link, 'push_presence'), isNot(contains('raised')));
 
         // Also once the app shows something else than this host.
         link.presenceFails = true;
@@ -4008,10 +3860,10 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         await pumpEventQueue();
         h.controller.reportVisibility(foreground: true);
         await h.controller.syncNow();
-        expect(lastPresence(link)['local'], isFalse);
+        expect(lastOf(link, 'push_presence')['local'], isFalse);
         link.presenceFails = false;
         await h.controller.syncNow();
-        expect(lastPresence(link)['raised'], {'alert:@5': 0});
+        expect(lastOf(link, 'push_presence')['raised'], {'alert:@5': 0});
         link.commands.clear();
         await h.controller.syncNow();
         expect(link.commands, isEmpty);
@@ -4027,7 +3879,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         h.controller.reportVisibility(foreground: false);
         await pumpEventQueue();
         await h.controller.syncNow();
-        expect(lastPresence(link)['local'], isFalse);
+        expect(lastOf(link, 'push_presence')['local'], isFalse);
       });
 
       test(
@@ -4403,7 +4255,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           viewedConnectionId: 7,
         );
         await h.controller.syncNow();
-        expect(lastPresence(link)['foreground'], isTrue);
+        expect(lastOf(link, 'push_presence')['foreground'], isTrue);
       });
 
       test('deleted hosts are dropped from the bookkeeping', () async {
@@ -4653,78 +4505,25 @@ void registerDomainServicesPushPushNotificationServiceTests() {
             .setMockMethodCallHandler(backgroundChannel, null),
       );
 
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final hostRepo = _MockHostRepository();
       final keyRepo = _MockKeyRepository();
       final knownHostsRepo = _MockKnownHostsRepository();
       when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
-      final sshService = _FakePushSshService(
+      final sshService = FakeSshService(
         hostRepository: hostRepo,
         keyRepository: keyRepo,
         knownHostsRepository: knownHostsRepo,
       );
       final monkeyMux = _RecordingMonkeyMuxService();
-      final gateway = _FakeGateway();
-      addTearDown(gateway.close);
-      final secrets = _MemorySecretStore();
-      final hostChanges = StreamController<void>.broadcast();
-      addTearDown(hostChanges.close);
-      final settings = SettingsService(db);
-      final logger = RecordingDiagnosticsLogger();
-      final analytics = FakeTelemetryAnalyticsClient();
-      final telemetry = TelemetryService(
-        status: TelemetryServiceStatus.ready,
-        collectionEnabled: false,
-        diagnosticsLogger: logger,
-        analyticsClient: analytics,
-        crashReporter: FakeTelemetryCrashReporter(),
-      );
-      final context = _MemoryContextStore();
-
-      final container = ProviderContainer(
-        overrides: [
-          databaseProvider.overrideWithValue(db),
-          hostRepositoryProvider.overrideWithValue(hostRepo),
-          keyRepositoryProvider.overrideWithValue(keyRepo),
-          knownHostsRepositoryProvider.overrideWithValue(knownHostsRepo),
-          sshServiceProvider.overrideWithValue(sshService),
-          monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
-          pushNotificationsAvailableProvider.overrideWithValue(true),
-          pushMessagingGatewayProvider.overrideWithValue(gateway),
-          pushDeviceStoreProvider.overrideWithValue(
-            PushDeviceStore(secrets: secrets),
-          ),
-          settingsServiceProvider.overrideWithValue(settings),
-          diagnosticsLoggerProvider.overrideWithValue(logger),
-          telemetryServiceProvider.overrideWithValue(telemetry),
-          pushHostIdsProvider.overrideWithValue(() async => [2]),
-          pushHostSettingsProvider.overrideWithValue(
-            () async => {
-              2: (sessionName: null, prefs: const HostNotificationPrefs()),
-            },
-          ),
-          pushHostPushWriterProvider.overrideWithValue(
-            (hostId, {required enabled}) async {},
-          ),
-          pushHostChangesProvider.overrideWithValue(() => hostChanges.stream),
-          pushTerminalNotificationsEnabledProvider.overrideWithValue(
-            () => true,
-          ),
-          pushNotificationChannelInstallerProvider.overrideWithValue(
-            () async {},
-          ),
-          pushNotificationContextStoreProvider.overrideWithValue(context),
-          pushHostLabelsProvider.overrideWithValue(() async => {2: 'host-2'}),
-          pushClockProvider.overrideWithValue(
-            () => DateTime.utc(2026, 10, 9, 12),
-          ),
-          pushLocalPresenceSupportedProvider.overrideWithValue(true),
-          pushLocalAlertListenerProvider.overrideWithValue((_) => false),
-          pushLocalBridgesProvider.overrideWithValue((_) => const <String>[]),
-        ],
-      );
-      addTearDown(container.dispose);
+      h.sessionOverrides = [
+        databaseProvider.overrideWithValue(h.database),
+        hostRepositoryProvider.overrideWithValue(hostRepo),
+        keyRepositoryProvider.overrideWithValue(keyRepo),
+        knownHostsRepositoryProvider.overrideWithValue(knownHostsRepo),
+        sshServiceProvider.overrideWithValue(sshService),
+        monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
+      ];
+      final container = h.container;
 
       Timer? heartbeat;
       await runZoned(
@@ -4737,11 +4536,8 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
           // Start controller and enable push: initial sync sees 0 links and
           // stops the heartbeat.
-          container.read(pushNotificationControllerProvider);
-          await pumpEventQueue();
-          await container
-              .read(pushNotificationControllerProvider.notifier)
-              .enable();
+          await h.start();
+          await h.controller.enable();
           await pumpEventQueue();
 
           expect(monkeyMux.calls, isEmpty);

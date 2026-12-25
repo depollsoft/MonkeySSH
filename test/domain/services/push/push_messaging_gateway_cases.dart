@@ -28,11 +28,29 @@ class _Messaging extends Mock implements FirebaseMessaging {}
 
 class _NotificationSettings extends Mock implements NotificationSettings {}
 
-class _AppCheck extends Mock implements FirebaseAppCheck {}
-
-// FirebaseApp has a private constructor. The gateway reads only its options.
-// ignore: avoid_implementing_value_types
-class _App extends Mock implements FirebaseApp {}
+/// App Check that activates, for an app of [projectId] whose other options are
+/// [option].
+_MockAppCheck _activeAppCheck(String option, {required String projectId}) {
+  final check = _MockAppCheck();
+  final app = _MockFirebaseApp();
+  when(() => check.app).thenReturn(app);
+  when(() => app.options).thenReturn(
+    FirebaseOptions(
+      apiKey: option,
+      appId: option,
+      messagingSenderId: option,
+      projectId: projectId,
+    ),
+  );
+  when(
+    () => check.activate(
+      providerAndroid: const AndroidDebugProvider(),
+      providerApple: const AppleDebugProvider(),
+    ),
+  ).thenAnswer((_) async {});
+  when(() => check.setTokenAutoRefreshEnabled(false)).thenAnswer((_) async {});
+  return check;
+}
 
 /// Registers tests for PushMessagingGateway and App Check failure fields.
 void registerDomainServicesPushMessagingGatewayTests() {
@@ -176,26 +194,8 @@ void registerDomainServicesPushMessagingGatewayTests() {
     });
 
     test('registration stops at a failed attestation and takes a fresh token on retry', () async {
-      final check = _MockAppCheck();
-      final app = _MockFirebaseApp();
+      final check = _activeAppCheck('fake', projectId: 'fake');
       final log = RecordingDiagnosticsLogger();
-      when(() => check.app).thenReturn(app);
-      when(() => app.options).thenReturn(
-        const FirebaseOptions(
-          apiKey: 'fake',
-          appId: 'fake',
-          messagingSenderId: 'fake',
-          projectId: 'fake',
-        ),
-      );
-      when(
-        () => check.activate(
-          providerAndroid: const AndroidDebugProvider(),
-          providerApple: const AppleDebugProvider(),
-        ),
-      ).thenAnswer((_) async {});
-      when(() => check.setTokenAutoRefreshEnabled(false))
-          .thenAnswer((_) async {});
       var attempts = 0;
       when(check.getLimitedUseToken).thenAnswer((_) async {
         if (++attempts == 1) {
@@ -533,25 +533,7 @@ void registerDomainServicesPushMessagingGatewayTests() {
       );
 
       test('separates App Check failure from a rejected callable without logging data', () async {
-        final check = _AppCheck();
-        final app = _App();
-        when(() => app.options).thenReturn(
-          const FirebaseOptions(
-            apiKey: sensitive,
-            appId: sensitive,
-            messagingSenderId: sensitive,
-            projectId: 'test',
-          ),
-        );
-        when(() => check.app).thenReturn(app);
-        when(
-          () => check.activate(
-            providerAndroid: const AndroidDebugProvider(),
-            providerApple: const AppleDebugProvider(),
-          ),
-        ).thenAnswer((_) async {});
-        when(() => check.setTokenAutoRefreshEnabled(false))
-            .thenAnswer((_) async {});
+        final check = _activeAppCheck(sensitive, projectId: 'test');
         when(check.getLimitedUseToken).thenThrow(
           FirebaseException(
             plugin: 'firebase_app_check',

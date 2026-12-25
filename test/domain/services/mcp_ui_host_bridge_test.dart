@@ -347,14 +347,11 @@ void main() {
         },
       );
 
-      // Embedded resource block must be rejected (matches text-only capability).
-      await bridge.handleIncomingObject(const {
-        'jsonrpc': '2.0',
-        'id': 'msg-res',
-        'method': 'ui/message',
-        'params': {
-          'role': 'user',
-          'content': [
+      for (final (name, content) in [
+        // Embedded resource block must be rejected (matches text-only capability).
+        (
+          'res',
+          const [
             {
               'type': 'resource',
               'resource': {
@@ -364,19 +361,11 @@ void main() {
               },
             },
           ],
-        },
-      });
-      expect(receivedMessages, isEmpty);
-      expect((sent.last['error']! as Map<String, Object?>)['code'], -32602);
-
-      // Mixed text + embedded resource must also be rejected completely.
-      await bridge.handleIncomingObject(const {
-        'jsonrpc': '2.0',
-        'id': 'msg-mixed',
-        'method': 'ui/message',
-        'params': {
-          'role': 'user',
-          'content': [
+        ),
+        // Mixed text + embedded resource must also be rejected completely.
+        (
+          'mixed',
+          const [
             {'type': 'text', 'text': 'Looks harmless'},
             {
               'type': 'resource',
@@ -386,59 +375,53 @@ void main() {
               },
             },
           ],
-        },
-      });
-      expect(receivedMessages, isEmpty);
-      expect((sent.last['error']! as Map<String, Object?>)['code'], -32602);
-
-      // Image and resource_link blocks must also be rejected.
-      for (final block in const <Map<String, Object?>>[
-        {'type': 'image', 'mimeType': 'image/png', 'data': 'AAAA'},
-        {'type': 'resource_link', 'uri': 'file:///doc.md', 'name': 'doc.md'},
-      ]) {
-        await bridge.handleIncomingObject(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': 'msg-${block['type']}',
-          'method': 'ui/message',
-          'params': {
-            'role': 'user',
-            'content': [block],
-          },
-        });
-        expect(receivedMessages, isEmpty);
-        expect((sent.last['error']! as Map<String, Object?>)['code'], -32602);
-      }
-
-      // Oversized text payload must fail closed rather than silently truncate.
-      await bridge.handleIncomingObject(<String, Object?>{
-        'jsonrpc': '2.0',
-        'id': 'msg-big',
-        'method': 'ui/message',
-        'params': {
-          'role': 'user',
-          'content': [
+        ),
+        // Image and resource_link blocks must also be rejected.
+        (
+          'image',
+          const [
+            {'type': 'image', 'mimeType': 'image/png', 'data': 'AAAA'},
+          ],
+        ),
+        (
+          'resource_link',
+          const [
+            {
+              'type': 'resource_link',
+              'uri': 'file:///doc.md',
+              'name': 'doc.md',
+            },
+          ],
+        ),
+        // Oversized text payload must fail closed rather than silently truncate.
+        (
+          'big',
+          [
             {'type': 'text', 'text': 'x' * (kMcpUiMaxModelContextBytes + 128)},
           ],
-        },
-      });
-      expect(receivedMessages, isEmpty);
-      expect((sent.last['error']! as Map<String, Object?>)['code'], -32602);
-
-      // Too many blocks must fail closed rather than dropping trailing blocks.
-      await bridge.handleIncomingObject(<String, Object?>{
-        'jsonrpc': '2.0',
-        'id': 'msg-many',
-        'method': 'ui/message',
-        'params': {
-          'role': 'user',
-          'content': [
+        ),
+        // Too many blocks must fail closed rather than dropping trailing blocks.
+        (
+          'many',
+          [
             for (var i = 0; i <= kMcpUiMaxModelContextBlocks; i++)
               {'type': 'text', 'text': 'item $i'},
           ],
-        },
-      });
-      expect(receivedMessages, isEmpty);
-      expect((sent.last['error']! as Map<String, Object?>)['code'], -32602);
+        ),
+      ]) {
+        await bridge.handleIncomingObject(<String, Object?>{
+          'jsonrpc': '2.0',
+          'id': 'msg-$name',
+          'method': 'ui/message',
+          'params': {'role': 'user', 'content': content},
+        });
+        expect(receivedMessages, isEmpty, reason: name);
+        expect(
+          (sent.last['error']! as Map<String, Object?>)['code'],
+          -32602,
+          reason: name,
+        );
+      }
 
       // Valid text blocks are accepted with unreviewed metadata stripped.
       await bridge.handleIncomingObject(const {
