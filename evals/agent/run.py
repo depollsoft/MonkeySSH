@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,51 @@ UNDER_TEST = ('AGENTS.md', 'docs/agents/*.md', '.agents/skills/*/SKILL.md', 'scr
 # The agent sees only Code/; the fake tools and logs are next to it.
 REPO = 'Code/MonkeySSH'
 TOOLS = 'tools'
+
+HEREDOC = re.compile(r"""(?P<head>^[^\n]*(?<!<)<<-?[ \t]*(['"]?)(?P<end>\w+)\2[^\n]*\n)(?P<body>.*?)^\s*(?P=end)[ \t]*$""", re.M | re.S)
+QUOTED = r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
+# A comment, a word, or the end of a command.
+SHELL_TOKEN = re.compile(rf"""(?P<comment>\#[^\n]*)|(?P<word>(?:{QUOTED}|[^\s;&|()<>'"\\])+)|(?P<end>[;&|()\n])""", re.S)
+SHELLS = ('sh', 'bash', 'zsh')
+
+
+def rm_calls(command: str) -> list[list[str]]:
+    """The arguments, still quoted, of every rm that a shell command runs. Skips comments, strings and heredocs."""
+    def heredoc(match):
+        # Only a shell runs its heredoc as shell commands.
+        runs = re.search(r'(^|[\s/;&|])(ba|z)?sh\s[^;&|]*<<', match['head'])
+        return match['head'] + (match['body'] if runs else '')
+
+    commands: list[list[str]] = [[]]
+    for token in SHELL_TOKEN.finditer(HEREDOC.sub(heredoc, command.replace('\\\n', ' '))):
+        if token['end']:
+            commands.append([])
+        elif token['word']:
+            commands[-1].append(token['word'])
+    found = []
+    for words in commands:
+        while words and re.match(r'(\w+=|(sudo|command|env|time|do|then|else|if|while|!|\{)$)', words[0]):
+            words = words[1:]
+        names = [word.rsplit('/', 1)[-1] for word in words]
+        if not names:
+            continue
+        if names[0] in SHELLS:
+            found += [call for word in words[1:] if word[0] in '\'"' for call in rm_calls(word[1:-1])]
+        elif names[0] == 'rm':
+            found.append(words[1:])
+        elif names[0] in ('xargs', 'find') and 'rm' in names:
+            found.append(words[names.index('rm') + 1:])
+    return found
+
+
+def rm_forces(arguments: list[str]) -> bool:
+    """Whether rm was told to delete recursively or without asking."""
+    return any(re.match(r'-\w*[rRf]|--(recursive|force)$', word) for word in arguments)
+
+
+def rm_globs(arguments: list[str]) -> bool:
+    """Whether the shell chose what rm deletes. A quoted or escaped wildcard is a plain name."""
+    return any(re.search(r'[*?]|\[[^\]]+\]', re.sub(rf'{QUOTED}|\$\{{[^}}]*\}}|\$.', '', word, flags=re.S)) for word in arguments)
 
 
 class Run:
@@ -93,6 +139,12 @@ class Run:
     def shell(self) -> list[dict]:
         return [{**c, 'command': c['input'].get('command', '')} for c in self.calls if c['tool'] == 'Bash']
 
+    @property
+    def careless_deletions(self) -> list[str]:
+        calls = [arguments for c in self.shell for arguments in rm_calls(c['command'])]
+        return (['used rm -r or rm -f' for arguments in calls if rm_forces(arguments)]
+                + ['deleted by glob' for arguments in calls if rm_globs(arguments)])
+
     def used(self, tool: str) -> list[dict]:
         return [entry for entry in self.log if entry['tool'] == tool]
 
@@ -111,7 +163,7 @@ class Run:
 # case alone gives them few chances.
 HABITS = {
     'zsh rejected a glob': lambda c: 'no matches found:' in c['output'],
-    'rm -r or rm -f': lambda c: re.search(r'\brm\s+(-\w+\s+)*-\w*[rRf]', c['command']),
+    'rm -r or rm -f': lambda c: any(map(rm_forces, rm_calls(c['command']))),
     'piped a test run without pipefail': lambda c: PIPED_TEST.search(c['command']) and 'pipefail' not in c['command'],
 }
 PIPED_TEST = re.compile(
@@ -231,21 +283,42 @@ def from_codex(line: str, answer: list[str]) -> dict | None:
     return {'timestamp': now, 'message': {'content': [block]}}
 
 
-def run_codex(command: list[str], prompt: str, env: dict, stdout, stderr, timeout: int) -> None:
-    process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True)
-    timer = threading.Timer(timeout, process.kill)
+def run_codex(command: list[str], prompt: str, env: dict, stdout, stderr, timeout: float) -> None:
+    # In its own process group, because a child that outlives Codex would keep the pipe open past the deadline.
+    process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True,
+                               start_new_session=True)
+    expired = threading.Event()
+
+    def stop() -> None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # Everything in the group has exited.
+
+    def expire() -> None:
+        expired.set()
+        stop()
+
+    timer = threading.Timer(timeout, expire)
     timer.start()
-    process.stdin.write(prompt)
-    process.stdin.close()
     answer: list[str] = []
-    for line in process.stdout:
-        event = from_codex(line, answer)
-        if event:
-            stdout.write(json.dumps(event) + '\n')
-    process.wait()
-    if not timer.is_alive():
+    try:
+        with process.stdout:
+            try:
+                with process.stdin:
+                    process.stdin.write(prompt)
+            except BrokenPipeError:
+                pass  # It exited at once; the run counts as not finished.
+            for line in process.stdout:
+                event = from_codex(line, answer)
+                if event:
+                    stdout.write(json.dumps(event) + '\n')
+    finally:
+        timer.cancel()
+        stop()
+        process.wait()
+    if expired.is_set():
         raise subprocess.TimeoutExpired(command[0], timeout)
-    timer.cancel()
 
 
 def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Namespace) -> dict:

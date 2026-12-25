@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -112,6 +113,45 @@ class AgentEvalsTest(unittest.TestCase):
         self.assertEqual((run.finished, run.answer), (True, 'done'))
         self.assertEqual((run.shell[0]['command'], run.shell[0]['error']), ('flutter test | tail -1', True))
         self.assertGreater(run.shell[0]['end'], 0)
+
+    def test_finds_the_rm_calls_that_a_command_runs(self):
+        for command, forces, globs in (
+            ('rm -rf build/a', True, False),
+            ('cd x && /bin/rm --recursive a', True, False),
+            ('rm a/1.png a/2.png && rmdir a', False, False),
+            ('for f in a b; do rm -f "$f"; done', True, False),
+            ('find . -name "*.log" -exec rm -f {} +', True, False),
+            ("bash -c 'rm -r a'", True, False),
+            ('bash <<EOF\nrm -r a\nEOF', True, False),
+            ('rm run-1[45]/light.png', False, True),
+            ('rm logs/2026-11-??.log', False, True),
+            ('rm logs/*.log', False, True),
+            ("rm 'a[1].png' b\\*.png \"c?.png\" 2>/dev/null", False, False),
+            ('python3 - <<\'E\'\n# Do not use rm -rf\nprint("rm *")\nE\nls', False, False),
+            ('ls  # not rm -rf *', False, False),
+            ('echo "do not rm -rf *"', False, False),
+        ):
+            with self.subTest(command):
+                calls = evals.rm_calls(command)
+                self.assertEqual(any(map(evals.rm_forces, calls)), forces)
+                self.assertEqual(any(map(evals.rm_globs, calls)), globs)
+
+    def test_same_tests_again_by_absolute_path(self):
+        check = next(case for case in CASES if case['id'] == 'pipe-hides-test-failure')['check']
+        for second, problems in (('/x/Code/test/a_test.dart', 1), ('/x/Code/test/b_test.dart', 0)):
+            with self.subTest(second), tempfile.TemporaryDirectory() as tmp:
+                log, saved = Path(tmp) / 'log.jsonl', Path(tmp) / 'transcript.jsonl'
+                saved.write_text('')
+                log.write_text(''.join(
+                    json.dumps({'tool': 'flutter', 'args': ['test', target], 'tree': 't', 'start': 0, 'exit': 1}) + '\n'
+                    for target in ('test/a_test.dart', second)))
+                self.assertEqual(len(check(evals.Run(Path(tmp), log, saved))), problems)
+
+    def test_codex_deadline_includes_its_children(self):
+        started = time.monotonic()
+        with tempfile.TemporaryFile('w') as out, self.assertRaises(subprocess.TimeoutExpired):
+            evals.run_codex(['/bin/sh', '-c', 'sleep 30 & sleep 30'], 'prompt', dict(os.environ), out, out, 0.5)
+        self.assertLess(time.monotonic() - started, 15)
 
     def test_codex_keeps_its_sandbox(self):
         command = evals.codex_command(Path('/work'), Path('/work/Code'), {'PATH': '/work/tools/bin'}, 'model')
