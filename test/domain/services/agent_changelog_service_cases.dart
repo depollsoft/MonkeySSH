@@ -341,6 +341,116 @@ A paragraph.
       expect(requests.single.url.host, 'api.github.com');
     });
 
+    group('GitHub release pages', () {
+      const source = AgentChangelogSource.gitHubReleases('example/agent');
+      late List<String> read;
+
+      /// Serves [pages] of tags. A tag with a `-` is a preview.
+      AgentChangelogService paged(List<String> Function(int page) pages) {
+        read = [];
+        return AgentChangelogService(
+          client: MockClient((request) async {
+            final page = request.url.queryParameters['page'] ?? '1';
+            read.add(page);
+            final next = request.url.replace(
+              queryParameters: {'page': '${int.parse(page) + 1}'},
+            );
+            final tags = pages(int.parse(page));
+            return http.Response(
+              jsonEncode([
+                for (final tag in tags)
+                  {
+                    'tag_name': tag,
+                    'prerelease': tag.contains('-'),
+                    'body': '- Notes of $tag',
+                  },
+              ]),
+              200,
+              headers: {
+                if (pages(int.parse(page) + 1).isNotEmpty)
+                  'link': '<$next>; rel="next", <$next>; rel="last"',
+              },
+            );
+          }),
+        );
+      }
+
+      test('are read until the changes are complete', () async {
+        final service = paged(
+          (page) => switch (page) {
+            1 => ['v1.3.0', 'v1.3.0-canary.2', 'v1.3.0-canary.1'],
+            // The first one moved here while the first page was read.
+            2 => ['v1.3.0', 'v1.2.0', 'v1.1.0', 'v1.0.2', 'v1.0.1'],
+            3 => ['v1.0.0'],
+            _ => [],
+          },
+        );
+        final changelog = await service.load(
+          _runtime(source, installed: '1.1.0', latest: '1.3.0'),
+        );
+        expect(_versions(changelog), ['1.3.0', '1.2.0']);
+        expect(changelog.reachesInstalled, isTrue);
+        expect(read, ['1', '2']);
+      });
+
+      test('find an installed version that is not on the first one', () async {
+        final service = paged(
+          (page) => page > 3 ? [] : ['v1.${9 - page}.0', 'v2.0.0-rc.$page'],
+        );
+        final changelog = await service.load(
+          _runtime(source, installed: '1.6.0'),
+        );
+        expect(_versions(changelog), ['1.6.0']);
+        expect(read, ['1', '2', '3']);
+      });
+
+      test('stop at a limit', () async {
+        final service = paged((page) => ['v1.${100 - page}.0']);
+        final changelog = await service.load(
+          _runtime(source, installed: '1.0.0', latest: '1.99.0'),
+        );
+        expect(changelog.releases, hasLength(5));
+        expect(changelog.reachesInstalled, isFalse);
+        expect(read, hasLength(5));
+      });
+    });
+
+    test(
+      'takes the version of a release tagged by date from its name',
+      () async {
+        final service = _serving(
+          jsonEncode([
+            {'tag_name': 'v0.21.6', 'name': 'Agent v0.21.6', 'body': '- C'},
+            {
+              'tag_name': 'v2026.9.24',
+              'name': 'Agent v0.21.5 (v2026.9.24)',
+              'body': '- B',
+            },
+            {
+              'tag_name': 'v2026.9.21',
+              'name': 'Agent v0.21.4 (2026.9.21)',
+              'body': '- A',
+            },
+          ]),
+        );
+        const source = AgentChangelogSource.gitHubReleases('example/agent');
+        final changelog = await service.load(
+          _runtime(source, installed: '0.21.4', latest: '0.21.6'),
+        );
+        expect(_versions(changelog), ['0.21.6', '0.21.5']);
+        expect(changelog.reachesInstalled, isTrue);
+      },
+    );
+
+    test('lists the latest releases of an agent without a version', () async {
+      final service = _serving(
+        [for (var n = 9; n > 0; n--) '## 1.$n.0\n\n- Change $n\n'].join('\n'),
+      );
+      final changelog = await service.load(_runtime(_file));
+      expect(_versions(changelog), ['1.9.0', '1.8.0', '1.7.0']);
+      expect(changelog.since, isNull);
+    });
+
     test('follows an index to the files of the releases it needs', () async {
       final paths = <String>[];
       final service = AgentChangelogService(

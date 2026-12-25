@@ -52,6 +52,10 @@ class AgentChangelogService {
   /// Most per-release files read from a [AgentChangelogFormat.markdownIndex].
   static const _maxReleaseFiles = 10;
 
+  /// Most pages read from the GitHub releases API, which allows an address 60
+  /// requests an hour.
+  static const _maxReleasePages = 5;
+
   /// Releases listed when there is no update. Reading for an update also goes
   /// this far past the installed version, because a patch to an older release
   /// line can be listed above newer releases.
@@ -137,8 +141,13 @@ class AgentChangelogService {
     final since = range.since;
     final newer = <AgentChangelogRelease>[];
     final others = <AgentChangelogRelease>[];
+    // A release published between two page reads moves the last one of the
+    // first page onto the second.
+    final seen = <String>{};
     await for (final release in releases) {
-      if (range.excludes(release.version)) continue;
+      if (range.excludes(release.version) || !seen.add(release.version)) {
+        continue;
+      }
       if (range.isNew(release.version)) {
         newer.add(release);
         if (newer.length >= _maxReleases) break;
@@ -224,49 +233,58 @@ class AgentChangelogService {
   Stream<AgentChangelogRelease> _gitHubReleases(
     AgentChangelogSource source,
   ) async* {
-    final bytes = await _get(
-      Uri.parse(source.url),
-      accept: 'application/vnd.github+json',
-    );
-    // Decoded as it arrives, so that a large reply never blocks a frame.
-    final decoded = await bytes
-        .transform(utf8.decoder.fuse(json.decoder))
-        .single;
-    if (decoded is! List<Object?>) {
-      throw const AgentChangelogException('Could not read the changelog.');
-    }
-    for (final entry in decoded) {
-      if (entry is! Map<String, Object?> ||
-          entry['draft'] == true ||
-          entry['prerelease'] == true) {
-        continue;
+    Uri? next = Uri.parse(source.url);
+    // Previews can fill most of a page. The next one is only read when the
+    // listener still wants more releases.
+    for (var page = 0; next != null && page < _maxReleasePages; page++) {
+      final reply = await _get(next, accept: 'application/vnd.github+json');
+      // Decoded as it arrives, so that a large reply never blocks a frame.
+      final decoded = await reply.body
+          .transform(utf8.decoder.fuse(json.decoder))
+          .single;
+      if (decoded is! List<Object?>) {
+        throw const AgentChangelogException('Could not read the changelog.');
       }
-      final version = _versionPattern.firstMatch(
-        entry['tag_name'] as String? ?? '',
-      )?[0];
-      if (version == null) continue;
-      final published = DateTime.tryParse(
-        entry['published_at'] as String? ?? '',
-      )?.toLocal();
-      yield _release(
-        version,
-        const LineSplitter().convert(entry['body'] as String? ?? ''),
-        date: published == null
-            ? null
-            : DateTime.utc(published.year, published.month, published.day),
-        page: Uri.parse(source.page),
-      );
+      for (final entry in decoded) {
+        if (entry is! Map<String, Object?> ||
+            entry['draft'] == true ||
+            entry['prerelease'] == true) {
+          continue;
+        }
+        // Hermes used to tag a release with its date and only give the version
+        // in its name.
+        final version =
+            _versionPattern.firstMatch(entry['name'] as String? ?? '')?[0] ??
+            _versionPattern.firstMatch(entry['tag_name'] as String? ?? '')?[0];
+        if (version == null) continue;
+        final published = DateTime.tryParse(
+          entry['published_at'] as String? ?? '',
+        )?.toLocal();
+        yield _release(
+          version,
+          const LineSplitter().convert(entry['body'] as String? ?? ''),
+          date: published == null
+              ? null
+              : DateTime.utc(published.year, published.month, published.day),
+          page: Uri.parse(source.page),
+        );
+      }
+      final link = _nextPagePattern.firstMatch(reply.headers['link'] ?? '');
+      next = link == null ? null : next.resolve(link[1]!);
     }
   }
 
   Stream<String> _lines(Uri url) async* {
-    final bytes = await _get(url, accept: 'text/plain, */*;q=0.5');
-    yield* bytes
+    final reply = await _get(url, accept: 'text/plain, */*;q=0.5');
+    yield* reply.body
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter());
   }
 
-  Future<Stream<List<int>>> _get(Uri url, {required String accept}) async {
+  Future<({Stream<List<int>> body, Map<String, String> headers})> _get(
+    Uri url, {
+    required String accept,
+  }) async {
     final response = await _client
         .send(
           http.Request('GET', url)
@@ -281,7 +299,7 @@ class AgentChangelogService {
       unawaited(body.listen(null, onError: (Object _) {}).cancel());
       throw const AgentChangelogException('Could not read the changelog.');
     }
-    return _capped(body);
+    return (body: _capped(body), headers: response.headers);
   }
 
   static Stream<List<int>> _capped(Stream<List<int>> body) async* {
@@ -341,6 +359,7 @@ final _versionPattern = RegExp(_version);
 final _versionHeadingPattern = RegExp(
   '^##\\s+\\[?v?($_version)(?![0-9A-Za-z.])(.*)\$',
 );
+final _nextPagePattern = RegExp('<([^>]+)>; *rel="next"');
 final _indexLinkPattern = RegExp('\\[v?($_version)\\]\\(([^)\\s]+\\.md)\\)');
 final _isoDatePattern = RegExp(r'\b(\d{4})-(\d{2})-(\d{2})\b');
 final _fencePattern = RegExp(r'^\s*(`{3,}|~{3,})');
