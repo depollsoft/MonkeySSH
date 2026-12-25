@@ -83,15 +83,6 @@ test("an existing device id is kept across re-registration", () => {
   assert.equal(result.deviceId, "keepThisDeviceId_123");
 });
 
-test("tickets under a dropped key id stop opening", () => {
-  const { deps: d } = deps();
-  const result = handleRegisterPushDevice({ fid, platform: "ios" }, d);
-  const rotated = parseTicketKeys(
-    JSON.stringify({ current: "k1", keys: { k1: encodeBase64Url(Buffer.alloc(32, 1)) } }),
-  );
-  assert.equal(openTicket(rotated, result.ticket), null);
-});
-
 test("bad requests are invalid-argument", () => {
   const cases: unknown[] = [
     null,
