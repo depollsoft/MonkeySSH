@@ -401,7 +401,8 @@ jobs:
        inputs.build-macos)
     # Use Apple's verifier on a Mac only for a matching signed cache entry.
     runs-on: ${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubicloud-standard-4' }}
-    timeout-minutes: 10
+    # Leaves room for the wait for the signed Windows helpers below.
+    timeout-minutes: 20
     steps:
       - name: Checkout resolved source SHA
         uses: actions/checkout@v7.0.1
@@ -481,6 +482,7 @@ jobs:
           source: artifact
           artifact-name: ${{ inputs.signed-windows-artifact-name }}
           path: ${{ runner.temp }}/windows-signed
+          producer: Verify signed Windows helpers
           wait-seconds: '600'
 
       # A PR head from before Windows signing has no packaging script.

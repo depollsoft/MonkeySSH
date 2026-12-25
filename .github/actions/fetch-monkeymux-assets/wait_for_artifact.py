@@ -12,13 +12,16 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # The jobs that build, sign and package the helpers, in whichever workflow.
 PRODUCERS = re.compile(
     r'(^|/ )(Authorize Windows signing|Build unsigned Windows helpers|Sign Windows helpers'
     r'|Verify signed Windows helpers|Build MonkeyMux Assets)$')
-POLL_SECONDS = 5
+# GITHUB_TOKEN allows 1,000 requests an hour for the whole repository.
+POLL_SECONDS = 10
+POLLS_PER_JOB_CHECK = 3
 
 
 def fetch(path):
@@ -45,44 +48,48 @@ def blocked_by(jobs):
     return None
 
 
-def packaged(jobs):
-    """Whether the job that uploads last has finished.
+def wait(name, producer, timeout, get=fetch, clock=time.monotonic, sleep=time.sleep):
+    """Return None once `name` exists, or the reason it will not.
 
-    Calls that reuse another call's artifact list a skipped job of this name.
+    `producer` is the job that uploads it. A re-run still lists the artifacts of
+    earlier attempts, so there that job must have succeeded in this attempt too.
     """
-    return any(job['name'].split(' / ')[-1] == 'Build MonkeyMux Assets'
-               and job['conclusion'] == 'success' for job in jobs)
-
-
-def wait(name, timeout, get=fetch, clock=time.monotonic, sleep=time.sleep):
-    """Return None once `name` exists, or the reason it will not."""
     attempt = os.environ['GITHUB_RUN_ATTEMPT']
+    query = urllib.parse.urlencode({'name': name, 'per_page': 100})
     deadline = clock() + timeout
-    finished_without_it = 0
+    polls = finished_without_it = 0
     while True:
         try:
-            artifacts = get(f'/artifacts?name={name}&per_page=100')['artifacts']
-            if any(not artifact['expired'] for artifact in artifacts):
+            found = any(not artifact['expired'] for artifact in get(f'/artifacts?{query}')['artifacts'])
+            if found and attempt == '1':
                 return None
-            jobs = get(f'/attempts/{attempt}/jobs?per_page=100')['jobs']
-            reason = blocked_by(jobs)
-            if reason:
-                return reason
-            # The artifact list can lag behind the job list for a moment.
-            finished_without_it += packaged(jobs)
-            if finished_without_it > 6:
-                return 'The job that builds it succeeded without uploading it.'
+            if found or polls % POLLS_PER_JOB_CHECK == 0:
+                jobs = get(f'/attempts/{attempt}/jobs?per_page=100')['jobs']
+                reason = blocked_by(jobs)
+                if reason:
+                    return reason
+                # Calls that reuse another call's artifact list a skipped job of
+                # this name.
+                if any(job['name'].split(' / ')[-1] == producer
+                       and job['conclusion'] == 'success' for job in jobs):
+                    if found:
+                        return None
+                    # The artifact list can lag behind the job list for a moment.
+                    finished_without_it += 1
+                    if finished_without_it > 2:
+                        return f'"{producer}" succeeded without uploading it.'
         except (urllib.error.URLError, TimeoutError, ValueError) as error:
             print(f'::warning::Could not read this run: {error}', flush=True)
+        polls += 1
         if clock() >= deadline:
             return f'It did not appear within {timeout} seconds.'
         sleep(POLL_SECONDS)
 
 
 def main():
-    name = sys.argv[1]
+    name, producer, timeout = sys.argv[1:]
     started = time.monotonic()
-    reason = wait(name, int(sys.argv[2]))
+    reason = wait(name, producer, int(timeout))
     if reason:
         print(f'::error title=Missing {name}::{reason}')
         return 1

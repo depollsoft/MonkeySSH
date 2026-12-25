@@ -22,6 +22,10 @@ inputs:
       artifact. '0' expects it to exist. Needs `actions: read`.
     required: false
     default: '0'
+  producer:
+    description: Name of the job that uploads the artifact, for wait-seconds.
+    required: false
+    default: Build MonkeyMux Assets
   path:
     description: Where to put the downloaded artifact.
     required: false
@@ -58,8 +62,9 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        PRODUCER: ${{ inputs.producer }}
         WAIT_SECONDS: ${{ inputs.wait-seconds }}
-      run: python3 "$GITHUB_ACTION_PATH/wait_for_artifact.py" "$ARTIFACT_NAME" "$WAIT_SECONDS"
+      run: python3 "$GITHUB_ACTION_PATH/wait_for_artifact.py" "$ARTIFACT_NAME" "$PRODUCER" "$WAIT_SECONDS"
 
     - name: Download MonkeyMux assets artifact
       if: inputs.source == 'artifact'
