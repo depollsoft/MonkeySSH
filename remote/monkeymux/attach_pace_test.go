@@ -55,16 +55,17 @@ func expectQuiet(t *testing.T, reads chan string, period time.Duration) {
 
 func TestPacedClientReceivesBatches(t *testing.T) {
 	const pace = 400 * time.Millisecond
-	client, reads := pacedPeer(t, pace)
+	// Too long to end while the batch is put together, however slow the machine.
+	client, reads := pacedPeer(t, time.Hour)
 	started := time.Now()
 	client.enqueue([]byte("first"), false)
 	if got := readWithin(t, reads, 200*time.Millisecond); got != "first" {
 		t.Fatalf("leading output = %q", got)
 	}
-	// Without sleeps: a slow machine can stretch those past the pace.
 	for range 20 {
 		client.enqueue([]byte("."), false)
 	}
+	client.setPace(pace)
 	got := readWithin(t, reads, testHangGuard)
 	if waited := time.Since(started); waited < pace {
 		t.Fatalf("batch came after %v, want no sooner than %v", waited, pace)

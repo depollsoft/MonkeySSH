@@ -135,9 +135,9 @@ func attachHistoryTest(t *testing.T, bridge *acpBridge) historyTestAttach {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// No deadline: building a page is work for the CPU, which other tests
-		// share, and not a wait for something that may never come.
-		_ = peer.SetReadDeadline(time.Time{})
+		// Building a page is work for the CPU, which other tests share, so the
+		// limit only ends a wait for a reply that never comes.
+		_ = peer.SetReadDeadline(time.Now().Add(time.Minute))
 		frame, err := readAcpWireFrame(reader)
 		if err != nil {
 			t.Fatal(err)
