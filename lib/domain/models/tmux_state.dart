@@ -519,31 +519,9 @@ class TmuxWindow {
     return agentSessionIdFromLaunchCommand(paneStartCommand, tool: tool);
   }
 
-  /// Short coding-agent session label suitable for secondary UI text.
-  String? get _agentSessionLabel {
-    final title = _normalizedTmuxTitle(agentSessionTitle);
-    if (title != null && title.isNotEmpty) {
-      final tool = foregroundAgentTool;
-      return tool == null ? title : '${tool.label} · $title';
-    }
-    final id = agentSessionId;
-    if (id == null || id.isEmpty) return null;
-    return 'active session';
-  }
-
   /// Live coding-agent session title suitable for primary UI text.
-  String? get agentSessionDisplayTitle {
-    final title = _normalizedTmuxTitle(agentSessionTitle);
-    if (title == null || title.isEmpty) return null;
-    return title;
-  }
-
-  /// Agent-aware title, preferring live session metadata when available.
-  String? get _agentContextTitle {
-    final sessionTitle = agentSessionDisplayTitle;
-    if (sessionTitle != null) return sessionTitle;
-    return _agentFallbackContextTitle;
-  }
+  String? get agentSessionDisplayTitle =>
+      _normalizedTmuxTitle(agentSessionTitle);
 
   String? get _agentFallbackContextTitle {
     final tool = foregroundAgentTool;
@@ -700,8 +678,10 @@ class TmuxWindow {
       name,
       stripPlaceholderPrefix: true,
     );
-    final sessionLabel = _agentSessionLabel;
-    final agentTitle = _agentContextTitle;
+    final sessionLabel = agentSessionId?.isNotEmpty ?? false
+        ? 'active session'
+        : null;
+    final agentTitle = _agentFallbackContextTitle;
     if (agentTitle != null && display == agentTitle) {
       return sessionLabel == display ? null : sessionLabel;
     }
@@ -1249,18 +1229,6 @@ class ToolSessionInfo {
     return '${diff.inDays ~/ 7}w ago';
   }
 
-  /// A compact absolute + relative timestamp label for session lists.
-  String get lastUpdatedLabel {
-    if (lastActive == null) return '';
-    final localTime = lastActive!.toLocal();
-    final now = DateTime.now();
-    final month = _monthAbbreviations[localTime.month - 1];
-    final dateLabel = localTime.year == now.year
-        ? '$month ${localTime.day}'
-        : '$month ${localTime.day}, ${localTime.year}';
-    return '$dateLabel | $timeAgoLabel';
-  }
-
   @override
   String toString() =>
       'ToolSessionInfo(tool: $toolName, id: $sessionId, '
@@ -1276,21 +1244,6 @@ class ToolSessionInfo {
   @override
   int get hashCode => Object.hash(toolName, sessionId);
 }
-
-const _monthAbbreviations = <String>[
-  'Jan',
-  'Feb',
-  'Mar',
-  'Apr',
-  'May',
-  'Jun',
-  'Jul',
-  'Aug',
-  'Sep',
-  'Oct',
-  'Nov',
-  'Dec',
-];
 
 /// Returns whether [value] is a stable tmux window ID such as `@7`.
 bool isValidTmuxWindowId(String value) => _tmuxWindowIdPattern.hasMatch(value);
@@ -1517,8 +1470,6 @@ String? _windowContextLabelFromPath(String? value) {
   }
   return parts.last;
 }
-
-// ── tmux command helpers ──────────────────────────────────────────────────
 
 /// tmux command fragment that disables tmux's built-in status bar.
 const tmuxDisableStatusBarCommand = r'\; set status off';

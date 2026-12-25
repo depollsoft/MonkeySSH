@@ -86,7 +86,6 @@ class _FakePromoteConnector
   int? lastPromoteConnectionId;
   int _nextBridge = 1;
 
-  String nextPromotedAgentTool = 'claude';
   String nextPromotedSessionId = '11111111-1111-4111-8111-111111111111';
 
   _MinimalAcpTransport? transportFor(String bridgeId) => _transports[bridgeId];
@@ -120,8 +119,6 @@ class _FakePromoteConnector
     lastPromoteConnectionId = connectionId;
     return MonkeyMuxWindowPromoteResult(
       bridgeId: _allocBridgeId(),
-      windowId: windowId,
-      agentTool: nextPromotedAgentTool,
       agentSessionId: nextPromotedSessionId,
     );
   }

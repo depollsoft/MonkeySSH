@@ -2570,20 +2570,17 @@ class MonkeyMuxService
     }, priority: priority);
     final rawData = response.data?.trim();
     String? bridgeId;
-    String? promotedWindowId;
     if (rawData != null && rawData.isNotEmpty) {
       try {
         final decoded = jsonDecode(rawData);
         if (decoded is Map<String, Object?>) {
           bridgeId = (decoded['bridgeId'] as String?)?.trim();
-          promotedWindowId = (decoded['windowId'] as String?)?.trim();
         }
       } on FormatException {
         bridgeId = null;
       }
     }
     bridgeId ??= response.window?.nativeAcpBridgeId?.trim();
-    promotedWindowId ??= response.window?.id?.trim() ?? normalizedWindowId;
     final agentTool = response.agentTool?.trim() ?? '';
     final agentSessionId = response.agentSessionId?.trim() ?? '';
     if (bridgeId == null ||
@@ -2597,10 +2594,7 @@ class MonkeyMuxService
     }
     return MonkeyMuxWindowPromoteResult(
       bridgeId: bridgeId,
-      windowId: promotedWindowId,
-      agentTool: agentTool,
       agentSessionId: agentSessionId,
-      window: response.window,
     );
   }
 

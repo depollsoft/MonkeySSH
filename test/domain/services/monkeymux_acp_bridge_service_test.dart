@@ -7580,8 +7580,6 @@ touch "$HOME/installed"
           capturedCwd = invocation.namedArguments[#cwd] as String?;
           return const MonkeyMuxWindowPromoteResult(
             bridgeId: _otherBridgeId,
-            windowId: '@3',
-            agentTool: 'claude',
             agentSessionId: '11111111-1111-4111-8111-111111111111',
           );
         });
@@ -7606,7 +7604,6 @@ touch "$HOME/installed"
         );
 
         expect(result.bridgeId, _otherBridgeId);
-        expect(result.windowId, '@3');
         expect(capturedCwd, r'C:\Users\demo\repo');
         expect(
           capturedCommand,

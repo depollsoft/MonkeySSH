@@ -94,18 +94,12 @@ BoundedTerminalCommandOutput boundTerminalCommandOutput(
 AcpPendingComposerContext buildTerminalCommandEscalationContext({
   required TerminalCommandBlock block,
   String? fallbackWorkingDirectory,
-  int maxOutputBytes = kTerminalCommandEscalationMaxOutputBytes,
-  int maxOutputLines = kTerminalCommandEscalationMaxOutputLines,
 }) {
   final cwd = (block.workingDirectory?.trim().isNotEmpty ?? false)
       ? block.workingDirectory!.trim()
       : fallbackWorkingDirectory?.trim();
   final command = block.command.trim();
-  final bounded = boundTerminalCommandOutput(
-    block.output,
-    maxBytes: maxOutputBytes,
-    maxLines: maxOutputLines,
-  );
+  final bounded = boundTerminalCommandOutput(block.output);
 
   final contextBuffer = StringBuffer()..writeln('Terminal command context:');
   if (cwd != null && cwd.isNotEmpty) {
