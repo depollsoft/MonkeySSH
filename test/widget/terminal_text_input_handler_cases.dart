@@ -17,188 +17,13 @@ import '../helpers/terminal_input_helpers.dart';
 
 const _deleteDetectionMarker = '\u200B\u200B';
 const _terminalShiftEnterNewlineInput = '\n';
-
-typedef _LoggedEditingState = ({
-  String text,
-  int selectionBase,
-  int selectionExtent,
-  int composingBase,
-  int composingExtent,
-});
+const _editingValue = editingValue;
+const _terminalKeyOutput = terminalKeyOutput;
 
 typedef _ComparisonResult = ({
-  _LoggedEditingState finalState,
-  List<_LoggedEditingState> echoedStates,
+  LoggedEditingState finalState,
+  List<LoggedEditingState> echoedStates,
 });
-
-TextEditingValue _editingValue(
-  String userText, {
-  required int selectionOffset,
-  TextRange composing = TextRange.empty,
-}) => TextEditingValue(
-  text: '$_deleteDetectionMarker$userText',
-  selection: TextSelection.collapsed(
-    offset: _deleteDetectionMarker.length + selectionOffset,
-  ),
-  composing: composing == TextRange.empty
-      ? TextRange.empty
-      : TextRange(
-          start: _deleteDetectionMarker.length + composing.start,
-          end: _deleteDetectionMarker.length + composing.end,
-        ),
-);
-
-String _terminalKeyOutput(
-  TerminalKey key, {
-  bool shift = false,
-  bool alt = false,
-  bool ctrl = false,
-}) {
-  final output = <String>[];
-  Terminal(onOutput: output.add)
-      .keyInput(key, shift: shift, alt: alt, ctrl: ctrl);
-  return output.join();
-}
-
-int _normalizeOffsetToUserSpace(int offset, int prefixLength, int maxLength) {
-  if (offset < 0) {
-    return offset;
-  }
-  final normalized = offset - prefixLength;
-  if (normalized < 0) {
-    return 0;
-  }
-  if (normalized > maxLength) {
-    return maxLength;
-  }
-  return normalized;
-}
-
-_LoggedEditingState _loggedStateFromTextEditingValue(TextEditingValue value) =>
-    (
-      text: value.text,
-      selectionBase: value.selection.baseOffset,
-      selectionExtent: value.selection.extentOffset,
-      composingBase: value.composing.start,
-      composingExtent: value.composing.end,
-    );
-
-TextEditingValue _terminalEditingValueFromUserValue(TextEditingValue value) {
-  const prefixLength = _deleteDetectionMarker.length;
-  final selection = value.selection.isValid
-      ? TextSelection(
-          baseOffset: prefixLength + value.selection.baseOffset,
-          extentOffset: prefixLength + value.selection.extentOffset,
-          affinity: value.selection.affinity,
-          isDirectional: value.selection.isDirectional,
-        )
-      : value.selection;
-  final composing = value.composing.isValid && !value.composing.isCollapsed
-      ? TextRange(
-          start: prefixLength + value.composing.start,
-          end: prefixLength + value.composing.end,
-        )
-      : value.composing;
-  return TextEditingValue(
-    text: '$_deleteDetectionMarker${value.text}',
-    selection: selection,
-    composing: composing,
-  );
-}
-
-_LoggedEditingState _loggedStateFromSetEditingStateCall(
-  MethodCall call, {
-  bool stripTerminalMarker = false,
-}) {
-  final arguments = call.arguments as Map<dynamic, dynamic>;
-  var text = arguments['text'] as String? ?? '';
-  var selectionBase = arguments['selectionBase'] as int? ?? -1;
-  var selectionExtent = arguments['selectionExtent'] as int? ?? -1;
-  var composingBase = arguments['composingBase'] as int? ?? -1;
-  var composingExtent = arguments['composingExtent'] as int? ?? -1;
-
-  if (stripTerminalMarker && text.startsWith(_deleteDetectionMarker)) {
-    const prefixLength = _deleteDetectionMarker.length;
-    text = text.substring(prefixLength);
-    selectionBase = _normalizeOffsetToUserSpace(
-      selectionBase,
-      prefixLength,
-      text.length,
-    );
-    selectionExtent = _normalizeOffsetToUserSpace(
-      selectionExtent,
-      prefixLength,
-      text.length,
-    );
-    if (composingBase >= 0) {
-      composingBase = _normalizeOffsetToUserSpace(
-        composingBase,
-        prefixLength,
-        text.length,
-      );
-      composingExtent = _normalizeOffsetToUserSpace(
-        composingExtent,
-        prefixLength,
-        text.length,
-      );
-    }
-  }
-
-  return (
-    text: text,
-    selectionBase: selectionBase,
-    selectionExtent: selectionExtent,
-    composingBase: composingBase,
-    composingExtent: composingExtent,
-  );
-}
-
-List<_LoggedEditingState> _setEditingStateStates(
-  Iterable<MethodCall> log, {
-  bool stripTerminalMarker = false,
-}) => log
-    .where((call) => call.method == 'TextInput.setEditingState')
-    .map(
-      (call) => _loggedStateFromSetEditingStateCall(
-        call,
-        stripTerminalMarker: stripTerminalMarker,
-      ),
-    )
-    .toList(growable: false);
-
-_LoggedEditingState _loggedTerminalClientState(TextEditingValue value) {
-  const prefixLength = _deleteDetectionMarker.length;
-  final text = value.text.startsWith(_deleteDetectionMarker)
-      ? value.text.substring(prefixLength)
-      : value.text;
-  return (
-    text: text,
-    selectionBase: _normalizeOffsetToUserSpace(
-      value.selection.baseOffset,
-      prefixLength,
-      text.length,
-    ),
-    selectionExtent: _normalizeOffsetToUserSpace(
-      value.selection.extentOffset,
-      prefixLength,
-      text.length,
-    ),
-    composingBase: value.composing.isValid && !value.composing.isCollapsed
-        ? _normalizeOffsetToUserSpace(
-            value.composing.start,
-            prefixLength,
-            text.length,
-          )
-        : -1,
-    composingExtent: value.composing.isValid && !value.composing.isCollapsed
-        ? _normalizeOffsetToUserSpace(
-            value.composing.end,
-            prefixLength,
-            text.length,
-          )
-        : -1,
-  );
-}
 
 Future<_ComparisonResult> _runTextFieldSequence(
   WidgetTester tester,
@@ -225,8 +50,8 @@ Future<_ComparisonResult> _runTextFieldSequence(
   }
 
   final result = (
-    finalState: _loggedStateFromTextEditingValue(controller.value),
-    echoedStates: _setEditingStateStates(tester.testTextInput.log),
+    finalState: loggedStateFromTextEditingValue(controller.value),
+    echoedStates: setEditingStateStates(tester.testTextInput.log),
   );
 
   await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
@@ -261,7 +86,7 @@ Future<_ComparisonResult> _runTerminalSequence(
 
   for (final value in userValues) {
     tester.testTextInput.updateEditingValue(
-      _terminalEditingValueFromUserValue(value),
+      terminalEditingValueFromUserValue(value),
     );
     await tester.pump();
   }
@@ -269,8 +94,8 @@ Future<_ComparisonResult> _runTerminalSequence(
   final client =
       tester.state(find.byType(TerminalTextInputHandler)) as TextInputClient;
   final result = (
-    finalState: _loggedTerminalClientState(client.currentTextEditingValue!),
-    echoedStates: _setEditingStateStates(
+    finalState: loggedTerminalClientState(client.currentTextEditingValue!),
+    echoedStates: setEditingStateStates(
       tester.testTextInput.log,
       stripTerminalMarker: true,
     ),

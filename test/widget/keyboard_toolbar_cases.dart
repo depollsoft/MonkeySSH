@@ -12,22 +12,11 @@ import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
+import '../helpers/terminal_input_helpers.dart';
 import '../helpers/tooltip_finder.dart';
 import '../helpers/view_size.dart';
 
 const _terminalShiftEnterNewlineInput = '\n';
-
-String _terminalKeyOutput(
-  TerminalKey key, {
-  bool shift = false,
-  bool alt = false,
-  bool ctrl = false,
-}) {
-  final output = <String>[];
-  Terminal(onOutput: output.add)
-      .keyInput(key, shift: shift, alt: alt, ctrl: ctrl);
-  return output.join();
-}
 
 /// The menu indicator in the corner of a key that opens a menu.
 Finder _menuIndicator(String tooltip) => find.descendant(
@@ -2285,7 +2274,7 @@ void registerKeyboardToolbarTests() {
 
           expect(output, [
             '\x1bOP',
-            _terminalKeyOutput(TerminalKey.f5, shift: true),
+            terminalKeyOutput(TerminalKey.f5, shift: true),
           ]);
           expect(output.last, '\x1b[15;2~');
           expect(controller.isShiftActive, isFalse);
@@ -2367,7 +2356,7 @@ void registerKeyboardToolbarTests() {
         await tester.pump();
 
         expect(callCount, 1);
-        expect(output, contains(_terminalKeyOutput(TerminalKey.enter)));
+        expect(output, contains(terminalKeyOutput(TerminalKey.enter)));
       });
 
       testWidgets('Tab ignores the system keyboard shift state', (
