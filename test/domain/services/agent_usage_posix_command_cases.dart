@@ -39,6 +39,34 @@ void registerDomainServicesAgentUsagePosixCommandTests() {
     );
 
     test(
+      'missing Node is reported by the cached command, not as a cache miss',
+      () async {
+        final result = await Process.run(
+          '/bin/sh',
+          [
+            '-c',
+            buildCachedPosixAgentUsageCommand(
+              sha256Hex: 'a' * 64,
+              agents: const {'claude': '/bin/claude'},
+            ),
+          ],
+          environment: {'PATH': '/nonexistent'},
+          includeParentEnvironment: false,
+        );
+        final output = result.stdout as String;
+        expect(output, isNot(contains(posixAgentUsageCacheMissMarker)));
+        expect(
+          parseAgentUsageOutput(
+            output,
+            checkedAt: DateTime.utc(2026),
+          )['claude']!.status,
+          AgentUsageStatus.runtimeUnavailable,
+        );
+      },
+      skip: Platform.isWindows,
+    );
+
+    test(
       'available Node receives literal bootstrap and encoded selections',
       () async {
         final dir = await Directory.systemTemp.createTemp('usage-node-');
