@@ -486,7 +486,18 @@ func TestAcpHistoryStandInNamesWhatItLeavesOut(t *testing.T) {
 		},
 		"metadata": {
 			`"toolCallId":"t","status":"completed","_meta":{"trace":"` + large + `"}`,
-			[]string{`"status":"completed"`}, []string{`"_meta"`},
+			[]string{`"status":"completed"`}, []string{`"trace"`},
+		},
+		"terminal output": {
+			`"toolCallId":"t","_meta":{"trace":"` + large + `","claudeCode":{"parentToolUseId":"p"},` +
+				`"terminal_output":{"terminal_id":"x","data":"` + large + `"}}`,
+			[]string{`"data":"\r\n` + acpHistoryLeftOutNote, `"terminal_id":"x"`, `"parentToolUseId":"p"`},
+			[]string{`"trace"`},
+		},
+		"terminal output among much else": {
+			`"toolCallId":"t","_meta":{"a":"` + large[:4000] + `","b":"` + large[:4000] + `",` +
+				`"terminal_output_delta":{"terminal_id":"x","data":"` + large + `"}}`,
+			[]string{`"data":"\r\n` + acpHistoryLeftOutNote, `"terminal_id":"x"`}, []string{`"a"`},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -506,6 +517,44 @@ func TestAcpHistoryStandInNamesWhatItLeavesOut(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Some agents give their messages no ID. A chat takes the pieces of one for a
+// single message only when they come together.
+func TestAcpHistoryPagesKeepAMessageWithoutAnIDTogether(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	piece := strings.Repeat("x", 60*1024)
+	want := publishHistoryTurns(t, bridge, 0, 2, 200*1024)
+	for reply := range 3 {
+		// More than a page takes.
+		for step := range 15 {
+			said := fmt.Sprintf("reply %d.%d", reply, step)
+			publishTranscriptTest(t, bridge, historyTestUpdate("root", "agent_message_chunk",
+				fmt.Sprintf(`"content":{"type":"text","text":%q}`, said+strings.Repeat(" ", len(piece)))))
+			want = append(want, said)
+		}
+		want = append(want, publishHistoryTurns(t, bridge, 2+reply, 1, 10)...)
+	}
+	publishHistoryTurns(t, bridge, 5, 3, 900*1024)
+	attach := attachHistoryTest(t, bridge)
+	index := attach.anchorAt(t, acpHistoryAnchor{Entity: "user_message", ID: "u5"})
+	var said []string
+	for before := index.AnchorStart; ; {
+		page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &before})
+		here := historyTestSaid(t, page.Frames)
+		if first := here[0]; strings.HasPrefix(first, "reply") && !strings.HasSuffix(first, ".0") {
+			t.Errorf("a page starts with %q", first)
+		}
+		if last := here[len(here)-1]; strings.HasPrefix(last, "reply") && !strings.HasSuffix(last, ".14") {
+			t.Errorf("a page ends with %q", last)
+		}
+		said = append(here, said...)
+		if page.First {
+			break
+		}
+		before = page.From
+	}
+	assertHistorySaid(t, said, want)
 }
 
 // The newest message can be larger than what stays in memory. A view gets the

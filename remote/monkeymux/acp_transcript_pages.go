@@ -679,6 +679,9 @@ func acpHistoryStandIn(data json.RawMessage) json.RawMessage {
 				update[name] = encode(acpHistoryLeftOutNote)
 			}
 		}
+		if len(update["_meta"]) > acpHistoryStandInFieldMaxBytes {
+			update["_meta"] = acpHistoryStandInMeta(update["_meta"])
+		}
 	case "tool_call_content_chunk":
 		update["content"] = encode(map[string]any{"type": "content", "content": text})
 	case "terminal_update":
@@ -703,6 +706,38 @@ func acpHistoryStandIn(data json.RawMessage) json.RawMessage {
 		return encoded
 	}
 	return nil
+}
+
+// acpHistoryStandInMeta returns what is small in the metadata of a tool call. An
+// agent can send the output of a command there, which leaves a note.
+func acpHistoryStandInMeta(meta json.RawMessage) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(meta, &fields) != nil {
+		return nil
+	}
+	large := func(_ string, value json.RawMessage) bool {
+		return len(value) > acpHistoryStandInFieldMaxBytes
+	}
+	outputs := map[string]json.RawMessage{}
+	for _, name := range []string{"terminal_output", "terminal_output_delta"} {
+		var output map[string]json.RawMessage
+		if !large(name, fields[name]) || json.Unmarshal(fields[name], &output) != nil {
+			continue
+		}
+		if large("data", output["data"]) {
+			output["data"], _ = json.Marshal("\r\n" + acpHistoryLeftOutNote + "\r\n")
+		}
+		maps.DeleteFunc(output, large)
+		outputs[name], _ = json.Marshal(output)
+	}
+	maps.DeleteFunc(fields, large)
+	maps.Copy(fields, outputs)
+	left, err := json.Marshal(fields)
+	if err != nil || large("", left) {
+		// Many small fields: the notes count.
+		left, _ = json.Marshal(outputs)
+	}
+	return left
 }
 
 // acpHistoryPageSpans picks the spans of a page. It starts at a prompt if one

@@ -255,6 +255,13 @@ func (b *acpBridge) placeConversationsLocked(include func(sessionID string) bool
 	placed := make(map[*acpTranscriptEntry]uint64)
 	conversations := make(map[string]map[acpTranscriptUnitKey]acpTranscriptUnit)
 	lastPrompts := make(map[string]uint64)
+	// The message without an ID that each session said last, which its next
+	// chunk of that kind goes on with.
+	type message struct {
+		kind  string
+		start uint64
+	}
+	open := make(map[string]message)
 	for _, entry := range b.transcript.entries {
 		if !acpConversationKind(entry.kind) || !include(entry.sessionID) ||
 			b.stagedLoadLocked(entry) != nil {
@@ -280,6 +287,13 @@ func (b *acpBridge) placeConversationsLocked(include func(sessionID string) bool
 				start = unit.last
 			}
 			units[key] = unit
+			delete(open, entry.sessionID)
+		} else {
+			if last, ok := open[entry.sessionID]; ok && last.kind == entry.kind &&
+				strings.HasSuffix(entry.kind, "_chunk") && !entry.prompt && !entry.sent {
+				start = last.start
+			}
+			open[entry.sessionID] = message{entry.kind, start}
 		}
 		placed[entry] = start
 		if entry.prompt || entry.sent {
