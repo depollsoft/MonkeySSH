@@ -1005,6 +1005,16 @@ class _UnlockedAuth extends AuthStateNotifier {
   AuthState build() => AuthState.notConfigured;
 }
 
+// Completes 'git ch' to 'git checkout '.
+const _checkoutSuggestion = ShellCompletionSuggestion(
+  label: 'checkout',
+  replacement: 'checkout',
+  replacementStart: 4,
+  replacementEnd: 6,
+  kind: ShellCompletionSuggestionKind.history,
+  commitSuffix: ' ',
+);
+
 class _TestShellCompletionService extends ShellCompletionService {
   _TestShellCompletionService({
     required this.cachedSuggestions,
@@ -2117,6 +2127,21 @@ void registerTerminalScreenTests({
       await db.close();
     });
 
+    // Points the host at the MonkeyMux workspace 'work', and with [attached] the
+    // session too.
+    void useWorkHost({bool attached = false}) {
+      host = _buildHost(
+        id: host.id,
+        tmuxSessionName: 'work',
+        remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+      );
+      if (attached) {
+        session
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
+      }
+    }
+
     TerminalScreenMuxFixture createMuxFixture(
       TmuxService tmuxService,
       MonkeyMuxService monkeyMuxService,
@@ -2134,12 +2159,29 @@ void registerTerminalScreenTests({
       monkeyMuxService: monkeyMuxService,
     );
 
+    // The screen for the MonkeyMux workspace 'work', which has [windows].
+    TerminalScreenMuxFixture workMuxFixture(
+      MonkeyMuxService monkeyMuxService,
+      List<TmuxWindow> Function() windows,
+    ) {
+      useWorkHost();
+      return createMuxFixture(_MockTmuxService(), monkeyMuxService, 'work')
+        ..stubPrefetch()
+        ..stubForegroundClient()
+        ..stubWindows(windows)
+        ..stubWindowEvents()
+        ..stubPaneContext()
+        ..stubThemeRefresh();
+    }
+
     Widget buildScreen({
       Widget? child,
       String? initialTmuxSessionName,
       int? initialTmuxWindowIndex,
       String? initialTmuxWindowId,
       bool initialTmuxWindowRequiresVisibleSession = false,
+      bool openedFromLink = false,
+      bool startPresetAgent = false,
       ActiveSessionsNotifier? activeSessions,
       Future<bool> Function()? loadSharedClipboard,
       MonetizationState monetizationState = proMonetizationState,
@@ -2180,8 +2222,20 @@ void registerTerminalScreenTests({
               initialTmuxWindowId: initialTmuxWindowId,
               initialTmuxWindowRequiresVisibleSession:
                   initialTmuxWindowRequiresVisibleSession,
+              openedFromLink: openedFromLink,
+              startPresetAgent: startPresetAgent,
             ),
           ),
+    );
+
+    // The terminal as a route that a disconnect can leave.
+    Widget terminalOverHome() => MaterialApp(
+      initialRoute: '/terminal',
+      routes: {
+        '/': (_) => const SizedBox.shrink(),
+        '/terminal': (_) =>
+            TerminalScreen(hostId: host.id, connectionId: session.connectionId),
+      },
     );
 
     // A router showing the terminal, which can also open [other].
@@ -2217,6 +2271,106 @@ void registerTerminalScreenTests({
         },
       ),
     );
+
+    // The calls below are for `when` and `verify`. They match any argument that
+    // is not given.
+    Future<void> createAnyWindow(
+      RemoteMultiplexerService mux, [
+      String sessionName = 'work',
+    ]) => mux.createWindow(
+      session,
+      sessionName,
+      command: any(named: 'command'),
+      name: any(named: 'name'),
+      workingDirectory: any(named: 'workingDirectory'),
+      extraFlags: any(named: 'extraFlags'),
+    );
+
+    Future<void> killAnyWindow(
+      RemoteMultiplexerService mux, {
+      int? index,
+      String? windowId,
+    }) => mux.killWindow(
+      session,
+      'work',
+      index ?? any(),
+      windowId: windowId ?? any(named: 'windowId'),
+      extraFlags: any(named: 'extraFlags'),
+    );
+
+    Future<void> selectMuxWindow(
+      MonkeyMuxService mux, {
+      int? index,
+      String? windowId,
+    }) => mux.selectWindow(
+      session,
+      'work',
+      index ?? any(),
+      windowId: windowId ?? any(named: 'windowId'),
+      extraFlags: any(named: 'extraFlags'),
+      clientImageSignatures: any(named: 'clientImageSignatures'),
+      suppressReplay: any(named: 'suppressReplay'),
+    );
+
+    Future<void> refreshTmuxTheme(TmuxService tmux) =>
+        tmux.refreshTerminalTheme(
+          session,
+          'work',
+          any(),
+          extraFlags: any(named: 'extraFlags'),
+        );
+
+    Future<void> refreshMuxTheme(MonkeyMuxService mux, {bool? force}) =>
+        mux.refreshTerminalTheme(
+          session,
+          'work',
+          any(),
+          extraFlags: any(named: 'extraFlags'),
+          forceForegroundRedraw: force ?? any(named: 'forceForegroundRedraw'),
+        );
+
+    Future<TerminalClientCommandResult> runAnyClientCommand(
+      MonkeyMuxService mux,
+    ) => mux.runClientCommand(
+      session,
+      'work',
+      any(),
+      priority: any(named: 'priority'),
+    );
+
+    // Stubs a finished helper install, on this session or [on] another.
+    void stubInstalled(
+      MonkeyMuxInstallerService installer, {
+      required String version,
+      SshSession? on,
+      String path = '/tmp/monkeymux',
+      String platform = 'darwin-arm64',
+    }) =>
+        when(
+          () => installer.ensureInstalled(
+            on ?? session,
+            priority: any(named: 'priority'),
+            confirmInstall: any(named: 'confirmInstall'),
+            reuseInstallation: any(named: 'reuseInstallation'),
+          ),
+        ).thenAnswer(
+          (_) async => MonkeyMuxInstallation(
+            executablePath: path,
+            platform: platform,
+            version: version,
+          ),
+        );
+
+    // Checks for focus reports, and that no colour report reached the shell.
+    void expectShellReports({required bool focus}) {
+      final written = shellOutput();
+      for (final report in ['\x1b[O', '\x1b[I']) {
+        expect(written, focus ? contains(report) : isNot(contains(report)));
+      }
+      for (final report in ['\x1b[?997;', '\x1b]10;', '\x1b]11;', '\x1b]4;']) {
+        expect(written, isNot(contains(report)));
+      }
+    }
 
     void stubTmuxWindows(
       TmuxService tmuxService,
@@ -5829,16 +5983,7 @@ void registerTerminalScreenTests({
           extraFlags: any(named: 'extraFlags'),
         ),
       ).thenAnswer((_) async => null);
-      when(
-        () => tmuxService.createWindow(
-          session,
-          tmuxSessionName,
-          command: any(named: 'command'),
-          name: any(named: 'name'),
-          workingDirectory: any(named: 'workingDirectory'),
-          extraFlags: any(named: 'extraFlags'),
-        ),
-      ).thenAnswer((_) async {});
+      when(() => createAnyWindow(tmuxService)).thenAnswer((_) async {});
 
       when(() => tmuxService.detectInstalledAgentTools(session))
           .thenAnswer((_) async => const <AgentLaunchTool>{});
@@ -5951,16 +6096,8 @@ void registerTerminalScreenTests({
         final createWindowCompleter = Completer<void>();
         await insertSlowKeysSnippet();
         await pumpTmuxScreen(tester, tmuxService);
-        when(
-          () => tmuxService.createWindow(
-            session,
-            'work',
-            command: any(named: 'command'),
-            name: any(named: 'name'),
-            workingDirectory: any(named: 'workingDirectory'),
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) => createWindowCompleter.future);
+        when(() => createAnyWindow(tmuxService))
+            .thenAnswer((_) => createWindowCompleter.future);
         await _settle(tester);
         shellWrites.clear();
 
@@ -5998,15 +6135,8 @@ void registerTerminalScreenTests({
         final closeWindowCompleter = Completer<void>();
         await insertSlowKeysSnippet();
         await pumpTmuxScreen(tester, tmuxService);
-        when(
-          () => tmuxService.killWindow(
-            session,
-            'work',
-            any(),
-            windowId: any(named: 'windowId'),
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) => closeWindowCompleter.future);
+        when(() => killAnyWindow(tmuxService))
+            .thenAnswer((_) => closeWindowCompleter.future);
         await _settle(tester);
         shellWrites.clear();
 
@@ -6028,15 +6158,7 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(seconds: 6));
         await tester.pump();
 
-        verify(
-          () => tmuxService.killWindow(
-            session,
-            'work',
-            any(),
-            windowId: any(named: 'windowId'),
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).called(1);
+        verify(() => killAnyWindow(tmuxService)).called(1);
         expect(shellOutput(), isNot(contains('\x1b[Z')));
         expect(
           find.text('Snippet stopped: the connection or window changed.'),
@@ -6291,20 +6413,8 @@ void registerTerminalScreenTests({
               foregroundSessionCalls += 1;
               return foregroundSessionCalls == 1 ? null : tmuxSessionName;
             });
-        when(() => tmuxService.listWindows(session, tmuxSessionName))
-            .thenAnswer((_) async => windows);
-        when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-            .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-        when(() => tmuxService.prefetchInstalledAgentTools(session))
-            .thenAnswer((_) async {});
-        when(
-          () => tmuxService.refreshTerminalTheme(
-            session,
-            tmuxSessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) async {
+        stubTmuxWindows(tmuxService, tmuxSessionName, windows);
+        when(() => refreshTmuxTheme(tmuxService)).thenAnswer((_) async {
           themeRefreshCount += 1;
         });
 
@@ -6362,13 +6472,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 50));
 
-          final writtenShellText = shellOutput();
-          expect(writtenShellText, contains('\x1b[O'));
-          expect(writtenShellText, contains('\x1b[I'));
-          expect(writtenShellText, isNot(contains('\x1b[?997;')));
-          expect(writtenShellText, isNot(contains('\x1b]10;')));
-          expect(writtenShellText, isNot(contains('\x1b]11;')));
-          expect(writtenShellText, isNot(contains('\x1b]4;')));
+          expectShellReports(focus: true);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -6393,11 +6497,7 @@ void registerTerminalScreenTests({
           }
         });
 
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         session = newSession()..terminalFontSize = 10;
         when(() => shellChannel.resizeTerminal(any(), any(), any(), any()))
             .thenAnswer((_) {});
@@ -6425,20 +6525,7 @@ void registerTerminalScreenTests({
             .thenAnswer((_) async {});
         when(() => tmuxService.detectInstalledAgentTools(session))
             .thenAnswer((_) async => const <AgentLaunchTool>{});
-        when(
-          () => monkeyMuxInstallerService.ensureInstalled(
-            session,
-            priority: any(named: 'priority'),
-            confirmInstall: any(named: 'confirmInstall'),
-            reuseInstallation: any(named: 'reuseInstallation'),
-          ),
-        ).thenAnswer(
-          (_) async => const MonkeyMuxInstallation(
-            executablePath: '/tmp/monkeymux',
-            platform: 'darwin-arm64',
-            version: '1.0.0',
-          ),
-        );
+        stubInstalled(monkeyMuxInstallerService, version: '1.0.0');
         when(
           () => monkeyMuxService.hasForegroundClientOrThrow(
             session,
@@ -6472,15 +6559,7 @@ void registerTerminalScreenTests({
             extraFlags: any(named: 'extraFlags'),
           ),
         ).thenAnswer((_) async => null);
-        when(
-          () => monkeyMuxService.refreshTerminalTheme(
-            session,
-            sessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-            forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
-          ),
-        ).thenAnswer((_) async {});
+        when(() => refreshMuxTheme(monkeyMuxService)).thenAnswer((_) async {});
 
         final activeSessions = _TestActiveSessionsNotifier(session);
         await tester.pumpWidget(
@@ -6565,11 +6644,7 @@ void registerTerminalScreenTests({
           final executedCommands = <String>[];
           final requestedPtys = <SSHPtyConfig?>[];
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           session = newSession();
           // A Windows OpenSSH banner makes session.remoteIsWindows true; MonkeyMux
           // must still attach (via its ConPTY helper) rather than falling back to
@@ -6594,19 +6669,11 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async {});
           when(() => tmuxService.detectInstalledAgentTools(session))
               .thenAnswer((_) async => const <AgentLaunchTool>{});
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              session,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: r'C:\Users\me\mm\monkeymux.exe',
-              platform: 'windows-amd64',
-              version: '1.0.0',
-            ),
+          stubInstalled(
+            monkeyMuxInstallerService,
+            path: r'C:\Users\me\mm\monkeymux.exe',
+            platform: 'windows-amd64',
+            version: '1.0.0',
           );
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -6641,15 +6708,8 @@ void registerTerminalScreenTests({
               extraFlags: any(named: 'extraFlags'),
             ),
           ).thenAnswer((_) async => null);
-          when(
-            () => monkeyMuxService.refreshTerminalTheme(
-              session,
-              sessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-              forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
-            ),
-          ).thenAnswer((_) async {});
+          when(() => refreshMuxTheme(monkeyMuxService))
+              .thenAnswer((_) async {});
 
           await tester.pumpWidget(
             buildScreen(
@@ -6694,52 +6754,28 @@ void registerTerminalScreenTests({
       testWidgets('uses MonkeyMux theme hints only for theme changes', (
         tester,
       ) async {
-        final tmuxService = _MockTmuxService();
         final monkeyMuxService = _MockMonkeyMuxService();
-        const sessionName = 'work';
         const initialWindows = <TmuxWindow>[
           TmuxWindow(index: 0, name: 'shell', isActive: true, id: '@0'),
           TmuxWindow(index: 1, name: 'agent', isActive: false, id: '@1'),
         ];
         var themeRefreshCount = 0;
         final refreshedThemes = <TerminalThemeData>[];
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
-        final muxFixture = createMuxFixture(
-          tmuxService,
+        final muxFixture = workMuxFixture(
           monkeyMuxService,
-          sessionName,
+          () => initialWindows,
         );
         session.terminal!.write('\x1b[?1004h');
-        muxFixture
-          ..stubPrefetch()
-          ..stubForegroundClient()
-          ..stubWindows(() => initialWindows)
-          ..stubWindowEvents();
-        when(
-          () => monkeyMuxService.refreshTerminalTheme(
-            session,
-            sessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-            forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
-          ),
-        ).thenAnswer((invocation) async {
-          themeRefreshCount += 1;
-          refreshedThemes.add(
-            invocation.positionalArguments[2] as TerminalThemeData,
-          );
-        });
 
-        await muxFixture.pump(tester);
+        when(() => refreshMuxTheme(monkeyMuxService))
+            .thenAnswer((invocation) async {
+              themeRefreshCount += 1;
+              refreshedThemes.add(
+                invocation.positionalArguments[2] as TerminalThemeData,
+              );
+            });
 
-        await tester.pump();
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-        expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+        await muxFixture.pumpReady(tester);
         shellWrites.clear();
         themeRefreshCount = 0;
         refreshedThemes.clear();
@@ -6757,13 +6793,8 @@ void registerTerminalScreenTests({
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
 
-        final writtenShellText = shellOutput();
         expect(themeRefreshCount, 0);
-        expect(writtenShellText, isNot(contains('\x1b[O')));
-        expect(writtenShellText, isNot(contains('\x1b[I')));
-        expect(writtenShellText, isNot(contains('\x1b]10;')));
-        expect(writtenShellText, isNot(contains('\x1b]11;')));
-        expect(writtenShellText, isNot(contains('\x1b]4;')));
+        expectShellReports(focus: false);
 
         shellWrites.clear();
         await _setThemeMode(tester, ThemeMode.dark);
@@ -6772,17 +6803,12 @@ void registerTerminalScreenTests({
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
 
-        final shellTextAfterThemeChange = shellOutput();
         expect(themeRefreshCount, 1);
         expect(
           refreshedThemes.single.id,
           monkey_themes.TerminalThemes.defaultDarkThemeId,
         );
-        expect(shellTextAfterThemeChange, isNot(contains('\x1b[O')));
-        expect(shellTextAfterThemeChange, isNot(contains('\x1b[I')));
-        expect(shellTextAfterThemeChange, isNot(contains('\x1b]10;')));
-        expect(shellTextAfterThemeChange, isNot(contains('\x1b]11;')));
-        expect(shellTextAfterThemeChange, isNot(contains('\x1b]4;')));
+        expectShellReports(focus: false);
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
       for (final switchWindow in [false, true]) {
@@ -6791,7 +6817,6 @@ void registerTerminalScreenTests({
           'MonkeyMux window, switchWindow=$switchWindow',
           (tester) async {
             String b64(String value) => base64Encode(utf8.encode(value));
-            final tmuxService = _MockTmuxService();
             final monkeyMuxService = _MockMonkeyMuxService();
             const sessionName = 'work';
             TmuxWindow window(int index, {required bool active}) => TmuxWindow(
@@ -6803,19 +6828,7 @@ void registerTerminalScreenTests({
               terminalKittyPasteEventsMode: index == 0,
             );
             var windows = [window(0, active: true), window(1, active: false)];
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: sessionName,
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
-            final muxFixture =
-                createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-                  ..stubPrefetch()
-                  ..stubForegroundClient()
-                  ..stubWindows(() => windows)
-                  ..stubWindowEvents()
-                  ..stubPaneContext()
-                  ..stubThemeRefresh();
+            final muxFixture = workMuxFixture(monkeyMuxService, () => windows);
             when(
               () => monkeyMuxService.refreshWindows(
                 session,
@@ -6830,14 +6843,7 @@ void registerTerminalScreenTests({
               filesGate: filesGate.future,
             );
 
-            await muxFixture.pump(tester);
-            await tester.pump();
-            await tester.pump();
-            await tester.pump(const Duration(milliseconds: 100));
-            expect(
-              find.byKey(const ValueKey('tmux-handle-bar')),
-              findsOneWidget,
-            );
+            await muxFixture.pumpReady(tester);
             await _settle(tester);
             final platform = _BlockingKittyClipboardPlatform();
             session
@@ -6892,9 +6898,7 @@ void registerTerminalScreenTests({
         'a MonkeyMux shell prompt gets its click while stale mouse reports stay '
         'suppressed',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           const initialWindows = <TmuxWindow>[
             TmuxWindow(
               index: 0,
@@ -6905,25 +6909,12 @@ void registerTerminalScreenTests({
               panePid: 100,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          final muxFixture = workMuxFixture(
+            monkeyMuxService,
+            () => initialWindows,
           );
-          final muxFixture =
-              createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-                ..stubPrefetch()
-                ..stubForegroundClient()
-                ..stubWindows(() => initialWindows)
-                ..stubWindowEvents()
-                ..stubPaneContext()
-                ..stubThemeRefresh();
 
-          await muxFixture.pump(tester);
-          await tester.pump();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          await muxFixture.pumpReady(tester);
 
           // fish asks for clicks with click_events=1; mouse tracking stays off.
           session.terminal!.write(
@@ -6958,9 +6949,7 @@ void registerTerminalScreenTests({
       testWidgets(
         'keeps IME text when a MonkeyMux command exits in the active window',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           // MonkeyMux reports the foreground process group as the pane PID.
           const initialWindows = <TmuxWindow>[
             TmuxWindow(
@@ -6972,25 +6961,12 @@ void registerTerminalScreenTests({
               panePid: 200,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          final muxFixture = workMuxFixture(
+            monkeyMuxService,
+            () => initialWindows,
           );
-          final muxFixture =
-              createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-                ..stubPrefetch()
-                ..stubForegroundClient()
-                ..stubWindows(() => initialWindows)
-                ..stubWindowEvents()
-                ..stubPaneContext()
-                ..stubThemeRefresh();
 
-          await muxFixture.pump(tester);
-          await tester.pump();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          await muxFixture.pumpReady(tester);
 
           tester.testTextInput.updateEditingValue(
             _editingValue('p', selectionOffset: 1),
@@ -7035,9 +7011,7 @@ void registerTerminalScreenTests({
       testWidgets(
         'splits dictation into pastes for an agent a MonkeyMux window runs',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           // No shell reports a running command when the window runs the agent.
           const initialWindows = <TmuxWindow>[
             TmuxWindow(
@@ -7048,25 +7022,12 @@ void registerTerminalScreenTests({
               currentCommand: 'claude',
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          final muxFixture = workMuxFixture(
+            monkeyMuxService,
+            () => initialWindows,
           );
-          final muxFixture =
-              createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-                ..stubPrefetch()
-                ..stubForegroundClient()
-                ..stubWindows(() => initialWindows)
-                ..stubWindowEvents()
-                ..stubPaneContext()
-                ..stubThemeRefresh();
 
-          await muxFixture.pump(tester);
-          await tester.pump();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          await muxFixture.pumpReady(tester);
           expect(
             session.shellStatus,
             isNot(TerminalShellStatus.runningCommand),
@@ -7108,39 +7069,19 @@ void registerTerminalScreenTests({
       testWidgets('MonkeyMux theme change forces a foreground redraw resize', (
         tester,
       ) async {
-        final tmuxService = _MockTmuxService();
         final monkeyMuxService = _MockMonkeyMuxService();
-        const sessionName = 'work';
         const initialWindows = <TmuxWindow>[
           TmuxWindow(index: 0, name: 'agent', isActive: true, id: '@0'),
         ];
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
-        final muxFixture = createMuxFixture(
-          tmuxService,
+        final muxFixture = workMuxFixture(
           monkeyMuxService,
-          sessionName,
+          () => initialWindows,
         );
         // A foreground agent enables focus reporting; this is the signal that
         // gates theme hints toward a real TUI.
         session.terminal!.write('\x1b[?1004h');
-        muxFixture
-          ..stubPrefetch()
-          ..stubForegroundClient()
-          ..stubWindows(() => initialWindows)
-          ..stubWindowEvents()
-          ..stubPaneContext()
-          ..stubThemeRefresh();
 
-        await muxFixture.pump(tester);
-
-        await tester.pump();
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-        expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+        await muxFixture.pumpReady(tester);
 
         // Drain any resize/redraw follow-up timers scheduled while the screen
         // settled, then clear recorded interactions, so the verification below
@@ -7161,15 +7102,8 @@ void registerTerminalScreenTests({
         // must be forced to fully repaint: MonkeyMux is told to redraw via the
         // theme_changed `redraw` flag; otherwise Copilot CLI keeps its
         // explicitly-colored bars in the old theme.
-        verify(
-          () => monkeyMuxService.refreshTerminalTheme(
-            session,
-            sessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-            forceForegroundRedraw: true,
-          ),
-        ).called(greaterThanOrEqualTo(1));
+        verify(() => refreshMuxTheme(monkeyMuxService, force: true))
+            .called(greaterThanOrEqualTo(1));
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
       testWidgets('Windows MonkeyMux settles the redraw on resume after a backgrounded '
@@ -7181,37 +7115,17 @@ void registerTerminalScreenTests({
         // forceRemoteRefresh, so the redraw must still be forced from the
         // forced-refresh signal, otherwise Copilot CLI stays painted in the
         // previous theme.
-        final tmuxService = _MockTmuxService();
         final monkeyMuxService = _MockMonkeyMuxService();
-        const sessionName = 'work';
         const initialWindows = <TmuxWindow>[
           TmuxWindow(index: 0, name: 'agent', isActive: true, id: '@0'),
         ];
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
-        final muxFixture = createMuxFixture(
-          tmuxService,
+        final muxFixture = workMuxFixture(
           monkeyMuxService,
-          sessionName,
+          () => initialWindows,
         );
         session.terminal!.write('\x1b[?1004h');
-        muxFixture
-          ..stubPrefetch()
-          ..stubForegroundClient()
-          ..stubWindows(() => initialWindows)
-          ..stubWindowEvents()
-          ..stubPaneContext()
-          ..stubThemeRefresh();
 
-        await muxFixture.pump(tester);
-
-        await tester.pump();
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-        expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+        await muxFixture.pumpReady(tester);
         await tester.pump(const Duration(milliseconds: 700));
         await tester.pump();
 
@@ -7247,15 +7161,7 @@ void registerTerminalScreenTests({
         // hidden TUI immediately, but resume must deliver one forced refresh.
         await _setThemeMode(tester, ThemeMode.dark);
         await tester.pump();
-        verifyNever(
-          () => monkeyMuxService.refreshTerminalTheme(
-            session,
-            sessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-            forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
-          ),
-        );
+        verifyNever(() => refreshMuxTheme(monkeyMuxService));
         tester.binding.handleAppLifecycleStateChanged(
           AppLifecycleState.resumed,
         );
@@ -7265,15 +7171,7 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(milliseconds: 400));
         await tester.pump();
 
-        verify(
-          () => monkeyMuxService.refreshTerminalTheme(
-            session,
-            sessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-            forceForegroundRedraw: true,
-          ),
-        ).called(1);
+        verify(() => refreshMuxTheme(monkeyMuxService, force: true)).called(1);
         expect(monkeyMuxService.resizeTerminalCalls, isEmpty);
 
         // A later same-theme resume performs only a local repaint. It must not
@@ -7296,15 +7194,7 @@ void registerTerminalScreenTests({
         );
         await tester.pump(const Duration(milliseconds: 500));
 
-        verifyNever(
-          () => monkeyMuxService.refreshTerminalTheme(
-            session,
-            sessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-            forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
-          ),
-        );
+        verifyNever(() => refreshMuxTheme(monkeyMuxService));
         expect(monkeyMuxService.resizeTerminalCalls, isNotEmpty);
         expect(
           monkeyMuxService.resizeTerminalCalls.every((call) => !call.redraw),
@@ -7321,57 +7211,31 @@ void registerTerminalScreenTests({
           // refresh returns it must NOT clear that newer obligation, so the queued
           // refresh still sends redraw:true (otherwise the newer theme repaints
           // stale).
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           const initialWindows = <TmuxWindow>[
             TmuxWindow(index: 0, name: 'agent', isActive: true, id: '@0'),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          final muxFixture = createMuxFixture(
-            tmuxService,
+          final muxFixture = workMuxFixture(
             monkeyMuxService,
-            sessionName,
+            () => initialWindows,
           );
           session.terminal!.write('\x1b[?1004h');
 
           final refreshForceFlags = <bool>[];
           final firstRefresh = Completer<void>();
           var trapIndex = -1;
-          muxFixture
-            ..stubPrefetch()
-            ..stubForegroundClient()
-            ..stubWindows(() => initialWindows)
-            ..stubWindowEvents()
-            ..stubPaneContext();
-          when(
-            () => monkeyMuxService.refreshTerminalTheme(
-              session,
-              sessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-              forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
-            ),
-          ).thenAnswer((invocation) async {
-            final index = refreshForceFlags.length;
-            refreshForceFlags.add(
-              invocation.namedArguments[#forceForegroundRedraw] as bool,
-            );
-            if (index == trapIndex) {
-              await firstRefresh.future;
-            }
-          });
+          when(() => refreshMuxTheme(monkeyMuxService))
+              .thenAnswer((invocation) async {
+                final index = refreshForceFlags.length;
+                refreshForceFlags.add(
+                  invocation.namedArguments[#forceForegroundRedraw] as bool,
+                );
+                if (index == trapIndex) {
+                  await firstRefresh.future;
+                }
+              });
 
-          await muxFixture.pump(tester);
-
-          await tester.pump();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          await muxFixture.pumpReady(tester);
           await tester.pump(const Duration(milliseconds: 700));
           await tester.pump();
 
@@ -7421,7 +7285,6 @@ void registerTerminalScreenTests({
           required int? eventWhileSelecting,
           bool leaveBeforeReply = false,
         }) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
           const sessionName = 'work';
           List<TmuxWindow> windowsFor(int active) => [
@@ -7439,31 +7302,13 @@ void registerTerminalScreenTests({
               ),
           ];
           var active = 0;
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          final muxFixture = workMuxFixture(
+            monkeyMuxService,
+            () => windowsFor(active),
           );
-          final muxFixture =
-              createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-                ..stubPrefetch()
-                ..stubPaneContext()
-                ..stubForegroundClient()
-                ..stubWindows(() => windowsFor(active))
-                ..stubWindowEvents()
-                ..stubThemeRefresh();
           final selecting = Completer<void>();
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              sessionName,
-              1,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) => selecting.future);
+          when(() => selectMuxWindow(monkeyMuxService, index: 1))
+              .thenAnswer((_) => selecting.future);
 
           await muxFixture.pump(tester);
           await tester.pump();
@@ -7560,40 +7405,17 @@ void registerTerminalScreenTests({
       testWidgets(
         'a window switch waits for a held Return to reach its window',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           const windows = <TmuxWindow>[
             TmuxWindow(index: 0, name: 'shell', isActive: true, id: '@0'),
             TmuxWindow(index: 1, name: 'agent', isActive: false, id: '@1'),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          final muxFixture =
-              createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-                ..stubPrefetch()
-                ..stubPaneContext()
-                ..stubForegroundClient()
-                ..stubWindows(() => windows)
-                ..stubWindowEvents();
+          final muxFixture = workMuxFixture(monkeyMuxService, () => windows);
           String? writtenAtSelect;
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              sessionName,
-              1,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {
-            writtenAtSelect = shellOutput();
-          });
-          muxFixture.stubThemeRefresh();
+          when(() => selectMuxWindow(monkeyMuxService, index: 1))
+              .thenAnswer((_) async {
+                writtenAtSelect = shellOutput();
+              });
 
           await muxFixture.pump(tester);
           await tester.pump();
@@ -7627,9 +7449,7 @@ void registerTerminalScreenTests({
       testWidgets(
         'MonkeyMux window switches wait for replay before following output',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           const initialWindows = <TmuxWindow>[
             TmuxWindow(index: 0, name: 'shell', isActive: true, id: '@0'),
             TmuxWindow(index: 1, name: 'agent', isActive: false, id: '@1'),
@@ -7647,15 +7467,9 @@ void registerTerminalScreenTests({
               ),
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          final muxFixture = createMuxFixture(
-            tmuxService,
+          final muxFixture = workMuxFixture(
             monkeyMuxService,
-            sessionName,
+            () => initialWindows,
           );
           session.debugHandlePrivateOsc('9', ['4', '1', '50']);
           expect(session.terminalProgress, isNotNull);
@@ -7663,27 +7477,11 @@ void registerTerminalScreenTests({
             session.terminal!.write('row $row\r\n');
           }
 
-          muxFixture
-            ..stubPrefetch()
-            ..stubPaneContext()
-            ..stubForegroundClient()
-            ..stubWindows(() => initialWindows)
-            ..stubWindowEvents();
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              sessionName,
-              1,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {
-            monkeyMuxService.controlOperations.add('select');
-            session.debugHandlePrivateOsc('9', ['4', '1', '65']);
-          });
-          muxFixture.stubThemeRefresh();
+          when(() => selectMuxWindow(monkeyMuxService, index: 1))
+              .thenAnswer((_) async {
+                monkeyMuxService.controlOperations.add('select');
+                session.debugHandlePrivateOsc('9', ['4', '1', '65']);
+              });
 
           await muxFixture.pump(tester);
 
@@ -7764,15 +7562,7 @@ void registerTerminalScreenTests({
 
           expectProgress(75);
           verify(
-            () => monkeyMuxService.selectWindow(
-              session,
-              sessionName,
-              1,
-              windowId: '@1',
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
+            () => selectMuxWindow(monkeyMuxService, index: 1, windowId: '@1'),
           ).called(1);
           expect(
             monkeyMuxService.resizeTerminalCalls.skip(resizeCallsBeforeSwitch),
@@ -7914,34 +7704,12 @@ void registerTerminalScreenTests({
               extraFlags: any(named: 'extraFlags'),
             ),
           ).thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.createWindow(
-              session,
-              sessionName,
-              command: any(named: 'command'),
-              name: any(named: 'name'),
-              workingDirectory: any(named: 'workingDirectory'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) => createWindowCompleter.future);
-          when(
-            () => monkeyMuxService.killWindow(
-              session,
-              sessionName,
-              1,
-              windowId: '@1',
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) => closeWindowCompleter.future);
-          when(
-            () => monkeyMuxService.refreshTerminalTheme(
-              session,
-              sessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-              forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
-            ),
-          ).thenAnswer((_) async {});
+          when(() => createAnyWindow(monkeyMuxService))
+              .thenAnswer((_) => createWindowCompleter.future);
+          when(() => killAnyWindow(monkeyMuxService, index: 1, windowId: '@1'))
+              .thenAnswer((_) => closeWindowCompleter.future);
+          when(() => refreshMuxTheme(monkeyMuxService))
+              .thenAnswer((_) async {});
 
           await pumpScreen(
             tester,
@@ -8048,13 +7816,7 @@ void registerTerminalScreenTests({
                 'a confirmed close disappears before remote teardown settles',
           );
           verify(
-            () => monkeyMuxService.killWindow(
-              session,
-              sessionName,
-              1,
-              windowId: '@1',
-              extraFlags: any(named: 'extraFlags'),
-            ),
+            () => killAnyWindow(monkeyMuxService, index: 1, windowId: '@1'),
           ).called(1);
           currentWindows = remainingWindows;
           windowEvents.add(const TmuxWindowListEvent(remainingWindows));
@@ -8095,25 +7857,14 @@ void registerTerminalScreenTests({
           // published grid smaller than the rendered viewport draws output into
           // too few cells and leaves the rest blank, and previously nothing
           // corrected it until the user opened or closed the keyboard.
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           const initialWindows = <TmuxWindow>[
             TmuxWindow(index: 0, name: 'agent', isActive: true, id: '@0'),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          final muxFixture = workMuxFixture(
+            monkeyMuxService,
+            () => initialWindows,
           );
-          final muxFixture =
-              createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-                ..stubPrefetch()
-                ..stubForegroundClient()
-                ..stubWindows(() => initialWindows)
-                ..stubWindowEvents()
-                ..stubPaneContext()
-                ..stubThemeRefresh();
 
           await muxFixture.pump(tester);
           await tester.pump();
@@ -8121,9 +7872,6 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 300));
           await tester.pump();
 
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = sessionName;
           final terminalViewState = tester.state<MonkeyTerminalViewState>(
             find.byType(MonkeyTerminalView),
           );
@@ -8163,9 +7911,7 @@ void registerTerminalScreenTests({
           // coalesces or ignores the resize that was supposed to provoke it, the
           // pane stays empty with a perfectly correct grid, so nothing on either
           // side has a reason to speak up and only opening the keyboard escapes.
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           const initialWindows = <TmuxWindow>[
             TmuxWindow(index: 0, name: 'shell', isActive: true, id: '@0'),
             TmuxWindow(index: 1, name: 'agent', isActive: false, id: '@1'),
@@ -8174,48 +7920,13 @@ void registerTerminalScreenTests({
             TmuxWindow(index: 0, name: 'shell', isActive: false, id: '@0'),
             TmuxWindow(index: 1, name: 'agent', isActive: true, id: '@1'),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          final muxFixture = createMuxFixture(
-            tmuxService,
+          final muxFixture = workMuxFixture(
             monkeyMuxService,
-            sessionName,
+            () => initialWindows,
           );
           for (var row = 0; row < 120; row += 1) {
             session.terminal!.write('row $row\r\n');
           }
-
-          muxFixture.stubPrefetch();
-          when(
-            () => tmuxService.currentPaneContext(
-              session,
-              sessionName,
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async => null);
-          muxFixture
-            ..stubForegroundClient()
-            ..stubWindows(() => initialWindows)
-            ..stubWindowEvents();
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              sessionName,
-              1,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {
-            monkeyMuxService.controlOperations.add('select');
-          });
-          muxFixture
-            ..stubPaneContext()
-            ..stubThemeRefresh();
 
           await muxFixture.pump(tester);
 
@@ -8223,10 +7934,6 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 500));
           await tester.pump();
-
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = sessionName;
 
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
           await tester.pump();
@@ -8266,25 +7973,14 @@ void registerTerminalScreenTests({
       testWidgets('MonkeyMux terminal resizes schedule a settled redraw sync', (
         tester,
       ) async {
-        final tmuxService = _MockTmuxService();
         final monkeyMuxService = _MockMonkeyMuxService();
-        const sessionName = 'work';
         const initialWindows = <TmuxWindow>[
           TmuxWindow(index: 0, name: 'agent', isActive: true, id: '@0'),
         ];
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+        final muxFixture = workMuxFixture(
+          monkeyMuxService,
+          () => initialWindows,
         );
-        final muxFixture =
-            createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-              ..stubPrefetch()
-              ..stubForegroundClient()
-              ..stubWindows(() => initialWindows)
-              ..stubWindowEvents()
-              ..stubPaneContext()
-              ..stubThemeRefresh();
 
         await muxFixture.pump(tester);
 
@@ -8365,25 +8061,14 @@ void registerTerminalScreenTests({
       testWidgets(
         'pinch-zoom resize storm is throttled to a few remote syncs',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          const sessionName = 'work';
           const initialWindows = <TmuxWindow>[
             TmuxWindow(index: 0, name: 'agent', isActive: true, id: '@0'),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          final muxFixture = workMuxFixture(
+            monkeyMuxService,
+            () => initialWindows,
           );
-          final muxFixture =
-              createMuxFixture(tmuxService, monkeyMuxService, sessionName)
-                ..stubPrefetch()
-                ..stubForegroundClient()
-                ..stubWindows(() => initialWindows)
-                ..stubWindowEvents()
-                ..stubPaneContext()
-                ..stubThemeRefresh();
 
           await muxFixture.pump(tester);
 
@@ -8434,7 +8119,6 @@ void registerTerminalScreenTests({
       testWidgets(
         'MonkeyMux active-window events refresh despite paused touch follow',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
           const sessionName = 'work';
           const initialWindows = <TmuxWindow>[
@@ -8445,27 +8129,13 @@ void registerTerminalScreenTests({
             TmuxWindow(index: 0, name: 'shell', isActive: false, id: '@0'),
             TmuxWindow(index: 1, name: 'agent', isActive: true, id: '@1'),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          final muxFixture = createMuxFixture(
-            tmuxService,
+          final muxFixture = workMuxFixture(
             monkeyMuxService,
-            sessionName,
+            () => initialWindows,
           );
           for (var row = 0; row < 120; row += 1) {
             session.terminal!.write('row $row\r\n');
           }
-
-          muxFixture
-            ..stubPrefetch()
-            ..stubForegroundClient()
-            ..stubWindows(() => initialWindows)
-            ..stubWindowEvents()
-            ..stubPaneContext()
-            ..stubThemeRefresh();
 
           await muxFixture.pump(tester);
 
@@ -8754,64 +8424,21 @@ void registerTerminalScreenTests({
       testWidgets('disconnects when MonkeyMux reports no remaining windows', (
         tester,
       ) async {
-        final tmuxService = _MockTmuxService();
         final monkeyMuxService = _MockMonkeyMuxService();
-        final windowEvents = StreamController<TmuxWindowChangeEvent>();
         final activeSessions = _TestActiveSessionsNotifier(session);
-        addTearDown(windowEvents.close);
         const sessionName = 'work';
         const initialWindows = <TmuxWindow>[
           TmuxWindow(index: 0, name: 'shell', isActive: true, id: '@0'),
         ];
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+        final muxFixture = workMuxFixture(
+          monkeyMuxService,
+          () => initialWindows,
         );
-        when(() => tmuxService.prefetchInstalledAgentTools(session))
-            .thenAnswer((_) async {});
+        final tmuxService = muxFixture.tmuxService;
         when(() => tmuxService.clearCache(session.connectionId))
             .thenAnswer((_) async {});
         when(() => monkeyMuxService.clearCache(session.connectionId))
             .thenAnswer((_) async {});
-        when(
-          () => monkeyMuxService.hasForegroundClientOrThrow(
-            session,
-            sessionName,
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) async => true);
-        when(
-          () => monkeyMuxService.listWindows(
-            session,
-            sessionName,
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) async => initialWindows);
-        when(
-          () => monkeyMuxService.watchWindowChanges(
-            session,
-            sessionName,
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) => windowEvents.stream);
-        when(
-          () => monkeyMuxService.currentPaneContext(
-            session,
-            sessionName,
-            priority: any(named: 'priority'),
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) async => null);
-        when(
-          () => monkeyMuxService.refreshTerminalTheme(
-            session,
-            sessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-            forceForegroundRedraw: any(named: 'forceForegroundRedraw'),
-          ),
-        ).thenAnswer((_) async {});
 
         await tester.pumpWidget(
           buildScreen(
@@ -8820,16 +8447,7 @@ void registerTerminalScreenTests({
               tmuxServiceProvider.overrideWithValue(tmuxService),
               monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
             ],
-            child: MaterialApp(
-              initialRoute: '/terminal',
-              routes: {
-                '/': (_) => const SizedBox.shrink(),
-                '/terminal': (_) => TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                ),
-              },
-            ),
+            child: terminalOverHome(),
           ),
         );
 
@@ -8849,7 +8467,7 @@ void registerTerminalScreenTests({
           ),
         ).called(1);
 
-        windowEvents.add(const TmuxWindowListEvent(<TmuxWindow>[]));
+        muxFixture.windowEvents.add(const TmuxWindowListEvent(<TmuxWindow>[]));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
@@ -8861,62 +8479,28 @@ void registerTerminalScreenTests({
       testWidgets(
         'disconnects when a reindexed final MonkeyMux close shuts control',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          final windowEvents = StreamController<TmuxWindowChangeEvent>();
           final activeSessions = _TestActiveSessionsNotifier(session);
-          addTearDown(windowEvents.close);
-          const sessionName = 'work';
           const initialWindows = <TmuxWindow>[
             TmuxWindow(index: 0, name: 'shell', isActive: true, id: '@0'),
             TmuxWindow(index: 1, name: 'logs', isActive: false, id: '@1'),
           ];
           var currentWindows = initialWindows;
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          final muxFixture = workMuxFixture(
+            monkeyMuxService,
+            () => currentWindows,
           );
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
+          final tmuxService = muxFixture.tmuxService;
           when(() => tmuxService.clearCache(session.connectionId))
               .thenAnswer((_) async {});
           when(() => monkeyMuxService.clearCache(session.connectionId))
               .thenAnswer((_) async {});
-          when(
-            () => monkeyMuxService.hasForegroundClientOrThrow(
-              session,
-              sessionName,
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async => true);
-          when(
-            () => monkeyMuxService.listWindows(
-              session,
-              sessionName,
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async => currentWindows);
-          when(
-            () => monkeyMuxService.watchWindowChanges(
-              session,
-              sessionName,
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.killWindow(
-              session,
-              sessionName,
-              1,
-              windowId: '@1',
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenThrow(
-            const MonkeyMuxInstallException(
-              'MonkeyMux control channel closed.',
-            ),
-          );
+          when(() => killAnyWindow(monkeyMuxService, index: 1, windowId: '@1'))
+              .thenThrow(
+                const MonkeyMuxInstallException(
+                  'MonkeyMux control channel closed.',
+                ),
+              );
 
           await tester.pumpWidget(
             buildScreen(
@@ -8925,16 +8509,7 @@ void registerTerminalScreenTests({
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
-              child: MaterialApp(
-                initialRoute: '/terminal',
-                routes: {
-                  '/': (_) => const SizedBox.shrink(),
-                  '/terminal': (_) => TerminalScreen(
-                    hostId: host.id,
-                    connectionId: session.connectionId,
-                  ),
-                },
-              ),
+              child: terminalOverHome(),
             ),
           );
 
@@ -8952,7 +8527,7 @@ void registerTerminalScreenTests({
           currentWindows = const [
             TmuxWindow(index: 0, name: 'logs', isActive: true, id: '@1'),
           ];
-          windowEvents.add(TmuxWindowListEvent(currentWindows));
+          muxFixture.windowEvents.add(TmuxWindowListEvent(currentWindows));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
           await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
@@ -8974,12 +8549,8 @@ void registerTerminalScreenTests({
         'closing the last window offers to remove its worktree before the '
         'session ends',
         (tester) async {
-          final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          final windowEvents = StreamController<TmuxWindowChangeEvent>();
           final activeSessions = _TestActiveSessionsNotifier(session);
-          addTearDown(windowEvents.close);
-          const sessionName = 'work';
           final worktree = AgentWorktreeRecord(
             hostId: host.id,
             repository: '/work/project',
@@ -8999,50 +8570,20 @@ void registerTerminalScreenTests({
               currentPath: '/work/project.worktrees/agent',
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
+          final muxFixture = workMuxFixture(monkeyMuxService, () => windows);
+          final tmuxService = muxFixture.tmuxService;
           when(() => tmuxService.clearCache(session.connectionId))
               .thenAnswer((_) async {});
           when(() => monkeyMuxService.clearCache(session.connectionId))
               .thenAnswer((_) async {});
           when(
-            () => monkeyMuxService.hasForegroundClientOrThrow(
-              session,
-              sessionName,
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async => true);
-          when(
-            () => monkeyMuxService.listWindows(
-              session,
-              sessionName,
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async => windows);
-          when(
-            () => monkeyMuxService.watchWindowChanges(
-              session,
-              sessionName,
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.killWindow(
-              session,
-              sessionName,
-              0,
-              windowId: '@0',
-              extraFlags: any(named: 'extraFlags'),
-            ),
+            () => killAnyWindow(monkeyMuxService, index: 0, windowId: '@0'),
           ).thenAnswer((_) async {
             // Like the server: the empty window list arrives before the close
             // is answered, and the window bar treats it as the session's end.
-            windowEvents.add(const TmuxWindowListEvent(<TmuxWindow>[]));
+            muxFixture.windowEvents.add(
+              const TmuxWindowListEvent(<TmuxWindow>[]),
+            );
             await Future<void>.delayed(const Duration(milliseconds: 20));
           });
 
@@ -9055,16 +8596,7 @@ void registerTerminalScreenTests({
                 agentWorktreeRegistryProvider.overrideWithValue(registry),
                 agentWorktreeServiceProvider.overrideWithValue(worktrees),
               ],
-              child: MaterialApp(
-                initialRoute: '/terminal',
-                routes: {
-                  '/': (_) => const SizedBox.shrink(),
-                  '/terminal': (_) => TerminalScreen(
-                    hostId: host.id,
-                    connectionId: session.connectionId,
-                  ),
-                },
-              ),
+              child: terminalOverHome(),
             ),
           );
 
@@ -9118,13 +8650,7 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 400));
 
           // A detached shell must not receive synthetic TUI focus or theme reports.
-          final writtenShellText = shellOutput();
-          expect(writtenShellText, isNot(contains('\x1b[O')));
-          expect(writtenShellText, isNot(contains('\x1b[I')));
-          expect(writtenShellText, isNot(contains('\x1b[?997;1n')));
-          expect(writtenShellText, isNot(contains('\x1b]10;')));
-          expect(writtenShellText, isNot(contains('\x1b]11;')));
-          expect(writtenShellText, isNot(contains('\x1b]4;')));
+          expectShellReports(focus: false);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -9153,22 +8679,15 @@ void registerTerminalScreenTests({
           );
           when(() => tmuxService.foregroundSessionNameOrThrow(session))
               .thenAnswer((_) async => tmuxSessionName);
-          when(() => tmuxService.listWindows(session, tmuxSessionName))
-              .thenAnswer((_) async => windows);
-          when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-              .thenAnswer((_) => windowEvents.stream);
+          stubTmuxWindows(
+            tmuxService,
+            tmuxSessionName,
+            windows,
+            events: windowEvents.stream,
+          );
           when(() => tmuxService.detectInstalledAgentTools(session))
               .thenAnswer((_) async => const <AgentLaunchTool>{});
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
-          when(
-            () => tmuxService.refreshTerminalTheme(
-              session,
-              tmuxSessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) {
+          when(() => refreshTmuxTheme(tmuxService)).thenAnswer((_) {
             final completer = Completer<void>();
             refreshCompleters.add(completer);
             return completer.future;
@@ -9177,13 +8696,7 @@ void registerTerminalScreenTests({
           await tester.pumpWidget(
             buildScreen(
               overrides: [tmuxServiceProvider.overrideWithValue(tmuxService)],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  initialTmuxSessionName: tmuxSessionName,
-                ),
-              ),
+              initialTmuxSessionName: tmuxSessionName,
             ),
           );
 
@@ -9226,13 +8739,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 150));
 
-          final writtenShellText = shellOutput();
-          expect(writtenShellText, contains('\x1b[O'));
-          expect(writtenShellText, contains('\x1b[I'));
-          expect(writtenShellText, isNot(contains('\x1b[?997;')));
-          expect(writtenShellText, isNot(contains('\x1b]10;')));
-          expect(writtenShellText, isNot(contains('\x1b]11;')));
-          expect(writtenShellText, isNot(contains('\x1b]4;')));
+          expectShellReports(focus: true);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -9259,22 +8766,10 @@ void registerTerminalScreenTests({
           );
           when(() => tmuxService.foregroundSessionNameOrThrow(session))
               .thenAnswer((_) async => tmuxSessionName);
-          when(() => tmuxService.listWindows(session, tmuxSessionName))
-              .thenAnswer((_) async => windows);
-          when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          stubTmuxWindows(tmuxService, tmuxSessionName, windows);
           when(() => tmuxService.detectInstalledAgentTools(session))
               .thenAnswer((_) async => const <AgentLaunchTool>{});
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
-          when(
-            () => tmuxService.refreshTerminalTheme(
-              session,
-              tmuxSessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) {
+          when(() => refreshTmuxTheme(tmuxService)).thenAnswer((_) {
             final completer = Completer<void>();
             refreshCompleters.add(completer);
             return completer.future;
@@ -9283,13 +8778,7 @@ void registerTerminalScreenTests({
           await tester.pumpWidget(
             buildScreen(
               overrides: [tmuxServiceProvider.overrideWithValue(tmuxService)],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  initialTmuxSessionName: tmuxSessionName,
-                ),
-              ),
+              initialTmuxSessionName: tmuxSessionName,
             ),
           );
 
@@ -9323,13 +8812,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 150));
 
-          expect(shellOutput(), contains('\x1b[O'));
-          expect(shellOutput(), contains('\x1b[I'));
-          final writtenShellText = shellOutput();
-          expect(writtenShellText, isNot(contains('\x1b[?997;')));
-          expect(writtenShellText, isNot(contains('\x1b]10;')));
-          expect(writtenShellText, isNot(contains('\x1b]11;')));
-          expect(writtenShellText, isNot(contains('\x1b]4;')));
+          expectShellReports(focus: true);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -9378,16 +8861,7 @@ void registerTerminalScreenTests({
             debugSetModifierChordClock(tester.binding.clock.now);
             addTearDown(() => debugSetModifierChordClock(null));
             final completionService = _TestShellCompletionService(
-              cachedSuggestions: const [
-                ShellCompletionSuggestion(
-                  label: 'checkout',
-                  replacement: 'checkout',
-                  replacementStart: 4,
-                  replacementEnd: 6,
-                  kind: ShellCompletionSuggestionKind.history,
-                  commitSuffix: ' ',
-                ),
-              ],
+              cachedSuggestions: const [_checkoutSuggestion],
             );
             session.terminal!.write('root@host ~ % git c');
             await pumpScreen(tester, shellCompletionService: completionService);
@@ -9421,16 +8895,7 @@ void registerTerminalScreenTests({
             debugSetModifierChordClock(() => fakeNow);
             addTearDown(() => debugSetModifierChordClock(null));
             final completionService = _TestShellCompletionService(
-              cachedSuggestions: const [
-                ShellCompletionSuggestion(
-                  label: 'checkout',
-                  replacement: 'checkout',
-                  replacementStart: 4,
-                  replacementEnd: 6,
-                  kind: ShellCompletionSuggestionKind.history,
-                  commitSuffix: ' ',
-                ),
-              ],
+              cachedSuggestions: const [_checkoutSuggestion],
             );
             session.terminal!.write('root@host ~ % git c');
             await pumpScreen(tester, shellCompletionService: completionService);
@@ -9499,6 +8964,31 @@ void registerTerminalScreenTests({
             ),
           },
         );
+
+    // A shell in [root], which has working tree changes.
+    Future<FakeGitWorkingTreeService> pumpWithWorkingTree(
+      WidgetTester tester,
+      String root, {
+      bool appShortcuts = false,
+    }) async {
+      final service = workingTreeService(root);
+      await pumpScreen(
+        tester,
+        appShortcuts: appShortcuts,
+        overrides: [
+          gitWorkingTreeServiceFactoryProvider.overrideWithValue(
+            (_) => service,
+          ),
+        ],
+      );
+      shellStdoutController.add(
+        Uint8List.fromList(
+          utf8.encode('\u001b]7;file://remote.example.com$root\u0007'),
+        ),
+      );
+      await _settle(tester);
+      return service;
+    }
 
     final askAgent = findTooltip('Ask the agent about this hunk');
 
@@ -9594,7 +9084,6 @@ void registerTerminalScreenTests({
       testWidgets(
         'incoming share rejects a redraw during the final MonkeyMux mode lookup',
         (tester) async {
-          final tmux = _MockTmuxService();
           final mux = _MockMonkeyMuxService();
           const sessionName = 'work';
           const windows = [
@@ -9606,18 +9095,7 @@ void registerTerminalScreenTests({
               terminalBracketedPasteMode: false,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          createMuxFixture(tmux, mux, sessionName)
-            ..stubPrefetch()
-            ..stubForegroundClient()
-            ..stubWindows(() => windows)
-            ..stubWindowEvents()
-            ..stubPaneContext()
-            ..stubThemeRefresh();
+          workMuxFixture(mux, () => windows);
           final refresh = Completer<List<TmuxWindow>>();
           var approved = false;
           var checking = false;
@@ -9636,7 +9114,7 @@ void registerTerminalScreenTests({
           await tester.pumpWidget(
             buildScreen(
               overrides: [
-                tmuxServiceProvider.overrideWithValue(tmux),
+                tmuxServiceProvider.overrideWithValue(_MockTmuxService()),
                 monkeyMuxServiceProvider.overrideWithValue(mux),
               ],
               child: MaterialApp(
@@ -9732,23 +9210,7 @@ void registerTerminalScreenTests({
         'the overflow menu opens working tree changes and pastes a hunk',
         (tester) async {
           const workingDirectory = '/Users/tester/project';
-          final service = workingTreeService(workingDirectory);
-          await pumpScreen(
-            tester,
-            overrides: [
-              gitWorkingTreeServiceFactoryProvider.overrideWithValue(
-                (_) => service,
-              ),
-            ],
-          );
-          shellStdoutController.add(
-            Uint8List.fromList(
-              utf8.encode(
-                '\u001b]7;file://remote.example.com$workingDirectory\u0007',
-              ),
-            ),
-          );
-          await _settle(tester);
+          final service = await pumpWithWorkingTree(tester, workingDirectory);
 
           // A feature view, next to Port Forwards rather than in Options.
           await openTerminalOverflowMenu(tester);
@@ -9779,23 +9241,7 @@ void registerTerminalScreenTests({
         'a hunk for a running program that is not an agent is reviewed',
         (tester) async {
           const workingDirectory = '/Users/tester/project';
-          final service = workingTreeService(workingDirectory);
-          await pumpScreen(
-            tester,
-            overrides: [
-              gitWorkingTreeServiceFactoryProvider.overrideWithValue(
-                (_) => service,
-              ),
-            ],
-          );
-          shellStdoutController.add(
-            Uint8List.fromList(
-              utf8.encode(
-                '\u001b]7;file://remote.example.com$workingDirectory\u0007',
-              ),
-            ),
-          );
-          await _settle(tester);
+          await pumpWithWorkingTree(tester, workingDirectory);
           // psql, a REPL or a nested shell: no shell prompt and no agent, and
           // a line break without bracketed paste runs a line.
           session.terminal!.write('\u001b]133;C\u0007');
@@ -9837,22 +9283,10 @@ void registerTerminalScreenTests({
           required Future<TmuxPaneContext?> Function() paneContext,
         }) async {
           final monkeyMuxService = _MockMonkeyMuxService();
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          final muxFixture = workMuxFixture(
+            monkeyMuxService,
+            () => shellActive,
           );
-          final muxFixture =
-              createMuxFixture(
-                  _MockTmuxService(),
-                  monkeyMuxService,
-                  sessionName,
-                )
-                ..stubPrefetch()
-                ..stubForegroundClient()
-                ..stubWindows(() => shellActive)
-                ..stubWindowEvents()
-                ..stubThemeRefresh();
           when(
             () => monkeyMuxService.currentPaneContext(
               session,
@@ -9861,7 +9295,7 @@ void registerTerminalScreenTests({
               extraFlags: any(named: 'extraFlags'),
             ),
           ).thenAnswer((_) => paneContext());
-          await muxFixture.pump(
+          await muxFixture.pumpReady(
             tester,
             overrides: [
               gitWorkingTreeServiceFactoryProvider.overrideWithValue(
@@ -9869,10 +9303,6 @@ void registerTerminalScreenTests({
               ),
             ],
           );
-          await tester.pump();
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
           return muxFixture;
         }
 
@@ -9984,17 +9414,7 @@ void registerTerminalScreenTests({
             final tmuxService = _MockTmuxService();
             final monkeyMuxService = _MockMonkeyMuxService();
             final completionService = _TestShellCompletionService(
-              cachedSuggestions: [
-                if (refreshFails)
-                  const ShellCompletionSuggestion(
-                    label: 'checkout',
-                    replacement: 'checkout',
-                    replacementStart: 4,
-                    replacementEnd: 6,
-                    kind: ShellCompletionSuggestionKind.history,
-                    commitSuffix: ' ',
-                  ),
-              ],
+              cachedSuggestions: [if (refreshFails) _checkoutSuggestion],
             );
             final windows = [
               TmuxWindow(
@@ -10118,14 +9538,7 @@ void registerTerminalScreenTests({
         (tester) async {
           final completionService = _TestShellCompletionService(
             cachedSuggestions: const <ShellCompletionSuggestion>[
-              ShellCompletionSuggestion(
-                label: 'checkout',
-                replacement: 'checkout',
-                replacementStart: 4,
-                replacementEnd: 6,
-                kind: ShellCompletionSuggestionKind.history,
-                commitSuffix: ' ',
-              ),
+              _checkoutSuggestion,
             ],
             completionSuggestions:
                 const <String, List<ShellCompletionSuggestion>>{
@@ -10200,14 +9613,7 @@ void registerTerminalScreenTests({
             'typed before the redraw: $typedBeforeRedraw', (tester) async {
           final completionService = _TestShellCompletionService(
             cachedSuggestions: const <ShellCompletionSuggestion>[
-              ShellCompletionSuggestion(
-                label: 'checkout',
-                replacement: 'checkout',
-                replacementStart: 4,
-                replacementEnd: 6,
-                kind: ShellCompletionSuggestionKind.history,
-                commitSuffix: ' ',
-              ),
+              _checkoutSuggestion,
             ],
             completionSuggestions:
                 const <String, List<ShellCompletionSuggestion>>{
@@ -10446,72 +9852,14 @@ void registerTerminalScreenTests({
       testWidgets(
         'dismisses shell completion popup when Return/Enter is pressed',
         (tester) async {
-          final tmuxService = _MockTmuxService();
-          final windowEvents = StreamController<TmuxWindowChangeEvent>();
-          const tmuxSessionName = 'work';
-          const windows = <TmuxWindow>[
-            TmuxWindow(
-              index: 0,
-              id: '@8',
-              name: 'shell',
-              isActive: true,
-              currentCommand: 'zsh',
-            ),
-          ];
           final completionService = _TestShellCompletionService(
             cachedSuggestions: const <ShellCompletionSuggestion>[
-              ShellCompletionSuggestion(
-                label: 'checkout',
-                replacement: 'checkout',
-                replacementStart: 4,
-                replacementEnd: 6,
-                kind: ShellCompletionSuggestionKind.history,
-                commitSuffix: ' ',
-              ),
+              _checkoutSuggestion,
             ],
           );
 
-          addTearDown(windowEvents.close);
-          session.terminal!
-            ..write('\x1b[?1004h')
-            ..write('root@host ~ % git c');
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: tmuxSessionName,
-            remoteMuxBackend: RemoteMuxBackend.tmux,
-          );
-          when(() => tmuxService.foregroundSessionNameOrThrow(session))
-              .thenAnswer((_) async => tmuxSessionName);
-          when(() => tmuxService.listWindows(session, tmuxSessionName))
-              .thenAnswer((_) async => windows);
-          when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-              .thenAnswer((_) => windowEvents.stream);
-          when(() => tmuxService.detectInstalledAgentTools(session))
-              .thenAnswer((_) async => const <AgentLaunchTool>{});
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
-          when(
-            () => tmuxService.refreshTerminalTheme(
-              session,
-              tmuxSessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {});
-          when(
-            () => tmuxService.currentPaneContext(
-              session,
-              tmuxSessionName,
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenThrow(Exception('tmux context unavailable'));
-
-          await pumpScreen(
-            tester,
-            tmuxService: tmuxService,
-            shellCompletionService: completionService,
-          );
-          await tester.pump(const Duration(milliseconds: 100));
+          session.terminal!.write('root@host ~ % git c');
+          await pumpScreen(tester, shellCompletionService: completionService);
 
           session.terminal!.textInput('h');
           await tester.pump();
@@ -10552,22 +9900,15 @@ void registerTerminalScreenTests({
         );
         when(() => tmuxService.foregroundSessionNameOrThrow(session))
             .thenAnswer((_) async => tmuxSessionName);
-        when(() => tmuxService.listWindows(session, tmuxSessionName))
-            .thenAnswer((_) async => windows);
-        when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-            .thenAnswer((_) => windowEvents.stream);
+        stubTmuxWindows(
+          tmuxService,
+          tmuxSessionName,
+          windows,
+          events: windowEvents.stream,
+        );
         when(() => tmuxService.detectInstalledAgentTools(session))
             .thenAnswer((_) async => const <AgentLaunchTool>{});
-        when(() => tmuxService.prefetchInstalledAgentTools(session))
-            .thenAnswer((_) async {});
-        when(
-          () => tmuxService.refreshTerminalTheme(
-            session,
-            tmuxSessionName,
-            any(),
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) async {
+        when(() => refreshTmuxTheme(tmuxService)).thenAnswer((_) async {
           refreshCount += 1;
         });
         when(
@@ -10581,13 +9922,7 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(
           buildScreen(
             overrides: [tmuxServiceProvider.overrideWithValue(tmuxService)],
-            child: MaterialApp(
-              home: TerminalScreen(
-                hostId: host.id,
-                connectionId: session.connectionId,
-                initialTmuxSessionName: tmuxSessionName,
-              ),
-            ),
+            initialTmuxSessionName: tmuxSessionName,
           ),
         );
 
@@ -10705,13 +10040,7 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(milliseconds: 60));
 
         expect(refreshCount, greaterThan(refreshCountAfterBackgroundWindow));
-        final writtenShellText = shellOutput();
-        expect(writtenShellText, contains('\x1b[O'));
-        expect(writtenShellText, contains('\x1b[I'));
-        expect(writtenShellText, isNot(contains('\x1b[?997;')));
-        expect(writtenShellText, isNot(contains('\x1b]10;')));
-        expect(writtenShellText, isNot(contains('\x1b]11;')));
-        expect(writtenShellText, isNot(contains('\x1b]4;')));
+        expectShellReports(focus: true);
         final client = tester.state(
           find.byType(TerminalTextInputHandler),
         ) as TextInputClient;
@@ -10750,35 +10079,22 @@ void registerTerminalScreenTests({
           host = _buildHost(id: host.id, tmuxSessionName: tmuxSessionName);
           when(() => tmuxService.foregroundSessionNameOrThrow(session))
               .thenAnswer((_) async => tmuxSessionName);
-          when(() => tmuxService.listWindows(session, tmuxSessionName))
-              .thenAnswer((_) async => windows);
-          when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-              .thenAnswer((_) => windowEvents.stream);
+          stubTmuxWindows(
+            tmuxService,
+            tmuxSessionName,
+            windows,
+            events: windowEvents.stream,
+          );
           when(() => tmuxService.detectInstalledAgentTools(session))
               .thenAnswer((_) async => const <AgentLaunchTool>{});
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
-          when(
-            () => tmuxService.refreshTerminalTheme(
-              session,
-              tmuxSessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {
+          when(() => refreshTmuxTheme(tmuxService)).thenAnswer((_) async {
             refreshCount += 1;
           });
 
           await tester.pumpWidget(
             buildScreen(
               overrides: [tmuxServiceProvider.overrideWithValue(tmuxService)],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  initialTmuxSessionName: tmuxSessionName,
-                ),
-              ),
+              initialTmuxSessionName: tmuxSessionName,
             ),
           );
 
@@ -10999,8 +10315,7 @@ void registerTerminalScreenTests({
           ];
           when(() => tmuxService.foregroundSessionNameOrThrow(session))
               .thenAnswer((_) async => tmuxSessionName);
-          when(() => tmuxService.listWindows(session, tmuxSessionName))
-              .thenAnswer((_) async => windows);
+          stubTmuxWindows(tmuxService, tmuxSessionName, windows);
           when(
             () => tmuxService.selectWindow(
               session,
@@ -11016,18 +10331,6 @@ void registerTerminalScreenTests({
               tmuxSessionName,
             ),
           ).thenAnswer((_) async => true);
-          when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
-          when(
-            () => tmuxService.refreshTerminalTheme(
-              session,
-              tmuxSessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {});
 
           await tester.pumpWidget(
             buildScreen(
@@ -11080,8 +10383,7 @@ void registerTerminalScreenTests({
             ];
             when(() => tmuxService.foregroundSessionNameOrThrow(session))
                 .thenAnswer((_) async => tmuxSessionName);
-            when(() => tmuxService.listWindows(session, tmuxSessionName))
-                .thenAnswer((_) async => windows);
+            stubTmuxWindows(tmuxService, tmuxSessionName, windows);
             Future<void> selectTarget() => tmuxService.selectWindow(
               session,
               tmuxSessionName,
@@ -11095,31 +10397,13 @@ void registerTerminalScreenTests({
                 tmuxSessionName,
               ),
             ).thenAnswer((_) async => true);
-            when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-                .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-            when(() => tmuxService.prefetchInstalledAgentTools(session))
-                .thenAnswer((_) async {});
-            when(
-              () => tmuxService.refreshTerminalTheme(
-                session,
-                tmuxSessionName,
-                any(),
-                extraFlags: any(named: 'extraFlags'),
-              ),
-            ).thenAnswer((_) async {});
 
             await tester.pumpWidget(
               buildScreen(
                 overrides: [tmuxServiceProvider.overrideWithValue(tmuxService)],
-                child: MaterialApp(
-                  home: TerminalScreen(
-                    hostId: host.id,
-                    connectionId: session.connectionId,
-                    initialTmuxWindowIndex: linkWindowIndex,
-                    initialTmuxWindowRequiresVisibleSession: true,
-                    openedFromLink: true,
-                  ),
-                ),
+                initialTmuxWindowIndex: linkWindowIndex,
+                initialTmuxWindowRequiresVisibleSession: true,
+                openedFromLink: true,
               ),
             );
 
@@ -11158,8 +10442,7 @@ void registerTerminalScreenTests({
           ];
           when(() => tmuxService.foregroundSessionNameOrThrow(session))
               .thenAnswer((_) async => tmuxSessionName);
-          when(() => tmuxService.listWindows(session, tmuxSessionName))
-              .thenAnswer((_) async => windows);
+          stubTmuxWindows(tmuxService, tmuxSessionName, windows);
           when(
             () => tmuxService.selectWindow(
               session,
@@ -11178,30 +10461,12 @@ void registerTerminalScreenTests({
               'SSH exec channel closed before tmux command completed',
             ),
           );
-          when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
-              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(() => tmuxService.prefetchInstalledAgentTools(session))
-              .thenAnswer((_) async {});
-          when(
-            () => tmuxService.refreshTerminalTheme(
-              session,
-              tmuxSessionName,
-              any(),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {});
 
           await tester.pumpWidget(
             buildScreen(
               overrides: [tmuxServiceProvider.overrideWithValue(tmuxService)],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  initialTmuxSessionName: tmuxSessionName,
-                  initialTmuxWindowIndex: targetWindowIndex,
-                ),
-              ),
+              initialTmuxSessionName: tmuxSessionName,
+              initialTmuxWindowIndex: targetWindowIndex,
             ),
           );
 
@@ -11451,16 +10716,8 @@ void registerTerminalScreenTests({
           final tmuxService = _MockTmuxService();
           final createWindowCompleter = Completer<void>();
           await pumpTmuxScreen(tester, tmuxService);
-          when(
-            () => tmuxService.createWindow(
-              session,
-              'work',
-              command: any(named: 'command'),
-              name: any(named: 'name'),
-              workingDirectory: any(named: 'workingDirectory'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) => createWindowCompleter.future);
+          when(() => createAnyWindow(tmuxService))
+              .thenAnswer((_) => createWindowCompleter.future);
 
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
           await tester.pump();
@@ -11470,16 +10727,7 @@ void registerTerminalScreenTests({
           await tester.tap(find.text('Empty terminal'));
           await tester.pump();
 
-          verify(
-            () => tmuxService.createWindow(
-              session,
-              'work',
-              command: any(named: 'command'),
-              name: any(named: 'name'),
-              workingDirectory: any(named: 'workingDirectory'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).called(1);
+          verify(() => createAnyWindow(tmuxService)).called(1);
 
           await tester.pumpWidget(const SizedBox.shrink());
           createWindowCompleter.complete();
@@ -11520,11 +10768,7 @@ void registerTerminalScreenTests({
               ),
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -11690,11 +10934,7 @@ void registerTerminalScreenTests({
               agentTool: AgentLaunchTool.pi,
               agentModelProvider: provider,
             );
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: 'work',
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         when(() => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'))
             .thenAnswer((_) async => true);
         when(() => monkeyMuxService.listWindows(session, 'work'))
@@ -11811,14 +11051,7 @@ void registerTerminalScreenTests({
               ..activeNativeAcpDisplayTitle = 'Previous chat'
               ..activeNativeAcpPreview = 'Previous preview';
             addTearDown(acpManager.dispose);
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: 'work',
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
-            session
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'work';
+            useWorkHost(attached: true);
             var windows = <TmuxWindow>[
               const TmuxWindow(
                 index: 0,
@@ -11844,25 +11077,16 @@ void registerTerminalScreenTests({
                 .thenAnswer((_) async => windows);
             when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
                 .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-            when(
-              () => monkeyMuxService.selectWindow(
-                session,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).thenAnswer((invocation) async {
-              final index = invocation.positionalArguments[2] as int;
-              windows = windows
-                  .map(
-                    (window) =>
-                        window.copyWith(isActive: window.index == index),
-                  )
-                  .toList();
-            });
+            when(() => selectMuxWindow(monkeyMuxService))
+                .thenAnswer((invocation) async {
+                  final index = invocation.positionalArguments[2] as int;
+                  windows = windows
+                      .map(
+                        (window) =>
+                            window.copyWith(isActive: window.index == index),
+                      )
+                      .toList();
+                });
             when(() => tmuxService.prefetchInstalledAgentTools(session))
                 .thenAnswer((_) async {});
             await pumpScreen(
@@ -11991,11 +11215,7 @@ void registerTerminalScreenTests({
             }.contains(scenario);
             final tmux = _MockTmuxService();
             final mux = _MockMonkeyMuxService();
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: 'work',
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
+            useWorkHost();
             const bridge = '0123456789abcdef0123456789abcdef';
             final current = fakeAcpKey(
               hostId: host.id,
@@ -12138,17 +11358,7 @@ void registerTerminalScreenTests({
             when(() => mux.listWindows(session, 'work'))
                 .thenAnswer((_) => reload.future);
             // Acknowledgements may stall. They must never be terminal selections.
-            when(
-              () => mux.selectWindow(
-                session,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).thenAnswer(
+            when(() => selectMuxWindow(mux)).thenAnswer(
               (_) async =>
                   fail('Chat navigation selected a shared terminal window'),
             );
@@ -12447,15 +11657,8 @@ void registerTerminalScreenTests({
               reload.complete(snapshot);
               final remaining = [windows.first];
               refresh.complete(remaining);
-              when(
-                () => mux.killWindow(
-                  session,
-                  'work',
-                  2,
-                  windowId: '@5',
-                  extraFlags: any(named: 'extraFlags'),
-                ),
-              ).thenAnswer((_) async {});
+              when(() => killAnyWindow(mux, index: 2, windowId: '@5'))
+                  .thenAnswer((_) async {});
               await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
               await _settle(tester);
               await tester.tap(
@@ -12599,17 +11802,10 @@ void registerTerminalScreenTests({
                     ),
                   ];
             addTearDown(acpManager.dispose);
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: 'work',
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
-            session
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'work'
-              ..activeNativeAcpSessionKey = scenario == 'fork_ref'
-                  ? primaryKey
-                  : otherKey;
+            useWorkHost(attached: true);
+            session.activeNativeAcpSessionKey = scenario == 'fork_ref'
+                ? primaryKey
+                : otherKey;
             var windows = <TmuxWindow>[
               TmuxWindow(
                 index: 0,
@@ -12660,17 +11856,9 @@ void registerTerminalScreenTests({
             // broadcast.
             when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
                 .thenAnswer((_) => windowEvents.stream);
-            when(
-              () => monkeyMuxService.selectWindow(
-                session,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).thenAnswer((invocation) async {
+            when(() => selectMuxWindow(monkeyMuxService)).thenAnswer((
+              invocation,
+            ) async {
               final index = invocation.positionalArguments[2] as int;
               selectSuppressReplayCalls.add(
                 invocation.namedArguments[#suppressReplay] as bool? ?? false,
@@ -12783,15 +11971,8 @@ void registerTerminalScreenTests({
             ],
           );
           addTearDown(acpManager.dispose);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work'
-            ..activeNativeAcpSessionKey = activeNativeKey;
+          useWorkHost(attached: true);
+          session.activeNativeAcpSessionKey = activeNativeKey;
           var windows = const <TmuxWindow>[
             TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: false),
             TmuxWindow(
@@ -12810,25 +11991,17 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((invocation) async {
-            await selectCompleter.future;
-            final index = invocation.positionalArguments[2] as int;
-            windows = windows
-                .map(
-                  (window) => window.copyWith(isActive: window.index == index),
-                )
-                .toList();
-          });
+          when(() => selectMuxWindow(monkeyMuxService))
+              .thenAnswer((invocation) async {
+                await selectCompleter.future;
+                final index = invocation.positionalArguments[2] as int;
+                windows = windows
+                    .map(
+                      (window) =>
+                          window.copyWith(isActive: window.index == index),
+                    )
+                    .toList();
+              });
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
@@ -12847,15 +12020,7 @@ void registerTerminalScreenTests({
           // Deliver an intervening snapshot with the previously active native
           // window still active while selectWindow is still in flight.
           verify(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              0,
-              windowId: '@1',
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
+            () => selectMuxWindow(monkeyMuxService, index: 0, windowId: '@1'),
           ).called(1);
           windowEvents.add(
             const TmuxWindowSnapshotEvent(
@@ -12890,14 +12055,7 @@ void registerTerminalScreenTests({
           final notifications = RecordingLocalNotificationService();
           final windowEvents = StreamController<TmuxWindowChangeEvent>();
           addTearDown(windowEvents.close);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           var windows = const <TmuxWindow>[
             TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
             TmuxWindow(
@@ -13007,14 +12165,7 @@ void registerTerminalScreenTests({
           final windowEvents = StreamController<TmuxWindowChangeEvent>();
           final activeSessions = _TestActiveSessionsNotifier(session);
           addTearDown(windowEvents.close);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           var windows = const <TmuxWindow>[
             TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: false),
             TmuxWindow(index: 2, id: '@3', name: 'agent', isActive: true),
@@ -13143,11 +12294,7 @@ void registerTerminalScreenTests({
           addTearDown(acpManager.dispose);
           session.activeNativeAcpSessionKey = key;
           addTearDown(() => session.activeNativeAcpSessionKey = null);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -13231,11 +12378,7 @@ void registerTerminalScreenTests({
           addTearDown(acpManager.dispose);
           session.activeNativeAcpSessionKey = setupKey;
           addTearDown(() => session.activeNativeAcpSessionKey = null);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -13326,14 +12469,7 @@ void registerTerminalScreenTests({
           addTearDown(acpManager.dispose);
           final createStarted = Completer<void>();
           final createGate = Completer<void>();
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
           when(() => tmuxService.detectInstalledAgentTools(session))
@@ -13352,27 +12488,7 @@ void registerTerminalScreenTests({
           ).thenAnswer((_) async => null);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
-          when(
-            () => monkeyMuxService.createWindow(
-              session,
-              'work',
-              command: any(named: 'command'),
-              name: any(named: 'name'),
-              workingDirectory: any(named: 'workingDirectory'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {
+          when(() => createAnyWindow(monkeyMuxService)).thenAnswer((_) async {
             if (!createStarted.isCompleted) createStarted.complete();
             await createGate.future;
           });
@@ -13423,26 +12539,9 @@ void registerTerminalScreenTests({
             session = newSession();
             when(() => sshClient.execute(any(), pty: _interactivePty()))
                 .thenAnswer((_) async => shellChannel);
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: 'work',
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
+            useWorkHost();
             final installer = _MockMonkeyMuxInstallerService();
-            when(
-              () => installer.ensureInstalled(
-                session,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.279',
-              ),
-            );
+            stubInstalled(installer, version: '0.1.279');
             final service = _MockMonkeyMuxService();
             final fixture =
                 createMuxFixture(_MockTmuxService(), service, 'work')
@@ -13543,11 +12642,7 @@ void registerTerminalScreenTests({
             reconnectSession: reconnectSession,
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windows = [
             TmuxWindow(
               index: 0,
@@ -13565,19 +12660,10 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async {});
           final firstList = Completer<List<TmuxWindow>>();
           for (final testSession in <SshSession>[session, reconnectSession]) {
-            when(
-              () => monkeyMuxInstallerService.ensureInstalled(
-                testSession,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.279',
-              ),
+            stubInstalled(
+              monkeyMuxInstallerService,
+              on: testSession,
+              version: '0.1.279',
             );
             when(
               () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -13593,16 +12679,6 @@ void registerTerminalScreenTests({
             );
             when(() => monkeyMuxService.watchWindowChanges(testSession, 'work'))
                 .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-            when(
-              () => monkeyMuxService.selectWindow(
-                testSession,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-              ),
-            ).thenAnswer((_) async {});
             when(() => tmuxService.prefetchInstalledAgentTools(testSession))
                 .thenAnswer((_) async {});
           }
@@ -13731,11 +12807,7 @@ void registerTerminalScreenTests({
             reconnectSession: reconnectSession,
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windows = [
             TmuxWindow(
               index: 0,
@@ -13751,19 +12823,10 @@ void registerTerminalScreenTests({
           when(() => monkeyMuxService.clearCache(any()))
               .thenAnswer((_) async {});
           for (final testSession in <SshSession>[session, reconnectSession]) {
-            when(
-              () => monkeyMuxInstallerService.ensureInstalled(
-                testSession,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.279',
-              ),
+            stubInstalled(
+              monkeyMuxInstallerService,
+              on: testSession,
+              version: '0.1.279',
             );
             when(
               () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -13775,16 +12838,6 @@ void registerTerminalScreenTests({
                 .thenAnswer((_) async => windows);
             when(() => monkeyMuxService.watchWindowChanges(testSession, 'work'))
                 .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-            when(
-              () => monkeyMuxService.selectWindow(
-                testSession,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-              ),
-            ).thenAnswer((_) async {});
             when(() => tmuxService.prefetchInstalledAgentTools(testSession))
                 .thenAnswer((_) async {});
           }
@@ -13887,11 +12940,7 @@ void registerTerminalScreenTests({
                 },
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windows = [
             TmuxWindow(
               index: 0,
@@ -13906,19 +12955,10 @@ void registerTerminalScreenTests({
           when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
           when(() => monkeyMuxService.clearCache(any()))
               .thenAnswer((_) async {});
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              reconnectSession,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.279',
-            ),
+          stubInstalled(
+            monkeyMuxInstallerService,
+            on: reconnectSession,
+            version: '0.1.279',
           );
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -13931,16 +12971,6 @@ void registerTerminalScreenTests({
           when(
             () => monkeyMuxService.watchWindowChanges(reconnectSession, 'work'),
           ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              reconnectSession,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(reconnectSession))
               .thenAnswer((_) async {});
 
@@ -14008,11 +13038,7 @@ void registerTerminalScreenTests({
             reconnectSession: reconnectSession,
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windows = [
             TmuxWindow(
               index: 0,
@@ -14033,35 +13059,17 @@ void registerTerminalScreenTests({
           ).thenAnswer((_) => pendingProbe.future);
           when(() => monkeyMuxService.listWindows(session, 'work'))
               .thenAnswer((_) async => windows);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) => Completer<void>().future);
+          when(() => selectMuxWindow(monkeyMuxService))
+              .thenAnswer((_) => Completer<void>().future);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              reconnectSession,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.279',
-            ),
+          stubInstalled(
+            monkeyMuxInstallerService,
+            on: reconnectSession,
+            version: '0.1.279',
           );
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -14074,17 +13082,6 @@ void registerTerminalScreenTests({
           when(
             () => monkeyMuxService.watchWindowChanges(reconnectSession, 'work'),
           ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              reconnectSession,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(reconnectSession))
               .thenAnswer((_) async {});
 
@@ -14152,11 +13149,7 @@ void registerTerminalScreenTests({
             ..activeNativeAcpSessionKey = key;
           addTearDown(() => session.activeNativeAcpSessionKey = null);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windows = [
             TmuxWindow(
               index: 0,
@@ -14228,14 +13221,7 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           const windows = [
             TmuxWindow(
               index: 0,
@@ -14254,17 +13240,6 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
@@ -14339,14 +13314,7 @@ void registerTerminalScreenTests({
                   fail('Sign-in needs confirmation'),
             );
           addTearDown(manager.dispose);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           final windows = [
             const TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
             TmuxWindow(
@@ -14447,14 +13415,7 @@ void registerTerminalScreenTests({
               title: 'Selected agent',
             );
           addTearDown(manager.dispose);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           const windows = [
             TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
           ];
@@ -14540,14 +13501,7 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           const windows = [
             TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
             TmuxWindow(
@@ -14567,17 +13521,6 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
@@ -14658,14 +13601,7 @@ void registerTerminalScreenTests({
                   ..reconnectSessionResult = AcpSessionLaunchStarted(key);
             addTearDown(acpManager.dispose);
 
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: 'work',
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
-            session
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'work';
+            useWorkHost(attached: true);
             // The restart retired window @1 and its bridge.
             var windows = const [
               TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
@@ -14689,23 +13625,14 @@ void registerTerminalScreenTests({
                 .thenAnswer((_) async => windows);
             when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
                 .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-            when(
-              () => monkeyMuxService.selectWindow(
-                session,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).thenAnswer((invocation) async {
-              final index = invocation.positionalArguments[2] as int;
-              windows = [
-                for (final window in windows)
-                  window.copyWith(isActive: window.index == index),
-              ];
-            });
+            when(() => selectMuxWindow(monkeyMuxService))
+                .thenAnswer((invocation) async {
+                  final index = invocation.positionalArguments[2] as int;
+                  windows = [
+                    for (final window in windows)
+                      window.copyWith(isActive: window.index == index),
+                  ];
+                });
             when(() => tmuxService.prefetchInstalledAgentTools(session))
                 .thenAnswer((_) async {});
 
@@ -14783,14 +13710,7 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           const windows = [
             TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: false),
             TmuxWindow(
@@ -14984,14 +13904,7 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           const windows = [
             TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
           ];
@@ -15051,11 +13964,7 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           recordingSession
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'work';
@@ -15197,11 +14106,7 @@ void registerTerminalScreenTests({
             },
           );
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windows = [
             TmuxWindow(
               index: 0,
@@ -15225,19 +14130,10 @@ void registerTerminalScreenTests({
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              reconnectSession,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.279',
-            ),
+          stubInstalled(
+            monkeyMuxInstallerService,
+            on: reconnectSession,
+            version: '0.1.279',
           );
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -15250,17 +14146,6 @@ void registerTerminalScreenTests({
           when(
             () => monkeyMuxService.watchWindowChanges(reconnectSession, 'work'),
           ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              reconnectSession,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(reconnectSession))
               .thenAnswer((_) async {});
 
@@ -15342,11 +14227,7 @@ void registerTerminalScreenTests({
             reconnectSession: reconnectSession,
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windowAActive = TmuxWindow(
             index: 0,
             id: '@1',
@@ -15372,19 +14253,10 @@ void registerTerminalScreenTests({
           when(() => monkeyMuxService.clearCache(any()))
               .thenAnswer((_) async {});
           for (final testSession in <SshSession>[session, reconnectSession]) {
-            when(
-              () => monkeyMuxInstallerService.ensureInstalled(
-                testSession,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.279',
-              ),
+            stubInstalled(
+              monkeyMuxInstallerService,
+              on: testSession,
+              version: '0.1.279',
             );
             when(
               () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -15499,11 +14371,7 @@ void registerTerminalScreenTests({
             reconnectSession: reconnectSession,
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const shellWindow = TmuxWindow(
             index: 0,
             id: '@1',
@@ -15536,19 +14404,10 @@ void registerTerminalScreenTests({
           when(() => monkeyMuxService.clearCache(any()))
               .thenAnswer((_) async {});
           for (final testSession in <SshSession>[session, reconnectSession]) {
-            when(
-              () => monkeyMuxInstallerService.ensureInstalled(
-                testSession,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.279',
-              ),
+            stubInstalled(
+              monkeyMuxInstallerService,
+              on: testSession,
+              version: '0.1.279',
             );
             when(
               () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -15675,11 +14534,7 @@ void registerTerminalScreenTests({
           return const <PortForward>[];
         });
 
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: 'work',
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         const windows = [
           TmuxWindow(
             index: 0,
@@ -15702,19 +14557,10 @@ void registerTerminalScreenTests({
         when(() => tmuxService.prefetchInstalledAgentTools(session))
             .thenAnswer((_) async {});
         for (final testSession in <SshSession>[session, reconnectSession]) {
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              testSession,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.279',
-            ),
+          stubInstalled(
+            monkeyMuxInstallerService,
+            on: testSession,
+            version: '0.1.279',
           );
         }
         when(
@@ -15728,17 +14574,6 @@ void registerTerminalScreenTests({
         when(
           () => monkeyMuxService.watchWindowChanges(reconnectSession, 'work'),
         ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-        when(
-          () => monkeyMuxService.selectWindow(
-            reconnectSession,
-            'work',
-            any(),
-            windowId: any(named: 'windowId'),
-            extraFlags: any(named: 'extraFlags'),
-            clientImageSignatures: any(named: 'clientImageSignatures'),
-            suppressReplay: any(named: 'suppressReplay'),
-          ),
-        ).thenAnswer((_) async {});
         when(() => tmuxService.prefetchInstalledAgentTools(reconnectSession))
             .thenAnswer((_) async {});
 
@@ -15815,11 +14650,7 @@ void registerTerminalScreenTests({
             reuseExistingOnConnect: true,
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windows = [
             TmuxWindow(
               index: 0,
@@ -15841,33 +14672,15 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) => Completer<void>().future);
+          when(() => selectMuxWindow(monkeyMuxService))
+              .thenAnswer((_) => Completer<void>().future);
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              reconnectSession,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.279',
-            ),
+          stubInstalled(
+            monkeyMuxInstallerService,
+            on: reconnectSession,
+            version: '0.1.279',
           );
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -15880,17 +14693,6 @@ void registerTerminalScreenTests({
           when(
             () => monkeyMuxService.watchWindowChanges(reconnectSession, 'work'),
           ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              reconnectSession,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(reconnectSession))
               .thenAnswer((_) async {});
 
@@ -15943,14 +14745,7 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           const windows = [
             TmuxWindow(
               index: 0,
@@ -15970,17 +14765,6 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
@@ -16054,15 +14838,8 @@ void registerTerminalScreenTests({
                     ..reconnectSessionResult = AcpSessionLaunchStarted(b)
                     ..reconnectSessionState = fakeAcpSession(key: b);
               addTearDown(manager.dispose);
-              host = _buildHost(
-                id: host.id,
-                tmuxSessionName: 'work',
-                remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-              );
-              session
-                ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-                ..remoteMuxSessionName = 'work'
-                ..activeNativeAcpSessionKey = fromChat ? a : null;
+              useWorkHost(attached: true);
+              session.activeNativeAcpSessionKey = fromChat ? a : null;
               final tmux = _MockTmuxService();
               final mux = _MockMonkeyMuxService();
               final windows = [
@@ -16210,11 +14987,7 @@ void registerTerminalScreenTests({
             Size(phoneSize.width + tabletSize.width, phoneSize.height),
           );
           addTearDown(() => tester.binding.setSurfaceSize(null));
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           final tablet = newSession(connectionId: 8)..getOrCreateTerminal();
           final key = fakeAcpKey(hostId: host.id, bridgeId: 'a' * 32);
           final other = fakeAcpKey(
@@ -16449,14 +15222,7 @@ void registerTerminalScreenTests({
         );
 
         void setUpWindow({String? bridgeSessionId}) {
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           tmux = _MockTmuxService();
           mux = _MockMonkeyMuxService();
           events = StreamController<TmuxWindowChangeEvent>.broadcast();
@@ -16633,30 +15399,10 @@ void registerTerminalScreenTests({
             if (!holdLookups) manager.remoteBridgesGate.complete();
             store = LastViewedWindowStore(SettingsService(db));
             if (window != null) store.save(host.id, 'work', window);
-            when(
-              () => mux.selectWindow(
-                session,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).thenAnswer((_) async {});
           }
 
-          VerificationResult verifySelected(String id) => verify(
-            () => mux.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: id,
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          );
+          VerificationResult verifySelected(String id) =>
+              verify(() => selectMuxWindow(mux, windowId: id));
 
           // The screen reports what it shows only from a page, as in the app.
           Future<void> openPage(WidgetTester tester) async {
@@ -17004,17 +15750,8 @@ void registerTerminalScreenTests({
             setUpLast(const LastViewedTerminal('@0'));
             windows = [idleShell, chat()];
             final selected = Completer<void>();
-            when(
-              () => mux.selectWindow(
-                session,
-                'work',
-                any(),
-                windowId: '@0',
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).thenAnswer((_) => selected.future);
+            when(() => selectMuxWindow(mux, windowId: '@0'))
+                .thenAnswer((_) => selected.future);
             await openPage(tester);
             verifySelected('@0').called(1);
             await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
@@ -17040,17 +15777,7 @@ void registerTerminalScreenTests({
             ];
             await open(tester);
             await _settle(tester);
-            verifyNever(
-              () => mux.selectWindow(
-                session,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            );
+            verifyNever(() => selectMuxWindow(mux));
           });
 
           testWidgets('the active chat when its target closed in between', (
@@ -17306,14 +16033,7 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           const shellWindow = TmuxWindow(
             index: 0,
             id: '@0',
@@ -17338,17 +16058,7 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => const [shellWindow, nativeWindow]);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {
+          when(() => selectMuxWindow(monkeyMuxService)).thenAnswer((_) async {
             selectAttempts++;
           });
           when(() => tmuxService.prefetchInstalledAgentTools(session))
@@ -17492,19 +16202,10 @@ void registerTerminalScreenTests({
               ),
             ],
           );
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              freshSession,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.279',
-            ),
+          stubInstalled(
+            monkeyMuxInstallerService,
+            on: freshSession,
+            version: '0.1.279',
           );
           const workWindows = [
             TmuxWindow(
@@ -17527,17 +16228,6 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => workWindows);
           when(() => monkeyMuxService.watchWindowChanges(freshSession, 'work'))
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              freshSession,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(freshSession))
               .thenAnswer((_) async {});
 
@@ -17597,11 +16287,7 @@ void registerTerminalScreenTests({
         addTearDown(acpManager.dispose);
         session.activeNativeAcpSessionKey = key;
         addTearDown(() => session.activeNativeAcpSessionKey = null);
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: 'work',
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         when(() => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'))
             .thenAnswer((_) async => true);
         when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
@@ -17914,11 +16600,7 @@ void registerTerminalScreenTests({
         (tester) async {
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           final windows = Completer<List<TmuxWindow>>();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
@@ -18014,11 +16696,7 @@ void registerTerminalScreenTests({
         addTearDown(acpManager.dispose);
         session.activeNativeAcpSessionKey = key;
         addTearDown(() => session.activeNativeAcpSessionKey = null);
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: 'work',
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         when(() => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'))
             .thenAnswer((_) async => true);
         when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
@@ -18375,11 +17053,7 @@ void registerTerminalScreenTests({
                     addTearDown(acpManager.dispose);
                     final tmuxService = _MockTmuxService();
                     final monkeyMuxService = _MockMonkeyMuxService();
-                    host = _buildHost(
-                      id: host.id,
-                      tmuxSessionName: 'work',
-                      remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-                    );
+                    useWorkHost();
                     session.activeNativeAcpSessionKey = individualSiblingClose
                         ? siblingKey
                         : closingKey;
@@ -18456,19 +17130,13 @@ void registerTerminalScreenTests({
                               ? <AgentLaunchTool>{AgentLaunchTool.copilotCli}
                               : <AgentLaunchTool>{},
                         );
-                    when(
-                      () => monkeyMuxService.runClientCommand(
-                        session,
-                        'work',
-                        any(),
-                        priority: any(named: 'priority'),
-                      ),
-                    ).thenAnswer(
-                      (_) async => const TerminalClientCommandResult(
-                        output: 'copilot\u001f/usr/local/bin/copilot\n',
-                        exitCode: 0,
-                      ),
-                    );
+                    when(() => runAnyClientCommand(monkeyMuxService))
+                        .thenAnswer(
+                          (_) async => const TerminalClientCommandResult(
+                            output: 'copilot\u001f/usr/local/bin/copilot\n',
+                            exitCode: 0,
+                          ),
+                        );
                     when(
                       () => monkeyMuxService.hasForegroundClientOrThrow(
                         session,
@@ -18537,16 +17205,10 @@ void registerTerminalScreenTests({
                       }
                     });
                     when(
-                      () => monkeyMuxService.selectWindow(
-                        session,
-                        'work',
-                        0,
+                      () => selectMuxWindow(
+                        monkeyMuxService,
+                        index: 0,
                         windowId: '@1',
-                        extraFlags: any(named: 'extraFlags'),
-                        clientImageSignatures: any(
-                          named: 'clientImageSignatures',
-                        ),
-                        suppressReplay: any(named: 'suppressReplay'),
                       ),
                     ).thenAnswer((_) async {
                       if (gateTerminalWindowSelection) {
@@ -18556,12 +17218,10 @@ void registerTerminalScreenTests({
                       }
                     });
                     when(
-                      () => monkeyMuxService.killWindow(
-                        session,
-                        'work',
-                        1,
+                      () => killAnyWindow(
+                        monkeyMuxService,
+                        index: 1,
                         windowId: '@2',
-                        extraFlags: any(named: 'extraFlags'),
                       ),
                     ).thenAnswer((_) async {
                       if (gateNextWindowClose) {
@@ -19297,11 +17957,7 @@ void registerTerminalScreenTests({
 
           var snapshotVersion = 1;
           var currentWindows = initialWindows;
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           session.activeNativeAcpSessionKey = closingKey;
           addTearDown(() => session.activeNativeAcpSessionKey = null);
           when(() => tmuxService.prefetchInstalledAgentTools(session))
@@ -19320,24 +17976,7 @@ void registerTerminalScreenTests({
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
           when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              0,
-              windowId: '@1',
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
-          when(
-            () => monkeyMuxService.killWindow(
-              session,
-              'work',
-              1,
-              windowId: '@2',
-              extraFlags: any(named: 'extraFlags'),
-            ),
+            () => killAnyWindow(monkeyMuxService, index: 1, windowId: '@2'),
           ).thenAnswer((_) async {
             // Mirror the real MonkeyMux server broadcasting window_list right
             // before answering close_window.
@@ -19449,11 +18088,7 @@ void registerTerminalScreenTests({
               nativeAcpProviderId: AcpBuiltinProviderIds.pi,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -19461,26 +18096,8 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              2,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
-          when(
-            () => monkeyMuxService.killWindow(
-              session,
-              'work',
-              2,
-              windowId: '@3',
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) => closeWindowCompleter.future);
+          when(() => killAnyWindow(monkeyMuxService, index: 2, windowId: '@3'))
+              .thenAnswer((_) => closeWindowCompleter.future);
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
@@ -19766,11 +18383,7 @@ void registerTerminalScreenTests({
                 nativeAcpProviderId: AcpBuiltinProviderIds.pi,
               ),
             ];
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: 'work',
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
+            useWorkHost();
             when(
               () =>
                   monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
@@ -19779,25 +18392,16 @@ void registerTerminalScreenTests({
                 .thenAnswer((_) async => windows);
             when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
                 .thenAnswer((_) => windowEvents.stream);
-            when(
-              () => monkeyMuxService.selectWindow(
-                session,
-                'work',
-                2,
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).thenAnswer((_) async {
-              windows = [
-                for (final window in windows)
-                  window.copyWith(isActive: window.index == 2),
-              ];
-              for (final window in windows) {
-                windowEvents.add(TmuxWindowSnapshotEvent(window));
-              }
-            });
+            when(() => selectMuxWindow(monkeyMuxService, index: 2))
+                .thenAnswer((_) async {
+                  windows = [
+                    for (final window in windows)
+                      window.copyWith(isActive: window.index == 2),
+                  ];
+                  for (final window in windows) {
+                    windowEvents.add(TmuxWindowSnapshotEvent(window));
+                  }
+                });
             when(() => tmuxService.prefetchInstalledAgentTools(session))
                 .thenAnswer((_) async {});
 
@@ -19834,17 +18438,7 @@ void registerTerminalScreenTests({
               [codexBridgeId, piBridgeId],
             );
             expect(session.activeNativeAcpSessionKey, isNull);
-            verifyNever(
-              () => monkeyMuxService.selectWindow(
-                session,
-                'work',
-                2,
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            );
+            verifyNever(() => selectMuxWindow(monkeyMuxService, index: 2));
 
             // Selecting the attached window opens it without another attach.
             await tester.tap(
@@ -19923,11 +18517,7 @@ void registerTerminalScreenTests({
               nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -19935,26 +18525,8 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              2,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
-          when(
-            () => monkeyMuxService.killWindow(
-              session,
-              'work',
-              2,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {});
+          when(() => killAnyWindow(monkeyMuxService, index: 2))
+              .thenAnswer((_) async {});
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
@@ -19987,15 +18559,7 @@ void registerTerminalScreenTests({
           expect(acpManager.reconnectKnownBridges.single, isNull);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
-          verify(
-            () => monkeyMuxService.killWindow(
-              session,
-              'work',
-              2,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).called(1);
+          verify(() => killAnyWindow(monkeyMuxService, index: 2)).called(1);
           expect(session.activeNativeAcpSessionKey, replacementKey);
           expect(activeSessions.disconnectedConnectionIds, isEmpty);
           expect(
@@ -20043,15 +18607,8 @@ void registerTerminalScreenTests({
                   ),
                 );
           addTearDown(manager.dispose);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work'
-            ..activeNativeAcpSessionKey = previous;
+          useWorkHost(attached: true);
+          session.activeNativeAcpSessionKey = previous;
           final windows = [
             TmuxWindow(
               index: 0,
@@ -20177,11 +18734,7 @@ void registerTerminalScreenTests({
               nativeAcpProviderId: AcpBuiltinProviderIds.pi,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -20189,17 +18742,7 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {
+          when(() => selectMuxWindow(monkeyMuxService)).thenAnswer((_) async {
             selections++;
           });
           when(() => tmuxService.prefetchInstalledAgentTools(session))
@@ -20270,11 +18813,7 @@ void registerTerminalScreenTests({
             nativeAcpProviderId: AcpBuiltinProviderIds.codex,
           ),
         ];
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: 'work',
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         when(() => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'))
             .thenAnswer((_) async => true);
         when(() => monkeyMuxService.listWindows(session, 'work'))
@@ -20425,11 +18964,7 @@ void registerTerminalScreenTests({
               nativeAcpProviderId: AcpBuiltinProviderIds.pi,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -20437,17 +18972,9 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              2,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {
+          when(() => selectMuxWindow(monkeyMuxService, index: 2)).thenAnswer((
+            _,
+          ) async {
             windows = const <TmuxWindow>[
               TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: false),
               TmuxWindow(
@@ -20564,11 +19091,7 @@ void registerTerminalScreenTests({
             TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
             TmuxWindow(index: 1, id: '@2', name: 'build', isActive: false),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -20691,11 +19214,7 @@ void registerTerminalScreenTests({
               ),
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -20755,12 +19274,7 @@ void registerTerminalScreenTests({
         ];
         when(() => tmuxService.foregroundSessionNameOrThrow(session))
             .thenAnswer((_) async => 'work');
-        when(() => tmuxService.listWindows(session, 'work'))
-            .thenAnswer((_) async => windows);
-        when(() => tmuxService.watchWindowChanges(session, 'work'))
-            .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-        when(() => tmuxService.prefetchInstalledAgentTools(session))
-            .thenAnswer((_) async {});
+        stubTmuxWindows(tmuxService, 'work', windows);
         host = _buildHost(
           id: host.id,
           tmuxSessionName: 'work',
@@ -20812,11 +19326,7 @@ void registerTerminalScreenTests({
                 addTearDown(acpManager.dispose);
                 final tmuxService = _MockTmuxService();
                 final monkeyMuxService = _MockMonkeyMuxService();
-                host = _buildHost(
-                  id: host.id,
-                  tmuxSessionName: 'work',
-                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-                );
+                useWorkHost();
                 when(() => tmuxService.prefetchInstalledAgentTools(session))
                     .thenAnswer((_) async {});
                 when(
@@ -21005,16 +19515,7 @@ void registerTerminalScreenTests({
         await tester.tap(emptyWindowFinder);
         await tester.pump();
 
-        verify(
-          () => tmuxService.createWindow(
-            session,
-            'work',
-            command: any(named: 'command'),
-            name: any(named: 'name'),
-            workingDirectory: any(named: 'workingDirectory'),
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).called(1);
+        verify(() => createAnyWindow(tmuxService)).called(1);
         await tester.pump(const Duration(seconds: 1));
 
         await tester.tap(find.byKey(const ValueKey('tmux-sidebar-window-1')));
@@ -21144,14 +19645,7 @@ void registerTerminalScreenTests({
                 ..reconnectOutcomes[slow.bridgeId] = Completer()
                 ..reconnectOutcomes[other.bridgeId] = Completer();
           addTearDown(manager.dispose);
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
-          session
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
+          useWorkHost(attached: true);
           tmux = _MockTmuxService();
           mux = _MockMonkeyMuxService()
             ..supportsWindowPromoteDemoteValue = agentInLogs;
@@ -21183,14 +19677,7 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async {});
           when(() => tmux.detectInstalledAgentTools(session))
               .thenAnswer((_) async => {AgentLaunchTool.copilotCli});
-          when(
-            () => mux.runClientCommand(
-              session,
-              'work',
-              any(),
-              priority: any(named: 'priority'),
-            ),
-          ).thenAnswer(
+          when(() => runAnyClientCommand(mux)).thenAnswer(
             (_) async => const TerminalClientCommandResult(
               output: 'copilot\u001f/usr/local/bin/copilot\n',
               exitCode: 0,
@@ -21202,27 +19689,7 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => mux.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => const Stream.empty());
-          when(
-            () => mux.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
-          when(
-            () => mux.createWindow(
-              session,
-              'work',
-              command: any(named: 'command'),
-              name: any(named: 'name'),
-              workingDirectory: any(named: 'workingDirectory'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {});
+          when(() => createAnyWindow(mux)).thenAnswer((_) async {});
           when(
             () => mux.currentPanePath(
               session,
@@ -21289,17 +19756,8 @@ void registerTerminalScreenTests({
           await settle(tester);
         }
 
-        void verifySelected(int index) => verify(
-          () => mux.selectWindow(
-            session,
-            'work',
-            index,
-            windowId: any(named: 'windowId'),
-            extraFlags: any(named: 'extraFlags'),
-            clientImageSignatures: any(named: 'clientImageSignatures'),
-            suppressReplay: any(named: 'suppressReplay'),
-          ),
-        ).called(1);
+        void verifySelected(int index) =>
+            verify(() => selectMuxWindow(mux, index: index)).called(1);
 
         Future<void> openSlowChat(
           WidgetTester tester, {
@@ -21393,16 +19851,7 @@ void registerTerminalScreenTests({
 
           await pickNewWindow(tester, nativeChat: false);
 
-          verify(
-            () => mux.createWindow(
-              session,
-              'work',
-              command: any(named: 'command'),
-              name: any(named: 'name'),
-              workingDirectory: any(named: 'workingDirectory'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).called(1);
+          verify(() => createAnyWindow(mux)).called(1);
           expect(starting, findsNothing);
           expect(terminal, findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -21656,14 +20105,8 @@ void registerTerminalScreenTests({
           when(() => tmux.detectInstalledAgentTools(session))
               .thenAnswer((_) async => {AgentLaunchTool.hermes});
           final profiles = Completer<TerminalClientCommandResult>();
-          when(
-            () => mux.runClientCommand(
-              session,
-              'work',
-              any(),
-              priority: any(named: 'priority'),
-            ),
-          ).thenAnswer((_) => profiles.future);
+          when(() => runAnyClientCommand(mux))
+              .thenAnswer((_) => profiles.future);
           await tester.tap(
             find.byKey(const ValueKey('tmux-sidebar-new-window')),
           );
@@ -21765,14 +20208,8 @@ void registerTerminalScreenTests({
           testWidgets(label, (tester) async {
             await open(tester);
             final probe = Completer<TerminalClientCommandResult>();
-            when(
-              () => mux.runClientCommand(
-                session,
-                'work',
-                any(),
-                priority: any(named: 'priority'),
-              ),
-            ).thenAnswer((_) => probe.future);
+            when(() => runAnyClientCommand(mux))
+                .thenAnswer((_) => probe.future);
             invalidateAcpRemoteExecutables(session);
             await pickNewWindow(tester, nativeChat: true);
             expect(starting, findsOneWidget);
@@ -21809,14 +20246,8 @@ void registerTerminalScreenTests({
             await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
             await settle(tester);
             final probe = Completer<TerminalClientCommandResult>();
-            when(
-              () => mux.runClientCommand(
-                session,
-                'work',
-                any(),
-                priority: any(named: 'priority'),
-              ),
-            ).thenAnswer((_) => probe.future);
+            when(() => runAnyClientCommand(mux))
+                .thenAnswer((_) => probe.future);
             invalidateAcpRemoteExecutables(session);
             await tester.longPress(row(1));
             await settle(tester);
@@ -22285,11 +20716,7 @@ void registerTerminalScreenTests({
           addTearDown(acpManager.dispose);
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
           when(() => tmuxService.detectInstalledAgentTools(session))
@@ -22484,16 +20911,8 @@ void registerTerminalScreenTests({
           '⌘T from a native session focuses the new terminal window',
           (tester) async {
             final setup = await pumpMonkeyMuxWithOrphanSession(tester);
-            when(
-              () => setup.monkeyMuxService.createWindow(
-                session,
-                'work',
-                command: any(named: 'command'),
-                name: any(named: 'name'),
-                workingDirectory: any(named: 'workingDirectory'),
-                extraFlags: any(named: 'extraFlags'),
-              ),
-            ).thenAnswer((_) async {});
+            when(() => createAnyWindow(setup.monkeyMuxService))
+                .thenAnswer((_) async {});
             when(
               () => setup.monkeyMuxService.currentPanePath(
                 session,
@@ -22523,16 +20942,7 @@ void registerTerminalScreenTests({
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 400));
 
-            verify(
-              () => setup.monkeyMuxService.createWindow(
-                session,
-                'work',
-                command: any(named: 'command'),
-                name: any(named: 'name'),
-                workingDirectory: any(named: 'workingDirectory'),
-                extraFlags: any(named: 'extraFlags'),
-              ),
-            ).called(1);
+            verify(() => createAnyWindow(setup.monkeyMuxService)).called(1);
             expect(find.text('Empty terminal'), findsNothing);
             expect(terminalFocus(tester).hasFocus, isTrue);
             await tester.pump(const Duration(seconds: 3));
@@ -22545,15 +20955,8 @@ void registerTerminalScreenTests({
         ) async {
           final tmuxService = _MockTmuxService();
           await pumpTmuxScreen(tester, tmuxService, appShortcuts: true);
-          when(
-            () => tmuxService.killWindow(
-              session,
-              'work',
-              0,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {});
+          when(() => killAnyWindow(tmuxService, index: 0))
+              .thenAnswer((_) async {});
           shellWrites.clear();
 
           await pressChord(tester, [
@@ -22568,15 +20971,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
 
-          verify(
-            () => tmuxService.killWindow(
-              session,
-              'work',
-              0,
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).called(1);
+          verify(() => killAnyWindow(tmuxService, index: 0)).called(1);
           expect(shellWrites.map(utf8.decode).join(), isEmpty);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
@@ -22666,24 +21061,11 @@ void registerTerminalScreenTests({
         testWidgets('⇧⌘D opens working tree changes; Esc hands the keyboard '
             'back to the terminal', (tester) async {
           const workingDirectory = '/Users/tester/project';
-          final service = workingTreeService(workingDirectory);
-          await pumpScreen(
+          final service = await pumpWithWorkingTree(
             tester,
+            workingDirectory,
             appShortcuts: true,
-            overrides: [
-              gitWorkingTreeServiceFactoryProvider.overrideWithValue(
-                (_) => service,
-              ),
-            ],
           );
-          shellStdoutController.add(
-            Uint8List.fromList(
-              utf8.encode(
-                '\u001b]7;file://remote.example.com$workingDirectory\u0007',
-              ),
-            ),
-          );
-          await _settle(tester);
           terminalFocus(tester).requestFocus();
           await tester.pump();
           shellWrites.clear();
@@ -23883,11 +22265,7 @@ void registerTerminalScreenTests({
               nativeAcpProviderId: AcpBuiltinProviderIds.antigravity,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -24083,11 +22461,7 @@ void registerTerminalScreenTests({
               nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
             ),
           ];
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
           ).thenAnswer((_) async => true);
@@ -24095,24 +22469,15 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((invocation) async {
-            final selectedIndex = invocation.positionalArguments[2] as int;
-            windows = [
-              for (final window in windows)
-                window.copyWith(isActive: window.index == selectedIndex),
-            ];
-            windowEvents.add(TmuxWindowListEvent(windows));
-          });
+          when(() => selectMuxWindow(monkeyMuxService))
+              .thenAnswer((invocation) async {
+                final selectedIndex = invocation.positionalArguments[2] as int;
+                windows = [
+                  for (final window in windows)
+                    window.copyWith(isActive: window.index == selectedIndex),
+                ];
+                windowEvents.add(TmuxWindowListEvent(windows));
+              });
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
 
@@ -24150,15 +22515,7 @@ void registerTerminalScreenTests({
           await tester.tap(find.text('logs'));
           await _settle(tester);
           verify(
-            () => monkeyMuxService.selectWindow(
-              session,
-              'work',
-              1,
-              windowId: '@2',
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
+            () => selectMuxWindow(monkeyMuxService, index: 1, windowId: '@2'),
           ).called(1);
           expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
           expect(find.text('shell'), findsOneWidget);
@@ -24257,11 +22614,7 @@ void registerTerminalScreenTests({
             nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
           ),
         ];
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: 'work',
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         when(() => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'))
             .thenAnswer((_) async => true);
         when(() => monkeyMuxService.listWindows(session, 'work'))
@@ -24504,11 +22857,7 @@ void registerTerminalScreenTests({
             TmuxWindow(index: 1, id: '@2', name: 'agent', isActive: false),
           ];
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           final secondHost = _buildHost(
             id: 2,
             tmuxSessionName: 'ops',
@@ -24933,16 +23282,7 @@ void registerTerminalScreenTests({
             host.id,
             const HostCliLaunchPreferences(startInYoloMode: true),
           );
-          when(
-            () => tmuxService.createWindow(
-              session,
-              'work',
-              command: any(named: 'command'),
-              name: any(named: 'name'),
-              workingDirectory: any(named: 'workingDirectory'),
-              extraFlags: any(named: 'extraFlags'),
-            ),
-          ).thenAnswer((_) async {});
+          when(() => createAnyWindow(tmuxService)).thenAnswer((_) async {});
           when(
             () => tmuxService.hasForegroundClientOrThrow(
               session,
@@ -25060,20 +23400,7 @@ void registerTerminalScreenTests({
                 worktree: AgentWorktreeLaunchOptions(),
               ),
             );
-            when(
-              () => installer.ensureInstalled(
-                session,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.10',
-              ),
-            );
+            stubInstalled(installer, version: '0.1.10');
             when(
               () => monkeyMuxService.hasForegroundClientOrThrow(
                 session,
@@ -25451,20 +23778,7 @@ void registerTerminalScreenTests({
           when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
           when(() => monkeyMuxService.clearCache(any()))
               .thenAnswer((_) async {});
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              session,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.10',
-            ),
-          );
+          stubInstalled(monkeyMuxInstallerService, version: '0.1.10');
           when(
             () =>
                 monkeyMuxService.hasForegroundClientOrThrow(session, 'agents'),
@@ -25500,13 +23814,7 @@ void registerTerminalScreenTests({
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  openedFromLink: true,
-                ),
-              ),
+              openedFromLink: true,
             ),
           );
           await tester.pump();
@@ -25584,20 +23892,7 @@ void registerTerminalScreenTests({
           when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
           when(() => monkeyMuxService.clearCache(any()))
               .thenAnswer((_) async {});
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              session,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.10',
-            ),
-          );
+          stubInstalled(monkeyMuxInstallerService, version: '0.1.10');
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(
               session,
@@ -25623,14 +23918,8 @@ void registerTerminalScreenTests({
               extraFlags: any(named: 'extraFlags'),
             ),
           ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          Future<void> createAgentWindow() => monkeyMuxService.createWindow(
-            session,
-            'agents',
-            command: any(named: 'command'),
-            name: any(named: 'name'),
-            workingDirectory: any(named: 'workingDirectory'),
-            extraFlags: any(named: 'extraFlags'),
-          );
+          Future<void> createAgentWindow() =>
+              createAnyWindow(monkeyMuxService, 'agents');
           when(createAgentWindow).thenAnswer((_) async {});
           when(
             () => monkeyMuxService.refreshTerminalTheme(
@@ -25664,13 +23953,7 @@ void registerTerminalScreenTests({
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  startPresetAgent: true,
-                ),
-              ),
+              startPresetAgent: true,
             ),
           );
           await tester.pump();
@@ -25747,20 +24030,7 @@ void registerTerminalScreenTests({
               initialPrompt: 'Fix the flaky test',
             ),
           );
-          when(
-            () => installer.ensureInstalled(
-              session,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.10',
-            ),
-          );
+          stubInstalled(installer, version: '0.1.10');
           when(
             () =>
                 monkeyMuxService.hasForegroundClientOrThrow(session, 'agents'),
@@ -25801,13 +24071,7 @@ void registerTerminalScreenTests({
                   ),
                 ),
               ],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  openedFromLink: true,
-                ),
-              ),
+              openedFromLink: true,
             ),
           );
           await tester.pump();
@@ -25871,13 +24135,7 @@ void registerTerminalScreenTests({
                 ),
               ),
             ],
-            child: MaterialApp(
-              home: TerminalScreen(
-                hostId: host.id,
-                connectionId: session.connectionId,
-                openedFromLink: true,
-              ),
-            ),
+            openedFromLink: true,
           ),
         );
         for (var frame = 0; frame < 4; frame++) {
@@ -25950,20 +24208,7 @@ void registerTerminalScreenTests({
             when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
             when(() => monkeyMuxService.clearCache(any()))
                 .thenAnswer((_) async {});
-            when(
-              () => installer.ensureInstalled(
-                session,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.10',
-              ),
-            );
+            stubInstalled(installer, version: '0.1.10');
             when(
               () => monkeyMuxService.hasForegroundClientOrThrow(
                 session,
@@ -26001,14 +24246,8 @@ void registerTerminalScreenTests({
                 extraFlags: any(named: 'extraFlags'),
               ),
             ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-            Future<void> createAgentWindow() => monkeyMuxService.createWindow(
-              session,
-              'agents',
-              command: any(named: 'command'),
-              name: any(named: 'name'),
-              workingDirectory: any(named: 'workingDirectory'),
-              extraFlags: any(named: 'extraFlags'),
-            );
+            Future<void> createAgentWindow() =>
+                createAnyWindow(monkeyMuxService, 'agents');
             when(createAgentWindow).thenAnswer((_) async {
               if (!windowOpens) throw Exception('window refused');
             });
@@ -26051,13 +24290,7 @@ void registerTerminalScreenTests({
                     ),
                   ),
                 ],
-                child: MaterialApp(
-                  home: TerminalScreen(
-                    hostId: host.id,
-                    connectionId: session.connectionId,
-                    startPresetAgent: true,
-                  ),
-                ),
+                startPresetAgent: true,
               ),
             );
             await tester.pump();
@@ -26162,13 +24395,7 @@ void registerTerminalScreenTests({
                   ),
                 ),
               ],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  startPresetAgent: true,
-                ),
-              ),
+              startPresetAgent: true,
             ),
           );
           for (var frame = 0; frame < 4; frame++) {
@@ -26213,13 +24440,7 @@ void registerTerminalScreenTests({
               overrides: [
                 settingsServiceProvider.overrideWithValue(settingsService),
               ],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  startPresetAgent: true,
-                ),
-              ),
+              startPresetAgent: true,
             ),
           );
           await tester.pump();
@@ -26363,13 +24584,7 @@ void registerTerminalScreenTests({
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
-              child: MaterialApp(
-                home: TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                  startPresetAgent: true,
-                ),
-              ),
+              startPresetAgent: true,
             ),
           );
           await tester.pump();
@@ -26453,19 +24668,10 @@ void registerTerminalScreenTests({
           when(() => monkeyMuxService.clearCache(any()))
               .thenAnswer((_) async {});
           for (final testSession in <SshSession>[session, reconnectSession]) {
-            when(
-              () => monkeyMuxInstallerService.ensureInstalled(
-                testSession,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.10',
-              ),
+            stubInstalled(
+              monkeyMuxInstallerService,
+              on: testSession,
+              version: '0.1.10',
             );
             when(
               () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -26677,19 +24883,10 @@ void registerTerminalScreenTests({
           ),
         ];
         for (final testSession in <SshSession>[session, reconnectSession]) {
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              testSession,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.279',
-            ),
+          stubInstalled(
+            monkeyMuxInstallerService,
+            on: testSession,
+            version: '0.1.279',
           );
           when(
             () => monkeyMuxService.hasForegroundClientOrThrow(
@@ -26701,17 +24898,6 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(testSession, 'agents'))
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.selectWindow(
-              testSession,
-              'agents',
-              any(),
-              windowId: any(named: 'windowId'),
-              extraFlags: any(named: 'extraFlags'),
-              clientImageSignatures: any(named: 'clientImageSignatures'),
-              suppressReplay: any(named: 'suppressReplay'),
-            ),
-          ).thenAnswer((_) async {});
           when(() => tmuxService.detectInstalledAgentTools(testSession))
               .thenAnswer((_) async => const <AgentLaunchTool>{});
           when(() => tmuxService.prefetchInstalledAgentTools(testSession))
@@ -27097,13 +25283,7 @@ void registerTerminalScreenTests({
             overrides: [
               portForwardRepositoryProvider.overrideWithValue(portForwards),
             ],
-            child: MaterialApp(
-              home: TerminalScreen(
-                hostId: host.id,
-                connectionId: session.connectionId,
-                openedFromLink: true,
-              ),
-            ),
+            openedFromLink: true,
           ),
         );
         await tester.pump();
@@ -27517,11 +25697,7 @@ void registerTerminalScreenTests({
         final tmuxService = _MockTmuxService();
         const sessionName = 'work';
         session = newSession();
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         final executedCommands = <String>[];
         when(
           () => sshClient.execute(any(), pty: _interactivePty()),
@@ -27606,11 +25782,7 @@ void registerTerminalScreenTests({
         final tmuxService = _MockTmuxService();
         const sessionName = 'work';
         session = newSession();
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        useWorkHost();
         when(() => sshClient.execute(any(), pty: _interactivePty()))
             .thenAnswer((_) async => shellChannel);
         when(
@@ -28115,11 +26287,7 @@ void registerTerminalScreenTests({
               ..runningStatus = oldServer
               ..detectedVersionValue = oldServer.version;
             final tmux = _MockTmuxService();
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: sessionName,
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
+            useWorkHost();
             session = newSession();
             final key = fakeAcpKey(hostId: host.id);
             final manager = FakeAcpSessionManager(
@@ -28314,31 +26482,14 @@ void registerTerminalScreenTests({
               );
             final tmux = _MockTmuxService();
             session = newSession();
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: sessionName,
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
+            useWorkHost();
             final commands = <String>[];
             when(() => sshClient.execute(any(), pty: _interactivePty()))
                 .thenAnswer((invocation) async {
                   commands.add(invocation.positionalArguments.single as String);
                   return shellChannel;
                 });
-            when(
-              () => installer.ensureInstalled(
-                session,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.316',
-              ),
-            );
+            stubInstalled(installer, version: '0.1.316');
             when(() => mux.hasForegroundClientOrThrow(session, sessionName))
                 .thenAnswer((_) async => true);
             when(() => mux.listWindows(session, sessionName)).thenAnswer(
@@ -28441,11 +26592,7 @@ void registerTerminalScreenTests({
           final tmuxService = _MockTmuxService();
           const sessionName = 'work';
           session = newSession();
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           final executedCommands = <String>[];
           when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
@@ -28536,20 +26683,7 @@ void registerTerminalScreenTests({
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
             autoConnectRequiresConfirmation: true,
           );
-          when(
-            () => monkeyMuxInstallerService.ensureInstalled(
-              session,
-              priority: any(named: 'priority'),
-              confirmInstall: any(named: 'confirmInstall'),
-              reuseInstallation: any(named: 'reuseInstallation'),
-            ),
-          ).thenAnswer(
-            (_) async => const MonkeyMuxInstallation(
-              executablePath: '/tmp/monkeymux',
-              platform: 'darwin-arm64',
-              version: '0.1.14',
-            ),
-          );
+          stubInstalled(monkeyMuxInstallerService, version: '0.1.14');
           when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((_) async => shellChannel);
           when(
@@ -28610,13 +26744,8 @@ void registerTerminalScreenTests({
           );
           final monkeyMuxService = _MockMonkeyMuxService();
           final tmuxService = _MockTmuxService();
-          const sessionName = 'work';
           session = newSession();
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: sessionName,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           final executedCommands = <String>[];
           when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((invocation) async {
@@ -28688,13 +26817,8 @@ void registerTerminalScreenTests({
             final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
             final monkeyMuxService = _MockMonkeyMuxService();
             final tmuxService = _MockTmuxService();
-            const sessionName = 'work';
             session = newSession();
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: sessionName,
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
+            useWorkHost();
             final executedCommands = <String>[];
             when(() => sshClient.execute(any(), pty: _interactivePty()))
                 .thenAnswer((invocation) async {
@@ -28794,20 +26918,7 @@ void registerTerminalScreenTests({
             when(() => hostRepository.watchAllAgentFeatures())
                 .thenAnswer((_) => featuresController.stream);
 
-            when(
-              () => monkeyMuxInstallerService.ensureInstalled(
-                session,
-                priority: any(named: 'priority'),
-                confirmInstall: any(named: 'confirmInstall'),
-                reuseInstallation: any(named: 'reuseInstallation'),
-              ),
-            ).thenAnswer(
-              (_) async => const MonkeyMuxInstallation(
-                executablePath: '/tmp/monkeymux',
-                platform: 'darwin-arm64',
-                version: '0.1.300',
-              ),
-            );
+            stubInstalled(monkeyMuxInstallerService, version: '0.1.300');
             when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
             when(() => monkeyMuxService.clearCache(any()))
                 .thenAnswer((_) async {});
@@ -31178,11 +29289,7 @@ void registerTerminalScreenTests({
               );
             addTearDown(acpManager.dispose);
 
-            host = _buildHost(
-              id: host.id,
-              tmuxSessionName: 'work',
-              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            );
+            useWorkHost();
             const windows = [
               TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
             ];
@@ -31198,29 +29305,14 @@ void registerTerminalScreenTests({
                 .thenAnswer((_) async => windows);
             when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
                 .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-            when(
-              () => monkeyMuxService.runClientCommand(
-                session,
-                'work',
-                any(),
-                priority: any(named: 'priority'),
-              ),
-            ).thenAnswer(
+            when(() => runAnyClientCommand(monkeyMuxService)).thenAnswer(
               (_) async => const TerminalClientCommandResult(
                 output: 'cursor-agent\u001f/usr/local/bin/cursor-agent\n',
                 exitCode: 0,
               ),
             );
-            when(
-              () => monkeyMuxService.createWindow(
-                session,
-                'work',
-                command: any(named: 'command'),
-                name: any(named: 'name'),
-                workingDirectory: any(named: 'workingDirectory'),
-                extraFlags: any(named: 'extraFlags'),
-              ),
-            ).thenAnswer((_) async => 1);
+            when(() => createAnyWindow(monkeyMuxService))
+                .thenAnswer((_) async => 1);
 
             final goRouter = GoRouter(
               initialLocation: '/terminal',
@@ -31363,11 +29455,7 @@ void registerTerminalScreenTests({
 
           final ptyCommands = <String>[];
 
-          host = _buildHost(
-            id: host.id,
-            tmuxSessionName: 'work',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          );
+          useWorkHost();
           const windows = [
             TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
           ];
@@ -31382,14 +29470,7 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
-          when(
-            () => monkeyMuxService.runClientCommand(
-              session,
-              'work',
-              any(),
-              priority: any(named: 'priority'),
-            ),
-          ).thenAnswer(
+          when(() => runAnyClientCommand(monkeyMuxService)).thenAnswer(
             (_) async => const TerminalClientCommandResult(
               output: 'cursor-agent\u001f/usr/local/bin/cursor-agent\n',
               exitCode: 0,

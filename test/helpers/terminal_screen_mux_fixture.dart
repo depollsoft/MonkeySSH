@@ -144,4 +144,16 @@ class TerminalScreenMuxFixture {
       ),
     );
   }
+
+  /// Pumps the screen until it shows the workspace's handle bar.
+  Future<void> pumpReady(
+    WidgetTester tester, {
+    List<Override> overrides = const [],
+  }) async {
+    await pump(tester, overrides: overrides);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+  }
 }
