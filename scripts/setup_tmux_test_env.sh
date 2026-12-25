@@ -37,7 +37,6 @@ MARKER="# monkeyssh-tmux-test"
 teardown() {
     echo "🧹 Tearing down tmux test environment..."
 
-    # Kill tmux session
     if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
         tmux kill-session -t "$TMUX_SESSION"
         echo "   Killed tmux session '$TMUX_SESSION'"
@@ -57,11 +56,6 @@ fi
 echo "🔧 Setting up tmux test environment..."
 echo ""
 
-mkdir -p "$STATE_DIR"
-chmod 700 "$STATE_DIR"
-
-# ── Step 1: Check prerequisites ──────────────────────────────────────
-
 if ! command -v tmux &>/dev/null; then
     echo "❌ tmux not found. Install with: brew install tmux"
     exit 1
@@ -69,8 +63,6 @@ fi
 
 local_ssh_test_prepare "$STATE_DIR" "monkeyssh-tmux-test" "$MARKER" "$AUTH_KEYS"
 echo "   Generated and verified test key: $KEY_PATH"
-
-# ── Step 5: Create tmux session ──────────────────────────────────────
 
 if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
     tmux kill-session -t "$TMUX_SESSION"
@@ -88,8 +80,6 @@ tmux send-keys -t "$TMUX_SESSION:logs" "echo 'Logs window — try running tail -
 tmux select-window -t "$TMUX_SESSION:shell"
 
 echo "   Created tmux session '$TMUX_SESSION' with 3 windows"
-
-# ── Done ─────────────────────────────────────────────────────────────
 
 WINDOW_COUNT=$(tmux list-windows -t "$TMUX_SESSION" | wc -l | tr -d ' ')
 

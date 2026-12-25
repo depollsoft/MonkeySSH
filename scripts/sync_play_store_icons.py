@@ -12,14 +12,12 @@ ICON_VARIANTS = {
     'production': {
         'source': ROOT / 'assets/icons/monkeyssh_icon.png',
         'targets': [
-            ROOT / 'android/fastlane/metadata-production/android/en-US/icon.png',
             ROOT / 'android/fastlane/metadata-production/android/en-US/images/icon.png',
         ],
     },
     'private': {
         'source': ROOT / 'assets/icons/monkeyssh_icon_private.png',
         'targets': [
-            ROOT / 'android/fastlane/metadata-private/android/en-US/icon.png',
             ROOT / 'android/fastlane/metadata-private/android/en-US/images/icon.png',
         ],
     },

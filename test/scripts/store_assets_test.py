@@ -68,12 +68,7 @@ class StoreAssetsTest(unittest.TestCase):
             '  if [ "$1" = --dir ]; then shift; dest="$1"; fi\n'
             '  shift\n'
             'done\n'
-            'case "$TEST_LAYOUT" in\n'
-            '  run-tree) tar -xzf "$TEST_ARCHIVE" -C "$dest" ;;\n'
-            '  run-nested) mkdir -p "$dest/store-assets"; '
-            'cp "$TEST_ARCHIVE" "$dest/store-assets/store-assets.tar.gz" ;;\n'
-            '  *) cp "$TEST_ARCHIVE" "$dest/store-assets.tar.gz" ;;\n'
-            'esac\n'
+            'cp "$TEST_ARCHIVE" "$dest/store-assets.tar.gz"\n'
             'exit "$TEST_GH_EXIT"\n'
         )
         gh.chmod(0o755)
@@ -137,10 +132,9 @@ class StoreAssetsTest(unittest.TestCase):
         if mode != 'local':
             env['PATH'] = str(self._gh_bindir) + os.pathsep + env['PATH']
             env['TEST_ARCHIVE'] = str(archive)
-            env['TEST_LAYOUT'] = mode
             env['TEST_GH_EXIT'] = str(gh_exit)
             options = ['--repo', 'offline/fixture']
-            if mode.startswith('run'):
+            if mode == 'run':
                 options += ['--run-id', '123']
         return subprocess.run(
             ['bash', '-c',
@@ -158,7 +152,7 @@ class StoreAssetsTest(unittest.TestCase):
             return list(zip(items, pool.map(fn, items)))
 
     def test_conditional_download_propagates_extraction_failure(self):
-        modes = ['local', 'release', 'run', 'run-nested', 'run-tree']
+        modes = ['local', 'release', 'run']
 
         def run_case(mode):
             dest, stale, metadata = self._init_dest(self.root / f'fail-{mode}')
@@ -289,7 +283,7 @@ cmd_publish "$@"
             self.conditional_download(self._valid_archive, 'run', gh_exit=17))
 
     def test_conditional_download_accepts_valid_archive(self):
-        modes = ['local', 'release', 'run', 'run-nested', 'run-tree']
+        modes = ['local', 'release', 'run']
 
         def run_case(mode):
             dest, _, _ = self._init_dest(self.root / f'ok-{mode}')

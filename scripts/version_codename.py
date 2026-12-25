@@ -7,36 +7,10 @@ import pathlib
 import sys
 
 
-def parse_major(version: str) -> int | None:
-    value = version.strip()
-    if not value:
-        return None
-
-    major_segment = value.split('.', 1)[0].strip()
-    if not major_segment:
-        return None
-
-    try:
-        return int(major_segment)
-    except ValueError:
-        return None
-
-
-def load_mapping() -> dict[int, str]:
+def load_mapping() -> dict[int, str | None]:
     mapping_path = pathlib.Path(__file__).resolve().parent.parent / 'assets' / 'version_codenames.json'
     payload = json.loads(mapping_path.read_text(encoding='utf-8'))
-    result: dict[int, str] = {}
-
-    for entry in payload.get('codenames', []):
-        if not isinstance(entry, dict):
-            continue
-
-        major = entry.get('major')
-        name = entry.get('name')
-        if isinstance(major, int) and isinstance(name, str) and name.strip():
-            result[major] = name.strip()
-
-    return result
+    return {entry['major']: entry['name'] for entry in payload['codenames']}
 
 
 def main() -> int:
@@ -44,11 +18,7 @@ def main() -> int:
         print('usage: version_codename.py <version>', file=sys.stderr)
         return 1
 
-    major = parse_major(sys.argv[1])
-    if major is None:
-        return 0
-
-    codename = load_mapping().get(major)
+    codename = load_mapping().get(int(sys.argv[1].split('.')[0]))
     if codename:
         print(codename)
 

@@ -39,7 +39,6 @@ async function resolve({github, owner, repo, sha, buildName, buildNumber,
         matchesBuild(run, {sha, buildNumber, repository: `${owner}/${repo}`}))) return null;
     await sleep(20_000);
   }
-  return null;
 }
 
 module.exports = {matchesBuild, resolve};

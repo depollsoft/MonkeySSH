@@ -178,22 +178,14 @@ for url in urls {
     return texts
 
 
-def float_or_none(value: object) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (float, int)):
+def float_or_none(value: str | None) -> float | None:
+    try:
         return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return None
-    return None
+    except (TypeError, ValueError):
+        return None
 
 
-def display_path(path: Path | str) -> str:
-    if isinstance(path, str):
-        return path
+def display_path(path: Path) -> str:
     try:
         return str(path.relative_to(ROOT))
     except ValueError:

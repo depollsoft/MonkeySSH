@@ -256,12 +256,11 @@ class DemoChats:
 
     def __init__(
         self, executable: Path, env: dict[str, str], directory: Path,
-        *, workspace: str = WORKSPACE,
     ) -> None:
         self._executable = executable
         self._env = env
         self._directory = directory
-        self._workspace = workspace
+        self._workspace = WORKSPACE
         self._sessions: set[tuple[str, str]] = set()
         self._started: float | None = None
 
@@ -803,10 +802,10 @@ def _kill_workspace(executable: Path, runtime: Path) -> None:
     )
 
 
-def _remove_run(run: Path, *, patience: float = 10) -> None:
+def _remove_run(run: Path) -> None:
     """Deletes a run's folder once its helpers, which would write to it again,
     have quit."""
-    deadline = time.monotonic() + patience
+    deadline = time.monotonic() + 10
     while time.monotonic() < deadline and subprocess.run(
         ['pgrep', '-f', f'{run}/'], check=False, stdout=subprocess.DEVNULL,
     ).returncode == 0:

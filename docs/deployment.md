@@ -355,8 +355,8 @@ android/fastlane/
 │       ├── title.txt        # "MonkeySSH β"
 │       ├── short_description.txt
 │       ├── full_description.txt
-│       ├── icon.png         # 512x512 (private banner icon)
 │       ├── images/
+│       │   ├── icon.png             # 512x512 (private banner icon)
 │       │   ├── featureGraphic.png   # in git
 │       │   ├── phoneScreenshots/    # NOT in git — store-assets release
 │       │   ├── sevenInchScreenshots/
