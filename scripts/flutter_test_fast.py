@@ -73,15 +73,6 @@ def direct_tool_command(flutter: Path) -> list[str] | None:
     return [str(dart), f'--packages={packages}', str(snapshot)]
 
 
-def packages_are_current(root: Path) -> bool:
-    """Whether `flutter test` can skip its implicit `flutter pub get`."""
-    try:
-        config = root / '.dart_tool' / 'package_config.json'
-        return not any(is_newer(root / name, config) for name in ('pubspec.yaml', 'pubspec.lock'))
-    except OSError:
-        return False
-
-
 def copy_atomically(source: Path, target: Path) -> None:
     """Copy contents and modification time; never expose a partial file."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -121,8 +112,6 @@ def main(argv: list[str]) -> int:
     root = find_repo_root(Path.cwd())
     command = direct_tool_command(Path(flutter)) or [flutter]
     command.append('test')
-    if not any(arg in ('--pub', '--no-pub') for arg in argv) and packages_are_current(root):
-        command.append('--no-pub')
     env = {**os.environ, 'FLUTTER_ROOT': str(Path(flutter).resolve().parents[1])}
     sys.stdout.flush()
     try:
