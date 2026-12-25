@@ -22,67 +22,77 @@ void main() {
   late ScrollController controller;
   late StateSetter setRows;
 
+  /// Pumps a 400 px high scroll view. [setRows] rebuilds [slivers].
+  Future<void> pumpSlivers(
+    WidgetTester tester,
+    List<Widget> Function() slivers, {
+    double width = 300,
+    Key? center,
+  }) => tester.pumpWidget(
+    Directionality(
+      textDirection: TextDirection.ltr,
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: SizedBox(
+          width: width,
+          height: 400,
+          child: StatefulBuilder(
+            builder: (context, setState) {
+              setRows = setState;
+              return CustomScrollView(
+                controller: controller,
+                center: center,
+                slivers: slivers(),
+              );
+            },
+          ),
+        ),
+      ),
+    ),
+  );
+
   Future<void> pumpList(
     WidgetTester tester, {
     double width = 300,
     int count = 30,
     double height = 100,
-  }) async {
-    await tester.pumpWidget(
-      Directionality(
-        textDirection: TextDirection.ltr,
-        child: Align(
-          alignment: Alignment.topLeft,
-          child: SizedBox(
-            width: width,
-            height: 400,
-            child: StatefulBuilder(
-              builder: (context, setState) {
-                setRows = setState;
-                return CustomScrollView(
-                  controller: controller,
-                  slivers: [
-                    ScrollAnchoringSliverList(
-                      delegate: SliverChildBuilderDelegate(
-                        (context, index) => Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Text('Row $index'),
-                            // Centred in the line, as Markdown images are.
-                            Wrap(
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                for (final height in [
-                                  rows[index].height,
-                                  ?rows[index].beside,
-                                ])
-                                  ScrollAnchoredBox(
-                                    child: LayoutBuilder(
-                                      builder: (context, constraints) =>
-                                          SizedBox(
-                                            width: rows[index].width,
-                                            height: constraints.maxWidth < 300
-                                                ? height * 2
-                                                : height,
-                                          ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ],
+  }) => pumpSlivers(
+    tester,
+    width: width,
+    () => [
+      ScrollAnchoringSliverList(
+        delegate: SliverChildBuilderDelegate(
+          (context, index) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('Row $index'),
+              // Centred in the line, as Markdown images are.
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  for (final height in [
+                    rows[index].height,
+                    ?rows[index].beside,
+                  ])
+                    ScrollAnchoredBox(
+                      child: LayoutBuilder(
+                        builder: (context, constraints) => SizedBox(
+                          width: rows[index].width,
+                          height: constraints.maxWidth < 300
+                              ? height * 2
+                              : height,
                         ),
-                        childCount: count,
                       ),
                     ),
-                  ],
-                );
-              },
-            ),
+                ],
+              ),
+            ],
           ),
+          childCount: count,
         ),
       ),
-    );
-  }
+    ],
+  );
 
   setUp(() {
     rows = List.generate(30, (_) => _Row(100));
@@ -226,58 +236,35 @@ void main() {
     // One row, wrapped like a transcript row in a stack with a positioned
     // highlight: a box above a long paragraph, and nothing after it.
     var boxHeight = 100.0;
-    late StateSetter setBox;
-    await tester.pumpWidget(
-      Directionality(
-        textDirection: TextDirection.ltr,
-        child: Align(
-          alignment: Alignment.topLeft,
-          child: SizedBox(
-            width: 300,
-            height: 400,
-            child: StatefulBuilder(
-              builder: (context, setState) {
-                setBox = setState;
-                return CustomScrollView(
-                  controller: controller,
-                  slivers: [
-                    ScrollAnchoringSliverList(
-                      delegate: SliverChildListDelegate([
-                        Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            const Positioned(
-                              left: -6,
-                              right: -6,
-                              top: -4,
-                              bottom: -4,
-                              child: SizedBox.shrink(),
-                            ),
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                ScrollAnchoredBox(
-                                  child: SizedBox(height: boxHeight),
-                                ),
-                                Text(
-                                  List.generate(
-                                    80,
-                                    (index) => 'line $index',
-                                  ).join('\n'),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ]),
+    await pumpSlivers(
+      tester,
+      () => [
+        ScrollAnchoringSliverList(
+          delegate: SliverChildListDelegate([
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                const Positioned(
+                  left: -6,
+                  right: -6,
+                  top: -4,
+                  bottom: -4,
+                  child: SizedBox.shrink(),
+                ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ScrollAnchoredBox(child: SizedBox(height: boxHeight)),
+                    Text(
+                      List.generate(80, (index) => 'line $index').join('\n'),
                     ),
                   ],
-                );
-              },
+                ),
+              ],
             ),
-          ),
+          ]),
         ),
-      ),
+      ],
     );
     // The paragraph runs from 100 to 1220; the edge falls inside it.
     controller.jumpTo(500);
@@ -285,7 +272,7 @@ void main() {
     final paragraph = find.textContaining('line 0');
     final before = tester.getTopLeft(paragraph).dy;
 
-    setBox(() => boxHeight = 260);
+    setRows(() => boxHeight = 260);
     await tester.pump();
 
     expect(tester.getTopLeft(paragraph).dy, before);
@@ -313,46 +300,29 @@ void main() {
     /// Rows above and below offset zero. Those of the first ten below are as
     /// tall as [leadingHeight].
     Future<void> pumpLists(WidgetTester tester, {bool defers = false}) async {
-      await tester.pumpWidget(
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: Align(
-            alignment: Alignment.topLeft,
-            child: SizedBox(
-              width: 300,
-              height: 400,
-              child: StatefulBuilder(
-                builder: (context, setState) {
-                  setRows = setState;
-                  return CustomScrollView(
-                    controller: controller,
-                    center: center,
-                    slivers: [
-                      ScrollAnchoringSliverList(
-                        deferLayout: defers,
-                        delegate: SliverChildBuilderDelegate(
-                          (context, index) =>
-                              SizedBox(height: 50, child: Text('Up $index')),
-                          childCount: earlierCount,
-                        ),
-                      ),
-                      ScrollAnchoringSliverList(
-                        key: center,
-                        delegate: SliverChildBuilderDelegate(
-                          (context, index) => SizedBox(
-                            height: index < 10 ? leadingHeight : 50,
-                            child: Text('Down $index'),
-                          ),
-                          childCount: 60,
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              ),
+      await pumpSlivers(
+        tester,
+        center: center,
+        () => [
+          ScrollAnchoringSliverList(
+            deferLayout: defers,
+            delegate: SliverChildBuilderDelegate(
+              (context, index) =>
+                  SizedBox(height: 50, child: Text('Up $index')),
+              childCount: earlierCount,
             ),
           ),
-        ),
+          ScrollAnchoringSliverList(
+            key: center,
+            delegate: SliverChildBuilderDelegate(
+              (context, index) => SizedBox(
+                height: index < 10 ? leadingHeight : 50,
+                child: Text('Down $index'),
+              ),
+              childCount: 60,
+            ),
+          ),
+        ],
       );
     }
 
@@ -466,52 +436,34 @@ void main() {
     (tester) async {
       final centerKey = GlobalKey();
       final reverseRows = List.generate(30, (_) => _Row(100));
-      late StateSetter setReverseRows;
-      await tester.pumpWidget(
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: Align(
-            alignment: Alignment.topLeft,
-            child: SizedBox(
-              width: 300,
-              height: 400,
-              child: StatefulBuilder(
-                builder: (context, setState) {
-                  setReverseRows = setState;
-                  return CustomScrollView(
-                    controller: controller,
-                    center: centerKey,
-                    slivers: [
-                      ScrollAnchoringSliverList(
-                        delegate: SliverChildBuilderDelegate(
-                          (context, index) => Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Text('Earlier $index'),
-                              ScrollAnchoredBox(
-                                child: SizedBox(
-                                  width: 100,
-                                  height: reverseRows[index].height,
-                                ),
-                              ),
-                            ],
-                          ),
-                          childCount: reverseRows.length,
-                        ),
-                      ),
-                      SliverList(
-                        key: centerKey,
-                        delegate: SliverChildListDelegate(const [
-                          SizedBox(height: 500, child: Text('Tail')),
-                        ]),
-                      ),
-                    ],
-                  );
-                },
+      await pumpSlivers(
+        tester,
+        center: centerKey,
+        () => [
+          ScrollAnchoringSliverList(
+            delegate: SliverChildBuilderDelegate(
+              (context, index) => Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text('Earlier $index'),
+                  ScrollAnchoredBox(
+                    child: SizedBox(
+                      width: 100,
+                      height: reverseRows[index].height,
+                    ),
+                  ),
+                ],
               ),
+              childCount: reverseRows.length,
             ),
           ),
-        ),
+          SliverList(
+            key: centerKey,
+            delegate: SliverChildListDelegate(const [
+              SizedBox(height: 500, child: Text('Tail')),
+            ]),
+          ),
+        ],
       );
       await tester.pump();
       // Scroll up into the reverse sliver so Earlier 2 lies below the viewport
@@ -520,7 +472,7 @@ void main() {
       await tester.pump();
       final before = topOf(tester, 'Earlier 5');
 
-      setReverseRows(() => reverseRows[2].height = 260);
+      setRows(() => reverseRows[2].height = 260);
       await tester.pump();
 
       expect(topOf(tester, 'Earlier 5'), before);
