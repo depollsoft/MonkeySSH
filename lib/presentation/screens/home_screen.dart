@@ -3,7 +3,6 @@ import 'dart:collection';
 import 'dart:math';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
-import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
@@ -71,6 +70,7 @@ import '../widgets/continue_session_tile.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/host_setup_checklist.dart';
+import '../widgets/installed_tools_detection.dart';
 import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/library_panel.dart';
@@ -3342,7 +3342,8 @@ class _TmuxConnectionBadge extends ConsumerStatefulWidget {
       _TmuxConnectionBadgeState();
 }
 
-class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
+class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge>
+    with InstalledToolsDetection {
   static const _monkeyMuxSummaryIconAsset =
       'assets/icons/monkeyssh_icon_monochrome.png';
   static const _initialSessionFetchLimit = 24;
@@ -3353,11 +3354,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   bool _showSessions = false;
   bool _hasInitializedSessionProviders = false;
   bool _restoredUiState = false;
-  Set<AgentLaunchTool>? _installedTools;
-  bool _detectingInstalledTools = false;
-  bool _installedToolsFailed = false;
-  int _installedToolsGeneration = 0;
-  ValueListenable<Set<AgentLaunchTool>?>? _installedToolsListenable;
   RemoteMuxBackend? _preferredAgentMuxBackend;
   String? _preferredAgentSessionName;
   bool _tmuxQueryScheduled = false;
@@ -3376,14 +3372,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       _badge.invalidateQuery();
       setState(() {
         if (tmuxExtraFlagsChanged) {
-          _installedToolsListenable?.removeListener(
-            _handleInstalledToolsUpdated,
-          );
-          _installedToolsListenable = null;
-          _installedTools = null;
-          _detectingInstalledTools = false;
-          _installedToolsFailed = false;
-          _installedToolsGeneration++;
+          resetInstalledTools();
           _showSessions = false;
           _hasInitializedSessionProviders = false;
         }
@@ -3422,9 +3411,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
   @override
   void dispose() {
-    _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
-    _installedToolsListenable = null;
-    _installedToolsGeneration++;
     _badge.removeListener(_badgeChanged);
     _badge.dispose();
     _attention.dispose();
@@ -3450,93 +3436,26 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
     if (_showSessions) {
       _hasInitializedSessionProviders = true;
-      _loadInstalledTools(notify: false);
+      loadInstalledTools(notify: false);
     }
   }
 
-  void _bindInstalledToolsListenable() {
-    final next = ref
-        .read(tmuxServiceProvider)
-        .installedAgentToolsListenable(widget.connectionId);
-    if (identical(_installedToolsListenable, next)) return;
-    _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
-    _installedToolsListenable = next;
-    next?.addListener(_handleInstalledToolsUpdated);
-  }
+  @override
+  SshSession? get installedToolsSession =>
+      ref.read(activeSessionsProvider.notifier).getSession(widget.connectionId);
 
-  void _handleInstalledToolsUpdated() {
-    if (!mounted || !_hasInitializedSessionProviders) return;
-    final updated = _installedToolsListenable?.value;
-    if (updated == null) return;
-    _applyDetectedInstalledTools(updated);
-  }
+  @override
+  bool get followsInstalledTools => _hasInitializedSessionProviders;
 
-  void _applyDetectedInstalledTools(Set<AgentLaunchTool> detected) {
-    final next = Set<AgentLaunchTool>.unmodifiable(detected);
-    final changed =
-        _installedTools == null ||
-        _installedTools!.length != next.length ||
-        !_installedTools!.containsAll(next);
-    if (changed || _detectingInstalledTools || _installedToolsFailed) {
-      setState(() {
-        _installedTools = next;
-        _detectingInstalledTools = false;
-        _installedToolsFailed = false;
-      });
-    }
+  @override
+  void onInstalledToolsDetected() {
     if (_showSessions) {
       unawaited(_prefetchPreferredSessionProvider());
     }
   }
 
-  void _loadInstalledTools({bool notify = true, bool forceRefresh = false}) {
-    final session = ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(widget.connectionId);
-    if (session == null) return;
-
-    _bindInstalledToolsListenable();
-    final generation = ++_installedToolsGeneration;
-    final shouldShowLoading = _installedTools == null;
-    if (shouldShowLoading != _detectingInstalledTools ||
-        _installedToolsFailed) {
-      if (notify) {
-        setState(() {
-          _detectingInstalledTools = shouldShowLoading;
-          _installedToolsFailed = false;
-        });
-      } else {
-        _detectingInstalledTools = shouldShowLoading;
-        _installedToolsFailed = false;
-      }
-    }
-    final tmuxService = ref.read(tmuxServiceProvider);
-    unawaited(() async {
-      try {
-        final detected = forceRefresh
-            ? await tmuxService.refreshInstalledAgentTools(session)
-            : await tmuxService.detectInstalledAgentTools(session);
-        if (!mounted || generation != _installedToolsGeneration) return;
-        _applyDetectedInstalledTools(detected);
-      } on Object {
-        if (!mounted || generation != _installedToolsGeneration) return;
-        final shouldSurfaceFailure =
-            _installedTools == null || _resolvedSessionTools().isEmpty;
-        if (!_detectingInstalledTools &&
-            (!shouldSurfaceFailure || _installedToolsFailed)) {
-          return;
-        }
-        setState(() {
-          _detectingInstalledTools = false;
-          if (shouldSurfaceFailure) {
-            _installedToolsFailed = true;
-          }
-        });
-      }
-    }());
-  }
-
-  List<AgentLaunchTool> _resolvedSessionTools() {
+  @override
+  List<AgentLaunchTool> resolvedSessionTools() {
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
@@ -3553,7 +3472,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           ?acpSession.tool,
     ];
     return resolveResumableInstalledAgentTools(
-      _installedTools ?? const <AgentLaunchTool>{},
+      installedTools ?? const <AgentLaunchTool>{},
       liveTools: liveTools,
       preferredTool: agentDescriptorForLabel(_preferredSessionToolName)?.tool,
     );
@@ -3672,7 +3591,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     if (!_hasAgentSessionAccess) return;
     final toolName = _preferredSessionToolName;
     if (toolName == null || toolName.isEmpty) return;
-    if (_installedTools == null) return;
+    if (installedTools == null) return;
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
@@ -3683,7 +3602,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         ?.value;
     if (hiddenTools == null) return;
     final eligibleNames = {
-      for (final tool in _resolvedSessionTools())
+      for (final tool in resolvedSessionTools())
         if (!hiddenTools.contains(tool)) ?tool.discoveredSessionToolName,
     };
     if (!eligibleNames.contains(toolName)) return;
@@ -3903,7 +3822,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 onTap: () {
                   final showSessions = !_showSessions;
                   final shouldForceRefresh =
-                      _installedTools != null || _installedToolsFailed;
+                      installedTools != null || installedToolsFailed;
                   setState(() {
                     _showSessions = showSessions;
                     if (showSessions) {
@@ -3912,37 +3831,17 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                   });
                   _persistUiState();
                   if (showSessions) {
-                    _loadInstalledTools(forceRefresh: shouldForceRefresh);
+                    loadInstalledTools(forceRefresh: shouldForceRefresh);
                   }
                 },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 6,
-                    horizontal: 2,
+                child: _buildAiSessionsHeader(theme, [
+                  const Spacer(),
+                  Icon(
+                    _showSessions ? Icons.expand_less : Icons.expand_more,
+                    size: 14,
+                    color: theme.colorScheme.onSurfaceVariant,
                   ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.smart_toy_outlined,
-                        size: 12,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        'AI Sessions',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                      const Spacer(),
-                      Icon(
-                        _showSessions ? Icons.expand_less : Icons.expand_more,
-                        size: 14,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ],
-                  ),
-                ),
+                ]),
               ),
               if (_hasInitializedSessionProviders)
                 _Folded(
@@ -3956,16 +3855,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         return const SizedBox.shrink();
                       }
 
-                      if (_installedTools == null &&
-                          !_detectingInstalledTools &&
-                          !_installedToolsFailed) {
+                      if (installedTools == null &&
+                          !detectingInstalledTools &&
+                          !installedToolsFailed) {
                         WidgetsBinding.instance.addPostFrameCallback((_) {
                           if (mounted &&
                               _showSessions &&
-                              _installedTools == null &&
-                              !_detectingInstalledTools &&
-                              !_installedToolsFailed) {
-                            _loadInstalledTools();
+                              installedTools == null &&
+                              !detectingInstalledTools &&
+                              !installedToolsFailed) {
+                            loadInstalledTools();
                           }
                         });
                       }
@@ -3974,8 +3873,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           .asData
                           ?.value;
                       if (hiddenTools == null ||
-                          (_detectingInstalledTools &&
-                              _installedTools == null)) {
+                          (detectingInstalledTools && installedTools == null)) {
                         return Padding(
                           padding: const EdgeInsets.symmetric(
                             vertical: 6,
@@ -4007,7 +3905,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         );
                       }
 
-                      final available = _resolvedSessionTools();
+                      final available = resolvedSessionTools();
                       final orderedTools = available
                           .where((tool) => !hiddenTools.contains(tool))
                           .toList();
@@ -4018,7 +3916,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         );
                       }
                       if (orderedTools.isEmpty) {
-                        if (_installedToolsFailed) {
+                        if (installedToolsFailed) {
                           return _buildSessionActionNotice(
                             theme,
                             message: 'Could not detect installed CLIs. Tap to retry.',
@@ -4077,7 +3975,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         itemBuilder: (context, provider) =>
                             _buildSessionProviderRow(theme, provider),
                       );
-                      if (_installedToolsFailed) {
+                      if (installedToolsFailed) {
                         return Column(
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4099,42 +3997,22 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               InkWell(
                 onTap: () => unawaited(_handleLockedAiSessionsTap()),
                 borderRadius: BorderRadius.circular(6),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 6,
-                    horizontal: 2,
+                child: _buildAiSessionsHeader(theme, [
+                  const SizedBox(width: 6),
+                  Icon(
+                    Icons.workspace_premium,
+                    size: 12,
+                    color: theme.colorScheme.onPrimaryContainer,
                   ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.smart_toy_outlined,
-                        size: 12,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        'AI Sessions',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Icon(
-                        Icons.workspace_premium,
-                        size: 12,
-                        color: theme.colorScheme.onPrimaryContainer,
-                      ),
-                      const Spacer(),
-                      Text(
-                        'Pro',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.onPrimaryContainer,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
+                  const Spacer(),
+                  Text(
+                    'Pro',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onPrimaryContainer,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
+                ]),
               ),
           ],
           // Changing agent activity must not move the window tap targets.
@@ -4151,6 +4029,28 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       ),
     );
   }
+
+  Widget _buildAiSessionsHeader(ThemeData theme, List<Widget> trailing) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
+        child: Row(
+          children: [
+            Icon(
+              Icons.smart_toy_outlined,
+              size: 12,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              'AI Sessions',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            ...trailing,
+          ],
+        ),
+      );
 
   Widget _buildMuxSummaryIcon(ThemeData theme) {
     final color = theme.colorScheme.onSurfaceVariant;
@@ -4511,7 +4411,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     required String message,
     required bool isError,
   }) => InkWell(
-    onTap: () => _loadInstalledTools(forceRefresh: true),
+    onTap: () => loadInstalledTools(forceRefresh: true),
     borderRadius: BorderRadius.circular(6),
     child: ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 40),

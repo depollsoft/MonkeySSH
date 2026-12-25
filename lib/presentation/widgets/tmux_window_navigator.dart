@@ -42,6 +42,7 @@ import 'acp_native_badge.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
+import 'installed_tools_detection.dart';
 import 'keyboard_list_navigation.dart';
 import 'mux_window_label.dart';
 import 'mux_window_layout_controls.dart';
@@ -3446,110 +3447,29 @@ class MuxRecentSessionsSection extends ConsumerStatefulWidget {
 }
 
 class _MuxRecentSessionsSectionState
-    extends ConsumerState<MuxRecentSessionsSection> {
+    extends ConsumerState<MuxRecentSessionsSection>
+    with InstalledToolsDetection {
   bool _expanded = false;
   bool _initialized = false;
-  Set<AgentLaunchTool>? _installedTools;
-  bool _detectingInstalledTools = false;
-  bool _installedToolsFailed = false;
-  int _installedToolsGeneration = 0;
-  ValueListenable<Set<AgentLaunchTool>?>? _installedToolsListenable;
 
   AgentSessionDiscoveryService get _discovery =>
       ref.read(agentSessionDiscoveryServiceProvider);
 
   @override
-  void dispose() {
-    _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
-    _installedToolsListenable = null;
-    _installedToolsGeneration++;
-    super.dispose();
-  }
+  SshSession get installedToolsSession => widget.session;
+
+  @override
+  bool get followsInstalledTools => _initialized;
 
   @override
   void didUpdateWidget(covariant MuxRecentSessionsSection oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.session.connectionId != widget.session.connectionId ||
         oldWidget.tmuxSessionName != widget.tmuxSessionName) {
-      _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
-      _installedToolsListenable = null;
+      resetInstalledTools();
       _expanded = false;
       _initialized = false;
-      _installedTools = null;
-      _detectingInstalledTools = false;
-      _installedToolsFailed = false;
-      _installedToolsGeneration++;
     }
-  }
-
-  void _bindInstalledToolsListenable() {
-    final next = ref
-        .read(tmuxServiceProvider)
-        .installedAgentToolsListenable(widget.session.connectionId);
-    if (identical(_installedToolsListenable, next)) return;
-    _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
-    _installedToolsListenable = next;
-    next?.addListener(_handleInstalledToolsUpdated);
-  }
-
-  void _handleInstalledToolsUpdated() {
-    if (!mounted || !_initialized) return;
-    final updated = _installedToolsListenable?.value;
-    if (updated == null) return;
-    _applyDetectedInstalledTools(updated);
-  }
-
-  void _applyDetectedInstalledTools(Set<AgentLaunchTool> detected) {
-    final next = Set<AgentLaunchTool>.unmodifiable(detected);
-    final changed =
-        _installedTools == null ||
-        _installedTools!.length != next.length ||
-        !_installedTools!.containsAll(next);
-    if (!changed && !_detectingInstalledTools && !_installedToolsFailed) {
-      return;
-    }
-    setState(() {
-      _installedTools = next;
-      _detectingInstalledTools = false;
-      _installedToolsFailed = false;
-    });
-  }
-
-  void _loadInstalledTools({bool forceRefresh = false}) {
-    _bindInstalledToolsListenable();
-    final generation = ++_installedToolsGeneration;
-    final shouldShowLoading = _installedTools == null;
-    if (shouldShowLoading != _detectingInstalledTools ||
-        _installedToolsFailed) {
-      setState(() {
-        _detectingInstalledTools = shouldShowLoading;
-        _installedToolsFailed = false;
-      });
-    }
-    final tmuxService = ref.read(tmuxServiceProvider);
-    unawaited(() async {
-      try {
-        final detected = forceRefresh
-            ? await tmuxService.refreshInstalledAgentTools(widget.session)
-            : await tmuxService.detectInstalledAgentTools(widget.session);
-        if (!mounted || generation != _installedToolsGeneration) return;
-        _applyDetectedInstalledTools(detected);
-      } on Object {
-        if (!mounted || generation != _installedToolsGeneration) return;
-        final shouldSurfaceFailure =
-            _installedTools == null || _resolvedSessionTools().isEmpty;
-        if (!_detectingInstalledTools &&
-            (!shouldSurfaceFailure || _installedToolsFailed)) {
-          return;
-        }
-        setState(() {
-          _detectingInstalledTools = false;
-          if (shouldSurfaceFailure) {
-            _installedToolsFailed = true;
-          }
-        });
-      }
-    }());
   }
 
   List<AgentLaunchTool> _liveMonkeyMuxAgentTools() {
@@ -3568,9 +3488,10 @@ class _MuxRecentSessionsSectionState
     ];
   }
 
-  List<AgentLaunchTool> _resolvedSessionTools() =>
+  @override
+  List<AgentLaunchTool> resolvedSessionTools() =>
       resolveResumableInstalledAgentTools(
-        _installedTools ?? const <AgentLaunchTool>{},
+        installedTools ?? const <AgentLaunchTool>{},
         liveTools: _liveMonkeyMuxAgentTools(),
         preferredTool: widget.preferredTool,
       );
@@ -3832,7 +3753,7 @@ class _MuxRecentSessionsSectionState
         .asData
         ?.value;
     if (hiddenTools == null ||
-        (_detectingInstalledTools && _installedTools == null)) {
+        (detectingInstalledTools && installedTools == null)) {
       return Padding(
         padding: _contentPadding.add(const EdgeInsets.symmetric(vertical: 8)),
         child: Row(
@@ -3857,7 +3778,7 @@ class _MuxRecentSessionsSectionState
       );
     }
 
-    final available = _resolvedSessionTools();
+    final available = resolvedSessionTools();
     final orderedTools = available
         .where((tool) => !hiddenTools.contains(tool))
         .toList();
@@ -3871,7 +3792,7 @@ class _MuxRecentSessionsSectionState
       );
     }
     if (orderedTools.isEmpty) {
-      if (_installedToolsFailed) {
+      if (installedToolsFailed) {
         return _buildDetectionRetryTile(
           theme,
           title: 'Could not detect installed CLIs',
@@ -3893,7 +3814,7 @@ class _MuxRecentSessionsSectionState
             color: theme.colorScheme.onSurfaceVariant,
           ),
         ),
-        onTap: () => _loadInstalledTools(forceRefresh: true),
+        onTap: () => loadInstalledTools(forceRefresh: true),
       );
     }
 
@@ -3917,7 +3838,7 @@ class _MuxRecentSessionsSectionState
             : theme.colorScheme.primary,
       ),
     );
-    if (_installedToolsFailed) {
+    if (installedToolsFailed) {
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -3949,7 +3870,7 @@ class _MuxRecentSessionsSectionState
             color: theme.colorScheme.onSurfaceVariant,
           ),
         ),
-        onTap: () => _loadInstalledTools(forceRefresh: true),
+        onTap: () => loadInstalledTools(forceRefresh: true),
       );
 
   @override
@@ -3968,13 +3889,13 @@ class _MuxRecentSessionsSectionState
             );
           }
           final shouldForceRefresh =
-              _installedTools != null || _installedToolsFailed;
+              installedTools != null || installedToolsFailed;
           setState(() {
             _expanded = nextExpanded;
             _initialized = _initialized || nextExpanded;
           });
           if (nextExpanded) {
-            _loadInstalledTools(forceRefresh: shouldForceRefresh);
+            loadInstalledTools(forceRefresh: shouldForceRefresh);
           }
         }, expanded: _expanded),
         if (_initialized)
