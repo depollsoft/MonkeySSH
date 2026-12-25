@@ -2123,9 +2123,8 @@ void main() {
       testWidgets('$action handles asynchronous SSH errors', (tester) async {
         final sftp = await _pumpCrashlyticsBrowser(tester);
         final failure = SSHStateError('transport closed');
-        when(
-          () => sftp.rename('/home/demo/notes.txt', '/home/demo/renamed.txt'),
-        ).thenAnswer((_) => Future<void>.error(failure));
+        when(() => sftp.stat('/home/demo/renamed.txt', followLink: false))
+            .thenAnswer((_) => Future<SftpFileAttrs>.error(failure));
         when(() => sftp.mkdir('/home/demo/new-folder'))
             .thenAnswer((_) => Future<void>.error(failure));
         when(() => sftp.remove('/home/demo/notes.txt'))
@@ -2163,11 +2162,120 @@ void main() {
               'Could not create folder. Check permissions and try again.',
             'delete' =>
               'Could not delete item. Check permissions and try again.',
-            _ => 'Could not save changes. Check permissions and try again.',
+            _ => 'Could not open file. Check permissions and try again.',
           }),
           findsOneWidget,
         );
         expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    group('rename', () {
+      Future<void> rename(WidgetTester tester, String from, String to) async {
+        await tester.longPress(find.text(from));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Rename'));
+        await tester.pumpAndSettle();
+        await tester.enterText(_dialogTextField, to);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Rename'));
+        await tester.pumpAndSettle();
+      }
+
+      testWidgets('never replaces an item that has the new name', (
+        tester,
+      ) async {
+        final sftp = await _pumpCrashlyticsBrowser(
+          tester,
+          entries: [_fileEntry('notes.txt'), _fileEntry('other.txt')],
+        );
+        when(() => sftp.stat('/home/demo/other.txt', followLink: false))
+            .thenAnswer((_) async => _fileAttrs());
+
+        await rename(tester, 'notes.txt', 'other.txt');
+
+        expect(find.text('"other.txt" already exists here'), findsOneWidget);
+        verifyNever(() => sftp.rename(any(), any()));
+        verifyNever(() => sftp.renameNoReplace(any(), any()));
+      });
+
+      testWidgets('uses a free name without risking a replacement', (
+        tester,
+      ) async {
+        final sftp = await _pumpCrashlyticsBrowser(tester);
+        when(() => sftp.stat('/home/demo/new.txt', followLink: false))
+            .thenThrow(SftpStatusError(SftpStatusCode.noSuchFile, 'none'));
+        when(() => sftp.renameNoReplace(any(), any())).thenAnswer((_) async {});
+
+        await rename(tester, 'notes.txt', 'new.txt');
+
+        verify(
+          () => sftp.renameNoReplace(
+            '/home/demo/notes.txt',
+            '/home/demo/new.txt',
+          ),
+        ).called(1);
+        expect(find.text('Renamed to "new.txt"'), findsOneWidget);
+      });
+
+      testWidgets('can change only the case of a name', (tester) async {
+        final sftp = await _pumpCrashlyticsBrowser(tester);
+        when(() => sftp.rename(any(), any())).thenAnswer((_) async {});
+
+        await rename(tester, 'notes.txt', 'Notes.txt');
+
+        verify(
+          () => sftp.rename('/home/demo/notes.txt', '/home/demo/Notes.txt'),
+        ).called(1);
+      });
+
+      testWidgets('rejects a path', (tester) async {
+        final sftp = await _pumpCrashlyticsBrowser(tester);
+
+        await rename(tester, 'notes.txt', '../notes.txt');
+
+        expect(find.text('Name cannot contain /'), findsOneWidget);
+        verifyNever(() => sftp.renameNoReplace(any(), any()));
+      });
+    });
+
+    for (final toFolder in [true, false]) {
+      testWidgets('a link to a ${toFolder ? 'folder' : 'file'} opens as one', (
+        tester,
+      ) async {
+        final sftp = await _pumpCrashlyticsBrowser(
+          tester,
+          entries: [
+            SftpName(
+              filename: 'current',
+              longname: 'current',
+              attr: SftpFileAttrs(
+                mode: const SftpFileMode.value((1 << 15) + (1 << 13)),
+              ),
+            ),
+          ],
+        );
+        when(
+          () => sftp.stat('/home/demo/current'),
+        ).thenAnswer((_) async => toFolder ? _directoryAttrs() : _fileAttrs());
+        when(() => sftp.listdir('/home/demo/current'))
+            .thenAnswer((_) async => [_fileEntry('inside.txt')]);
+        when(() => sftp.open('/home/demo/current'))
+            .thenAnswer((_) => Future<SftpFile>.error(SSHStateError('gone')));
+
+        await tester.tap(find.text('current'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('inside.txt'),
+          toFolder ? findsOneWidget : findsNothing,
+        );
+        verify(
+          () => toFolder
+              ? sftp.listdir('/home/demo/current')
+              : sftp.open('/home/demo/current'),
+        ).called(1);
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }

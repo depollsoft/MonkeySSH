@@ -392,16 +392,22 @@ String resolveUnsafeSftpUploadNameMessage(List<PlatformFile> files) =>
     : '${files.length} selected files have unsafe names';
 
 /// Returns a validation error for a new remote folder name, or null if valid.
-String? validateSftpDirectoryName(String name) {
+String? validateSftpDirectoryName(String name) =>
+    _validateSftpEntryName(name, 'Folder name');
+
+/// Returns a validation error for the new name of an item, or null if valid.
+String? validateSftpRename(String name) => _validateSftpEntryName(name, 'Name');
+
+String? _validateSftpEntryName(String name, String label) {
   final trimmedName = name.trim();
   if (trimmedName.isEmpty) {
-    return 'Folder name is required';
+    return '$label is required';
   }
   if (trimmedName == '.' || trimmedName == '..') {
-    return 'Choose a folder name, not a navigation shortcut';
+    return 'Choose a ${label.toLowerCase()}, not a navigation shortcut';
   }
   if (trimmedName.contains('/')) {
-    return 'Folder name cannot contain /';
+    return '$label cannot contain /';
   }
   return null;
 }

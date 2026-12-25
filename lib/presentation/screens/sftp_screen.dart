@@ -2250,6 +2250,43 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       _toggleRemoteFileSelection(file);
       return;
     }
+    if (file.attr.isSymbolicLink) {
+      unawaited(_openSymbolicLink(file, directory: directory ?? _currentPath));
+      return;
+    }
+    _openEntry(file, directory: directory);
+  }
+
+  /// Opens the folder a link points to; any other link opens as a file.
+  ///
+  /// Listings describe the link itself, not what it points to.
+  Future<void> _openSymbolicLink(
+    SftpName link, {
+    required String directory,
+  }) async {
+    final sftp = _sftp;
+    if (sftp == null) return;
+    final request = _directoryRequest;
+    final path = joinRemotePath(directory, link.filename);
+    var isDirectory = false;
+    try {
+      isDirectory = (await withSftpOperationTimeout(sftp.stat(path)))
+          .isDirectory;
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
+      // Opening it as a file reports what is wrong with the link.
+    }
+    if (!mounted || request != _directoryRequest) return;
+    if (isDirectory) {
+      await _navigateTo(path);
+    } else {
+      _openEntry(link, directory: directory);
+    }
+  }
+
+  void _openEntry(SftpName file, {String? directory}) {
     if (_movingFiles != null && !file.attr.isDirectory) {
       _showMessage('Open the destination folder, then tap Move here.');
       return;
@@ -2571,15 +2608,29 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         labelText: 'New name',
         confirmLabel: 'Rename',
         initialValue: file.filename,
+        validator: validateSftpRename,
       ),
     );
 
-    if (newName != null && newName.isNotEmpty && _sftp != null) {
+    final sftp = _sftp;
+    if (newName != null && newName != file.filename && sftp != null) {
+      final from = joinRemotePath(_currentPath, file.filename);
+      final to = joinRemotePath(_currentPath, newName);
+      // On a host that ignores case, the new spelling of a name finds the item
+      // itself.
+      final isNewSpelling =
+          newName.toLowerCase() == file.filename.toLowerCase() &&
+          !_files.any((other) => other.filename == newName);
       try {
-        await _sftp!.rename(
-          joinRemotePath(_currentPath, file.filename),
-          joinRemotePath(_currentPath, newName),
-        );
+        if (isNewSpelling) {
+          await sftp.rename(from, to);
+        } else {
+          if (await _remoteEntryExists(sftp, to)) {
+            _showMessage('"$newName" already exists here');
+            return;
+          }
+          await sftp.renameNoReplace(from, to);
+        }
         await _loadDirectory(_currentPath);
         _showMessage('Renamed to "$newName"');
       } on Object catch (e) {
@@ -3885,7 +3936,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         rethrow;
       }
       _showSftpFailureSnackBar(
-        message: 'Could not save changes. Check permissions and try again.',
+        message: 'Could not open file. Check permissions and try again.',
         eventName: 'edit_failed',
         error: e,
       );
