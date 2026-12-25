@@ -23,6 +23,7 @@ class _Player extends ValueNotifier<VideoPlayerValue>
   final bool fails;
   final seeks = <Duration>[];
   bool disposed = false;
+  bool hangsOnDispose = false;
 
   /// Holds seeks open while set.
   Completer<void>? holdSeek;
@@ -57,6 +58,7 @@ class _Player extends ValueNotifier<VideoPlayerValue>
   Future<void> dispose() async {
     disposed = true;
     super.dispose();
+    if (hangsOnDispose) await Completer<void>().future;
   }
 
   @override
@@ -100,6 +102,22 @@ class _Source implements RemoteVideoSource {
     return localFile;
   }
 
+  bool fast = true;
+  final waits = <({double from, Duration remaining, Completer<void> ready})>[];
+  int stops = 0;
+
+  @override
+  bool keepsUp({required double from, required Duration remaining}) => fast;
+
+  @override
+  Future<void> loadAhead({required double from, required Duration remaining}) {
+    waits.add((from: from, remaining: remaining, ready: Completer()));
+    return waits.last.ready.future;
+  }
+
+  @override
+  void stopLoadingAhead() => stops++;
+
   @override
   Future<bool> isServing() async => serving;
 
@@ -128,6 +146,7 @@ void main() {
   late List<Object?> opens;
   Object? openError;
   var playerFails = false;
+  var downloads = 0;
 
   setUp(() {
     source = _Source();
@@ -135,6 +154,7 @@ void main() {
     opens = [];
     openError = null;
     playerFails = false;
+    downloads = 0;
   });
 
   Future<void> pump(WidgetTester tester) async {
@@ -151,6 +171,7 @@ void main() {
               return source;
             },
             openSftp: (_) async => InMemorySftpClient(),
+            onDownload: () => downloads++,
             controllerFactory: (uri) {
               players.add(_Player(uri, fails: playerFails));
               return players.last;
@@ -283,6 +304,93 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  group('a connection slower than the video', () {
+    const held = 'Slow connection. Loading more before playing on.';
+
+    Future<_Player> stall(WidgetTester tester) async {
+      final player = players.last;
+      await player.seekTo(const Duration(seconds: 30));
+      await player.play();
+      player.value = player.value.copyWith(isBuffering: true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1600));
+      return player;
+    }
+
+    testWidgets('stops once, until the rest can play', (tester) async {
+      await pump(tester);
+      final player = await stall(tester);
+      // Buffering on a fast connection is over soon; leave it alone.
+      expect(player.value.isPlaying, isTrue);
+      expect(source.waits, isEmpty);
+
+      player.value = player.value.copyWith(isBuffering: false);
+      source.fast = false;
+      await stall(tester);
+      expect(player.value.isPlaying, isFalse);
+      expect(find.text(held), findsOneWidget);
+      expect(source.waits.single.from, 0.25);
+      expect(source.waits.single.remaining, const Duration(seconds: 90));
+      player.value = player.value.copyWith(isBuffering: false);
+      source.waits.single.ready.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(player.value.isPlaying, isTrue);
+      expect(find.text(held), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('plays on at once when asked to', (tester) async {
+      await pump(tester);
+      source.fast = false;
+      final player = await stall(tester);
+      await tester.tap(findTooltip('Play'));
+      await tester.pump(const Duration(seconds: 5));
+      expect(player.value.isPlaying, isTrue);
+      expect(find.text(held), findsNothing);
+      expect(source.waits, hasLength(1));
+
+      // The wait that was turned down has no say any more.
+      await player.pause();
+      source.waits.single.ready.complete();
+      await tester.pump();
+      expect(player.value.isPlaying, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('gives way to a lost connection and to a seek', (tester) async {
+      await pump(tester);
+      source.fast = false;
+      final player = await stall(tester);
+      await tester.tapAt(tester.getCenter(find.byType(Slider)));
+      await tester.pump();
+      expect(source.stops, greaterThan(0));
+      expect(player.value.isPlaying, isTrue);
+      await tester.pump(const Duration(milliseconds: 1600));
+      expect(source.waits, hasLength(2));
+      final failure = SftpAbortError('SFTP channel closed');
+      source.failure.value = failure;
+      source.waits.last.ready.completeError(failure);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(held), findsNothing);
+      expect(find.text('Try again'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  });
+
+  testWidgets('a video over the limit offers the download only', (
+    tester,
+  ) async {
+    openError = const RemoteFileDownloadLimitException(200 * 1024 * 1024);
+    await pump(tester);
+    expect(find.textContaining('too large'), findsOneWidget);
+    expect(find.text('Try again'), findsNothing);
+    await tester.tap(find.text('Download'));
+    await tester.pumpAndSettle();
+    expect(downloads, 1);
+  });
+
   testWidgets('dragging the seek bar asks for the newest place only', (
     tester,
   ) async {
@@ -341,6 +449,16 @@ void main() {
     source.download!.completeError(SftpAbortError('SFTP channel closed'));
     await tester.pumpAndSettle();
     expect(find.text('Could not export the file. Try again.'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(source.closed, isTrue);
+  });
+
+  testWidgets('leaving frees the video where the player never closes', (
+    tester,
+  ) async {
+    await pump(tester);
+    players.single.hangsOnDispose = true;
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
     expect(source.closed, isTrue);

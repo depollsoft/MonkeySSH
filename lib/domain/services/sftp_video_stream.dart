@@ -34,6 +34,18 @@ abstract interface class RemoteVideoSource {
     RemoteFileDownloadCancelToken? cancelToken,
   });
 
+  /// Whether the rest of the video, from the fraction [from] on, arrives in
+  /// time to play it for [remaining] without a stop.
+  bool keepsUp({required double from, required Duration remaining});
+
+  /// Fetches everything from the fraction [from] on. Completes as soon as
+  /// [keepsUp] holds and fetches on after that. A later call, [close] or
+  /// [stopLoadingAhead] ends it with a [RemoteFileDownloadCancelledException].
+  Future<void> loadAhead({required double from, required Duration remaining});
+
+  /// Ends [loadAhead], for a player that went elsewhere in the video.
+  void stopLoadingAhead();
+
   /// Whether the player can still reach [uri]. iOS takes a listening socket
   /// away from an app that it suspends.
   Future<bool> isServing();
@@ -92,7 +104,7 @@ class SftpVideoStream implements RemoteVideoSource {
     String? mimeType,
     Duration stallTimeout = const Duration(seconds: 30),
   }) async {
-    final remoteFile = await sftp.open(remotePath).timeout(stallTimeout);
+    final remoteFile = await _openRemote(sftp, remotePath, stallTimeout);
     RandomAccessFile? disk;
     try {
       final attrs = await remoteFile.stat().timeout(stallTimeout);
@@ -130,6 +142,22 @@ class SftpVideoStream implements RemoteVideoSource {
     }
   }
 
+  static Future<SftpFile> _openRemote(
+    SftpClient sftp,
+    String path,
+    Duration timeout,
+  ) {
+    final file = sftp.open(path);
+    return file.timeout(
+      timeout,
+      onTimeout: () {
+        // The handle may still come, after nobody wants it.
+        file.then((file) => file.close()).ignore();
+        throw TimeoutException('SFTP open', timeout);
+      },
+    );
+  }
+
   static const _blockBytes = 64 * 1024;
 
   /// Blocks requested ahead of a player, about 1 MiB. Players ask for 64 KiB
@@ -164,6 +192,16 @@ class SftpVideoStream implements RemoteVideoSource {
   late int _port;
   Future<void> _diskQueue = Future.value();
   Timer? _stallTimer;
+
+  /// Ends every wait for a block, with the reason, once the host is lost.
+  var _lost = Completer<Uint8List>()..future.ignore();
+  Future<void> _restarting = Future.value();
+
+  /// Time spent with a request under way, and what the last ones brought.
+  final _busy = Stopwatch();
+  final _arrivals = <({Duration at, int bytes})>[];
+  static const _measuredBlocks = 48;
+  var _fill = 0;
   var _generation = 0;
   var _closed = false;
 
@@ -220,7 +258,10 @@ class SftpVideoStream implements RemoteVideoSource {
   }
 
   @override
-  Future<void> restart() async {
+  Future<void> restart() =>
+      _restarting = _restarting.then((_) => _replaceServer());
+
+  Future<void> _replaceServer() async {
     _disconnectPlayers();
     final server = _server;
     await _bind();
@@ -229,7 +270,7 @@ class SftpVideoStream implements RemoteVideoSource {
 
   @override
   Future<void> reconnect(SftpClient sftp) async {
-    final file = await sftp.open(_remotePath).timeout(_stallTimeout);
+    final file = await _openRemote(sftp, _remotePath, _stallTimeout);
     try {
       final attrs = await file.stat().timeout(_stallTimeout);
       if (attrs.size != sizeBytes || attrs.modifyTime != _modifyTime) {
@@ -244,6 +285,9 @@ class SftpVideoStream implements RemoteVideoSource {
     _generation++;
     _fetching.clear();
     _stallTimer?.cancel();
+    _busy.stop();
+    _arrivals.clear();
+    _lost = Completer()..future.ignore();
     _remoteFile.close().ignore();
     _sftp = sftp;
     _remoteFile = file;
@@ -257,6 +301,10 @@ class SftpVideoStream implements RemoteVideoSource {
     _closed = true;
     _generation++;
     _stallTimer?.cancel();
+    _busy.stop();
+    if (!_lost.isCompleted) {
+      _lost.completeError(const RemoteFileDownloadCancelledException());
+    }
     _disconnectPlayers();
     _remoteFile.close().ignore();
     await _server?.close(force: true);
@@ -278,6 +326,8 @@ class SftpVideoStream implements RemoteVideoSource {
       'video_stream_failed',
       fields: {'errorType': error.runtimeType},
     );
+    _busy.stop();
+    if (!_lost.isCompleted) _lost.completeError(error);
     _failure.value = error;
     _disconnectPlayers();
   }
@@ -318,8 +368,14 @@ class SftpVideoStream implements RemoteVideoSource {
     if (failure != null) return Future.error(failure);
     final idle = _fetching.isEmpty;
     // A block that was only read ahead has nobody waiting for its error.
-    final fetch = _fetching[index] = _read(index, generation)..ignore();
-    if (idle) _watchForStall();
+    final fetch = _fetching[index] = Future.any([
+      _read(index, generation),
+      _lost.future,
+    ])..ignore();
+    if (idle) {
+      _busy.start();
+      _watchForStall();
+    }
     return fetch;
   }
 
@@ -344,6 +400,8 @@ class SftpVideoStream implements RemoteVideoSource {
       if (generation == _generation) {
         _stored[index] = true;
         _storedBlocks++;
+        _arrivals.add((at: _busy.elapsed, bytes: length));
+        if (_arrivals.length > _measuredBlocks) _arrivals.removeAt(0);
       }
       return bytes;
     } on Object catch (error) {
@@ -352,6 +410,7 @@ class SftpVideoStream implements RemoteVideoSource {
     } finally {
       if (generation == _generation) {
         unawaited(_fetching.remove(index));
+        if (_fetching.isEmpty) _busy.stop();
         _watchForStall();
       }
     }
@@ -389,8 +448,71 @@ class SftpVideoStream implements RemoteVideoSource {
     ], eagerError: true);
     cancelToken?.throwIfCancelled();
     await _onDisk(_disk.flush);
+    // The parts may have come minutes apart, so make sure that they belong to
+    // one file. With no host to ask, what is here is all there is.
+    if (_failure.value == null) {
+      final attrs = await _remoteFile.stat().timeout(_stallTimeout);
+      if (attrs.size != sizeBytes || attrs.modifyTime != _modifyTime) {
+        throw const RemoteVideoChangedException();
+      }
+    }
     return localFile;
   }
+
+  int _blockAt(double fraction) =>
+      (fraction * _blockCount).floor().clamp(0, _blockCount - 1);
+
+  @override
+  bool keepsUp({required double from, required Duration remaining}) {
+    var missing = 0;
+    for (var i = _blockAt(from); i < _blockCount; i++) {
+      if (!_stored[i]) missing += _blockLength(i);
+    }
+    if (missing == 0) return true;
+    // Too little has arrived to tell.
+    if (_arrivals.length < 8) return false;
+    final elapsed = _arrivals.last.at - _arrivals.first.at;
+    final bytes = _arrivals.skip(1).fold(0, (sum, item) => sum + item.bytes);
+    // A connection seldom keeps its best speed, so leave a margin.
+    return missing * elapsed.inMicroseconds * 1.25 <=
+        bytes * remaining.inMicroseconds;
+  }
+
+  @override
+  Future<void> loadAhead({required double from, required Duration remaining}) {
+    final fill = ++_fill;
+    final ready = Completer<void>();
+    var next = _blockAt(from);
+    Future<void> worker() async {
+      while (next < _blockCount) {
+        if (fill != _fill || _closed) {
+          throw const RemoteFileDownloadCancelledException();
+        }
+        final index = next++;
+        if (!_stored[index]) await _block(index);
+        if (!ready.isCompleted && keepsUp(from: from, remaining: remaining)) {
+          ready.complete();
+        }
+      }
+    }
+
+    Future.wait([
+          for (var i = 0; i < _readAheadBlocks; i++) worker(),
+        ], eagerError: true)
+        .then<void>(
+          (_) {
+            if (!ready.isCompleted) ready.complete();
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (!ready.isCompleted) ready.completeError(error, stackTrace);
+          },
+        )
+        .ignore();
+    return ready.future;
+  }
+
+  @override
+  void stopLoadingAhead() => _fill++;
 
   Future<void> _handle(HttpRequest request) async {
     final response = request.response;

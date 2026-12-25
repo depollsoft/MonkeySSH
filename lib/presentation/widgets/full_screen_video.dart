@@ -115,6 +115,7 @@ class _VideoPlaybackControlsState extends State<VideoPlaybackControls> {
   /// Where the seek bar was moved to, until the video has got there.
   Duration? _target;
   Duration? _next;
+  Duration? _last;
   var _seeks = 0;
   var _seeking = false;
 
@@ -137,12 +138,17 @@ class _VideoPlaybackControlsState extends State<VideoPlaybackControls> {
       while (_next != null && mounted && seek == _seeks) {
         final next = _next!;
         _next = null;
+        _last = next;
         await widget.onSeek(next);
       }
     } finally {
       if (seek == _seeks) {
         _seeking = false;
         if (mounted) setState(() => _target = null);
+      } else if (!_seeking && mounted) {
+        // An older seek ended last and may have moved the video back.
+        _next = _last;
+        unawaited(_seekToNewest());
       }
     }
   }
@@ -241,6 +247,7 @@ class VideoWithBuffering extends StatefulWidget {
   const VideoWithBuffering({
     required this.controller,
     this.loading = true,
+    this.loadingAhead,
     super.key,
   });
 
@@ -249,6 +256,9 @@ class VideoWithBuffering extends StatefulWidget {
 
   /// Whether more of the video can still arrive.
   final bool loading;
+
+  /// Whether playback was held to load enough for the rest of the video.
+  final ValueListenable<bool>? loadingAhead;
 
   @override
   State<VideoWithBuffering> createState() => _VideoWithBufferingState();
@@ -293,16 +303,59 @@ class _VideoWithBufferingState extends State<VideoWithBuffering> {
     fit: StackFit.expand,
     children: [
       VideoPlayer(widget.controller),
-      if (_waiting && widget.loading)
-        const Center(
-          child: RepaintBoundary(
-            child: CircularProgressIndicator(
-              color: Colors.white,
-              semanticsLabel: 'Loading video',
-            ),
-          ),
-        ),
+      if (widget.loading)
+        if (widget.loadingAhead case final loadingAhead?)
+          ValueListenableBuilder<bool>(
+            valueListenable: loadingAhead,
+            builder: (context, ahead, _) => ahead || _waiting
+                ? _BufferingIndicator(ahead: ahead)
+                : const SizedBox.shrink(),
+          )
+        else if (_waiting)
+          const _BufferingIndicator(ahead: false),
     ],
+  );
+}
+
+class _BufferingIndicator extends StatelessWidget {
+  const _BufferingIndicator({required this.ahead});
+
+  final bool ahead;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: Center(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const RepaintBoundary(
+              child: CircularProgressIndicator(
+                color: Colors.white,
+                semanticsLabel: 'Loading video',
+              ),
+            ),
+            if (ahead) ...[
+              const SizedBox(height: 12),
+              const DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.black87,
+                  borderRadius: BorderRadius.all(Radius.circular(8)),
+                ),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  child: Text(
+                    'Slow connection. Loading more before playing on.',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    ),
   );
 }
 
@@ -324,18 +377,28 @@ String _formatVideoDuration(Duration duration) {
 /// plays. Push it with [FullScreenVideoScreen.open].
 class FullScreenVideoScreen extends ConsumerStatefulWidget {
   /// Creates a full-screen page for [controller].
-  const FullScreenVideoScreen({required this.controller, super.key});
+  const FullScreenVideoScreen({
+    required this.controller,
+    this.onSeek,
+    this.loadingAhead,
+    super.key,
+  });
 
   /// Opens [controller]'s video full screen. Completes when the user leaves,
   /// or when playback fails, so that the caller can show the error.
   static Future<void> open(
     BuildContext context, {
     required VideoPlayerController controller,
+    Future<void> Function(Duration position)? onSeek,
+    ValueListenable<bool>? loadingAhead,
   }) => Navigator.of(context).push<void>(
     PageRouteBuilder<void>(
       fullscreenDialog: true,
-      pageBuilder: (context, _, _) =>
-          FullScreenVideoScreen(controller: controller),
+      pageBuilder: (context, _, _) => FullScreenVideoScreen(
+        controller: controller,
+        onSeek: onSeek,
+        loadingAhead: loadingAhead,
+      ),
       transitionDuration: _fadeDuration,
       reverseTransitionDuration: _fadeDuration,
       transitionsBuilder: (context, animation, _, child) =>
@@ -347,6 +410,12 @@ class FullScreenVideoScreen extends ConsumerStatefulWidget {
 
   /// The initialized controller of the video, owned by the caller.
   final VideoPlayerController controller;
+
+  /// Moves the video, in place of the controller.
+  final Future<void> Function(Duration position)? onSeek;
+
+  /// Shown over the video as in [VideoWithBuffering].
+  final ValueListenable<bool>? loadingAhead;
 
   @override
   ConsumerState<FullScreenVideoScreen> createState() =>
@@ -624,7 +693,10 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     child: Center(
       child: AspectRatio(
         aspectRatio: widget.controller.value.aspectRatio,
-        child: VideoWithBuffering(controller: widget.controller),
+        child: VideoWithBuffering(
+          controller: widget.controller,
+          loadingAhead: widget.loadingAhead,
+        ),
       ),
     ),
   );
@@ -640,7 +712,7 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
           value: value,
           isFullScreen: true,
           onPlayPause: _togglePlayback,
-          onSeek: widget.controller.seekTo,
+          onSeek: widget.onSeek ?? widget.controller.seekTo,
           onSeekStart: () => _setSeeking(seeking: true),
           onSeekEnd: () => _setSeeking(seeking: false),
           onToggleFullScreen: _exit,

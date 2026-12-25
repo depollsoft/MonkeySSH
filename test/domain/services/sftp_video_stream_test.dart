@@ -19,6 +19,7 @@ class _HostSftp extends InMemorySftpClient {
   int waiting = 0;
   int mostWaiting = 0;
   Completer<void>? hold;
+  Completer<void>? holdOpen;
 
   /// Time between two replies, which arrive one after the other.
   Duration? pace;
@@ -30,7 +31,10 @@ class _HostSftp extends InMemorySftpClient {
   Future<SftpFile> open(
     String path, {
     SftpFileOpenMode mode = SftpFileOpenMode.read,
-  }) async => _HostFile(this, await super.open(path, mode: mode));
+  }) async {
+    await holdOpen?.future;
+    return _HostFile(this, await super.open(path, mode: mode));
+  }
 }
 
 class _HostFile extends Fake implements SftpFile {
@@ -284,6 +288,18 @@ void main() {
       expect((await stream.complete()).readAsBytesSync(), video);
     });
 
+    test('never joins parts of two versions of the file', () async {
+      await fetch(range: 'bytes=0-9');
+      await _until(() => host.waiting == 0);
+      host
+        ..now += 60
+        ..writeFile(_path, Uint8List(video.length));
+      await expectLater(
+        stream.complete(),
+        throwsA(isA<RemoteVideoChangedException>()),
+      );
+    });
+
     test('works while a player reads', () async {
       final results = await Future.wait([
         fetch().then((reply) => reply.bytes),
@@ -308,7 +324,7 @@ void main() {
         throwsA(anything),
       );
       expect(stream.failure.value, isA<SftpAbortError>());
-      expect(stream.complete(), throwsA(isA<SftpAbortError>()));
+      await expectLater(stream.complete(), throwsA(isA<SftpAbortError>()));
       // What is already here still plays.
       expect(
         (await fetch(range: 'bytes=0-9')).bytes,
@@ -340,8 +356,14 @@ void main() {
       await stream.close();
       host.hold = Completer<void>();
       stream = await open(stallTimeout: const Duration(milliseconds: 300));
+      final export = expectLater(
+        stream.complete(),
+        throwsA(isA<TimeoutException>()),
+      );
       await expectLater(fetch(), throwsA(anything));
       expect(stream.failure.value, isA<TimeoutException>());
+      // Nobody is left waiting for a reply that never comes.
+      await export;
       host.hold!.complete();
     });
 
@@ -374,6 +396,59 @@ void main() {
     expect(stream.uri, isNot(before));
     expect((await fetch()).bytes, video);
     await expectLater(fetch(uri: before), throwsA(isA<SocketException>()));
+    // Two at once leave one server.
+    final first = stream.restart();
+    final second = stream.restart();
+    await first;
+    final between = stream.uri;
+    await second;
+    expect(stream.uri, isNot(between));
+    await expectLater(fetch(uri: between), throwsA(isA<SocketException>()));
+  });
+
+  group('loading ahead', () {
+    test('waits until the rest arrives in time, then goes on', () async {
+      await stream.close();
+      host
+        ..reads.clear()
+        ..pace = const Duration(milliseconds: 20);
+      stream = await open();
+      // The 41 blocks take about 820 ms.
+      expect(
+        stream.keepsUp(from: 0, remaining: const Duration(seconds: 60)),
+        isFalse,
+        reason: 'nothing has arrived to measure',
+      );
+      await stream.loadAhead(
+        from: 0,
+        remaining: const Duration(milliseconds: 500),
+      );
+      expect(stream.isComplete, isFalse);
+      expect(host.reads.length, greaterThan(16));
+      expect(
+        stream.keepsUp(from: 0, remaining: const Duration(milliseconds: 1)),
+        isFalse,
+      );
+      await _until(() => stream.isComplete);
+      expect(stream.keepsUp(from: 0, remaining: Duration.zero), isTrue);
+      expect(host.reads, hasLength(41));
+    });
+
+    test('ends when the player goes elsewhere', () async {
+      await stream.close();
+      host
+        ..reads.clear()
+        ..pace = const Duration(milliseconds: 20);
+      stream = await open();
+      final ended = expectLater(
+        stream.loadAhead(from: 0.5, remaining: Duration.zero),
+        throwsA(isA<RemoteFileDownloadCancelledException>()),
+      );
+      stream.stopLoadingAhead();
+      await ended;
+      await _until(() => host.waiting == 0);
+      expect(host.reads.length, lessThan(41));
+    });
   });
 
   test('close ends every reply and the server', () async {
@@ -389,6 +464,23 @@ void main() {
     expect(host.closedFiles, 1);
     // Leaves the file to the caller.
     expect(localFile().existsSync(), isTrue);
+  });
+
+  test('open closes a handle that comes too late', () async {
+    final hold = host.holdOpen = Completer<void>();
+    await expectLater(
+      SftpVideoStream.open(
+        sftp: host,
+        remotePath: _path,
+        localFile: File('${folder.path}/late.mp4'),
+        maxBytes: video.length,
+        stallTimeout: const Duration(milliseconds: 50),
+      ),
+      throwsA(isA<TimeoutException>()),
+    );
+    expect(host.closedFiles, 0);
+    hold.complete();
+    await _until(() => host.closedFiles == 1);
   });
 
   test('open leaves nothing behind when it fails', () async {
