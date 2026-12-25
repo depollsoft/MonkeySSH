@@ -8,12 +8,12 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
 
 from box import Box, HERE, REPO, WINDOWS
+from programs import Programs
 from slots import Gate
 
 # Tools that reach other sessions, devices or the web.
@@ -88,19 +88,20 @@ def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget:
     env = {**box.env, 'AGENT_EVAL_PRIVATE': os.pathsep.join(private_paths())}
     started = time.time()
     with open(box.log / 'transcript.jsonl', 'w', encoding='utf-8') as out, open(box.log / 'stderr.txt', 'w') as err:
-        process = subprocess.Popen(
+        programs = Programs(box.path)
+        process = programs.start(
             args, cwd=cwd or box.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-            text=True, encoding='utf-8', errors='replace', start_new_session=not WINDOWS)
+            text=True, encoding='utf-8', errors='replace')
         process.stdin.write(prompt)
         process.stdin.close()
-        gate = Gate(box.log / 'slots', timeout, lambda: stop_tree(process))
+        gate = Gate(box.log / 'slots', timeout, programs.stop)
         for line in process.stdout:
             out.write(json.dumps({'at': time.time(), 'line': line.rstrip('\n')}) + '\n')
             for call in finished_calls(line):
                 gate.finished(call)
         process.wait()
         gate.close()
-    box.stop_leftovers()
+    programs.stop()
     # Claude Code saves long tool outputs there, even with --no-session-persistence.
     name = re.sub(r'[^A-Za-z0-9]', '-', str(cwd or box.repo))
     for folder in (Path.home() / '.claude' / 'projects').glob(f'{name}*'):
@@ -127,15 +128,6 @@ def private_paths() -> list[str]:
                             capture_output=True, text=True, check=True).stdout.strip()
     home = Path.home()
     return [str(Path(common).parent), *(str(home / name) for name in ('.ssh', '.claude', '.codex', '.copilot', '.monkeyssh'))]
-
-
-def stop_tree(process: subprocess.Popen) -> None:
-    """Stops one run and everything it started."""
-    if WINDOWS:
-        subprocess.run([str(Path(os.environ['SystemRoot']) / 'System32' / 'taskkill.exe'), '/PID', str(process.pid),
-                        '/T', '/F'], capture_output=True, check=False)
-    else:
-        os.killpg(process.pid, signal.SIGKILL)
 
 
 def read(path: Path) -> Session:

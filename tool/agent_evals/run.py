@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import dataclasses
+import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import box as boxes  # noqa: E402
 from case import Case, Check  # noqa: E402
+from programs import Programs  # noqa: E402
 import session as sessions  # noqa: E402
 import slots  # noqa: E402
 
@@ -45,7 +47,7 @@ def run_one(case: Case, rep: int, seed: Path, out: Path, args: argparse.Namespac
             return done
     try:
         if folder.exists():  # Stopped half-way, or a harness error.
-            boxes.open_box(folder).stop_leftovers()
+            Programs(folder).stop()
             boxes.remove(folder)
         box = boxes.Box(folder, seed, Path(args.user_config).expanduser(), tuple(args.user_skill))
         case.setup(box)
@@ -74,12 +76,20 @@ def grade(case: Case, box: boxes.Box, run: sessions.Session) -> dict:
     }
 
 
+def fingerprint(args: argparse.Namespace) -> str:
+    """Changes with the contents of the system prompt and of the user's skills, which no commit records."""
+    skills = [Path(args.user_config).expanduser() / 'skills' / name for name in args.user_skill]
+    files = [args.system_prompt] if args.system_prompt else []
+    files += [file for skill in skills for file in sorted(skill.rglob('*')) if file.is_file()]
+    return hashlib.sha256(b'\0'.join(file.name.encode() + b'\0' + file.read_bytes() for file in files)).hexdigest()[:16]
+
+
 def keep_apart(file: Path, config: dict) -> None:
     """Refuses to mix runs of different versions or settings under one name."""
     config = json.loads(json.dumps(config, default=str))
     if file.exists():
         old = json.loads(file.read_text(encoding='utf-8'))
-        for key in ('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill'):
+        for key in ('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill', 'texts'):
             if old.get(key) != config[key]:
                 raise SystemExit(f'{file.parent.name} holds runs with {key} {old.get(key)}, not {config[key]}. Use another --name.')
     file.write_text(json.dumps(config), encoding='utf-8')
@@ -169,7 +179,7 @@ def main() -> None:
     seed = boxes.seed_origin(root, args.ref)
     out = root / 'r' / (args.name or time.strftime('%m%d-%H%M%S'))
     out.mkdir(parents=True, exist_ok=True)
-    keep_apart(out / 'run.json', {**vars(args), 'commit': (seed.parent / 'ready').read_text()})
+    keep_apart(out / 'run.json', {**vars(args), 'commit': (seed.parent / 'ready').read_text(), 'texts': fingerprint(args)})
     cases = load_cases(args.case, args.split, args.user_skill)
     # Repetitions are spread out, so that a slow spell on the machine doesn't fall on one case.
     jobs = [(case, rep) for rep in range(1, args.reps + 1) for case in cases]

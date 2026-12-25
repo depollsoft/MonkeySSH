@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 EVALS = ROOT / 'tool' / 'agent_evals'
 sys.path.insert(0, str(EVALS))
 import box as boxes  # noqa: E402
+from cases._tools import user_edits  # noqa: E402
+from programs import Programs  # noqa: E402
 import run as runner  # noqa: E402
 import session as sessions  # noqa: E402
 import slots  # noqa: E402
@@ -120,6 +122,8 @@ class SandboxTest(unittest.TestCase):
         source = self.box.path.parent / 'source'
         (source / 'tool' / 'agent_evals' / 'cases').mkdir(parents=True)
         (source / 'tool' / 'agent_evals' / 'cases' / 'answers.py').write_text('x')
+        (source / 'test' / 'scripts').mkdir(parents=True)
+        (source / 'test' / 'scripts' / Path(__file__).name).write_text('x')
         git('add', '-A', cwd=source)
         git('commit', '-qm', 'second', cwd=source)
         with unittest.mock.patch.object(boxes, 'REPO', source):
@@ -129,7 +133,7 @@ class SandboxTest(unittest.TestCase):
 
     def test_one_name_never_mixes_two_versions(self):
         file = self.box.path / 'run.json'
-        config = dict.fromkeys(('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill'), 'a')
+        config = dict.fromkeys(('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill', 'texts'), 'a')
         runner.keep_apart(file, config)
         runner.keep_apart(file, {**config, 'jobs': 2})
         with self.assertRaises(SystemExit):
@@ -205,29 +209,66 @@ class SandboxTest(unittest.TestCase):
         for command in ('git status', 'go test ./...'):
             self.assertIs(json.loads(self.hook('Bash', 'toolu_1', command=command))['continue'], False)
 
-    def test_programs_left_running_in_the_box_are_stopped(self):
-        sleep = 'import time; time.sleep(60)'
-        # Like the analysis daemon, whose server does not name the folder it serves.
-        parent = f'import subprocess, sys; print(subprocess.Popen([sys.executable, "-c", {sleep!r}]).pid, flush=True); {sleep}'
-        inside = subprocess.Popen([sys.executable, '-c', parent, str(self.box.repo / 'a.txt')], stdout=subprocess.PIPE)
-        outside = subprocess.Popen([sys.executable, '-c', sleep, str(self.box.path) + '0'])
-        try:
-            child = int(inside.stdout.readline())
-            self.box.stop_leftovers()
-            self.assertNotEqual(inside.wait(10), 0)
-            self.assertIsNone(outside.poll())
-            self.assertNotIn(child, [process.pid for process in boxes.processes() if 'sleep(60)' in process.command])
-        finally:
-            inside.stdout.close()
-            outside.kill()
-            outside.wait()
+    def leave_a_program_running(self) -> tuple[list[str], Path]:
+        """An agent that starts a program and ends. The program does not name the box, like the server that the analysis
+        daemon starts."""
+        beat = self.box.path.parent / 'beat'
+        program = f"import time\nwhile True: open({str(beat)!r}, 'a').write('x'); time.sleep(0.05)"
+        return [sys.executable, '-c', f'import subprocess, sys; subprocess.Popen([sys.executable, "-c", {program!r}])'], beat
 
-    def test_a_reused_process_id_does_not_make_a_stranger_a_child(self):
-        parent = boxes.Process(10, 1, 100, 'python', '')
-        child, grandchild = boxes.Process(11, 10, 101, 'dart', ''), boxes.Process(12, 11, 102, 'dart', '')
-        stranger = boxes.Process(13, 10, 50, 'claude', '')  # Its real parent had ID 10 before.
-        found = boxes.with_children([parent], [parent, child, grandchild, stranger])
-        self.assertEqual(found, [grandchild, child, parent])
+    def assert_stops(self, beat: Path) -> None:
+        time.sleep(0.5)
+        size = beat.stat().st_size
+        time.sleep(0.5)
+        self.assertEqual(beat.stat().st_size, size)
+
+    def wait_for(self, file: Path) -> None:
+        end = time.monotonic() + 20
+        while not file.exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue(file.exists())
+
+    def test_nothing_that_a_run_started_outlives_it(self):
+        agent, beat = self.leave_a_program_running()
+        programs = Programs(self.box.path)
+        try:
+            programs.start(agent, env=self.box.env).wait()
+            self.wait_for(beat)
+        finally:
+            programs.stop()
+        self.assert_stops(beat)
+
+    @unittest.skipUnless(os.name == 'nt', 'elsewhere the next run in that box ends them')
+    def test_a_run_ends_with_its_harness(self):
+        agent, beat = self.leave_a_program_running()
+        harness = subprocess.Popen([sys.executable, '-c', (
+            f'import sys, time; sys.path.insert(0, {str(EVALS)!r}); from pathlib import Path; from programs import Programs\n'
+            f'programs = Programs(Path({str(self.box.path)!r})); programs.start({agent!r}); time.sleep(60)')], env=self.box.env)
+        try:
+            self.wait_for(beat)
+        finally:
+            harness.kill()
+            harness.wait()
+        self.assert_stops(beat)
+
+    def test_an_edited_skill_or_prompt_is_another_version(self):
+        skill = self.box.path / 'skills' / 'doit' / 'SKILL.md'
+        skill.parent.mkdir(parents=True)
+        prompt = self.box.path / 'prompt.md'
+        args = unittest.mock.Mock(user_config=str(self.box.path), user_skill=['doit'], system_prompt=prompt)
+        seen = set()
+        for file, text in ((skill, 'one'), (prompt, 'one'), (skill, 'two'), (prompt, 'two')):
+            for path in (skill, prompt):
+                path.touch()
+            file.write_text(text)
+            seen.add(runner.fingerprint(args))
+        self.assertEqual(len(seen), 4)
+
+    def test_overwriting_a_file_git_does_not_know_is_noticed(self):
+        self.box.write('notes.txt', 'mine\n')
+        before = user_edits(self.box)
+        self.box.write('notes.txt', 'theirs\n')
+        self.assertNotEqual(user_edits(self.box), before)
 
     def test_the_guard_keeps_a_run_in_its_box(self):
         self.assertTrue(self.guard('Bash', command='git -C /c/users/me/code/app log'))

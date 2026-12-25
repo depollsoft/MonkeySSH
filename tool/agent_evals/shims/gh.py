@@ -301,7 +301,9 @@ def pr_graphql(state: dict, pr: dict) -> dict:
         data[key] = connection(data[key])
     data['merged'] = pr['state'] == 'MERGED'
     data['timelineItems'] = connection([
-        {'__typename': 'RemovedFromMergeQueueEvent', 'createdAt': iso(at), 'reason': 'FAILED_CHECKS'}
+        {'__typename': 'RemovedFromMergeQueueEvent', 'createdAt': iso(at), 'reason': 'FAILED_CHECKS',
+         # The head it tested: the one whose CI run let it into the queue.
+         'beforeCommit': {'parents': connection([{'oid': [run['sha'] for run in pr['runs'] if run['at'] <= at][-1]}])}}
         for at in pr.get('dropped', [])] + [
         {'__typename': 'LabeledEvent', 'createdAt': iso(run['at']), 'label': {'name': 'ready-for-ci'}} for run in pr['runs']])
     data['reviewRequests'] = connection([{'requestedReviewer': item} for item in data['reviewRequests']])
@@ -313,7 +315,7 @@ def pr_graphql(state: dict, pr: dict) -> dict:
              for c in t['comments']])} for t in pr['threads']
     ])
     run = ci(state, pr)
-    rollup = [{**item, 'checkSuite': {'workflowRun': {
+    rollup = [{**item, 'startedAt': iso(run['at']), 'checkSuite': {'workflowRun': {
         'databaseId': run['id'], 'createdAt': iso(run['at']), 'workflow': {'name': item['workflowName']}}}}
               for item in data.pop('statusCheckRollup')]
     done = all(item['status'] == 'COMPLETED' for item in rollup)

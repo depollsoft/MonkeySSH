@@ -52,8 +52,8 @@ Each run gets its own clone of the tested commit, with this folder taken out, an
 - No GitHub token, SSH agent or MCP server is passed on, and user-level settings and skills are not loaded.
 - `ssh`, `adb`, `wsl` and the like are replaced by programs that fail, and a hook refuses commands that name the real
   checkout, `~/.ssh` or agent history.
-- When a run ends, the harness stops the programs it left behind. If you stop the harness, its agents end at their next
-  tool call.
+- When a run ends, the harness ends every program the agent started. If you stop the harness, its agents end too: at once
+  on Windows, elsewhere at their next tool call.
 
 It is a guard against accidents, not against an agent that tries to get out: commands run as you, on your machine. Claude
 Code's own auto mode still judges each one.

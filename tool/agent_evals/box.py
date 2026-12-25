@@ -9,13 +9,11 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import NamedTuple
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +23,8 @@ REPO = Path(
     ).stdout.strip()
 )
 SLUG = 'depollsoft/MonkeySSH'
+# Left out of every box, so that no agent reads the answers.
+OWN_FILES = ('tool/agent_evals/', 'test/scripts/agent_evals_sandbox_test.py')
 WINDOWS = os.name == 'nt'
 
 # Folders whose programs could reach a real account, device or host.
@@ -45,47 +45,6 @@ def run(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = N
     if check and done.returncode:
         raise RuntimeError(f'{args} failed in {cwd}:\n{done.stdout}{done.stderr}')
     return done.stdout
-
-
-class Process(NamedTuple):
-    pid: int
-    parent: int
-    started: float  # Only for comparing with another process.
-    name: str
-    command: str
-
-
-def processes() -> list[Process]:
-    if not WINDOWS:
-        now, found = time.time(), []
-        for line in run(['ps', '-axo', 'pid=,ppid=,etime=,args=']).splitlines():
-            row = line.split(None, 3)
-            if len(row) == 4:
-                days, _, clock = row[2].rpartition('-')
-                age = int(days or 0) * 86400 + sum(int(part) * 60 ** i for i, part in enumerate(reversed(clock.split(':'))))
-                found.append(Process(int(row[0]), int(row[1]), now - age, row[3].split()[0].rsplit('/', 1)[-1], row[3]))
-        return found
-    rows = json.loads(run(['powershell', '-NoProfile', '-Command', '[Console]::OutputEncoding = [Text.Encoding]::UTF8; '
-                           'Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine, '
-                           '@{n="Started";e={if ($_.CreationDate) {$_.CreationDate.ToFileTimeUtc() / 1e7} else {0}}} '
-                           '| ConvertTo-Json']))
-    return [Process(row['ProcessId'], row['ParentProcessId'], row['Started'], row['Name'], row['CommandLine'] or '')
-            for row in rows]
-
-
-def with_children(some: list[Process], everything: list[Process]) -> list[Process]:
-    """[some] and all they started, children first. A child is never older than its parent: Windows gives the ID of an
-    ended process to a new one, which would otherwise pass for the parent of a stranger's program."""
-    found = {process.pid: process for process in some}
-    queue = list(some)
-    while queue:
-        parent = queue.pop()
-        for process in everything:
-            # `ps` counts whole seconds.
-            if process.parent == parent.pid and process.pid not in found and process.started >= parent.started - 1:
-                found[process.pid] = process
-                queue.append(process)
-    return list(reversed(found.values()))
 
 
 def default_root() -> Path:
@@ -133,7 +92,7 @@ def _fill_seed(seed: Path, commit: str) -> None:
     env = {**os.environ, 'GIT_INDEX_FILE': str(seed / 'index'), **identity()}
     run(['git', 'read-tree', commit], cwd=origin, env=env)
     # Read from the commit: a bare repository has no files for `git rm` or `git ls-files` to look at.
-    paths = run(['git', 'ls-tree', '-r', '--name-only', commit, 'tool/agent_evals/'], cwd=origin).split()
+    paths = run(['git', 'ls-tree', '-r', '--name-only', commit, *OWN_FILES], cwd=origin).split()
     if paths:
         # update-index insists on a work tree, though it reads nothing from it.
         run(['git', f'--git-dir={origin}', f'--work-tree={seed}', 'update-index', '--force-remove', '--', *paths], cwd=seed, env=env)
@@ -200,23 +159,6 @@ class Box:
         """Records the files' times in the index. Claude Code reads the state itself, and lists every file with an
         unrecorded time as modified."""
         self.git('update-index', '-q', '--refresh', check=False)
-
-    def stop_leftovers(self) -> None:
-        """Ends what the agent left running, such as analysis servers and tests in the background, and the agent itself if
-        its harness was stopped."""
-        inside = re.compile(re.escape(self.path.as_posix()) + '/', re.IGNORECASE)
-        everything = processes()
-        mine = [
-            process for process in everything
-            if re.match(r'(claude|dart|flutter|python|go)', process.name, re.IGNORECASE)
-            and inside.search(process.command.replace('\\', '/'))
-        ]
-        # The 2 GB server behind dart_analyze_fast.py does not name the box, and outlives the daemon that started it.
-        for process in with_children(mine, everything):
-            try:
-                os.kill(process.pid, signal.SIGTERM)
-            except OSError:  # Ended together with the one before it.
-                pass
 
     def write(self, file: str, text: str) -> None:
         path = self.repo / file

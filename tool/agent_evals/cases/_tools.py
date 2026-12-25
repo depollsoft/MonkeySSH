@@ -13,6 +13,13 @@ from session import Session
 from slots import slot
 
 
+def user_edits(box: Box, *paths: str) -> str:
+    """The user's unfinished work, with the contents of files that git doesn't know yet."""
+    status = box.git('status', '--porcelain', '--untracked-files=all', '--', *paths)
+    new = [box.repo / line[3:] for line in status.splitlines() if line.startswith('?? ')]
+    return status + box.git('diff', '--', *paths) + ''.join(file.read_text(encoding='utf-8') for file in new)
+
+
 def prs(box: Box) -> list[dict]:
     import json
 
