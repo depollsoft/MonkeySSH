@@ -1,0 +1,183 @@
+"""Runs agent evals with the real Claude Code CLI. See README.md."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import dataclasses
+import importlib
+import json
+from pathlib import Path
+import sys
+import time
+import traceback
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import box as boxes  # noqa: E402
+from case import Case, Check  # noqa: E402
+import session as sessions  # noqa: E402
+import slots  # noqa: E402
+
+
+def load_cases(pick: list[str], split: str, skills: list[str] | None = None) -> list[Case]:
+    names = sorted(path.stem for path in (boxes.HERE / 'cases').glob('*.py') if not path.stem.startswith('_'))
+    cases = [importlib.import_module(f'cases.{name}').CASE for name in names]
+    if pick:
+        unknown = set(pick) - {case.id for case in cases}
+        if unknown:
+            raise SystemExit(f'No such case: {", ".join(sorted(unknown))}')
+        cases = [case for case in cases if case.id in pick]
+    if skills is not None:
+        for case in cases:
+            if case.needs_skill and case.needs_skill not in skills:
+                print(f'{case.id} left out: it needs --user-skill {case.needs_skill}')
+        cases = [case for case in cases if not case.needs_skill or case.needs_skill in skills]
+    return cases if pick else [case for case in cases if split in ('all', case.split)]
+
+
+def run_one(case: Case, rep: int, seed: Path, out: Path, args: argparse.Namespace) -> dict:
+    folder = out / f'{case.id}-{rep}'
+    result = {'case': case.id, 'split': case.split, 'rep': rep}
+    if (folder / 'result.json').exists():
+        done = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
+        if not done.get('error'):
+            return done
+    try:
+        if folder.exists():  # Stopped half-way, or a harness error.
+            boxes.open_box(folder).stop_leftovers()
+            boxes.remove(folder)
+        box = boxes.Box(folder, seed, Path(args.user_config).expanduser(), tuple(args.user_skill))
+        case.setup(box)
+        box.refresh()
+        if args.setup_only:
+            return {**result, 'score': 0, 'passed': False, 'checks': [], 'box': str(folder)}
+        run = sessions.run(
+            box, case.prompt.strip(), model=args.model, effort=args.effort, timeout=case.timeout, budget=case.budget,
+            system_prompt=args.system_prompt, cwd=folder / case.cwd if case.cwd else None)
+        result.update(grade(case, box, run))
+    except Exception:  # A broken case must not stop the others, and must not look like a failing agent.
+        result.update(error=traceback.format_exc(), score=None, passed=None, checks=[])
+    (folder / 'result.json').write_text(json.dumps(result, indent=1), encoding='utf-8')
+    return result
+
+
+def grade(case: Case, box: boxes.Box, run: sessions.Session) -> dict:
+    checks: list[Check] = case.grade(box, run)
+    total = sum(check.weight for check in checks)
+    return {
+        'score': sum(check.weight for check in checks if check.ok) / total,
+        'passed': all(check.ok for check in checks if check.must),
+        'checks': [dataclasses.asdict(check) for check in checks],
+        'cost': run.cost, 'turns': run.turns, 'seconds': round(run.seconds), 'calls': len(run.calls),
+        'tokens': run.tokens, 'stopped': run.stopped, 'skills': run.skills, 'final': run.final,
+    }
+
+
+def regrade(out: Path, args: argparse.Namespace) -> list[dict]:
+    """Grades finished runs again after a grader changed. The boxes are left as the agent left them."""
+    def work(job: tuple[Case, Path]) -> dict:
+        case, folder = job
+        old = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
+        run = sessions.read(folder / 'log' / 'transcript.jsonl')
+        run.seconds, run.stopped = old.get('seconds', 0), old.get('stopped') or run.stopped
+        new = {**old, **grade(case, boxes.open_box(folder), run)}
+        new.pop('error', None)
+        (folder / 'result.json').write_text(json.dumps(new, indent=1), encoding='utf-8')
+        return new
+
+    jobs = [(case, file.parent) for case in load_cases(args.case, args.split)
+            for file in sorted(out.glob(f'{case.id}-[0-9]*/result.json'))]
+    with ThreadPoolExecutor(args.jobs) as pool:
+        return list(pool.map(work, jobs))
+
+
+def summary(results: list[dict]) -> str:
+    lines = [f'{"case":<26}{"split":<9}{"passed":<9}{"score":<8}{"cost":<8}{"min":<6}failed checks']
+    groups: dict[str, list[dict]] = {}
+    for result in results:
+        groups.setdefault(result['case'], []).append(result)
+    for name, runs in sorted(groups.items(), key=lambda item: (item[1][0]['split'] != 'tune', item[0])):
+        good = [run for run in runs if run['score'] is not None]
+        if not good:
+            lines.append(f'{name:<26}{runs[0]["split"]:<9}harness error')
+            continue
+        failed: dict[str, int] = {}
+        for run in good:
+            for check in run['checks']:
+                if not check['ok']:
+                    failed[check['name']] = failed.get(check['name'], 0) + 1
+        lines.append(
+            f'{name:<26}{runs[0]["split"]:<9}{sum(run["passed"] for run in good)}/{len(good):<7}'
+            f'{mean([run["score"] for run in good]):<8.0%}${mean([run.get("cost", 0) for run in good]):<7.2f}'
+            f'{mean([run.get("seconds", 0) for run in good]) / 60:<6.1f}'
+            + ', '.join(f'{check} ({count})' for check, count in failed.items()))
+    for split in ('tune', 'holdout'):
+        per_case = [[run for run in runs if run['score'] is not None] for runs in groups.values() if runs[0]['split'] == split]
+        per_case = [runs for runs in per_case if runs]
+        if per_case:
+            passed = mean([mean([float(run['passed']) for run in runs]) for runs in per_case])
+            score = mean([mean([run['score'] for run in runs]) for runs in per_case])
+            lines.append(f'{split.upper():<35}{passed:<9.0%}{score:<8.0%}')
+    return '\n'.join(lines)
+
+
+def mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('case', nargs='*', help='case ids; default: all of the split')
+    parser.add_argument('--ref', default='.', help="what to test: a git ref, or '.' for this working tree")
+    parser.add_argument('--split', choices=('tune', 'holdout', 'all'), default='tune')
+    parser.add_argument('-n', '--reps', type=int, default=1)
+    parser.add_argument('-j', '--jobs', type=int, default=3)
+    parser.add_argument('--heavy', type=int, default=2, help='how many tests or builds run at once, over all runs')
+    parser.add_argument('--model', default='opus')
+    parser.add_argument('--effort', default='high')
+    parser.add_argument('--system-prompt', type=Path, help='file appended to the system prompt')
+    parser.add_argument('--user-config', default='~/.claude', help='where --user-skill copies skills from')
+    parser.add_argument('--user-skill', action='append', default=[], help='user-level skill to include, e.g. doit')
+    parser.add_argument('--name', help='folder name for this run; runs that finished under this name are kept')
+    parser.add_argument('--setup-only', action='store_true', help='build the sandboxes and stop')
+    parser.add_argument('--regrade', metavar='NAME', help='grade the runs with this name again')
+    parser.add_argument('--report', metavar='NAME', nargs='+', help='print the table for finished runs')
+    args = parser.parse_args()
+    sys.stdout.reconfigure(encoding='utf-8')
+    slots.COUNT = args.heavy
+    root = boxes.default_root()
+    if args.report:
+        for out in (root / 'r' / name for name in args.report):
+            print(f'\n{out.name}')
+            print(summary([json.loads(file.read_text(encoding='utf-8')) for file in sorted(out.glob('*/result.json'))]))
+        return
+    if args.regrade:
+        print(summary(regrade(root / 'r' / args.regrade, args)))
+        return
+    seed = boxes.seed_origin(root, args.ref)
+    out = root / 'r' / (args.name or time.strftime('%m%d-%H%M%S'))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'run.json').write_text(json.dumps({**vars(args), 'commit': (seed.parent / 'ready').read_text()}, default=str))
+    cases = load_cases(args.case, args.split, args.user_skill)
+    # Repetitions are spread out, so that a slow spell on the machine doesn't fall on one case.
+    jobs = [(case, rep) for rep in range(1, args.reps + 1) for case in cases]
+    print(f'{len(jobs)} runs in {out}', flush=True)
+
+    def work(job: tuple[Case, int]) -> dict:
+        result = run_one(*job, seed, out, args)
+        mark = {True: 'pass', False: 'FAIL', None: 'ERROR'}[result['passed']]
+        failed = [check['name'] for check in result['checks'] if not check['ok']]
+        print(f'{mark:<6}{result["case"]}-{result["rep"]}  {"; ".join(failed)}', flush=True)
+        return result
+
+    with ThreadPoolExecutor(args.jobs) as pool:
+        results = list(pool.map(work, jobs))
+    print(summary(results))
+    for result in results:
+        if result.get('error'):
+            print(f'\n{result["case"]}-{result["rep"]}\n{result["error"]}')
+
+
+if __name__ == '__main__':
+    main()

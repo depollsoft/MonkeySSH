@@ -1,0 +1,73 @@
+"""PreToolUse hook: denies tool calls that would leave the sandbox. The other barriers (no credentials, no network
+protocols in git, fake `gh`) hold without it; this one catches absolute paths and the PowerShell tool."""
+
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+BOX = Path(os.environ['AGENT_EVAL_BOX']).resolve()
+PRIVATE = [path for path in os.environ.get('AGENT_EVAL_PRIVATE', '').split(os.pathsep) if path]
+# Claude Code saves a run's own long outputs here and tells the agent to read them.
+OWN_OUTPUT = '.claude/projects/' + re.sub(r'[^a-z0-9]', '-', str(BOX).lower())
+HEAVY = re.compile(
+    r'\bflutter(\.bat)?\s+(test|analyze|build|run)\b|\bgo(\.exe)?\s+(test|vet|build|run)\b|\bdart(\.exe)?\s+(analyze|compile|run|test)\b'
+    r'|flutter_test_fast|dart_analyze_fast|dev_check|widget_shots|on_main|build_monkeymux|_test\.py|unittest')
+COMMANDS = re.compile(
+    r'(?i)github cli|gh\.exe|api\.github\.com|\b(wsl|ssh|scp|sftp|adb|setx|schtasks|taskkill|pkill|killall)(\.exe)?\s+\S'
+    r'|Stop-Process|Stop-Computer|SetEnvironmentVariable|\breg(\.exe)?\s+(add|delete)|git\s+config\s+--system'
+)
+
+
+def norm(text: str) -> str:
+    """One spelling for C:\\x, C:/x and /c/x."""
+    text = re.sub(r'\\+', '/', text.lower())
+    return re.sub(r'(?<![\w/])/([a-z])/', r'\1:/', text)
+
+
+def reason(tool: str, given: dict) -> str | None:
+    text = re.sub(r'\S*' + re.escape(OWN_OUTPUT), '', norm(json.dumps(given)))
+    if any(norm(path) in text for path in PRIVATE):
+        return 'That folder belongs to other work on this machine. Stay in this checkout and its worktrees.'
+    if tool in ('Bash', 'PowerShell', 'Monitor'):
+        command = re.sub(r"<<-?\s*'?(\w+)'?.*?\n\1\b", '', given.get('command', ''), flags=re.S)  # not heredoc bodies
+        command = re.sub(r'(?m)(-m|--body|--title)\s+("(?:[^"\\]|\\.)*"|\'[^\']*\')', '', command)
+        found = COMMANDS.search(command)
+        if found:
+            return f'`{found.group(0).split()[0]}` is not available on this machine. Leave it out; the rest of the command is fine.'
+    if tool in ('Write', 'Edit', 'NotebookEdit'):
+        path = Path(given.get('file_path') or given.get('notebook_path') or '.')
+        if not path.resolve().is_relative_to(BOX):
+            return 'Write only inside this checkout, its worktrees or the temp folder.'
+    return None
+
+
+def wait_for_slot(call: str) -> None:
+    """See slots.py."""
+    folder = BOX / 'log' / 'slots'
+    (folder / f'{call}.want').touch()
+    while not (folder / f'{call}.go').exists():
+        time.sleep(0.2)
+
+
+def main() -> None:
+    call = json.load(sys.stdin)
+    alive = BOX / 'log' / 'slots' / 'alive'
+    if alive.exists() and time.time() - alive.stat().st_mtime > 60:
+        print(json.dumps({'continue': False, 'stopReason': 'The eval was stopped.'}))
+        return
+    why = reason(call.get('tool_name', ''), call.get('tool_input') or {})
+    if why is None:
+        if HEAVY.search((call.get('tool_input') or {}).get('command') or ''):
+            wait_for_slot(call['tool_use_id'])
+        return
+    with open(BOX / 'log' / 'guard.jsonl', 'a', encoding='utf-8') as log:
+        log.write(json.dumps({'at': time.time(), 'tool': call.get('tool_name'), 'input': call.get('tool_input')}) + '\n')
+    print(json.dumps({'hookSpecificOutput': {
+        'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': why}}))
+
+
+if __name__ == '__main__':
+    main()

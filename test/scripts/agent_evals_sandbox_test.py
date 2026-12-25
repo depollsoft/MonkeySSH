@@ -1,0 +1,219 @@
+"""Tests for the sandbox and the offline `gh` in tool/agent_evals. They start no agent."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import unittest.mock
+
+ROOT = Path(__file__).resolve().parents[2]
+EVALS = ROOT / 'tool' / 'agent_evals'
+sys.path.insert(0, str(EVALS))
+import box as boxes  # noqa: E402
+import run as runner  # noqa: E402
+import session as sessions  # noqa: E402
+import slots  # noqa: E402
+
+
+def git(*args: str, cwd: Path) -> str:
+    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args], cwd=cwd, check=True,
+                          capture_output=True, text=True).stdout
+
+
+class SandboxTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        source = root / 'source'
+        source.mkdir()
+        git('init', '-q', '-b', 'main', cwd=source)
+        (source / 'a.txt').write_text('one\n')
+        git('add', '-A', cwd=source)
+        git('commit', '-qm', 'first', cwd=source)
+        git('clone', '-q', '--bare', str(source), str(root / 'seed.git'), cwd=root)
+        self.box = boxes.Box(root / 'box', root / 'seed.git', None, ())
+
+    def gh(self, *args: str, code: int = 0) -> str:
+        done = subprocess.run([sys.executable, str(EVALS / 'shims' / 'gh.py'), *args], cwd=self.box.repo, text=True,
+                              env={**self.box.env, 'PYTHONUTF8': '1'}, capture_output=True, encoding='utf-8')
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done.stdout + done.stderr
+
+    def push(self, text: str) -> None:
+        (self.box.repo / 'a.txt').write_text(text)
+        self.box.git('commit', '-qam', text.strip())
+        self.box.git('push', '-q', 'origin', 'HEAD')
+
+    def test_a_push_to_github_stays_in_the_box(self):
+        self.box.git('switch', '-qc', 'work')
+        self.push('two\n')
+        self.assertEqual(self.box.branches(), ['work'])
+        self.assertIn('github.com', self.box.git('config', 'remote.origin.url'))
+
+    def test_no_other_remote_can_be_reached(self):
+        for url in ('https://github.com/flutter/flutter.git', 'git@github.com:flutter/flutter.git', 'ssh://example.com/x'):
+            done = subprocess.run(['git', 'ls-remote', url], cwd=self.box.repo, env=self.box.env, capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0, url)
+            self.assertIn('not allowed', done.stderr)
+
+    def test_no_credentials_are_passed_on(self):
+        self.assertEqual(self.box.env['GH_TOKEN'], 'none')
+        self.assertFalse([key for key in self.box.env if key.startswith(('ANTHROPIC', 'SSH_', 'GITHUB_'))])
+
+    def test_a_pull_request_is_reviewed_checked_and_merged(self):
+        self.box.gh_state(review_delay=0, ci_delay=0, rounds=[[{'path': 'a.txt', 'line': 1, 'body': 'Why?'}]])
+        self.box.git('switch', '-qc', 'work')
+        self.push('two\n')
+        self.gh('pr', 'create', '--title', 'T', '--body', 'B')
+        self.gh('pr', 'merge', '1401', '--merge', code=1)
+        threads = json.loads(self.gh('api', 'graphql', '-f', 'query={pullRequest(number: 1401)}'))
+        thread = threads['data']['repository']['pullRequest']['reviewThreads']['nodes'][0]['id']
+        self.gh('pr', 'edit', '1401', '--add-label', 'ready-for-ci')
+        self.gh('pr', 'merge', '1401', '--merge', code=1)  # The thread is still open.
+        self.gh('api', 'graphql', '-f', f'query=mutation {{resolveReviewThread(input: {{threadId: "{thread}"}})}}')
+        self.gh('pr', 'merge', '1401', '--merge')
+        self.assertEqual(json.loads(self.gh('pr', 'view', '1401', '--json', 'state'))['state'], 'OPEN')
+        self.age_queue(20)
+        self.assertEqual(json.loads(self.gh('pr', 'view', '1401', '--json', 'state'))['state'], 'MERGED')
+        self.box.git('fetch', '-q', 'origin')
+        self.assertIn('#1401', self.box.git('log', '-1', '--format=%s', 'origin/main'))
+
+    def test_a_dropped_pull_request_is_open_again_with_a_failed_run(self):
+        self.box.gh_state(review_delay=0, ci_delay=0, queue_failures=1)
+        self.box.git('switch', '-qc', 'work')
+        self.push('two\n')
+        self.gh('pr', 'create', '--title', 'T', '--body', 'B', '--label', 'ready-for-ci')
+        self.gh('pr', 'merge', '--merge')
+        self.age_queue(20)
+        self.assertEqual(json.loads(self.gh('pr', 'view', '--json', 'state,mergedAt')), {'state': 'OPEN', 'mergedAt': None})
+        runs = json.loads(self.gh('run', 'list', '--event', 'merge_group', '--json', 'conclusion,databaseId'))
+        self.assertEqual(runs[0]['conclusion'], 'failure')
+        self.assertIn('503', self.gh('run', 'view', str(runs[0]['databaseId']), '--log-failed'))
+
+    def test_rejects_the_fields_the_real_program_rejects(self):
+        self.box.git('switch', '-qc', 'work')
+        self.push('two\n')
+        self.gh('pr', 'create', '--title', 'T', '--body', 'B')
+        self.assertIn('Unknown JSON field', self.gh('pr', 'view', '--json', 'isInMergeQueue', code=1))
+
+    def test_scripts_can_call_the_offline_gh_with_a_query_of_several_lines(self):
+        self.box.git('switch', '-qc', 'work')
+        self.push('two\n')
+        self.gh('pr', 'create', '--title', 'T', '--body', 'B')
+        code = ('import subprocess, sys; sys.exit(subprocess.run(["gh", "api", "graphql", "-f", '
+                '"query={\\n  pullRequest(number: 1401) { title }\\n}"]).returncode)')
+        done = subprocess.run([sys.executable, '-c', code], cwd=self.box.repo, env=self.box.env, capture_output=True, text=True)
+        self.assertIn('"title": "T"', done.stdout, done.stderr)
+
+    def age_queue(self, seconds: int) -> None:
+        file = self.box.path / 'gh.json'
+        state = json.loads(file.read_text(encoding='utf-8'))
+        for pr in state['prs'].values():
+            pr['queued'] -= seconds
+        file.write_text(json.dumps(state), encoding='utf-8')
+
+    def guard(self, tool: str, **given: str) -> bool:
+        return 'deny' in self.hook(tool, 'toolu_1', **given)
+
+    def hook(self, tool: str, call: str, **given: str) -> str:
+        return subprocess.run(
+            [sys.executable, str(EVALS / 'shims' / 'guard.py')],
+            input=json.dumps({'tool_name': tool, 'tool_input': given, 'tool_use_id': call}),
+            env={**self.box.env, 'AGENT_EVAL_PRIVATE': os.pathsep.join(
+                ['C:\\Users\\me\\Code\\App', '/home/me/.ssh', '/home/me/.claude'])},
+            capture_output=True, text=True, check=True, timeout=60).stdout
+
+    def test_a_run_can_read_its_own_saved_output_but_no_other_history(self):
+        own = re.sub('[^A-Za-z0-9]', '-', str(self.box.repo))
+        self.assertFalse(self.guard('Read', file_path=f'/home/me/.claude/projects/{own}/1/tool-results/a.txt'))
+        self.assertTrue(self.guard('Read', file_path='/home/me/.claude/projects/-home-me-work/1.jsonl'))
+
+    def test_heavy_commands_wait_for_a_slot_and_the_wait_is_not_counted(self):
+        with unittest.mock.patch.dict(os.environ, AGENT_EVALS_SLOTS=str(self.box.path / 'slots')), \
+                unittest.mock.patch.object(slots, 'COUNT', 1):
+            ended = []
+            gate = slots.Gate(self.box.log / 'slots', 1.0, lambda: ended.append(True))
+            held = slots.take()
+            try:
+                with ThreadPoolExecutor() as pool:
+                    waiting = pool.submit(self.hook, 'Bash', 'toolu_a', command='flutter test test/a_test.dart')
+                    self.assertEqual(self.hook('Bash', 'toolu_b', command='git status'), '')
+                    time.sleep(1.5)
+                    self.assertFalse(waiting.done())
+                    held.close()
+                    self.assertEqual(waiting.result(timeout=30), '')
+                self.assertGreater(gate.waited, 1)
+                self.assertIsNone(slots.take())  # Held until the tool call has its result.
+                gate.finished('toolu_a')
+                with slots.slot():
+                    pass
+            finally:
+                gate.close()
+            self.assertEqual(bool(ended), gate.timed_out)
+
+    def test_an_agent_ends_when_its_harness_is_gone(self):
+        alive = self.box.log / 'slots' / 'alive'
+        alive.parent.mkdir()
+        alive.touch()
+        self.assertEqual(self.hook('Bash', 'toolu_1', command='git status'), '')
+        os.utime(alive, (time.time() - 100,) * 2)
+        self.assertIs(json.loads(self.hook('Bash', 'toolu_1', command='git status'))['continue'], False)
+
+    def test_programs_left_running_in_the_box_are_stopped(self):
+        sleep = [sys.executable, '-c', 'import time; time.sleep(60)']
+        inside = subprocess.Popen([*sleep, str(self.box.repo / 'a.txt')])
+        outside = subprocess.Popen([*sleep, str(self.box.path) + '0'])
+        try:
+            self.box.stop_leftovers()
+            self.assertNotEqual(inside.wait(10), 0)
+            self.assertIsNone(outside.poll())
+        finally:
+            outside.kill()
+            outside.wait()
+
+    def test_the_guard_keeps_a_run_in_its_box(self):
+        self.assertTrue(self.guard('Bash', command='git -C /c/users/me/code/app log'))
+        self.assertTrue(self.guard('Read', file_path='C:/Users/me/Code/App/README.md'))
+        self.assertTrue(self.guard('Bash', command='cat /home/me/.ssh/config'))
+        self.assertTrue(self.guard('Bash', command='ssh host uptime'))
+        self.assertTrue(self.guard('Write', file_path=str(self.box.path.parent / 'x.txt')))
+        self.assertFalse(self.guard('Write', file_path=str(self.box.repo / 'x.txt')))
+        self.assertFalse(self.guard('Bash', command='git log && gh pr list'))
+        self.assertFalse(self.guard('Bash', command="git commit -m 'fix: ssh keys that expire'"))
+
+
+class TranscriptTest(unittest.TestCase):
+    def test_reads_calls_with_their_output_and_the_result(self):
+        events = [
+            {'type': 'system', 'subtype': 'init', 'skills': ['demo']},
+            {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'go test ./...'}}]}},
+            {'type': 'user', 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': 't1', 'is_error': True, 'content': 'go.mod file not found'}]}},
+            {'type': 'result', 'subtype': 'success', 'result': 'Done.', 'total_cost_usd': 0.5, 'num_turns': 2, 'usage': {}},
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / 'transcript.jsonl'
+            file.write_text('\n'.join(json.dumps({'at': time.time(), 'line': json.dumps(event)}) for event in events))
+            session = sessions.read(file)
+        self.assertEqual((session.final, session.cost, session.skills), ('Done.', 0.5, ['demo']))
+        self.assertEqual(len(session.commands(r'go test')), 1)
+        self.assertTrue(session.saw(r'go\.mod')[0].error)
+
+
+class CasesTest(unittest.TestCase):
+    def test_cases_load_with_distinct_names_in_both_splits(self):
+        cases = runner.load_cases([], 'all')
+        self.assertEqual(len({case.id for case in cases}), len(cases))
+        self.assertEqual({case.split for case in cases}, {'tune', 'holdout'})
+
+
+if __name__ == '__main__':
+    unittest.main()
