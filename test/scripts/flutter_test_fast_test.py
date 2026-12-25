@@ -72,10 +72,16 @@ class DirectToolCommandTest(unittest.TestCase):
         write(self.tools / 'pubspec.yaml', '', 1)
         write(self.tools / 'pubspec.lock', '', 2)
         self.stamp(f'{self.revision}:\n')
+        self.internal = self.root / 'bin' / 'internal'
+        write(self.internal / 'engine.version', 'e1\n', 1)
+        write(self.cache / 'engine.stamp', 'e1\r\n', 1)
+        write(self.cache / 'engine-dart-sdk.stamp', 'e1\r\n', 1)
+        write(self.cache / 'engine.realm', '\r\n', 1)
         environment = mock.patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        os.environ.pop('FLUTTER_TOOL_ARGS', None)
+        for name in fast.LAUNCHER_SETTINGS:
+            os.environ.pop(name, None)
 
     def stamp(self, content: str):
         write(self.cache / 'flutter_tools.stamp', content, 1)
@@ -91,11 +97,37 @@ class DirectToolCommandTest(unittest.TestCase):
         self.stamp('0' * 40 + ':\n')
         self.assertIsNone(fast.direct_tool_command(self.flutter))
         self.stamp(f'{self.revision}:\n')
-        os.environ['FLUTTER_TOOL_ARGS'] = '--observe'
-        self.assertIsNone(fast.direct_tool_command(self.flutter))
-        del os.environ['FLUTTER_TOOL_ARGS']
+        for name in fast.LAUNCHER_SETTINGS:
+            with self.subTest(name), mock.patch.dict(os.environ, {name: 'x'}):
+                self.assertIsNone(fast.direct_tool_command(self.flutter))
         write(self.tools / 'pubspec.yaml', '', 3)
         self.assertIsNone(fast.direct_tool_command(self.flutter))
+
+    def test_leaves_an_outdated_engine_or_dart_sdk_to_the_launcher(self):
+        for path in (
+            self.internal / 'engine.version',
+            self.cache / 'engine.stamp',
+            self.cache / 'engine-dart-sdk.stamp',
+        ):
+            current = path.read_bytes()
+            for content in ('', 'e2\n', None):
+                with self.subTest(path.name, content=content):
+                    if content is None:
+                        path.unlink()
+                    else:
+                        write(path, content, 1)
+                    self.assertIsNone(fast.direct_tool_command(self.flutter))
+            write(path, current, 1)
+        self.assertIsNotNone(fast.direct_tool_command(self.flutter))
+        write(self.cache / 'engine.realm', 'staging\n', 1)
+        self.assertIsNone(fast.direct_tool_command(self.flutter))
+
+    def test_leaves_a_bootstrap_script_to_the_launcher(self):
+        for name in ('bootstrap.sh', 'bootstrap.bat'):
+            with self.subTest(name):
+                script = write(self.internal / name, '', 1)
+                self.assertIsNone(fast.direct_tool_command(self.flutter))
+                script.unlink()
 
 
 if __name__ == '__main__':

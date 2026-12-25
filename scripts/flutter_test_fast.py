@@ -38,6 +38,10 @@ def find_repo_root(start: Path) -> Path:
     return start
 
 
+# Settings that Flutter's launcher acts on before it starts the tool.
+LAUNCHER_SETTINGS = ('FLUTTER_TOOL_ARGS', 'FLUTTER_PREBUILT_ENGINE_VERSION', 'FLUTTER_REALM')
+
+
 def is_newer(path: Path, other: Path) -> bool:
     return path.stat().st_mtime_ns > other.stat().st_mtime_ns
 
@@ -45,27 +49,37 @@ def is_newer(path: Path, other: Path) -> bool:
 def direct_tool_command(flutter: Path) -> list[str] | None:
     """Return the command Flutter's launcher would end up running.
 
-    Returns None unless the built tool is current by the launcher's own rules.
+    Returns None unless the built tool, the engine version and the Dart SDK are
+    current by the launcher's own rules.
     """
-    if os.environ.get('FLUTTER_TOOL_ARGS'):
+    if any(os.environ.get(name) for name in LAUNCHER_SETTINGS):
         return None
     root = flutter.resolve().parents[1]
     tools = root / 'packages' / 'flutter_tools'
-    snapshot = root / 'bin' / 'cache' / 'flutter_tools.snapshot'
-    dart = root / 'bin' / 'cache' / 'dart-sdk' / 'bin' / ('dart.exe' if os.name == 'nt' else 'dart')
+    cache = root / 'bin' / 'cache'
+    internal = root / 'bin' / 'internal'
+    snapshot = cache / 'flutter_tools.snapshot'
+    dart = cache / 'dart-sdk' / 'bin' / ('dart.exe' if os.name == 'nt' else 'dart')
     packages = tools / '.dart_tool' / 'package_config.json'
     try:
         # The batch launcher writes quotes around the stamp, the shell one doesn't.
-        stamp = (root / 'bin' / 'cache' / 'flutter_tools.stamp').read_text().strip().strip('"')
+        stamp = (cache / 'flutter_tools.stamp').read_text().strip().strip('"')
+        # Without a pinned version, the launcher works one out from Git history.
+        engine = (internal / 'engine.version').read_text().strip()
+        realm = cache / 'engine.realm'
         revision = subprocess.run(
             ['git', '-C', str(root), 'rev-parse', 'HEAD'],
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         if (
             stamp != f'{revision}:'
+            or not engine
+            or (cache / 'engine.stamp').read_text().strip() != engine
+            or (cache / 'engine-dart-sdk.stamp').read_text().strip() != engine
+            or (realm.exists() and realm.read_text().strip())
             or not (snapshot.is_file() and dart.is_file() and packages.is_file())
             or is_newer(tools / 'pubspec.yaml', tools / 'pubspec.lock')
-            or (root / 'bin' / 'internal' / 'bootstrap.sh').exists()
+            or any((internal / name).exists() for name in ('bootstrap.sh', 'bootstrap.bat'))
         ):
             return None
     except (OSError, subprocess.CalledProcessError):
