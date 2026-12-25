@@ -11558,13 +11558,13 @@ class _SessionController {
         timeout: _rewindTimeout,
       );
       if (!_disposed) _applyReceivedSessionUpdates();
-      await _rewoundRest;
+      await _rewoundRestShown();
       _diagnostics.info('acp.session', 'rewound');
       return (error: null, mayHaveRemoved: true);
     } on Object catch (error) {
       if (!_disposed) _applyReceivedSessionUpdates();
       final rewound = _rewoundCursorId == cursorId;
-      await _rewoundRest;
+      await _rewoundRestShown();
       _diagnostics.warning(
         'acp.session',
         'rewind_failed',
@@ -14694,6 +14694,14 @@ class _SessionController {
 
   /// Completes when the last rewind that [_askForRewoundRest] was for shows.
   Future<void>? _rewoundRest;
+
+  /// Waits until no rewind is left to show. Another device can go back further
+  /// while the host answers for one, which then never shows.
+  Future<void> _rewoundRestShown() async {
+    while (_rewoundRest != null) {
+      await _rewoundRest;
+    }
+  }
 
   /// Whether the host has to say what a rewind to [cursorId] left: this copy
   /// does not know the place, or has nothing from before it.

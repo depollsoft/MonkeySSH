@@ -1212,6 +1212,38 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           expect(messages(), ['older', 'older reply', 'edited', 'reply 3']);
         });
 
+        for (final fails in [false, true]) {
+          test('waits for a rewind elsewhere that came after its own'
+              '${fails ? ', also when that fails' : ''}', () async {
+            const paged = AcpSessionCursor(
+              cursorId: 'before:u0',
+              canFork: true,
+              canRewind: true,
+            );
+            if (fails) {
+              agent
+                ..rewindErrorCode = -32603
+                ..rewindsBeforeError = true;
+            }
+            final gates = [Completer<String>(), Completer<String>()];
+            answer([() => gates[0].future, () => gates[1].future]);
+            var done = false;
+            final rewinding = v2
+                .rewindSession(key, 'before:u0', paged: paged)
+                .whenComplete(() => done = true);
+            await _pump();
+            rewoundElsewhere('before:u-1');
+            await _pump();
+            expect(requests, hasLength(2));
+            gates[0].complete(page(earlier()));
+            await _pump();
+            expect(done, isFalse);
+            gates[1].complete(page([says('a-2', 'oldest')]));
+            expect(await rewinding, _rewound);
+            expect(messages(), ['oldest']);
+          });
+        }
+
         test('edits one whose cursor only got a new place since', () async {
           const paged = AcpSessionCursor(
             cursorId: 'before:u0',
