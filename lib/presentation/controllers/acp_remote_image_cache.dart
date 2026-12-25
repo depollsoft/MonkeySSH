@@ -1,0 +1,96 @@
+/// Reads the images of an agent chat from the host over SFTP, and keeps the
+/// most recent ones.
+library;
+
+import 'dart:typed_data';
+
+import 'package:dartssh2/dartssh2.dart';
+
+typedef _CachedImage = ({Uint8List bytes, int modifyTime});
+
+/// Keeps the bytes of recently shown remote images.
+///
+/// A chat loads the same image again when it is opened full screen and each
+/// time it scrolls back into view. Every read first asks the host for the
+/// file's size and modification time, so an image the agent has rewritten is
+/// downloaded again, and one that has not changed costs a single round trip.
+class AcpRemoteImageCache {
+  /// Creates a cache that holds up to [budgetBytes] of image files.
+  AcpRemoteImageCache({this.budgetBytes = 16 * 1024 * 1024});
+
+  /// The most bytes kept in total.
+  final int budgetBytes;
+
+  // Ordered from the least to the most recently used.
+  final _images = <String, _CachedImage>{};
+  var _retainedBytes = 0;
+
+  /// The bytes of the file at [path], or null when it cannot be read or holds
+  /// more than [maxBytes].
+  Future<Uint8List?> read(
+    SftpClient sftp,
+    String path, {
+    required int maxBytes,
+  }) async {
+    try {
+      final stat = await sftp.stat(path);
+      final size = stat.size;
+      if (size != null && size > maxBytes) return null;
+
+      final cached = _remove(path);
+      if (cached != null &&
+          cached.bytes.length == size &&
+          cached.modifyTime == stat.modifyTime) {
+        _add(path, cached);
+        return cached.bytes;
+      }
+
+      final bytes = await _download(sftp, path, maxBytes);
+      final modifyTime = stat.modifyTime;
+      // A length other than the one just reported means that the file changed
+      // while it was read.
+      if (bytes != null && modifyTime != null && bytes.length == size) {
+        _add(path, (bytes: bytes, modifyTime: modifyTime));
+      }
+      return bytes;
+    } on Object {
+      return null;
+    }
+  }
+
+  static Future<Uint8List?> _download(
+    SftpClient sftp,
+    String path,
+    int maxBytes,
+  ) async {
+    final file = await sftp.open(path);
+    final builder = BytesBuilder(copy: false);
+    try {
+      await for (final chunk in file.read()) {
+        builder.add(chunk);
+        // The reported size can be missing or wrong.
+        if (builder.length > maxBytes) return null;
+      }
+    } finally {
+      await file.close();
+    }
+    return builder.takeBytes();
+  }
+
+  void _add(String path, _CachedImage image) {
+    if (image.bytes.length > budgetBytes) return;
+    // Another load of the same image can have finished first.
+    _remove(path);
+    _images[path] = image;
+    _retainedBytes += image.bytes.length;
+    while (_retainedBytes > budgetBytes) {
+      _remove(_images.keys.first);
+    }
+  }
+
+  _CachedImage? _remove(String path) {
+    final image = _images.remove(path);
+    if (image != null) _retainedBytes -= image.bytes.length;
+    return image;
+  }
+}
