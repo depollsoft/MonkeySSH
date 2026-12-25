@@ -3200,6 +3200,20 @@ void registerTerminalScreenSelectionTests() {
           expect(links.single.uri.toString(), 'https://example.com/a');
         }
       });
+
+      test('finds links between borders and blocks', () {
+        for (final border in ['│', '█']) {
+          final (
+            :links,
+            originalToNormalizedOffsets: _,
+          ) = detectTerminalLinkMatches(
+            'left${border}https://example.com/a${border}right',
+            cutStart: true,
+            cutEnd: true,
+          );
+          expect(links.single.uri.toString(), 'https://example.com/a');
+        }
+      });
     });
 
     group('TerminalScanCache', () {

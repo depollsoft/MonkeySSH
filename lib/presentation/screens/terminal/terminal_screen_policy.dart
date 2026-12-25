@@ -3123,16 +3123,19 @@ const _maxTerminalFilePathLength = 1024;
 ///
 /// What touches a cut may be the rest or the beginning of something longer,
 /// and opening that would open something else. Paths and links both end at a
-/// space, quote or angle bracket. [maxLength] limits how far from the cut a
-/// text without those is given up.
+/// space, quote or angle bracket, and [links] also at a border or block
+/// character. [maxLength] limits how far from the cut a text without those is
+/// given up.
 ({int start, int end}) _resolveCompleteTerminalTextRange(
   String text, {
   required bool cutStart,
   required bool cutEnd,
   int? maxLength,
+  bool links = false,
 }) {
   bool isSeparator(int offset) => switch (text.codeUnitAt(offset)) {
     0x22 || 0x27 || 0x3C || 0x3E => true,
+    >= 0x2500 && <= 0x259F => links,
     final codeUnit => _isWhitespaceCodePoint(codeUnit),
   };
 
@@ -3389,6 +3392,7 @@ TerminalLinkMatches detectTerminalLinkMatches(
     normalized.text,
     cutStart: cutStart,
     cutEnd: cutEnd,
+    links: true,
   );
   final links =
       <
