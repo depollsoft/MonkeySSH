@@ -158,7 +158,7 @@ jobs:
             | **Version** | `${{ needs.compute-version.outputs.build-display }}` (PR #${{ github.event.pull_request.number }}) |
             | **Build** | `${{ needs.compute-version.outputs.build-number }}` |
             | **Android Status** | ⏳ Building |
-            | **iOS Status** | ⏳ Building (separate run) |
+            | **iOS Status** | See the iOS Preview Build comment |
 
             ### Install
             | Platform | Link |
@@ -301,7 +301,7 @@ jobs:
             | **Version** | `${{ needs.compute-version.outputs.build-display }}` (PR #${{ github.event.pull_request.number }}) |
             | **Build** | `${{ needs.compute-version.outputs.build-number }}` |
             | **Android Status** | ${{ steps.preview-status.outputs.android-status }} |
-            | **iOS Status** | ⏳ Building (separate run) |
+            | **iOS Status** | See the iOS Preview Build comment |
 
             ### Install
             | Platform | Link |
