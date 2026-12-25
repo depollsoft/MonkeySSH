@@ -119,28 +119,7 @@ void _installPerformanceDiagnostics() {
   // Frame jank monitor: discriminates UI-thread vs raster-thread stalls.
   PerformanceDiagnosticsService.instance.start();
   // Surface terminal image inflate/decode timing from the vendored xterm.
-  terminalGraphicsDecodeObserver =
-      ({
-        required int payloadBytes,
-        required int inflateMicros,
-        required int decodeMicros,
-        required bool compressed,
-        required bool success,
-        String? imageId,
-        String? action,
-        bool? reused,
-      }) => logTerminalGraphicsDecode(
-        TerminalGraphicsDecodeStats(
-          payloadBytes: payloadBytes,
-          inflateMicros: inflateMicros,
-          decodeMicros: decodeMicros,
-          compressed: compressed,
-          success: success,
-          imageId: imageId,
-          action: action,
-          reused: reused ?? false,
-        ),
-      );
+  terminalGraphicsDecodeObserver = logTerminalGraphicsDecode;
 }
 
 /// Installs the last-resort reporters while preserving existing error handlers.

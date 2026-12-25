@@ -39,20 +39,17 @@ class SystemKittyClipboardPlatform implements KittyClipboardPlatform {
   /// Creates the system clipboard adapter.
   const SystemKittyClipboardPlatform();
 
-  bool get _isAndroid =>
-      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  bool get _isAndroid => defaultTargetPlatform == TargetPlatform.android;
 
   bool get _canReadHtml =>
-      !kIsWeb &&
-      (defaultTargetPlatform == TargetPlatform.android ||
-          defaultTargetPlatform == TargetPlatform.windows);
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.windows;
 
   bool get _canWriteImage =>
-      !kIsWeb &&
-      (defaultTargetPlatform == TargetPlatform.iOS ||
-          defaultTargetPlatform == TargetPlatform.macOS ||
-          defaultTargetPlatform == TargetPlatform.android ||
-          defaultTargetPlatform == TargetPlatform.windows);
+      defaultTargetPlatform == TargetPlatform.iOS ||
+      defaultTargetPlatform == TargetPlatform.macOS ||
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.windows;
 
   /// iOS reports whether the clipboard holds an image here, through
   /// `UIPasteboard.hasImages`, and reads it as PNG from whichever item holds
@@ -64,7 +61,7 @@ class SystemKittyClipboardPlatform implements KittyClipboardPlatform {
   @override
   Future<List<String>> availableTypes() async {
     final types = <String>[];
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
       // Reading the image would show the paste permission prompt, but
       // hasImages, like hasStrings, never does. The image is read as PNG.
       if (await _iosClipboardHasImages()) {
@@ -153,7 +150,7 @@ class SystemKittyClipboardPlatform implements KittyClipboardPlatform {
 
   /// The image a listing advertises: on iOS from any item, like hasImages.
   Future<Uint8List?> _readListedImage() async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) {
+    if (defaultTargetPlatform != TargetPlatform.iOS) {
       return _readImage();
     }
     try {
@@ -177,11 +174,11 @@ class SystemKittyClipboardPlatform implements KittyClipboardPlatform {
         return data!.text;
       }
     } on PlatformException {
-      if (defaultTargetPlatform != TargetPlatform.android || kIsWeb) {
+      if (defaultTargetPlatform != TargetPlatform.android) {
         return null;
       }
     }
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
       try {
         return await Pasteboard.text;
       } on PlatformException {

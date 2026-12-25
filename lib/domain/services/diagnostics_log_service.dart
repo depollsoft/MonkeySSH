@@ -262,7 +262,6 @@ class DiagnosticsLogService extends ChangeNotifier
     super.dispose();
   }
 
-  /// Records a debug event.
   @override
   void debug(
     String category,
@@ -270,7 +269,6 @@ class DiagnosticsLogService extends ChangeNotifier
     Map<String, Object?> fields = const <String, Object?>{},
   }) => _add(DiagnosticsLogLevel.debug, category, message, fields);
 
-  /// Records an informational event.
   @override
   void info(
     String category,
@@ -278,7 +276,6 @@ class DiagnosticsLogService extends ChangeNotifier
     Map<String, Object?> fields = const <String, Object?>{},
   }) => _add(DiagnosticsLogLevel.info, category, message, fields);
 
-  /// Records a warning event.
   @override
   void warning(
     String category,
@@ -286,7 +283,6 @@ class DiagnosticsLogService extends ChangeNotifier
     Map<String, Object?> fields = const <String, Object?>{},
   }) => _add(DiagnosticsLogLevel.warning, category, message, fields);
 
-  /// Records an error event.
   @override
   void error(
     String category,

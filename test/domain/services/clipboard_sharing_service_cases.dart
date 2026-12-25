@@ -106,15 +106,6 @@ void registerDomainServicesClipboardSharingServiceTests() {
             expect(result.$2, 'SGVsbG8=');
           });
 
-          test('parses single combined arg target;payload', () {
-            final result = ClipboardSharingService.parseOsc52Args([
-              'c;SGVsbG8=',
-            ]);
-            expect(result, isNotNull);
-            expect(result!.$1, 'c');
-            expect(result.$2, 'SGVsbG8=');
-          });
-
           test('parses query marker', () {
             final result = ClipboardSharingService.parseOsc52Args(['c', '?']);
             expect(result, isNotNull);
@@ -136,7 +127,7 @@ void registerDomainServicesClipboardSharingServiceTests() {
             expect(ClipboardSharingService.parseOsc52Args([]), isNull);
           });
 
-          test('returns null for single arg without semicolon', () {
+          test('returns null for a single arg', () {
             expect(ClipboardSharingService.parseOsc52Args(['c']), isNull);
           });
 

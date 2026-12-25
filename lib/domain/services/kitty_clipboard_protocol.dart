@@ -34,10 +34,6 @@ const kittyClipboardMaxBytes = 16 * 1024 * 1024;
 /// drops a client that queues more than 16 MiB for a program reading slowly.
 const kittyClipboardMaxReadBytes = 8 * 1024 * 1024;
 
-/// The human name the paste event spec asks programs to send with a paste
-/// event's one-time password.
-const kittyClipboardPasteEventName = 'Paste event';
-
 const _maxIdLength = 512;
 const _maxMimeLength = 256;
 const _maxNameLength = 256;

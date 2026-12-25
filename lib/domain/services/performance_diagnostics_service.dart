@@ -69,77 +69,33 @@ class PerformanceDiagnosticsService {
   }
 }
 
-/// Records a single terminal graphics decode's cost for diagnostics.
+/// Logs what decoding one terminal image cost, for
+/// [terminalGraphicsDecodeObserver].
 ///
-/// Inflation (zlib for `o=z` payloads) runs synchronously on the UI thread
-/// before the async image decode, so a large compressed image can block the UI
-/// thread inside a single `terminal.write`. Surfacing inflate vs decode time and
-/// payload size shows whether image processing is the hang.
-@immutable
-class TerminalGraphicsDecodeStats {
-  /// Creates decode timing stats.
-  const TerminalGraphicsDecodeStats({
-    required this.payloadBytes,
-    required this.inflateMicros,
-    required this.decodeMicros,
-    required this.compressed,
-    required this.success,
-    this.imageId,
-    this.action,
-    this.reused = false,
-  });
-
-  /// Size of the (post-inflate) payload handed to the image decoder, in bytes.
-  final int payloadBytes;
-
-  /// Synchronous zlib inflate time in microseconds (0 when not compressed).
-  final int inflateMicros;
-
-  /// Image decode time in microseconds (spans an async gap; wall-clock).
-  final int decodeMicros;
-
-  /// Whether the payload was zlib-compressed (`o=z`).
-  final bool compressed;
-
-  /// Whether decoding produced an image.
-  final bool success;
-
-  /// Kitty protocol image id (`i=`), a transmission identifier — not user
-  /// content. Repeated ids across one switch indicate re-transmission.
-  final String? imageId;
-
-  /// Kitty graphics action (`a=`): `T`/`t` transmit(+display), etc. Lets us
-  /// tell live app transmits from MonkeyMux store-only cache replay.
-  final String? action;
-
-  /// Whether the image was reused from cache (id + identical bytes) instead of
-  /// decoded again. Confirms the window-switch dedup is firing.
-  final bool reused;
-}
-
-/// Logs terminal graphics decode timing for diagnostics builds.
-///
-/// Wired into the vendored xterm via [terminalGraphicsDecodeObserver] so the
-/// decode path stays free of any app dependency.
-void logTerminalGraphicsDecode(TerminalGraphicsDecodeStats stats) {
-  final logger = DiagnosticsLogService.instance;
-  if (!logger.enabled) {
-    return;
-  }
-  logger.debug(
-    'terminal.graphics',
-    'decode',
-    fields: {
-      'payloadKiB': (stats.payloadBytes / 1024).round(),
-      'inflateMs': (stats.inflateMicros / 1000).round(),
-      'decodeMs': (stats.decodeMicros / 1000).round(),
-      'compressed': stats.compressed,
-      'success': stats.success,
-      'reused': stats.reused,
-      if (stats.imageId != null && stats.imageId!.isNotEmpty)
-        'imageId': stats.imageId,
-      if (stats.action != null && stats.action!.isNotEmpty)
-        'action': stats.action,
-    },
-  );
-}
+/// zlib inflation (`o=z`) runs synchronously on the UI thread before the async
+/// decode, whose time is wall-clock, so the two durations show whether images
+/// cause a hang. [imageId] is a protocol id, not user content: a repeated one
+/// means the image was sent again. [reused] images came from the cache.
+void logTerminalGraphicsDecode({
+  required int payloadBytes,
+  required int inflateMicros,
+  required int decodeMicros,
+  required bool compressed,
+  required bool success,
+  String? imageId,
+  String? action,
+  bool? reused,
+}) => DiagnosticsLogService.instance.debug(
+  'terminal.graphics',
+  'decode',
+  fields: {
+    'payloadKiB': (payloadBytes / 1024).round(),
+    'inflateMs': (inflateMicros / 1000).round(),
+    'decodeMs': (decodeMicros / 1000).round(),
+    'compressed': compressed,
+    'success': success,
+    'reused': reused ?? false,
+    if (imageId != null && imageId.isNotEmpty) 'imageId': imageId,
+    if (action != null && action.isNotEmpty) 'action': action,
+  },
+);
