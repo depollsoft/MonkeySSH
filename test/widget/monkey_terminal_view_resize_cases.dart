@@ -129,6 +129,73 @@ void registerMonkeyTerminalViewResizeTests() {
       },
     );
 
+    for (final wasShared in [true, false]) {
+      testWidgets('a swapped-in shared grid keeps its host size '
+          '(${wasShared ? 'shared' : 'local'} terminal before)', (
+        tester,
+      ) async {
+        const size = Size(320, 240);
+        final terminalKey = GlobalKey<MonkeyTerminalViewState>();
+        await tester.pumpWidget(
+          buildTerminal(
+            terminal: Terminal()..resize(160, 48),
+            terminalKey: terminalKey,
+            size: size,
+            resizeTerminalToViewport: !wasShared,
+          ),
+        );
+        final viewport = terminalKey.currentState!.viewportCellSize!;
+
+        final shared = Terminal()..resize(120, 40);
+        final reported = <(int, int)>[];
+        shared.onResize = (width, height, _, _) =>
+            reported.add((width, height));
+        await tester.pumpWidget(
+          buildTerminal(
+            terminal: shared,
+            terminalKey: terminalKey,
+            size: size,
+            resizeTerminalToViewport: false,
+          ),
+        );
+
+        expect((shared.viewWidth, shared.viewHeight), (120, 40));
+        // Its host still learns how much of the grid fits here.
+        expect(reported, [(viewport.columns, viewport.rows)]);
+      });
+    }
+
+    testWidgets('a swapped-in local terminal takes the viewport size', (
+      tester,
+    ) async {
+      const size = Size(320, 240);
+      final terminalKey = GlobalKey<MonkeyTerminalViewState>();
+      await tester.pumpWidget(
+        buildTerminal(
+          terminal: Terminal(),
+          terminalKey: terminalKey,
+          size: size,
+        ),
+      );
+      final viewport = terminalKey.currentState!.viewportCellSize!;
+
+      for (final next in [
+        Terminal()..resize(120, 40),
+        Terminal()..resize(viewport.columns, viewport.rows),
+      ]) {
+        final reported = <(int, int)>[];
+        next.onResize = (width, height, _, _) => reported.add((width, height));
+        await tester.pumpWidget(
+          buildTerminal(terminal: next, terminalKey: terminalKey, size: size),
+        );
+        expect(
+          (next.viewWidth, next.viewHeight),
+          (viewport.columns, viewport.rows),
+        );
+        expect(reported, [(viewport.columns, viewport.rows)]);
+      }
+    });
+
     test('host-requested resize does not echo a resize event', () {
       final resizeEvents =
           <({int width, int height, int pixelWidth, int pixelHeight})>[];
