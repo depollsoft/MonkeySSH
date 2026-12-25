@@ -3515,6 +3515,46 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(asked(connector), ['session/resume']);
         });
 
+        for (final works in [true, false]) {
+          test('keeps its old copy when the bridge has only a short part '
+              'and the agent ${works ? 'works' : 'is idle'}', () async {
+            final connector = bridge();
+            final manager = buildManagerWith(connector);
+            final key = await open(manager);
+            losesOutput(connector);
+            await _pump();
+            await manager.detachSession(key);
+            connector
+              ..replayedBytes = 1024
+              ..bridgeStatusInFlightTurnCount = works ? 1 : 0;
+            final shown = <String>{};
+            final changes = manager.states.listen(
+              (_) => shown.add(textsOf(stateOf(manager)).join('|')),
+            );
+            expect(await attach(manager), isA<AcpSessionLaunchStarted>());
+            await changes.cancel();
+            expect(shown, {'The end, attach 1'});
+            expect(connector.connectionAcknowledgements['bridge'], [0, 0, 40]);
+            expect(stateOf(manager).status, AcpConnectionStatus.ready);
+            expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+
+            connector.servers['bridge']!.pushUpdate(session, said(' and on'));
+            connector.bridgeStatusInFlightTurnCount = 0;
+            await _waitUntil(
+              () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+            );
+            await _pump();
+            expect(textsOf(stateOf(manager)), ['The end, attach 1 and on']);
+            expect(asked(connector), ['session/resume']);
+
+            // The next time it is tried again.
+            await manager.detachSession(key);
+            connector.replayedBytes = 3 * 1024 * 1024;
+            await attach(manager);
+            expect(textsOf(stateOf(manager)), ['The end, attach 4']);
+          });
+        }
+
         test('keeps its old copy when the reopening is cut off', () async {
           final connector = bridge();
           final manager = buildManagerWith(connector);

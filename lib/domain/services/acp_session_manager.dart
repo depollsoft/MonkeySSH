@@ -8793,8 +8793,20 @@ class _SessionController {
       if (_beforeReopen != null) rethrow;
       return;
     }
-    _takeLongTail();
+    if (!_takeLongTail()) _keepCopyOverShortTail();
   }
+
+  /// Goes back to the copy that this chat was to be opened anew in place of,
+  /// when the bridge has only a short part of the conversation. Showing that
+  /// would take messages away, and the rest is long to load.
+  void _keepCopyOverShortTail() {
+    if (_beforeReopen?.needsInitialHistory ?? true) return;
+    _tailFallsShort = true;
+    throw const _OutdatedCopyException();
+  }
+
+  /// Set until the reattach that goes on from the old copy has ended.
+  bool _tailFallsShort = false;
 
   /// What this chat held when a reattach began to open it anew. It shows this
   /// until the new copy is ready, and keeps it if the connection drops first.
@@ -8814,6 +8826,7 @@ class _SessionController {
       _isLongConversation &&
       _savedChat == null &&
       _beforeReopen == null &&
+      !_tailFallsShort &&
       _promptQueue.isEmpty &&
       !_promptActive;
 
@@ -12000,7 +12013,10 @@ class _SessionController {
     required bool canResume,
   }) async {
     await _takeInReplay(cancelled);
-    if (!_takeLongTail()) return false;
+    if (!_takeLongTail()) {
+      _keepCopyOverShortTail();
+      return false;
+    }
     if (_turnRanAtAttach) {
       // It began after the bridge was looked up.
       _setupSkipped = true;
@@ -17925,6 +17941,7 @@ class _SessionController {
       // It can also turn out while the setup waits for the replay.
       if (_leavesSavedChat()) throw const _OutdatedCopyException();
       _savedChat = null;
+      _tailFallsShort = false;
       _setupStatus = null;
       if (cancelled?.call() == true ||
           (background != null &&
@@ -17973,10 +17990,15 @@ class _SessionController {
         );
         return;
       }
-      if (_copyOutdated || error is _OutdatedCopyException) {
+      final tailFellShort = _tailFallsShort && _beforeReopen != null;
+      if (_copyOutdated || tailFellShort || error is _OutdatedCopyException) {
         _diagnostics.info(
           'acp.session',
-          _copyOutdated ? 'saved_chat_outdated' : 'reattach_found_gap',
+          _copyOutdated
+              ? 'saved_chat_outdated'
+              : tailFellShort
+              ? 'reopen_tail_too_short'
+              : 'reattach_found_gap',
         );
         await detach(priorReason ?? AcpDetachReason.connectionLost);
         throw const _OutdatedCopyException();
