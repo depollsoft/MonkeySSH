@@ -653,6 +653,80 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('a finished command shows its output as one text', (
+      tester,
+    ) async {
+      const styled = '\x1B[31mred\x1B[0m plain\rP\n';
+      final raw = output(0, 60) + styled;
+      List<(int, TextStyle?)> characters() => _characters([
+        for (final (i, paragraph) in _paragraphs(tester).indexed) ...[
+          if (i > 0) const TextSpan(text: '\n'),
+          ...paragraph.spans!,
+        ],
+      ]);
+
+      await tester.pumpWidget(pane(stdout: raw, running: false));
+      await tester.pumpAndSettle();
+      expect(_paragraphs(tester), hasLength(1));
+      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsNothing);
+      final whole = characters();
+      final viewport = find.descendant(
+        of: find.byType(AcpLiveTerminalPane),
+        matching: find.byType(SingleChildScrollView),
+      );
+      final context = tester.element(viewport);
+      final position = Scrollable.of(tester.element(find.byType(AcpPathText)))
+          .position;
+      await tester.drag(viewport, const Offset(0, 100));
+      await tester.pumpAndSettle();
+      final pixels = position.pixels;
+      expect(pixels, inExclusiveRange(0, position.maxScrollExtent - 50));
+
+      // Starting again does not change the text, so it stays as it is.
+      await tester.pumpWidget(pane(stdout: raw));
+      expect(_paragraphs(tester), hasLength(1));
+
+      // More output does, without moving what the user reads.
+      await tester.pumpWidget(pane(stdout: raw + styled, running: false));
+      await tester.pump();
+      expect(_paragraphs(tester).length, greaterThan(3));
+      expect(find.byType(SelectionArea), findsOneWidget);
+      expect(tester.element(viewport), same(context));
+      expect(position.pixels, pixels);
+      final more = characters();
+      expect(more.sublist(0, whole.length), whole);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(pane(stdout: raw + styled, running: false));
+      expect(_paragraphs(tester), hasLength(1));
+      expect(characters(), more);
+
+      // One that ends while it is shown keeps its paragraphs.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(pane(stdout: raw));
+      final running = _paragraphs(tester);
+      expect(running.length, greaterThan(3));
+      await tester.pumpWidget(pane(stdout: raw, running: false));
+      expect(_paragraphs(tester), running);
+    });
+
+    testWidgets('a finished command follows the theme', (tester) async {
+      for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
+        await tester.pumpWidget(
+          pane(stdout: 'out\n', stderr: 'err\n', running: false, theme: theme),
+        );
+        await tester.pumpAndSettle();
+        final [out, err] = _paragraphs(tester);
+        expect(out.text, 'out');
+        expect(err.text, 'err');
+        expect(out.spans!.single.style!.color, theme.colorScheme.onSurface);
+        expect(
+          err.spans!.single.style!.color,
+          isNot(out.spans!.single.style!.color),
+        );
+      }
+    });
+
     testWidgets(
       'the selection menu offers what a selectable text does',
       (tester) async {
@@ -682,13 +756,16 @@ void main() {
         await tester.pumpAndSettle();
         final expected = menu()..remove(ContextMenuButtonKind.selectAll);
 
-        await tester.pumpWidget(pane(stdout: 'needle\n'));
-        await tester.pumpAndSettle();
-        await tester.longPressAt(
-          tester.getTopLeft(find.byType(AcpPathText)) + const Offset(30, 8),
-        );
-        await tester.pumpAndSettle();
-        expect(menu()..remove(ContextMenuButtonKind.selectAll), expected);
+        for (final running in [false, true]) {
+          await tester.pumpWidget(const SizedBox());
+          await tester.pumpWidget(pane(stdout: 'needle\n', running: running));
+          await tester.pumpAndSettle();
+          await tester.longPressAt(
+            tester.getTopLeft(find.byType(AcpPathText)) + const Offset(30, 8),
+          );
+          await tester.pumpAndSettle();
+          expect(menu()..remove(ContextMenuButtonKind.selectAll), expected);
+        }
 
         if (defaultTargetPlatform != TargetPlatform.iOS) return;
         tester

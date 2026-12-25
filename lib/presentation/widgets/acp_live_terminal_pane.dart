@@ -162,8 +162,14 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
   Color? _cachedOnSurface;
   Color? _cachedError;
   TextStyle? _cachedOutputStyle;
-  AcpTerminalLines? _stdout;
-  AcpTerminalLines? _stderr;
+  var _stdout = const <AcpTerminalParagraph>[];
+  var _stderr = const <AcpTerminalParagraph>[];
+
+  // Output that no longer changes is quickest to show as one text. Output that
+  // arrives is read into short paragraphs, which stay once the command ends.
+  late bool _inParagraphs = widget.running;
+  ({AcpTerminalLines stdout, AcpTerminalLines stderr})? _lines;
+  final _scrollViewKey = GlobalKey();
 
   // Flutter leaves out a widget that is the same instance as before, so an
   // update only builds and lays out the paragraphs that it changed.
@@ -186,6 +192,7 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
       _paragraphViews = Expando<Widget>();
     }
     if (outputChanged) {
+      _inParagraphs = true;
       _keepSelection();
       if (_followTail) _scrollToTailPostFrame();
     }
@@ -209,8 +216,7 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
     });
   }
 
-  bool get _hasOutput =>
-      _stdout!.paragraphs.isNotEmpty || _stderr!.paragraphs.isNotEmpty;
+  bool get _hasOutput => _stdout.isNotEmpty || _stderr.isNotEmpty;
 
   void _keepSelection() {
     _selection.textWillChange();
@@ -272,23 +278,37 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
         _cachedOnSurface != scheme.onSurface ||
         _cachedError != scheme.error ||
         _cachedOutputStyle != outputStyle;
-    if (themeChanged || _stdout == null || _stderr == null) {
+    final needsLines = _inParagraphs && _lines == null;
+    if (themeChanged || needsLines) {
       final palette = AcpAnsiPalette.of(
         scheme,
         brightness: brightness,
         surface: wellSurface,
       );
-      _stdout = AcpTerminalLines(baseStyle: outputStyle, palette: palette);
-      _stderr = AcpTerminalLines(
-        baseStyle: outputStyle.copyWith(
-          color: legibleDiffColor(
-            scheme.error,
-            background: wellSurface,
-            ink: scheme.onSurface,
-          ),
+      final errorStyle = outputStyle.copyWith(
+        color: legibleDiffColor(
+          scheme.error,
+          background: wellSurface,
+          ink: scheme.onSurface,
         ),
-        palette: palette,
       );
+      if (_inParagraphs) {
+        _lines = (
+          stdout: AcpTerminalLines(baseStyle: outputStyle, palette: palette),
+          stderr: AcpTerminalLines(baseStyle: errorStyle, palette: palette),
+        );
+      } else {
+        _stdout = acpWholeTerminalOutput(
+          widget.stdout,
+          baseStyle: outputStyle,
+          palette: palette,
+        );
+        _stderr = acpWholeTerminalOutput(
+          widget.stderr ?? '',
+          baseStyle: errorStyle,
+          palette: palette,
+        );
+      }
       _paragraphViews = Expando<Widget>();
       _cachedBrightness = brightness;
       _cachedSurface = wellSurface;
@@ -296,25 +316,27 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
       _cachedError = scheme.error;
       _cachedOutputStyle = outputStyle;
     }
-    _stdout!.update(widget.stdout);
-    _stderr!.update(widget.stderr ?? '');
+    if (_lines case (:final stdout, :final stderr)?) {
+      _stdout = (stdout..update(widget.stdout)).paragraphs;
+      _stderr = (stderr..update(widget.stderr ?? '')).paragraphs;
+    }
   }
 
   void _openPath(String path) => widget.onTapPath?.call(path);
 
   List<Widget> _paragraphs(
     String stream,
-    AcpTerminalLines lines,
+    List<AcpTerminalParagraph> paragraphs,
     TextStyle style,
   ) => [
-    for (final paragraph in lines.paragraphs)
+    for (final paragraph in paragraphs)
       _paragraphViews[paragraph] ??= AcpPathText(
         key: ValueKey((stream, paragraph.id)),
         text: paragraph.text,
         spans: paragraph.spans,
         style: style,
         onTapPath: widget.onTapPath == null ? null : _openPath,
-        inSelectionArea: true,
+        inSelectionArea: _inParagraphs,
       ),
   ];
 
@@ -351,10 +373,8 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
 
   Future<void> _copyText() async {
     final parts = <String>[
-      if (_stdout case final stdout? when stdout.paragraphs.isNotEmpty)
-        stdout.text,
-      if (_stderr case final stderr? when stderr.paragraphs.isNotEmpty)
-        stderr.text,
+      for (final paragraph in _stdout) paragraph.text,
+      for (final paragraph in _stderr) paragraph.text,
     ];
     final payload = parts.isNotEmpty
         ? parts.join('\n')
@@ -393,8 +413,8 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
       outputStyle: outputStyle,
     );
 
-    final hasStdout = _stdout!.paragraphs.isNotEmpty;
-    final hasStderr = _stderr!.paragraphs.isNotEmpty;
+    final hasStdout = _stdout.isNotEmpty;
+    final hasStderr = _stderr.isNotEmpty;
     final hasOutput = hasStdout || hasStderr;
     final command = widget.command?.trim();
     final hasCommand =
@@ -420,6 +440,91 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
       background: headerSurface,
     );
     final activeSignal = legibleColor(scheme.primary, background: wellSurface);
+    final output = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ..._paragraphs('stdout', _stdout, outputStyle),
+        if (hasStdout && hasStderr)
+          Padding(
+            key: const ValueKey('stderr label'),
+            padding: const EdgeInsets.only(top: 6, bottom: 2),
+            child: SelectionContainer.disabled(
+              child: Text(
+                'stderr',
+                style: mono.copyWith(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w600,
+                  color: legibleDiffColor(
+                    scheme.error,
+                    background: wellSurface,
+                    ink: scheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ..._paragraphs('stderr', _stderr, outputStyle),
+      ],
+    );
+    final scrollView = NotificationListener<ScrollNotification>(
+      key: _scrollViewKey,
+      onNotification: _onScroll,
+      child: SingleChildScrollView(
+        controller: _scroll,
+        padding: EdgeInsets.fromLTRB(
+          10,
+          8,
+          showHeader || !canCopy ? 10 : 48,
+          8,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (widget.truncated)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: SelectionContainer.disabled(
+                  child: Text(
+                    '… earlier output trimmed',
+                    style: mono.copyWith(
+                      fontSize: 10.5,
+                      color: surfaces.mutedText,
+                    ),
+                  ),
+                ),
+              ),
+            if (_inParagraphs)
+              SelectionContainer(delegate: _selection, child: output)
+            else
+              output,
+            if (widget.running)
+              Padding(
+                padding: EdgeInsets.only(top: hasOutput ? 3 : 0),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CursorBlock(color: activeSignal, size: 11.5),
+                    if (!hasOutput) ...[
+                      const SizedBox(width: 6),
+                      SelectionContainer.disabled(
+                        child: Text(
+                          'Waiting for output…',
+                          style: mono.copyWith(
+                            fontSize: 11,
+                            color: surfaces.mutedText,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
     final body = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -509,96 +614,13 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                   maxHeight: widget.maxHeight,
                 ),
                 // Around the scroll view, so that dragging a selection past
-                // the edge scrolls.
-                child: SelectionArea(
-                  contextMenuBuilder: _buildSelectionMenu,
-                  child: NotificationListener<ScrollNotification>(
-                    onNotification: _onScroll,
-                    child: SingleChildScrollView(
-                      controller: _scroll,
-                      padding: EdgeInsets.fromLTRB(
-                        10,
-                        8,
-                        showHeader || !canCopy ? 10 : 48,
-                        8,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (widget.truncated)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 4),
-                              child: SelectionContainer.disabled(
-                                child: Text(
-                                  '… earlier output trimmed',
-                                  style: mono.copyWith(
-                                    fontSize: 10.5,
-                                    color: surfaces.mutedText,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          SelectionContainer(
-                            delegate: _selection,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                ..._paragraphs('stdout', _stdout!, outputStyle),
-                                if (hasStdout && hasStderr)
-                                  Padding(
-                                    key: const ValueKey('stderr label'),
-                                    padding: const EdgeInsets.only(
-                                      top: 6,
-                                      bottom: 2,
-                                    ),
-                                    child: SelectionContainer.disabled(
-                                      child: Text(
-                                        'stderr',
-                                        style: mono.copyWith(
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w600,
-                                          color: legibleDiffColor(
-                                            scheme.error,
-                                            background: wellSurface,
-                                            ink: scheme.onSurface,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ..._paragraphs('stderr', _stderr!, outputStyle),
-                              ],
-                            ),
-                          ),
-                          if (widget.running)
-                            Padding(
-                              padding: EdgeInsets.only(top: hasOutput ? 3 : 0),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  CursorBlock(color: activeSignal, size: 11.5),
-                                  if (!hasOutput) ...[
-                                    const SizedBox(width: 6),
-                                    SelectionContainer.disabled(
-                                      child: Text(
-                                        'Waiting for output…',
-                                        style: mono.copyWith(
-                                          fontSize: 11,
-                                          color: surfaces.mutedText,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+                // the edge scrolls. One text brings its own selection.
+                child: _inParagraphs
+                    ? SelectionArea(
+                        contextMenuBuilder: _buildSelectionMenu,
+                        child: scrollView,
+                      )
+                    : scrollView,
               ),
               if (!showHeader && canCopy)
                 // Flush with the edge, as in the header, so the glyph sits on

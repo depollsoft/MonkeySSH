@@ -502,6 +502,24 @@ final class AcpTerminalParagraph {
   final List<TextSpan> spans;
 }
 
+/// All of [raw] as at most one paragraph, for output that no longer changes.
+List<AcpTerminalParagraph> acpWholeTerminalOutput(
+  String raw, {
+  required TextStyle baseStyle,
+  required AcpAnsiPalette palette,
+}) {
+  final spans = acpStyledTerminalSpans(
+    raw,
+    baseStyle: baseStyle,
+    palette: palette,
+  );
+  if (spans.isEmpty) return const [];
+  final text = spans.length == 1
+      ? spans.single.text!
+      : spans.map((span) => span.text).join();
+  return text.isEmpty ? const [] : [AcpTerminalParagraph._(0, text, spans)];
+}
+
 final class _TerminalBlock {
   _TerminalBlock(this.id);
 
