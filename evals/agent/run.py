@@ -100,6 +100,7 @@ class Run:
         self.answer = ''
         self.cost = 0.0
         self.finished = False
+        self.untimed = False  # Without times, a piped failure cannot be matched to its test run.
         self.model = ''
         self.usage: dict = {}
         by_id = {}
@@ -122,6 +123,7 @@ class Run:
             message = event.get('message')
             content = message.get('content') if isinstance(message, dict) else None
             for block in content if isinstance(content, list) else ():
+                self.untimed |= not when and block.get('type') in ('tool_use', 'tool_result')
                 if block.get('type') == 'tool_use':
                     call = {'tool': block['name'], 'input': block['input'], 'output': '', 'error': False,
                             'start': when, 'end': when}
@@ -379,6 +381,8 @@ def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Names
         problems, status = ['usage limit reached'], 'error'
     elif timed_out or not run.finished:
         problems, status = ['timed out' if timed_out else f'{args.agent} did not finish'], 'error'
+    elif run.untimed:
+        problems, status = ['the transcript has no times'], 'error'
     else:
         problems = case['check'](run)
         status = 'fail' if problems else 'pass'

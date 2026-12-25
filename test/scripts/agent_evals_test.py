@@ -53,6 +53,7 @@ class AgentEvalsTest(unittest.TestCase):
             transcript.write_text('\n'.join(json.dumps(event) for event in events) + '\ncut off')
             run = evals.Run(Path(tmp), Path(tmp) / 'log.jsonl', transcript)
         self.assertTrue(run.finished)
+        self.assertTrue(run.untimed)
         self.assertEqual(run.shell[0]['command'], 'ls *.x')
         self.assertTrue(run.shell[0]['error'])
         zsh = next(case for case in CASES if case['id'] == 'zsh-store-files')
@@ -113,6 +114,7 @@ class AgentEvalsTest(unittest.TestCase):
         self.assertEqual((run.finished, run.answer), (True, 'done'))
         self.assertEqual((run.shell[0]['command'], run.shell[0]['error']), ('flutter test | tail -1', True))
         self.assertGreater(run.shell[0]['end'], 0)
+        self.assertFalse(run.untimed)
 
     def test_finds_the_rm_calls_that_a_command_runs(self):
         for command, forces, globs in (
