@@ -4501,7 +4501,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final scopeWorkingDirectory = _resolveRecentSessionScopeWorkingDirectory(
       session,
     );
-    final tool = provider.resolvedTool;
+    final tool = provider.tool;
     final providerId = tool == null
         ? null
         : builtinNativeAcpProvidersByTool()[tool];
@@ -4632,7 +4632,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       child: Row(
         children: [
           AgentToolIcon(
-            tool: provider.resolvedTool,
+            tool: provider.tool,
             toolName: provider.toolName,
             size: 14,
             color: provider.hasFailure

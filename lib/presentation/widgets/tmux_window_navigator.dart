@@ -3711,7 +3711,7 @@ class _MuxRecentSessionsSectionState
       );
     }
     ToolSessionInfo? heldSession;
-    final tool = provider.resolvedTool;
+    final tool = provider.tool;
     final providerId = tool == null
         ? null
         : builtinNativeAcpProvidersByTool()[tool];
