@@ -3524,12 +3524,7 @@ class SshService {
     onUserInfoRequest: onUserInfoRequest,
     identities: identities,
     keepAliveInterval: keepAliveInterval,
-    currentKeepAliveInterval: keepAliveInterval == null
-        ? null
-        : () =>
-              UserEngagementMonitor.instance.level.value == UserEngagement.away
-              ? keepAliveInterval * 2
-              : keepAliveInterval,
+    currentKeepAliveInterval: sshKeepAliveIntervalNow(keepAliveInterval),
     pipelineChannelRequests: true,
   );
 
