@@ -69,6 +69,7 @@ WINDOWS_GATING_INPUTS = {
     'lib/domain/services/agent_session_discovery_service.dart',
     'lib/domain/services/agent_usage_windows_command.dart',
     'lib/domain/services/monkeymux_acp_bridge_service.dart',
+    'lib/domain/services/windows_port_watcher_command.dart',
     'test/domain/services/agent_management_service_test.dart',
     'test/domain/services/agent_probe_parallel_test.dart',
     'test/domain/services/agent_usage_windows_command_test.dart',
@@ -78,6 +79,7 @@ WINDOWS_GATING_INPUTS = {
     'test/domain/services/muse_code_cases.dart',
     'test/domain/services/official_agent_installers_cases.dart',
     'test/domain/services/ssh_transport_perf_cases.dart',
+    'test/domain/services/windows_port_watcher_command_test.dart',
     'test/domain/services/windows_remote_powershell_cases.dart',
     'test/helpers/powershell_test_helpers.dart',
     'test/scripts/agent_usage_windows_test.cjs',
@@ -176,7 +178,9 @@ def classify(paths):
         )
         result['windows'] |= windows_test_input
         result['windows_native'] |= path in WINDOWS_TEST_INPUTS
-        result['go'] |= daemon or payload or contract or path == '.github/workflows/ci.yml'
+        result['go'] |= daemon or payload or contract or path in {
+            '.github/workflows/ci.yml', 'scripts/ci_go_test_shard.py',
+        }
         result['functions'] |= (
             path.startswith('functions/')
             or path in FUNCTIONS_PATHS

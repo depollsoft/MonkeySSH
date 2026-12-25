@@ -65,6 +65,7 @@ import '../widgets/connection_agent_onboarding.dart';
 import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/connection_preview_snippet.dart';
 import '../widgets/connection_status_dot.dart';
+import '../widgets/connection_viewer.dart';
 import '../widgets/connection_window_status.dart';
 import '../widgets/connections_waiting_section.dart';
 import '../widgets/continue_session_tile.dart';
@@ -1712,8 +1713,11 @@ class _HostRow extends ConsumerWidget {
         darkThemeId: host.terminalThemeDarkId,
         isDark: isDark,
       )),
-      builder: (context, ref, rowData) =>
-          _buildRow(context, ref, theme, rowData),
+      builder: (context, ref, rowData) => ConnectionPreviewViewer(
+        connectionIds: rowData.connectionIds,
+        visible: reorderHandle == null,
+        child: _buildRow(context, ref, theme, rowData),
+      ),
     );
   }
 
@@ -2191,6 +2195,7 @@ class _HostRow extends ConsumerWidget {
         unawaited(
           ref.read(acpInlineTranscriptStoreProvider).forgetHost(host.id),
         );
+        unawaited(ref.read(acpSessionManagerProvider).forgetHost(host.id));
         unawaited(
           ref.read(socksBrowserStoreServiceProvider).forgetHost(host.id),
         );
@@ -2448,28 +2453,29 @@ class _ConnectionRow extends ConsumerWidget {
                     ),
                     child: _RouteVisibleValue<ConnectionPreviewStackEntry>(
                       provider: previewProvider,
-                      builder: (context, _, previewEntry) {
-                        if (previewEntry.hasPreview) {
-                          return ConnectionPreviewStack(
-                            entries: [previewEntry],
-                            onTap: openConnection,
-                          );
-                        }
-                        // The header already identifies the connection.
-                        if (previewEntry.title == 'Connection #$connectionId') {
-                          return const SizedBox.shrink();
-                        }
-                        return Align(
-                          alignment: AlignmentDirectional.centerStart,
-                          child: Text(
-                            previewEntry.title,
-                            style: FluttyTheme.monoStyle.copyWith(
-                              fontSize: 12,
-                              color: colorScheme.onSurfaceVariant,
-                            ),
+                      builder: (context, _, previewEntry) =>
+                          ConnectionPreviewViewer(
+                            connectionIds: [connectionId],
+                            // The header already identifies the connection.
+                            child: previewEntry.hasPreview
+                                ? ConnectionPreviewStack(
+                                    entries: [previewEntry],
+                                    onTap: openConnection,
+                                  )
+                                : previewEntry.title ==
+                                      'Connection #$connectionId'
+                                ? const SizedBox.shrink()
+                                : Align(
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Text(
+                                      previewEntry.title,
+                                      style: FluttyTheme.monoStyle.copyWith(
+                                        fontSize: 12,
+                                        color: colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
                           ),
-                        );
-                      },
                     ),
                   ),
                 ),
@@ -2546,7 +2552,7 @@ class _ConnectionChooserTile extends ConsumerWidget {
         ? endpoint
         : '$endpoint\nOpened ${createdAt.hour.toString().padLeft(2, '0')}:${createdAt.minute.toString().padLeft(2, '0')}';
 
-    return ListTile(
+    final tile = ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       minTileHeight: 64,
       minVerticalPadding: 10,
@@ -2589,6 +2595,7 @@ class _ConnectionChooserTile extends ConsumerWidget {
       ),
       onTap: onTap,
     );
+    return ConnectionPreviewViewer(connectionIds: [connectionId], child: tile);
   }
 }
 

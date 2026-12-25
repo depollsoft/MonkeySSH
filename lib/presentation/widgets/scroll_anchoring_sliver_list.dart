@@ -62,7 +62,8 @@ class ScrollAnchoringSliverList extends SliverList {
   ) {
     (renderObject as _RenderScrollAnchoringSliverList)
       ..deferOffscreenReverseLayout = deferOffscreenReverseLayout
-      ..deferLayout = deferLayout;
+      ..deferLayout = deferLayout
+      ..noteChildCount(delegate.estimatedChildCount);
   }
 }
 
@@ -162,6 +163,17 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     if (_deferLayout == value) return;
     _deferLayout = value;
     markNeedsLayout();
+  }
+
+  /// How many children the extent of a deferred layout stands for.
+  int? _deferredChildCount;
+
+  /// Has a deferred layout estimated again for [count] children. No child of
+  /// it is there to ask for that.
+  void noteChildCount(int? count) {
+    if (_deferredChildCount != null && count != _deferredChildCount) {
+      markNeedsLayout();
+    }
   }
 
   /// Attached [ScrollAnchoredBox]es under this list. Without any, a layout
@@ -264,12 +276,13 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
       childManager
         ..didStartLayout()
         ..setDidUnderflow(false);
-      final count = childManager.estimatedChildCount ?? 0;
+      final count = _deferredChildCount = childManager.estimatedChildCount ?? 0;
       final extent = count * _defaultOffscreenChildExtent;
       geometry = SliverGeometry(scrollExtent: extent, maxPaintExtent: extent);
       childManager.didFinishLayout();
       return;
     }
+    _deferredChildCount = null;
     _anchor = null;
     _anchorShift = null;
     _resizedAboveEdge = false;
@@ -280,6 +293,9 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     _layingOut = true;
     try {
       super.performLayout();
+      if (constraints.scrollOffset <= precisionErrorTolerance) {
+        _correctAtStart();
+      }
     } finally {
       _layingOut = false;
       _anchor = null;
@@ -290,6 +306,27 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     if (shift == null || geometry?.scrollOffsetCorrection != null) return;
     if (shift.abs() > precisionErrorTolerance) {
       geometry = SliverGeometry(scrollOffsetCorrection: shift);
+    }
+  }
+
+  /// Settles the corrections of a layout with none of the list above the edge.
+  ///
+  /// The list asks for one for each child at its start that it lays out again
+  /// and that takes other room than before. The viewport would lay out
+  /// everything again for each, and give up after some. On screen, one
+  /// correction for all of them keeps the children in place. Off screen it
+  /// would move what the reader does see. It would not end either: the
+  /// constraints stay the same, so the viewport would not lay the list out
+  /// again and would be given the same correction every time.
+  void _correctAtStart() {
+    var moved = 0.0;
+    while (geometry?.scrollOffsetCorrection != null) {
+      moved += geometry!.scrollOffsetCorrection!;
+      super.performLayout();
+    }
+    if (moved.abs() > precisionErrorTolerance &&
+        constraints.remainingPaintExtent > precisionErrorTolerance) {
+      geometry = SliverGeometry(scrollOffsetCorrection: moved);
     }
   }
 

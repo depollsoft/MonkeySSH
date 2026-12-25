@@ -14,10 +14,12 @@
 #   --fix             Apply dart format changes instead of check-only
 #   --analyze         Run daemon-backed dart analyze (--fatal-warnings --fatal-infos)
 #   --test            Run targeted tests (or full suite with --all)
-#   --race            Run Go race detector tests (go test -race ./...) in remote/monkeymux
+#   --race            Run Go race detector tests in remote/monkeymux
 #   --android-debug   Build single-ABI Android private debug APK (--no-pub)
 #   --ios-debug       Build unsigned iOS private debug app (--no-pub)
 #   -h, --help        Show this help message
+#
+# DEV_CHECK_TEST_JOBS sets the parallel Flutter test files (default: half the cores)
 
 set -euo pipefail
 
@@ -25,7 +27,7 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 usage() {
-  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 detect_cpus() {
@@ -138,6 +140,9 @@ if [[ "$explicit_steps" == false ]]; then
 fi
 
 CPUS="$(detect_cpus)"
+# Each test worker is a process of about 250 MB. Half the cores leaves room for
+# other agents' work on the same machine, for a slightly longer run.
+TEST_JOBS="${DEV_CHECK_TEST_JOBS:-$((CPUS > 1 ? CPUS / 2 : 1))}"
 FORMAT_WORKERS="$CPUS"
 if [[ "$FORMAT_WORKERS" -gt 8 ]]; then
   FORMAT_WORKERS=8
@@ -302,8 +307,8 @@ PY
 
 run_tests() {
   if [[ "$mode" == "all" ]]; then
-    echo "Running full Flutter test suite (-j $CPUS --no-pub)..."
-    flutter test --no-pub -j "$CPUS"
+    echo "Running full Flutter test suite (-j $TEST_JOBS --no-pub)..."
+    flutter test --no-pub -j "$TEST_JOBS"
     return
   fi
 
@@ -317,8 +322,8 @@ run_tests() {
     done < <(map_dart_targets_to_tests "${changed_dart[@]}")
 
     if [[ "${#test_targets[@]}" -gt 0 ]]; then
-      echo "Running ${#test_targets[@]} mapped Flutter test file(s) (-j $CPUS --no-pub)..."
-      flutter test --no-pub -j "$CPUS" "${test_targets[@]}"
+      echo "Running ${#test_targets[@]} mapped Flutter test file(s) (-j $TEST_JOBS --no-pub)..."
+      python3 "$REPO_ROOT/scripts/flutter_test_fast.py" --no-pub -j "$TEST_JOBS" "${test_targets[@]}"
       ran_any=true
     else
       echo "No direct Flutter test mapping found for changed Dart files; pass test paths to 'flutter test --no-pub' if needed."
@@ -337,7 +342,7 @@ run_tests() {
       fi
       go vet ./...
       if [[ "$do_race" == false ]]; then
-        go test ./...
+        python3 "$REPO_ROOT/scripts/go_test_parallel.py"
       fi
     )
     ran_any=true
@@ -408,10 +413,7 @@ run_tests() {
 
 run_go_race() {
   echo "Running Go race detector tests in remote/monkeymux..."
-  (
-    cd "$REPO_ROOT/remote/monkeymux"
-    go test -race ./...
-  )
+  python3 "$REPO_ROOT/scripts/go_test_parallel.py" --race
 }
 
 run_android_debug() {

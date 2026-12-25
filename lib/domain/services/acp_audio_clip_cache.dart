@@ -387,10 +387,9 @@ Future<void> _alreadyPrivate(Directory directory) async {}
 /// Makes [directory] accessible to its owner only (mode 0700), and throws
 /// unless it ends up with no group or other permissions.
 ///
-/// dart:io has no chmod, so this runs the system's. Clip files inside are
+/// dart:io has no chmod, so this runs the system's. Files inside are
 /// unreachable by other users once the directory is closed to them,
 /// whatever mode the files themselves get.
-@visibleForTesting
 Future<void> acpRestrictDirectoryToOwner(Directory directory) async {
   final result = await Process.run('chmod', ['--', '700', directory.path]);
   final mode = directory.statSync().mode;

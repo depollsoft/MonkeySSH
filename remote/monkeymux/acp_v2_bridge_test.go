@@ -1279,7 +1279,7 @@ func TestAcpV2TranscriptTailReconcilesUserMessageEchoAckAndUpserts(t *testing.T)
 		bridge.appendTranscriptLocked("agent_message", "s1", 2, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"ag-1","content":[{"type":"text","text":"reply"}]}}}`))
 		// Later provider upsert for srv-1 must replace in place without duplicating.
 		bridge.appendTranscriptLocked("user_message", "s1", 3, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-1","content":[{"type":"text","text":"hello v2 edited"}]}}}`))
-		replayed := bridge.appendTranscriptTailLocked(nil)
+		replayed := bridge.appendTranscriptTailLocked(nil, acpWholeTail)
 		bridge.mu.Unlock()
 
 		msgs := extractUserMessages(replayed)
@@ -1306,7 +1306,7 @@ func TestAcpV2TranscriptTailReconcilesUserMessageEchoAckAndUpserts(t *testing.T)
 		// Even if agent output arrives before echo, ID reconciliation must still merge the echo.
 		bridge.appendTranscriptLocked("agent_message", "s1", 1, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"ag-1","content":[{"type":"text","text":"thinking"}]}}}`))
 		bridge.appendTranscriptLocked("user_message", "s1", 2, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-ack-1","content":[{"type":"text","text":"ack first (normalized)"}]}}}`))
-		replayed := bridge.appendTranscriptTailLocked(nil)
+		replayed := bridge.appendTranscriptTailLocked(nil, acpWholeTail)
 		bridge.mu.Unlock()
 
 		msgs := extractUserMessages(replayed)
@@ -1325,7 +1325,7 @@ func TestAcpV2TranscriptTailReconcilesUserMessageEchoAckAndUpserts(t *testing.T)
 		bridge.appendTranscriptLocked("agent_message", "s1", 1, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"ag-1","content":[{"type":"text","text":"done"}]}}}`))
 		bridge.appendTranscriptLocked("user_message", "s1", 2, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-late","content":[{"type":"text","text":"normalized"}]}}}`))
 		bridge.finishTranscriptRequestLocked("p1", acpEnvelope{Result: json.RawMessage(`{"messageId":"srv-late"}`)})
-		replayed := bridge.appendTranscriptTailLocked(nil)
+		replayed := bridge.appendTranscriptTailLocked(nil, acpWholeTail)
 		bridge.mu.Unlock()
 
 		msgs := extractUserMessages(replayed)
@@ -1344,10 +1344,10 @@ func TestAcpV2TranscriptTailReconcilesUserMessageEchoAckAndUpserts(t *testing.T)
 		bridge.appendTranscriptLocked("user_message", "s1", 1, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-null","content":[{"type":"text","text":"initial"}]}}}`))
 		// Explicit content: null clears the message in place while keeping messageId tracked.
 		bridge.appendTranscriptLocked("user_message", "s1", 2, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-null","content":null}}}`))
-		clearedReplay := bridge.appendTranscriptTailLocked(nil)
+		clearedReplay := bridge.appendTranscriptTailLocked(nil, acpWholeTail)
 		// Subsequent concrete update replaces the null clear in place.
 		bridge.appendTranscriptLocked("user_message", "s1", 3, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message","messageId":"srv-null","content":[{"type":"text","text":"restored"}]}}}`))
-		finalReplay := bridge.appendTranscriptTailLocked(nil)
+		finalReplay := bridge.appendTranscriptTailLocked(nil, acpWholeTail)
 		bridge.mu.Unlock()
 
 		clearedMsgs := extractUserMessages(clearedReplay)

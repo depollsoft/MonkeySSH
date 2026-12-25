@@ -19,10 +19,10 @@ import (
 // in the transcript a later client is sent, and a turn it started raises the
 // same notifications as any other.
 const (
-	// acpHostPromptMethod tells attached clients that the bridge sent a
-	// prompt to a session, so they can show it and treat the turn as
-	// running. It is outside the replay sequence: a client that attaches
-	// later learns the same from the bridge status and the transcript.
+	// acpHostPromptMethod tells clients that the bridge sent a prompt to a
+	// session, so they can show it and treat the turn as running. It takes a
+	// place in the replay sequence: a client that comes back is sent only
+	// what it missed, and an agent need not echo the prompt.
 	acpHostPromptMethod = "monkeyssh/host/prompt"
 
 	acpHostMessageMaxBytes      = 256 * 1024
@@ -579,16 +579,10 @@ func (b *acpBridge) hostPromptWithDispatchContext(
 	defer releaseSlot()
 
 	prompt := []map[string]string{{"type": "text", "text": text}}
-	notice, noticeErr := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  acpHostPromptMethod,
-		"params":  map[string]any{"sessionId": sessionID, "prompt": prompt},
-	})
 	turn := &acpHostTurn{idle: make(chan acpStateUpdate, 1)}
 	var rawID json.RawMessage
 	var key string
 	var waiter chan acpEnvelope
-	var clients []*acpBridgeClient
 	for {
 		if err := b.waitHostIdleWithGate(dispatchCtx, sessionID, beforeSend); err != nil {
 			return acpHostTurnResult{}, err
@@ -621,10 +615,6 @@ func (b *acpBridge) hostPromptWithDispatchContext(
 			b.hostTurns = map[string]*acpHostTurn{}
 		}
 		b.hostTurns[sessionID] = turn
-		clients = make([]*acpBridgeClient, 0, len(b.clients))
-		for _, client := range b.clients {
-			clients = append(clients, client)
-		}
 		b.mu.Unlock()
 		break
 	}
@@ -651,15 +641,20 @@ func (b *acpBridge) hostPromptWithDispatchContext(
 		b.hostForget(key)
 		return acpHostTurnResult{}, err
 	}
-	// Tell attached clients before writing to the provider, so a fast
-	// response chunk cannot reach them ahead of the prompt that caused it.
+	// Tell clients before writing to the provider, so a fast response chunk
+	// cannot reach them ahead of the prompt that caused it.
+	notice, noticeErr := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  acpHostPromptMethod,
+		"params":  map[string]any{"sessionId": sessionID, "requestId": rawID, "prompt": prompt},
+	})
 	if noticeErr == nil {
-		for _, client := range clients {
-			b.enqueueDirectOutput(client, notice)
-		}
+		b.publishNotice(notice, acpEventRoute{})
 	}
 	if err := b.forwardInput(data, parseAcpEnvelope(data)); err != nil {
 		b.hostForget(key)
+		// A later client would be sent the notice too.
+		b.publishNotice(acpPromptWithdrawnNotice(sessionID, rawID), acpEventRoute{})
 		return acpHostTurnResult{}, err
 	}
 	if afterSend != nil {
@@ -1093,7 +1088,9 @@ func (b *acpBridge) hostChildFramesLocked(child string) []json.RawMessage {
 			!b.sessionInTreeLocked(entry.sessionID, child) {
 			continue
 		}
-		frames = append(frames, entry.encoded())
+		if data := b.entryDataLocked(entry); data != nil {
+			frames = append(frames, data)
+		}
 	}
 	return frames
 }
