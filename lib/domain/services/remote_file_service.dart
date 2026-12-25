@@ -689,24 +689,19 @@ class RemoteFileService {
     required String directory,
     SftpFileMode? mode,
   }) async {
-    if (await _canRestrictTogether(sftp, parent, directory, mode)) {
-      if (mode != null) {
-        await Future.wait([
-          sftp.setStat(parent, SftpFileAttrs(mode: mode)),
-          sftp.setStat(directory, SftpFileAttrs(mode: mode)),
-        ]);
-      }
-      return;
-    }
+    if (await _restrictTogether(sftp, parent, directory, mode)) return;
     await ensureDirectoryExists(sftp, parent, mode: mode);
     await ensureDirectoryExists(sftp, directory, mode: mode);
   }
 
-  /// Whether [parent] and [directory] are folders whose checks need no order.
+  /// Restricts [parent] and [directory] together if both are folders, or
+  /// returns false when they must be handled in order.
   ///
-  /// While others can write to [parent] they can swap [directory] between its
-  /// check and its restriction, so [parent] must then be restricted first.
-  Future<bool> _canRestrictTogether(
+  /// Whoever else can write to [parent], its owner included, could swap
+  /// [directory] between its check and its restriction. [parent] must
+  /// therefore be private already: then only its owner (or root) can enter
+  /// it, so the check of [directory] succeeds only for a [parent] of our own.
+  Future<bool> _restrictTogether(
     SftpClient sftp,
     String parent,
     String directory,
@@ -718,12 +713,16 @@ class RemoteFileService {
         sftp.stat(directory),
       ]);
       if (!parentStat.isDirectory || !directoryStat.isDirectory) return false;
-      final parentMode = parentStat.mode;
-      return mode == null ||
-          (parentMode != null &&
-              !parentMode.groupWrite &&
-              !parentMode.otherWrite);
+      if (mode == null) return true;
+      const groupAndOther = 0x3F;
+      if (parentStat.mode!.value & groupAndOther != 0) return false;
+      await Future.wait([
+        sftp.setStat(parent, SftpFileAttrs(mode: mode)),
+        sftp.setStat(directory, SftpFileAttrs(mode: mode)),
+      ]);
+      return true;
     } on SftpStatusError {
+      // A folder is missing, was removed in between, or refuses the change.
       return false;
     }
   }

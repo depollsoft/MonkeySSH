@@ -19,6 +19,9 @@ class _Sftp extends Fake implements SftpClient {
   final Map<String, int> modes;
   final deniedSetStats = <String>{};
 
+  /// A folder that another program removes just before it is restricted.
+  String? removedBeforeSetStat;
+
   /// The requests of each round trip.
   final trips = <List<String>>[];
   Future<void>? _trip;
@@ -50,6 +53,11 @@ class _Sftp extends Fake implements SftpClient {
   @override
   Future<void> setStat(String path, SftpFileAttrs attrs) async {
     await _send('setStat $path');
+    if (path == removedBeforeSetStat) {
+      removedBeforeSetStat = null;
+      modes.remove(path);
+    }
+    if (!modes.containsKey(path)) _fail(SftpStatusCode.noSuchFile);
     if (deniedSetStats.contains(path)) _fail(SftpStatusCode.permissionDenied);
     modes[path] = modes[path]! & 0xF000 | attrs.mode!.value;
   }
@@ -137,6 +145,16 @@ void registerRemoteFileServiceUploadDirectoriesTests() {
       });
     }
 
+    test('recreates a folder removed before it is restricted', () async {
+      final sftp = _Sftp({
+        _parent: _directory | _private,
+        _uploads: _directory | _private,
+      })..removedBeforeSetStat = _uploads;
+      await ensure(sftp);
+      expect(sftp.requests, contains('mkdir $_uploads'));
+      expectPrivate(sftp);
+    });
+
     test('fails once when restricting both folders is denied', () async {
       final sftp = _Sftp({
         _parent: _directory | _private,
@@ -167,8 +185,8 @@ void registerRemoteFileServiceUploadDirectoriesTests() {
       expectPrivate(sftp);
     });
 
-    for (final loosened in [0x1F8 /* 0770 */, 0x1C7 /* 0707 */]) {
-      test('restricts a parent others can write to before checking the '
+    for (final loosened in [0x1ED /* 0755 */, 0x1F8 /* 0770 */]) {
+      test('restricts a parent others can enter before checking the '
           'upload folder (${loosened.toRadixString(8)})', () async {
         final sftp = _Sftp({
           _parent: _directory | loosened,
