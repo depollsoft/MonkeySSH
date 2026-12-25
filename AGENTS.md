@@ -8,7 +8,7 @@
 
 ## Shell commands
 
-- zsh aborts a command when one of its globs matches nothing, even with `2>/dev/null`. Quote globs meant for a program (`--include='*.dart'`), and use `find` instead of `ls dir/*` for paths that may not exist.
+- The shell is zsh, which aborts a command when a glob matches nothing. Quote globs meant for a program (`--include='*.dart'`), and find files that may not exist with `git ls-files '*name*'`.
 - Never pipe a test or analyzer run into `tail`, `grep` or `head`: that hides the exit status and cuts off the failure. Redirect to a file and read that.
 - Delete by exact path: `rm` the files, then `rmdir` the directory. No `rm -r`, `rm -f` or globs.
 - `gh pr view --json` has no merge queue field. Ask GraphQL for `isInMergeQueue`.
