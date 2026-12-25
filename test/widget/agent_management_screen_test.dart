@@ -259,7 +259,7 @@ void main() {
       );
       await pumpScreen(tester);
       await tapOn(tester, find.byKey(claude));
-      expect(find.text('v1.1.0 has no release notes yet'), findsOneWidget);
+      expect(find.text('v1.1.0 has no release notes'), findsOneWidget);
       await tapOn(tester, find.byKey(claude));
 
       changelogs.changelog = AgentChangelog(
@@ -268,7 +268,7 @@ void main() {
       );
       await tapOn(tester, find.byKey(claude));
       expect(changelogs.requests, hasLength(2));
-      expect(find.text('v1.1.0 has no release notes yet'), findsNothing);
+      expect(find.text('v1.1.0 has no release notes'), findsNothing);
       expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
       await tapOn(tester, find.byKey(claude));
 
@@ -327,14 +327,14 @@ void main() {
       expect(find.text('Change 1 of 1.0.0'), findsOneWidget);
     });
 
-    testWidgets('says when an update has no notes yet', (tester) async {
+    testWidgets('says when an update has no notes', (tester) async {
       changelogs.changelog = AgentChangelog(
         unpublishedVersion: '1.1.0',
         releases: [release('1.0.0')],
       );
       await pumpScreen(tester);
       await tapOn(tester, find.byKey(claude));
-      expect(find.text('v1.1.0 has no release notes yet'), findsOneWidget);
+      expect(find.text('v1.1.0 has no release notes'), findsOneWidget);
     });
 
     testWidgets('says when it does not reach the installed version', (

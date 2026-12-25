@@ -138,6 +138,14 @@ void registerDomainServicesAgentChangelogServiceTests() {
       );
       expect(_versions(changelog), ['1.5.5']);
       expect(changelog.unpublishedVersion, isNull);
+
+      // A new build of the installed release has no notes of its own.
+      final rebuild = await service.load(
+        _runtime(_file, installed: '1.5.5-R9.1', latest: '1.5.5-R11.2'),
+      );
+      expect(_versions(rebuild), ['1.5.5', '1.5.0']);
+      expect(rebuild.since, isNull);
+      expect(rebuild.unpublishedVersion, '1.5.5-R11.2');
     });
 
     test(

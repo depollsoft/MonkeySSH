@@ -141,6 +141,7 @@ class AgentChangelog {
   /// source ends, or the app stopped reading, before that version.
   final bool reachesInstalled;
 
-  /// The available update, when its notes are not published yet.
+  /// The available update, when it has no notes. They can come out after the
+  /// release, and a rebuild of the installed release never gets its own.
   final String? unpublishedVersion;
 }

@@ -220,7 +220,7 @@ class _AgentChangelogSectionState extends State<AgentChangelogSection> {
       if (since != null && (releases.length > 1 || !changelog.reachesInstalled))
         '$count releases',
       if (changelog.unpublishedVersion case final version?)
-        'v$version has no release notes yet',
+        'v$version has no release notes',
     ].join(' · ');
     final hidden = releases.length - _visibleReleases;
     return Column(
