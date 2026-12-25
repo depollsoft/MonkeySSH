@@ -3468,8 +3468,38 @@ class AcpTimelineBuilder {
         entry.messageId == messageId,
   );
 
-  /// Whether the agent may still echo a prompt that is here.
-  bool get awaitsPromptEcho => _promptEchoes.isNotEmpty;
+  /// Whether [update] can be the agent echoing a prompt that is here, or a part
+  /// of it: one sent from here, or one that a replay brought before its echo.
+  bool awaitsEcho(AcpSessionUpdate update) {
+    if (_promptEchoes.isNotEmpty) return true;
+    final last = _entries.lastIndexWhere((entry) => !_childOutput(entry));
+    if (last < 0) return false;
+    // What has come of the echo so far is a row of its own after the prompt.
+    final echo = switch (_entries[last]) {
+      final AcpMessageEntry entry
+          when entry.role == AcpMessageRole.user &&
+              entry.startedAt != null &&
+              entry.order > _reconciledThroughOrder &&
+              !entry.isLocalPrompt =>
+        entry,
+      _ => null,
+    };
+    final parts = _promptParts([
+      ...switch (update) {
+        AcpContentChunkUpdate(:final content) => [...?echo?.content, content],
+        AcpMessageUpdate(:final content) => content,
+        _ => const [],
+      },
+    ]).toList();
+    return _replayedInputsBefore(echo == null ? last + 1 : last).any((index) {
+      final input = _entries[index] as AcpMessageEntry;
+      _PromptEcho? match = _PromptEcho(_promptParts(input.content).toList());
+      for (final part in parts) {
+        match = match?.advance(part, null);
+      }
+      return match != null;
+    });
+  }
 
   /// Whether tool call [id] is here and has ended.
   bool hasFinishedToolCall(String id) {

@@ -272,6 +272,15 @@ class _Connector implements AcpBridgeConnector {
   /// Turns the bridges report running, as for a reattach mid-turn.
   int inFlightTurns = 0;
 
+  /// How large the bridges say the conversations are that they replayed.
+  int replayedBytes = 0;
+
+  /// Whether the bridges say that the agent has the session open.
+  bool agentHasOpen = false;
+
+  /// What the bridges send with the attach.
+  void Function(_Agent agent)? replay;
+
   /// Reads history loads apart from the connection when set.
   AcpHistoryLoadStarter? beginHistoryLoad;
 
@@ -346,11 +355,21 @@ class _Connector implements AcpBridgeConnector {
     final states = StreamController<MonkeyMuxAcpTransportState>.broadcast();
     final errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast();
     final client = AcpClient(AcpJsonRpcConnection(transport: agent));
+    final send = replay;
+    final replayed = send == null
+        ? Future<void>.value()
+        : Future<void>(() {
+            send(agent);
+            return _pump();
+          });
     return AcpBridgeSession(
       client: client,
       readStatus: () => bridgeStatus(hostId, bridgeId),
       transportStates: states.stream,
       transportErrors: errors.stream,
+      replayedBytes: (_) => replayedBytes,
+      agentHasOpen: (_) => agentHasOpen,
+      waitForReplay: () => replayed,
       beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
         await client.close();
@@ -1280,6 +1299,86 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         'Review this change',
       );
       expect(messages.first.startedAt, isNotNull);
+    });
+
+    group('a long chat joined before its prompt is echoed', () {
+      Map<String, Object?> says(String text, String id, {String by = 'user'}) =>
+          {
+            'sessionUpdate': '${by}_message_chunk',
+            'messageId': id,
+            'content': {'type': 'text', 'text': text},
+          };
+
+      Future<(_Agent, List<String>)> join(
+        List<Map<String, Object?>> live,
+      ) async {
+        connector
+          ..bridges.add('busy-bridge')
+          ..inFlightTurns = 1
+          ..replayedBytes = 3 * 1024 * 1024
+          ..agentHasOpen = true
+          ..replay = (agent) => agent
+            ..push(
+              'running',
+              says('Before', 'old', by: 'agent'),
+              replayed: true,
+            )
+            ..push(
+              'running',
+              says('Review this', 'monkeymux-input-busy-bridge-1'),
+              replayed: true,
+            );
+        final launched = await manager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.codex,
+          bridgeId: 'busy-bridge',
+          acpSessionId: 'running',
+          cwd: '/repo',
+        );
+        final key = (launched as AcpSessionLaunchStarted).key;
+        final agent = connector.agents[key.bridgeId]!;
+        for (final update in live) {
+          agent.push(key.acpSessionId, update);
+        }
+        await _pump();
+        connector.inFlightTurns = 0;
+        await _pump();
+        await _pump();
+        return (
+          agent,
+          [
+            for (final entry
+                in manager.state
+                    .byKeyValue(key.value)!
+                    .timeline
+                    .entries
+                    .whereType<AcpMessageEntry>())
+              entry.content.cast<AcpTextContent>().map((c) => c.text).join(),
+          ],
+        );
+      }
+
+      for (final (how, echo) in [
+        ('whole', [says('Review this', 'codex-1')]),
+        ('in parts', [says('Review ', 'codex-1'), says('this', 'codex-1')]),
+      ]) {
+        test('is not loaded after an echo $how', () async {
+          final (agent, texts) = await join([
+            ...echo,
+            says('Looking', 'reply', by: 'agent'),
+          ]);
+          expect(agent.loads, 0);
+          expect(texts, ['Before', 'Review this', 'Looking']);
+        });
+      }
+
+      test('is loaded after a load it does not listen for', () async {
+        final (agent, _) = await join([
+          says('The first prompt', 'old-prompt'),
+          says('Before', 'old', by: 'agent'),
+        ]);
+        expect(agent.loads, 1);
+      });
     });
 
     test('leaves a bridge-replayed message untimed', () async {

@@ -14202,7 +14202,7 @@ class _SessionController {
     AcpMessageUpdate(
       kind: 'user_message',
       :final meta,
-    ) => !acpMetaIsSubagentTurn(meta) && !_timelineBuilder.awaitsPromptEcho,
+    ) => !acpMetaIsSubagentTurn(meta) && !_timelineBuilder.awaitsEcho(update),
     AcpToolCallUpdate(isInitial: true, :final toolCallId) =>
       _timelineBuilder.hasFinishedToolCall(toolCallId),
     _ => false,
