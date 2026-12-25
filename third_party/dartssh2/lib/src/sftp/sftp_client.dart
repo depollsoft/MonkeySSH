@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -29,6 +30,9 @@ const _kReadMaxPendingRequests = 128;
 // server's real read capacity, so they do not shrink later requests.
 // Mirrors `MIN_READ_SIZE` in OpenSSH's `sftp-client.c`.
 const _kMinReadSize = 512;
+// Directory pages [SftpClient.listdirWithPageTimeout] requests at once. Up to
+// three of them go past the end of the directory and get a short status reply.
+const _kReaddirWindowSize = 4;
 const _kDownloadChunkSize = 64 * 1024;
 const _kDownloadMaxPendingRequests = 128;
 // Matches SFTP_MAX_MSG_LENGTH in OpenSSH. The four-byte length prefix is not
@@ -192,15 +196,84 @@ class SftpClient {
     required Duration pageTimeout,
   }) async {
     final dir = await _opendir(path, timeout: pageTimeout);
-    final result = <SftpName>[];
     try {
-      while (true) {
-        final names = await _readdir(dir, timeout: pageTimeout);
-        if (names == null) break;
-        result.addAll(names);
+      return await _readPages(
+        dir,
+        pageTimeout: pageTimeout,
+        windowSize: _kReaddirWindowSize,
+      );
+    } on SftpStatusError {
+      // Some servers may refuse a READDIR while another one on the same handle
+      // is unanswered. Pages can be missing by now, so start again with a new
+      // handle and one request at a time.
+      final retryDir = await _opendir(path, timeout: pageTimeout);
+      return await _readPages(
+        retryDir,
+        pageTimeout: pageTimeout,
+        windowSize: 1,
+      );
+    }
+  }
+
+  /// Reads every page of the open directory [dir], then closes it.
+  ///
+  /// Sends [windowSize] requests at once and joins the pages in request order.
+  /// The next window waits for the whole of this one: a request added after
+  /// each page would often leave just before the end of the directory is known,
+  /// and waiting for its answer costs the round trip that the window saves.
+  ///
+  /// [pageTimeout] limits the wait for the oldest request only, because the
+  /// later ones also wait for the pages ahead of them.
+  Future<List<SftpName>> _readPages(
+    Uint8List dir, {
+    required Duration pageTimeout,
+    required int windowSize,
+  }) async {
+    final result = <SftpName>[];
+    final pending = Queue<(int, Future<SftpResponsePacket>)>();
+    var reachedEnd = false;
+    try {
+      while (!reachedEnd) {
+        for (var i = 0; i < windowSize; i++) {
+          final request = SftpReadDirPacket(_requestId.next, dir);
+          // Only the oldest reply is awaited, so a later one that fails first
+          // must not count as an unhandled error.
+          pending.add((request.requestId, _sendRequest(request)..ignore()));
+        }
+        while (pending.isNotEmpty) {
+          final SftpResponsePacket reply;
+          try {
+            reply = await pending.first.$2.timeout(
+              pageTimeout,
+              onTimeout: () => throw TimeoutException(
+                'SFTP operation timed out',
+                pageTimeout,
+              ),
+            );
+          } catch (_) {
+            // The server already reported the end: the listing is complete.
+            if (reachedEnd) break;
+            rethrow;
+          }
+          pending.removeFirst();
+          if (reply is SftpNamePacket) {
+            result.addAll(reply.names);
+          } else if (reachedEnd) {
+            // Requests sent before the end was known may get any status.
+            continue;
+          } else if (reply is SftpStatusPacket) {
+            SftpStatusError.check(reply);
+            reachedEnd = true;
+          } else {
+            throw SftpError('Unexpected reply');
+          }
+        }
       }
       return result;
     } finally {
+      for (final (requestId, _) in pending) {
+        _replyWaiters.cancel(requestId);
+      }
       _close(dir, timeout: pageTimeout).ignore();
     }
   }
@@ -359,11 +432,8 @@ class SftpClient {
 
   /// Reads the next bunch of entries from the directory. Returns `null` when
   /// there are no more entries.
-  Future<List<SftpName>?> _readdir(
-    Uint8List handle, {
-    Duration? timeout,
-  }) async {
-    final reply = await _sendReadDir(handle, timeout: timeout);
+  Future<List<SftpName>?> _readdir(Uint8List handle) async {
+    final reply = await _sendReadDir(handle);
     if (reply is SftpNamePacket) return reply.names;
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
     SftpStatusError.check(reply);
@@ -506,12 +576,9 @@ class SftpClient {
     return await _sendRequest(request, timeout: timeout);
   }
 
-  Future<SftpResponsePacket> _sendReadDir(
-    Uint8List handle, {
-    Duration? timeout,
-  }) async {
+  Future<SftpResponsePacket> _sendReadDir(Uint8List handle) async {
     final request = SftpReadDirPacket(_requestId.next, handle);
-    return await _sendRequest(request, timeout: timeout);
+    return await _sendRequest(request);
   }
 
   Future<SftpResponsePacket> _sendRemove(String filename) async {

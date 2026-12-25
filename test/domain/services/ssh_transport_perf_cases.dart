@@ -878,6 +878,220 @@ void registerDomainServicesSshTransportPerfTests() {
         ]);
       });
 
+      group('SftpClient.listdirWithPageTimeout read-ahead', () {
+        const pageTimeout = Duration(seconds: 30);
+
+        test(
+          'joins pages in request order when replies are reordered',
+          () async {
+            final server = _ScriptedReaddirServer();
+            addTearDown(server.dispose);
+            final listing = server.list(pageTimeout);
+            await pumpEventQueue();
+            expect(server.pending, hasLength(4));
+
+            // Answer the first window backwards.
+            final window = server.pending.toList();
+            for (var page = 3; page >= 0; page--) {
+              server.replyNames(window[page], ['p$page-a', 'p$page-b']);
+            }
+            await pumpEventQueue();
+            expect(server.pending, hasLength(4));
+            server.pending.toList().forEach(server.replyEof);
+
+            expect(await listing, [
+              for (var page = 0; page < 4; page++) ...['p$page-a', 'p$page-b'],
+            ]);
+            expect(server.maxPending, 4);
+            expect(server.readdirCount, 8);
+          },
+        );
+
+        test('stops asking at the end and sends CLOSE last', () async {
+          final server = _ScriptedReaddirServer();
+          addTearDown(server.dispose);
+          final listing = server.list(pageTimeout);
+          await pumpEventQueue();
+          final window = server.pending.toList();
+          server
+            ..replyNames(window[0], ['a'])
+            ..replyNames(window[1], ['b'])
+            ..replyEof(window[2]);
+          await pumpEventQueue();
+          expect(server.closedHandles, isEmpty);
+          server.pending.toList().forEach(server.replyEof);
+
+          expect(await listing, ['a', 'b']);
+          await pumpEventQueue();
+          expect(server.log, [
+            'open 1',
+            for (var i = 0; i < 4; i++) 'read 1',
+            'close 1',
+          ]);
+        });
+
+        test('lists an empty folder', () async {
+          final server = _ScriptedReaddirServer();
+          addTearDown(server.dispose);
+          final listing = server.list(pageTimeout);
+          await pumpEventQueue();
+          server.pending.toList().forEach(server.replyEof);
+          expect(await listing, isEmpty);
+          await pumpEventQueue();
+          expect(server.readdirCount, 4);
+          expect(server.closedHandles, [1]);
+        });
+
+        test('keeps names after the end and ignores later failures', () async {
+          final server = _ScriptedReaddirServer();
+          addTearDown(server.dispose);
+          final listing = server.list(pageTimeout);
+          await pumpEventQueue();
+          final window = server.pending.toList();
+          server
+            ..replyEof(window[0])
+            ..replyNames(window[1], ['late'])
+            ..replyFailure(window[2])
+            ..replyNames(window[3], ['later']);
+          expect(await listing, ['late', 'later']);
+          await pumpEventQueue();
+          expect(server.log.where((entry) => entry.startsWith('open')), [
+            'open 1',
+          ]);
+          expect(server.closedHandles, [1]);
+        });
+
+        test('returns the listing when replies after the end never come', () {
+          fakeAsync((async) {
+            final server = _ScriptedReaddirServer();
+            List<String>? names;
+            unawaited(server.list(pageTimeout).then((value) => names = value));
+            async.flushMicrotasks();
+            final window = server.pending.toList();
+            server
+              ..replyNames(window[0], ['a'])
+              ..replyEof(window[1]);
+            async.elapse(const Duration(seconds: 31));
+            expect(names, ['a']);
+            expect(server.closedHandles, [1]);
+            server.dispose();
+            async.flushMicrotasks();
+          });
+        });
+
+        test('lists again one page at a time after a failed page', () async {
+          final server = _ScriptedReaddirServer();
+          addTearDown(server.dispose);
+          final listing = server.list(pageTimeout);
+          await pumpEventQueue();
+          final window = server.pending.toList();
+          server
+            ..replyNames(window[0], ['a'])
+            ..replyFailure(window[1])
+            ..replyFailure(window[2]);
+          await pumpEventQueue();
+          expect(server.closedHandles, [1]);
+          // Replies to the abandoned window change nothing.
+          server.replyNames(window[3], ['stale']);
+
+          for (final name in ['a', 'b', 'c']) {
+            final request = server.pending.last;
+            expect(server.pendingOn(2), 1);
+            server.replyNames(request, [name]);
+            await pumpEventQueue();
+          }
+          expect(server.pendingOn(2), 1);
+          server.replyEof(server.pending.last);
+          expect(await listing, ['a', 'b', 'c']);
+          await pumpEventQueue();
+          expect(server.closedHandles, [1, 2]);
+        });
+
+        test(
+          'reports a failure that also happens one page at a time',
+          () async {
+            final server = _ScriptedReaddirServer();
+            addTearDown(server.dispose);
+            final listing = expectLater(
+              server.list(pageTimeout),
+              throwsA(isA<SftpStatusError>()),
+            );
+            await pumpEventQueue();
+            server.pending.toList().forEach(server.replyFailure);
+            await pumpEventQueue();
+            server.replyFailure(server.pending.single);
+            await listing;
+            await pumpEventQueue();
+            expect(server.closedHandles, [1, 2]);
+          },
+        );
+
+        test('limits the wait for the oldest page, not the whole window', () {
+          fakeAsync((async) {
+            final server = _ScriptedReaddirServer();
+            List<String>? names;
+            unawaited(server.list(pageTimeout).then((value) => names = value));
+            async.flushMicrotasks();
+            for (var page = 0; page < 6; page++) {
+              async.elapse(const Duration(seconds: 20));
+              server.replyNames(server.pending.first, ['p$page']);
+              async.flushMicrotasks();
+            }
+            server.pending.toList().forEach(server.replyEof);
+            async.flushMicrotasks();
+            expect(names, [for (var page = 0; page < 6; page++) 'p$page']);
+            server.dispose();
+            async.flushMicrotasks();
+          });
+        });
+
+        test('a stalled page drops every waiter and closes the handle', () {
+          fakeAsync((async) {
+            final server = _ScriptedReaddirServer();
+            Object? failure;
+            server
+                .list(pageTimeout)
+                .then(
+                  (_) {},
+                  onError: (Object error) {
+                    failure = error;
+                  },
+                )
+                .ignore();
+            async.flushMicrotasks();
+            server.replyNames(server.pending.first, ['a']);
+            async.elapse(const Duration(seconds: 29));
+            expect(failure, isNull);
+            async.elapse(const Duration(seconds: 2));
+            expect(failure, isA<TimeoutException>());
+            expect(server.log.last, 'close 1');
+            expect(
+              server.log.where((entry) => entry == 'open 1'),
+              hasLength(1),
+            );
+
+            // Late replies have no waiter, and closing the client has nobody
+            // left to fail. fakeAsync rethrows any unhandled error.
+            server.replyNames(server.pending.first, ['late']);
+            server.dispose();
+            async.flushMicrotasks();
+          });
+        });
+
+        test('a dropped channel fails the listing once', () async {
+          final server = _ScriptedReaddirServer();
+          final listing = expectLater(
+            server.list(pageTimeout),
+            throwsA(isA<SftpAbortError>()),
+          );
+          await pumpEventQueue();
+          server.replyNames(server.pending.first, ['a']);
+          server.dispose();
+          await listing;
+          await pumpEventQueue();
+        });
+      });
+
       test(
         'SSHClient.destroySocket destroys underlying socket immediately',
         () {
@@ -1428,4 +1642,110 @@ void registerDomainServicesSshTransportPerfTests() {
       );
     });
   });
+}
+
+/// An in-memory SFTP server whose READDIR replies the test sends itself.
+/// Every OPENDIR gets a new handle, numbered from 1.
+class _ScriptedReaddirServer {
+  _ScriptedReaddirServer() {
+    _controller = SSHChannelController(
+      localId: 1,
+      localMaximumPacketSize: 32768,
+      localInitialWindowSize: 1 << 20,
+      remoteId: 2,
+      remoteInitialWindowSize: 1 << 20,
+      remoteMaximumPacketSize: 32768,
+      sendMessage: _receive,
+    );
+    _sftp = SftpClient(_controller.channel);
+  }
+
+  late final SSHChannelController _controller;
+  late final SftpClient _sftp;
+  final _handles = <int, int>{};
+  final log = <String>[];
+  final closedHandles = <int>[];
+  var _opened = 0;
+  int readdirCount = 0;
+  int maxPending = 0;
+
+  /// Unanswered READDIR request ids, oldest first.
+  Iterable<int> get pending => _handles.keys;
+
+  int pendingOn(int handle) =>
+      _handles.values.where((value) => value == handle).length;
+
+  Future<List<String>> list(Duration pageTimeout) async {
+    final names = await SftpClient.listdirWithPageTimeout(
+      _sftp,
+      '/folder',
+      pageTimeout: pageTimeout,
+    );
+    return [for (final name in names) name.filename];
+  }
+
+  void replyNames(int requestId, List<String> names) {
+    _handles.remove(requestId);
+    _send(
+      SftpNamePacket(requestId, [
+        for (final name in names)
+          SftpName(filename: name, longname: name, attr: SftpFileAttrs()),
+      ]),
+    );
+  }
+
+  void replyEof(int requestId) => _status(requestId, SftpStatusCode.eof);
+
+  void replyFailure(int requestId) =>
+      _status(requestId, SftpStatusCode.failure);
+
+  void dispose() {
+    _controller.destroy();
+    unawaited(_sftp.close());
+  }
+
+  void _status(int requestId, int code) {
+    _handles.remove(requestId);
+    _send(SftpStatusPacket(requestId: requestId, code: code, message: ''));
+  }
+
+  void _send(SftpPacket packet) {
+    final payload = packet.encode();
+    final writer = SSHMessageWriter()
+      ..writeUint32(payload.length)
+      ..writeBytes(payload);
+    _controller.handleMessage(
+      SSH_Message_Channel_Data(recipientChannel: 1, data: writer.takeBytes()),
+    );
+  }
+
+  void _receive(SSHMessage message) {
+    if (message is! SSH_Message_Channel_Data) return;
+    final reader = SSHMessageReader(message.data);
+    while (!reader.isDone) {
+      final payload = reader.readBytes(reader.readUint32());
+      switch (payload[0]) {
+        case SftpInitPacket.packetType:
+          _send(SftpVersionPacket(3));
+        case SftpOpenDirPacket.packetType:
+          final request = SftpOpenDirPacket.decode(payload);
+          _opened += 1;
+          log.add('open $_opened');
+          _send(
+            SftpHandlePacket(request.requestId, Uint8List.fromList([_opened])),
+          );
+        case SftpReadDirPacket.packetType:
+          final request = SftpReadDirPacket.decode(payload);
+          readdirCount += 1;
+          log.add('read ${request.handle.single}');
+          _handles[request.requestId] = request.handle.single;
+          maxPending = max(maxPending, _handles.length);
+        case SftpClosePacket.packetType:
+          final request = SftpClosePacket.decode(payload);
+          log.add('close ${request.handle.single}');
+          closedHandles.add(request.handle.single);
+          _status(request.requestId, SftpStatusCode.ok);
+      }
+    }
+  }
 }

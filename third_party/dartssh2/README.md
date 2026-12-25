@@ -74,6 +74,13 @@ its private waiter and `SSHChannelController._sendRequest` observes the reply
 it abandons while failing the queue. The caller receives the write error once.
 See `test/domain/services/ssh_transport_perf_cases.dart`.
 
+`lib/src/sftp/sftp_client.dart`:
+
+- `listdirWithPageTimeout` sends READDIR requests four at a time on one
+  handle, so a folder takes fewer round trips. The page timeout covers the
+  oldest request only. If a READDIR fails, it lists the folder again with a new
+  handle and one request at a time, for servers that refuse overlapping reads.
+
 The app's agent forwarding regression tests live in
 `test/domain/services/ssh_agent_channel_flood_cases.dart` and the opt-in
 `test/integration/ssh_agent_forwarding_sshd_e2e_test.dart`.
