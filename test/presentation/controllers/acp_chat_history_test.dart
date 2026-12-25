@@ -3,12 +3,32 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_history.dart';
+import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 
+import '../../support/fake_acp_session_manager.dart';
 import '../../support/fake_history_host.dart';
+
+/// A manager of chats that all have the conversation that [host] keeps.
+class _Manager extends FakeAcpSessionManager {
+  _Manager(this.host, {required super.sessions});
+
+  final FakeHistoryHost host;
+
+  @override
+  bool pagesHistory(AcpSessionKey key) => true;
+
+  @override
+  Future<String> requestHistory(
+    AcpSessionKey key,
+    Map<String, Object?> request,
+  ) => host.request(request);
+}
 
 void main() {
   /// What the reader sees of each row.
@@ -55,9 +75,15 @@ void main() {
     int maxPagesBytes = 24 * 1024 * 1024,
     Duration retryDelay = const Duration(milliseconds: 5),
     AcpEarlierMessages earlierMessages = AcpEarlierMessages.onHost,
+    bool sendsRewinds = true,
+    bool hasCursors = false,
     void Function(FakeHistoryHost host)? then,
   }) {
-    host = FakeHistoryHost(turns: turns);
+    host = FakeHistoryHost(
+      turns: turns,
+      sendsRewinds: sendsRewinds,
+      hasCursors: hasCursors,
+    );
     then?.call(host);
     live = host.live(turns: liveTurns, maxEntries: liveMaxEntries);
     available = true;
@@ -110,6 +136,23 @@ void main() {
       ...view().laterPrompts,
     ].firstWhere((it) => it.text == FakeHistoryHost.promptOf(turn));
     await history.open(prompt);
+  }
+
+  /// Has the chat show what it has until it asks for nothing more.
+  Future<void> catchUp() async {
+    for (var asked = -1; asked != host.requests.length;) {
+      asked = host.requests.length;
+      view();
+      await settle();
+    }
+  }
+
+  /// The reader goes on to the newest messages.
+  Future<void> readOn() async {
+    for (var page = 0; page < 10 && view().hasLater; page++) {
+      reads(rowsOf(view()).last, nearEnd: true);
+      await catchUp();
+    }
   }
 
   test('lists every prompt before any of them is loaded', () async {
@@ -476,6 +519,7 @@ void main() {
     host.replace(turns: 40);
     reads('Prompt 14', nearEnd: true);
     await settle();
+    await catchUp();
     // The live messages show until the chat has the new conversation.
     expect(history.isDetached, isFalse);
     expect(rowsOf(view()), turns(35, 40));
@@ -485,30 +529,387 @@ void main() {
     expect(rowsOf(view()), turns(10, 15));
   });
 
-  for (final turnsLeft in [37, 25]) {
-    test('starts anew after a rewind to turn $turnsLeft elsewhere', () async {
+  group('a rewind elsewhere', () {
+    /// Has the agent go back to where the conversation had [turns] turns, and
+    /// the chat hear of it.
+    Future<void> rewindTo(int turns, {required bool isInSight}) async {
+      if (isInSight) {
+        FakeHistoryHost.apply(live, host.rewind(turns: turns));
+      } else {
+        await host.rewindLive(live, turns: turns);
+      }
+      session = FakeHistoryHost.session(live.snapshot());
+      await catchUp();
+    }
+
+    for (final (turnsLeft, isInSight) in [(37, true), (25, false)]) {
+      test('to turn $turnsLeft leaves the reader where they are', () async {
+        start();
+        view();
+        await settle();
+        await open(10);
+        reads('Tool 11');
+        await rewindTo(turnsLeft, isInSight: isInSight);
+        expect(rowsOf(view()), turns(10, 15));
+        expect(dotsOf(view()), allPrompts(turnsLeft));
+
+        // The conversation goes on from there, also with what comes.
+        liveTurn();
+        await catchUp();
+        await readOn();
+        expect(rowsOf(view()), turns(10, turnsLeft + 1));
+        expect(dotsOf(view()), allPrompts(turnsLeft + 1));
+        expect(history.isDetached, isFalse);
+        expect(history.lostPlaces, 0);
+        reads('Prompt 10', nearStart: true);
+        await catchUp();
+        expect(rowsOf(view()), turns(5, turnsLeft + 1));
+      });
+    }
+
+    test('removes no more than the agent did', () async {
       start();
       view();
       await settle();
       await open(10);
-      expect(dotsOf(view()), allPrompts(40));
-      FakeHistoryHost.apply(live, host.rewind(turns: turnsLeft));
-      session = FakeHistoryHost.session(live.snapshot());
-      expect(history.isDetached, isTrue);
-      expect(view().hasLater, isFalse);
+      reads('Tool 11');
+      await rewindTo(13, isInSight: false);
+      expect(rowsOf(view()), turns(10, 13));
+      expect(dotsOf(view()), allPrompts(13));
+      liveTurn();
+      await catchUp();
+      await readOn();
+      expect(
+        rowsOf(view()).skipWhile((row) => row != 'Prompt 10'),
+        turns(10, 14),
+      );
       expect(history.isDetached, isFalse);
-      await settle();
-      // What the live part has from before a rewind that went further back
-      // stays: the chat says so.
-      if (turnsLeft == 37) {
-        expect(rowsOf(view()), turns(35, 37));
-        expect(dotsOf(view()), allPrompts(37));
-        await open(10);
-        expect(rowsOf(view()), turns(10, 15));
-        expect(dotsOf(view()), allPrompts(37));
-      }
     });
-  }
+
+    test('shows the end to a reader of what it removed', () async {
+      start();
+      view();
+      await settle();
+      await open(10);
+      reads('Tool 11');
+      await rewindTo(8, isInSight: false);
+      expect(history.isDetached, isFalse);
+      expect(rowsOf(view()), turns(3, 8));
+      expect(dotsOf(view()), allPrompts(8));
+      expect(history.lostPlaces, 1);
+    });
+
+    test('shows the end to a reader of live messages it removed', () async {
+      start();
+      view();
+      await settle();
+      reads('Prompt 36');
+      // What the reader is at stays, then goes.
+      await rewindTo(38, isInSight: true);
+      expect(history.lostPlaces, 0);
+      await rewindTo(20, isInSight: false);
+      expect(rowsOf(view()), turns(15, 20));
+      expect(history.lostPlaces, 1);
+    });
+
+    test('keeps the pages with the live messages after them', () async {
+      start();
+      view();
+      await settle();
+      reads('Prompt 35', nearStart: true);
+      await settle();
+      reads('Prompt 31');
+      expect(rowsOf(view()), turns(30, 40));
+      FakeHistoryHost.apply(live, host.rewind(turns: 37));
+      session = FakeHistoryHost.session(live.snapshot());
+      // Nothing goes away until the host has answered.
+      expect(rowsOf(view()), turns(30, 37));
+      await catchUp();
+      expect(rowsOf(view()), turns(30, 37));
+      expect(dotsOf(view()), allPrompts(37));
+      expect(host.pageRequests, hasLength(1));
+      liveTurn();
+      expect(rowsOf(view()), turns(30, 38));
+    });
+
+    test('leaves a page alone when the rest of it does not come', () async {
+      start();
+      view();
+      await settle();
+      await open(10);
+      reads('Prompt 10');
+      host.rewind(turns: 13);
+      reads('Prompt 10', nearStart: true);
+      await settle();
+      view();
+      host.fails = true;
+      await settle();
+      expect(rowsOf(view()), turns(10, 15));
+      host.fails = false;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await catchUp();
+      expect(rowsOf(view()), turns(10, 13));
+    });
+
+    test('opens a prompt that is still there', () async {
+      start();
+      view();
+      await settle();
+      final prompts = view().earlierPrompts;
+      host.rewind(turns: 30);
+      // The chat has yet to hear of it.
+      await history.open(prompts[20]);
+      expect(rowsOf(view()), turns(20, 25));
+      await history.open(prompts[32]);
+      expect(rowsOf(view()), turns(20, 25));
+    });
+
+    test('is followed across the gap it leaves', () async {
+      start();
+      view();
+      await settle();
+      await open(10);
+      reads('Prompt 10');
+      host.rewind(turns: 15);
+      for (var turn = 0; turn < 3; turn++) {
+        host.addTurn();
+      }
+      live = host.live(turns: 3);
+      session = FakeHistoryHost.session(live.snapshot());
+      await catchUp();
+      expect(rowsOf(view()), turns(10, 15));
+      await readOn();
+      expect(rowsOf(view()), turns(10, 18));
+      expect(history.isDetached, isFalse);
+    });
+
+    test('starts anew where the bridge does not say what is left', () async {
+      start(sendsRewinds: false);
+      view();
+      await settle();
+      await open(10);
+      reads('Prompt 10');
+      await rewindTo(37, isInSight: true);
+      expect(history.isDetached, isFalse);
+      expect(rowsOf(view()), turns(35, 37));
+      expect(dotsOf(view()), allPrompts(37));
+      await open(10);
+      expect(rowsOf(view()), turns(10, 15));
+    });
+  });
+
+  group('the place in older history', () {
+    test('stays when the chat is built anew', () async {
+      start();
+      view();
+      await settle();
+      reads('Prompt 35', nearStart: true);
+      await settle();
+      reads('Prompt 31');
+      live = host.live(turns: 3);
+      session = FakeHistoryHost.session(live.snapshot());
+      await catchUp();
+      expect(rowsOf(view()), turns(30, 35));
+      expect(dotsOf(view()), allPrompts(40));
+      await readOn();
+      expect(rowsOf(view()), turns(30, 40));
+    });
+
+    test('stays however much came meanwhile', () async {
+      start(liveMaxEntries: 15);
+      view();
+      await settle();
+      reads('Prompt 35', nearStart: true);
+      await settle();
+      reads('Prompt 31');
+      expect(history.isDetached, isFalse);
+      // All that the live timeline had is gone from it at once.
+      for (var turn = 0; turn < 12; turn++) {
+        FakeHistoryHost.apply(live, host.addTurn());
+      }
+      session = FakeHistoryHost.session(live.snapshot());
+      await catchUp();
+      expect(rowsOf(view()), turns(30, 35));
+      expect(dotsOf(view()), allPrompts(52));
+      await readOn();
+      expect(rowsOf(view()), turns(30, 52));
+    });
+
+    test('is kept with only the pages around it', () async {
+      start(turns: 200);
+      view();
+      await settle();
+      reads('Prompt 195', nearStart: true);
+      await settle();
+      for (var page = 0; page < 25; page++) {
+        reads(rowsOf(view()).first, nearStart: true);
+        await settle();
+      }
+      expect(rowsOf(view()), turns(65, 200));
+      final before = history.size;
+      final anchor = view().entries.firstWhere(
+        (row) => describe(row) == 'Prompt 98',
+      );
+      reads('Tool 100');
+      history.rest(anchorRow: anchor.id);
+      final rows = rowsOf(view());
+      expect(rows, turns(80, 115));
+      expect(history.isDetached, isTrue);
+      expect(history.size, lessThan(before ~/ 3));
+      expect(dotsOf(view()), allPrompts(200));
+
+      // It goes on both ways from there.
+      reads(rows.first, nearStart: true);
+      await catchUp();
+      reads(rowsOf(view()).last, nearEnd: true);
+      await catchUp();
+      expect(rowsOf(view()), turns(75, 120));
+    });
+
+    test('is kept with the live messages next to it', () async {
+      start();
+      view();
+      await settle();
+      reads('Prompt 35', nearStart: true);
+      await settle();
+      reads('Prompt 34');
+      history.rest();
+      expect(rowsOf(view()), turns(30, 40));
+      expect(history.isDetached, isFalse);
+    });
+  });
+
+  group('the chats that are not on screen', () {
+    late List<AcpSessionState> chats;
+    late _Manager manager;
+
+    /// Reads turn 10 of each chat in [histories], one after the other.
+    Future<void> readAll(AcpChatHistories histories) async {
+      for (final chat in chats) {
+        final shown = histories.of(chat.key);
+        void listen() {}
+        shown
+          ..addListener(listen)
+          ..view(chat);
+        await settle();
+        await shown.open(shown.view(chat).earlierPrompts[10]);
+        final top = shown.view(chat).entries.first.id;
+        shown
+          ..show(firstRow: top, lastRow: top, nearStart: false, nearEnd: false)
+          ..removeListener(listen);
+        histories.leave(chat.key);
+      }
+    }
+
+    /// Which chats still show turn 10.
+    List<int> kept(AcpChatHistories histories) => [
+      for (final (place, chat) in chats.indexed)
+        if (describe(histories.of(chat.key).view(chat).entries.first) ==
+            'Prompt 10')
+          place,
+    ];
+
+    setUp(() {
+      start();
+      chats = [
+        for (var chat = 0; chat < 20; chat++)
+          session.copyWith(
+            key: AcpSessionKey.of(
+              hostId: 1,
+              providerId: 'claude',
+              bridgeId: 'bridge-$chat',
+              acpSessionId: FakeHistoryHost.sessionId,
+            ),
+          ),
+      ];
+      manager = _Manager(host, sessions: chats);
+      addTearDown(manager.dispose);
+    });
+
+    test('all keep their place', () async {
+      final histories = AcpChatHistories(manager);
+      addTearDown(histories.dispose);
+      await readAll(histories);
+      expect(kept(histories), [for (var chat = 0; chat < 20; chat++) chat]);
+    });
+
+    test('give up the one viewed longest ago for room', () async {
+      await readAll(AcpChatHistories(manager));
+      final one = AcpChatHistories(manager);
+      addTearDown(one.dispose);
+      chats = chats.take(1).toList();
+      await readAll(one);
+      final size = one.of(chats.single.key).size;
+      expect(size, greaterThan(0));
+
+      chats = manager.state.sessions.toList();
+      final histories = AcpChatHistories(manager, maxHiddenBytes: size * 3);
+      addTearDown(histories.dispose);
+      await readAll(histories);
+      expect(kept(histories), [17, 18, 19]);
+    });
+
+    test('are forgotten with their session', () async {
+      final histories = AcpChatHistories(manager);
+      addTearDown(histories.dispose);
+      await readAll(histories);
+      manager.emit(AcpSessionManagerState(sessions: chats.sublist(1)));
+      final gone = histories.of(chats.first.key);
+      histories
+        ..of(chats.last.key)
+        ..leave(chats.last.key);
+      expect(histories.of(chats.first.key), isNot(same(gone)));
+    });
+  });
+
+  group('prompts of older pages', () {
+    Map<String, String> edits() => {
+      for (final MapEntry(:key, :value) in acpRewindCursors(
+        view().session.timeline,
+        goesOn: view().hasLater,
+      ).entries)
+        describe(view().entries.firstWhere((row) => row.id == key)): value,
+    };
+
+    test('can be edited and forked from', () async {
+      start(hasCursors: true);
+      view();
+      await settle();
+      expect(edits().keys, [
+        for (var turn = 36; turn < 40; turn++) 'Prompt $turn',
+      ]);
+      await open(10);
+      // The first one's cursor names the message before it.
+      expect(edits(), {
+        for (var turn = 11; turn < 15; turn++)
+          'Prompt $turn': FakeHistoryHost.cursorOf(turn),
+      });
+      expect(acpForkPoints(view().session.timeline), hasLength(5));
+
+      reads('Prompt 10', nearStart: true);
+      await settle();
+      await readOn();
+      expect(edits().keys, [
+        for (var turn = 6; turn < 40; turn++) 'Prompt $turn',
+      ]);
+    });
+
+    test('follow what the agent says of them later', () async {
+      start(hasCursors: true);
+      view();
+      await settle();
+      await open(10);
+      comes([
+        {
+          'sessionUpdate': 'cursor_update',
+          'cursorId': FakeHistoryHost.cursorOf(12),
+          'capabilities': {'fork': <String, Object?>{}},
+        },
+      ]);
+      expect(edits().keys, ['Prompt 11', 'Prompt 13', 'Prompt 14']);
+      expect(acpForkPoints(view().session.timeline), hasLength(5));
+    });
+  });
 
   test('a prompt that came while the host answered is not mixed up', () async {
     start();
