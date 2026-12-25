@@ -18326,7 +18326,9 @@ class _SessionController {
   /// that is still to load.
   Future<void> _refreshDetachedSetup(AcpInitializeResult init) async {
     final epoch = _listeningEpoch;
-    // What ran as this chat attached has ended.
+    // What ran as this chat attached has ended. Its last updates can still
+    // wait to be shown together with others.
+    _flushPendingSessionUpdates();
     _watchesForReplay = false;
     try {
       await _establishSession(
