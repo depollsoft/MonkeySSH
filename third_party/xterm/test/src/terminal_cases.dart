@@ -294,7 +294,7 @@ void registerTerminalTests() {
   });
 
   group('Terminal.reflowEnabled', () {
-    test('prevents reflow when set to false', () {
+    test('false prevents reflow and preserves hidden cells', () {
       final terminal = Terminal(reflowEnabled: false);
 
       terminal.write('Hello World');
@@ -302,13 +302,7 @@ void registerTerminalTests() {
 
       expect(terminal.buffer.lines[0].toString(), 'Hello');
       expect(terminal.buffer.lines[1].toString(), isEmpty);
-    });
 
-    test('preserves hidden cells when reflow is disabled', () {
-      final terminal = Terminal(reflowEnabled: false);
-
-      terminal.write('Hello World');
-      terminal.resize(5, 5);
       terminal.resize(20, 5);
 
       expect(terminal.buffer.lines[0].toString(), 'Hello World');
@@ -329,8 +323,8 @@ void registerTerminalTests() {
     });
   });
 
-  group('Terminal.mouseInput', () {
-    test('applys to the main buffer', () {
+  group('Terminal.wordSeparators', () {
+    test('applies to the main and alternate buffers', () {
       final terminal = Terminal(
         wordSeparators: {
           'z'.codeUnitAt(0),
@@ -341,15 +335,6 @@ void registerTerminalTests() {
         terminal.mainBuffer.wordSeparators,
         contains('z'.codeUnitAt(0)),
       );
-    });
-
-    test('applys to the alternate buffer', () {
-      final terminal = Terminal(
-        wordSeparators: {
-          'z'.codeUnitAt(0),
-        },
-      );
-
       expect(
         terminal.altBuffer.wordSeparators,
         contains('z'.codeUnitAt(0)),

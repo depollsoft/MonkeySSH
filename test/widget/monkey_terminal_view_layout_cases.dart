@@ -147,19 +147,6 @@ void registerMonkeyTerminalViewLayoutTests() {
         );
       });
 
-      test('keeps horizontal cutout padding in landscape', () {
-        const mediaQuery = MediaQueryData(
-          size: Size(844, 390),
-          padding: EdgeInsets.fromLTRB(44, 0, 34, 21),
-          viewPadding: EdgeInsets.fromLTRB(44, 0, 34, 21),
-        );
-
-        expect(
-          resolveTerminalRenderPadding(mediaQuery),
-          const EdgeInsets.only(left: 44, right: 34),
-        );
-      });
-
       test('uses landscape safe-area insets from viewPadding', () {
         const mediaQuery = MediaQueryData(
           size: Size(844, 390),

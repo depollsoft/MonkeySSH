@@ -57,16 +57,6 @@ void registerRangeBlockTests() {
       expect(range.contains(CellOffset(10, 13)), isFalse);
     });
 
-    test('merge() works', () {
-      final range1 = BufferRangeBlock(CellOffset(10, 10), CellOffset(10, 12));
-      final range2 = BufferRangeBlock(CellOffset(10, 13), CellOffset(10, 15));
-
-      final merged = range1.merge(range2);
-
-      expect(merged.begin, equals(CellOffset(10, 10)));
-      expect(merged.end, equals(CellOffset(10, 15)));
-    });
-
     test('merge() works with reversed range', () {
       final range1 = BufferRangeBlock(CellOffset(10, 12), CellOffset(10, 10));
       final range2 = BufferRangeBlock(CellOffset(10, 13), CellOffset(10, 15));
@@ -75,15 +65,6 @@ void registerRangeBlockTests() {
 
       expect(merged.begin, equals(CellOffset(10, 10)));
       expect(merged.end, equals(CellOffset(10, 15)));
-    });
-
-    test('extend() works', () {
-      final range = BufferRangeBlock(CellOffset(10, 10), CellOffset(10, 12));
-
-      final extended = range.extend(CellOffset(10, 13));
-
-      expect(extended.begin, equals(CellOffset(10, 10)));
-      expect(extended.end, equals(CellOffset(10, 13)));
     });
 
     test('extend() works with reversed range', () {

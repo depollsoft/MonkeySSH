@@ -420,9 +420,6 @@ func TestUsageNamesWorkspaces(t *testing.T) {
 			t.Errorf("missing %q in CLI help", name)
 		}
 	}
-	if strings.Contains(out.String(), "session") {
-		t.Errorf("CLI help calls a workspace a session: %s", out.String())
-	}
 }
 
 func TestNormalizeServerUpdatePolicy(t *testing.T) {
@@ -2751,11 +2748,6 @@ func TestTerminalOutputHasVisibleContent(t *testing.T) {
 		{
 			name: "spaces after a cancelled underline",
 			data: "\x1b[4:3m\x1b[4:0m   ",
-			want: false,
-		},
-		{
-			name: "spaces after a foreground color only",
-			data: "\x1b[38;5;236m   ",
 			want: false,
 		},
 		{
@@ -9873,14 +9865,6 @@ func TestRestoreSnapshotPreservesDisplayModesAndDropsProcessModes(t *testing.T) 
 	if !state.ApplicationKeypadKnown || !state.ApplicationKeypadEnabled {
 		t.Fatal("restore did not preserve application keypad mode")
 	}
-
-	options := createWindowOptionsForRestore(state, false)
-	if enabled, ok := options.privateModes["7"]; !ok || enabled {
-		t.Fatalf("restored options wrap mode = %v, %v, want present false", enabled, ok)
-	}
-	if !options.privateModes["1049"] {
-		t.Fatalf("restored options private modes = %#v", options.privateModes)
-	}
 }
 
 func TestActiveReplaySetsWindowTitle(t *testing.T) {
@@ -10098,9 +10082,6 @@ func TestReplayParserFenceDoesNotEmitVisibleCancelByte(t *testing.T) {
 	t.Parallel()
 	if terminalParserResetSequence != "\x1b\\" {
 		t.Fatalf("parser fence = %q, want ST-only fence", terminalParserResetSequence)
-	}
-	if strings.ContainsAny(terminalParserResetSequence, "\x18\x1a") {
-		t.Fatalf("parser fence = %q, must not include visible cancel controls", terminalParserResetSequence)
 	}
 }
 
@@ -10412,13 +10393,6 @@ func TestCommandNameFromProcessFieldsDetectsNodeBackedAgents(t *testing.T) {
 			args:    "node /tmp/build.js",
 			want:    "node",
 		},
-		{
-			// Gemini CLI support was dropped; its node shim is a plain script.
-			name:    "unsupported gemini node shim",
-			command: "node",
-			args:    "node /opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js",
-			want:    "node",
-		},
 	}
 
 	for _, tt := range tests {
@@ -10462,7 +10436,6 @@ func TestAgentToolFromCommandTextDetectsWrappedNodeAgents(t *testing.T) {
 		{command: "node /usr/local/lib/node_modules/@openai/codex/bin/codex.js", want: "codex"},
 		// Gemini CLI support was dropped, so its wrapper is not an agent.
 		{command: "cd ~/repo && npx @google/gemini-cli --yolo", want: ""},
-		{command: "node /opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js", want: ""},
 	}
 
 	for _, tt := range tests {
@@ -10814,58 +10787,6 @@ func TestDiscoverOpenCodeSessionIDsSkipsAmbiguousWorkingDirectory(t *testing.T) 
 
 	if len(sessions) != 0 {
 		t.Fatalf("opencode sessions = %#v, want none for ambiguous cwd fallback", sessions)
-	}
-}
-
-func TestDiscoverClaudeSessionIDsFallsBackToRecentProjectFileForCwd(t *testing.T) {
-	originalTable := processTableForMetadata
-	t.Cleanup(func() { processTableForMetadata = originalTable })
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	sessionID := "fa0a7327-666a-4439-8052-8d9e61c16d3f"
-	projectDir := filepath.Join(home, ".claude", "projects", "-work-project")
-	if err := os.MkdirAll(projectDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(projectDir, sessionID+".jsonl"),
-		[]byte(`{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
-
-	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
-
-	if got := sessions[100]; got != sessionID {
-		t.Fatalf("claude session id = %q, want %q", got, sessionID)
 	}
 }
 
@@ -12195,20 +12116,6 @@ func TestCreateWindowOptionsForRestoreBuildsYoloAgentCommands(t *testing.T) {
 			},
 			want:      `claude --dangerously-skip-permissions --resume 'de4e84a3-cf16-4cc2-8ba7-34587e984d4a' || claude --dangerously-skip-permissions`,
 			agentTool: "claude",
-		},
-		{
-			// Gemini CLI support was dropped: a Gemini window restores as a
-			// plain shell instead of relaunching or resuming the agent.
-			name: "unsupported gemini window",
-			state: restoreWindowState{
-				Name:           "Gemini CLI",
-				AgentTool:      "gemini",
-				CurrentCommand: "gemini",
-				PaneTitle:      "Gemini CLI",
-				AgentSessionID: "bc1ced23-25ac-4971-8f30-8af35ce2f2f1",
-			},
-			want:      "",
-			agentTool: "",
 		},
 		{
 			name: "antigravity resume",

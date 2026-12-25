@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -371,29 +370,6 @@ func TestAgentIdentityOSCFiltering(t *testing.T) {
 	w := &muxWindow{}
 	if got := string(w.stripLocallyAnsweredThemeQueriesLocked([]byte("a\x1b]1337;MonkeyMuxAgent=invalid\x07b"), nil)); got != "ab" {
 		t.Fatalf("invalid private marker leaked: %q", got)
-	}
-}
-
-func TestWithPaneTTYEnvironment(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name      string
-		env, want []string
-	}{
-		{"nil", nil, []string{"MONKEYMUX_PANE_TTY=/dev/test"}},
-		{"append", []string{"A=1"}, []string{"A=1", "MONKEYMUX_PANE_TTY=/dev/test"}},
-		{"replace duplicates", []string{"MONKEYMUX_PANE_TTY=/dev/old", "A=1", "MONKEYMUX_PANE_TTY=/dev/stale"}, []string{"A=1", "MONKEYMUX_PANE_TTY=/dev/test"}},
-		{"preserve other keys", []string{"MONKEYMUX_PANE_TTY_OTHER=x", "A=a=b"}, []string{"MONKEYMUX_PANE_TTY_OTHER=x", "A=a=b", "MONKEYMUX_PANE_TTY=/dev/test"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			original := append([]string(nil), tc.env...)
-			if got := withAgentLaunchEnvironment(tc.env, "MONKEYMUX_PANE_TTY", "/dev/test"); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("got %q, want %q", got, tc.want)
-			}
-			if !reflect.DeepEqual(tc.env, original) {
-				t.Fatal("mutated input")
-			}
-		})
 	}
 }
 

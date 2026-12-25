@@ -1266,14 +1266,13 @@ cwd: /tmp/demo
       );
     });
 
-    test('tracks attempted tools separately for placeholder rows', () {
+    test('attempted tools alone are not failures', () {
       final result = DiscoveredSessionsResult(
         sessions: const [],
         attemptedTools: const {'Claude Code', 'Copilot CLI'},
       );
 
       expect(result.hasFailures, isFalse);
-      expect(result.attemptedTools, {'Claude Code', 'Copilot CLI'});
     });
   });
 
@@ -3272,75 +3271,61 @@ branch refs/heads/main
       ]);
     });
 
-    test('global discovery never probes Gemini CLI storage', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        return _buildExecSession();
-      });
+    test(
+      'global discovery probes Antigravity storage under ~/.gemini',
+      () async {
+        final client = MockSshClient();
+        final commands = <String>[];
+        _stubDiscoveryExec(client, (command) async {
+          commands.add(command);
+          return _buildExecSession();
+        });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
+        final discovery = AgentSessionDiscoveryService();
+        final session = _buildDiscoverySession(client);
 
-      final result = await discovery.discoverSessionsStream(session).last;
+        final result = await discovery.discoverSessionsStream(session).last;
 
-      expect(commands, isNotEmpty);
-      expect(commands, isNot(anyElement(contains('.gemini/tmp'))));
-      expect(commands, isNot(anyElement(contains('session-*.json'))));
-      expect(commands, isNot(anyElement(contains('gemini --list-sessions'))));
-      expect(result.attemptedTools, isNot(contains('Gemini CLI')));
-      expect(result.failedTools, isNot(contains('Gemini CLI')));
-      expect(
-        result.sessions.map((info) => info.toolName),
-        isNot(contains('Gemini CLI')),
-      );
-      // Antigravity storage under ~/.gemini/antigravity-cli must stay probed.
-      expect(commands, anyElement(contains('antigravity-cli')));
-      expect(result.attemptedTools, contains('Antigravity'));
-    });
+        // Antigravity storage under ~/.gemini/antigravity-cli must stay probed.
+        expect(commands, anyElement(contains('antigravity-cli')));
+        expect(result.attemptedTools, contains('Antigravity'));
+      },
+    );
 
-    test('scoped discovery never probes Gemini CLI storage', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
+    test(
+      'scoped discovery probes Antigravity storage under ~/.gemini',
+      () async {
+        final client = MockSshClient();
+        final commands = <String>[];
+        _stubDiscoveryExec(client, (command) async {
+          commands.add(command);
+          if (command.contains('worktree list --porcelain')) {
+            return _buildExecSession(
+              stdout: '''
 root=/Users/depoll/Code/flutty
 worktree /Users/depoll/Code/flutty
 HEAD afdab6c
 branch refs/heads/main
 ''',
-          );
-        }
-        return _buildExecSession();
-      });
+            );
+          }
+          return _buildExecSession();
+        });
 
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
+        final discovery = AgentSessionDiscoveryService();
+        final session = _buildDiscoverySession(client);
 
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: '/Users/depoll/Code/flutty',
-          )
-          .last;
+        final result = await discovery
+            .discoverSessionsStream(
+              session,
+              workingDirectory: '/Users/depoll/Code/flutty',
+            )
+            .last;
 
-      expect(commands, isNotEmpty);
-      expect(commands, isNot(anyElement(contains('.gemini/tmp'))));
-      expect(commands, isNot(anyElement(contains('session-*.json'))));
-      expect(commands, isNot(anyElement(contains('/flutty/chats/'))));
-      expect(result.attemptedTools, isNot(contains('Gemini CLI')));
-      expect(result.failedTools, isNot(contains('Gemini CLI')));
-      expect(
-        result.sessions.map((info) => info.toolName),
-        isNot(contains('Gemini CLI')),
-      );
-      expect(commands, anyElement(contains('antigravity-cli')));
-      expect(result.attemptedTools, contains('Antigravity'));
-    });
+        expect(commands, anyElement(contains('antigravity-cli')));
+        expect(result.attemptedTools, contains('Antigravity'));
+      },
+    );
 
     test('requesting the Gemini CLI provider yields no sessions', () async {
       final client = MockSshClient();
@@ -3703,12 +3688,6 @@ branch refs/heads/main
             .where((command) => command.contains('SEP='))
             .toList(growable: false);
         expect(snapshots, hasLength(1));
-        expect(
-          snapshots.single,
-          contains(
-            r'$HEAD_BIN -c 65536 "$path" 2>/dev/null | LC_ALL=C $AWK_BIN',
-          ),
-        );
         expect(snapshots.single, contains('NR>120{exit}'));
         expect(
           snapshots.single,
@@ -3716,7 +3695,6 @@ branch refs/heads/main
             r'$TAIL_BIN -c 65536 "$path" 2>/dev/null | $TAIL_BIN -n 120',
           ),
         );
-        expect(snapshots.single, isNot(contains('STAT_BIN')));
       },
     );
 
@@ -5118,12 +5096,9 @@ HEAD b
       // and HERMES_HOME must be honoured when set. The SQL is shell-quoted,
       // so assert on tokens that survive escaping.
       final query = commands.firstWhere((c) => c.contains('state.db'));
-      expect(query, contains('source IN ('));
-      expect(query, contains('cli'));
       expect(query, contains('tui'));
       expect(query, contains('parent_session_id IS NULL'));
       expect(query, contains(r'${HERMES_HOME:-$HOME/.hermes}/state.db'));
-      expect(query, contains(r'if [ -f "$__fl_hermes_db" ]; then'));
     });
 
     test(

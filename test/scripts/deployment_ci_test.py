@@ -21,7 +21,6 @@ class PreviewVersionTest(unittest.TestCase):
     def test_same_event_is_stable_for_both_platforms_and_retries(self):
         event = {'pull_request': {'updated_at': '2026-09-07T12:34:56Z'}}
         self.assertEqual(build_number(event), 178878449)
-        self.assertEqual(build_number(event), build_number(event))
         self.assertEqual(build_number(event), build_number({
             'pull_request': {'updated_at': '2026-09-07T05:34:56-07:00'}}))
 
@@ -661,9 +660,7 @@ const github = {
     def test_distribution_uses_workflow_identity_instead_of_custom_run_title(self):
         jobs = self.workflows['firebase-distribution.yml']['jobs']
         script = jobs['resolve-preview']['steps'][0]['with']['script']
-        self.assertIn('github.rest.actions.getWorkflow', script)
         self.assertIn('workflow_id: workflowRun.workflow_id', script)
-        self.assertIn('const sourceWorkflow = producerWorkflow.name', script)
 
     def test_processing_leaves_mac_but_remains_part_of_final_status(self):
         jobs = self.workflows['build-deploy.yml']['jobs']

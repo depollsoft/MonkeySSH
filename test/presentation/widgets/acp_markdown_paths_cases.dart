@@ -208,16 +208,6 @@ https://example.com/lib/main.dart
       expect(resolveAcpMarkdownPath('file:///tmp/%FF.dart'), isNull);
     });
 
-    test('resolves file URLs and relative Markdown destinations', () {
-      expect(resolveAcpMarkdownPath('file:///tmp/a%20b.txt'), '/tmp/a b.txt');
-      expect(resolveAcpMarkdownPath('lib/main.dart:12'), 'lib/main.dart');
-      expect(resolveAcpMarkdownPath('~/project'), '~/project');
-      expect(
-        resolveAcpMarkdownPath(r'C:\Users\dev\main.dart'),
-        'C:/Users/dev/main.dart',
-      );
-    });
-
     test('does not route external or unsupported schemes to SFTP', () {
       for (final href in [
         'https://example.com/lib/main.dart',

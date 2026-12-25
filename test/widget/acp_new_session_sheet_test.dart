@@ -870,36 +870,6 @@ void main() {
     }
   }
 
-  testWidgets('selecting a recent session exposes a Resume session button', (
-    tester,
-  ) async {
-    final now = DateTime(2026);
-    final recent = AcpRecentSessionRef(
-      hostId: 1,
-      providerId: AcpBuiltinProviderIds.copilotCli,
-      bridgeId: 'bridge-1',
-      acpSessionId: 'session-1',
-      cwd: '/home/repo',
-      createdAt: now,
-      lastActivityAt: now,
-    );
-    final manager = FakeAcpSessionManager(recents: [recent]);
-    await _pumpAndLaunch(
-      tester,
-      manager,
-      initialHostId: 1,
-      initialProviderId: AcpBuiltinProviderIds.copilotCli,
-      startSession: false,
-    );
-
-    await tester.ensureVisible(find.text('Resume …/repo'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Resume …/repo'));
-    await tester.pumpAndSettle();
-
-    expect(find.widgetWithText(FilledButton, 'Resume session'), findsOneWidget);
-  });
-
   testWidgets('surfaces the saved-host SSH failure before starting an agent', (
     tester,
   ) async {

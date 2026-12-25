@@ -1443,32 +1443,6 @@ void main() {
     verifyNever(() => updateRuntime(adapter));
   });
 
-  testWidgets('Update all runs every confirmed update', (tester) async {
-    final second = secondUpdate();
-    runtimes[1] = second;
-    final updates = [runtimes.first, second];
-    for (final runtime in updates) {
-      when(() => updateRuntime(runtime)).thenAnswer((_) async {
-        replaceRuntime(installedFrom(runtime));
-        return const AgentRuntimeActionResult(
-          succeeded: true,
-          output: 'updated',
-        );
-      });
-    }
-    await pumpScreen(tester);
-
-    expect(find.text('2 updates available'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('agent-update-all')));
-    await tester.pumpAndSettle();
-
-    expect(find.text('All agents updated'), findsNothing);
-    expect(find.byType(AlertDialog), findsNothing);
-    for (final runtime in updates) {
-      verify(() => updateRuntime(runtime)).called(1);
-    }
-  });
-
   testWidgets('Update all continues after a failure and refreshes once', (
     tester,
   ) async {

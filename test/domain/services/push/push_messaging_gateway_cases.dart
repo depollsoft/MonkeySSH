@@ -120,27 +120,6 @@ void registerDomainServicesPushMessagingGatewayTests() {
         );
       });
 
-      test('retains only recognized SDK codes and HTTP failure statuses', () {
-        expect(appCheckFailureFields(failure('private-id', 'code: 403')), {
-          'code': 'unknown',
-        });
-        expect(
-          appCheckFailureFields(
-            failure(
-              'network-request-failed',
-              'HTTP status code: 429 private-id',
-            ),
-          ),
-          {'code': 'network-request-failed', 'httpStatus': 429},
-        );
-        expect(
-          appCheckFailureFields(
-            failure('server-unreachable', 'HTTP status code: 503 private-id'),
-          ),
-          {'code': 'server-unreachable', 'httpStatus': 503},
-        );
-      });
-
       test('separates Play failures, App Check rejection and throttling', () {
         for (final (message, expected) in [
           ('Integrity API error (-16)', PushRegistrationOutcome.playProject),

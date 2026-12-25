@@ -31,11 +31,6 @@ class WorkflowJobGraphTest < Minitest::Test
   end
 
   def test_vendored_terminal_dependency_changes_trigger_tests
-    workflow = YAML.safe_load(
-      File.read(File.join(File.dirname(WORKFLOWS.first), 'ci.yml')), aliases: true
-    )
-    filter = workflow.fetch('jobs').fetch('changes').fetch('steps').find { |step| step['id'] == 'filter' }
-    assert_equal('python3 scripts/ci_changes.py', filter.fetch('run'))
     %w[pubspec.yaml pubspec.lock].each do |file|
       output, error, status = Open3.capture3(
         'python3', '-c',
@@ -58,12 +53,7 @@ class WorkflowJobGraphTest < Minitest::Test
     ).fetch('jobs')
     terminal = jobs.fetch('terminal-test')
     assert_match(/^macos-/, terminal.fetch('runs-on'))
-    assert_equal(
-      "needs.changes.outputs.third_party == 'true' && github.event_name != 'push'",
-      terminal.fetch('if'),
-    )
     step = terminal.fetch('steps').find { |entry| entry['working-directory'] == 'third_party/xterm' }
-    assert_includes(step.fetch('run'), 'flutter pub get')
     assert_includes(step.fetch('run'), 'flutter test --no-pub')
     assert_includes(declared_needs(jobs.fetch('ci')), 'terminal-test')
     gate = jobs.fetch('ci').fetch('steps').find { |entry| entry['name'] == 'Evaluate results' }

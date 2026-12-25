@@ -70,15 +70,6 @@ void registerDomainServicesHostCliLaunchPreferencesServiceTests() {
       },
     );
 
-    test('stores and loads host CLI launch preferences', () async {
-      const preferences = HostCliLaunchPreferences(startInYoloMode: true);
-
-      await service.setPreferencesForHost(42, preferences);
-      final loaded = await service.getPreferencesForHost(42);
-
-      expect(loaded.startInYoloMode, isTrue);
-    });
-
     test(
       'returns default preferences when a host has no saved overrides',
       () async {

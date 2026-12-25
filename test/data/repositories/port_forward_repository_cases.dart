@@ -179,22 +179,6 @@ void registerPortForwardRepositoryTests() {
         expect(forward!.forwardType, 'local');
       });
 
-      test('remote forward type is stored correctly', () async {
-        final id = await repository.insert(
-          PortForwardsCompanion.insert(
-            name: 'Remote Forward',
-            hostId: testHostId,
-            forwardType: 'remote',
-            localPort: 3000,
-            remoteHost: '0.0.0.0',
-            remotePort: 3000,
-          ),
-        );
-
-        final forward = await repository.getById(id);
-        expect(forward!.forwardType, 'remote');
-      });
-
       test('autoStart defaults to false', () async {
         final id = await repository.insert(
           PortForwardsCompanion.insert(
@@ -260,24 +244,6 @@ void registerPortForwardRepositoryTests() {
         final stream = repository.watchByHostId(testHostId);
         final firstValue = await stream.first;
         expect(firstValue, hasLength(1));
-      });
-
-      test('insert multiple port forwards for same host', () async {
-        for (var i = 0; i < 5; i++) {
-          await repository.insert(
-            PortForwardsCompanion.insert(
-              name: 'Tunnel $i',
-              hostId: testHostId,
-              forwardType: 'local',
-              localPort: 8080 + i,
-              remoteHost: 'localhost',
-              remotePort: 80 + i,
-            ),
-          );
-        }
-
-        final forwards = await repository.getByHostId(testHostId);
-        expect(forwards, hasLength(5));
       });
 
       test('update returns false when port forward not exists', () async {

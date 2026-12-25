@@ -105,8 +105,6 @@ void registerWidgetTerminalPasteUploadStripTests() {
           tester.getSize(find.byType(TerminalPasteUploadStrip)).height,
           TerminalPasteUploadStrip.lineHeight,
         );
-        expect(find.byType(Text), findsNothing);
-        expect(find.byType(IconButton), findsNothing);
       });
 
       testWidgets('is indeterminate when the total is unknown', (tester) async {

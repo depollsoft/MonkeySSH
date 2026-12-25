@@ -13,35 +13,27 @@ void registerKeyboardDismissRouteObserverTests() {
         tester.testTextInput.log.any((call) => call.method == 'TextInput.hide');
 
     group('KeyboardDismissRouteObserver', () {
-      testWidgets('hides the keyboard after a pop when nothing is focused', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          const MaterialApp(home: Scaffold(body: SizedBox.shrink())),
-        );
-        final observer = KeyboardDismissRouteObserver();
-        tester.testTextInput.log.clear();
+      testWidgets(
+        'hides the keyboard after a pop or a push when nothing is focused',
+        (tester) async {
+          await tester.pumpWidget(
+            const MaterialApp(home: Scaffold(body: SizedBox.shrink())),
+          );
+          final observer = KeyboardDismissRouteObserver();
+          tester.testTextInput.log.clear();
 
-        observer.didPop(fakeRoute(), fakeRoute());
-        await tester.pump();
+          observer.didPop(fakeRoute(), fakeRoute());
+          await tester.pump();
 
-        expect(loggedHide(tester), isTrue);
-      });
+          expect(loggedHide(tester), isTrue);
 
-      testWidgets('hides the keyboard after a push when nothing is focused', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          const MaterialApp(home: Scaffold(body: SizedBox.shrink())),
-        );
-        final observer = KeyboardDismissRouteObserver();
-        tester.testTextInput.log.clear();
+          tester.testTextInput.log.clear();
+          observer.didPush(fakeRoute(), fakeRoute());
+          await tester.pump();
 
-        observer.didPush(fakeRoute(), fakeRoute());
-        await tester.pump();
-
-        expect(loggedHide(tester), isTrue);
-      });
+          expect(loggedHide(tester), isTrue);
+        },
+      );
 
       testWidgets('does not hide the keyboard while a text field is focused', (
         tester,

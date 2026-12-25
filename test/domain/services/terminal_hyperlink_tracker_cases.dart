@@ -413,23 +413,6 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
       });
 
       group('retained-link cap / LRU eviction', () {
-        test('caps retained hyperlinks at maxRetainedLinks', () {
-          const cap = 3;
-          final cappedTracker = TerminalHyperlinkTracker(maxRetainedLinks: cap)
-            ..attach(terminal);
-          terminal.onPrivateOSC = cappedTracker.handlePrivateOsc;
-
-          for (var i = 0; i < cap + 2; i++) {
-            terminal.write(
-              '\u001b]8;;https://example.com/$i\u0007'
-              'L$i'
-              '\u001b]8;;\u0007\n',
-            );
-          }
-
-          expect(cappedTracker.trackedHyperlinkCount, cap);
-        });
-
         test('oldest links are evicted; newest remain resolvable', () {
           const cap = 2;
           final cappedTracker = TerminalHyperlinkTracker(maxRetainedLinks: cap)

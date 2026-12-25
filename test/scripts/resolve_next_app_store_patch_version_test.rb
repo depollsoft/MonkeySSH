@@ -224,26 +224,14 @@ class AppStorePatchVersionTest < Minitest::Test
     )
   end
 
-  def test_rejects_an_editable_version_from_a_newer_version_line
-    error = assert_raises(AppStorePatchVersion::ResolutionError) do
-      resolve(
-        '0.2.0',
-        [version('0.3.0', 'PREPARE_FOR_SUBMISSION')]
-      )
+  def test_rejects_a_version_from_a_newer_version_line
+    %w[PREPARE_FOR_SUBMISSION WAITING_FOR_REVIEW].each do |state|
+      error = assert_raises(AppStorePatchVersion::ResolutionError, state) do
+        resolve('0.2.0', [version('0.3.0', state)])
+      end
+
+      assert_includes(error.message, 'does not match the requested 0.2.x', state)
     end
-
-    assert_includes(error.message, 'does not match the requested 0.2.x')
-  end
-
-  def test_rejects_a_locked_version_from_a_newer_version_line
-    error = assert_raises(AppStorePatchVersion::ResolutionError) do
-      resolve(
-        '0.2.0',
-        [version('0.3.0', 'WAITING_FOR_REVIEW')]
-      )
-    end
-
-    assert_includes(error.message, 'does not match the requested 0.2.x')
   end
 
   def test_rejects_a_non_numeric_base_version

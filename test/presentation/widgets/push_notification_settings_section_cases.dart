@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -685,79 +686,56 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       expect(find.text('Open Settings'), findsNothing);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-    testWidgets('iOS delivery status follows the last enabled host', (
-      tester,
-    ) async {
-      final controller = await _pump(
-        tester,
-        available: true,
-        state: const PushNotificationState(
+    testWidgets(
+      'hosts can be turned off one by one, and iOS delivery status follows the last one',
+      (tester) async {
+        final ios = defaultTargetPlatform == TargetPlatform.iOS;
+        final controller = await _pump(
+          tester,
           available: true,
-          loaded: true,
-          enabled: true,
-          disabledHostIds: {2},
-          registeredHostIds: {1},
-        ),
-      );
-      expect(find.text('Device registered'), findsOneWidget);
-      final first = find.byKey(const ValueKey('push-settings-host-1'));
-      final second = find.byKey(const ValueKey('push-settings-host-2'));
-      expect(tester.widget<SwitchListTile>(first).value, isTrue);
-      expect(tester.widget<SwitchListTile>(second).value, isFalse);
-      // State is spelled out, not only shown by the switch.
-      expect(
-        find.descendant(of: second, matching: find.text('Off')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: first,
-          matching: find.text('On for this workspace'),
-        ),
-        findsOneWidget,
-      );
+          state: const PushNotificationState(
+            available: true,
+            loaded: true,
+            enabled: true,
+            disabledHostIds: {2},
+            registeredHostIds: {1},
+          ),
+        );
+        expect(
+          find.text('Device registered'),
+          ios ? findsOneWidget : findsNothing,
+        );
+        final first = find.byKey(const ValueKey('push-settings-host-1'));
+        final second = find.byKey(const ValueKey('push-settings-host-2'));
+        expect(tester.widget<SwitchListTile>(first).value, isTrue);
+        expect(tester.widget<SwitchListTile>(second).value, isFalse);
+        // State is spelled out, not only shown by the switch.
+        expect(
+          find.descendant(of: second, matching: find.text('Off')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: first,
+            matching: find.text('On for this workspace'),
+          ),
+          findsOneWidget,
+        );
 
-      await tester.tap(first);
-      await tester.pumpAndSettle();
-      expect(controller.calls, ['host:1:false']);
-      expect(find.text('No hosts selected'), findsOneWidget);
-      expect(tester.widget<SwitchListTile>(first).value, isFalse);
-    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
-
-    testWidgets('hosts can be turned off one by one', (tester) async {
-      final controller = await _pump(
-        tester,
-        available: true,
-        state: const PushNotificationState(
-          available: true,
-          loaded: true,
-          enabled: true,
-          disabledHostIds: {2},
-          registeredHostIds: {1},
-        ),
-      );
-      final first = find.byKey(const ValueKey('push-settings-host-1'));
-      final second = find.byKey(const ValueKey('push-settings-host-2'));
-      expect(tester.widget<SwitchListTile>(first).value, isTrue);
-      expect(tester.widget<SwitchListTile>(second).value, isFalse);
-      // State is spelled out, not only shown by the switch.
-      expect(
-        find.descendant(of: second, matching: find.text('Off')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: first,
-          matching: find.text('On for this workspace'),
-        ),
-        findsOneWidget,
-      );
-
-      await tester.tap(first);
-      await tester.pumpAndSettle();
-      expect(controller.calls, ['host:1:false']);
-      expect(tester.widget<SwitchListTile>(first).value, isFalse);
-    });
+        await tester.tap(first);
+        await tester.pumpAndSettle();
+        expect(controller.calls, ['host:1:false']);
+        expect(
+          find.text('No hosts selected'),
+          ios ? findsOneWidget : findsNothing,
+        );
+        expect(tester.widget<SwitchListTile>(first).value, isFalse);
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+      }),
+    );
 
     testWidgets('send test notification reports the outcome', (tester) async {
       final controller = await _pump(

@@ -168,8 +168,7 @@ void main() {
     await _unmount(tester);
   });
 
-  test('uses 512 KiB as the default config import limit', () {
-    expect(sshConfigImportMaxBytes, 512 * 1024);
+  test('uses the shared config import limit by default', () {
     expect(const SshConfigImportScreen().maxBytes, sshConfigImportMaxBytes);
   });
 

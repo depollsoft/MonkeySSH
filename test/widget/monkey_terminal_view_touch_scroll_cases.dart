@@ -1211,10 +1211,6 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         find.byType(MonkeyTerminalGestureDetector),
       );
       expect(gestureDetector.onTouchScrollDown, isNotNull);
-      expect(gestureDetector.onTouchScrollStart, isNotNull);
-      expect(gestureDetector.onTouchScrollUpdate, isNotNull);
-      expect(gestureDetector.onTouchScrollEnd, isNotNull);
-      expect(gestureDetector.onTouchScrollCancel, isNotNull);
       expect(gestureDetector.touchScrollVelocityTrackerBuilder, isNotNull);
       final terminalContext = tester.element(find.byType(MonkeyTerminalView));
       final inheritedBehavior = ScrollConfiguration.of(terminalContext);

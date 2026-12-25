@@ -18,15 +18,6 @@ void registerAcpConcurrencyPolicyTests() {
         expect(decision, const AcpConcurrencyAllowed());
       });
 
-      test('allows reopening the same session without counting it twice', () {
-        final decision = policy.evaluate(
-          currentLiveSessionKeys: const {'session-a'},
-          candidateSessionKey: 'session-a',
-          isProUnlocked: false,
-        );
-        expect(decision, const AcpConcurrencyAllowed());
-      });
-
       test(
         'allows reopening one of several existing sessions after downgrade',
         () {

@@ -125,12 +125,6 @@ void registerPresentationWidgetsSnippetKeySenderTests() {
         expect(_send('enter', setup: _kittyAgent), '\r');
       });
 
-      test('marks Enter so the pacer keeps it apart from text', () {
-        final target = _terminal();
-        sendSnippetKey(target.terminal, parseSnippetKeyChord('enter')!);
-        expect(target.enterFlags, [true]);
-      });
-
       test('marks legacy Ctrl+M and Ctrl+J as Enter keystrokes', () {
         for (final token in ['ctrl+m', 'ctrl+j']) {
           final target = _terminal();

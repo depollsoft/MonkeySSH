@@ -66,7 +66,6 @@ void registerAcpNotificationLocationTests() {
 
         expect(uri.path, '/');
         expect(uri.queryParameters['tab'], 'connections');
-        expect(location.startsWith('/home'), isFalse);
       });
 
       test('notification tap deep-links to the native terminal', () {
@@ -84,7 +83,6 @@ void registerAcpNotificationLocationTests() {
         expect(uri.path, '/terminal/3');
         expect(uri.queryParameters[acpAgentChatSessionQueryKey], 'session-2');
         expect(uri.queryParameters.containsKey('tmuxSession'), isFalse);
-        expect(location.startsWith('/home'), isFalse);
       });
 
       test('notification tap preserves MonkeyMux session and window id', () {

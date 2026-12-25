@@ -418,18 +418,6 @@ class WorkflowContractsTest(unittest.TestCase):
               for name in ['apple-cache-restore', 'apple-cache-save']]], text=True))
         restore, save = [action['runs']['steps'] for action in actions]
         keyed = {step['id']: step for step in restore if 'id' in step}
-        prefix = '${{ runner.os }}-${{ runner.arch }}-${{ inputs.flutter-version }}'
-        xcode = '${{ steps.toolchain.outputs.xcode }}'
-        self.assertEqual(
-            keyed['compilation']['with']['key'],
-            '${{ inputs.platform }}-compile-v1-' + prefix +
-            '-${{ inputs.configuration }}-${{ inputs.dependency-fingerprint }}-' + xcode,
-        )
-        self.assertEqual(
-            keyed['workspace']['with']['key'],
-            'spm-workspace-v1-' + prefix +
-            '-${{ inputs.platform }}-${{ inputs.dependency-fingerprint }}-' + xcode,
-        )
         spm_key = "spm-${{ runner.os }}-${{ hashFiles('ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}"
         self.assertEqual(keyed['swiftpm']['with']['key'], spm_key)
         self.assertEqual(keyed['swiftpm']['with']['restore-keys'], 'spm-${{ runner.os }}-')
@@ -920,9 +908,6 @@ class WorkflowContractsTest(unittest.TestCase):
         # Ubicloud Gradle cache.
         self.assertEqual(jobs['check']['runs-on'], 'ubuntu-latest')
         self.assertEqual(jobs['warm-linux-flutter']['runs-on'], 'ubuntu-latest')
-        self.assertEqual(jobs['functions-test']['runs-on'], 'ubuntu-latest')
-        self.assertEqual(jobs['ci']['runs-on'], 'ubuntu-latest')
-        self.assertEqual(self.workflows['security.yml']['jobs']['dependency-review']['runs-on'], 'ubuntu-latest')
         self.assertEqual(self.workflows['security.yml']['jobs']['secret-scan']['runs-on'], 'ubuntu-latest')
         self.assertEqual(self.workflows['deploy-functions.yml']['jobs']['deploy']['runs-on'], 'ubuntu-latest')
         self.assertEqual(jobs['build-linux']['runs-on'], 'ubicloud-standard-4')

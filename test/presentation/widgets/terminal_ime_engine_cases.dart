@@ -1902,30 +1902,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         );
       }
 
-      test(
-        '${platform.name} shell completion action-first keeps additional Returns',
-        () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
-          await driver.receiveAction(TextInputAction.done);
-          await driver.flush();
-          driver.updateEditingValue(
-            _editingValue('pi\n\nxyz', selectionOffset: 7),
-          );
-          await driver.flush();
-          expect(
-            harness.terminalOutput.join(),
-            '${_terminalKeyOutput(TerminalKey.enter)}${_terminalKeyOutput(TerminalKey.enter)}xyz',
-          );
-        },
-      );
-
       for (final actionFirst in [false, true]) {
         test(
           '${platform.name} shell completion ignores a late empty reset acknowledgment after a forwarded tail, actionFirst=$actionFirst',
@@ -2286,27 +2262,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       );
     }
 
-    test('generated emoji scenarios use UTF-16 selection boundaries', () {
-      final scenarios = _buildGeneratedComparisonScenarios().where(
-        (scenario) => scenario.name.startsWith('emoji-boundary:'),
-      );
-      expect(
-        [
-          for (final scenario in scenarios)
-            [
-              for (final value in scenario.sequence)
-                (value.selection.baseOffset, value.selection.extentOffset),
-            ],
-        ],
-        [
-          [(14, 14), (3, 3), (4, 4)],
-          [(14, 14), (10, 10), (11, 11)],
-          [(14, 14), (3, 10), (5, 5)],
-          [(14, 14), (10, 10), (3, 3)],
-          [(14, 14), (3, 10), (3, 3)],
-        ],
-      );
-    });
     _batchTests();
     _pasteSplitTests();
     _dictationTests();

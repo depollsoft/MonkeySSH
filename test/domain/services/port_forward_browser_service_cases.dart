@@ -138,16 +138,6 @@ void registerUnitDomainServicesPortForwardBrowserServiceTests() {
     });
 
     group('buildPortForwardBrowserUriForBind', () {
-      test('builds an http URL for loopback forwards', () {
-        expect(
-          buildPortForwardBrowserUriForBind(
-            localHost: '127.0.0.1',
-            localPort: 8080,
-          ).toString(),
-          'http://127.0.0.1:8080',
-        );
-      });
-
       test('maps wildcard bind addresses to loopback', () {
         expect(
           buildPortForwardBrowserUriForBind(
@@ -169,6 +159,13 @@ void registerUnitDomainServicesPortForwardBrowserServiceTests() {
       });
 
       test('preserves distinct IPv4 loopback bind addresses', () {
+        expect(
+          buildPortForwardBrowserUriForBind(
+            localHost: '127.0.0.1',
+            localPort: 8080,
+          ).toString(),
+          'http://127.0.0.1:8080',
+        );
         expect(
           buildPortForwardBrowserUriForBind(
             localHost: '127.0.0.5',

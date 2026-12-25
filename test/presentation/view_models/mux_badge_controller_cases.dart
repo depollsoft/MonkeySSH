@@ -429,14 +429,5 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         ),
       );
     });
-
-    test('connectionCount reflects connectionIds length', () {
-      final data = makeRowData(
-        connectionIds: <int>[10, 20, 30],
-        isConnected: true,
-      );
-
-      expect(data.connectionCount, 3);
-    });
   });
 }

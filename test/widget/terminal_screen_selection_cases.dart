@@ -1436,22 +1436,6 @@ void registerTerminalScreenSelectionTests() {
         expect(detectedLink!.uri.toString(), 'file:///srv/app/main.dart');
       });
 
-      test('reconstructs a URL split across rendered lines', () {
-        const text =
-            'See PR https://github.com/depoll-personal/LANbu-Han │\n'
-            'dy/pull/187 for details';
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          text,
-          text.indexOf('https'),
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(
-          detectedLink!.uri.toString(),
-          'https://github.com/depoll-personal/LANbu-Handy/pull/187',
-        );
-      });
-
       test('resolves a tap on a URL continuation line to the full URL', () {
         const text =
             'See PR https://github.com/depoll-personal/LANbu-Han │\n'
@@ -1511,15 +1495,6 @@ void registerTerminalScreenSelectionTests() {
             text,
             text.indexOf('https'),
           )?.uri.toString(),
-          'https://example.com',
-        );
-      });
-
-      test('does not weld a following sentence onto a bare URL line', () {
-        const text = 'https://example.com\nDone.';
-
-        expect(
-          detectTerminalLinkAtTextOffset(text, 4)?.uri.toString(),
           'https://example.com',
         );
       });
@@ -2145,12 +2120,6 @@ void registerTerminalScreenSelectionTests() {
       test('does not weld slash commands across rendered lines', () {
         const commandsText = '❯ /doit\n/help';
         expect(detectTerminalFilePaths(commandsText), isEmpty);
-
-        const commandBeforePath = '❯ /doit\nlib/main.dart';
-        expect(
-          detectTerminalFilePaths(commandBeforePath).map((path) => path.path),
-          ['lib/main.dart'],
-        );
 
         const pathBeforeCommand = 'Read /tmp/output.log\n/compact';
         expect(

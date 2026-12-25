@@ -1056,23 +1056,6 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     );
 
     group('notification gating', () {
-      test('never notifies while the app is in the foreground', () async {
-        final key = await startSession(hostId: 1);
-        final taps = <AcpNotificationPayload>[];
-        notificationService.acpNotificationTaps.listen(taps.add);
-
-        connector.transports.values.single.requestPermission(
-          manager.state.byKeyValue(key.value)!.key.acpSessionId,
-        );
-        await _pump();
-
-        // Foreground by default; no notification should have been requested.
-        // We can't directly observe `showAcpNotification` without a plugin,
-        // but we can confirm no tap stream activity occurs from a shown
-        // notification (there is nothing to tap because nothing was shown).
-        expect(taps, isEmpty);
-      });
-
       test(
         'never notifies while backgrounded with no SSH path to the host',
         () async {

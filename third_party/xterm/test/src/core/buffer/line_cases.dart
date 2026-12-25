@@ -112,18 +112,6 @@ void registerBufferLineTests() {
   });
 
   group('BufferLine.getTrimmedLength()', () {
-    test('can get trimmed length', () {
-      final line = BufferLine(10);
-
-      final text = 'ABCDEF';
-
-      for (var i = 0; i < text.length; i++) {
-        line.setCodePoint(i, text.codeUnitAt(i));
-      }
-
-      expect(line.getTrimmedLength(), equals(text.length));
-    });
-
     test('can get trimmed length with wide characters', () {
       final terminal = Terminal();
       final text = '😀😁😂🤣😃';
@@ -133,7 +121,7 @@ void registerBufferLineTests() {
       expect(terminal.buffer.lines[0].getTrimmedLength(), equals(text.length));
     });
 
-    test('can handle length larger than the line', () {
+    test('can get trimmed length, also with a length larger than the line', () {
       final line = BufferLine(10);
 
       final text = 'ABCDEF';
@@ -142,6 +130,7 @@ void registerBufferLineTests() {
         line.setCodePoint(i, text.codeUnitAt(i));
       }
 
+      expect(line.getTrimmedLength(), equals(text.length));
       expect(line.getTrimmedLength(1000), equals(text.length));
     });
 
@@ -159,20 +148,6 @@ void registerBufferLineTests() {
   });
 
   group('BufferLine.resize', () {
-    test('can resize', () {
-      final line = BufferLine(10);
-
-      final text = 'ABCDEF';
-
-      for (var i = 0; i < text.length; i++) {
-        line.setCodePoint(i, text.codeUnitAt(i));
-      }
-
-      line.resize(20);
-
-      expect(line.length, equals(20));
-    });
-
     test(
       'full visible erase after shrink preserves retained grapheme extras and style hints',
       () {

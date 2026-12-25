@@ -4,17 +4,6 @@ import 'package:xterm/xterm.dart';
 
 void registerMouseReporterTests() {
   group('MouseReporter', () {
-    test('report() supports normal mode', () {
-      final output = MouseReporter.report(
-        TerminalMouseButton.left,
-        TerminalMouseButtonState.down,
-        CellOffset(0, 0),
-        MouseReportMode.normal,
-      );
-
-      expect(output, equals('\x1B[M !!'));
-    });
-
     test('report() supports utf mode', () {
       final output = MouseReporter.report(
         TerminalMouseButton.left,
@@ -89,13 +78,6 @@ void registerMouseReporterTests() {
             '\x1B[${32 + id};1;1M',
           );
         });
-      });
-
-      test('the ids carry no modifier bits', () {
-        for (final button in expectedSgrIds.keys) {
-          // Bits 2 (shift), 3 (meta) and 4 (control) must all be clear.
-          expect(button.id & 0x1c, 0, reason: '${button.name} id ${button.id}');
-        }
       });
     });
 

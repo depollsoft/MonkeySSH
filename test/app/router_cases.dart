@@ -168,60 +168,56 @@ void registerRouterTests() {
         '/upgrade',
       ];
 
-      for (final path in deepLinkPaths) {
-        test('blocks $path when locked', () {
+      test('blocks deep links when locked', () {
+        for (final path in deepLinkPaths) {
           expect(
             redirectForAuthState(
               authState: AuthState.locked,
               matchedLocation: path,
             ),
             '/lock',
+            reason: path,
           );
-        });
+        }
+      });
 
-        test('blocks $path while auth is still initializing', () {
+      test('blocks deep links while auth is still initializing', () {
+        for (final path in deepLinkPaths) {
           expect(
             redirectForAuthState(
               authState: AuthState.unknown,
               matchedLocation: path,
             ),
             '/lock',
+            reason: path,
           );
-        });
+        }
+      });
 
-        test('allows $path when unlocked', () {
+      test('allows deep links when unlocked', () {
+        for (final path in deepLinkPaths) {
           expect(
             redirectForAuthState(
               authState: AuthState.unlocked,
               matchedLocation: path,
             ),
             isNull,
+            reason: path,
           );
-        });
+        }
+      });
 
-        test('allows $path when auth is not configured', () {
+      test('allows deep links when auth is not configured', () {
+        for (final path in deepLinkPaths) {
           expect(
             redirectForAuthState(
               authState: AuthState.notConfigured,
               matchedLocation: path,
             ),
             isNull,
+            reason: path,
           );
-        });
-      }
-
-      // Terminal deep-links include extra query parameters; the redirect function
-      // receives only the path portion (matchedLocation), so these characterize
-      // that path matching works regardless of query parameters.
-      test('blocks terminal with tmux params when locked', () {
-        // matchedLocation strips query params; path alone is what matters.
-        expect(
-          redirectForAuthState(
-            authState: AuthState.locked,
-            matchedLocation: '/terminal/42',
-          ),
-          '/lock',
-        );
+        }
       });
 
       test('allows terminal with any hostId when unlocked', () {
@@ -663,98 +659,19 @@ void registerRouterTests() {
         },
       );
 
-      test(
-        'persistent router refresh behavior is deferred until notification '
-        'deep-links and lock back-stack safety are proven together',
-        () async {
-          container.read(authStateProvider);
-          await pumpEventQueue();
-          expect(container.read(authStateProvider), AuthState.notConfigured);
+      test('unlocking with a PIN moves auth from locked to unlocked', () async {
+        // Start locked.
+        when(() => authService.isAuthEnabled()).thenAnswer((_) async => true);
+        when(() => authService.verifyPin(any())).thenAnswer((_) async => true);
 
-          final routerBeforeLock = container.read(routerProvider);
+        container.read(authStateProvider);
+        await pumpEventQueue();
+        expect(container.read(authStateProvider), AuthState.locked);
 
-          container.read(authStateProvider.notifier).lockForAutoLock();
-          expect(container.read(authStateProvider), AuthState.locked);
-
-          final routerWhileLocked = container.read(routerProvider);
-          expect(routerWhileLocked, isNot(same(routerBeforeLock)));
-
-          expect(
-            redirectForAuthState(
-              authState: AuthState.locked,
-              matchedLocation: '/terminal/42',
-            ),
-            '/lock',
-            reason:
-                'Notification terminal deep-links remain fail-closed while '
-                'locked; a persistent router must preserve this before it can '
-                'keep back-stack state.',
-          );
-        },
-      );
-
-      test(
-        'new GoRouter after locking has redirect that sends to /lock',
-        () async {
-          container.read(authStateProvider);
-          await pumpEventQueue();
-
-          container.read(authStateProvider.notifier).lockForAutoLock();
-
-          final lockedRouter = container.read(routerProvider);
-
-          // The router carries the locked auth state in its redirect closure.
-          // Verify by calling redirectForAuthState with the locked state directly,
-          // which mirrors what the GoRouter redirect callback will do.
-          expect(
-            redirectForAuthState(
-              authState: AuthState.locked,
-              matchedLocation: '/settings',
-            ),
-            '/lock',
-            reason:
-                'After locking, any attempt to navigate to a non-lock route '
-                'is redirected to /lock.',
-          );
-
-          // Sanity-check the router itself is a valid GoRouter instance.
-          expect(lockedRouter, isA<GoRouter>());
-        },
-      );
-
-      test(
-        'new GoRouter after unlocking allows navigation past /lock',
-        () async {
-          // Start locked.
-          when(() => authService.isAuthEnabled()).thenAnswer((_) async => true);
-          when(() => authService.verifyPin(any()))
-              .thenAnswer((_) async => true);
-
-          container.read(authStateProvider);
-          await pumpEventQueue();
-          expect(container.read(authStateProvider), AuthState.locked);
-
-          // Unlock.
-          await container
-              .read(authStateProvider.notifier)
-              .unlockWithPin('1234');
-          expect(container.read(authStateProvider), AuthState.unlocked);
-
-          final unlockedRouter = container.read(routerProvider);
-          expect(unlockedRouter, isA<GoRouter>());
-
-          // Confirm redirect function mirrors the unlocked router's redirect.
-          expect(
-            redirectForAuthState(
-              authState: AuthState.unlocked,
-              matchedLocation: '/settings',
-            ),
-            isNull,
-            reason:
-                'After unlocking, navigation to any non-lock route is allowed.',
-          );
-        },
-      );
+        // Unlock.
+        await container.read(authStateProvider.notifier).unlockWithPin('1234');
+        expect(container.read(authStateProvider), AuthState.unlocked);
+      });
     });
   });
 }

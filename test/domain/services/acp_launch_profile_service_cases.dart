@@ -80,25 +80,17 @@ void registerDomainServicesAcpLaunchProfileServiceTests() {
           },
         );
 
-        test('builds bounded POSIX Hermes and OpenClaw probes', () {
-          final hermes = buildAcpLaunchProfileDiscoveryCommand(
-            support: acpHermesProvider.launchProfileSupport!,
-            isWindows: false,
-          );
-          expect(hermes, contains("printenv 'HERMES_HOME'"));
-          expect(hermes, contains("'.hermes'"));
-          expect(hermes, contains("'profiles'"));
-          expect(hermes, contains("'active_profile'"));
-          expect(hermes, isNot(contains('hermes profile list')));
-
-          final openClaw = buildAcpLaunchProfileDiscoveryCommand(
-            support: acpOpenClawProvider.launchProfileSupport!,
-            isWindows: false,
-          );
-          expect(openClaw, contains(r'"$HOME"'));
-          expect(openClaw, contains("'.openclaw-'*"));
-          expect(openClaw, contains('__MONKEYSSH_ACP_PROFILE__'));
-        });
+        test(
+          'POSIX Hermes probe reads HERMES_HOME without running the CLI',
+          () {
+            final hermes = buildAcpLaunchProfileDiscoveryCommand(
+              support: acpHermesProvider.launchProfileSupport!,
+              isWindows: false,
+            );
+            expect(hermes, contains("printenv 'HERMES_HOME'"));
+            expect(hermes, isNot(contains('hermes profile list')));
+          },
+        );
 
         test(
           'POSIX Hermes probe honors active profile and HERMES_HOME',

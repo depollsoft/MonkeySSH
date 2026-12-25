@@ -30,6 +30,7 @@ import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
@@ -680,9 +681,12 @@ void main() {
 
       // A caller arriving after invalidation must NOT join the obsolete probe;
       // it starts a fresh probe at the new revision and publishes 2.1.55.
+      // Only one low-priority command runs at a time, so a second one would
+      // wait here until the first had timed out.
       final postInvalidation = await service.probeInstalledVersion(
         session,
         claude,
+        priority: SshExecPriority.normal,
       );
       expect(postInvalidation, '2.1.55');
       expect(probeCalls, 2);
@@ -1836,6 +1840,7 @@ void main() {
           'startBridge',
           'releaseLegacyGuard:true',
         ]);
+        expect(connector.listBridgesCalls, 0);
 
         // If replacement fails after stopping the old bridge, the guard is
         // released with replacementStarted=false so sole-window cleanup does
@@ -1965,36 +1970,6 @@ void main() {
       );
       expect(connector.stoppedBridges, isEmpty);
       expect(connector.legacyGuardReleaseFlags, [false]);
-    });
-
-    test('legacy fallback passes waitForExit to stopBridge without polling listBridges', () async {
-      final connector = _RestartTestConnector(inPlaceSupported: false);
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _MemoryRecentSessions(),
-        isProUnlocked: () => true,
-      );
-      addTearDown(manager.dispose);
-
-      final started = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/work',
-      );
-      final oldKey = (started as AcpSessionLaunchStarted).key;
-      connector.events.clear();
-
-      final restarted = await manager.restartSession(oldKey);
-      expect(restarted, isA<AcpSessionLaunchStarted>());
-      expect(connector.stopWaitFlags, [true]);
-      expect(connector.listBridgesCalls, 0);
-      expect(connector.events, [
-        'resolveRestartLaunchArgv',
-        'acquireLegacyGuard',
-        'stopBridge:wait',
-        'startBridge',
-        'releaseLegacyGuard:true',
-      ]);
     });
 
     test('legacy fallback maps stopTimeout, keeps session tracked, and skips startBridge', () async {

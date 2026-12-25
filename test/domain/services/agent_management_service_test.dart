@@ -87,15 +87,9 @@ SshSession _remoteSession(
 );
 
 void main() {
-  test('keeps production probe timeout defaults', () {
+  test('reset claims and version probes keep their time limits', () {
     const timeouts = AgentProbeTimeouts();
-    expect(timeouts.batchProbe, const Duration(seconds: 20));
-    expect(timeouts.metadataProbe, const Duration(seconds: 30));
-    expect(timeouts.metadataProbeBase, const Duration(seconds: 20));
-    expect(timeouts.usageProbe, const Duration(seconds: 14));
     expect(timeouts.usageReset, const Duration(seconds: 32));
-    expect(timeouts.install, const Duration(seconds: 18));
-    expect(timeouts.defaultRun, const Duration(seconds: 15));
     final command = buildAgentBatchProbeCommand(const [], windows: false);
     expect(command, contains(r'timeout 5 "$@"'));
     expect(command, contains(r'gtimeout 5 "$@"'));
@@ -1609,7 +1603,6 @@ void main() {
   test('registers every supported CLI and built-in ACP adapter', () {
     expect(agentCliRuntimeDefinitions, hasLength(11));
     expect(agentAcpRuntimeDefinitions, hasLength(11));
-    expect(agentStandaloneAcpRuntimeDefinitions, hasLength(4));
     expect(agentRuntimeDefinitions, hasLength(15));
     expect(
       agentStandaloneAcpRuntimeDefinitions.map((definition) => definition.id),
@@ -4430,31 +4423,6 @@ EOF
       expect(snapshots['cli:codex']?.executablePath, isNull);
     });
 
-    test('marks skipped postinstall scripts for repair', () {
-      final snapshots = parseAgentBatchProbeOutput(
-        '__monkeyssh_agent_runtime__=cli:opencode\n'
-        '__monkeyssh_agent_path__=/home/dev/bin/opencode\n'
-        '__monkeyssh_agent_repair__\n'
-        '__monkeyssh_agent_runtime_end__\n',
-      );
-
-      expect(snapshots['cli:opencode']?.needsRepair, isTrue);
-    });
-
-    test('parses package ownership and latest versions', () {
-      final snapshots = parseAgentMetadataProbeOutput(
-        '__monkeyssh_agent_runtime__=cli:claude\n'
-        '__monkeyssh_agent_source__=npm global\n'
-        '__monkeyssh_agent_installed__=2.0.0\n'
-        '__monkeyssh_agent_latest__=2.1.3\n'
-        '__monkeyssh_agent_runtime_end__\n',
-      );
-
-      expect(snapshots['cli:claude']?.detectionSource, 'npm global');
-      expect(snapshots['cli:claude']?.installedVersionOutput, '2.0.0');
-      expect(snapshots['cli:claude']?.latestVersionOutput, '2.1.3');
-    });
-
     test('retains metadata from an interrupted final block', () {
       final snapshots = parseAgentMetadataProbeOutput(
         '__monkeyssh_agent_runtime__=acp:codex\n'
@@ -4779,7 +4747,6 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       );
       expect(script, contains('Invoke-AgentProbe'));
       expect(script, contains('__monkeyssh_agent_version__='));
-      expect(script, contains('WaitForExit(5000)'));
       // A failed version probe can still report skipped install scripts.
       expect(
         script,

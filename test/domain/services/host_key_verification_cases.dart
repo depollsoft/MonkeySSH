@@ -375,16 +375,6 @@ void registerDomainServicesHostKeyVerificationTests() {
           );
         });
 
-        test('fingerprint matches the SSH wire format SHA-256 convention', () {
-          // OpenSSH displays fingerprints as "SHA256:<base64-without-padding>".
-          // Verify the prefix and that no padding characters are present.
-          final keyBlob = _ed25519HostKeyBlob([1, 2, 3]);
-          final fingerprint = formatSshHostKeyFingerprint(keyBlob);
-
-          expect(fingerprint, startsWith('SHA256:'));
-          expect(fingerprint, isNot(contains('=')));
-        });
-
         test(
           'formatLegacySshHostKeyFingerprint produces colon-separated MD5',
           () {
@@ -398,14 +388,6 @@ void registerDomainServicesHostKeyVerificationTests() {
             );
           },
         );
-
-        test('SHA-256 and MD5 fingerprints differ for the same key blob', () {
-          final keyBlob = _ed25519HostKeyBlob([0xDE, 0xAD, 0xBE, 0xEF]);
-          final sha256fp = formatSshHostKeyFingerprint(keyBlob);
-          final md5fp = formatLegacySshHostKeyFingerprint(keyBlob);
-
-          expect(sha256fp, isNot(md5fp));
-        });
       });
     });
     registerHostKeyPromptTests();

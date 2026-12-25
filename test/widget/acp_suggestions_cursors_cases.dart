@@ -516,7 +516,6 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       );
       AcpForkPoint point(String cursor, AcpForkSide side) =>
           AcpForkPoint(cursorId: cursor, side: side, noun: 'tool call');
-      final forked = <String>[];
       await tester.pumpWidget(
         MaterialApp(
           theme: FluttyTheme.light,
@@ -530,7 +529,7 @@ void registerWidgetAcpSuggestionsCursorsTests() {
                   't2': [point('c-middle', AcpForkSide.after)],
                   't3': [point('c-after', AcpForkSide.after)],
                 },
-                onFork: (point) => forked.add(point.cursorId),
+                onFork: (_) {},
               ),
             ),
           ),
@@ -540,7 +539,6 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       // Tool rows show no corner; forks live on the messages around them.
       expect(find.byKey(const ValueKey('acp-entry-corner')), findsNothing);
       expect(find.byIcon(Icons.history_rounded), findsNothing);
-      expect(forked, isEmpty);
     });
   });
 

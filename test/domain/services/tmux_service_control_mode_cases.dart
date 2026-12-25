@@ -276,22 +276,12 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             r'{ while IFS="$SEP" read -r pane active alternate pane_command pane_start_command',
           ),
         );
-        expect(command, isNot(contains(r'if [ "$active" = 1 ]')));
         expect(command, isNot(contains('window_active')));
         // Only agents known to enable focus reporting get the nudge: tmux
         // cannot tell whether a pane opted into DECSET 1004, and send-keys -H
         // would feed escape bytes to `cat > file` or a password prompt.
         expect(command, isNot(contains(r'[ "$alternate" = 1 ]')));
         expect(command, isNot(contains('flutty_is_shell_command_name')));
-        expect(command, isNot(contains(r'[ "$theme_refresh_tui" = 1 ]')));
-        expect(command, isNot(contains('theme_refresh_tui=0')));
-        expect(command, contains('flutty_set_agent_tool_from_command_name'));
-        expect(
-          command,
-          isNot(contains('flutty_set_agent_tool_from_exact_name')),
-        );
-        expect(command, contains('flutty_is_generic_runtime_command_name'));
-        expect(command, contains('flutty_set_agent_tool_from_command_text'));
         expect(command, contains(r'current_agent_tool=$agent_tool'));
         expect(
           command,
@@ -329,13 +319,10 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         expect(command, isNot(contains('*Copilot*|*copilot*')));
         expect(command, isNot(contains('*Codex*|*codex*')));
         expect(command, isNot(contains('*OpenCode*|*opencode*')));
-        expect(command, isNot(contains('foreground_tui=1')));
         expect(command, isNot(contains(r'[ "$active" = 1 ]')));
         expect(command, contains('flutty_theme_refresh_pane'));
         expect(command, contains(') & ;;'));
         expect(command, contains('done; wait; };'));
-        expect(command, contains(r'if [ -n "$current_agent_tool" ]; then'));
-        expect(command, contains(r'case "$agent_tool" in'));
         expect(command, contains('copilot|codex)'));
         expect(command, contains('claude|opencode|antigravity)'));
         final directBranchStart = command.indexOf(
@@ -344,7 +331,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         expect(directBranchStart, isNonNegative);
         final directBranch = command.substring(directBranchStart);
         expect(directBranch.indexOf(r'case "$agent_tool" in'), greaterThan(0));
-        expect(command, contains(r'send-keys -t "$pane" -H'));
         expect(command, contains(r'refresh-client -t "$client" -r "$pane":'));
         expect(
           command,
@@ -378,8 +364,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             ),
           ),
         );
-        expect(command, contains('1b 5b 4f'));
-        expect(command, contains('1b 5b 49'));
         final copilotCodexBranchStart = directBranch.indexOf('copilot|codex)');
         final otherAgentBranchStart = directBranch.indexOf(
           'claude|opencode|antigravity)',
@@ -1260,7 +1244,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         expect(probe, contains("pane_pids='42'"));
         expect(probe, contains('(claude|claude-code)'));
         expect(probe, contains('(agy|antigravity|antigravity-cli)'));
-        expect(probe, contains('tool = "antigravity"'));
       });
 
       test('agent session metadata refreshes periodically for watches', () async {

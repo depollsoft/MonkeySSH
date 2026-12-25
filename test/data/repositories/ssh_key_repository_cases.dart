@@ -516,21 +516,6 @@ void registerSshKeyRepositoryTests() {
         expect(deleted, 0);
       });
 
-      test('watchAll emits updates when keys change', () async {
-        await repository.insert(
-          SshKeysCompanion.insert(
-            name: 'New Key',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 AAAA...',
-            privateKey: 'fixture-open-ssh-material...',
-          ),
-        );
-
-        final stream = repository.watchAll();
-        final firstValue = await stream.first;
-        expect(firstValue, hasLength(1));
-      });
-
       test('watchAll retains unreadable stored keys', () async {
         await repository.insert(
           SshKeysCompanion.insert(

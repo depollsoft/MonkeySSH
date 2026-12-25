@@ -189,13 +189,6 @@ void registerDomainModelsAcpSessionCursorsTests() {
       );
       expect(builder.snapshot().cursors['c2'], isNull);
     });
-
-    test('a rebuilt timeline starts without the old cursors', () {
-      final live = AcpTimelineBuilder()
-        ..apply(_update('c1', capabilities: _fork));
-      expect(live.snapshot().cursors.canFork('c1'), isTrue);
-      expect(AcpTimelineBuilder().snapshot().cursors.isEmpty, isTrue);
-    });
   });
 
   group('AcpTimelineBuilder rewind', () {

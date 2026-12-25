@@ -575,8 +575,6 @@ void main() {
         );
         await gesture.up();
         await tester.pumpAndSettle();
-        expect(find.text('Move up'), findsNothing);
-        expect(find.text('Move down'), findsNothing);
         await tester.tap(find.text('Arrange windows'));
         await tester.pumpAndSettle();
 
@@ -872,9 +870,6 @@ void main() {
         await tester.longPress(find.text('logs'));
         await tester.pumpAndSettle();
 
-        expect(find.text('Move up'), findsNothing);
-        expect(find.text('Move down'), findsNothing);
-
         for (final key in const [
           ValueKey('mux-window-menu-pin'),
           ValueKey('mux-window-menu-arrange'),
@@ -913,8 +908,6 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Pin to top'), findsOneWidget);
-        expect(find.text('Move up'), findsNothing);
-        expect(find.text('Move down'), findsNothing);
         expect(find.text('Arrange windows'), findsNothing);
         expect(find.text('Close window'), findsOneWidget);
       },

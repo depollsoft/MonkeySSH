@@ -122,10 +122,6 @@ void registerDomainServicesWifiNetworkServiceTests() {
         expect(encodeSkipJumpHostSsids(const ['​ho‎me﻿']), 'home');
       });
 
-      test('drops entries that contain only invisible characters', () {
-        expect(encodeSkipJumpHostSsids(const ['​‎﻿', 'home']), 'home');
-      });
-
       test('drops entries built only from variation selectors', () {
         // U+FE0F is a variation selector — invisible on its own.
         expect(encodeSkipJumpHostSsids(const ['️️️', 'home']), 'home');

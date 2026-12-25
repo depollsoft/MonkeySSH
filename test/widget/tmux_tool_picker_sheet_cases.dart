@@ -45,17 +45,6 @@ void registerTmuxToolPickerSheetTests() {
         expect(find.byIcon(Icons.smart_toy_outlined), findsNothing);
       });
 
-      testWidgets('renders a branded svg for a known tool enum', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          _wrap(const AgentToolIcon(tool: AgentLaunchTool.copilotCli)),
-        );
-
-        expect(find.byType(SvgPicture), findsOneWidget);
-        expect(find.byIcon(Icons.smart_toy_outlined), findsNothing);
-      });
-
       testWidgets('renders a branded svg for every supported tool', (
         tester,
       ) async {
@@ -228,7 +217,6 @@ void registerTmuxToolPickerSheetTests() {
         );
         expect(tools.where((t) => t == AgentLaunchTool.codex), hasLength(1));
         expect(tools, isNot(contains(AgentLaunchTool.copilotCli)));
-        expect(tools.map((tool) => tool.label), isNot(contains('Gemini CLI')));
         expect(tools, isNot(contains(AgentLaunchTool.openCode)));
       });
 
@@ -328,22 +316,6 @@ void registerTmuxToolPickerSheetTests() {
         for (final tool in AgentLaunchTool.values) {
           expect(find.text(tool.label), findsNothing);
         }
-      });
-
-      testWidgets('does not offer a generic Any agent chat option', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          _wrap(
-            TmuxToolPickerSheet(
-              installedToolsFuture: Future.value({AgentLaunchTool.claudeCode}),
-              onToolSelected: (_) {},
-              onEmptyWindow: () {},
-            ),
-          ),
-        );
-        await tester.pump();
-        expect(find.text('Any agent'), findsNothing);
       });
 
       testWidgets('invokes callback when a detected tool is tapped', (

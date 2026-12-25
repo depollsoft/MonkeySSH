@@ -1075,14 +1075,6 @@ void main() {}
     });
 
     group('AcpInlineImage', () {
-      testWidgets('renders in-memory bytes', (tester) async {
-        await tester.pumpWidget(
-          wrap(AcpInlineImage(image: AcpImageContent(bytes: _pngBytes))),
-        );
-        await settleImage(tester);
-        expect(find.byType(Image), findsOneWidget);
-      });
-
       testWidgets('decodes a data URI', (tester) async {
         const dataUri =
             'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC'

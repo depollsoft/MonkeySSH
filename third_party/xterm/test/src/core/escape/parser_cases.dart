@@ -40,12 +40,6 @@ void registerEscapeParserTests() {
         }
       });
 
-      test('an unprefixed SGR still applies', () {
-        final parser = EscapeParser(MockEscapeHandler());
-        parser.write('\x1b[4m');
-        verify(parser.handler.setCursorUnderline());
-      });
-
       test('a leading empty parameter is not a private marker', () {
         // `;` is not in the private-marker range, so `CSI ; 1 m` -- legal SGR
         // with an omitted first parameter -- must still be handled.

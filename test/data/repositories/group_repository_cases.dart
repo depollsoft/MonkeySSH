@@ -86,15 +86,6 @@ void registerGroupRepositoryTests() {
         final firstValue = await stream.first;
         expect(firstValue, hasLength(1));
       });
-
-      test('insert multiple groups', () async {
-        await repository.insert(GroupsCompanion.insert(name: 'Group 1'));
-        await repository.insert(GroupsCompanion.insert(name: 'Group 2'));
-        await repository.insert(GroupsCompanion.insert(name: 'Group 3'));
-
-        final groups = await repository.getAll();
-        expect(groups, hasLength(3));
-      });
     });
   });
 }

@@ -3689,8 +3689,6 @@ void registerAgentChatScreenTests({required int slice}) {
       }
       // Each pill names what it selects in a small caption above its value,
       // inside the same 40 px pill.
-      expect(find.text('Model'), findsNothing);
-      expect(find.text('Fast mode'), findsNothing);
       for (final caption in ['model', 'fast mode']) {
         final captionText = find.text(caption);
         expect(captionText.hitTestable(), findsOneWidget);

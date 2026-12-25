@@ -114,12 +114,6 @@ void registerDomainServicesSettingsServiceTests() {
           expect(value, isNull);
         });
 
-        test('setString stores value', () async {
-          await service.setString('test_key', 'test_value');
-          final value = await service.getString('test_key');
-          expect(value, 'test_value');
-        });
-
         test('setString overwrites existing value', () async {
           await service.setString('test_key', 'value1');
           await service.setString('test_key', 'value2');
@@ -161,16 +155,11 @@ void registerDomainServicesSettingsServiceTests() {
           expect(value, isFalse);
         });
 
-        test('setBool stores true value', () async {
+        test('setBool stores true and false', () async {
           await service.setBool('enabled', value: true);
-          final value = await service.getBool('enabled');
-          expect(value, isTrue);
-        });
-
-        test('setBool stores false value', () async {
+          expect(await service.getBool('enabled'), isTrue);
           await service.setBool('enabled', value: false);
-          final value = await service.getBool('enabled');
-          expect(value, isFalse);
+          expect(await service.getBool('enabled'), isFalse);
         });
 
         test('getBool returns default for non-boolean string', () async {
@@ -201,16 +190,11 @@ void registerDomainServicesSettingsServiceTests() {
           expect(value, isNull);
         });
 
-        test('getJson returns null for JSON arrays', () async {
+        test('getJson returns null for JSON that is not an object', () async {
           await service.setString('json_array', '[]');
-          final value = await service.getJson('json_array');
-          expect(value, isNull);
-        });
-
-        test('getJson returns null for JSON strings', () async {
+          expect(await service.getJson('json_array'), isNull);
           await service.setString('json_string', '"not an object"');
-          final value = await service.getJson('json_string');
-          expect(value, isNull);
+          expect(await service.getJson('json_string'), isNull);
         });
 
         test('setJson handles nested objects', () async {

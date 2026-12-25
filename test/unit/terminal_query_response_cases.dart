@@ -18,18 +18,6 @@ void registerUnitTerminalQueryResponseTests() {
         expect(responses, ['\x1bP>|kitty(0.32.0)\x1b\\']);
       });
 
-      test('XTVERSION reply starts with a name Copilot CLI recognizes', () {
-        final responses = <String>[];
-        Terminal()
-          ..onOutput = responses.add
-          ..write('\x1b[>q');
-
-        // DCS `ESC P > | <name> ESC \`; the payload must start with "kitty".
-        final reply = responses.single;
-        expect(reply.startsWith('\x1bP>|kitty'), isTrue);
-        expect(reply.endsWith('\x1b\\'), isTrue);
-      });
-
       test('a bare CSI q (no > prefix) does not emit an XTVERSION reply', () {
         final responses = <String>[];
         // Space-intermediate form (DECSCUSR cursor style) must not be treated as

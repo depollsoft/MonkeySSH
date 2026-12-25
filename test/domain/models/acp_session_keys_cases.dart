@@ -53,8 +53,6 @@ void registerAcpSessionKeysTests() {
           key.bridge,
           const AcpBridgeKey(host: AcpHostKey(3), bridgeId: 'bridge-9'),
         );
-        expect(key.hostId, 3);
-        expect(key.providerId, 'p');
       });
 
       test('value contains no transcript content, only identifiers', () {

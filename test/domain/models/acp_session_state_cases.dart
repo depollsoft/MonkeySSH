@@ -209,14 +209,6 @@ void registerDomainModelsAcpSessionStateTests() {
         // The non-fatal warning also survives the identity rebuild.
         expect(rebuilt.warning?.kind, AcpSessionErrorKind.replayOverflow);
       });
-
-      test('key defaults to the current key when omitted', () {
-        final state = base();
-        expect(
-          state.copyWith(status: AcpConnectionStatus.detached).key,
-          state.key,
-        );
-      });
     });
 
     group('defensive lists', () {

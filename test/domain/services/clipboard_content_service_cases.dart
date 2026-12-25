@@ -101,61 +101,6 @@ void registerClipboardContentServiceTests() {
 
         expect(service, isA<ClipboardContentService>());
       });
-
-      test('provider can be overridden with a stub in tests', () async {
-        final fakeBytes = Uint8List.fromList([9, 8, 7]);
-
-        final stub = _StubClipboardContentService(
-          name: 'stub.png',
-          bytes: fakeBytes,
-        );
-
-        final container = ProviderContainer(
-          overrides: [clipboardContentServiceProvider.overrideWithValue(stub)],
-        );
-        addTearDown(container.dispose);
-
-        final service = container.read(clipboardContentServiceProvider);
-        final result = await service.readContentUri('content://ignored');
-
-        expect(result.name, 'stub.png');
-        expect(result.bytes, fakeBytes);
-      });
-
-      test('provider override is isolated per ProviderContainer', () {
-        final container1 = ProviderContainer();
-        final container2 = ProviderContainer(
-          overrides: [
-            clipboardContentServiceProvider.overrideWith(
-              (ref) => _StubClipboardContentService(
-                name: 'override',
-                bytes: Uint8List(0),
-              ),
-            ),
-          ],
-        );
-        addTearDown(container1.dispose);
-        addTearDown(container2.dispose);
-
-        final service1 = container1.read(clipboardContentServiceProvider);
-        final service2 = container2.read(clipboardContentServiceProvider);
-
-        expect(service1, isNot(same(service2)));
-        expect(service1, isA<ClipboardContentService>());
-        expect(service2, isA<_StubClipboardContentService>());
-      });
     });
   });
-}
-
-/// Fake [ClipboardContentService] for use in provider override tests.
-class _StubClipboardContentService extends ClipboardContentService {
-  _StubClipboardContentService({required this.name, required this.bytes});
-
-  final String name;
-  final Uint8List bytes;
-
-  @override
-  Future<({String name, Uint8List bytes})> readContentUri(String uri) async =>
-      (name: name, bytes: bytes);
 }

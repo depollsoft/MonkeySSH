@@ -306,11 +306,6 @@ void registerDomainModelsTerminalThemeTests() {
     });
 
     group('TerminalThemes', () {
-      test('all returns non-empty list', () {
-        const themes = TerminalThemes.all;
-        expect(themes, isNotEmpty);
-      });
-
       test('darkThemes returns only dark themes', () {
         const themes = TerminalThemes.darkThemes;
         expect(themes, isNotEmpty);

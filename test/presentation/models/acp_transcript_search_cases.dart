@@ -143,15 +143,6 @@ void registerAcpTranscriptSearchTests() {
       expect(index.debugEntryTextBuilds, built);
     });
 
-    test('caps the number of matches', () {
-      final entries = [
-        AcpAssistantMessageEntry(id: 'many', markdown: 'a' * 50),
-      ];
-      final result = searchAcpTranscript(entries, 'a', maxMatches: 10);
-      expect(result.matches, hasLength(10));
-      expect(result.capped, isTrue);
-    });
-
     test('searches tool call subject and command presentation output', () {
       final entries = <AcpTimelineEntry>[
         AcpToolCallEntry(

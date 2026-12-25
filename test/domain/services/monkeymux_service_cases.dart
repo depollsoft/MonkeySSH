@@ -953,19 +953,6 @@ exit 17
         expect(window.hasAlert, isTrue);
       });
 
-      test('leaves windows without an alert flag un-alerted', () {
-        final window = parseMonkeyMuxWindowSnapshotForTesting({
-          'id': '@3',
-          'index': 2,
-          'name': 'shell',
-          'active': false,
-          'currentCommand': 'zsh',
-        });
-
-        expect(window, isNotNull);
-        expect(window!.hasAlert, isFalse);
-      });
-
       test('maps server-forwarded background notifications onto windows', () {
         final window = parseMonkeyMuxWindowSnapshotForTesting({
           'id': '@2',
@@ -1020,7 +1007,7 @@ exit 17
         },
       );
 
-      test('leaves pending notifications empty when the server omits them', () {
+      test('leaves alerts and pending notifications empty when the server omits them', () {
         final window = parseMonkeyMuxWindowSnapshotForTesting({
           'id': '@3',
           'index': 2,
@@ -1031,6 +1018,7 @@ exit 17
 
         expect(window, isNotNull);
         expect(window!.pendingNotifications, isEmpty);
+        expect(window.hasAlert, isFalse);
       });
     });
 

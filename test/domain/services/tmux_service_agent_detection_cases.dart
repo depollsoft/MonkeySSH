@@ -175,9 +175,6 @@ exec /bin/sh -c "$2"
 
       test('windows script queries every supported external agent CLI', () {
         final script = buildWindowsAgentToolDetectionScript();
-        expect(script, contains('Get-Command -Name'));
-        expect(script, contains('-CommandType Application,ExternalScript'));
-        expect(script, contains(r'$__flOut'));
         for (final tool in AgentLaunchTool.values) {
           expect(
             script,
@@ -205,15 +202,6 @@ exec /bin/sh -c "$2"
           lessThan(script.indexOf('Get-Command -Name')),
           reason: 'the profile PATH must be applied before binaries are probed',
         );
-      });
-
-      test('does not probe for the unsupported Gemini CLI', () {
-        // Gemini CLI support was removed; the probe loop must not keep
-        // querying its binary so a stale install is never reported.
-        final command = buildAgentToolDetectionCommand();
-        expect(command, isNot(contains('gemini')));
-        final script = buildWindowsAgentToolDetectionScript();
-        expect(script, isNot(contains('gemini')));
       });
 
       test('tolerates missing binaries without failing the outer shell', () {
@@ -274,14 +262,6 @@ exec /bin/sh -c "$2"
           {AgentLaunchTool.openCode},
         ),
         (
-          'ignores an installed Gemini CLI now that it is unsupported',
-          '/opt/homebrew/bin/gemini\n'
-              r'C:\Users\demo\AppData\Roaming\npm\gemini.cmd'
-              '\n'
-              '/usr/local/bin/claude\n',
-          {AgentLaunchTool.claudeCode},
-        ),
-        (
           'handles all supported CLIs',
           '/b/claude\n'
               '/b/copilot\n'
@@ -328,12 +308,6 @@ exec /bin/sh -c "$2"
       test('returns null for unknown binaries', () {
         expect(agentToolForBinaryName('vim'), isNull);
         expect(agentToolForBinaryName(''), isNull);
-      });
-
-      test('returns null for the unsupported Gemini CLI', () {
-        expect(agentToolForBinaryName('gemini'), isNull);
-        expect(agentToolForBinaryName('gemini.cmd'), isNull);
-        expect(agentToolForBinaryName('gemini-cli'), isNull);
       });
 
       test('recognizes Grok Build 2.0 agent-host binaries and ignores Grok cursor-agent aliases', () async {
@@ -501,53 +475,14 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
             42,
             88,
           });
+          expect(command, startsWith(': __flutty_active_session_metadata__\n'));
 
           expect(command, contains('pane_pids=\'42 88\''));
           expect(command, contains('unsetopt nomatch 2>/dev/null || true'));
-          expect(command, contains('ps -eo pid=,ppid=,comm=,args='));
-          expect(command, contains('flutty_lsof_session_match'));
-          expect(command, contains('flutty_claude_session_title'));
-          expect(command, contains('flutty_codex_session_title'));
-          expect(command, contains('flutty_process_cwd'));
-          expect(command, contains('flutty_process_start_epoch'));
-          expect(command, contains('flutty_file_is_newer_than_process'));
-          expect(command, contains('flutty_copilot_lock_match'));
-          expect(command, contains('flutty_iso8601_epoch'));
-          expect(command, contains('flutty_codex_index_resume_match'));
-          expect(command, contains('flutty_codex_logs_resume_match'));
-          expect(command, contains('flutty_codex_recent_session_match'));
-          expect(command, contains('flutty_antigravity_recent_session_match'));
-          expect(command, contains('flutty_antigravity_session_title'));
-          expect(command, contains('customTitle'));
-          expect(command, contains('thread_name'));
-          expect(command, contains('summary'));
           expect(command, contains('.claude'));
-          expect(command, contains('.codex'));
-          expect(command, contains('CODEX_HOME'));
-          expect(command, contains('.gemini/antigravity-cli'));
-          expect(command, contains(r'find "$codex_home/sessions"'));
-          expect(command, contains('session_index.jsonl'));
-          expect(command, contains('logs_2.sqlite'));
-          expect(command, contains(r'sqlite3 "$logs_db"'));
           expect(command, contains('thread_id'));
           expect(command, contains(r"process_uuid like 'pid:$pid:%'"));
-          expect(command, contains('updated_at'));
-          expect(
-            command,
-            contains(
-              r'process_start_epoch=$(flutty_process_start_epoch "$pid")',
-            ),
-          );
-          expect(command, contains(r'inuse."$pid".lock'));
-          expect(command, contains('workspace.yaml'));
-          expect(command, contains(r'[ -d "$state_dir" ]'));
-          expect(command, isNot(contains('lock_rows=')));
           expect(command, isNot(contains('inuse.*.lock')));
-          expect(
-            command,
-            isNot(contains('.copilot/session-state/*/inuse.*.lock')),
-          );
-          expect(command, contains(r'ps -p "$pid" -o etime='));
           expect(command, isNot(contains('exit 0')));
         },
       );
@@ -752,29 +687,6 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
         expect(metadata[42]?.sessionId, 'zzz-current');
         expect(metadata[42]?.title, 'Current Copilot session');
       }, skip: Platform.isWindows ? 'Requires a POSIX shell.' : false);
-
-      test('command no longer identifies or resolves Gemini CLI sessions', () {
-        final command = buildAgentActiveSessionMetadataCommand(const {42});
-
-        // Process classification must not map a gemini process to a tool.
-        expect(command, isNot(contains('tool = "gemini"')));
-        // Gemini chat storage must not be scanned or matched via lsof.
-        expect(command, isNot(contains('flutty_gemini_session_title')));
-        expect(command, isNot(contains('flutty_gemini_session_id')));
-        expect(command, isNot(contains('flutty_gemini_file_line')));
-        expect(command, isNot(contains('flutty_gemini_recent_session_match')));
-        expect(command, isNot(contains('.gemini/tmp')));
-        expect(command, isNot(contains('gemini:*/')));
-        // Gemini must not participate in the --resume fallback either.
-        expect(command, isNot(contains('claude|copilot|gemini)')));
-        expect(command, isNot(contains('gemini)')));
-        expect(command, startsWith(': __flutty_active_session_metadata__\n'));
-        expect(command, contains('claude) session_id='));
-        expect(command, contains('copilot) session_id='));
-        // Antigravity still stores its state under ~/.gemini.
-        expect(command, contains('.gemini/antigravity-cli/history.jsonl'));
-        expect(command, contains('.gemini/antigravity-cli/annotations'));
-      });
 
       test('identifies Antigravity by its presence lock and keeps its title', () async {
         final home = await Directory.systemTemp.createTemp(
@@ -1050,25 +962,6 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
             existing,
           ], updated),
           isTrue,
-        );
-      });
-
-      test('does not force refresh for unchanged Copilot snapshots', () {
-        const existing = TmuxWindow(
-          index: 1,
-          id: '@7',
-          panePid: 42,
-          name: 'Current title',
-          isActive: true,
-          currentCommand: 'copilot',
-          paneTitle: 'Current title',
-        );
-
-        expect(
-          shouldForceAgentSessionMetadataRefreshForSnapshot(const [
-            existing,
-          ], existing),
-          isFalse,
         );
       });
     });

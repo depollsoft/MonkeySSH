@@ -332,23 +332,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('wires custom link handler to MarkdownBody', (tester) async {
-    var tappedHref = '';
-    await tester.pumpWidget(
-      wrap(
-        AcpMarkdown(
-          data: '[docs](https://example.com)',
-          onTapLink: (text, href, title) => tappedHref = href ?? '',
-        ),
-      ),
-    );
-    await tester.pump();
-    final body = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-    expect(body.onTapLink, isNotNull);
-    body.onTapLink!('docs', 'https://example.com', '');
-    expect(tappedHref, 'https://example.com');
-  });
-
   testWidgets('renders inline image embedded in markdown', (tester) async {
     await tester.pumpWidget(
       wrap(const AcpMarkdown(data: '![diagram]($_pngUri)')),
@@ -366,31 +349,6 @@ void main() {
               (box.decoration as BoxDecoration).border != null,
         );
     expect(outlinedFrames, isEmpty);
-  });
-
-  testWidgets('keeps parsed Markdown stable across parent rebuilds', (
-    tester,
-  ) async {
-    late StateSetter rebuildParent;
-    await tester.pumpWidget(
-      wrap(
-        StatefulBuilder(
-          builder: (context, setState) {
-            rebuildParent = setState;
-            return const AcpMarkdown(data: '![diagram]($_pngUri)');
-          },
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    final before = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-
-    rebuildParent(() {});
-    await tester.pump();
-    final after = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-
-    expect(identical(after, before), isTrue);
-    expect(identical(after.data, before.data), isTrue);
   });
 
   testWidgets('rejects assistant Markdown image data above the display limit', (

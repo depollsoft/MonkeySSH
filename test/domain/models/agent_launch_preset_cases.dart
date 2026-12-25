@@ -397,15 +397,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
         );
       });
 
-      test('builds command for codex tool', () {
-        const preset = AgentLaunchPreset(
-          tool: AgentLaunchTool.codex,
-          workingDirectory: '~/project',
-        );
-
-        expect(buildAgentLaunchCommand(preset), r'cd "$HOME/project" && codex');
-      });
-
       test('builds command for openCode tool', () {
         const preset = AgentLaunchPreset(
           tool: AgentLaunchTool.openCode,

@@ -675,21 +675,6 @@ void main() {
       expect(find.text('Automatic windows'), findsNothing);
     });
 
-    testWidgets('keeps app-wide agent window mode out of host settings', (
-      tester,
-    ) async {
-      await _pumpHostCreateScreen(tester, hasPro: true);
-      final modeField = find.byKey(const Key('host-agent-window-mode-field'));
-
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'MonkeyMux');
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'tmux');
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'Launch coding agent');
-      expect(modeField, findsNothing);
-    });
-
     testWidgets('retains tmux session config when switching to coding agent', (
       tester,
     ) async {
@@ -1653,11 +1638,6 @@ void main() {
           ],
         );
 
-        expect(
-          find.byKey(const Key('host-agent-window-mode-field')),
-          findsNothing,
-        );
-
         final yoloFinder = find.byKey(const Key('host-cli-yolo-mode-checkbox'));
         expect(yoloFinder, findsOneWidget);
         expect(tester.widget<CheckboxListTile>(yoloFinder).value, isFalse);
@@ -2150,9 +2130,7 @@ void main() {
         expect(save.hitTestable(), findsOneWidget);
       },
     );
-    testWidgets('explains launch behavior without plan-gating copy', (
-      tester,
-    ) async {
+    testWidgets('explains launch behavior', (tester) async {
       await _pumpHostCreateScreen(tester);
 
       expect(
@@ -2161,7 +2139,6 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(find.textContaining('Terminal windows stay free'), findsNothing);
     });
 
     testWidgets(

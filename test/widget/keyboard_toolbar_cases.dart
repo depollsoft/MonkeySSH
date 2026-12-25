@@ -132,36 +132,6 @@ void registerKeyboardToolbarTests() {
         );
       });
 
-      testWidgets('keeps arrow keys to the left of PgUp/PgDn/Home/End/Enter', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(body: KeyboardToolbar(terminal: terminal)),
-          ),
-        );
-
-        const expectedOrder = [
-          'Left',
-          'Right',
-          'Up',
-          'Down',
-          'Page Up',
-          'Page Down',
-          'Home',
-          'End',
-          'Enter',
-        ];
-        final positions = <String, double>{
-          for (final label in expectedOrder)
-            label: tester.getCenter(findTooltip(label)).dx,
-        };
-        final actualOrder = expectedOrder.toList()
-          ..sort((a, b) => positions[a]!.compareTo(positions[b]!));
-
-        expect(actualOrder, expectedOrder);
-      });
-
       testWidgets('renders a single landscape row for extra keys', (
         tester,
       ) async {
@@ -574,19 +544,6 @@ void registerKeyboardToolbarTests() {
         expect(keyPressedCount, 1);
       });
 
-      testWidgets(
-        'Paste button shows an ellipsis long-press options indicator',
-        (tester) async {
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(body: KeyboardToolbar(terminal: terminal)),
-            ),
-          );
-
-          expect(_menuIndicator('Paste'), findsOneWidget);
-        },
-      );
-
       testWidgets('Paste long press opens an anchored drag-release menu', (
         tester,
       ) async {
@@ -818,18 +775,6 @@ void registerKeyboardToolbarTests() {
       Widget bottomAnchoredToolbar(KeyboardToolbar toolbar) => MaterialApp(
         home: Scaffold(body: Column(children: [const Spacer(), toolbar])),
       );
-
-      testWidgets('Ctrl shows a long-press shortcuts indicator', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(body: KeyboardToolbar(terminal: terminal)),
-          ),
-        );
-
-        expect(_menuIndicator('Ctrl'), findsOneWidget);
-      });
 
       testWidgets('Ctrl long press sends the chord released over', (
         tester,

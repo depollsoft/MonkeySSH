@@ -334,9 +334,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
     });
 
     test('detects video fixtures for placeholder icon coverage', () {
-      expect(isPreviewableVideoFileName('demo.mp4'), isTrue);
-      expect(isPreviewableVideoFileName('demo.MOV'), isTrue);
-      expect(isPreviewableVideoFileName('demo.webm'), isTrue);
       expect(isPreviewableVideoFileName('demo.avi'), isFalse);
       expect(isPreviewableVideoFileName('demo.png'), isFalse);
       expect(
@@ -612,13 +609,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       expect(
         sftpTimeoutMessage('listing "/home/demo"'),
         'Timed out listing "/home/demo". The SSH connection may be stale; reconnect and try again.',
-      );
-    });
-
-    test('resolves directory taps as navigation', () {
-      expect(
-        resolveSftpFileTapIntent(isDirectory: true, filename: 'Documents'),
-        SftpFileTapIntent.navigate,
       );
     });
 

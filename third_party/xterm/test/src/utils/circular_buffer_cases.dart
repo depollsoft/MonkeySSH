@@ -32,13 +32,6 @@ extension ToIndexedValue<T> on T {
 
 void registerCircularBufferTests() {
   group("IndexAwareCircularBuffer", () {
-    test("normal creation test", () {
-      final cl = IndexAwareCircularBuffer<IndexedValue<int>>(1000);
-
-      expect(cl, isNotNull);
-      expect(cl.maxLength, 1000);
-    });
-
     test("circle works", () {
       final cl = IndexAwareCircularBuffer<IndexedValue<int>>(10);
       expect(cl.maxLength, 10);

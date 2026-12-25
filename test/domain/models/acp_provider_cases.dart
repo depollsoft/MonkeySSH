@@ -323,7 +323,6 @@ void registerDomainModelsAcpProviderTests() {
       });
 
       test('built-in providers expose terminal-auth command metadata', () {
-        expect(acpCopilotCliProvider.terminalAuthCommand, isNotNull);
         expect(acpOpenCodeProvider.terminalAuthCommand, isNotNull);
         expect(acpClaudeAgentProvider.terminalAuthCommand?.argv, [
           'claude',

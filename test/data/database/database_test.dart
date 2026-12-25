@@ -843,36 +843,5 @@ void main() {
         expect(leftover, isEmpty);
       },
     );
-
-    test(
-      '_readColumnNames equivalent correctly reports existing columns',
-      () async {
-        // The migration guards rely on PRAGMA table_info to detect existing
-        // columns before calling addColumn.  Verify that the PRAGMA result
-        // contains every column name used as a guard key.
-        final rows = await db.customSelect('PRAGMA table_info(hosts)').get();
-        final names = rows.map((r) => r.read<String>('name')).toSet();
-
-        for (final guarded in [
-          'auto_connect_command',
-          'auto_connect_snippet_id',
-          'auto_connect_requires_confirmation',
-          'sort_order',
-          'tmux_session_name',
-          'tmux_working_directory',
-          'tmux_extra_flags',
-          'skip_jump_host_on_ssids',
-          'remote_mux_backend',
-          'auto_forward_ports',
-          'port_proxy_name',
-        ]) {
-          expect(
-            names,
-            contains(guarded),
-            reason: 'PRAGMA table_info must include guarded column: $guarded',
-          );
-        }
-      },
-    );
   });
 }

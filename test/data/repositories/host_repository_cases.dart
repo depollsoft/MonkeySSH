@@ -1199,20 +1199,6 @@ void registerHostRepositoryTests() {
         final result = await repository.updateLastConnected(999);
         expect(result, isFalse);
       });
-
-      test('watchAll emits updates', () async {
-        await repository.insert(
-          HostsCompanion.insert(
-            label: 'Test Server',
-            hostname: '192.168.1.1',
-            username: 'admin',
-          ),
-        );
-
-        final stream = repository.watchAll();
-        final firstValue = await stream.first;
-        expect(firstValue, hasLength(1));
-      });
     });
   });
 }

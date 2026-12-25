@@ -407,31 +407,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
       });
 
       testWidgets(
-        'selection visibility: scrolls right when caret is off screen',
-        (tester) async {
-          // Build a long single line so the content exceeds the viewport.
-          final longText = 'x' * 200;
-          final scrollController = ScrollController();
-          final controller = TextEditingController(text: longText)
-            ..selection = TextSelection.collapsed(offset: longText.length);
-          addTearDown(controller.dispose);
-          addTearDown(scrollController.dispose);
-
-          await tester.pumpWidget(
-            buildEditor(
-              controller: controller,
-              horizontalScrollController: scrollController,
-            ),
-          );
-          await tester.pump(); // layout + post-frame callbacks
-
-          // The scroll controller should be at a non-negative offset (scrolled
-          // right or already at 0 if text fits within the test viewport).
-          expect(scrollController.offset, greaterThanOrEqualTo(0));
-        },
-      );
-
-      testWidgets(
         'selection visibility: no scroll when caret is already visible',
         (tester) async {
           final scrollController = ScrollController();

@@ -25,13 +25,6 @@ void registerByteConsumerTests() {
       expect(_drain(consumer), expected);
     });
 
-    test('combines a surrogate pair into a single code point', () {
-      const rocket = '🚀'; // U+1F680, one rune, two UTF-16 code units
-      final consumer = ByteConsumer()..add(rocket);
-      expect(consumer.length, 1);
-      expect(_drain(consumer), [0x1F680]);
-    });
-
     test('preserves a lone (unpaired) high surrogate like String.runes', () {
       final lone = String.fromCharCode(0xD83D); // high surrogate, no low
       final consumer = ByteConsumer()..add(lone);

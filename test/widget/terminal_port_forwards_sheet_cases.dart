@@ -540,7 +540,6 @@ void registerTerminalPortForwardsSheetTests() {
       expect(find.text('Add Port Forward'), findsOneWidget);
       expect(find.text('Forward Type'), findsOneWidget);
       expect(find.text('Remote'), findsWidgets);
-      expect(find.byType(DropdownButtonFormField<int>), findsNothing);
       expect(
         tester.widget<BottomSheet>(find.byType(BottomSheet).last).enableDrag,
         isFalse,

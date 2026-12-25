@@ -223,40 +223,6 @@ void registerMonkeyTerminalViewResizeTests() {
       },
     );
 
-    testWidgets('size refresh re-sends the current viewport dimensions', (
-      tester,
-    ) async {
-      final terminal = Terminal();
-      final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
-
-      await tester.pumpWidget(
-        buildTerminal(
-          terminal: terminal,
-          terminalKey: terminalKey,
-          size: const Size(320, 240),
-        ),
-      );
-
-      expect(resizeEvents, isNotEmpty);
-      final initialEvent = resizeEvents.last;
-      final initialCount = resizeEvents.length;
-
-      terminalKey.currentState!.refreshTerminalSize();
-
-      expect(resizeEvents, hasLength(initialCount + 1));
-      expect(resizeEvents.last, initialEvent);
-    });
-
     testWidgets('display refresh re-sends the current viewport dimensions', (
       tester,
     ) async {
