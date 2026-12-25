@@ -3839,7 +3839,7 @@ func commandLineRunsAgent(argv []string, tool string) bool {
 		return true
 	}
 	// A versioned interpreter, such as python3.12, is still that runtime.
-	runtime := strings.TrimRight(cleanProcessCommandName(argv[0]), "0123456789.")
+	runtime := strings.TrimRight(executableName(argv[0]), "0123456789.")
 	if !isGenericRuntimeCommandName(runtime) {
 		return false
 	}
@@ -19311,14 +19311,20 @@ func cleanProcessCommandName(value string) string {
 		if command == "" {
 			continue
 		}
-		command = strings.Fields(command)[0]
-		command = strings.Trim(command, `"'`)
-		command = filepath.Base(command)
-		command = strings.TrimSuffix(command, ".exe")
-		command = strings.TrimSuffix(command, ".js")
-		return command
+		return executableName(strings.Fields(command)[0])
 	}
 	return ""
+}
+
+// executableName is cleanProcessCommandName for a single executable path,
+// whose directories may have spaces in their names.
+func executableName(path string) string {
+	path = strings.Trim(path, `"'`)
+	if path == "" {
+		return ""
+	}
+	name := strings.TrimSuffix(filepath.Base(path), ".exe")
+	return strings.TrimSuffix(name, ".js")
 }
 
 func agentCommandNameFromProcessArgs(args string) string {
@@ -19519,7 +19525,7 @@ func commandNameFromShellCommand(command string) string {
 	if isGrokUnifiedBinaryPath(token) {
 		return "grok"
 	}
-	return cleanProcessCommandName(token)
+	return executableName(token)
 }
 
 func leadingShellToken(value string) string {
