@@ -940,10 +940,30 @@ type mcpUiServerEntry struct {
 func (e *mcpUiServerEntry) usage() (connected bool, lastRequest int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.httpProxy != nil {
-		return e.httpProxy.openRequests.Load() > 0, e.httpProxy.lastRequest.Load()
+	if p := e.httpProxy; p != nil {
+		p.mu.RLock()
+		defer p.mu.RUnlock()
+		return p.openRequests > 0, p.lastRequest
 	}
 	return e.stdioConn != nil, 0
+}
+
+// closeIfIdle closes the server and reports true unless it is in use. The
+// check and the close are one step, so a request that has begun is never cut
+// off and none begins on a server that is closing.
+func (e *mcpUiServerEntry) closeIfIdle() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stdioConn != nil {
+		return false
+	}
+	if e.httpProxy != nil {
+		if !e.httpProxy.closeIfIdle() {
+			return false
+		}
+		e.httpProxy = nil
+	}
+	return true
 }
 
 func (e *mcpUiServerEntry) setSessionID(sessionID string) {
@@ -1181,24 +1201,28 @@ func (state *mcpUiBridgeState) makeRoomLocked() bool {
 	if len(state.byID) < mcpUiMaxServersPerBridge {
 		return true
 	}
-	var unused *mcpUiServerEntry
-	var unusedSince int64
-	for _, entry := range state.byID {
-		if !entry.stale {
-			continue
+	for {
+		var unused *mcpUiServerEntry
+		var unusedSince int64
+		for _, entry := range state.byID {
+			if !entry.stale {
+				continue
+			}
+			connected, lastRequest := entry.usage()
+			if !connected && (unused == nil || lastRequest < unusedSince) {
+				unused, unusedSince = entry, lastRequest
+			}
 		}
-		connected, lastRequest := entry.usage()
-		if !connected && (unused == nil || lastRequest < unusedSince) {
-			unused, unusedSince = entry, lastRequest
+		if unused == nil {
+			return false
+		}
+		// Look again if the agent began to use this one just now.
+		if unused.closeIfIdle() {
+			delete(state.byID, unused.id)
+			delete(state.byToken, unused.token)
+			return true
 		}
 	}
-	if unused == nil {
-		return false
-	}
-	delete(state.byID, unused.id)
-	delete(state.byToken, unused.token)
-	unused.close()
-	return true
 }
 
 func (state *mcpUiBridgeState) markSessionStaleLocked(sessionID string) {
@@ -1980,9 +2004,10 @@ type mcpUiHTTPProxy struct {
 	mu              sync.RWMutex
 	sessionID       string
 	protocolVersion string
+	openRequests    int
+	lastRequest     int64
+	retired         bool
 	rpcSeq          atomic.Uint64
-	lastRequest     atomic.Int64
-	openRequests    atomic.Int64
 	closeOnce       sync.Once
 }
 
@@ -2135,7 +2160,11 @@ func (p *mcpUiHTTPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	defer p.beginRequest()()
+	if !p.beginRequest() {
+		http.Error(w, "MCP server is closed", http.StatusServiceUnavailable)
+		return
+	}
+	defer p.endRequest()
 	p.recordSessionHeaders(r.Header, nil)
 
 	switch r.Method {
@@ -2378,12 +2407,35 @@ func (p *mcpUiHTTPProxy) relaySSEStream(w http.ResponseWriter, body io.Reader) {
 	}
 }
 
-// beginRequest counts a request from the agent or an app view as open until the
-// returned function is called.
-func (p *mcpUiHTTPProxy) beginRequest() (end func()) {
-	p.openRequests.Add(1)
-	p.lastRequest.Store(time.Now().UnixNano())
-	return func() { p.openRequests.Add(-1) }
+// beginRequest counts a request from the agent or an app view as open until
+// endRequest. It reports false once closeIfIdle has closed the proxy.
+func (p *mcpUiHTTPProxy) beginRequest() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.retired {
+		return false
+	}
+	p.openRequests++
+	p.lastRequest = time.Now().UnixNano()
+	return true
+}
+
+func (p *mcpUiHTTPProxy) endRequest() {
+	p.mu.Lock()
+	p.openRequests--
+	p.mu.Unlock()
+}
+
+// closeIfIdle closes the proxy and reports true unless a request is open.
+func (p *mcpUiHTTPProxy) closeIfIdle() bool {
+	p.mu.Lock()
+	p.retired = p.openRequests == 0
+	idle := p.retired
+	p.mu.Unlock()
+	if idle {
+		p.close()
+	}
+	return idle
 }
 
 func (p *mcpUiHTTPProxy) callRPC(
@@ -2392,7 +2444,10 @@ func (p *mcpUiHTTPProxy) callRPC(
 	params json.RawMessage,
 	maxBytes int,
 ) (json.RawMessage, json.RawMessage, error) {
-	defer p.beginRequest()()
+	if !p.beginRequest() {
+		return nil, nil, errors.New("MCP HTTP proxy is closed")
+	}
+	defer p.endRequest()
 	reqID := mcpUiBridgeRPCPrefix + strconv.FormatUint(p.rpcSeq.Add(1), 10)
 	reqIDJSON, err := json.Marshal(reqID)
 	if err != nil {

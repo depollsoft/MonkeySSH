@@ -617,7 +617,9 @@ func TestMcpUiServersStayWrappedHoweverOftenASessionIsSetUp(t *testing.T) {
 						}
 					}()
 					<-requestStarted
-					entry.httpProxy.lastRequest.Store(1)
+					entry.httpProxy.mu.Lock()
+					entry.httpProxy.lastRequest = 1
+					entry.httpProxy.mu.Unlock()
 					continue
 				}
 				conn, peer := net.Pipe()
@@ -699,13 +701,24 @@ func TestMcpUiAppRequestKeepsAnHTTPServerInUse(t *testing.T) {
 	}()
 	<-requestStarted
 	inUse, lastRequest := entry.usage()
+	closed := entry.closeIfIdle()
 	close(endRequest)
 	<-done
 	if !inUse || lastRequest == 0 {
 		t.Fatalf("during an app's request: in use %t, last request %d", inUse, lastRequest)
 	}
+	if closed {
+		t.Fatal("the server was closed during a request")
+	}
 	if inUse, _ := entry.usage(); inUse {
 		t.Fatal("still in use after the request")
+	}
+	if !entry.closeIfIdle() {
+		t.Fatal("the idle server was not closed")
+	}
+	// A caller that looked the proxy up before it closed gets no request in.
+	if _, _, err := proxy.callRPC(t.Context(), "resources/read", nil, 4096); err == nil {
+		t.Fatal("a request began on a closed server")
 	}
 }
 
