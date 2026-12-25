@@ -250,7 +250,33 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return hash;
   }
 
-  _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(int row) {
+  /// Starts a scan that several [_buildTerminalPathTapSnapshot] calls can share
+  /// for as long as the buffer does not change.
+  _TerminalPathScan _startTerminalPathScan() {
+    final buffer = _terminal.buffer;
+    final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
+    ({String text, List<int> columnOffsets}) lineSnapshotAt(int lineIndex) =>
+        lineSnapshots.putIfAbsent(
+          lineIndex,
+          () => _buildNativeSelectionLineSnapshot(
+            buffer.lines[lineIndex],
+            buffer.viewWidth,
+          ),
+        );
+    return (
+      lineSnapshotAt: lineSnapshotAt,
+      rowRanges: TerminalPathRowRangeScan(
+        lineCount: buffer.height,
+        isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
+        lineTextAt: (lineIndex) => lineSnapshotAt(lineIndex).text,
+      ),
+    );
+  }
+
+  _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(
+    int row, {
+    _TerminalPathScan? scan,
+  }) {
     final buffer = _terminal.buffer;
     if (row < 0 || row >= buffer.height) {
       return null;
@@ -289,23 +315,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       return cached.snapshot;
     }
 
-    final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
-    ({String text, List<int> columnOffsets}) lineSnapshotAt(int lineIndex) =>
-        lineSnapshots.putIfAbsent(
-          lineIndex,
-          () => _buildNativeSelectionLineSnapshot(
-            buffer.lines[lineIndex],
-            buffer.viewWidth,
-          ),
-        );
-    String lineTextAt(int lineIndex) => lineSnapshotAt(lineIndex).text;
-
-    final rowRange = resolveTerminalPathSnapshotRowRange(
-      lineCount: buffer.height,
-      row: row,
-      isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
-      lineTextAt: lineTextAt,
-    );
+    final (:lineSnapshotAt, :rowRanges) = scan ?? _startTerminalPathScan();
+    final rowRange = rowRanges.resolve(row);
     final startRow = rowRange.startRow;
     final endRow = rowRange.endRow;
     final signatureStartRow = rowRange.signatureStartRow;
@@ -876,6 +887,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     final underlines =
         <({String path, TerminalTextUnderline underline, Rect touchRect})>[];
     final buffer = _terminal.buffer;
+    final scan = _startTerminalPathScan();
     var row = rowRange.first;
     while (row <= rowRange.last) {
       // Skip single, non-wrapped rows that contain no path-like characters.
@@ -889,7 +901,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         row++;
         continue;
       }
-      final pathSnapshot = _buildTerminalPathTapSnapshot(row);
+      final pathSnapshot = _buildTerminalPathTapSnapshot(row, scan: scan);
       if (pathSnapshot == null) {
         row++;
         continue;
