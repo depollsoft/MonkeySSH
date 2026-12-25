@@ -248,6 +248,60 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       expect(channels.last.frames.first.containsKey('takeover'), isFalse);
     });
 
+    // What a bridge answers a hello whose policy it could not save.
+    const policyNotSaved = {
+      'type': 'error',
+      'error':
+          'failed to update orchestrator MCP policy: rename '
+          r'C:\Users\demo\.monkeyssh\run\.monkeymux-identity-1 '
+          r'C:\Users\demo\.monkeyssh\run\orchestrator-mcp-policy.json: '
+          'Access is denied.',
+    };
+
+    test('an attach refused over the shared policy is tried again', () async {
+      var attaches = 0;
+      final (:transport, :channels) = _open(
+        takeOver: true,
+        reconnectBackoff: const [Duration.zero, Duration.zero],
+        answer: (channel, _) {
+          if (++attaches < 3) {
+            channel.send(policyNotSaved);
+            unawaited(channel.remoteClose());
+            return;
+          }
+          channel.send(_hello(canSend: true));
+        },
+      );
+      final states = <MonkeyMuxAcpTransportState>[];
+      transport.states.listen(states.add);
+      final errors = <MonkeyMuxAcpBridgeException>[];
+      transport.errors.listen(errors.add);
+      await _waitUntil(() => transport.isConnected);
+
+      expect(channels, hasLength(3));
+      expect(errors, isEmpty);
+      expect(
+        states.map((state) => state.status),
+        isNot(contains(MonkeyMuxAcpTransportStatus.failed)),
+      );
+      // The bridge refused before it moved the lease, so each hello asks.
+      expect(
+        channels.map((channel) => channel.frames.first['takeover']),
+        everyElement(isTrue),
+      );
+    });
+
+    test('a policy that is never saved ends the attach', () async {
+      final (:transport, :channels) = _open(
+        answer: (channel, _) => channel.send(policyNotSaved),
+      );
+      final error = await transport.errors.first;
+
+      expect(error.kind, MonkeyMuxAcpBridgeErrorKind.sshChannel);
+      expect(error.toString(), isNot(contains('demo')));
+      expect(channels, hasLength(2));
+    });
+
     test('each hello names the last connection whose hello arrived', () async {
       const firstClient = '11111111111111111111111111111111';
       const lostClient = '22222222222222222222222222222222';
