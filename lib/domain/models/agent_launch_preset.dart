@@ -207,8 +207,14 @@ final Map<AgentLaunchTool, List<RegExp>> _yoloConflictPatterns = {
   for (final descriptor in agentCatalog)
     if (descriptor.yolo.permissiveFlags.isNotEmpty ||
         descriptor.yolo.valuedOptions.isNotEmpty)
-      descriptor.tool: descriptor.yolo.buildConflictPatterns(),
+      descriptor.tool: [
+        for (final pattern in descriptor.yolo.buildConflictPatterns())
+          // Also match quoted text, so that no option inside it is found.
+          RegExp('(${pattern.pattern})\\s*|$_quotedShellTextPattern'),
+      ],
 };
+
+const _quotedShellTextPattern = r"""\\.|"(?:[^"\\]|\\.)*"|'[^']*'""";
 
 final Map<AgentLaunchTool, Set<String>> _yoloPermissiveFlags = {
   for (final descriptor in agentCatalog)
@@ -1035,9 +1041,11 @@ String? _stripArgumentPatterns(
   final normalizedArguments = patterns
       .fold<String>(
         trimmedAdditionalArguments,
-        (value, pattern) => value.replaceAll(pattern, ' '),
+        (value, pattern) => value.replaceAllMapped(
+          pattern,
+          (match) => match[1] == null ? match[0]! : '',
+        ),
       )
-      .replaceAll(_whitespacePattern, ' ')
       .trim();
   return normalizedArguments.isEmpty ? null : normalizedArguments;
 }

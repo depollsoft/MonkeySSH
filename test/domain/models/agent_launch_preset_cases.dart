@@ -631,6 +631,26 @@ void registerDomainModelsAgentLaunchPresetTests() {
         );
       });
 
+      test('yolo mode leaves quoted arguments as they were typed', () {
+        for (final prompt in const [
+          '"never pass --dangerously-skip-permissions  to scripts"',
+          "'use  --permission-mode plan'",
+          r'"a \" --dangerously-skip-permissions  quote"',
+        ]) {
+          expect(
+            buildAgentToolCommand(
+              AgentLaunchTool.claudeCode,
+              additionalArguments:
+                  '--permission-mode plan --append-system-prompt $prompt '
+                  '--dangerously-skip-permissions --verbose',
+              startInYoloMode: true,
+            ),
+            'claude --dangerously-skip-permissions '
+            '--append-system-prompt $prompt --verbose',
+          );
+        }
+      });
+
       test('quotes Windows profiles without cmd or PowerShell expansion', () {
         expect(
           buildAgentToolCommand(
