@@ -216,16 +216,24 @@ class AgentChangelogService {
       files.add((version: match[1]!, path: match[2]!));
       if (files.length >= _maxReleaseFiles) break;
     }
+    // Next to newer releases, the older ones only tell that the list reaches
+    // the installed version, which takes no notes.
+    final hasNewer = files.any((file) => range.isNew(file.version));
     final releases = await Future.wait([
       for (final file in files)
-        parseMarkdownChangelog(
-          _lines(index.resolve(file.path)),
-          page: page.resolve(file.path),
-        ).firstWhere(
-          (release) => release.version == file.version,
-          orElse: () =>
-              AgentChangelogRelease(version: file.version, blocks: const []),
-        ),
+        if (hasNewer && !range.isNew(file.version))
+          Future.value(
+            AgentChangelogRelease(version: file.version, blocks: const []),
+          )
+        else
+          parseMarkdownChangelog(
+            _lines(index.resolve(file.path)),
+            page: page.resolve(file.path),
+          ).firstWhere(
+            (release) => release.version == file.version,
+            orElse: () =>
+                AgentChangelogRelease(version: file.version, blocks: const []),
+          ),
     ]);
     yield* Stream.fromIterable(releases);
   }

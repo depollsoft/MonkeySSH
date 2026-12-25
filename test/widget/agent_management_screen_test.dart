@@ -337,6 +337,19 @@ void main() {
       expect(find.text('v1.1.0 has no release notes yet'), findsOneWidget);
     });
 
+    testWidgets('says when it does not reach the installed version', (
+      tester,
+    ) async {
+      changelogs.changelog = AgentChangelog(
+        since: '1.0.0',
+        reachesInstalled: false,
+        releases: [release('1.1.0')],
+      );
+      await pumpScreen(tester);
+      await tapOn(tester, find.byKey(claude));
+      expect(find.text('1+ releases'), findsOneWidget);
+    });
+
     testWidgets('can retry a changelog that did not load', (tester) async {
       changelogs.failure = const AgentChangelogException('offline');
       await pumpScreen(tester);

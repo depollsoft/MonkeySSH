@@ -480,8 +480,19 @@ A paragraph.
       );
       expect(changelog.releases.single.blocks, ['- Notes of 1.2.0']);
       expect(changelog.reachesInstalled, isTrue);
-      expect(paths, contains('/example/agent/HEAD/CHANGELOG/1.2.0.md'));
-      expect(paths, isNot(contains(contains('Unreleased'))));
+      // The older releases only show that the list is complete.
+      expect(paths, [
+        '/example/agent/HEAD/CHANGELOG.md',
+        '/example/agent/HEAD/CHANGELOG/1.2.0.md',
+      ]);
+
+      final latest = await service.load(
+        _runtime(source, installed: '1.1.0', latest: '1.1.0'),
+      );
+      expect(
+        [for (final release in latest.releases) release.blocks.single],
+        ['- Notes of 1.1.0', '- Notes of 1.0.0'],
+      );
     });
 
     test('reuses a reply but retries after a failure', () async {

@@ -217,7 +217,8 @@ class _AgentChangelogSectionState extends State<AgentChangelogSection> {
     final since = changelog.since;
     final count = '${releases.length}${changelog.reachesInstalled ? '' : '+'}';
     final summary = [
-      if (since != null && releases.length > 1) '$count releases',
+      if (since != null && (releases.length > 1 || !changelog.reachesInstalled))
+        '$count releases',
       if (changelog.unpublishedVersion case final version?)
         'v$version has no release notes yet',
     ].join(' · ');
