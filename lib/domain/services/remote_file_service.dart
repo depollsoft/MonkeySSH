@@ -35,6 +35,9 @@ final remoteUploadDirectoryMode = SftpFileMode(
   otherExecute: false,
 );
 
+/// The setuid and setgid permission bits.
+const _setIdBits = 0xC00;
+
 /// Private file permissions for terminal upload staging files.
 final remoteUploadFileMode = SftpFileMode(
   userExecute: false,
@@ -880,6 +883,25 @@ class RemoteFileService {
     void Function()? beforeWrite,
     Future<void>? beforeClose,
   }) async {
+    await _writeOrClose(
+      remoteFile,
+      stream,
+      onProgress,
+      beforeWrite: beforeWrite,
+      beforeClose: beforeClose,
+    );
+    await remoteFile.close();
+  }
+
+  /// Writes [stream] to [remoteFile] and leaves it open, or closes it if that
+  /// or [beforeClose] fails.
+  Future<void> _writeOrClose(
+    SftpFile remoteFile,
+    Stream<List<int>> stream,
+    FutureOr<void> Function(int uploadedBytes)? onProgress, {
+    void Function()? beforeWrite,
+    Future<void>? beforeClose,
+  }) async {
     try {
       await _writePipelined(
         remoteFile,
@@ -905,7 +927,27 @@ class RemoteFileService {
       }
       Error.throwWithStackTrace(error, stackTrace);
     }
-    await remoteFile.close();
+  }
+
+  /// Calls [requests] in order without waiting for the replies in between, or
+  /// with [inTurn], each only once the one before has succeeded.
+  ///
+  /// The caller awaits the replies in the order that decides which failure
+  /// counts. It may leave the rest: their errors never surface unhandled.
+  List<Future<void>> _sendTogether(
+    List<Future<void> Function()> requests, {
+    required bool inTurn,
+  }) {
+    final replies = <Future<void>>[];
+    for (final request in requests) {
+      replies.add(
+        (inTurn && replies.isNotEmpty
+              ? replies.last.then((_) => request())
+              : Future<void>.sync(request))
+          ..ignore(),
+      );
+    }
+    return replies;
   }
 
   Future<void> _writePipelined(
@@ -1121,7 +1163,8 @@ class RemoteFileService {
   /// [beforeReplace] runs just before the rename or in-place write, and
   /// again before the original is moved aside on servers without
   /// posix-rename; it may throw to abandon the save with the original
-  /// untouched.
+  /// untouched. It is called while the copy is still being closed, and called
+  /// again if the save then falls back to writing in place.
   Future<void> replaceFileBytes({
     required SftpClient sftp,
     required String remotePath,
@@ -1273,6 +1316,7 @@ class RemoteFileService {
     }
     final temporaryPath = '$scratch/new';
     var temporaryExists = false;
+    var replaced = false;
     try {
       try {
         // A server may ignore mkdir's mode. The directory is still empty, so
@@ -1289,40 +1333,54 @@ class RemoteFileService {
             SftpFileOpenMode.exclusive,
       );
       temporaryExists = true;
-      await _writeAndClose(
+      await _writeOrClose(
         temporaryFile,
         stream,
         onProgress,
         beforeWrite: beforeWrite,
       );
       if (original != null) {
+        final mode = applyPrivateMode ? remoteUploadFileMode : original.mode;
+        final access = [
+          if (original.userID != null && original.groupID != null)
+            SftpFileAttrs(userID: original.userID, groupID: original.groupID),
+          if (mode != null) SftpFileAttrs(mode: mode),
+        ];
+        // The rename waits for all of these, so they share a round trip. A
+        // change of owner clears setuid and setgid. A server that answers out
+        // of order could then drop them, so those files go one at a time.
+        final replies = _sendTogether([
+          temporaryFile.close,
+          for (final attrs in access) () => sftp.setStat(temporaryPath, attrs),
+          () async => beforeReplace?.call(),
+        ], inTurn: (mode?.value ?? 0) & _setIdBits != 0);
+        // A failed close can mean a full disk, where writing in place would
+        // destroy the original, so it counts before a refused owner or mode.
+        await replies.first;
         try {
-          if (original.userID != null && original.groupID != null) {
-            await sftp.setStat(
-              temporaryPath,
-              SftpFileAttrs(userID: original.userID, groupID: original.groupID),
+          for (final reply in replies.sublist(1, replies.length - 1)) {
+            await reply;
+          }
+        } on SftpStatusError {
+          return await writeInPlace();
+        }
+        await replies.last;
+      } else {
+        await temporaryFile.close();
+        if (newFileMode != null) {
+          try {
+            await applyNewRemoteFileAccess(
+              setStat: (attrs) => sftp.setStat(temporaryPath, attrs),
+              created: await _statOrNull(sftp, temporaryPath),
+              permissions: newFileMode.value,
+              groupID: newFileGroupID,
             );
+          } on SftpStatusError {
+            return await writeInPlace();
           }
-          final mode = applyPrivateMode ? remoteUploadFileMode : original.mode;
-          if (mode != null) {
-            await sftp.setStat(temporaryPath, SftpFileAttrs(mode: mode));
-          }
-        } on SftpStatusError {
-          return await writeInPlace();
         }
-      } else if (newFileMode != null) {
-        try {
-          await applyNewRemoteFileAccess(
-            setStat: (attrs) => sftp.setStat(temporaryPath, attrs),
-            created: await _statOrNull(sftp, temporaryPath),
-            permissions: newFileMode.value,
-            groupID: newFileGroupID,
-          );
-        } on SftpStatusError {
-          return await writeInPlace();
-        }
+        await beforeReplace?.call();
       }
-      await beforeReplace?.call();
       try {
         await sftp.rename(temporaryPath, target);
       } on SftpStatusError catch (error) {
@@ -1343,11 +1401,23 @@ class RemoteFileService {
         await _cleanUpQuietly(sftp.remove(asidePath));
       }
       temporaryExists = false;
+      replaced = true;
     } finally {
       if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
       // Fails, keeping the original, if restoring it after a failed rename
       // also failed.
-      await _cleanUpQuietly(sftp.rmdir(scratch));
+      final cleanup = _cleanUpQuietly(
+        Future<void>.sync(() => sftp.rmdir(scratch)),
+        published: replaced,
+      );
+      // The save is done, and an empty folder is not worth another round trip.
+      // A client closed in this same turn never sends the removal, so callers
+      // that close theirs at once would leave the folder behind.
+      if (replaced) {
+        unawaited(cleanup);
+      } else {
+        await cleanup;
+      }
     }
   }
 
