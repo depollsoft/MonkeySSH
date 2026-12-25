@@ -680,17 +680,64 @@ void main() {
       expect(rowsOf(view()), turns(10, 13));
     });
 
-    test('opens a prompt that is still there', () async {
+    for (final (what, turn, shown) in [
+      ('opens a prompt that is still there', 20, turns(20, 25)),
+      ('does not open a prompt that is gone', 32, turns(35, 40)),
+    ]) {
+      test('$what before the chat hears of it', () async {
+        start();
+        view();
+        await settle();
+        host
+          ..rewind(turns: 30)
+          ..addTurn();
+        await open(turn);
+        expect(rowsOf(view()), shown);
+      });
+    }
+
+    for (final (what, turnsLeft, opened) in [
+      ('opens a prompt that it leaves', 37, true),
+      ('does not open a prompt that it removed', 8, false),
+    ]) {
+      test('$what while that is on its way', () async {
+        start();
+        view();
+        await settle();
+        final gate = host.gate = Completer<void>();
+        final opening = open(10);
+        await settle();
+        host.gate = null;
+        if (turnsLeft > 35) {
+          FakeHistoryHost.apply(live, host.rewind(turns: turnsLeft));
+        } else {
+          await host.rewindLive(live, turns: turnsLeft);
+        }
+        // The chat hears of it before the prompt is here.
+        session = FakeHistoryHost.session(live.snapshot());
+        view();
+        gate.complete();
+        await opening;
+        expect(rowsOf(view()), opened ? turns(10, 15) : turns(3, 8));
+        expect(view().opened, opened ? isNotNull : isNull);
+      });
+    }
+
+    test('does not open a prompt that the reader gave up meanwhile', () async {
       start();
       view();
       await settle();
-      final prompts = view().earlierPrompts;
-      host.rewind(turns: 30);
-      // The chat has yet to hear of it.
-      await history.open(prompts[20]);
-      expect(rowsOf(view()), turns(20, 25));
-      await history.open(prompts[32]);
-      expect(rowsOf(view()), turns(20, 25));
+      final gate = host.gate = Completer<void>();
+      final opening = open(10);
+      await settle();
+      FakeHistoryHost.apply(live, host.rewind(turns: 37));
+      session = FakeHistoryHost.session(live.snapshot());
+      view();
+      history.cancelOpen();
+      gate.complete();
+      await opening;
+      expect(rowsOf(view()), turns(35, 37));
+      expect(view().opened, isNull);
     });
 
     test('is followed across the gap it leaves', () async {

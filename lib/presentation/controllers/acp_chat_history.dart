@@ -225,13 +225,19 @@ class AcpChatHistory extends ChangeNotifier {
   }
 
   /// Loads [prompt] and shows it, with what follows it.
-  Future<void> open(AcpHistoryPrompt prompt) => _open(prompt, ++_openings);
+  Future<void> open(AcpHistoryPrompt prompt) async {
+    final opening = ++_openings;
+    final generation = _generation;
+    await _open(prompt, opening);
+    if (_disposed || _opened?.serial == opening) return;
+    if (generation == _generation && !_indexIsOld) return;
+    // The conversation was rewound since the prompt was listed. It can still
+    // have the prompt.
+    final index = (_indexIsOld ? null : _index) ?? await _loadIndex();
+    if (index?.prompts.contains(prompt) ?? false) await _open(prompt, opening);
+  }
 
-  Future<void> _open(
-    AcpHistoryPrompt prompt,
-    int opening, {
-    bool isRetry = false,
-  }) async {
+  Future<void> _open(AcpHistoryPrompt prompt, int opening) async {
     if (_disposed || !_available()) return;
     final generation = _generation;
     bool superseded() => opening != _openings || generation != _generation;
@@ -250,15 +256,7 @@ class AcpChatHistory extends ChangeNotifier {
       if (superseded() || (until != null && prompt.start >= until)) return;
     }
     final page = await _loadPage({'from': prompt.start, 'until': ?until});
-    if (superseded()) return;
-    if (page == null) {
-      // The conversation was rewound since the prompt was listed. It can still
-      // have the prompt.
-      if (isRetry || !_indexIsOld) return;
-      final index = await _loadIndex();
-      if (superseded() || !(index?.prompts.contains(prompt) ?? false)) return;
-      return _open(prompt, opening, isRetry: true);
-    }
+    if (page == null || superseded()) return;
     if (page.isEmpty || page.from != prompt.start) {
       // The host drops the start of a very long conversation in the end. The
       // page then starts with the first message that is left.
