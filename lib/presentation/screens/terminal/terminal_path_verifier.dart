@@ -116,9 +116,6 @@ class TerminalPathVerifier {
   /// directory and connection on screen.
   bool Function()? _unshownResultsAreCurrent;
 
-  /// Paths a failed batch gave up on. The refresh that shows its last results
-  /// must not queue them again, but later output may.
-  final Set<String> _abandonedTerminalPathVerificationKeys = {};
   String? _terminalPathCacheScope;
   SshSession? _terminalPathVerificationSession;
   Future<SftpClient?>? _terminalPathVerificationSftpFuture;
@@ -148,7 +145,6 @@ class TerminalPathVerifier {
     _verifiedTerminalPathCache.clear();
     _resolvedPathExists.clear();
     _activeTerminalPathVerificationKeys.clear();
-    _abandonedTerminalPathVerificationKeys.clear();
     _pendingTerminalPathVerifications.clear();
     _unshownResultsAreCurrent = null;
   }
@@ -196,7 +192,6 @@ class TerminalPathVerifier {
     _terminalPathVerificationBackoffUntil = null;
     _pendingTerminalPathVerifications.clear();
     _activeTerminalPathVerificationKeys.clear();
-    _abandonedTerminalPathVerificationKeys.clear();
     _forgetPendingRequests();
   }
 
@@ -513,7 +508,6 @@ class TerminalPathVerifier {
     final cacheKey = _terminalPathCacheKey(terminalPath);
     if (_verifiedTerminalPathCache.containsKey(cacheKey) ||
         _activeTerminalPathVerificationKeys.contains(cacheKey) ||
-        _abandonedTerminalPathVerificationKeys.contains(cacheKey) ||
         _pendingTerminalPathVerifications.containsKey(cacheKey)) {
       return;
     }
@@ -689,12 +683,10 @@ class TerminalPathVerifier {
       if (!ownsScope()) return null;
       // Background verification is opportunistic. Abandon this batch on a
       // client failure instead of retrying it indefinitely while output is
-      // idle. New output can enqueue these paths again, respecting channel
-      // backoff; failures must not be cached as nonexistent paths.
-      _abandonedTerminalPathVerificationKeys
-        ..addAll(_activeTerminalPathVerificationKeys)
-        ..addAll(_pendingTerminalPathVerifications.keys);
-      _startRefreshTimer();
+      // idle. New output, or the refresh that shows results of this batch, can
+      // enqueue these paths again, respecting channel backoff. A retry without
+      // a new result causes no refresh, so it is the last one. Failures must
+      // not be cached as nonexistent paths.
       _pendingTerminalPathVerifications.clear();
       if (_isTerminalPathVerificationBackedOff()) {
         return null;
@@ -720,22 +712,17 @@ class TerminalPathVerifier {
   /// failed one still shows what it found.
   void _showResults(bool Function() areCurrent) {
     _unshownResultsAreCurrent = areCurrent;
-    _startRefreshTimer();
+    _terminalPathVerificationNotifyTimer ??= Timer(
+      _terminalPathVerificationGatherDelay,
+      _refreshForUnshownResults,
+    );
   }
-
-  void _startRefreshTimer() => _terminalPathVerificationNotifyTimer ??= Timer(
-    _terminalPathVerificationGatherDelay,
-    _refreshForUnshownResults,
-  );
 
   void _refreshForUnshownResults() {
     _terminalPathVerificationNotifyTimer = null;
     final areCurrent = _unshownResultsAreCurrent;
     _unshownResultsAreCurrent = null;
-    if (areCurrent == null || !areCurrent()) {
-      _abandonedTerminalPathVerificationKeys.clear();
-      return;
-    }
+    if (areCurrent == null || !areCurrent()) return;
     onCacheChanged();
     _terminalPathVerificationNotifyTimer = Timer(
       _terminalPathVerificationNotifyInterval,

@@ -1129,17 +1129,49 @@ void registerTerminalPathVerifierTests() {
                 isTrue,
               );
               verify(sftp.close).called(1);
-              // That refresh does not bring the broken check back.
-              async.elapse(const Duration(minutes: 1));
+              // That refresh brings the broken check back once, after the
+              // backoff. It finds nothing new, so there is no other refresh.
+              async.elapse(const Duration(seconds: 8));
               expect(sent, hasLength(3));
-              // Later output does.
-              verifier.primeTerminalFilePathVerification('lib/broken.txt');
-              async.elapse(const Duration(seconds: 1));
+              async.elapse(const Duration(minutes: 1));
               expect(sent, hasLength(4));
+              expect(refreshes, hasLength(2));
             },
           );
         });
       }
+
+      test('output just after a failure is checked once the backoff ends', () {
+        var broken = true;
+        withScreen(
+          ['lib/a.txt'],
+          (_, path) => Future.delayed(const Duration(milliseconds: 20), () {
+            if (broken && path.endsWith('late.txt')) {
+              // ignore: only_throw_errors
+              throw SftpAbortError('SFTP channel closed');
+            }
+            return SftpFileAttrs();
+          }),
+          (async, verifier, sftp, _) {
+            verifier.primeTerminalFilePathVerification('lib/late.txt');
+            // Both replies are in and the refresh for the first is due.
+            async.elapse(const Duration(milliseconds: 71));
+            verify(sftp.close).called(1);
+            broken = false;
+            verifier.primeTerminalFilePathVerification('lib/late.txt');
+            async.elapse(const Duration(seconds: 9));
+            expect(
+              verifier.interactiveTerminalFilePathCandidate('lib/late.txt'),
+              isNull,
+            );
+            async.elapse(const Duration(seconds: 2));
+            expect(
+              verifier.interactiveTerminalFilePathCandidate('lib/late.txt'),
+              'lib/late.txt',
+            );
+          },
+        );
+      });
 
       test('results of a directory that was left are not shown', () {
         withScreen(['lib/a.txt'], (_, _) async => SftpFileAttrs(), (
