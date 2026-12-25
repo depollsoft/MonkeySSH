@@ -118,6 +118,27 @@ void main() {
       );
     });
 
+    testWidgets('keeps centered list items and quoted paragraphs apart', (
+      tester,
+    ) async {
+      await _pumpDocument(tester, '''
+<div align="center">
+<ul><li>Fast</li><li><b>Small</b></li></ul>
+<ol><li>Clone</li><li>Run</li></ol>
+<blockquote><p>First</p><p>Second</p></blockquote>
+</div>
+''');
+
+      for (final text in [
+        '• Fast\n• Small',
+        '1. Clone\n2. Run',
+        'First',
+        'Second',
+      ]) {
+        expect(find.text(text, findRichText: true), findsOneWidget);
+      }
+    });
+
     testWidgets('an empty document says so', (tester) async {
       await _pumpDocument(tester, '  \n\n ');
 
