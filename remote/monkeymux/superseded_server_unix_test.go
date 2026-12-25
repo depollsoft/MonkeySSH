@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -270,16 +271,32 @@ func TestSupersededServerLeavesChatNotificationsToTheNewerOne(t *testing.T) {
 // server that saw it pending can withdraw it.
 func TestClosingWithdrawsApprovalSentByAnotherServer(t *testing.T) {
 	h := newPushTestHarness(t)
+	// One phone with this host saved twice. The approval may carry either.
 	phone := newPushTestDevice(t, 1)
-	h.register(t, phone)
+	first, second := phone, phone
+	first.record.HostRef, second.record.HostRef = "hostRefAliasA", "hostRefAliasB"
+	h.register(t, first)
+	h.clock.Advance(time.Second)
+	h.register(t, second)
 	h.addPushStatusWindow("@2", "")
 	info := acpBridgeInfo{PushDelivered: map[string]uint64{acpPushDeliveredKey(phone.id, pushKindPermission): 1}}
 	h.server.raisePushAttention("@2", pushNativeChat{BridgeID: foreignTestBridgeID}, pushKindPermission, 1, info)
 	h.server.notePushWindowClosed("@2", foreignTestBridgeID)
 	h.server.consumePushWindowCloses()
 	h.notifier.inflight.Wait()
-	if got := h.kinds(); got != "clear" {
-		t.Fatalf("requests = %q, want one clear", got)
+	var cleared []string
+	for _, request := range h.endpoint.received() {
+		var payload struct {
+			HostRef string `json:"hostRef"`
+		}
+		if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, request.Payload), &payload); err != nil {
+			t.Fatal(err)
+		}
+		cleared = append(cleared, request.Kind+" "+payload.HostRef)
+	}
+	slices.Sort(cleared)
+	if want := []string{"clear hostRefAliasA", "clear hostRefAliasB"}; !slices.Equal(cleared, want) {
+		t.Fatalf("requests = %q, want %q", cleared, want)
 	}
 }
 

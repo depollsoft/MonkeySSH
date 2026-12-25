@@ -2073,9 +2073,13 @@ func (s *muxServer) raisePushAttention(
 		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
 		previous := max(notifier.delivered[key], info.PushDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
 		if previous >= generation {
-			// Another server may have sent it. This one still withdraws it
-			// when the window closes.
-			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
+			// Another server may have sent it, under any host reference of
+			// this device. This one still withdraws it when the window closes.
+			for _, alias := range devices {
+				if alias.DeviceID == device.DeviceID {
+					notifier.noteWindowPushedLocked(alias.DeviceID, windowID, alias.HostRef, now)
+				}
+			}
 			notifier.delivered[key] = previous
 			continue
 		}
