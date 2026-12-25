@@ -124,6 +124,42 @@ void registerDomainServicesSshExecQueueTests() {
         },
       );
 
+      testWidgets(
+        'a side channel can open with two native attachments, and releases its own slot',
+        (tester) async {
+          final ends = List.generate(4, (_) => Completer<void>());
+          var opens = 0;
+          Future<SSHSession> open() async {
+            final end = ends[opens++];
+            final channel = MockSSHSession();
+            when(() => channel.done).thenAnswer((_) => end.future);
+            return channel;
+          }
+
+          await openNativeChatSshChannel(1, open);
+          await openNativeChatSshChannel(1, open);
+          await expectLater(
+            openSideChatSshChannel(
+              1,
+              () async => throw StateError('open failed'),
+            ),
+            throwsStateError,
+          );
+          await openSideChatSshChannel(1, open);
+          final next = openSideChatSshChannel(1, open);
+          await tester.pump();
+          expect(opens, 3);
+          ends[2].completeError(StateError('connection lost'));
+          await tester.pump();
+          await next;
+          expect(opens, 4);
+          for (final i in [0, 1, 3]) {
+            ends[i].complete();
+          }
+          await tester.pump();
+        },
+      );
+
       testWidgets('held native channels count until the peer closes them', (
         tester,
       ) async {

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -9,6 +10,7 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_model_provider_store.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_side_chat.dart';
@@ -118,6 +120,76 @@ void main() {
       expect(parent.closed, isFalse);
     },
   );
+
+  test(
+    'a settings read failure blocks side context before session/new',
+    () async {
+      final connector = _Connector()
+        ..isTransportConnectedByBridge['bridge-1'] = true;
+      connector.side.agentCapabilities = {'providers': <String, Object?>{}};
+      final settings = MemorySettingsService();
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: AcpRecentSessionsService(MemorySettingsService()),
+        modelProviders: AcpModelProviderStore(
+          settings,
+          SecretEncryptionService.forTesting(),
+        ),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+      final launch = await manager.startNewSession(
+        hostId: 1,
+        providerId: acpCopilotCliProvider.id,
+        cwd: '/work',
+      );
+      final key = (launch as AcpSessionLaunchStarted).key;
+      settings.readError = StateError('unavailable');
+      final chat = manager.createSideChat(key);
+      await expectLater(
+        chat.ask('Why?', (_) {}),
+        throwsA(isA<AcpProtocolException>()),
+      );
+      expect(connector.side.methods, ['initialize']);
+      expect(connector.side.closed, isTrue);
+      expect(manager.state.selectedKey, key.value);
+    },
+  );
+
+  test('tool and thought boundaries separate unlabeled replies without exposing them', () async {
+    final agent = FakeAcpTransport(
+      sessionIdPrefix: 'side-',
+      autoReplyPrompt: true,
+      onRequest: (transport, id, method, params) {
+        if (method == 'session/prompt') {
+          _say(transport, 'First');
+          transport.notify('session/update', {
+            'sessionId': 'side-1',
+            'update': {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'read-1',
+              'title': 'hidden tool',
+            },
+          });
+          _say(transport, 'Second');
+          transport.notify('session/update', {
+            'sessionId': 'side-1',
+            'update': {
+              'sessionUpdate': 'agent_thought_chunk',
+              'content': {'type': 'text', 'text': 'hidden thought'},
+            },
+          });
+          _say(transport, 'Third');
+        }
+        return false;
+      },
+    );
+    final chat = _chat(agent);
+    addTearDown(chat.close);
+    final answers = <String>[];
+    await chat.ask('Question', answers.add);
+    expect(answers, ['First', 'First\n\nSecond', 'First\n\nSecond\n\nThird']);
+  });
 
   test(
     'sends visible context once, filters replies and declines permissions',

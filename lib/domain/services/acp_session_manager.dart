@@ -493,7 +493,10 @@ class AcpSessionManager {
       applyProviders: _savedModelProviderApplier(
         key.hostId,
         key.providerId,
-        cancelled: () => !_sideChats.contains(chat),
+        cancelled: () =>
+            !_sideChats.contains(chat) ||
+            !identical(liveSessionLease(key), lease),
+        requireSavedRouting: true,
       ),
       onClose: () => _sideChats.remove(chat),
       connect: (cancelled) async {
@@ -3107,6 +3110,7 @@ class AcpSessionManager {
     int hostId,
     String agentId, {
     bool Function()? cancelled,
+    bool requireSavedRouting = false,
     String? recoveryBridgeId,
     String? recoverySessionId,
   }) {
@@ -3140,6 +3144,7 @@ class AcpSessionManager {
         agentId: agentId,
         diagnostics: _diagnostics,
         cancelled: cancelled,
+        requireSavedRouting: requireSavedRouting,
       );
     };
   }

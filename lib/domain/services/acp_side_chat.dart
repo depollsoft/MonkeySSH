@@ -214,15 +214,17 @@ final class AcpSideChat {
         }
         return;
       }
-      if (update.kind != 'agent_message_chunk' &&
-          update.kind != 'agent_message') {
-        return;
-      }
-      final entries = timeline.apply(update)?.entries;
+      // Tool calls and thoughts end unlabeled v1 messages. Let the timeline
+      // see those boundaries, but only publish visible agent replies.
+      final isAnswer =
+          update.kind == 'agent_message_chunk' ||
+          update.kind == 'agent_message';
+      final entries = timeline.apply(update, createSnapshot: isAnswer)?.entries;
       if (entries == null) return;
       final answer = [
         for (final entry in entries.whereType<AcpMessageEntry>())
-          if (entry.parentToolCallId == null)
+          if (entry.role == AcpMessageRole.agent &&
+              entry.parentToolCallId == null)
             [
               for (final block in entry.content.whereType<AcpTextContent>())
                 if ((block.annotations?.audience.isEmpty ?? true) ||

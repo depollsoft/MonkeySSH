@@ -171,6 +171,21 @@ void registerDomainServicesAcpModelProviderStoreTests() {
       final read = await store.read(1, 'builtin:claude-code');
       expect(read, [_route]);
       expect(read.single.headerMap, {'Authorization': 'Bearer s3cret'});
+      expect(await store.read(1, 'builtin:claude-code', strict: true), [
+        _route,
+      ]);
+    });
+
+    test('only strict reads reject damaged routing instead of treating it as absent', () async {
+      expect(await store.read(1, 'agent', strict: true), isEmpty);
+      for (final raw in ['[', '[{}]', '[{"providerId":"main","headers":[]}]']) {
+        await settings.setString(rowKey(1, 'agent'), raw);
+        expect(await store.read(1, 'agent'), isEmpty);
+        await expectLater(
+          store.read(1, 'agent', strict: true),
+          throwsA(anything),
+        );
+      }
     });
 
     test('keeps settings apart per host and agent', () async {

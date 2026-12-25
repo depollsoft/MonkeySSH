@@ -467,22 +467,24 @@ final class MonkeyMuxAcpBridgeConnector
             null) {
       throw const AcpProtocolException('Unsupported Windows launch');
     }
-    final argv = builtin == null
-        ? launchArgv
-        : await resolveBuiltinAcpRestartLaunchArgv(
+    // Reuse the parent's approved adapter without queuing a discovery probe
+    // behind its own attachments. Keep mandatory compatibility checks.
+    final argv = builtin != null && (builtin.supportCheck?.failClosed ?? false)
+        ? await resolveBuiltinAcpRestartLaunchArgv(
             session,
             builtin,
             launchArgv,
             monkeyMux: _monkeyMux,
             invalidateCache: false,
-          );
+          )
+        : launchArgv;
     final command = buildMonkeyMuxAcpProviderCommand(
       argv,
       isWindows: windows,
       providerId: providerId,
       workingDirectory: cwd,
     );
-    final exec = await openNativeChatSshChannel(
+    final exec = await openSideChatSshChannel(
       session.connectionId,
       () => openSshExec(
         session.executeWhileAuthorized(

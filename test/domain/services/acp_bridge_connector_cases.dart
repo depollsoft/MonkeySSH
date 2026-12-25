@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
@@ -71,6 +72,11 @@ void registerDomainServicesAcpBridgeConnectorTests() {
           bridgeService: _unusedBridgeService(),
           sessionResolver: (_) async => session,
         );
+        final main = MockSessionWithChannel();
+        final mainDone = Completer<void>();
+        when(() => main.done).thenAnswer((_) => mainDone.future);
+        await openNativeChatSshChannel(42, () async => main);
+        addTearDown(mainDone.complete);
         final side = await connector.openSideChatClient(
           hostId: 42,
           providerId: 'custom:agent',
@@ -82,6 +88,10 @@ void registerDomainServicesAcpBridgeConnectorTests() {
             .last;
         expect(command, contains("cd -- '/my project'"));
         expect(command, endsWith("exec 'agent' 'acp' 'two words'"));
+        final probe = session.runQueuedExec(() async => 'ready');
+        await pumpEventQueue();
+        expect(pendingQueuedSshExecCountForTesting(42), 0);
+        expect(await probe, 'ready');
         await side.close();
         await stdout.close();
         verify(channel.close).called(1);
