@@ -469,7 +469,10 @@ final class MonkeyMuxAcpBridgeConnector
     }
     // Reuse the parent's approved adapter without queuing a discovery probe
     // behind its own attachments. Keep mandatory compatibility checks.
-    final argv = builtin != null && (builtin.supportCheck?.failClosed ?? false)
+    final argv =
+        builtin != null &&
+            (builtin.supportCheck?.failClosed ?? false) &&
+            !hasVerifiedBuiltinAcpSupport(session, builtin, launchArgv.first)
         ? await resolveBuiltinAcpRestartLaunchArgv(
             session,
             builtin,

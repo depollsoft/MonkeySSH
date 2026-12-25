@@ -544,6 +544,29 @@ void main() {
     },
   );
 
+  test(
+    'a cancelled reply with partial text does not count as answered',
+    () async {
+      final agent = FakeAcpTransport(
+        sessionIdPrefix: 'side-',
+        onRequest: (transport, id, method, params) {
+          if (method != 'session/prompt') return false;
+          _say(transport, 'Partial');
+          transport.reply(id, {'stopReason': 'cancelled'});
+          return true;
+        },
+      );
+      final chat = _chat(agent);
+      final answers = <String>[];
+      await expectLater(
+        chat.ask('Why?', answers.add),
+        throwsA(isA<AcpConnectionClosedException>()),
+      );
+      expect(answers, ['Partial']);
+      expect(agent.closed, isTrue);
+    },
+  );
+
   test('an empty session id is never prompted or cancelled', () async {
     final agent = FakeAcpTransport(
       onRequest: (transport, id, method, params) {

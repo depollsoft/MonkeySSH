@@ -259,6 +259,11 @@ final class AcpSideChat {
         },
       );
       final stop = result.isAsyncAck ? await idle.future : result.stopReason;
+      // Cancellation can return a successful RPC with partial text. Keep
+      // the original draft if the user closed the sheet or the app locked.
+      if (_closed || stop == AcpStopReason.cancelled) {
+        throw const AcpConnectionClosedException();
+      }
       if (!hasText || stop == AcpStopReason.error) {
         throw const AcpProtocolException('Incomplete side answer');
       }

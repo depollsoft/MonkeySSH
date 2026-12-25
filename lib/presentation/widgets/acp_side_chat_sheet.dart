@@ -104,7 +104,7 @@ class _SideChatSheetState extends State<_SideChatSheet> {
         answer.value = value;
         _follow();
       });
-      widget.onAnswered();
+      if (mounted) widget.onAnswered();
     } on AcpModelProviderException {
       _failure = 'Couldn’t apply the saved settings. Check Model providers in the main chat before trying again.';
     } on Object {
