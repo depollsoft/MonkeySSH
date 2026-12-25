@@ -26,6 +26,7 @@ import 'package:monkeyssh/presentation/widgets/host_setup_checklist.dart';
 import 'package:monkeyssh/presentation/widgets/key_install_sheet.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
 import '../helpers/view_size.dart';
 
 class _Sessions extends ActiveSessionsNotifier {
@@ -140,36 +141,14 @@ class _PendingInstall implements MonkeyMuxInstallerService {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-const _freeState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.free(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
-
-Host _host({int? keyId, String? password = 'secret'}) => Host(
+Host _host({int? keyId, String? password = 'secret'}) => testHost(
   id: 3,
   label: 'gpu-box',
   hostname: 'gpu.example.com',
-  port: 22,
   username: 'me',
   password: password,
   keyId: keyId,
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
   lastConnectedAt: DateTime(2026, 10),
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 /// Registers tests from host_setup_checklist_test.dart.
@@ -190,7 +169,7 @@ void registerWidgetHostSetupChecklistTests() {
       HostSetupChecklistStore? store,
       Map<int, HostSetupProbeResult>? probes,
       MonkeyMuxInstallerService? installer,
-      MonetizationState monetization = _freeState,
+      MonetizationState monetization = freeMonetizationState,
     }) async {
       await tester.pumpWidget(
         ProviderScope(
@@ -311,7 +290,7 @@ void registerWidgetHostSetupChecklistTests() {
             agentsDetected: false,
           ),
         },
-        monetization: _freeState.copyWith(
+        monetization: freeMonetizationState.copyWith(
           entitlements: const MonetizationEntitlements.pro(),
         ),
         child: const HostSetupChecklistSheet(hostId: 3),
@@ -337,10 +316,10 @@ void registerWidgetHostSetupChecklistTests() {
             ),
           },
           monetization: pro
-              ? _freeState.copyWith(
+              ? freeMonetizationState.copyWith(
                   entitlements: const MonetizationEntitlements.pro(),
                 )
-              : _freeState,
+              : freeMonetizationState,
           child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
         );
         final divider = tester.getTopLeft(find.byType(Divider)).dy;

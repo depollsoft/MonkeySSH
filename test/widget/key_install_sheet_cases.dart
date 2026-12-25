@@ -19,6 +19,7 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/key_install_sheet.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
 
 const _publicKey =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyzmuYFVXnOvGclmhCuS6X1QWypbVXqzlWgC5mOZJyp';
@@ -116,27 +117,12 @@ class _FakeSshService extends SshService {
   SshSession? getSession(int connectionId) => session;
 }
 
-Host _host() => Host(
-  id: 1,
+Host _host() => testHost(
   label: 'build-box',
   hostname: 'build.example.com',
-  port: 22,
   username: 'me',
   password: 'hunter2',
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
   lastConnectedAt: DateTime(2026, 10),
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 /// Registers tests from key_install_sheet_test.dart.
