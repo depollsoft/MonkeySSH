@@ -11,6 +11,7 @@ import 'package:monkeyssh/domain/models/connection_attention.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/presentation/widgets/acp_mux_window_status_badge.dart';
@@ -796,8 +797,8 @@ void registerWidgetConnectionWindowStatusTests() {
               tone,
             );
             expect(
-              statusPillContrast(foreground, background),
-              greaterThanOrEqualTo(statusPillMinContrast),
+              contrastRatio(foreground, background),
+              greaterThanOrEqualTo(4.5),
               reason: '${tone.name} on $name',
             );
           }
@@ -822,10 +823,10 @@ void registerWidgetConnectionWindowStatusTests() {
           ),
         );
         final background = fill(tester, find.byType(MuxWindowStatusBadge));
-        expect(statusPillContrast(Colors.white, red), lessThan(4.5));
+        expect(contrastRatio(Colors.white, red), lessThan(4.5));
         expect(
-          statusPillContrast(Colors.white, background),
-          greaterThanOrEqualTo(statusPillMinContrast),
+          contrastRatio(Colors.white, background),
+          greaterThanOrEqualTo(4.5),
         );
         expect(legiblePillColors(Colors.black, red), (
           Colors.black,

@@ -1106,6 +1106,156 @@ String diagnosticTmuxNavigatorActionKind(TmuxNavigatorAction action) =>
       TmuxDemoteAcpWindowToTerminalAction() => 'demote_acp_window_to_terminal',
     };
 
+/// Pins, moves and reorders the windows of a MonkeyMux window list, and says
+/// for a moment why a change failed.
+mixin MuxWindowLayoutEditing<T extends StatefulWidget> on State<T> {
+  /// Finds the focused window row, which keeps its focus as it moves.
+  final keyboardListKey = GlobalKey<KeyboardListNavigationState>();
+
+  /// Tracks the row that is being dragged.
+  final reorderCoordinator = MuxPartitionReorderCoordinator();
+
+  /// Why the last change failed, while that is on show.
+  String? layoutError;
+  Timer? _layoutErrorTimer;
+
+  /// The connection of the listed windows.
+  SshSession get layoutSession;
+
+  /// The workspace of the listed windows.
+  String get layoutSessionName;
+
+  /// The windows in the order the list shows them.
+  List<TmuxWindow>? get layoutWindows;
+
+  /// Changes the window order, or null while the host does not allow it.
+  RemoteMultiplexerWindowLayoutService? get layoutEditor;
+
+  @override
+  void dispose() {
+    _layoutErrorTimer?.cancel();
+    super.dispose();
+  }
+
+  void _showLayoutError(String message) {
+    _layoutErrorTimer?.cancel();
+    if (!mounted) return;
+    setState(() => layoutError = message);
+    _layoutErrorTimer = Timer(const Duration(seconds: 3), () {
+      if (!mounted) return;
+      setState(() => layoutError = null);
+    });
+  }
+
+  void _restoreRowFocusAfterLayout(String stableKey) {
+    if (!(keyboardListKey.currentState?.hasFocusedRow ?? false)) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      keyboardListKey.currentState?.focusRowWhere(
+        (node) => isMuxWindowRowFocusNode(node, stableKey),
+      );
+    });
+  }
+
+  /// Pins [window], or unpins it.
+  Future<void> togglePinWindow(TmuxWindow window) async {
+    final layoutService = layoutEditor;
+    final windowId = window.id?.trim();
+    if (layoutService == null || windowId == null || windowId.isEmpty) {
+      return;
+    }
+    unawaited(HapticFeedback.selectionClick());
+    _restoreRowFocusAfterLayout(window.stableKey);
+    try {
+      await layoutService.pinWindow(
+        layoutSession,
+        layoutSessionName,
+        windowId: windowId,
+        pinned: !window.isPinned,
+      );
+    } on MonkeyMuxWindowLayoutException catch (error) {
+      _showLayoutError(error.message);
+    } on Object {
+      _showLayoutError('Could not update window order.');
+    }
+  }
+
+  /// Moves [window] one place earlier or later among its neighbours.
+  Future<void> moveWindowAdjacent(
+    TmuxWindow window, {
+    required int delta,
+  }) async {
+    final layoutService = layoutEditor;
+    final windows = layoutWindows;
+    final windowId = window.id?.trim();
+    if (layoutService == null ||
+        windows == null ||
+        windowId == null ||
+        windowId.isEmpty) {
+      return;
+    }
+    final target = resolveAdjacentMoveTarget(windows, windowId, delta: delta);
+    if (target == null) return;
+    unawaited(HapticFeedback.selectionClick());
+    _restoreRowFocusAfterLayout(window.stableKey);
+    try {
+      await layoutService.moveWindow(
+        layoutSession,
+        layoutSessionName,
+        windowId: windowId,
+        expectedPinned: target.expectedPinned,
+        beforeWindowId: target.beforeWindowId,
+      );
+    } on MonkeyMuxWindowLayoutException catch (error) {
+      _showLayoutError(error.message);
+    } on Object {
+      _showLayoutError('Could not update window order.');
+    }
+  }
+
+  /// Moves a window dragged within the pinned or the unpinned [partition].
+  Future<void> handlePartitionReorder(
+    List<TmuxWindow> partition, {
+    required bool isPinned,
+    required int oldIndex,
+    required int newIndex,
+  }) async {
+    final layoutService = layoutEditor;
+    if (layoutService == null) {
+      reorderCoordinator.reset();
+      return;
+    }
+    final drop = reorderCoordinator.resolveDrop(
+      partition,
+      isPinned: isPinned,
+      oldIndex: oldIndex,
+      newIndex: newIndex,
+    );
+    if (drop.anchorVanished) {
+      _showLayoutError('Destination window closed.');
+      return;
+    }
+    if (drop.partitionChanged) {
+      _showLayoutError('Window order changed on another device.');
+      return;
+    }
+    if (!drop.shouldApply || drop.windowId == null) return;
+    try {
+      await layoutService.moveWindow(
+        layoutSession,
+        layoutSessionName,
+        windowId: drop.windowId!,
+        expectedPinned: isPinned,
+        beforeWindowId: drop.beforeWindowId,
+      );
+    } on MonkeyMuxWindowLayoutException catch (error) {
+      _showLayoutError(error.message);
+    } on Object {
+      _showLayoutError('Could not update window order.');
+    }
+  }
+}
+
 class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
   const _TmuxNavigatorSheet({
     required this.session,
@@ -1156,7 +1306,8 @@ class _TmuxNavigatorSheet extends ConsumerStatefulWidget {
       _TmuxNavigatorSheetState();
 }
 
-class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
+class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet>
+    with MuxWindowLayoutEditing {
   List<TmuxWindow>? _windows;
   AgentLaunchTool? _preferredLaunchTool;
   Map<(String, String), String> _recentNativeWindowTitles =
@@ -1172,14 +1323,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   /// A refresh failed while the rows were still the unconfirmed snapshot.
   bool _seedRefreshFailed = false;
 
-  final _keyboardListKey = GlobalKey<KeyboardListNavigationState>();
-  final _reorderCoordinator = MuxPartitionReorderCoordinator();
   ValueListenable<bool>? _layoutSupportListenable;
   bool _supportsWindowLayout = false;
   bool _arranging = false;
   bool _showShortcuts = false;
-  String? _layoutError;
-  Timer? _layoutErrorTimer;
 
   late final _windowLoader = TmuxWindowLoader(
     fetch: () => _mux.listWindows(
@@ -1199,7 +1346,20 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       ? resolveMuxWindowLayoutService(_mux)
       : null;
 
-  bool get _canEditLayout => _supportsWindowLayout && _layoutService != null;
+  bool get _canEditLayout => layoutEditor != null;
+
+  @override
+  RemoteMultiplexerWindowLayoutService? get layoutEditor =>
+      _supportsWindowLayout ? _layoutService : null;
+
+  @override
+  SshSession get layoutSession => widget.session;
+
+  @override
+  String get layoutSessionName => widget.tmuxSessionName;
+
+  @override
+  List<TmuxWindow>? get layoutWindows => _windows;
 
   bool get _canArrangeWindows => _canEditLayout && (_windows?.length ?? 0) >= 2;
 
@@ -1271,7 +1431,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       _supportsWindowLayout = nextSupported;
       if (!nextSupported) {
         _arranging = false;
-        _reorderCoordinator.reset();
+        reorderCoordinator.reset();
       }
     });
   }
@@ -1280,7 +1440,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     if (!_arranging) return;
     setState(() {
       _arranging = false;
-      _reorderCoordinator.reset();
+      reorderCoordinator.reset();
     });
   }
 
@@ -1289,128 +1449,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     setState(() {
       _arranging = !_arranging;
       if (!_arranging) {
-        _reorderCoordinator.reset();
+        reorderCoordinator.reset();
       }
     });
-  }
-
-  void _showLayoutError(String message) {
-    _layoutErrorTimer?.cancel();
-    if (!mounted) return;
-    setState(() => _layoutError = message);
-    _layoutErrorTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted) return;
-      setState(() => _layoutError = null);
-    });
-  }
-
-  void _restoreRowFocusAfterLayout(String stableKey) {
-    if (!(_keyboardListKey.currentState?.hasFocusedRow ?? false)) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _keyboardListKey.currentState?.focusRowWhere(
-        (node) => isMuxWindowRowFocusNode(node, stableKey),
-      );
-    });
-  }
-
-  Future<void> _togglePinWindow(TmuxWindow window) async {
-    final layoutService = _layoutService;
-    final windowId = window.id?.trim();
-    if (layoutService == null ||
-        !_supportsWindowLayout ||
-        windowId == null ||
-        windowId.isEmpty) {
-      return;
-    }
-    unawaited(HapticFeedback.selectionClick());
-    _restoreRowFocusAfterLayout(window.stableKey);
-    try {
-      await layoutService.pinWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: windowId,
-        pinned: !window.isPinned,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
-    }
-  }
-
-  Future<void> _moveWindowAdjacent(
-    TmuxWindow window, {
-    required int delta,
-  }) async {
-    final layoutService = _layoutService;
-    final windows = _windows;
-    final windowId = window.id?.trim();
-    if (layoutService == null ||
-        !_supportsWindowLayout ||
-        windows == null ||
-        windowId == null ||
-        windowId.isEmpty) {
-      return;
-    }
-    final target = resolveAdjacentMoveTarget(windows, windowId, delta: delta);
-    if (target == null) return;
-    unawaited(HapticFeedback.selectionClick());
-    _restoreRowFocusAfterLayout(window.stableKey);
-    try {
-      await layoutService.moveWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: windowId,
-        expectedPinned: target.expectedPinned,
-        beforeWindowId: target.beforeWindowId,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
-    }
-  }
-
-  Future<void> _handlePartitionReorder(
-    List<TmuxWindow> partition, {
-    required bool isPinned,
-    required int oldIndex,
-    required int newIndex,
-  }) async {
-    final layoutService = _layoutService;
-    if (layoutService == null || !_supportsWindowLayout) {
-      _reorderCoordinator.reset();
-      return;
-    }
-    final drop = _reorderCoordinator.resolveDrop(
-      partition,
-      isPinned: isPinned,
-      oldIndex: oldIndex,
-      newIndex: newIndex,
-    );
-    if (drop.anchorVanished) {
-      _showLayoutError('Destination window closed.');
-      return;
-    }
-    if (drop.partitionChanged) {
-      _showLayoutError('Window order changed on another device.');
-      return;
-    }
-    if (!drop.shouldApply || drop.windowId == null) return;
-    try {
-      await layoutService.moveWindow(
-        widget.session,
-        widget.tmuxSessionName,
-        windowId: drop.windowId!,
-        expectedPinned: isPinned,
-        beforeWindowId: drop.beforeWindowId,
-      );
-    } on MonkeyMuxWindowLayoutException catch (error) {
-      _showLayoutError(error.message);
-    } on Object {
-      _showLayoutError('Could not update window order.');
-    }
   }
 
   Future<void> _loadRecentNativeWindowTitles() async {
@@ -1428,7 +1469,6 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   @override
   void dispose() {
     _layoutSupportListenable?.removeListener(_handleLayoutSupportChanged);
-    _layoutErrorTimer?.cancel();
     _windowLoader.dispose();
     unawaited(_windowChangeSubscription?.cancel());
     super.dispose();
@@ -1481,7 +1521,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
         _windows = windows;
         if (_arranging && (windows == null || windows.length < 2)) {
           _arranging = false;
-          _reorderCoordinator.reset();
+          reorderCoordinator.reset();
         }
         _error = windows == null && shouldRecover
             ? '$_muxLabel did not return any windows yet. Retrying...'
@@ -1522,7 +1562,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
         _windows = windows;
         if (_arranging && windows.length < 2) {
           _arranging = false;
-          _reorderCoordinator.reset();
+          reorderCoordinator.reset();
         }
         _error = null;
         _isLoadingWindows = false;
@@ -1693,7 +1733,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
         }
       },
       child: KeyboardListNavigation(
-        key: _keyboardListKey,
+        key: keyboardListKey,
         onEscape: _arranging ? _exitArrangeMode : null,
         child: SafeArea(
           child: WindowTitleViewer(
@@ -1740,8 +1780,8 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                     ],
                   ),
 
-                  if (_layoutError != null)
-                    buildMuxLayoutErrorBanner(theme, _layoutError!),
+                  if (layoutError != null)
+                    buildMuxLayoutErrorBanner(theme, layoutError!),
 
                   const SizedBox(height: 4),
 
@@ -1805,8 +1845,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                               windows: windows,
                               arranging: _arranging,
                               rowBuilder: _buildWindowTile,
-                              onReorderStart:
-                                  _reorderCoordinator.onReorderStart,
+                              onReorderStart: reorderCoordinator.onReorderStart,
                               onReorder:
                                   (
                                     partition, {
@@ -1814,7 +1853,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                                     required oldIndex,
                                     required newIndex,
                                   }) => unawaited(
-                                    _handlePartitionReorder(
+                                    handlePartitionReorder(
                                       partition,
                                       isPinned: isPinned,
                                       oldIndex: oldIndex,
@@ -2050,12 +2089,12 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       reorderIndex: reorderIndex,
       partitionPosition: partitionPosition,
       partitionLength: partitionLength,
-      onTogglePin: canEdit ? () => unawaited(_togglePinWindow(window)) : null,
+      onTogglePin: canEdit ? () => unawaited(togglePinWindow(window)) : null,
       onMoveEarlier: canEdit && canMoveEarlier
-          ? () => unawaited(_moveWindowAdjacent(window, delta: -1))
+          ? () => unawaited(moveWindowAdjacent(window, delta: -1))
           : null,
       onMoveLater: canEdit && canMoveLater
-          ? () => unawaited(_moveWindowAdjacent(window, delta: 1))
+          ? () => unawaited(moveWindowAdjacent(window, delta: 1))
           : null,
       onEnterArrange: _canArrangeWindows ? _toggleArrangeMode : null,
       promoteEligibility: promoteEligibility,
