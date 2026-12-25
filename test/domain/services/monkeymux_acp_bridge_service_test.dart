@@ -1108,6 +1108,7 @@ void main() {
       addTearDown(sub.cancel);
       expect(transport.deliveredWholeConversation('session-1'), isFalse);
       expect(transport.agentHasOpen('session-1'), isFalse);
+      expect(transport.replayedBytes, 0);
 
       // The status request sent with the hello is never answered here.
       await transport
@@ -1120,6 +1121,7 @@ void main() {
       expect(transport.deliveredWholeConversation('session-2'), isFalse);
       expect(transport.agentHasOpen('session-1'), isTrue);
       expect(transport.agentHasOpen('session-2'), isFalse);
+      expect(transport.replayedBytes, greaterThan(0));
       expect(transport.handshakeMetadata?.nextSequence, 5);
       // What the subagent does now is not history, and keeps its place in the
       // order the bridge sent.

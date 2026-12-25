@@ -3460,6 +3460,14 @@ class AcpTimelineBuilder {
     }
   }
 
+  /// Whether tool call [id] is here and has ended.
+  bool hasFinishedToolCall(String id) {
+    final index = _toolCallIndex[id];
+    if (index == null) return false;
+    final entry = _entries[index];
+    return entry is AcpToolCallEntry && _isTerminalToolStatus(entry.status);
+  }
+
   /// Restores outstanding permission tools absent from loaded history.
   /// Replayed tools already inherited their defaults before applying updates.
   void retainPendingToolCalls(Set<String> pendingToolCallIds) {

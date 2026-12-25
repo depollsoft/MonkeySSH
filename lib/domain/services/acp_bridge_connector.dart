@@ -73,6 +73,7 @@ final class AcpBridgeSession {
     bool Function()? skippedHistoricalReplay,
     bool Function(String sessionId)? deliveredWholeConversation,
     bool Function(String sessionId)? agentHasOpen,
+    int Function()? replayedBytes,
     MonkeyMuxAcpBridgeMetadata? Function()? handshakeMetadata,
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
@@ -99,6 +100,7 @@ final class AcpBridgeSession {
        _skippedHistoricalReplay = skippedHistoricalReplay,
        _deliveredWholeConversation = deliveredWholeConversation,
        _agentHasOpen = agentHasOpen,
+       _replayedBytes = replayedBytes,
        _handshakeMetadata = handshakeMetadata,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
@@ -128,6 +130,7 @@ final class AcpBridgeSession {
   final bool Function()? _skippedHistoricalReplay;
   final bool Function(String sessionId)? _deliveredWholeConversation;
   final bool Function(String sessionId)? _agentHasOpen;
+  final int Function()? _replayedBytes;
   final MonkeyMuxAcpBridgeMetadata? Function()? _handshakeMetadata;
   final int Function()? _lastDeliveredSequence;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
@@ -220,6 +223,11 @@ final class AcpBridgeSession {
   /// one was attached before.
   bool agentHasOpen(String sessionId) =>
       _agentHasOpen?.call(sessionId) ?? false;
+
+  /// How large the conversation was that the bridge replayed when this
+  /// attachment opened, in bytes. Known after [waitForReplay], and 0 where
+  /// the bridge replayed none.
+  int get replayedBytes => _replayedBytes?.call() ?? 0;
 
   /// The bridge as it described itself when this attachment last connected.
   MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
@@ -773,6 +781,7 @@ final class MonkeyMuxAcpBridgeConnector
       skippedHistoricalReplay: transport.didSkipHistoricalReplay,
       deliveredWholeConversation: transport.deliveredWholeConversation,
       agentHasOpen: transport.agentHasOpen,
+      replayedBytes: () => transport.replayedBytes,
       handshakeMetadata: () => transport.handshakeMetadata,
       lastDeliveredSequence: () => transport.lastDeliveredSequence,
       promptDelivery: transport.promptDelivery,

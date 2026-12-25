@@ -218,6 +218,9 @@ class _Connector extends FakeAcpBridgeConnector {
   final attachments = <_Attachment>[];
   bool shares = true;
 
+  /// How large the bridges say the conversations are.
+  int replayedBytes = 0;
+
   /// Runs once the bridge was looked up and before the app attaches to it.
   void Function()? beforeConnect;
 
@@ -266,6 +269,7 @@ class _Connector extends FakeAcpBridgeConnector {
       deliveredWholeConversation: (_) =>
           attachment.resumedFrom == 0 && bridge.retainedFrom == 1,
       agentHasOpen: (_) => bridge.sessionOpen,
+      replayedBytes: () => replayedBytes,
       waitForReplay: () => attachment._attaching,
       sharesAttach: () => shares,
       isTransportConnected: () => identical(bridge.attached, attachment),
@@ -419,6 +423,33 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       expect(state().status, AcpConnectionStatus.ready);
       expect(state().usage?.used, 5);
       expect(state().providerLabel, 'Claude Code');
+    });
+
+    test('a copy of the end of a long chat still offers the rest', () async {
+      bridge
+        ..says('No longer kept', id: 'one')
+        ..says('The end', id: 'two')
+        ..retainedFrom = 2;
+      host.replayedBytes = 3 * 1024 * 1024;
+      await open();
+      expect(state().earlierMessages, AcpEarlierMessages.onHost);
+      await restart();
+      bridge.says('More', id: 'three');
+      await open();
+
+      expect(host.attachments.single.resumedFrom, 2);
+      expect(host.attachments.single.wire.methods, ['initialize']);
+      expect(conversation(), ['agent: The end', 'agent: More']);
+      expect(state().earlierMessages, AcpEarlierMessages.onHost);
+
+      expect(manager.loadEarlierMessages(key), isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(conversation(), [
+        'agent: No longer kept',
+        'agent: The end',
+        'agent: More',
+      ]);
+      expect(state().earlierMessages, AcpEarlierMessages.none);
     });
 
     test('shows the copy before the host is asked anything', () async {

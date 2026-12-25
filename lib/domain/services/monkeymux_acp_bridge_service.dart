@@ -2279,6 +2279,7 @@ final class MonkeyMuxAcpTransport
   Map<String, AcpInputDelivery>? _promptDeliveries;
   Map<Object, AcpInputDelivery>? _promptDeliveriesByRequestId;
   final _pendingReplayFrames = Queue<AcpDecodedFrame>();
+  var _pendingReplayBytes = 0;
 
   _AcpBridgeChannel? _channel;
   OrchestratorMcpHandshakeLease? _pendingOrchestratorHandshake;
@@ -2427,6 +2428,11 @@ final class MonkeyMuxAcpTransport
   bool deliveredWholeConversation(String sessionId) =>
       _wholeSessions.contains(sessionId);
   var _wholeSessions = const <String>{};
+
+  /// How large the conversation was that the last fresh handshake replayed,
+  /// in bytes. Another chat on the bridge may have had a part of it.
+  int get replayedBytes => _replayedBytes;
+  var _replayedBytes = 0;
 
   /// Whether the agent had [sessionId] open at the last handshake, as the
   /// bridge itself said. An older bridge does not say.
@@ -3093,6 +3099,7 @@ final class MonkeyMuxAcpTransport
     _wireInputQueuedBytes = 0;
     _wireInputPausedSubscription = null;
     _pendingReplayFrames.clear();
+    _pendingReplayBytes = 0;
     _activeWireInputChunk = null;
     _activeWireInputOffset = 0;
     _wireInputPumpStopwatch = null;
@@ -3814,6 +3821,8 @@ final class MonkeyMuxAcpTransport
       },
     );
     _pendingHandshakeRequestCount = 0;
+    _replayedBytes = _pendingReplayBytes;
+    _pendingReplayBytes = 0;
     while (_pendingReplayFrames.isNotEmpty && !_closed && !_terminalFailure) {
       _deliverOutput(_pendingReplayFrames.removeFirst());
     }
@@ -4003,6 +4012,7 @@ final class MonkeyMuxAcpTransport
     // followed by a channel loss that leaves the client at ACK 0 with nothing
     // left for the helper to replay.
     _pendingReplayFrames.add(output!);
+    _pendingReplayBytes += output.byteLength;
   }
 
   void _deliverOutput(AcpDecodedFrame output) => _incoming.add(output);

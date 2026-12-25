@@ -255,6 +255,15 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// [retrySetupState], instead of starting it.
   Completer<AcpSessionLaunchResult>? retrySetupOutcome;
 
+  /// Keys [loadEarlierMessages] was called with.
+  final List<String> earlierMessageLoads = <String>[];
+
+  @override
+  bool loadEarlierMessages(AcpSessionKey key) {
+    earlierMessageLoads.add(key.value);
+    return true;
+  }
+
   @override
   bool retryReconnect(AcpSessionKey key, {bool resetAttempts = false}) {
     retryReconnectCalls.add((key: key.value, resetAttempts: resetAttempts));

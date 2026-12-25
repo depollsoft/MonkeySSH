@@ -193,6 +193,7 @@ AcpJsonMap _stateToJson(AcpSessionState state) => <String, Object?>{
     'usage': _extended(usage, {'used': usage.used, 'size': usage.size}),
   'turnUsage': ?state.lastTurnUsage?.toJson(),
   'stopReason': ?state.lastStopReason?.value,
+  if (state.earlierMessages != AcpEarlierMessages.none) 'earlier': true,
 };
 
 AcpSessionState _stateFromJson(AcpJsonMap json, AcpSessionKey key) {
@@ -240,6 +241,9 @@ AcpSessionState _stateFromJson(AcpJsonMap json, AcpSessionKey key) {
     usage: usage == null ? null : AcpUsageUpdate.fromJson(usage),
     lastTurnUsage: turnUsage == null ? null : AcpTokenUsage.fromJson(turnUsage),
     lastStopReason: stopReason == null ? null : AcpStopReason(stopReason),
+    earlierMessages: json['earlier'] == true
+        ? AcpEarlierMessages.onHost
+        : AcpEarlierMessages.none,
   );
 }
 
