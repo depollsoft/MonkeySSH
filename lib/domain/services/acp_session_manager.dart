@@ -9183,6 +9183,9 @@ class _SessionController {
   // or null when it joined the turn and cannot know.
   Set<Object>? _detachedTurnRequests;
   static const _maxDetachedTurnRequests = 32;
+  // Requests answered that no monitor waited for. A setup shows the prompts it
+  // held back only afterwards, and one of these may have carried the last.
+  final _answeredRequests = <Object>{};
   Timer? _recentPersistTimer;
   var _detachedTurnMonitorGeneration = 0;
   var _lastAcknowledgedBridgeSequence = 0;
@@ -10558,9 +10561,12 @@ class _SessionController {
     if (requests.length >= _maxDetachedTurnRequests) {
       requests.remove(requests.first);
     }
-    if (requestId != null) requests.add(requestId);
+    final answered = _answeredRequests.remove(requestId);
+    if (requestId != null && !answered) requests.add(requestId);
     _startDetachedTurnMonitor(refreshSetup: false);
     _detachedTurnRequests = requests;
+    // Whoever shows the prompts held back acts on it after the last of them.
+    _turnEndHinted = answered;
   }
 
   /// After one of this client's own turns ended: keeps the agent shown as
@@ -12746,6 +12752,7 @@ class _SessionController {
           (state) => state.copyWith(timeline: _timelineBuilder.snapshot()),
         );
         _showHeldRemotePrompts();
+        if (_turnEndHinted) _onTurnEndHint();
       }
     }
   }
@@ -12909,6 +12916,7 @@ class _SessionController {
     _queueDoneSub?.cancel();
     _queueDoneSub = _listenToBridge(client.queueDone, _onQueueDone);
     _turnEndHinted = false;
+    _answeredRequests.clear();
     _unclaimedResponsesSub?.cancel();
     _unclaimedResponsesSub = _listenToBridge(
       client.connection.unclaimedResponses,
@@ -18383,11 +18391,9 @@ class _SessionController {
   /// monitors the turn it joined. What hinted during it that the turn is over
   /// brings the first check forward.
   void _showHeldPromptsAndMonitor({required bool turnRunning}) {
-    final generation = _detachedTurnMonitorGeneration;
-    var hinted = _turnEndHinted;
+    // Showing a prompt drops the hint, unless that prompt was answered.
     _showHeldRemotePrompts();
-    // It may have come before a prompt just shown.
-    if (generation != _detachedTurnMonitorGeneration) hinted = false;
+    var hinted = _turnEndHinted;
     if (turnRunning) {
       final requests = _detachedTurnRequests;
       // A replayed prompt may have started the monitor already. Starting it
@@ -18417,7 +18423,17 @@ class _SessionController {
   /// waits for with it, unless that is known to be another.
   void _onAnswerTo(Object? requestId) {
     final requests = _detachedTurnRequests;
-    if (requests == null || requests.remove(requestId)) _onTurnEndHint();
+    if (requests?.remove(requestId) ?? false) {
+      _onTurnEndHint();
+      return;
+    }
+    if (requestId != null) {
+      if (_answeredRequests.length >= _maxDetachedTurnRequests) {
+        _answeredRequests.remove(_answeredRequests.first);
+      }
+      _answeredRequests.add(requestId);
+    }
+    if (requests == null) _onTurnEndHint();
   }
 
   /// Asks the bridge now, not at the next poll, whether the turn the monitor

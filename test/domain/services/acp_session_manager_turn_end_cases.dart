@@ -55,6 +55,8 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
     var protocolVersion = 1;
     // Runs during the setup of a connection, once the chat listens to it.
     void Function(FakeAcpTransport wire)? duringSetup;
+    // Runs as the agent is asked for the conversation.
+    void Function(FakeAcpTransport wire)? onLoad;
 
     // The default is a poll that never runs in a test, so that only a hint
     // can end the turn.
@@ -76,6 +78,7 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       statusReadsFail = false;
       protocolVersion = 1;
       duringSetup = null;
+      onLoad = null;
       promptIds = [];
       connector = _Connector(
         metadataBuilder: (bridgeId) {
@@ -98,6 +101,7 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
                 });
                 return true;
               }
+              if (method == 'session/load') onLoad?.call(wire);
               if (method != 'session/prompt') return false;
               promptIds.add(id);
               return true;
@@ -514,6 +518,69 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       await _pump();
       expect(connector.statusCount, 0);
       gate.complete();
+    });
+
+    group('a prompt held back while a new app process loads the chat', () {
+      Future<AcpSessionKey> openAfresh(
+        void Function(FakeAcpTransport wire, AcpSessionKey key) load,
+      ) async {
+        final key = await start();
+        await manager.dispose();
+        build();
+        onLoad = (wire) => load(wire, key);
+        await manager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+        return key;
+      }
+
+      void announce(FakeAcpTransport wire, AcpSessionKey key, String id) =>
+          wire.notify(kAcpPeerPromptMethod, {
+            'sessionId': key.acpSessionId,
+            'requestId': id,
+            'prompt': [
+              {'type': 'text', 'text': id},
+            ],
+          });
+
+      test('and answered then ends with one check', () async {
+        var checks = 0;
+        final key = await openAfresh((wire, key) {
+          checks = connector.statusCount;
+          announce(wire, key, 'one');
+          announce(wire, key, 'two');
+          wire
+            ..reply('one', _endTurn)
+            ..reply('two', _endTurn);
+        });
+        await untilIdle(key);
+        await _pump();
+        expect(textsOf(key), ['one', 'two']);
+        expect(connector.statusCount, checks + 1);
+      });
+
+      test('is not taken to end with the one before it', () async {
+        var checks = 0;
+        final key = await openAfresh((wire, key) {
+          checks = connector.statusCount;
+          announce(wire, key, 'one');
+          wire.reply('one', _endTurn);
+          // A check now would find no turn, as the bridge may announce a
+          // prompt just before it counts it.
+          announce(wire, key, 'two');
+        });
+        await _pump();
+        expect(textsOf(key), ['one', 'two']);
+        expect(statusOf(key), AcpPromptStatus.streaming);
+        expect(connector.statusCount, checks);
+        wireOf(key).reply('two', _endTurn);
+        await untilIdle(key);
+        expect(connector.statusCount, checks + 1);
+      });
     });
 
     test('after a reattach the setup is read again before a prompt that '
