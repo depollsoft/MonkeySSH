@@ -12,6 +12,7 @@ import 'package:monkeyssh/presentation/widgets/full_screen_video.dart';
 import 'package:video_player/video_player.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 const _portraitPhone = Size(400, 800);
 const _landscapePhone = Size(800, 400);
@@ -86,10 +87,7 @@ Future<_Harness> _pumpPreview(
   double textScale = 1,
   bool accessibleNavigation = false,
 }) async {
-  tester.view
-    ..physicalSize = size
-    ..devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  useViewSize(tester, size);
   tester.view.display.size = display;
   addTearDown(tester.view.display.reset);
   tester.platformDispatcher.textScaleFactorTestValue = textScale;

@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/widgets/host_notifications_section.dart';
 
 import '../../helpers/permission_channel_test_helper.dart';
+import '../../helpers/view_size.dart';
 
 class _FakeController extends PushNotificationController {
   _FakeController(this.initial);
@@ -138,10 +139,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
     testWidgets(
       'large type keeps one deadline and only warns the offline registered host',
       (tester) async {
-        tester.view.physicalSize = const Size(320, 640);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, const Size(320, 640));
         final now = DateTime(2026, 12, 13, 14);
         const label = 'Dev box · Pacific staging workspace';
         final controller = _FakeController(
@@ -265,10 +263,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       testWidgets(
         'preset and duration labels align at large text in $direction',
         (tester) async {
-          tester.view
-            ..devicePixelRatio = 1
-            ..physicalSize = const Size(320, 740);
-          addTearDown(tester.view.reset);
+          useViewSize(tester, const Size(320, 740));
           tester.platformDispatcher.textScaleFactorTestValue = 1.6;
           addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
           await tester.pumpWidget(
@@ -355,10 +350,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
     testWidgets('iOS can open Settings and retry from the host editor', (
       tester,
     ) async {
-      tester.view
-        ..devicePixelRatio = 1
-        ..physicalSize = const Size(320, 760);
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(320, 760));
       tester.platformDispatcher.textScaleFactorTestValue = 1.6;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final calls = answerPermissionChannel((_) async => true);

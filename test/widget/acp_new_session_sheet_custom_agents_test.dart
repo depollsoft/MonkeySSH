@@ -34,6 +34,7 @@ import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
 import '../support/memory_settings_service.dart';
@@ -157,10 +158,7 @@ Future<void> _pumpSheet(
   AgentLaunchPreset? preset,
   AgentWorktreeLauncher? worktreeLauncher,
 }) async {
-  tester.view.physicalSize = const Size(800, 1400);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  useViewSize(tester, const Size(800, 1400));
   final ssh = MockSshService();
   final session = SshSession(
     connectionId: 7,

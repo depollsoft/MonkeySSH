@@ -7,6 +7,7 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/widgets/acp_config_option_controls.dart';
 
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
 Future<void> _pump(
@@ -15,10 +16,7 @@ Future<void> _pump(
   Size size = const Size(400, 800),
   bool wrapInMaterialApp = true,
 }) async {
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1.0;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  useViewSize(tester, size);
   await tester.pumpWidget(
     wrapInMaterialApp ? MaterialApp(home: Scaffold(body: child)) : child,
   );

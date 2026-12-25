@@ -22,6 +22,7 @@ import 'package:monkeyssh/presentation/widgets/push_notification_settings_sectio
 
 import '../../helpers/permission_channel_test_helper.dart';
 import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier;
+import '../../helpers/view_size.dart';
 import '../../support/settings_import_test_helpers.dart' show FakeAuthService;
 
 class _FakeController extends PushNotificationController {
@@ -179,10 +180,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       testWidgets(
         'Settings search reveals the test action or its prerequisite without sending (enabled=$enabled)',
         (tester) async {
-          tester.view
-            ..devicePixelRatio = 1
-            ..physicalSize = const Size(390, 650);
-          addTearDown(tester.view.reset);
+          useViewSize(tester, const Size(390, 650));
           final controller = await _pump(
             tester,
             available: true,
@@ -216,10 +214,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
     testWidgets(
       'a narrow Settings detail pane keeps blocked push recovery separate from editable saved choices',
       (tester) async {
-        tester.view
-          ..devicePixelRatio = 1
-          ..physicalSize = const Size(720, 910);
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(720, 910));
         final controller = await _pump(
           tester,
           available: true,
@@ -364,10 +359,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
     testWidgets(
       'embedded push uses the caller’s card at compact width and large text',
       (tester) async {
-        tester.view.devicePixelRatio = 1;
-        tester.view.physicalSize = const Size(332, 762);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        addTearDown(tester.view.resetPhysicalSize);
+        useViewSize(tester, const Size(332, 762));
         final controller = await _pump(
           tester,
           available: true,
@@ -481,10 +473,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
     testWidgets(
       'a narrow custom-theme pane keeps the verified destination readable',
       (tester) async {
-        tester.view.devicePixelRatio = 1;
-        tester.view.physicalSize = const Size(332, 762);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        addTearDown(tester.view.resetPhysicalSize);
+        useViewSize(tester, const Size(332, 762));
         final semantics = tester.ensureSemantics();
         final theme = FluttyTheme.fromTerminalTheme(
           TerminalThemes.nord,
@@ -599,10 +588,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
     testWidgets(
       'blocked iOS on narrow screens keeps saved switches and keyboard focus',
       (tester) async {
-        tester.view
-          ..devicePixelRatio = 1
-          ..physicalSize = const Size(320, 810);
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(320, 810));
         final calls = answerPermissionChannel((_) async => false);
         final controller = await _pump(
           tester,

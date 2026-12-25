@@ -17,6 +17,7 @@ import 'package:monkeyssh/presentation/screens/settings/settings_notifications_s
 import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
+import '../helpers/view_size.dart';
 import '../support/settings_import_test_helpers.dart';
 
 class _ChoicesAuth extends MockAuthStateNotifier {
@@ -87,10 +88,7 @@ Future<AppDatabase> _pump(
       remoteMuxBackend: RemoteMuxBackend.monkeyMux,
     ),
   );
-  tester.view
-    ..devicePixelRatio = 1
-    ..physicalSize = const Size(320, 810);
-  addTearDown(tester.view.reset);
+  useViewSize(tester, const Size(320, 810));
   await tester.pumpWidget(
     ProviderScope(
       overrides: [

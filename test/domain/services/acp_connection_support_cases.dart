@@ -22,6 +22,7 @@ import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/view_size.dart';
 
 /// A client of a Unix or [windows] host that cannot run anything yet.
 MockSshClient _client({bool windows = false}) {
@@ -528,10 +529,7 @@ void registerAcpConnectionSupportTests() {
         });
         final session = _session(client, 97);
         // A narrow phone: the three actions must still fit.
-        tester.view
-          ..physicalSize = const Size(320, 640)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(320, 640));
         final results = await _pumpLaunchButton(
           tester,
           session,

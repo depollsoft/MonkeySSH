@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/widgets/acp_resource_text_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 
 import '../../helpers/tooltip_finder.dart';
+import '../../helpers/view_size.dart';
 import '../../support/fake_acp_session_manager.dart';
 
 class _FakeWebViewHarness {
@@ -1412,10 +1413,7 @@ void main() {
     testWidgets(
       'confirmMcpUiCallTool scrolls cleanly in short landscape viewports without overflow',
       (tester) async {
-        tester.view.physicalSize = const Size(667, 375);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, const Size(667, 375));
 
         final attachment = _inlineHtmlAttachment(
           id: 'att-landscape-confirm',

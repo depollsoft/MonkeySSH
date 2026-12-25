@@ -11,6 +11,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_restored_draft_banner.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
 AcpSessionKey _key() => AcpSessionKey.of(
@@ -47,11 +48,7 @@ Future<void> _pump(
   AcpComposerController controller, {
   ThemeData? theme,
 }) async {
-  tester.view
-    ..physicalSize = const Size(390, 800)
-    ..devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  useViewSize(tester, const Size(390, 800));
   await tester.pumpWidget(
     MaterialApp(
       theme: theme ?? FluttyTheme.dark,

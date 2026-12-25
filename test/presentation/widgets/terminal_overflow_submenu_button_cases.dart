@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_overflow_submenu_button.dart';
 
+import '../../helpers/view_size.dart';
+
 /// Registers tests for terminal_overflow_submenu_button.dart.
 void registerPresentationWidgetsTerminalOverflowSubmenuButtonTests() {
   group('terminal_overflow_submenu_button', () {
@@ -72,14 +74,7 @@ void registerPresentationWidgetsTerminalOverflowSubmenuButtonTests() {
     testWidgets('preserves top and bottom screen margins on a short viewport', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(640, 320)
-        ..devicePixelRatio = 1;
-      addTearDown(() {
-        tester.view
-          ..resetPhysicalSize()
-          ..resetDevicePixelRatio();
-      });
+      useViewSize(tester, const Size(640, 320));
 
       await tester.pumpWidget(
         MaterialApp(

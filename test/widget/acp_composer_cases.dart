@@ -28,6 +28,7 @@ import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
 class _FakeConnector extends Fake implements AcpBridgeConnector {}
@@ -152,10 +153,7 @@ Future<void> _pump(
   void Function(AcpSessionKey key, String localMessageId)?
   onSteerFallbackToQueue,
 }) async {
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1.0;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  useViewSize(tester, size);
   if (padding != null) {
     tester.view.padding = padding;
     addTearDown(tester.view.resetPadding);
@@ -3019,10 +3017,7 @@ void registerWidgetAcpComposerTests() {
     ) async {
       final controller = _makeController(_RecordingManager());
       addTearDown(controller.dispose);
-      tester.view.physicalSize = const Size(400, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      useViewSize(tester, const Size(400, 800));
 
       await tester.pumpWidget(
         MaterialApp(

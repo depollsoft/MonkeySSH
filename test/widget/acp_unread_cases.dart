@@ -29,6 +29,7 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
 class _MockSshService extends Mock implements SshService {}
@@ -211,10 +212,7 @@ void registerAcpUnreadWidgetTests() {
     );
 
     testWidgets('the divider label wraps at large text sizes', (tester) async {
-      tester.view
-        ..physicalSize = const Size(320, 640)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(320, 640));
       await tester.pumpWidget(
         MaterialApp(
           theme: FluttyTheme.dark,

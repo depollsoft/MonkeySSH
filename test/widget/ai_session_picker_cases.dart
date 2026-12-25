@@ -7,6 +7,8 @@ import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 
+import '../helpers/view_size.dart';
+
 Widget _wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
 
 /// Registers tests from ai_session_picker_test.dart.
@@ -1154,9 +1156,7 @@ void registerWidgetAiSessionPickerTests() {
       testWidgets('large text and a narrow screen do not overflow', (
         tester,
       ) async {
-        tester.view.physicalSize = const Size(320, 568);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(320, 568));
         ToolSessionInfo? picked;
         final sessions = [
           codex(

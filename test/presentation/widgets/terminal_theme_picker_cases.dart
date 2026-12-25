@@ -15,6 +15,7 @@ import 'package:monkeyssh/presentation/widgets/terminal_theme_picker.dart';
 import 'package:monkeyssh/presentation/widgets/theme_preview_card.dart';
 
 import '../../helpers/tooltip_finder.dart';
+import '../../helpers/view_size.dart';
 
 const _testThemes = [TerminalThemes.defaultDarkTheme, TerminalThemes.dracula];
 const _remoteScheme = ItermColorSchemeMetadata(
@@ -308,14 +309,7 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
       testWidgets(
         'preview dialog peeks over the terminal without blank chrome',
         (tester) async {
-          tester.view
-            ..physicalSize = const Size(390, 844)
-            ..devicePixelRatio = 1;
-          addTearDown(() {
-            tester.view
-              ..resetPhysicalSize()
-              ..resetDevicePixelRatio();
-          });
+          useViewSize(tester, const Size(390, 844));
 
           await tester.pumpWidget(
             ProviderScope(

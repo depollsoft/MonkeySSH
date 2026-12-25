@@ -15,6 +15,7 @@ import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 
 import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 final _now = DateTime(2026, 11, 29, 22, 5);
 final _sent = DateTime(2026, 11, 29, 21, 42);
@@ -32,9 +33,7 @@ Future<void> _pumpThread(
 }) async {
   FluttyTheme.debugUseSystemFonts = true;
   addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  useViewSize(tester, size);
   _copies.clear();
   _forks.clear();
   await tester.pumpWidget(

@@ -47,6 +47,7 @@ import 'package:url_launcher_platform_interface/link.dart';
 // ignore: depend_on_referenced_packages
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
+import '../helpers/view_size.dart';
 import '../support/settings_import_test_helpers.dart';
 
 class _RecordingUrlLauncher extends UrlLauncherPlatform {
@@ -163,10 +164,7 @@ Future<void> _pumpSettingsScreen(
   Size viewport = const Size(390, 844),
   SettingsCategory? initialCategory,
 }) async {
-  tester.view.physicalSize = viewport;
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  useViewSize(tester, viewport);
 
   final access = MonetizationState.initial(debugUnlockAvailable: false)
       .copyWith(
@@ -2298,11 +2296,7 @@ void main() {
     testWidgets(
       'initial sync retries, cancels and rechecks before replacing a phone library',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(360, 640)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, const Size(360, 640));
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
         final secrets = SecretEncryptionService.forTesting();

@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/presentation/widgets/app_link_preset_sheet.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 const _preset = AgentLaunchPreset(
   tool: AgentLaunchTool.claudeCode,
@@ -36,10 +37,7 @@ Future<List<bool>> _openSheet(
   double textScale = 1,
 }) async {
   final answers = <bool>[];
-  tester.view
-    ..physicalSize = size
-    ..devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  useViewSize(tester, size);
   await tester.pumpWidget(
     MaterialApp(
       theme: theme ?? FluttyTheme.dark,

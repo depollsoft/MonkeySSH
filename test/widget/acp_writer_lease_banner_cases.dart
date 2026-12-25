@@ -22,6 +22,7 @@ import 'package:monkeyssh/presentation/widgets/acp_writer_lease_banner.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
 final _now = DateTime(2026, 10, 9, 12);
@@ -366,9 +367,7 @@ void registerWidgetAcpWriterLeaseBannerTests() {
     testWidgets('with large text on a phone the button moves under the text', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(390, 844));
       await tester.pumpWidget(
         MediaQuery.withClampedTextScaling(
           minScaleFactor: 2,

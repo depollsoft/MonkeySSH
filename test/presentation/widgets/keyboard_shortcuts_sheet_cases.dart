@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_shortcuts_sheet.dart';
 
+import '../../helpers/view_size.dart';
+
 /// The numbered windows row; a word joiner keeps the range on one line.
 const _numberedLabel = 'Go to window numbered 0–\u20609';
 
@@ -87,9 +89,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 
     testWidgets('peek panel fits a phone-width screen', (tester) async {
-      tester.view.physicalSize = const Size(375, 667);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(375, 667));
       await tester.pumpWidget(
         const MaterialApp(home: Scaffold(body: KeyboardShortcutsPeek())),
       );
@@ -125,9 +125,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
       testWidgets('peek panel fits ${size.width.toInt()} wide at 3.1x text', (
         tester,
       ) async {
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, size);
         await tester.pumpWidget(
           MaterialApp(
             builder: (context, child) => MediaQuery(

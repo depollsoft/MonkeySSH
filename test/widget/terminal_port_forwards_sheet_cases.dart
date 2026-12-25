@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_port_forwards_sheet.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/view_size.dart';
 
 class _MockPortForwardRepository extends Mock
     implements PortForwardRepository {}
@@ -372,14 +373,7 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('live switch starts and stops the current session rule', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(390, 844)
-        ..devicePixelRatio = 1;
-      addTearDown(() {
-        tester.view
-          ..resetPhysicalSize()
-          ..resetDevicePixelRatio();
-      });
+      useViewSize(tester, const Size(390, 844));
       final repository = _MockPortForwardRepository();
       when(() => repository.getById(1)).thenAnswer((_) async => _portForward());
       when(() => repository.getById(11)).thenAnswer(
@@ -584,14 +578,7 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets(
       'auto-forward switch persists the host setting and reconfigures',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(390, 844)
-          ..devicePixelRatio = 1;
-        addTearDown(() {
-          tester.view
-            ..resetPhysicalSize()
-            ..resetDevicePixelRatio();
-        });
+        useViewSize(tester, const Size(390, 844));
         final portForwardRepository = _MockPortForwardRepository();
         final hostRepository = MockHostRepository();
         final session = _LiveTestSession(

@@ -9,6 +9,7 @@ import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart'
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
 import '../helpers/test_fixtures.dart';
+import '../helpers/view_size.dart';
 
 class _PanePush extends PushNotificationController {
   _PanePush({required this.enabled});
@@ -39,10 +40,7 @@ void main() {
         'compact pane aligns controls and failure text ($direction, enabled=$enabled)',
         (tester) async {
           final controller = _PanePush(enabled: enabled);
-          tester.view.devicePixelRatio = 1;
-          tester.view.physicalSize = const Size(951, 669);
-          addTearDown(tester.view.resetDevicePixelRatio);
-          addTearDown(tester.view.resetPhysicalSize);
+          useViewSize(tester, const Size(951, 669));
           await tester.pumpWidget(
             ProviderScope(
               overrides: [

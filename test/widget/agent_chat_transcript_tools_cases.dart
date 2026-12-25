@@ -29,6 +29,7 @@ import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
 import '../helpers/prompt_rail.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
 class _MockSshService extends Mock implements SshService {}
@@ -167,10 +168,7 @@ void registerAgentChatTranscriptToolsTests() {
     testWidgets('search finds tool output and reveals the tool call', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(390, 800)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(390, 800));
       await tester.pumpWidget(
         _chat(
           FakeAcpSessionManager(sessions: [_session()]),
@@ -223,10 +221,7 @@ void registerAgentChatTranscriptToolsTests() {
     testWidgets('search fits phone landscape with the keyboard up', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(844, 390)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(844, 390));
       final composerFocus = AcpComposerFocusController();
       // Embedded chats have no app bar: the shell opens search.
       final actions = AcpChatActionsController();
@@ -402,10 +397,7 @@ void registerAgentChatTranscriptToolsTests() {
     testWidgets('the standalone chat fits phone landscape with the keyboard', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(844, 390)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(844, 390));
       await tester.pumpWidget(
         _chat(
           FakeAcpSessionManager(sessions: [_session()]),
@@ -450,10 +442,7 @@ void registerAgentChatTranscriptToolsTests() {
     testWidgets('a tall chat keeps the composer while searching', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(1024, 1366)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(1024, 1366));
       await tester.pumpWidget(
         _chat(
           FakeAcpSessionManager(sessions: [_session()]),
@@ -479,10 +468,7 @@ void registerAgentChatTranscriptToolsTests() {
           tester,
         ) async {
           final size = Size(width, 800);
-          tester.view
-            ..physicalSize = size
-            ..devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
+          useViewSize(tester, size);
           await tester.pumpWidget(
             _chat(
               FakeAcpSessionManager(sessions: [_longSession()]),
@@ -523,10 +509,7 @@ void registerAgentChatTranscriptToolsTests() {
 
     testWidgets('the prompt rail stays in reach in a gutter', (tester) async {
       const size = Size(2400, 800);
-      tester.view
-        ..physicalSize = size
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, size);
       await tester.pumpWidget(
         _chat(
           FakeAcpSessionManager(sessions: [_longSession()]),
@@ -559,10 +542,7 @@ void registerAgentChatTranscriptToolsTests() {
       tester,
     ) async {
       const size = Size(2400, 800);
-      tester.view
-        ..physicalSize = size
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, size);
       await tester.pumpWidget(
         _chat(
           FakeAcpSessionManager(sessions: [_longSession(messages: 400)]),

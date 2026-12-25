@@ -4,6 +4,8 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_launch_profile_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 
+import '../../helpers/view_size.dart';
+
 void registerAcpLaunchProfilePickerTests() {
   group('acp_launch_profile_picker', () {
     test('recognises a Windows executable path with backslashes', () {
@@ -183,10 +185,7 @@ void registerAcpLaunchProfilePickerTests() {
     testWidgets('profile picker scrolls long names on a compact phone', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(320, 480);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      useViewSize(tester, const Size(320, 480));
       final profiles = List.generate(
         30,
         (index) => AcpLaunchProfile(

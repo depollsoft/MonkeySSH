@@ -26,6 +26,7 @@ import 'package:monkeyssh/presentation/widgets/host_setup_checklist.dart';
 import 'package:monkeyssh/presentation/widgets/key_install_sheet.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/view_size.dart';
 
 class _Sessions extends ActiveSessionsNotifier {
   _Sessions(this.connected);
@@ -696,10 +697,7 @@ void registerWidgetHostSetupChecklistTests() {
     testWidgets(
       'a password login keeps the chat action above the safe area at large text',
       (tester) async {
-        tester.view.physicalSize = const Size(320, 548);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, const Size(320, 548));
         final host = _host();
         await pump(
           tester,

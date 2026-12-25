@@ -32,6 +32,7 @@ import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
@@ -406,9 +407,7 @@ void registerWidgetAcpSessionMetaTests() {
       testWidgets('the picker asks only about rows it shows, once each', (
         tester,
       ) async {
-        tester.view.physicalSize = const Size(390, 640);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(390, 640));
         final asked = <String>[];
         final sessions = [
           for (var index = 0; index < 60; index++)

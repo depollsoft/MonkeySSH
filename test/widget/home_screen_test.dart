@@ -61,12 +61,12 @@ import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
-
 import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
-import '../helpers/tooltip_finder.dart';
 
 MockMonkeyMuxService _homeMonkeyMuxService() {
   final service = MockMonkeyMuxService();
@@ -701,13 +701,6 @@ void main() {
     // iPhone Duo lays the status bar and camera out in a strip along one side.
     const sideStripPadding = EdgeInsets.only(right: 84, bottom: 34);
 
-    void useViewSize(WidgetTester tester, Size size) {
-      tester.view
-        ..physicalSize = size
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-    }
-
     for (final width in [300.0, 320.0, 360.0, 390.0, 420.0]) {
       testWidgets(
         'narrow Home at $width keeps Connections on one accessible line',
@@ -1189,10 +1182,7 @@ void main() {
       List<Host> hosts = const [],
     }) async {
       final db = openTestDatabase();
-      tester.view
-        ..physicalSize = pose.size
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, pose.size);
       final current = ValueNotifier(pose);
       Widget withPose(BuildContext context, Widget? navigator) =>
           ValueListenableBuilder(
@@ -3002,10 +2992,7 @@ void main() {
     );
     final manager = FakeAcpSessionManager();
     addTearDown(manager.dispose);
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(480, 800);
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    useViewSize(tester, const Size(480, 800));
     await tester.pumpWidget(
       buildMobileHomeScreen(
         db: db,

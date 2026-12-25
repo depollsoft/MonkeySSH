@@ -23,6 +23,7 @@ import 'package:monkeyssh/presentation/widgets/agent_usage_rings_menu_item.dart'
 import 'package:monkeyssh/presentation/widgets/premium_badge.dart';
 
 import '../helpers/app_lifecycle.dart';
+import '../helpers/view_size.dart';
 
 MonetizationState access(bool pro) => MonetizationState(
   billingAvailability: MonetizationBillingAvailability.unavailable,
@@ -407,9 +408,7 @@ void registerWidgetAgentUsageRingsTests() {
     testWidgets('depleted usage rings alone never prompt for a reset', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(400, 850);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(400, 850));
       final reader = Reader()
         ..resetCredits = 1
         ..reportedWindows = const [

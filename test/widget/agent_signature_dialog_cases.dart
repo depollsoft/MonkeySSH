@@ -10,6 +10,7 @@ import 'package:monkeyssh/presentation/widgets/agent_forwarding_indicator.dart';
 import 'package:monkeyssh/presentation/widgets/agent_signature_dialog.dart';
 
 import '../helpers/recording_diagnostics_logger.dart';
+import '../helpers/view_size.dart';
 
 SshAgentSignatureRequest _request({
   String username = 'git',
@@ -397,10 +398,7 @@ void registerWidgetAgentSignatureDialogTests() {
       testWidgets('the details sheet scrolls with large text in landscape', (
         tester,
       ) async {
-        tester.view
-          ..physicalSize = const Size(800, 360)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(800, 360));
         await tester.pumpWidget(
           MediaQuery(
             data: const MediaQueryData(

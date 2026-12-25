@@ -34,6 +34,7 @@ import 'package:monkeyssh/presentation/widgets/host_agent_features_section.dart'
 
 import '../helpers/host_edit_fixture.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 Host _testHost({
   required int id,
@@ -1055,10 +1056,7 @@ void main() {
     testWidgets(
       'narrow agents group keeps the scope and keyboard order at large text',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(320, 740)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(320, 740));
         tester.platformDispatcher.textScaleFactorTestValue = 1.6;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         var features = const HostAgentFeatures();
@@ -2075,10 +2073,7 @@ void main() {
     testWidgets(
       'host actions stay in reach and address fields adapt without losing input',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(412, 884)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(412, 884));
         await _pumpHostCreateScreen(tester);
         await tester.binding.setSurfaceSize(null);
         await tester.pump();

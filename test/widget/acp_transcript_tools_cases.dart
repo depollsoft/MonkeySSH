@@ -18,6 +18,8 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_export_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
+import '../helpers/view_size.dart';
+
 Widget _app(
   Widget child, {
   Size size = const Size(400, 800),
@@ -705,10 +707,7 @@ void registerAcpTranscriptToolsTests() {
     testWidgets('the dialog on a wide screen has a close button', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(1024, 900)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(1024, 900));
       await tester.pumpWidget(
         MaterialApp(
           theme: FluttyTheme.dark,
@@ -941,10 +940,7 @@ void registerAcpTranscriptToolsTests() {
     testWidgets('fits a short screen with large text without overflow', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(640, 300)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(640, 300));
       await tester.pumpWidget(
         MaterialApp(
           theme: FluttyTheme.dark,

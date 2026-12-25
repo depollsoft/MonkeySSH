@@ -3016,10 +3016,7 @@ void registerAgentChatScreenTests({required int slice}) {
 
   testWidgets('a model menu wraps long model names instead of clipping them '
       'horizontally', (tester) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    useViewSize(tester, const Size(390, 844));
 
     const shortName = 'gpt-6.2';
     const longName =
@@ -5396,10 +5393,7 @@ void registerAgentChatScreenTests({required int slice}) {
     testWidgets(
       'Back dismisses permission More before chat search (embedded=$embedded)',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(430, 920)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(430, 920));
         final manager = FakeAcpSessionManager(
           sessions: [
             fakeAcpSession(
@@ -8549,10 +8543,7 @@ void registerAgentChatScreenTests({required int slice}) {
         sessions: [longSessionWithActivity()],
       );
       addTearDown(manager.dispose);
-      tester.view
-        ..physicalSize = screen
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, screen);
 
       await tester.pumpWidget(
         RepaintBoundary(
