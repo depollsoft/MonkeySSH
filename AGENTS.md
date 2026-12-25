@@ -2,7 +2,9 @@
 
 - Branch from `main` and open PRs against `main`; this repository does not use a `develop` branch.
 - Use JDK 17 for Android/Gradle builds in this repo. JDK 25 fails in the Android/Kotlin toolchain with `IllegalArgumentException: 25.0.1`.
+- Analyze with `python3 scripts/dart_analyze_fast.py --fatal-infos [files]` instead of `flutter analyze`. It reports the same issues from a warm per-worktree server, in about a second instead of 5 to 40. The first call in a worktree starts the server; `--stop` ends it early.
 - On macOS, set `JAVA_HOME="$(/usr/libexec/java_home -v 17)"` before running `flutter build ...` or `./gradlew ...` for Android.
+- Run targeted tests with `python3 scripts/flutter_test_fast.py` instead of `flutter test`. It takes the same arguments and runs the same tests, but keeps the compiled app between small and large tests.
 
 ## Material and Cupertino imports
 
@@ -154,6 +156,8 @@ To test a fold layout without moving the simulator's hinge, inject the fold with
 
 CI runs the MonkeyMux Go suite on both Linux and Windows (the `go-test` job), because the two platforms cover disjoint sets: most of the suite is `//go:build !windows` and needs `creack/pty` plus the `unixPty` type, while the ConPTY backend tests are `//go:build windows`.
 
+Run the suite locally with `python3 scripts/go_test_parallel.py` (`--race`, `--run REGEXP`). It runs the same tests as `go test ./...` in under half the time by splitting them over processes, and prints only failures.
+
 On a Windows workstation `go test ./...` in `remote/monkeymux` therefore only runs the ~17 portable + Windows-tagged tests. To run the full Linux set locally, use WSL:
 
 ```powershell
@@ -286,10 +290,12 @@ the user is `interacting` (touched in the last 3 to 6 seconds), `watching` or
   touch, such as the clipboard; the first touch catches up.
 - Work for a preview of a connection (`SshSession.previewed`,
   `activeSessionsProvider` previews) runs only while a preview is on screen.
-  `previewedConnectionsProvider` counts them; a widget that shows one watches
-  `connectionPreviewProvider`. In the same way, put a list of MonkeyMux windows in
+  `previewedConnectionsProvider` counts them; put a widget that shows one in a
+  `ConnectionPreviewViewer`. In the same way, put a list of MonkeyMux windows in
   a `WindowTitleViewer`: the titles of windows other than the active one, which
-  agents animate, are only sent while such a list is on screen.
+  agents animate, are only sent while such a list is on screen. Never count from a
+  provider: Riverpod drops a provider's dependencies on every rebuild, so each
+  update would leave and come back, and each change is a message to the host.
 - Motion that lasts as long as some work does must not make its surroundings
   repaint or rebuild: put it in a `RepaintBoundary`. A blinking cursor uses
   `CursorBlock`, which shares one timer through `AmbientClock` and draws only

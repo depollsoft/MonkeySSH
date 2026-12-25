@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"slices"
@@ -1094,6 +1095,83 @@ func TestAcpSharedAttachCountsAPromptInFlightBeforeItIsAnnounced(t *testing.T) {
 	if gotAnnounced != 1 || !gotBusy {
 		t.Fatalf("announced = %d, in flight by then = %v, want the turn counted first",
 			gotAnnounced, gotBusy)
+	}
+}
+
+func TestAcpHostPromptReachesADeviceThatWasAway(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+
+	// The bridge asks the agent something with nobody attached, and the
+	// agent answers without repeating the prompt.
+	ended := make(chan error, 1)
+	go func() {
+		_, err := bridge.hostPrompt(context.Background(), "s", "Carry on")
+		ended <- err
+	}()
+	sent := parseAcpEnvelope([]byte(nextProviderLine(t, lines)))
+	if sent.method != acpPromptMethod {
+		t.Fatalf("provider input = %#v, want the prompt", sent)
+	}
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":`+string(sent.ID)+`,"result":{"stopReason":"end_turn"}}`)
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(testHangGuard):
+		t.Fatal("the turn did not end")
+	}
+
+	// A device that had the first update gets the prompt before the answer.
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 1)
+	prompt := readSharedOutput(t, iphoneReader, iphone, 2)
+	if prompt.Method != acpHostPromptMethod || prompt.Params.SessionID != "s" ||
+		string(prompt.Params.RequestID) != string(sent.ID) ||
+		len(prompt.Params.Prompt) != 1 || !bytes.Contains(prompt.Params.Prompt[0], []byte("Carry on")) {
+		t.Fatalf("frame = %#v, want the prompt", prompt)
+	}
+	if answer := readSharedOutput(t, iphoneReader, iphone, 3); answer.Method != "session/update" {
+		t.Fatalf("frame = %#v, want the answer", answer)
+	}
+
+	// One that takes the transcript finds the prompt there, and only there.
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode:   "adaptive",
+		Capabilities: []string{"transcript_tail", acpSharedAttachCapability},
+	})
+	shown := 0
+	for {
+		frame := readTestAcpFrame(t, reader, peer)
+		if bytes.Contains(frame.Data, []byte("Carry on")) {
+			shown++
+		}
+		if frame.Type == "replay_end" {
+			break
+		}
+	}
+	if shown != 1 {
+		t.Fatalf("the prompt was sent %d times, want once", shown)
+	}
+}
+
+func TestAcpHostPromptTheProviderDidNotGetIsWithdrawn(t *testing.T) {
+	t.Parallel()
+	// The provider's input is closed, so the prompt cannot be sent on.
+	bridge := newTestAcpBridge()
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	if _, err := bridge.hostPrompt(context.Background(), "s", "Carry on"); err == nil {
+		t.Fatal("the prompt was sent")
+	}
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 1)
+	prompt := readSharedOutput(t, iphoneReader, iphone, 2)
+	withdrawn := readSharedOutput(t, iphoneReader, iphone, 3)
+	if prompt.Method != acpHostPromptMethod || withdrawn.Method != acpPeerPromptWithdrawnMethod ||
+		withdrawn.Params.SessionID != "s" || len(prompt.Params.RequestID) == 0 ||
+		string(withdrawn.Params.RequestID) != string(prompt.Params.RequestID) {
+		t.Fatalf("frames = %#v and %#v, want the prompt withdrawn", prompt, withdrawn)
 	}
 }
 

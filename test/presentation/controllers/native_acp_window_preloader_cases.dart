@@ -400,6 +400,243 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       expect(reconnectedBridges(), ['a', 'a', 'a', 'b']);
     });
 
+    group('over a connection that carries several chats', () {
+      late _FlakyBridgesManager shared;
+      late int limit;
+      late String? foregroundBridge;
+      late DateTime now;
+      late NativeAcpWindowPreloader together;
+
+      setUp(() {
+        shared = _FlakyBridgesManager();
+        limit = 2;
+        foregroundBridge = null;
+        now = DateTime(2026, 12, 24, 12);
+        together = NativeAcpWindowPreloader(
+          manager: shared,
+          canPreload: (_) => canPreload,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => foregroundOpen(),
+          foregroundBridgeId: () => foregroundBridge,
+          concurrentAttaches: (_) => limit,
+          waitForFrame: () async {},
+          // A lone attach would never get past this.
+          pause: const Duration(hours: 1),
+          foregroundHeadStart: const Duration(milliseconds: 20),
+          clock: () => now,
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+      });
+
+      tearDown(() {
+        together.dispose();
+        shared.dispose();
+      });
+
+      void updateShared(List<String> bridgeIds, {int connectionId = 1}) {
+        shared.remoteBridges = [
+          for (final (index, id) in bridgeIds.indexed)
+            _bridge(id, ageSeconds: index),
+        ];
+        for (final id in bridgeIds) {
+          shared.reconnectOutcomes.putIfAbsent(id, Completer.new);
+        }
+        together.update(
+          hostId: _hostId,
+          connectionId: connectionId,
+          windows: [
+            for (final (index, id) in bridgeIds.indexed)
+              _nativeWindow(index, id),
+          ],
+          fallbackWorkingDirectory: '/fallback',
+        );
+      }
+
+      List<String> attached() => [
+        for (final call in shared.reconnects) call.bridgeId,
+      ];
+
+      void finish(
+        String bridgeId, [
+        AcpSessionLaunchResult result = const AcpSessionLaunchFailed(
+          null,
+          AcpSessionError(kind: AcpSessionErrorKind.unknown, message: 'done'),
+        ),
+      ]) => shared.reconnectOutcomes[bridgeId]!.complete(result);
+
+      test('attaches them together, up to the limit, from one list', () async {
+        updateShared(['a', 'b', 'c', 'd']);
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b']);
+
+        // Whichever is ready first makes room for the next.
+        finish('b');
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b', 'c']);
+        finish('a');
+        finish('c');
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b', 'c', 'd']);
+        expect(shared.listCalls, 1);
+        finish('d');
+      });
+
+      test('asks for the bridges again once the list is old', () async {
+        updateShared(['a', 'b', 'c']);
+        await pumpEventQueue();
+        now = now.add(const Duration(seconds: 4));
+        // Another device took its input since.
+        shared.remoteBridges = [
+          _bridge(
+            'c',
+            writer: MonkeyMuxAcpLeaseHolder(
+              label: 'iPad',
+              lastActiveAt: now,
+              stale: false,
+            ),
+          ),
+        ];
+        finish('a');
+        await pumpEventQueue();
+        expect(shared.listCalls, 2);
+        expect(attached(), ['a', 'b']);
+        finish('b');
+      });
+
+      test('a window that appears meanwhile does not wait for them', () async {
+        updateShared(['a']);
+        await pumpEventQueue();
+        expect(attached(), ['a']);
+
+        updateShared(['a', 'new']);
+        await pumpEventQueue();
+        expect(attached(), ['a', 'new']);
+        // The first list was asked for before that window existed.
+        expect(shared.listCalls, 2);
+        finish('a');
+        finish('new');
+      });
+
+      test('goes on while the user waits for one, and leaves that one '
+          'alone', () async {
+        final opening = Completer<void>();
+        foregroundOpen = () => opening.isCompleted ? null : opening.future;
+        foregroundBridge = 'a';
+        limit = 3;
+        updateShared(['a', 'b', 'c']);
+        await pumpEventQueue();
+        // What the user waits for goes first, for a moment.
+        expect(attached(), isEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await pumpEventQueue();
+        expect(attached(), ['b', 'c']);
+        finish('b');
+        finish('c');
+        await pumpEventQueue();
+        expect(attached(), ['b', 'c']);
+
+        // The user left it before it attached.
+        opening.complete();
+        await pumpEventQueue();
+        expect(attached(), ['b', 'c', 'a']);
+        finish('a');
+      });
+
+      test('gives the user no head start they do not need', () async {
+        together.dispose();
+        together = NativeAcpWindowPreloader(
+          manager: shared,
+          canPreload: (_) => true,
+          autoApprovePermissions: () => true,
+          foregroundOpen: () => foregroundOpen(),
+          concurrentAttaches: (_) => limit,
+          waitForFrame: () async {},
+          foregroundHeadStart: const Duration(hours: 1),
+          deviceLabel: () => 'iPhone',
+          diagnostics: const NoopDiagnosticsLogger(),
+        );
+        final opening = Completer<void>();
+        foregroundOpen = () => opening.isCompleted ? null : opening.future;
+        updateShared(['a']);
+        await pumpEventQueue();
+        expect(attached(), isEmpty);
+        opening.complete();
+        await pumpEventQueue();
+        expect(attached(), ['a']);
+        finish('a');
+      });
+
+      test('starts no more once there is no room for another', () async {
+        limit = 3;
+        updateShared(['a', 'b', 'c', 'd']);
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b', 'c']);
+        finish(
+          'b',
+          AcpSessionLaunchBlocked(
+            AcpConcurrencyRequiresChoice(blockingSessionKeys: const ['x']),
+          ),
+        );
+        await pumpEventQueue();
+        finish('a');
+        finish('c');
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b', 'c']);
+
+        // The next window list tries the ones left again.
+        shared.reconnectOutcomes['b'] = Completer();
+        updateShared(['a', 'b', 'c', 'd']);
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b', 'c', 'b', 'd']);
+        finish('b');
+        finish('d');
+      });
+
+      test('pauses with the app and picks up where it was', () async {
+        updateShared(['a', 'b', 'c']);
+        await pumpEventQueue();
+        canPreload = false;
+        finish('a');
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b']);
+
+        // Another is still attaching, so the pass never ended.
+        canPreload = true;
+        together.resume();
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b', 'c']);
+        finish('b');
+        finish('c');
+      });
+
+      test('starts over on a new connection while old attaches '
+          'end', () async {
+        updateShared(['a', 'b', 'c']);
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b']);
+
+        updateShared(['a', 'b', 'c'], connectionId: 2);
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b', 'a', 'b']);
+        expect(shared.reconnectStillWanted.first!(), isFalse);
+        expect(shared.reconnectStillWanted.last!(), isTrue);
+        finish('a');
+        finish('b');
+        await pumpEventQueue();
+        expect(attached(), ['a', 'b', 'a', 'b', 'c']);
+        finish('c');
+      });
+
+      test('attaches one at a time once the host cannot carry more', () async {
+        limit = 1;
+        updateShared(['a', 'b']);
+        await pumpEventQueue();
+        // Held by the pause before a lone attach.
+        expect(attached(), isEmpty);
+      });
+    });
+
     test('does not retry a window the user acted on', () async {
       manager
         ..remoteBridges = [_bridge('a')]

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
@@ -21,6 +22,7 @@ import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
+import 'package:monkeyssh/presentation/widgets/connection_viewer.dart';
 
 import '../../support/fake_acp_session_manager.dart';
 
@@ -260,6 +262,106 @@ void main() {
     expect(idleActiveConnRecomputations, 0);
     expect(idlePreviewRecomputations, 0);
   });
+
+  testWidgets(
+    'a preview on screen settles, and stays previewed while it changes',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final monetizationService = _MockMonetizationService();
+      final freeState = MonetizationState.initial(debugUnlockAvailable: false);
+      when(() => monetizationService.currentState).thenReturn(freeState);
+      final hostRepo = _MockHostRepository();
+      when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
+      final keyRepo = _MockKeyRepository();
+      final knownHostsRepo = _MockKnownHostsRepository();
+      final sshService = _FakeSshService(
+        hostRepository: hostRepo,
+        keyRepository: keyRepo,
+        knownHostsRepository: knownHostsRepo,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          hostRepositoryProvider.overrideWithValue(hostRepo),
+          keyRepositoryProvider.overrideWithValue(keyRepo),
+          knownHostsRepositoryProvider.overrideWithValue(knownHostsRepo),
+          sshServiceProvider.overrideWithValue(sshService),
+          monetizationServiceProvider.overrideWithValue(monetizationService),
+          monetizationStateProvider.overrideWith(
+            (ref) => Stream.value(freeState),
+          ),
+          allTerminalThemesProvider.overrideWith(
+            (ref) => Future.value(TerminalThemes.all),
+          ),
+          terminalThemeSettingsProvider.overrideWith(
+            _StaticTerminalThemeSettingsNotifier.new,
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final connectionId = (await notifier.connect(
+        1,
+        forceNew: true,
+      )).connectionId!;
+      final session = sshService.getSession(connectionId)!;
+      final seen = <bool>[];
+      session.previewed.addListener(() => seen.add(session.previewed.value));
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: ConnectionPreviewViewer(
+            connectionIds: [connectionId],
+            child: Consumer(
+              builder: (context, ref, _) => Text(
+                ref
+                    .watch(
+                      connectionPreviewProvider((
+                        connectionId: connectionId,
+                        lightThemeId: null,
+                        darkThemeId: null,
+                        isDark: true,
+                      )),
+                    )
+                    .body,
+                textDirection: TextDirection.ltr,
+              ),
+            ),
+          ),
+        ),
+      );
+      // Each change of `previewed` is a message to the host, and one that led to
+      // another would go on every frame.
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(seen, [true]);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+
+      notifier.updateSessionNativeAcpFocus(
+        connectionId,
+        key: AcpSessionKey.of(
+          hostId: 1,
+          providerId: 'builtin:pi',
+          bridgeId: 'bridge-1',
+          acpSessionId: 'session-1',
+        ),
+        displayTitle: 'Pi',
+      );
+      for (var i = 0; i < 5; i++) {
+        notifier.updateSessionNativeAcpPreview(connectionId, 'line $i');
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await tester.pump();
+      expect(find.text('line 4'), findsOneWidget);
+      expect(seen, [true]);
+
+      await tester.pumpWidget(const SizedBox());
+      expect(seen, [true, false]);
+    },
+  );
 
   test('connectionPreviewProvider does not resurrect cleared nullable fields from cached metadata', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());

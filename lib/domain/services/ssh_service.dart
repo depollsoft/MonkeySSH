@@ -67,6 +67,7 @@ import 'terminal_osc_color_overrides.dart';
 import 'terminal_preview_graphics.dart';
 import 'user_engagement.dart';
 import 'wifi_network_service.dart';
+import 'windows_port_watcher_command.dart';
 import 'windows_remote_powershell.dart';
 
 part 'ssh_dynamic_forward.dart';
@@ -5371,15 +5372,16 @@ class SshSession {
     if (sanitizedTitle == _windowTitle) {
       return;
     }
+    final hadTitle = _windowTitle != null;
     _windowTitle = sanitizedTitle;
-    DiagnosticsLogService.instance.debug(
-      'ssh.metadata',
-      'window_title_changed',
-      fields: {
-        'connectionId': connectionId,
-        'hasTitle': sanitizedTitle != null,
-      },
-    );
+    _runtime._recordWindowTitleChange();
+    if (hadTitle != (sanitizedTitle != null)) {
+      DiagnosticsLogService.instance.debug(
+        'ssh.metadata',
+        'window_title_changed',
+        fields: {'connectionId': connectionId, 'hasTitle': !hadTitle},
+      );
+    }
     _notifyMetadataChanged(titleOnly: true);
   }
 
@@ -5388,15 +5390,15 @@ class SshSession {
     if (sanitizedIconName == _iconName) {
       return;
     }
+    final hadIcon = _iconName != null;
     _iconName = sanitizedIconName;
-    DiagnosticsLogService.instance.debug(
-      'ssh.metadata',
-      'icon_name_changed',
-      fields: {
-        'connectionId': connectionId,
-        'hasIcon': sanitizedIconName != null,
-      },
-    );
+    if (hadIcon != (sanitizedIconName != null)) {
+      DiagnosticsLogService.instance.debug(
+        'ssh.metadata',
+        'icon_name_changed',
+        fields: {'connectionId': connectionId, 'hasIcon': !hadIcon},
+      );
+    }
     _notifyMetadataChanged(titleOnly: true);
   }
 
@@ -6540,7 +6542,7 @@ class SshSession {
   /// Builds the persistent remote listener-watcher command for this platform.
   @visibleForTesting
   String buildAutomaticPortForwardWatcherCommand() => remoteIsWindows
-      ? _windowsAutomaticPortWatcherCommand()
+      ? buildWindowsPortWatcherCommand()
       : _posixAutomaticPortWatcherCommand();
 
   void _handleAutomaticPortWatcherLine(
@@ -6725,7 +6727,7 @@ class SshSession {
   Future<Map<RemoteTcpListenerKey, RemoteTcpListener>?>
   discoverRemoteListeningTcpListeners() async {
     final command = remoteIsWindows
-        ? _windowsAutomaticPortDiscoveryCommand()
+        ? buildWindowsPortDiscoveryCommand()
         : _posixAutomaticPortDiscoveryCommand();
     final workspace = MonkeyMuxService.workspaceName(this);
     final mux = _portDiscoveryMux;
@@ -6908,82 +6910,6 @@ class SshSession {
       '{ netstat -an -p tcp 2>/dev/null || netstat -an 2>/dev/null; }; '
       'then :; '
       'else printf "$_automaticPortDiscoveryUnavailableMarker\\n"; fi;';
-
-  String _windowsAutomaticPortDiscoveryCommand() {
-    const body =
-        'try{Get-NetTCPConnection -State Listen -ErrorAction Stop | '
-        r"Where-Object { $_.LocalAddress -eq '0.0.0.0' -or "
-        r"$_.LocalAddress -eq '::' -or $_.LocalAddress -eq '::1' -or "
-        r"$_.LocalAddress -like '127.*' } | "
-        'Sort-Object LocalPort,LocalAddress -Unique | ForEach-Object { '
-        r"[void]$__flOut.AppendLine(('LISTEN ' + $_.LocalAddress + ':' + "
-        r'[string]$_.LocalPort)) }} catch { '
-        r"[void]$__flOut.AppendLine('__monkeyssh_port_discovery_unavailable__')};"
-        r"[void]$__flOut.AppendLine('__monkeyssh_port_discovery_done__');";
-    return buildWindowsPowerShellCommand(powerShellUtf8OutputScript(body));
-  }
-
-  String _windowsAutomaticPortWatcherCommand() {
-    // Windows socket APIs expose owning PIDs but not the inherited environment
-    // marker needed to associate descendants with this SSH shell. Keep Windows
-    // detections host-level rather than guessing shell ancestry.
-    //
-    // Windows OpenSSH does not end a command when its channel closes, and it
-    // holds the session, one of the server's MaxSessions, until the command
-    // exits. This loop writes only when the listeners change, so it would
-    // never notice a closed pipe. It waits on stdin instead: the app never
-    // writes there, so the read completes only when the channel ends.
-    const script = r'''
-$ErrorActionPreference='SilentlyContinue'
-$ProgressPreference='SilentlyContinue'
-$__flUtf8=New-Object System.Text.UTF8Encoding($false)
-$__flStream=[System.Console]::OpenStandardOutput()
-function __flWrite([string]$value){
-  $bytes=$__flUtf8.GetBytes($value+"`n")
-  $__flStream.Write($bytes,0,$bytes.Length)
-  $__flStream.Flush()
-}
-$__flBuf=[byte[]]::new(2)
-$__flEnded=$null
-try{
-  $__flEnded=[System.Console]::OpenStandardInput().ReadAsync($__flBuf,0,1)
-}catch{}
-$previous=$null
-while($true){
-  try{
-    $lines=@(
-      Get-NetTCPConnection -State Listen -ErrorAction Stop |
-      Where-Object {
-        $_.LocalAddress -eq '0.0.0.0' -or
-        $_.LocalAddress -eq '::' -or
-        $_.LocalAddress -eq '::1' -or
-        $_.LocalAddress -like '127.*'
-      } |
-      Sort-Object LocalPort,LocalAddress -Unique |
-      ForEach-Object { 'LISTEN ' + $_.LocalAddress + ':' + [string]$_.LocalPort }
-    )
-    $snapshot=[string]::Join("`n",$lines)
-  }catch{
-    $snapshot='__monkeyssh_port_discovery_unavailable__'
-  }
-  if($snapshot -ne $previous){
-    __flWrite '__monkeyssh_port_snapshot_begin__'
-    if($snapshot){__flWrite $snapshot}
-    __flWrite '__monkeyssh_port_snapshot_end__'
-    $previous=$snapshot
-  }
-  if($snapshot -eq '__monkeyssh_port_discovery_unavailable__'){break}
-  try{
-    if($__flEnded){
-      if($__flEnded.Wait(500)){break}
-    }else{
-      break
-    }
-  }catch{break}
-}
-''';
-    return buildWindowsPowerShellCommand(script);
-  }
 
   Future<String> _readAutomaticPortDiscoveryOutput(
     Stream<String> chunks,

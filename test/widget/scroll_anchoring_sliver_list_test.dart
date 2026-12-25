@@ -305,6 +305,109 @@ void main() {
     expect(controller.offset, 450);
   });
 
+  group('between two lists', () {
+    const center = ValueKey('center');
+    late double leadingHeight;
+    late int earlierCount;
+
+    /// Rows above and below offset zero. Those of the first ten below are as
+    /// tall as [leadingHeight].
+    Future<void> pumpLists(WidgetTester tester, {bool defers = false}) async {
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 300,
+              height: 400,
+              child: StatefulBuilder(
+                builder: (context, setState) {
+                  setRows = setState;
+                  return CustomScrollView(
+                    controller: controller,
+                    center: center,
+                    slivers: [
+                      ScrollAnchoringSliverList(
+                        deferLayout: defers,
+                        delegate: SliverChildBuilderDelegate(
+                          (context, index) =>
+                              SizedBox(height: 50, child: Text('Up $index')),
+                          childCount: earlierCount,
+                        ),
+                      ),
+                      ScrollAnchoringSliverList(
+                        key: center,
+                        delegate: SliverChildBuilderDelegate(
+                          (context, index) => SizedBox(
+                            height: index < 10 ? leadingHeight : 50,
+                            child: Text('Down $index'),
+                          ),
+                          childCount: 60,
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    setUp(() {
+      leadingHeight = 50;
+      earlierCount = 60;
+    });
+
+    testWidgets('one below the viewport moves nothing above it', (
+      tester,
+    ) async {
+      await pumpLists(tester);
+      // Far enough down for the first rows to go.
+      controller.jumpTo(1200);
+      await tester.pump();
+      setRows(() => leadingHeight = 58);
+      await tester.pump();
+
+      controller.jumpTo(-1500);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(controller.offset, -1500);
+      expect(topOf(tester, 'Up 29'), 0);
+      expect(topOf(tester, 'Up 22'), 350);
+    });
+
+    testWidgets('one coming into view keeps the rows that stay', (
+      tester,
+    ) async {
+      await pumpLists(tester);
+      controller.jumpTo(1200);
+      await tester.pump();
+      setRows(() => leadingHeight = 58);
+      await tester.pump();
+
+      // More rows are laid out again than a viewport corrects one by one.
+      controller.jumpTo(-100);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(topOf(tester, 'Down 0') - topOf(tester, 'Up 0'), 50);
+      expect(topOf(tester, 'Down 1') - topOf(tester, 'Down 0'), 58);
+    });
+
+    testWidgets('a deferred one stands for all its rows', (tester) async {
+      earlierCount = 10;
+      await pumpLists(tester, defers: true);
+      final before = controller.position.minScrollExtent;
+      expect(before, lessThan(0));
+      expect(find.text('Up 0', skipOffstage: false), findsNothing);
+      setRows(() => earlierCount = 40);
+      await tester.pump();
+      expect(controller.position.minScrollExtent, before * 4);
+    });
+  });
+
   testWidgets('a resize from new constraints is left to the physics', (
     tester,
   ) async {
