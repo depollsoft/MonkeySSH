@@ -969,10 +969,14 @@ void registerDomainServicesSshTransportPerfTests() {
             async.flushMicrotasks();
             final window = server.pending.toList();
             server
-              ..replyNames(window[0], ['a'])
-              ..replyEof(window[1]);
-            async.elapse(const Duration(seconds: 31));
-            expect(names, ['a']);
+              ..replyEof(window[0])
+              ..replyNames(window[2], ['late']);
+            async.elapse(const Duration(seconds: 29));
+            expect(names, isNull);
+            // One timeout covers both missing replies, and the page between
+            // them is kept.
+            async.elapse(const Duration(seconds: 2));
+            expect(names, ['late']);
             expect(server.closedHandles, [1]);
             server.dispose();
             async.flushMicrotasks();

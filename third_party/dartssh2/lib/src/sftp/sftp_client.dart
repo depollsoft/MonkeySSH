@@ -232,6 +232,7 @@ class SftpClient {
     final result = <SftpName>[];
     final pending = Queue<(int, Future<SftpResponsePacket>)>();
     var reachedEnd = false;
+    var replyTimeout = pageTimeout;
     try {
       while (!reachedEnd) {
         for (var i = 0; i < windowSize; i++) {
@@ -244,16 +245,19 @@ class SftpClient {
           final SftpResponsePacket reply;
           try {
             reply = await pending.first.$2.timeout(
-              pageTimeout,
+              replyTimeout,
               onTimeout: () => throw TimeoutException(
                 'SFTP operation timed out',
                 pageTimeout,
               ),
             );
           } catch (_) {
-            // The server already reported the end: the listing is complete.
-            if (reachedEnd) break;
-            rethrow;
+            if (!reachedEnd) rethrow;
+            // The server already reported the end. Keep the names that came
+            // for later requests, but wait for no more replies.
+            _replyWaiters.cancel(pending.removeFirst().$1);
+            replyTimeout = Duration.zero;
+            continue;
           }
           pending.removeFirst();
           if (reply is SftpNamePacket) {
