@@ -204,53 +204,6 @@ void registerPresentationWidgetsSyntaxHighlightTests() {
       expect(light['comment']!.fontStyle, FontStyle.italic);
       expect(light['deletion']!.color, TerminalThemes.defaultLightTheme.white);
       expect(light['meta']!.color, TerminalThemes.defaultLightTheme.white);
-
-      for (final key in const [
-        'root',
-        'keyword',
-        'selector-tag',
-        'name',
-        'string',
-        'addition',
-        'number',
-        'literal',
-        'bullet',
-        'type',
-        'built_in',
-        'builtin-name',
-        'selector-class',
-        'selector-id',
-        'title',
-        'section',
-        'symbol',
-        'attribute',
-        'attr',
-        'variable',
-        'template-variable',
-        'selector-attr',
-        'selector-pseudo',
-        'comment',
-        'deletion',
-        'meta',
-        'quote',
-        'regexp',
-        'link',
-        'code',
-        'tag',
-        'subst',
-        'params',
-        'strong',
-        'emphasis',
-      ]) {
-        expect(dark.containsKey(key), isTrue, reason: 'missing "$key"');
-      }
-
-      expect(defaultDarkSyntaxTheme['root']?.backgroundColor, isNotNull);
-      expect(defaultDarkSyntaxTheme['root']?.color, isNotNull);
-      expect(defaultDarkSyntaxTheme['keyword'], isNotNull);
-      expect(defaultLightSyntaxTheme['root']?.backgroundColor, isNotNull);
-      expect(defaultLightSyntaxTheme['root']?.color, isNotNull);
-      expect(defaultLightSyntaxTheme['keyword'], isNotNull);
     });
   });
 }

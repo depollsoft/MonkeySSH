@@ -113,8 +113,14 @@ void registerWidgetTerminalAgentWorktreeLaunchTests() {
     testWidgets(
       'attaching to a running session reuses its windows and creates nothing',
       (tester) async {
-        final launch = await prepare(tester, sessionExists: () async => true);
+        final creating = <bool>[];
+        final launch = await prepare(
+          tester,
+          sessionExists: () async => true,
+          onCreatingWorktree: creating.add,
+        );
 
+        expect(creating, isEmpty);
         expect(launch?.preset, same(_preset));
         expect(launch?.worktree, isNull);
         // If the session ends before the command runs, it must not be
@@ -167,21 +173,6 @@ void registerWidgetTerminalAgentWorktreeLaunchTests() {
       expect(creating.last, isFalse);
       expect(find.textContaining('Agent not started:'), findsOneWidget);
     });
-
-    testWidgets(
-      'says nothing about a worktree when joining a running session',
-      (tester) async {
-        final creating = <bool>[];
-
-        await prepare(
-          tester,
-          sessionExists: () async => true,
-          onCreatingWorktree: creating.add,
-        );
-
-        expect(creating, isEmpty);
-      },
-    );
 
     testWidgets('the creating indicator names what is happening', (
       tester,

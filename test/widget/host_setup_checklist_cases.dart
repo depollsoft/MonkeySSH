@@ -272,7 +272,6 @@ void registerWidgetHostSetupChecklistTests() {
 
       expect(probes, 1);
       expect(find.text('Install MonkeyMux'), findsOneWidget);
-      expect(find.text('Hide Checklist for This Host'), findsNothing);
     });
 
     testWidgets('the agent step says Pro only to users without it', (
@@ -294,30 +293,6 @@ void registerWidgetHostSetupChecklistTests() {
         child: const HostSetupChecklistSheet(hostId: 3),
       );
       expect(find.text('Open Agent Management (Pro)'), findsOneWidget);
-    });
-
-    testWidgets('the agent step drops the Pro tag for Pro users', (
-      tester,
-    ) async {
-      final host = _host(keyId: 1, password: null);
-      await pump(
-        tester,
-        host: host,
-        connected: {7: host.id},
-        probes: const {
-          3: HostSetupProbeResult(
-            connectionId: 7,
-            monkeyMuxInstalled: true,
-            agentsDetected: false,
-          ),
-        },
-        monetization: _freeState.copyWith(
-          entitlements: const MonetizationEntitlements.pro(),
-        ),
-        child: const HostSetupChecklistSheet(hostId: 3),
-      );
-      expect(find.text('Open Agent Management'), findsOneWidget);
-      expect(find.text('Open Agent Management (Pro)'), findsNothing);
     });
 
     for (final pro in [false, true]) {

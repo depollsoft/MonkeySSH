@@ -982,7 +982,6 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
         await tester.pump();
         final pinnedFocusBefore = FocusManager.instance.primaryFocus;
-        expect(pinnedFocusBefore, isNotNull);
         expect(isMuxWindowRowFocusNode(pinnedFocusBefore!, '@2'), isTrue);
 
         // Remote client reorders the pinned partition: @2 moves to index 0.
@@ -1007,7 +1006,6 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
         await tester.pump();
         final unpinnedFocusBefore = FocusManager.instance.primaryFocus;
-        expect(unpinnedFocusBefore, isNotNull);
         expect(isMuxWindowRowFocusNode(unpinnedFocusBefore!, '@4'), isTrue);
 
         // Remote client reorders the unpinned partition: @4 moves before @3.

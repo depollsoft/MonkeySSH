@@ -75,7 +75,6 @@ void main() {
           target,
           const MarkdownRemotePathTarget('/etc/hosts', rootRelative: true),
         );
-        expect((target as MarkdownRemotePathTarget).rootRelative, isTrue);
       });
 
       test('normalizes an absolute path', () {
@@ -85,13 +84,6 @@ void main() {
             '/srv/app/README.md',
             rootRelative: true,
           ),
-        );
-      });
-
-      test('relative links are not root relative', () {
-        expect(
-          (_link('docs/guide.md') as MarkdownRemotePathTarget).rootRelative,
-          isFalse,
         );
       });
 
@@ -320,8 +312,7 @@ void main() {
         source,
         const MarkdownRemoteImageSource('/home/demo/project/docs/logo.png'),
       );
-      expect((source! as MarkdownRemoteImageSource).rootRelativeFrom, isNull);
-      expect(source.cacheKey, 'sftp:/home/demo/project/docs/logo.png');
+      expect(source!.cacheKey, 'sftp:/home/demo/project/docs/logo.png');
     });
 
     test('resolves ../ against the document folder', () {

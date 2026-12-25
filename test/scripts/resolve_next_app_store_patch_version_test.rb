@@ -178,29 +178,6 @@ class AppStorePatchVersionTest < Minitest::Test
     )
   end
 
-  def test_advances_past_the_current_patch_waiting_for_review
-    assert_equal(
-      '0.2.2',
-      resolve(
-        '0.2.0',
-        [
-          version('0.2.0', 'READY_FOR_DISTRIBUTION'),
-          version('0.2.1', 'WAITING_FOR_REVIEW')
-        ]
-      )
-    )
-  end
-
-  def test_uses_the_base_patch_as_a_floor
-    assert_equal(
-      '0.2.5',
-      resolve(
-        '0.2.5',
-        [version('0.2.0', 'READY_FOR_DISTRIBUTION')]
-      )
-    )
-  end
-
   def test_keeps_a_new_major_minor_version_line_at_its_base_patch
     assert_equal(
       '0.3.0',

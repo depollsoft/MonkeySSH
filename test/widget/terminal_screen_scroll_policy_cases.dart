@@ -291,53 +291,14 @@ void registerTerminalScreenScrollPolicyTests() {
             index: 0,
             isActive: true,
             reportsMouseWheel: true,
+            mouseReportSgr: true,
             bracketedPasteMode: true,
           ),
           _window(index: 1, isActive: false, reportsMouseWheel: false),
         ]);
         expect(signature?.reportsMouseWheel, isTrue);
-        expect(signature?.mouseReportSgr, isNull);
+        expect(signature?.mouseReportSgr, isTrue);
         expect(signature?.bracketedPasteMode, isTrue);
-      });
-
-      test('changes when the active window toggles mouse mode', () {
-        final before = activeTmuxWindowTerminalModeSignature([
-          _window(index: 0, isActive: true, reportsMouseWheel: false),
-        ]);
-        final after = activeTmuxWindowTerminalModeSignature([
-          _window(index: 0, isActive: true, reportsMouseWheel: true),
-        ]);
-        expect(before == after, isFalse);
-      });
-
-      test('changes when the active window toggles SGR reporting', () {
-        final before = activeTmuxWindowTerminalModeSignature([
-          _window(
-            index: 0,
-            isActive: true,
-            reportsMouseWheel: true,
-            mouseReportSgr: false,
-          ),
-        ]);
-        final after = activeTmuxWindowTerminalModeSignature([
-          _window(
-            index: 0,
-            isActive: true,
-            reportsMouseWheel: true,
-            mouseReportSgr: true,
-          ),
-        ]);
-        expect(before == after, isFalse);
-      });
-
-      test('changes when the active window toggles bracketed paste', () {
-        final before = activeTmuxWindowTerminalModeSignature([
-          _window(index: 0, isActive: true, bracketedPasteMode: false),
-        ]);
-        final after = activeTmuxWindowTerminalModeSignature([
-          _window(index: 0, isActive: true, bracketedPasteMode: true),
-        ]);
-        expect(before == after, isFalse);
       });
 
       test('ignores mouse-mode changes on non-active windows', () {

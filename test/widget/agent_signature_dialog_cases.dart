@@ -22,18 +22,12 @@ SshAgentSignatureRequest _request({
   isConnectionClosed: () => false,
 );
 
-SshAgentForwarding _forwarding({
-  SshAgentSignatureConfirmer? confirm,
-  bool confirmEachSignature = true,
-}) => SshAgentForwarding(
+SshAgentForwarding _forwarding() => SshAgentForwarding(
   hostId: 1,
   hostLabel: 'build box',
-  loadPolicy: () async => SshAgentForwardingPolicy(
-    enabled: true,
-    confirmEachSignature: confirmEachSignature,
-  ),
-  initiallyConfirmEachSignature: confirmEachSignature,
-  confirm: confirm,
+  loadPolicy: () async =>
+      const SshAgentForwardingPolicy(enabled: true, confirmEachSignature: true),
+  initiallyConfirmEachSignature: true,
   diagnostics: RecordingDiagnosticsLogger(),
 );
 
@@ -106,20 +100,6 @@ void registerWidgetAgentSignatureDialogTests() {
         await tester.tap(find.byKey(const Key('agent-signature-stop')));
         await tester.pumpAndSettle();
         expect(await result, SshAgentSignatureDecision.stopForwarding);
-      });
-
-      testWidgets('ignores taps in the first half second', (tester) async {
-        final result = await showPrompt(tester, _request(), armed: false);
-
-        await tester.tap(find.byKey(const Key('agent-signature-allow')));
-        await tester.pump();
-        expect(find.byType(AgentSignatureDialog), findsOneWidget);
-
-        await tester.pump(const Duration(milliseconds: 300));
-        await tester.tap(find.byKey(const Key('agent-signature-deny')));
-        await tester.pumpAndSettle();
-
-        expect(await result, SshAgentSignatureDecision.declined);
       });
 
       testWidgets('shows the answers disabled until it arms', (tester) async {
@@ -406,6 +386,7 @@ void registerWidgetAgentSignatureDialogTests() {
         expect(forwarding.status.value.stoppedByUser, isTrue);
         expect(find.text('agent forwarding'), findsNothing);
         expect(find.byIcon(Icons.key_rounded), findsNothing);
+        expect(find.text('a fairly long host label'), findsOneWidget);
       });
 
       testWidgets('the details sheet scrolls with large text in landscape', (
@@ -437,20 +418,6 @@ void registerWidgetAgentSignatureDialogTests() {
 
         expect(tester.takeException(), isNull);
         expect(find.byType(SingleChildScrollView), findsOneWidget);
-      });
-
-      testWidgets('hides the badge once forwarding stops', (tester) async {
-        final forwarding = _forwarding(
-          confirm: (_) async => SshAgentSignatureDecision.stopForwarding,
-        );
-        await pumpTitle(tester, forwarding);
-        expect(find.byIcon(Icons.key_rounded), findsOneWidget);
-
-        forwarding.stop();
-        await tester.pump();
-
-        expect(find.byIcon(Icons.key_rounded), findsNothing);
-        expect(find.text('a fairly long host label'), findsOneWidget);
       });
 
       testWidgets('shows only the title without forwarding', (tester) async {

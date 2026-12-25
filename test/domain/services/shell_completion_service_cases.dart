@@ -442,7 +442,6 @@ void registerDomainServicesShellCompletionServiceTests() {
           workingDirectory: '/Users/depoll',
         );
 
-        expect(invocation, isNotNull);
         expect(invocation!.commandLine, 'gi');
         expect(invocation.cursorOffset, 2);
         expect(invocation.token, 'gi');
@@ -457,7 +456,6 @@ void registerDomainServicesShellCompletionServiceTests() {
           terminalCursorOffset: r'tester@host ~/project $ git'.length,
         );
 
-        expect(invocation, isNotNull);
         expect(invocation!.commandLine, 'git');
         expect(invocation.mode, ShellCompletionMode.command);
       });
@@ -469,7 +467,6 @@ void registerDomainServicesShellCompletionServiceTests() {
           promptPrefix: 'tester@host ~/project % git ',
         );
 
-        expect(invocation, isNotNull);
         expect(invocation!.commandLine, 'git ch');
         expect(invocation.commandName, 'git');
         expect(invocation.token, 'ch');
@@ -483,7 +480,6 @@ void registerDomainServicesShellCompletionServiceTests() {
           terminalCursorOffset: 'tester@host ~ % cd Ser'.length,
         );
 
-        expect(invocation, isNotNull);
         expect(invocation!.commandLine, 'cd Ser');
         expect(invocation.commandName, 'cd');
         expect(invocation.token, 'Ser');
@@ -506,12 +502,13 @@ void registerDomainServicesShellCompletionServiceTests() {
           terminalCursorOffset: 'tester@host ~ % git '.length,
         );
 
-        expect(argumentInvocation, isNotNull);
         expect(argumentInvocation!.commandLine, 'git ');
         expect(argumentInvocation.commandName, 'git');
         expect(argumentInvocation.token, isEmpty);
         expect(argumentInvocation.tokenStart, 4);
         expect(argumentInvocation.mode, ShellCompletionMode.argument);
+        expect(argumentInvocation.words, ['git']);
+        expect(argumentInvocation.wordIndex, 1);
       });
 
       test('requests shell-native argument completions for typed tokens', () {
@@ -521,7 +518,6 @@ void registerDomainServicesShellCompletionServiceTests() {
           shellCommand: 'zsh',
         );
 
-        expect(argumentInvocation, isNotNull);
         expect(argumentInvocation!.commandLine, 'git c');
         expect(argumentInvocation.commandName, 'git');
         expect(argumentInvocation.shellCommand, 'zsh');
@@ -538,32 +534,12 @@ void registerDomainServicesShellCompletionServiceTests() {
           terminalCursorOffset: 'tester@host ~ % cd '.length,
         );
 
-        expect(directoryInvocation, isNotNull);
         expect(directoryInvocation!.commandLine, 'cd ');
         expect(directoryInvocation.commandName, 'cd');
         expect(directoryInvocation.token, isEmpty);
         expect(directoryInvocation.tokenStart, 3);
         expect(directoryInvocation.mode, ShellCompletionMode.directory);
       });
-
-      test(
-        'allows known fallback subcommands after an empty argument token',
-        () {
-          final invocation = buildShellCompletionInvocation(
-            terminalText: 'tester@host ~ % tmux ',
-            terminalCursorOffset: 'tester@host ~ % tmux '.length,
-          );
-
-          expect(invocation, isNotNull);
-          expect(invocation!.commandLine, 'tmux ');
-          expect(invocation.commandName, 'tmux');
-          expect(invocation.token, isEmpty);
-          expect(invocation.tokenStart, 5);
-          expect(invocation.mode, ShellCompletionMode.argument);
-          expect(invocation.words, ['tmux']);
-          expect(invocation.wordIndex, 1);
-        },
-      );
 
       test('keeps Windows backslashes as path separators', () {
         const prompt = r'PS C:\Users> ';
@@ -710,7 +686,6 @@ void registerDomainServicesShellCompletionServiceTests() {
 
         final suggestions = buildShellCompletionStaticSuggestions(invocation);
 
-        expect(suggestions, isNotNull);
         expect(suggestions!.take(4).map((suggestion) => suggestion.label), [
           'tmux attach',
           'tmux attach-session',
@@ -1052,7 +1027,6 @@ void registerDomainServicesShellCompletionServiceTests() {
 
           final suggestions = await service.complete(session, invocation);
 
-          expect(suggestions, isNotEmpty);
           expect(
             suggestions.any((suggestion) => suggestion.label == 'git'),
             true,
@@ -1238,7 +1212,6 @@ void registerDomainServicesShellCompletionServiceTests() {
     test('escapeShellCompletionToken keeps surrogate pairs intact', () {
       final escaped = escapeShellCompletionToken('\u{1F600} notes.txt');
       expect(escaped, '\\\u{1F600}\\ notes.txt');
-      expect(utf8.decode(utf8.encode(escaped)), escaped);
     });
 
     test('remote command sources startup files through the user shell', () {

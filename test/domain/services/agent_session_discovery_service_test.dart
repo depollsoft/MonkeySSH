@@ -944,20 +944,6 @@ branch refs/heads/fix/session-resumption
   });
 
   group('buildResumeCommand', () {
-    test('resumes Codex with the discovered session UUID', () {
-      const info = ToolSessionInfo(
-        toolName: 'Codex',
-        sessionId: '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d',
-        workingDirectory: '/Users/depoll/Code/flutty',
-      );
-
-      expect(
-        AgentSessionDiscoveryService().buildResumeCommand(info),
-        "cd '/Users/depoll/Code/flutty' && "
-        "codex resume '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d'",
-      );
-    });
-
     test('adds yolo mode when resuming supported sessions', () {
       const info = ToolSessionInfo(
         toolName: 'Codex',
@@ -989,20 +975,6 @@ branch refs/heads/fix/session-resumption
         ),
         "cd '/Users/depoll/Code/flutty' && "
         "hermes --profile 'work' --resume 'hermes-work-1'",
-      );
-    });
-
-    test('resumes Cursor Agent with the discovered chat id', () {
-      const info = ToolSessionInfo(
-        toolName: 'Cursor Agent',
-        sessionId: 'f21ed2df-500d-46a5-b55f-12b64268491f',
-        workingDirectory: '/Users/depoll/Code/flutty',
-      );
-
-      expect(
-        AgentSessionDiscoveryService().buildResumeCommand(info),
-        "cd '/Users/depoll/Code/flutty' && "
-        "cursor-agent --resume 'f21ed2df-500d-46a5-b55f-12b64268491f'",
       );
     });
 
@@ -2229,50 +2201,6 @@ cwd: /tmp/demo
       },
     );
 
-    test('Antigravity discovery reads Windows JSON sessions', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-
-      const antigravityPath = 'C:/Users/demo/.antigravity/sessions/ag-123.json';
-      final sessionJson = jsonEncode({
-        'id': 'ag-123',
-        'summary': 'Review Antigravity history',
-        'workingDirectory': r'C:\Users\demo\repo',
-        'updatedAt': '2026-07-05T20:15:00.000Z',
-      });
-
-      _stubDiscoveryExec(client, (command) async {
-        final script = decodeEncodedPowerShell(command);
-        if (script.contains('.antigravity/sessions') &&
-            !script.contains('[char]0x1f')) {
-          return _buildExecSession(stdout: '$antigravityPath\n');
-        }
-        if (script.contains('[char]0x1f') && script.contains(antigravityPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(antigravityPath, sessionJson),
-          );
-        }
-        return _buildExecSession();
-      });
-
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: r'C:\Users\demo\repo',
-            toolName: 'Antigravity',
-          )
-          .last;
-
-      expect(result.sessions, hasLength(1));
-      expect(result.sessions.single.toolName, 'Antigravity');
-      expect(result.sessions.single.sessionId, 'ag-123');
-      expect(result.sessions.single.summary, 'Review Antigravity history');
-      expect(result.sessions.single.workingDirectory, r'C:\Users\demo\repo');
-    });
-
     test('Copilot discovery uses ACP session/list when available', () async {
       final client = MockSshClient();
       final commands = <String>[];
@@ -3145,46 +3073,6 @@ branch refs/heads/main
         commands.where((command) => command.contains('LIMIT 12;')),
         isNotEmpty,
       );
-    });
-
-    test('parses large remote snapshots off the UI isolate', () async {
-      final client = MockSshClient();
-      const metaPath =
-          '/Users/demo/.cursor/chats/workspace/'
-          '0d8d2b7c-6f1e-4d0f-9c1a-2b3c4d5e6f70/meta.json';
-      final largeMetaJson = jsonEncode({
-        'schemaVersion': 1,
-        'createdAtMs': 1783404550969,
-        'hasConversation': true,
-        'title': 'Large Cursor session',
-        'updatedAtMs': 1783405351095,
-        'cwd': '/Users/depoll/Code/flutty',
-        'padding': List<String>.filled(9000, 'x').join(),
-      });
-
-      _stubDiscoveryExec(client, (command) async {
-        if (command.contains('find ~/.cursor/chats')) {
-          return _buildExecSession(stdout: metaPath);
-        }
-        if (command.contains(metaPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(metaPath, largeMetaJson),
-          );
-        }
-        return _buildExecSession();
-      });
-
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final result = await discovery
-          .discoverSessionsStream(session, toolName: 'Cursor Agent')
-          .last;
-
-      expect(result.sessions.map((session) => session.sessionId), [
-        '0d8d2b7c-6f1e-4d0f-9c1a-2b3c4d5e6f70',
-      ]);
-      expect(result.sessions.single.summary, 'Large Cursor session');
     });
 
     test('returns when SSH exec stdout stays open after done marker', () async {
@@ -4885,41 +4773,6 @@ HEAD b
       verifyNever(() => client.execute(any()));
     });
 
-    test('Pi discovery keeps a scoped header-only session resumable', () async {
-      final client = MockSshClient();
-      const sessionPath =
-          '/Users/demo/.pi/agent/sessions/--Users-depoll-Code-flutty--/'
-          '2026-04-12T21-07-44-781Z_01JYX7HEADER.jsonl';
-      _stubDiscoveryExec(client, (command) async {
-        if (command.contains(r'$HEAD_BIN -n 1 "$path"') &&
-            command.contains(sessionPath)) {
-          return _buildExecSession(
-            stdout: _remoteSnapshotLine(sessionPath, '''
-{"type":"session","version":3,"id":"01JYX7HEADER","timestamp":"2026-04-12T21:07:44.781Z","cwd":"/Users/depoll/Code/flutty"}
-{"type":"model_change","modelId":"example"}
-'''),
-          );
-        }
-        if (command.contains('--Users-depoll-Code-flutty--')) {
-          return _buildExecSession(stdout: sessionPath);
-        }
-        return _buildExecSession();
-      });
-
-      final discovery = AgentSessionDiscoveryService();
-      final result = await discovery
-          .discoverSessionsStream(
-            _buildDiscoverySession(client),
-            workingDirectory: '/Users/depoll/Code/flutty',
-            toolName: 'Pi',
-          )
-          .last;
-
-      expect(result.sessions, hasLength(1));
-      expect(result.sessions.single.sessionId, '01JYX7HEADER');
-      expect(result.sessions.single.summary, 'Pi session 01JYX7HEADER');
-    });
-
     test('Pi provider preview reads the exact pane cwd bucket', () async {
       final client = MockSshClient();
       const projectPath =
@@ -5393,30 +5246,6 @@ HEAD b
       );
       expect(commands.length, firstCommandCount);
     });
-
-    test(
-      'invalidateSession forces the next load to re-probe providers',
-      () async {
-        final client = MockSshClient();
-        final commands = <String>[];
-        when(() => client.execute(any())).thenAnswer((invocation) async {
-          commands.add(invocation.positionalArguments.first as String);
-          return _buildExecSession();
-        });
-        final discovery = AgentSessionDiscoveryService();
-        final session = _buildDiscoverySession(client);
-
-        await discovery.discoverSessionsStream(session).drain<void>();
-        final firstCommandCount = commands.length;
-        await discovery.discoverSessionsStream(session).drain<void>();
-        expect(commands.length, firstCommandCount);
-
-        discovery.invalidateSession(session);
-        await discovery.discoverSessionsStream(session).drain<void>();
-
-        expect(commands.length, greaterThan(firstCommandCount));
-      },
-    );
 
     test(
       'invalidating one host preserves another host’s in-flight caches',

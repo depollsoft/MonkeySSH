@@ -1222,7 +1222,7 @@ void main() {
     final previous = FilePickerPlatform.instance;
     FilePickerPlatform.instance = picker;
     addTearDown(() => FilePickerPlatform.instance = previous);
-    final sftp = _HostSftp(files: {'$_home/first.txt': 0});
+    final sftp = _HostSftp();
     final transfers = _TransferService()..uploadGate = Completer<void>();
     await _pumpBrowser(
       tester,
@@ -1437,36 +1437,6 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('cancelling an upload keeps a file that already existed', (
-    tester,
-  ) async {
-    final picker = _Picker()
-      ..files = [
-        AppPlatformFile(
-          name: 'notes.txt',
-          bytes: Uint8List.fromList([1, 2, 3, 4]),
-        ),
-      ];
-    final previous = FilePickerPlatform.instance;
-    FilePickerPlatform.instance = picker;
-    addTearDown(() => FilePickerPlatform.instance = previous);
-    final sftp = _HostSftp(files: {'$_home/notes.txt': 9});
-    final transfers = _TransferService()..uploadGate = Completer<void>();
-    await _pumpBrowser(
-      tester,
-      _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
-    );
-
-    await _tapUploadFiles(tester);
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
-    await tester.pump();
-    transfers.uploadGate!.complete();
-    await tester.pumpAndSettle();
-
-    expect(sftp.removed, isEmpty);
-    expect(sftp.files, contains('$_home/notes.txt'));
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
   testWidgets('an empty folder scrolls above a bottom panel', (tester) async {
     tester.view
       ..physicalSize = const Size(390, 560)

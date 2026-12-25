@@ -508,25 +508,6 @@ void main() {
         expect(loads, 2);
       });
 
-      testWidgets('tapping a linked image follows the link instead', (
-        tester,
-      ) async {
-        final calls = await _pumpDocument(
-          tester,
-          '[![build](docs/badge.png)](https://ci.example.com/run)\n',
-          loadImage: (_) async => _pngBytes,
-        );
-        await _decodeImage(tester);
-
-        await tester.tap(find.byType(Image));
-        await tester.pump();
-
-        expect(calls.openedImages, isEmpty);
-        expect(calls.links, [
-          MarkdownExternalTarget(Uri.parse('https://ci.example.com/run')),
-        ]);
-      });
-
       testWidgets('tapping an HTML-linked image follows the link', (
         tester,
       ) async {

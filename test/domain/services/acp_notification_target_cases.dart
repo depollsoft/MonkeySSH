@@ -174,18 +174,6 @@ void registerAcpNotificationTargetTests() {
       expect(result, 2);
     });
 
-    test('falls back to exact saved focus when window lookup fails', () async {
-      final result = await resolveAcpNotificationConnection(
-        target: target,
-        sessions: [
-          connection(1),
-          connection(2)..activeNativeAcpSessionKey = target,
-        ],
-        listWindows: (_, _) async => throw StateError('Disconnected'),
-      );
-      expect(result, 2);
-    });
-
     test('no open connections leaves the terminal free to reconnect', () async {
       expect(
         await resolveAcpNotificationConnection(

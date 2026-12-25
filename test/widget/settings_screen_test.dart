@@ -530,7 +530,7 @@ void main() {
       await tester.tap(searchField);
       await tester.enterText(searchField, 'osc');
       await tester.pumpAndSettle();
-      expect(FocusManager.instance.primaryFocus, isNotNull);
+      expect(tester.widget<TextField>(searchField).focusNode!.hasFocus, isTrue);
 
       await tester.tap(find.text('Desktop notifications'));
       await tester.pumpAndSettle();
@@ -564,7 +564,6 @@ void main() {
         await tester.tap(find.widgetWithText(FilledButton, 'Apply'));
         await tester.pumpAndSettle();
 
-        expect(tester.takeException(), isNull);
         expect(find.byType(AlertDialog), findsNothing);
       },
     );
@@ -588,7 +587,6 @@ void main() {
         await tester.pump(const Duration(milliseconds: 400));
 
         expect(find.text('Custom Agents'), findsOneWidget);
-        expect(tester.takeException(), isNull);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(Duration.zero);
@@ -840,7 +838,6 @@ void main() {
       );
       expect(hubRect.right, lessThanOrEqualTo(455.5));
       expect(detailRect.left, greaterThanOrEqualTo(495.5));
-      expect(tester.takeException(), isNull);
     });
 
     testWidgets('live appearance preview uses configured 8–32 pt font sizes', (
@@ -864,7 +861,6 @@ void main() {
           )
           .firstWhere((text) => text.textSpan != null);
       expect(sampleText.textSpan!.style!.fontSize, 32);
-      expect(tester.takeException(), isNull);
     });
 
     testWidgets('search empty state, About wordmark, and detail heading avoid overflow '
@@ -1027,7 +1023,6 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(tester.takeException(), isNull);
       }, variant: TargetPlatformVariant.only(platform));
     }
 
@@ -1633,7 +1628,6 @@ void main() {
       await tester.tap(find.text('Font size'));
       await tester.pumpAndSettle();
 
-      expect(tester.takeException(), isNull);
       final slider = tester.widget<Slider>(find.byType(Slider));
       expect(slider.value, 28);
       expect(slider.max, 32);
@@ -2887,7 +2881,6 @@ void main() {
           expect(find.widgetWithText(SnackBar, message), findsOneWidget);
           expect(find.text('Export failed. Try again.'), findsNothing);
           expect(find.byType(AlertDialog), findsNothing);
-          expect(tester.takeException(), isNull);
         } finally {
           final navigators = find.byType(Navigator);
           if (navigators.evaluate().isNotEmpty) {

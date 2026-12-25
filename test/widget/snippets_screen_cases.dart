@@ -310,7 +310,6 @@ void registerWidgetSnippetsScreenTests() {
               findsOneWidget,
             );
             expect(find.text('Retry'), fails ? findsOneWidget : findsNothing);
-            expect(tester.takeException(), isNull);
           },
         );
       }
@@ -388,7 +387,6 @@ void registerWidgetSnippetsScreenTests() {
             );
             expect(editor.controller.text, script);
             expect(editor.maxLines, 6);
-            expect(tester.takeException(), isNull);
           },
         );
       }

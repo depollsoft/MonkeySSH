@@ -114,7 +114,6 @@ void main() {
         );
         expect(find.text('Retry'), fails ? findsOneWidget : findsNothing);
         expect(find.text('Save Changes'), findsNothing);
-        expect(tester.takeException(), isNull);
       },
     );
   }

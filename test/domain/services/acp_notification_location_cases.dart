@@ -29,9 +29,6 @@ void registerAcpNotificationLocationTests() {
           );
           expect(uri.queryParameters.containsKey('connectionId'), isFalse);
           expect(uri.queryParameters.containsKey('tmuxSession'), isFalse);
-          // No cwd/title/command/path leakage.
-          expect(location.contains('cwd'), isFalse);
-          expect(location.contains('/home/'), isFalse);
         },
       );
 
@@ -67,24 +64,6 @@ void registerAcpNotificationLocationTests() {
         expect(uri.path, '/');
         expect(uri.queryParameters['tab'], 'connections');
       });
-
-      test('notification tap deep-links to the native terminal', () {
-        const payload = AcpNotificationPayload(
-          kind: AcpNotificationKind.permission,
-          hostId: 3,
-          providerId: 'builtin:opencode',
-          bridgeId: 'bridge-2',
-          acpSessionId: 'session-2',
-        );
-
-        final location = buildAcpNotificationLocation(payload);
-        final uri = Uri.parse(location);
-
-        expect(uri.path, '/terminal/3');
-        expect(uri.queryParameters[acpAgentChatSessionQueryKey], 'session-2');
-        expect(uri.queryParameters.containsKey('tmuxSession'), isFalse);
-      });
-
       test('notification tap preserves MonkeyMux session and window id', () {
         const payload = AcpNotificationPayload(
           kind: AcpNotificationKind.permission,

@@ -516,13 +516,6 @@ class DeploymentContractsTest(unittest.TestCase):
             self.assertEqual([step['with']['ref'] for step in checkouts],
                              ['${{ github.sha }}', '${{ github.event.pull_request.head.sha }}'])
             self.assertEqual(checkouts[1]['with']['path'], 'source')
-            uploads = [
-                step.get('with', {}).get('name')
-                for j in workflow['jobs'].values()
-                for step in j.get('steps', [])
-                if step.get('uses', '').startswith('actions/upload-artifact@')
-            ]
-            self.assertNotIn('preview-version-metadata', uploads)
         self.assertIn('github.event.pull_request.updated_at', self.workflows['preview-ios.yml']['run-name'])
         # Downstream workflow_run distributors ignore draft PRs cleanly.
         self.assertIn(

@@ -137,6 +137,13 @@ void main() {
         description: 'Timed out waiting for ${proofCase.label}',
         timeout: const Duration(seconds: 90),
       );
+      if (proofCase.id == 'codex-tmux') {
+        await pumpUntil(
+          tester,
+          () => terminalFromView(tester).reportFocusMode,
+          description: 'Codex/tmux did not request terminal focus reports',
+        );
+      }
       await _waitForOpenCodeThemeSurface(
         tester,
         proofCase,
@@ -290,7 +297,10 @@ Future<void> _assertThemeSwitchReadable(
   );
   await binding.takeScreenshot('${proofCase.id}-${step.id}');
 
-  expect(contrast, greaterThanOrEqualTo(3.0));
+  expect(
+    contrast,
+    greaterThanOrEqualTo(proofCase.id == 'codex-tmux' ? 4.5 : 3.0),
+  );
   expect(surface.sampledCells, greaterThan(token.length));
   final minBackgroundLuminance = step.minBackgroundLuminance;
   if (minBackgroundLuminance != null) {

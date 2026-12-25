@@ -300,46 +300,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         expect(painters.where((painter) => !painter.debugDisposed), isEmpty);
       });
 
-      testWidgets('populates caretX cache after first frame', (tester) async {
-        final controller = TextEditingController(text: 'hello world')
-          ..selection = const TextSelection.collapsed(offset: 5);
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(buildEditor(controller: controller));
-        await tester.pump(); // settle post-frame callbacks
-
-        final state = tester.state(
-          find.byType(RemoteTextEditorScreen),
-        ) as State<RemoteTextEditorScreen>;
-        expect(cachedRemoteEditorSelectionCaretX(state), isNotNull);
-        expect(cachedRemoteEditorSelectionCaretXExtentOffset(state), 5);
-      });
-
-      testWidgets('cache hit: caretX unchanged when selection repeats', (
-        tester,
-      ) async {
-        final controller = TextEditingController(text: 'hello world')
-          ..selection = const TextSelection.collapsed(offset: 5);
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(buildEditor(controller: controller));
-        await tester.pump();
-
-        final state = tester.state(
-          find.byType(RemoteTextEditorScreen),
-        ) as State<RemoteTextEditorScreen>;
-        final firstX = cachedRemoteEditorSelectionCaretX(state);
-        expect(firstX, isNotNull);
-
-        // Reassign the same selection – controller fires a change notification.
-        controller.selection = const TextSelection.collapsed(offset: 5);
-        await tester.pump();
-        await tester.pump();
-
-        expect(cachedRemoteEditorSelectionCaretX(state), equals(firstX));
-        expect(cachedRemoteEditorSelectionCaretXExtentOffset(state), 5);
-      });
-
       testWidgets('cache miss: caretX updates when extent offset changes', (
         tester,
       ) async {

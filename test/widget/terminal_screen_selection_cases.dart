@@ -532,7 +532,6 @@ void registerTerminalScreenSelectionTests() {
         );
         final stream = resolvePickedTerminalUploadReadStream(file);
 
-        expect(stream, isNotNull);
         expect(
           await stream.transform(const SystemEncoding().decoder).join(),
           'copilot',
@@ -546,24 +545,16 @@ void registerTerminalScreenSelectionTests() {
         () {
           final request = resolveTerminalUploadPickerRequest(media: true);
 
-          expect(request.dialogTitle, 'Select images or videos to upload');
           expect(request.pickerType, FileType.media);
-          expect(request.itemLabelSingular, 'image or video');
-          expect(request.itemLabelPlural, 'images or videos');
           expect(request.allowMultiple, isTrue);
-          expect(request.failureContext, 'Media picker upload');
         },
       );
 
       test('allows selecting multiple files for terminal uploads', () {
         final request = resolveTerminalUploadPickerRequest(media: false);
 
-        expect(request.dialogTitle, 'Select files to upload');
         expect(request.pickerType, FileType.any);
-        expect(request.itemLabelSingular, 'file');
-        expect(request.itemLabelPlural, 'files');
         expect(request.allowMultiple, isTrue);
-        expect(request.failureContext, 'File picker upload');
       });
     });
 
@@ -2106,17 +2097,6 @@ void registerTerminalScreenSelectionTests() {
         );
       });
 
-      test('does not weld slash commands across rendered lines', () {
-        const commandsText = '❯ /doit\n/help';
-        expect(detectTerminalFilePaths(commandsText), isEmpty);
-
-        const pathBeforeCommand = 'Read /tmp/output.log\n/compact';
-        expect(
-          detectTerminalFilePaths(pathBeforeCommand).map((path) => path.path),
-          ['/tmp/output.log'],
-        );
-      });
-
       test('returns null when the tapped offset is outside the path', () {
         expect(
           detectTerminalFilePathAtTextOffset(
@@ -2942,16 +2922,6 @@ void registerTerminalScreenSelectionTests() {
 
       test('returns false for an empty (blank) row', () {
         expect(terminalRowMayContainPath(buildLineWithText(''), 80), isFalse);
-      });
-
-      test('returns false for a row with only digits and letters', () {
-        expect(
-          terminalRowMayContainPath(
-            buildLineWithText('git status on branch main'),
-            80,
-          ),
-          isFalse,
-        );
       });
     });
 

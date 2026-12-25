@@ -181,18 +181,6 @@ void registerDomainServicesHostSetupChecklistServiceTests() {
 
       tearDown(() => db.close());
 
-      test('records done steps per host', () async {
-        await store.markDone(1, {HostSetupStep.monkeyMux});
-        await store.markDone(1, {HostSetupStep.agents});
-        await store.markDone(2, {HostSetupStep.keyLogin});
-        final states = await store.load();
-        expect(states[1]!.done, {
-          HostSetupStep.monkeyMux,
-          HostSetupStep.agents,
-        });
-        expect(states[2]!.done, {HostSetupStep.keyLogin});
-      });
-
       test(
         'dismissing and completing steps preserve each other per host',
         () async {
@@ -208,6 +196,7 @@ void registerDomainServicesHostSetupChecklistServiceTests() {
             HostSetupStep.agents,
           });
           expect(states[2]?.dismissed, isFalse);
+          expect(states[2]?.done, {HostSetupStep.monkeyMux});
         },
       );
 

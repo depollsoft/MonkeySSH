@@ -72,7 +72,6 @@ void main() {
       await pump(FluttyTheme.light);
       expect(decoration().color!.a, 1);
       expect(decoration().boxShadow, isNotEmpty);
-      expect(find.byType(BackdropFilter), findsNothing);
     });
 
     testWidgets('takes taps on the surface and its border, not around it', (

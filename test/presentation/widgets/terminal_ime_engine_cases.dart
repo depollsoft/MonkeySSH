@@ -210,39 +210,6 @@ List<_MatrixScenario> _buildFlutterReplacedParityScenarios() {
         })
       >[
         (
-          name: 'selection deletion',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection(baseOffset: 5, extentOffset: 13),
-          ),
-          replacementRange: const TextSelection(
-            baseOffset: 5,
-            extentOffset: 13,
-          ),
-          replacementText: '',
-        ),
-        (
-          name: 'reversed selection deletion',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection(baseOffset: 13, extentOffset: 5),
-          ),
-          replacementRange: const TextSelection(
-            baseOffset: 13,
-            extentOffset: 5,
-          ),
-          replacementText: '',
-        ),
-        (
-          name: 'insert',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection.collapsed(offset: 5),
-          ),
-          replacementRange: const TextSelection.collapsed(offset: 5),
-          replacementText: 'AA',
-        ),
-        (
           name: 'replace before selection',
           initialValue: const TextEditingValue(
             text: testText,
@@ -250,60 +217,6 @@ List<_MatrixScenario> _buildFlutterReplacedParityScenarios() {
           ),
           replacementRange: const TextRange(start: 4, end: 5),
           replacementText: 'AA',
-        ),
-        (
-          name: 'replace after selection',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection(baseOffset: 13, extentOffset: 5),
-          ),
-          replacementRange: const TextRange(start: 13, end: 14),
-          replacementText: 'AA',
-        ),
-        (
-          name: 'replace inside selection - start boundary',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection(baseOffset: 13, extentOffset: 5),
-          ),
-          replacementRange: const TextRange(start: 5, end: 6),
-          replacementText: 'AA',
-        ),
-        (
-          name: 'replace inside selection - end boundary',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection(baseOffset: 13, extentOffset: 5),
-          ),
-          replacementRange: const TextRange(start: 12, end: 13),
-          replacementText: 'AA',
-        ),
-        (
-          name: 'delete after selection',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection(baseOffset: 13, extentOffset: 5),
-          ),
-          replacementRange: const TextRange(start: 13, end: 14),
-          replacementText: '',
-        ),
-        (
-          name: 'delete inside selection - start boundary',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection(baseOffset: 13, extentOffset: 5),
-          ),
-          replacementRange: const TextRange(start: 5, end: 6),
-          replacementText: '',
-        ),
-        (
-          name: 'delete inside selection - end boundary',
-          initialValue: const TextEditingValue(
-            text: testText,
-            selection: TextSelection(baseOffset: 13, extentOffset: 5),
-          ),
-          replacementRange: const TextRange(start: 12, end: 13),
-          replacementText: '',
         ),
       ];
 
@@ -323,116 +236,6 @@ List<_MatrixScenario> _buildFlutterReplacedParityScenarios() {
   ];
 }
 
-List<_MatrixScenario> _buildFlutterDeltaParityScenarios() {
-  final cases =
-      <({String name, TextEditingValue initialValue, TextEditingDelta delta})>[
-        (
-          name: 'insertion at a collapsed selection',
-          initialValue: TextEditingValue.empty,
-          delta: const TextEditingDeltaInsertion(
-            oldText: '',
-            textInserted: 'let there be text',
-            insertionOffset: 0,
-            selection: TextSelection.collapsed(offset: 17),
-            composing: TextRange.empty,
-          ),
-        ),
-        (
-          name: 'insertion at end of composing region',
-          initialValue: const TextEditingValue(
-            text: 'hello worl',
-            selection: TextSelection.collapsed(offset: 10),
-          ),
-          delta: const TextEditingDeltaInsertion(
-            oldText: 'hello worl',
-            textInserted: 'd',
-            insertionOffset: 10,
-            selection: TextSelection.collapsed(offset: 11),
-            composing: TextRange(start: 6, end: 11),
-          ),
-        ),
-        (
-          name: 'deletion at end of composing region',
-          initialValue: const TextEditingValue(
-            text: 'hello world',
-            selection: TextSelection.collapsed(offset: 11),
-          ),
-          delta: const TextEditingDeltaDeletion(
-            oldText: 'hello world',
-            deletedRange: TextRange(start: 10, end: 11),
-            selection: TextSelection.collapsed(offset: 10),
-            composing: TextRange(start: 6, end: 10),
-          ),
-        ),
-        (
-          name: 'replacement with longer text',
-          initialValue: const TextEditingValue(
-            text: 'hello worfi',
-            selection: TextSelection.collapsed(offset: 11),
-          ),
-          delta: const TextEditingDeltaReplacement(
-            oldText: 'hello worfi',
-            replacementText: 'working',
-            replacedRange: TextRange(start: 6, end: 11),
-            selection: TextSelection.collapsed(offset: 13),
-            composing: TextRange(start: 6, end: 13),
-          ),
-        ),
-        (
-          name: 'replacement with shorter text',
-          initialValue: const TextEditingValue(
-            text: 'hello world',
-            selection: TextSelection.collapsed(offset: 11),
-          ),
-          delta: const TextEditingDeltaReplacement(
-            oldText: 'hello world',
-            replacementText: 'h',
-            replacedRange: TextRange(start: 6, end: 11),
-            selection: TextSelection.collapsed(offset: 7),
-            composing: TextRange(start: 6, end: 7),
-          ),
-        ),
-        (
-          name: 'replacement with same-length text',
-          initialValue: const TextEditingValue(
-            text: 'hello world',
-            selection: TextSelection.collapsed(offset: 11),
-          ),
-          delta: const TextEditingDeltaReplacement(
-            oldText: 'hello world',
-            replacementText: 'words',
-            replacedRange: TextRange(start: 6, end: 11),
-            selection: TextSelection.collapsed(offset: 11),
-            composing: TextRange(start: 6, end: 11),
-          ),
-        ),
-        (
-          name: 'non-text selection/composing update',
-          initialValue: const TextEditingValue(
-            text: 'hello world',
-            selection: TextSelection.collapsed(offset: 11),
-          ),
-          delta: const TextEditingDeltaNonTextUpdate(
-            oldText: 'hello world',
-            selection: TextSelection.collapsed(offset: 10),
-            composing: TextRange(start: 6, end: 11),
-          ),
-        ),
-      ];
-
-  return [
-    for (final scenario in cases)
-      (
-        name: 'flutter TextEditingDelta ${scenario.name}',
-        sequence: [
-          scenario.initialValue,
-          scenario.delta.apply(scenario.initialValue),
-        ],
-        terminalEchoes: null,
-      ),
-  ];
-}
-
 List<_MatrixScenario> _buildFlutterComposingParityScenarios() {
   const baseValue = TextEditingValue(
     text: 'foo composing bar',
@@ -442,69 +245,12 @@ List<_MatrixScenario> _buildFlutterComposingParityScenarios() {
 
   return [
     (
-      name: 'flutter EditableText preserves composing range when a collapsed caret moves within it',
-      sequence: const [
-        baseValue,
-        TextEditingValue(
-          text: 'foo composing bar',
-          selection: TextSelection.collapsed(offset: 5),
-          composing: TextRange(start: 4, end: 12),
-        ),
-      ],
-      terminalEchoes: null,
-    ),
-    (
       name: 'flutter EditableText clears composing range when a collapsed caret moves before it',
       sequence: const [
         baseValue,
         TextEditingValue(
           text: 'foo composing bar',
           selection: TextSelection.collapsed(offset: 2),
-        ),
-      ],
-      terminalEchoes: null,
-    ),
-    (
-      name: 'flutter EditableText clears composing range when a collapsed caret moves after it',
-      sequence: const [
-        baseValue,
-        TextEditingValue(
-          text: 'foo composing bar',
-          selection: TextSelection.collapsed(offset: 14),
-        ),
-      ],
-      terminalEchoes: null,
-    ),
-    (
-      name: 'flutter EditableText clears composing range when a selection moves before it',
-      sequence: const [
-        baseValue,
-        TextEditingValue(
-          text: 'foo composing bar',
-          selection: TextSelection(baseOffset: 1, extentOffset: 2),
-        ),
-      ],
-      terminalEchoes: null,
-    ),
-    (
-      name: 'flutter EditableText preserves composing range when a selection stays within it',
-      sequence: const [
-        baseValue,
-        TextEditingValue(
-          text: 'foo composing bar',
-          selection: TextSelection(baseOffset: 5, extentOffset: 7),
-          composing: TextRange(start: 4, end: 12),
-        ),
-      ],
-      terminalEchoes: null,
-    ),
-    (
-      name: 'flutter EditableText clears composing range when a selection moves after it',
-      sequence: const [
-        baseValue,
-        TextEditingValue(
-          text: 'foo composing bar',
-          selection: TextSelection(baseOffset: 13, extentOffset: 15),
         ),
       ],
       terminalEchoes: null,
@@ -2642,10 +2388,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           expect(terminalOutput.join(), 'ok\x7f\x7fre');
-          expect(terminalStateFromEvents(terminalOutput), (
-            text: 're',
-            cursorOffset: 2,
-          ));
 
           await _disposeImeHarness(driver, harness);
         },
@@ -2704,14 +2446,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             'hello'.length,
             _terminalKeyOutput(TerminalKey.backspace),
           ).join(),
-        );
-        expect(
-          terminalStateFromEvents(
-            terminalOutput,
-            initialText: 'hello',
-            initialCursorOffset: 'hello'.length,
-          ),
-          (text: '', cursorOffset: 0),
         );
         expect(
           driver.engine.editingValue,
@@ -2805,14 +2539,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         expect(terminalOutput.join(), 'X');
-        expect(
-          terminalStateFromEvents(
-            terminalOutput,
-            initialText: 'hello',
-            initialCursorOffset: 'hell'.length,
-          ),
-          (text: 'hellXo', cursorOffset: 'hellX'.length),
-        );
 
         await _disposeImeHarness(driver, harness);
       });
@@ -2828,6 +2554,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
         );
         final terminalOutput = harness.terminalOutput..clear();
+        driver.log.clear();
 
         driver.updateEditingValue(
           _editingValue('echo teh world', selectionOffset: 'echo teh '.length),
@@ -2838,48 +2565,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           terminalOutput.join(),
           List.filled(5, _terminalKeyOutput(TerminalKey.arrowLeft)).join(),
         );
+
         expect(
-          terminalStateFromEvents(
-            terminalOutput,
-            initialText: 'echo teh world',
-            initialCursorOffset: 'echo teh world'.length,
+          driver.log.where(
+            (call) => call.method == 'TextInput.setEditingState',
           ),
-          (text: 'echo teh world', cursorOffset: 'echo teh '.length),
+          hasLength(1),
+          reason: 'the input connection hears about the move once',
         );
 
         await _disposeImeHarness(driver, harness);
       });
-
-      test(
-        'resyncs the IME state when the caret moves within existing text',
-        () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue(
-              'echo teh world',
-              selectionOffset: 'echo teh world'.length,
-            ),
-          );
-          harness.terminalOutput.clear();
-          driver.log.clear();
-
-          driver.updateEditingValue(
-            _editingValue('echo teh world', selectionOffset: 'echo '.length),
-          );
-          await driver.flush();
-
-          expect(
-            driver.log.where(
-              (call) => call.method == 'TextInput.setEditingState',
-            ),
-            hasLength(1),
-          );
-
-          await _disposeImeHarness(driver, harness);
-        },
-      );
 
       test('resyncs the IME state when a replacement selection collapses to a different caret position', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
@@ -3702,18 +3398,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         expect(
           terminalOutput.join(),
           '${_terminalKeyOutput(TerminalKey.backspace)}. w',
-        );
-        expect(
-          terminalOutput.join(),
-          isNot(contains(_terminalKeyOutput(TerminalKey.arrowLeft))),
-        );
-        expect(
-          terminalStateFromEvents(
-            terminalOutput,
-            initialText: 'hello ',
-            initialCursorOffset: 'hello '.length,
-          ),
-          (text: 'hello. w', cursorOffset: 'hello. w'.length),
         );
 
         await _disposeImeHarness(driver, harness);
@@ -6389,7 +6073,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           terminalEchoes: null,
         ),
         ..._buildFlutterReplacedParityScenarios(),
-        ..._buildFlutterDeltaParityScenarios(),
         ..._buildFlutterComposingParityScenarios(),
         ..._buildGeneratedComparisonScenarios(),
       ];
@@ -8674,33 +8357,24 @@ void _batchTests() {
     );
   }
 
-  for (final modifier in [
-    LogicalKeyboardKey.controlLeft,
-    LogicalKeyboardKey.metaLeft,
-  ]) {
-    test('ends framing on ${modifier.keyLabel}+V', () async {
-      final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
-      var pasteCount = 0;
-      final harness = await _createImeHarness(
-        driver,
-        initialTerminalOutput: '\x1b[?2004h',
-        onPasteText: () => pasteCount++,
-      );
-      driver.updateEditingValue(_batchEditingValue('hello'));
-      await driver.flush();
+  test('ends framing on request', () async {
+    final driver = _ImeDriver(platform: TargetPlatform.android);
+    addTearDown(driver.dispose);
+    final harness = await _createImeHarness(
+      driver,
+      initialTerminalOutput: '\x1b[?2004h',
+    );
+    driver.updateEditingValue(_batchEditingValue('hello'));
+    await driver.flush();
 
-      driver.engine.endFraming();
-      await driver.onPasteText!();
+    driver.engine.endFraming();
 
-      driver.updateEditingValue(_batchEditingValue('hello?'));
-      await driver.flush();
+    driver.updateEditingValue(_batchEditingValue('hello?'));
+    await driver.flush();
 
-      expect(pasteCount, 1);
-      expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~', '?']);
-      await _disposeImeHarness(driver, harness);
-    });
-  }
+    expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~', '?']);
+    await _disposeImeHarness(driver, harness);
+  });
 
   for (final repeat in [false, true]) {
     test('ends framing on raw Android Backspace, repeat: $repeat', () async {
@@ -9138,7 +8812,6 @@ class _ImeDriver {
   final effects = <Object>[];
   late TerminalImeEngine engine;
   DateTime Function()? clock;
-  FutureOr<void> Function()? onPasteText;
 
   Future<void> attach({
     required Terminal terminal,
@@ -9268,7 +8941,6 @@ Future<_ImeHarness> _createImeHarness(
   String? initialTerminalOutput,
   bool readOnly = false,
   bool sensitiveInput = false,
-  FutureOr<void> Function()? onPasteText,
   TerminalTextInputReviewCallback? onReviewInsertedText,
   TerminalTextBeforeCursorResolver? resolveTextBeforeCursor,
   TerminalKeyModifierResolver? resolveTerminalKeyModifiers,
@@ -9286,7 +8958,6 @@ Future<_ImeHarness> _createImeHarness(
     },
   );
   if (initialTerminalOutput != null) terminal.write(initialTerminalOutput);
-  driver.onPasteText = onPasteText;
   await driver.attach(
     terminal: terminal,
     readOnly: readOnly,

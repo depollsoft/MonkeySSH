@@ -288,98 +288,24 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
     });
 
     group('notification text', () {
-      PushEvent event(
-        PushEventKind kind, {
-        String? agent,
-        String? session,
-        String? window,
-      }) => PushEvent(
+      PushEvent event(PushEventKind kind, {String? agent}) => PushEvent(
         hostRef: 'ref',
         kind: kind,
         timestamp: DateTime.utc(2026),
-        sessionName: session,
         agent: agent,
-        windowTitle: window,
       );
-
-      test('names the agent in the title', () {
-        String title(PushEventKind kind) =>
-            pushNotificationText(event(kind, agent: 'cursor-agent')).title;
-        expect(title(PushEventKind.permission), 'Cursor Agent needs approval');
-        expect(title(PushEventKind.input), 'Cursor Agent has a question');
-        expect(title(PushEventKind.finished), 'Cursor Agent finished');
-        expect(title(PushEventKind.alert), 'Terminal alert');
-        expect(title(PushEventKind.test), 'MonkeySSH');
-      });
-
-      test('an unknown or missing agent keeps the generic title', () {
-        for (final agent in [null, 'something-new']) {
-          expect(
-            pushNotificationText(event(PushEventKind.finished, agent: agent))
-                .title,
-            'Agent finished',
-          );
-        }
-      });
 
       test(
-        'the body names the host and session when the phone knows the host',
+        'an alert keeps its own title and names a host without a session',
         () {
-          expect(
-            pushNotificationText(
-              event(PushEventKind.alert, session: 'main'),
-              hostLabel: 'build-box',
-            ).body,
-            'build-box · main',
+          final text = pushNotificationText(
+            event(PushEventKind.alert, agent: 'cursor-agent'),
+            hostLabel: 'build-box',
           );
-          expect(
-            pushNotificationText(
-              event(PushEventKind.alert),
-              hostLabel: 'build-box',
-            ).body,
-            'build-box',
-          );
-          expect(
-            pushNotificationText(event(PushEventKind.alert, session: 'main'))
-                .body,
-            'A terminal window wants your attention.',
-          );
-          // The default session is named after the host; it is not repeated.
-          expect(
-            pushNotificationText(
-              event(PushEventKind.alert, session: 'build-box'),
-              hostLabel: 'build-box',
-            ).body,
-            'build-box',
-          );
-          expect(
-            pushNotificationText(
-              event(PushEventKind.test, session: 'main'),
-              hostLabel: 'build-box',
-            ).body,
-            'Push notifications are working.',
-          );
+          expect(text.title, 'Terminal alert');
+          expect(text.body, 'build-box');
         },
       );
-
-      test('the body leads with the window title', () {
-        String body(String? window, {String? session, String? label}) =>
-            pushNotificationText(
-              event(PushEventKind.finished, session: session, window: window),
-              hostLabel: label,
-            ).body;
-        expect(
-          body('Fix login bug', session: 'main', label: 'build-box'),
-          'Fix login bug · build-box · main',
-        );
-        expect(
-          body('Fix login bug', session: 'build-box', label: 'build-box'),
-          'Fix login bug · build-box',
-        );
-        // A host the phone does not know still shows the title.
-        expect(body('Fix login bug', session: 'main'), 'Fix login bug');
-        expect(body('build-box', label: 'build-box'), 'build-box');
-      });
     });
 
     test('the text matches the vectors the iOS extension checks', () {

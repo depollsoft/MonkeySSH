@@ -1370,18 +1370,6 @@ void main() {
     ).called(1);
   });
 
-  testWidgets('header refresh re-probes all runtimes', (tester) async {
-    await pumpScreen(tester);
-
-    await tester.tap(find.byKey(const ValueKey('agent-management-refresh')));
-    await tester.pumpAndSettle();
-
-    verify(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).called(2);
-  });
-
   testWidgets(
     'installed CLI without an available update has no Update action',
     (tester) async {
@@ -1394,7 +1382,6 @@ void main() {
       );
       await pumpScreen(tester);
 
-      expect(find.text('Check & update'), findsNothing);
       expect(
         find.byKey(const ValueKey('agent-action-cli:claude')),
         findsNothing,

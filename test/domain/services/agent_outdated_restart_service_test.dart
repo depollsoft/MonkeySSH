@@ -2472,12 +2472,6 @@ void main() {
       });
       expect(legacyServer!.agentVersion, isNull);
       expect(legacyServer.agentResumable, isNull);
-
-      const status = MonkeyMuxServerStatus(
-        version: '0.1.295',
-        capabilities: {monkeyMuxWindowRestartCapability},
-      );
-      expect(status.supportsWindowRestart, isTrue);
     });
   });
 

@@ -2415,8 +2415,6 @@ void registerDomainServicesAcpSessionManagerTests() {
       expect(ref.acpSessionId, key.acpSessionId);
       expect(ref.hostId, 1);
       expect(ref.cwd, '/repo');
-      // No content keys are ever stored.
-      expect(ref.toJson().containsKey('messages'), isFalse);
     });
 
     group('concurrency', () {
@@ -6250,8 +6248,9 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         // An ordinary local picker selection after reconnect still waits for
         // the next turn, then transitions from Sonnet (not stale Haiku) to Opus.
-        final reconnectedServer = reconnectConnector.servers[key.bridgeId]!
-          ..configOptionsAnswer = options('opus');
+        reconnectConnector.servers[key.bridgeId]!.configOptionsAnswer = options(
+          'opus',
+        );
         await localManager.setConfigOption(
           key,
           configId: 'model',
@@ -6276,7 +6275,6 @@ void registerDomainServicesAcpSessionManagerTests() {
             .single;
         expect(change.previousModelLabel, 'Sonnet');
         expect(change.modelLabel, 'Opus');
-        expect(reconnectedServer, isNotNull);
       });
 
       test('prompt returns a stop reason and clears streaming', () async {
@@ -6695,7 +6693,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpTextContent('late steer'),
         ], onQueued: (id) => delayedId = id);
         await _pump();
-        expect(delayedId, isNotNull);
 
         expect(
           await local.steerQueuedPrompt(
@@ -9458,7 +9455,6 @@ void registerDomainServicesAcpSessionManagerTests() {
         final third = manager.prompt(key, const [AcpTextContent('third')]);
         await _pump();
 
-        expect(secondId, isNotNull);
         expect(manager.cancelQueuedPrompt(key, secondId!), isTrue);
         // Cancelling twice or cancelling an unknown ID is a no-op.
         expect(manager.cancelQueuedPrompt(key, secondId!), isFalse);
@@ -9507,7 +9503,6 @@ void registerDomainServicesAcpSessionManagerTests() {
             key,
             secondId!,
           );
-          expect(editingContent, isNotNull);
           expect((editingContent!.single as AcpTextContent).text, 'old second');
           expect(
             manager.state.byKeyValue(key.value)!.editingQueuedMessageId,
@@ -12439,6 +12434,13 @@ void registerDomainServicesAcpSessionManagerTests() {
           await manager.dispose();
           expect(connector.stoppedBridges, isEmpty);
           expect(connector.availableBridges, contains(key.bridgeId));
+          // Closing the connection says enough: the bridge keeps what it knew
+          // until this device attaches again.
+          expect(connector.openSessions[key.bridgeId], [
+            {key.acpSessionId},
+          ]);
+          connector.openSessions.clear();
+          connector.openSessionsToldAfter.clear();
 
           final restoredManager = buildManagerWith(connector);
           final recents = await restoredManager.loadRecentSessions();
@@ -12454,66 +12456,20 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(result, isA<AcpSessionLaunchStarted>());
           final attachedServer = connector.servers[key.bridgeId]!;
           expect(attachedServer.methods, contains('initialize'));
+          // Nothing it sent the agent names the chat.
           expect(attachedServer.methods, isNot(contains('session/resume')));
           expect(attachedServer.methods, isNot(contains('session/load')));
+          expect(connector.openSessions[key.bridgeId], [
+            {key.acpSessionId},
+          ]);
+          // Said before the connection opened, so its hello carries it.
+          expect(connector.openSessionsToldAfter[key.bridgeId], [0]);
           expect(
             restoredManager.state.byKeyValue(key.value)!.promptStatus,
             AcpPromptStatus.streaming,
           );
         },
       );
-
-      test('says it has a chat open when it rejoins one whose turn is '
-          'running', () async {
-        final key = await startCopilot();
-        connector.bridgeStatusInFlightTurnCount = 1;
-        final now = DateTime.now();
-        connector.remoteMetadata = [
-          MonkeyMuxAcpBridgeMetadata(
-            id: key.bridgeId,
-            providerId: key.providerId,
-            sessionId: key.acpSessionId,
-            cwd: '/repo',
-            provider: 'Copilot CLI',
-            commandHash: 'hash',
-            state: MonkeyMuxAcpProviderState.running,
-            clientCount: 0,
-            pendingRequestCount: 0,
-            inFlightTurnCount: 1,
-            lastActivity: now,
-            startedAt: now,
-            nextSequence: 5,
-          ),
-        ];
-        await manager.dispose();
-        // Closing the connection says enough: the bridge keeps what it knew
-        // until this device attaches again.
-        expect(connector.openSessions[key.bridgeId], [
-          {key.acpSessionId},
-        ]);
-        connector.openSessions.clear();
-        connector.openSessionsToldAfter.clear();
-
-        final restoredManager = buildManagerWith(connector);
-        final result = await restoredManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
-
-        expect(result, isA<AcpSessionLaunchStarted>());
-        // Nothing it sent the agent names the chat.
-        final attachedServer = connector.servers[key.bridgeId]!;
-        expect(attachedServer.methods, isNot(contains('session/resume')));
-        expect(attachedServer.methods, isNot(contains('session/load')));
-        expect(connector.openSessions[key.bridgeId], [
-          {key.acpSessionId},
-        ]);
-        // Said before the connection opened, so its hello carries it.
-        expect(connector.openSessionsToldAfter[key.bridgeId], [0]);
-      });
 
       for (final (savedId, expectedId) in [
         ('adapter-id', 'conversation-id'),
@@ -15018,8 +14974,7 @@ void registerDomainServicesAcpSessionManagerTests() {
               .firstOrNull;
         }
         expect(provisional, isNotNull);
-        expect(provisional!.status, AcpConnectionStatus.initializing);
-        expect(provisional.restoringSession, isTrue);
+        expect(provisional!.restoringSession, isTrue);
         expect(reconnectCompleted, isFalse);
 
         // An unrelated live session may emit while this replay's working state
@@ -15061,9 +15016,8 @@ void registerDomainServicesAcpSessionManagerTests() {
           if (replayText == completeReplayText) break;
         }
         expect(message, isNotNull);
-        expect(message!.content, isNotEmpty);
         expect(
-          message.content
+          message!.content
               .whereType<AcpTextContent>()
               .map((block) => block.text)
               .join(),

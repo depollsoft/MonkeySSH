@@ -1962,6 +1962,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
       // The choice survives a restart.
       await h.controller.setHostEnabled(1, enabled: false);
+      expect(h.hostPrefs[1]!.pushWhenClosed, isFalse);
       await h.restart();
       expect(h.state.disabledHostIds, {1});
       expect(h.state.enabled, isTrue);
@@ -2455,15 +2456,6 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           'finished',
           'bell',
         ]);
-      });
-
-      test('setHostEnabled saves the choice on the host', () async {
-        await h.start();
-        await h.controller.enable();
-        await h.controller.setHostEnabled(2, enabled: false);
-        expect(h.hostPrefs[2]!.pushWhenClosed, isFalse);
-        await h.restart();
-        expect(h.state.disabledHostIds, {2});
       });
 
       test('background presence covers local windows and bridges across mute expiry', () async {
@@ -3918,16 +3910,6 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         h.now = h.now.add(pushUnsupportedRetryInterval);
         await h.controller.syncNow();
         expect(link.types, contains('push_register'));
-      });
-
-      test('send test tells apart no hosts and hosts turned off', () async {
-        final link = _FakeLink(connectionId: 10, hostId: 1);
-        await h.start();
-        await h.controller.enable();
-        expect(await h.controller.sendTest(), PushTestOutcome.noConnectedHost);
-        h.links.add(link);
-        await h.controller.setHostEnabled(1, enabled: false);
-        expect(await h.controller.sendTest(), PushTestOutcome.noEnabledHost);
       });
     });
 

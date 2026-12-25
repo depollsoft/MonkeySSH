@@ -446,22 +446,6 @@ void registerPresentationControllersAcpComposerControllerTests() {
     );
 
     test(
-      'restores queued input and surfaces a send error when submission fails',
-      () async {
-        final manager = RecordingAcpSessionManager()
-          ..throwOnPrompt = _agentError;
-        final controller = _controller(manager)..setText('keep me');
-        addTearDown(controller.dispose);
-
-        expect(await controller.send(), isTrue);
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.text, 'keep me');
-        expect(controller.error?.kind, AcpComposerErrorKind.send);
-        expect(controller.activity, AcpComposerActivity.idle);
-      },
-    );
-
-    test(
       'returns an unsent prompt when another device takes the chat',
       () async {
         final manager = RecordingAcpSessionManager()
@@ -1343,20 +1327,6 @@ void registerPresentationControllersAcpComposerControllerTests() {
       },
     );
 
-    test('accepts draft mutations while a turn is streaming', () {
-      final manager = RecordingAcpSessionManager();
-      final controller = _controller(
-        manager,
-        session: _session(promptStatus: AcpPromptStatus.streaming),
-      );
-      addTearDown(controller.dispose);
-      expect(controller.isEditable, isTrue);
-
-      controller.setText('typed while streaming');
-      expect(controller.text, 'typed while streaming');
-      expect(controller.canSend, isTrue);
-    });
-
     test('does not mutate or notify after dispose mid-send', () async {
       final manager = RecordingAcpSessionManager();
       final gate = Completer<void>();
@@ -1389,6 +1359,8 @@ void registerPresentationControllersAcpComposerControllerTests() {
           expect(await controller.send(), isTrue);
           await Future<void>.delayed(Duration.zero);
           expect(controller.text, 'run the tests');
+          expect(controller.error?.kind, AcpComposerErrorKind.send);
+          expect(controller.activity, AcpComposerActivity.idle);
           expect(controller.canRetryFailedPrompt, isTrue);
           expect(controller.turnRecovery, isNull);
 

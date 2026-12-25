@@ -1,6 +1,5 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -58,25 +57,6 @@ void registerPortForwardRepositoryTests() {
         expect(forwards.first.name, 'MySQL Tunnel');
         expect(forwards.first.localPort, 3307);
         expect(forwards.first.remotePort, 3306);
-      });
-
-      test('getById returns port forward when exists', () async {
-        final id = await repository.insert(
-          PortForwardsCompanion.insert(
-            name: 'Redis Tunnel',
-            hostId: testHostId,
-            forwardType: 'local',
-            localPort: 6380,
-            remoteHost: 'localhost',
-            remotePort: 6379,
-          ),
-        );
-
-        final forward = await repository.getById(id);
-
-        expect(forward, isNotNull);
-        expect(forward!.id, id);
-        expect(forward.name, 'Redis Tunnel');
       });
 
       test('getById returns null when not exists', () async {
@@ -163,22 +143,6 @@ void registerPortForwardRepositoryTests() {
         expect(forwards, isEmpty);
       });
 
-      test('local forward type is stored correctly', () async {
-        final id = await repository.insert(
-          PortForwardsCompanion.insert(
-            name: 'Local Forward',
-            hostId: testHostId,
-            forwardType: 'local',
-            localPort: 8080,
-            remoteHost: 'remote.server.com',
-            remotePort: 80,
-          ),
-        );
-
-        final forward = await repository.getById(id);
-        expect(forward!.forwardType, 'local');
-      });
-
       test('autoStart defaults to false', () async {
         final id = await repository.insert(
           PortForwardsCompanion.insert(
@@ -193,23 +157,6 @@ void registerPortForwardRepositoryTests() {
 
         final forward = await repository.getById(id);
         expect(forward!.autoStart, isFalse);
-      });
-
-      test('autoStart can be set to true', () async {
-        final id = await repository.insert(
-          PortForwardsCompanion.insert(
-            name: 'Auto Start Forward',
-            hostId: testHostId,
-            forwardType: 'local',
-            localPort: 8080,
-            remoteHost: 'localhost',
-            remotePort: 80,
-            autoStart: const Value(true),
-          ),
-        );
-
-        final forward = await repository.getById(id);
-        expect(forward!.autoStart, isTrue);
       });
 
       test('watchAll emits updates', () async {

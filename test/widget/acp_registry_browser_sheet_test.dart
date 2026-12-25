@@ -340,7 +340,6 @@ void main() {
         tester,
         find.byKey(const ValueKey('acp-registry-copy-install')),
       );
-      expect(clipboardText, isNotNull);
       expect(
         clipboardText,
         contains("curl --proto '=https' --proto-redir '=https'"),

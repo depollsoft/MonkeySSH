@@ -477,15 +477,6 @@ exit 17
     });
 
     group('MonkeyMuxImageReplayResult', () {
-      test('retries only unserved ids after a transport failure', () {
-        final result = MonkeyMuxImageReplayResult(
-          served: const {7},
-          retryableFailure: true,
-        );
-
-        expect(result.retryableUnserved(const {7, 8, 9}), {8, 9});
-      });
-
       test('keeps explicitly non-retryable missing ids suppressed', () {
         final result = MonkeyMuxImageReplayResult(
           served: const {7},
@@ -640,21 +631,6 @@ exit 17
           }
         },
       );
-
-      test('maps helper agentTool metadata onto tmux windows', () {
-        final window = parseMonkeyMuxWindowSnapshotForTesting({
-          'id': '@1',
-          'index': 0,
-          'name': 'Cursor Agent',
-          'active': true,
-          'currentCommand': 'node',
-          'panePid': 1234,
-          'agentTool': 'cursor-agent',
-        });
-
-        expect(window, isNotNull);
-        expect(window!.foregroundAgentTool, AgentLaunchTool.cursorAgent);
-      });
 
       test('renames native windows that kept the old Claude label', () {
         TmuxWindow? parse(String providerId) =>

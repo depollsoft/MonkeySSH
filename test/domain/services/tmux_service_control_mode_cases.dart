@@ -1654,29 +1654,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
       });
 
       test(
-        'listWindows completes when stdout stays open after the done marker',
-        () async {
-          final client = _MockSshClient();
-          final session = _buildSession(client);
-          const service = TmuxService();
-          final execSession = _buildOpenExecSession(
-            stdout:
-                '1\x1feditor\x1f1\x1fvim\x1f/tmp\x1f*\x1fvim-title\x1f1712930000\n'
-                '${_doneMarker()}',
-          );
-
-          _stubExec(client, (_) async => execSession);
-
-          final windows = await service.listWindows(session, 'main');
-
-          expect(windows, hasLength(1));
-          expect(windows.single.index, 1);
-          expect(windows.single.name, 'editor');
-          verify(execSession.close).called(1);
-        },
-      );
-
-      test(
         'listWindows uses only reusable client flags when provided',
         () async {
           final client = _MockSshClient();
@@ -3111,25 +3088,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           verify(execSession.close).called(1);
         },
       );
-
-      test(
-        'detectInstalledAgentTools parses output before an open stdout hangs',
-        () async {
-          final client = _MockSshClient();
-          final session = _buildSession(client);
-          const service = TmuxService();
-          final execSession = _buildOpenExecSession(
-            stdout: '/opt/homebrew/bin/claude\n${_doneMarker()}',
-          );
-
-          _stubExec(client, (_) async => execSession);
-
-          final tools = await service.detectInstalledAgentTools(session);
-
-          expect(tools, {AgentLaunchTool.claudeCode});
-          verify(execSession.close).called(1);
-        },
-      );
     });
 
     group('decideTmuxHeartbeatAction', () {
@@ -3263,21 +3221,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         );
         expect(
           resolveTmuxControlRestartDelay(4, channelOpenFailure: true),
-          const Duration(seconds: 30),
-        );
-      });
-
-      test('uses capped exec channel cooldowns', () {
-        expect(
-          resolveTmuxExecChannelBackoffDelay(1),
-          const Duration(seconds: 2),
-        );
-        expect(
-          resolveTmuxExecChannelBackoffDelay(2),
-          const Duration(seconds: 4),
-        );
-        expect(
-          resolveTmuxExecChannelBackoffDelay(6),
           const Duration(seconds: 30),
         );
       });

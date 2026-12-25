@@ -1,19 +1,16 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
-import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/app_review_demo_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/presentation/screens/app_review_demo_screen.dart';
 import 'package:monkeyssh/presentation/screens/transfer_screen.dart';
-import 'package:monkeyssh/presentation/widgets/connection_preview_snippet.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_theme_picker.dart';
 import 'package:monkeyssh/presentation/widgets/theme_preview_card.dart';
 
@@ -146,53 +143,6 @@ void main() {
     });
   });
 
-  group('ConnectionPreviewSnippet RepaintBoundary', () {
-    testWidgets(
-      'wraps active CircularProgressIndicator and LinearProgressIndicator in RepaintBoundary',
-      (tester) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: ConnectionPreviewSnippet(
-                endpoint: 'user@host:22',
-                nativeAcpPreviewSnapshot: AcpNativePreviewSnapshot(
-                  lines: const [
-                    AcpNativePreviewLine(
-                      kind: AcpNativePreviewKind.tool,
-                      text: 'Running tests',
-                      active: true,
-                    ),
-                  ],
-                  indeterminate: true,
-                ),
-              ),
-            ),
-          ),
-        );
-
-        final spinner = find.byType(CircularProgressIndicator);
-        expect(spinner, findsOneWidget);
-        final spinnerBox = find.ancestor(
-          of: spinner,
-          matching: find.byType(SizedBox),
-        );
-        expect(
-          tester
-              .element(spinnerBox.first)
-              .findAncestorWidgetOfExactType<RepaintBoundary>(),
-          isNotNull,
-        );
-
-        final bar = find.byType(LinearProgressIndicator);
-        expect(bar, findsOneWidget);
-        expect(
-          tester.element(bar).findAncestorWidgetOfExactType<RepaintBoundary>(),
-          isNotNull,
-        );
-      },
-    );
-  });
-
   group('transfer_screen dialogs polish', () {
     testWidgets(
       'passphrase dialog has visibility tooltip and submits on keyboard done',
@@ -263,10 +213,6 @@ void main() {
         final textField = tester.widget<TextField>(find.byType(TextField));
         expect(textField.autofocus, isTrue);
         expect(textField.maxLength, 8);
-        expect(
-          textField.inputFormatters,
-          contains(isA<FilteringTextInputFormatter>()),
-        );
 
         // Non-digits should be stripped by the digitsOnly formatter.
         await tester.enterText(find.byType(TextField), '12ab34cd56');

@@ -122,18 +122,6 @@ void registerSnippetRepositoryTests() {
         expect(snippets.map((snippet) => snippet.sortOrder), [0, 1, 2]);
       });
 
-      test('getById returns snippet when exists', () async {
-        final id = await repository.insert(
-          SnippetsCompanion.insert(name: 'Disk Usage', command: 'df -h'),
-        );
-
-        final snippet = await repository.getById(id);
-
-        expect(snippet, isNotNull);
-        expect(snippet!.id, id);
-        expect(snippet.name, 'Disk Usage');
-      });
-
       test('getById returns null when not exists', () async {
         final snippet = await repository.getById(999);
         expect(snippet, isNull);

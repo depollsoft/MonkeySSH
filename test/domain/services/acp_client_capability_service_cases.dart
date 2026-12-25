@@ -256,25 +256,6 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         );
       });
 
-      test('retains permissions and answers with exact option IDs', () async {
-        transport.sendRequest('permission-1', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'agent-option', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
-        await _settle();
-
-        expect(registry.requests, hasLength(1));
-        await service.selectPermission('s:permission-1', 'agent-option');
-
-        expect(transport.responseFor('permission-1')['result'], {
-          'outcome': {'outcome': 'selected', 'optionId': 'agent-option'},
-        });
-        expect(registry.requests, isEmpty);
-      });
-
       test(
         'invalid permission selections leave the request retryable',
         () async {

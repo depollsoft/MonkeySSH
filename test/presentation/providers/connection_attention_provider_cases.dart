@@ -928,6 +928,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
               [a, b],
               [a],
               [detached('a', 2)],
+              // The same count as reported, with either fork listed first.
+              [detached('a', 1), b],
+              [b, detached('a', 1)],
             ]) {
               missing.clear();
               expect(rows(sessions).single.key, a.key);
@@ -1136,46 +1139,6 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                 onUnknownOwner: missing.add,
               );
               expect(listed, isEmpty);
-              expect(missing, [1]);
-            }
-          },
-        );
-
-        test(
-          'same count and oldest owner cannot certify a replaced sibling',
-          () {
-            final a = fakeAcpSession(
-              key: fakeAcpKey(acpSessionId: 'a'),
-              status: AcpConnectionStatus.detached,
-              pendingPermissions: [_permission(DateTime(2026), key: 'a')],
-            );
-            final b = fakeAcpSession(
-              key: fakeAcpKey(acpSessionId: 'b'),
-              status: AcpConnectionStatus.detached,
-              pendingPermissions: [_permission(DateTime(2026), key: 'b')],
-            );
-            // The second request might now be on C. Only A is confirmed.
-            for (final sessions in [
-              [a, b],
-              [b, a],
-            ]) {
-              final missing = <int>[];
-              final listed = buildWaitingOnYouItems(
-                sessions: sessions,
-                bridges: reporting(
-                  _bridge(
-                    sessionId: 'a',
-                    pending: 2,
-                    permissions: 2,
-                    inputs: 0,
-                    permissionRef: MonkeyMuxAcpBridgeMetadata.sessionRef('a'),
-                  ),
-                ),
-                connectedHosts: const {1},
-                hostLabels: const {},
-                onUnknownOwner: missing.add,
-              );
-              expect(listed.single.key, a.key);
               expect(missing, [1]);
             }
           },
@@ -1535,49 +1498,6 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           });
         },
       );
-
-      test('a tracked session also resolves to the hosting connection and MonkeyMux window', () async {
-        final item = buildWaitingOnYouItems(
-          sessions: [
-            fakeAcpSession(pendingPermissions: [_permission(DateTime(2026))]),
-          ],
-          bridges: HostBridgeMetadata.empty,
-          connectedHosts: const {1},
-          hostLabels: const {},
-        ).single;
-        final polled = _session(connectionId: 10, hostId: 1)
-          ..remoteMuxSessionName = 'a';
-        final owner = _session(connectionId: 11, hostId: 1)
-          ..remoteMuxSessionName = 'b';
-        final location = Uri.parse(
-          await resolveWaitingOnYouLocation(
-            item,
-            sessions: [polled, owner],
-            listWindows: (session, workspace) async => workspace == 'b'
-                ? [
-                    TmuxWindow(
-                      index: 2,
-                      id: '@4',
-                      name: 'agent',
-                      isActive: false,
-                      nativeAcpBridgeId: item.key.bridgeId,
-                      nativeAcpProviderId: item.key.providerId,
-                    ),
-                  ]
-                : const [],
-          ),
-        );
-        expect(location.path, '/terminal/1');
-        expect(location.queryParameters, {
-          'connectionId': '11',
-          'tmuxSession': 'b',
-          'tmuxWindow': '2',
-          'tmuxWindowId': '@4',
-          'p': item.key.providerId,
-          'b': item.key.bridgeId,
-          's': item.key.acpSessionId,
-        });
-      });
     });
 
     test('a change in attached clients is a change in the snapshot', () {

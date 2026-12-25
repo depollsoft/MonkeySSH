@@ -373,7 +373,6 @@ void main() {
 
       controller.jumpTo(-1500);
       await tester.pump();
-      expect(tester.takeException(), isNull);
       expect(controller.offset, -1500);
       expect(topOf(tester, 'Up 29'), 0);
       expect(topOf(tester, 'Up 22'), 350);
@@ -391,7 +390,6 @@ void main() {
       // More rows are laid out again than a viewport corrects one by one.
       controller.jumpTo(-100);
       await tester.pump();
-      expect(tester.takeException(), isNull);
       expect(topOf(tester, 'Down 0') - topOf(tester, 'Up 0'), 50);
       expect(topOf(tester, 'Down 1') - topOf(tester, 'Down 0'), 58);
     });

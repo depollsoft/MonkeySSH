@@ -1089,10 +1089,6 @@ void registerDomainServicesLocalNotificationServiceTests() {
         () {
           expect(
             buildTerminalNotificationId(21, identifier: 'build'),
-            buildTerminalNotificationId(21, identifier: 'build'),
-          );
-          expect(
-            buildTerminalNotificationId(21, identifier: 'build'),
             isNot(buildTerminalNotificationId(21, identifier: 'deploy')),
           );
           expect(
@@ -1202,10 +1198,6 @@ void registerDomainServicesLocalNotificationServiceTests() {
             permission,
           );
           expect(AcpNotificationPayload.decode(write.encode()), write);
-          expect(
-            acpNotificationIdFor(permission),
-            acpNotificationIdFor(permission),
-          );
           expect(
             acpNotificationIdFor(write),
             isNot(acpNotificationIdFor(permission)),

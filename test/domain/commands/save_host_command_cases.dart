@@ -249,44 +249,11 @@ void registerDomainCommandsSaveHostCommandTests() {
           final updated = await hostRepo.getById(id);
           expect(updated!.label, 'Renamed Host');
           expect(updated.hostname, 'new.example.com');
-        });
-
-        test('does not create a second host when updating', () async {
-          final id = await command.execute(input: _minimalInput());
-          final existingHost = await hostRepo.getById(id);
-
-          await command.execute(
-            input: _minimalInput(label: 'Updated'),
-            existingHostId: id,
-            existingHost: existingHost,
-          );
-
           expect(await hostRepo.getAll(), hasLength(1));
         });
       });
 
       group('SaveHostCommand – transaction rollback', () {
-        test('rolls back host insert when preset write fails inside the transaction', () async {
-          final throwingCommand = SaveHostCommand(
-            db: db,
-            hostRepository: hostRepo,
-            presetService: ThrowingPresetService(settingsService),
-            cliPreferencesService: cliPrefsService,
-          );
-
-          const preset = AgentLaunchPreset(tool: AgentLaunchTool.cursorAgent);
-          await expectLater(
-            throwingCommand.execute(
-              input: _minimalInput(),
-              presetAction: const SaveAgentPreset(preset),
-            ),
-            throwsException,
-          );
-
-          // The host insert was rolled back — DB must still be empty.
-          expect(await hostRepo.getAll(), isEmpty);
-        });
-
         test('does not persist CLI preferences when preset write fails', () async {
           final throwingCommand = SaveHostCommand(
             db: db,

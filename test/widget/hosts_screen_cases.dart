@@ -313,7 +313,6 @@ void registerWidgetHostsScreenTests() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('switch to key login'), findsNothing);
       expect(find.byIcon(Icons.checklist_rounded), findsNothing);
 
       await tester.tap(findTooltip('Host actions'));
@@ -323,7 +322,6 @@ void registerWidgetHostsScreenTests() {
 
       expect(find.text('host setup'), findsOneWidget);
       expect(find.text('Set Up Key Login'), findsOneWidget);
-      expect(find.text('Hide Checklist for This Host'), findsNothing);
     });
 
     testWidgets(

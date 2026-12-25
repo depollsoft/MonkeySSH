@@ -105,22 +105,8 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
         // The stale connection no longer resolves to a client.
         expect(cache.clientForConnection(1), isNull);
         expect(cache.clientForConnection(2), same(reopened));
+        expect(cache.clientForConnection(null), isNull);
       });
-
-      test(
-        'clientForConnection returns null for a mismatched connection',
-        () async {
-          final cache = AcpSftpClientCache();
-          final client = await cache.ensure(
-            connectionId: 7,
-            open: () async => _FakeSftpClient(7),
-          );
-
-          expect(cache.clientForConnection(7), same(client));
-          expect(cache.clientForConnection(8), isNull);
-          expect(cache.clientForConnection(null), isNull);
-        },
-      );
 
       test(
         'invalidateIfStale drops a client owned by a different connection',

@@ -13,7 +13,6 @@ import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
-import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 
 import '../test/support/settings_import_test_helpers.dart';
@@ -115,16 +114,7 @@ void main() {
           payload: payload,
           mode: MigrationImportMode.replace,
         );
-        container
-          ..invalidate(themeModeNotifierProvider)
-          ..invalidate(fontSizeNotifierProvider)
-          ..invalidate(fontFamilyNotifierProvider)
-          ..invalidate(cursorStyleNotifierProvider)
-          ..invalidate(bellSoundNotifierProvider)
-          ..invalidate(sharedClipboardNotifierProvider)
-          ..invalidate(sharedClipboardProvider)
-          ..invalidate(terminalThemeSettingsProvider);
-        invalidateImportedEntityProviders(container.invalidate);
+        invalidateSyncedDataProviders(container.invalidate);
         await tester.pumpAndSettle();
 
         await tester.pageBack();

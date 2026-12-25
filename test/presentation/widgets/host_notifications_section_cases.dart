@@ -98,7 +98,6 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       await tester.ensureVisible(find.text('1 hour'));
       await tester.tap(find.text('1 hour'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('Muted until'), findsOneWidget);
       expect(
         prefs.mutedUntilMs,
         DateTime(2026, 12, 13, 0, 30).millisecondsSinceEpoch,

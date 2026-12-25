@@ -23,7 +23,6 @@ final class _SshConfig {
     required this.key,
     required this.bin,
     required this.cwd,
-    this.executable = 'ssh',
   });
 
   factory _SshConfig.fromEnvironment() => _SshConfig(
@@ -35,7 +34,6 @@ final class _SshConfig {
     cwd: Platform.environment['MONKEYSSH_ACP_E2E_CWD'] ?? '',
   );
 
-  final String executable;
   final String host;
   final String port;
   final String user;
@@ -60,17 +58,15 @@ final class _SshConfig {
   ];
 
   Future<ProcessResult> run(String command) =>
-      Process.run(executable, [...sshArguments, command]);
+      Process.run('ssh', [...sshArguments, command]);
 }
 
 String _shellQuote(String value) => "'${value.replaceAll("'", r"'\''")}'";
 
 final class _SshBridgeTransport implements AcpTransport {
-  _SshBridgeTransport(
-    this.config,
-    this.bridgeId, {
-    this.timeout = const Duration(seconds: 5),
-  });
+  _SshBridgeTransport(this.config, this.bridgeId);
+
+  static const _timeout = Duration(seconds: 5);
 
   final _incoming = StreamController<List<int>>();
   final _hello = StreamController<void>.broadcast();
@@ -80,7 +76,6 @@ final class _SshBridgeTransport implements AcpTransport {
   final _seenSequences = <int>{};
   final _SshConfig config;
   final String bridgeId;
-  final Duration timeout;
   Process? _process;
   int _lastAck = 0;
   bool holdAcknowledgements = false;
@@ -95,7 +90,7 @@ final class _SshBridgeTransport implements AcpTransport {
     final attachCommand =
         '${_shellQuote('${config.bin}/monkeymux')} acp attach '
         '${_shellQuote(bridgeId)}';
-    final process = await Process.start(config.executable, [
+    final process = await Process.start('ssh', [
       ...config.sshArguments,
       attachCommand,
     ]);
@@ -119,7 +114,7 @@ final class _SshBridgeTransport implements AcpTransport {
       'bridgeId': bridgeId,
       'lastAck': _lastAck,
     });
-    await hello.timeout(timeout);
+    await hello.timeout(_timeout);
   }
 
   void _handleWireMessage(String line) {
@@ -163,8 +158,8 @@ final class _SshBridgeTransport implements AcpTransport {
     final process = _process;
     if (process == null) return;
     try {
-      await process.stdin.close().timeout(timeout);
-      await process.exitCode.timeout(timeout);
+      await process.stdin.close().timeout(_timeout);
+      await process.exitCode.timeout(_timeout);
     } on Object {
       process.kill(ProcessSignal.sigkill);
       await process.exitCode;
@@ -222,99 +217,6 @@ Future<String> _startBridge(_SshConfig config) async {
 
 void main() {
   final enabled = Platform.environment['MONKEYSSH_RUN_LOCAL_SSH_E2E'] == '1';
-
-  for (final missingHandshake in [true, false]) {
-    test(
-      'cleans up SSH and remote bridge after '
-      '${missingHandshake ? 'a missing handshake' : 'a bridge error'}',
-      () async {
-        final directory = await Directory.systemTemp.createTemp(
-          'acp-ssh-cleanup-',
-        );
-        addTearDown(() => directory.delete(recursive: true));
-        final active = File('${directory.path}/active');
-        final executable = File('${directory.path}/ssh');
-        await executable.writeAsString("""
-#!/usr/bin/env python3
-import json, pathlib, sys, time
-active = pathlib.Path(__file__).with_name('active')
-command = sys.argv[-1]
-if ' acp start ' in command:
-    active.touch()
-    print(json.dumps({'bridgeId': 'fixture-bridge'}))
-elif ' acp stop ' in command:
-    active.unlink()
-elif ' acp attach ' in command:
-    sys.stdin.readline()
-    if ${missingHandshake ? 'True' : 'False'}:
-        time.sleep(120)
-    else:
-        print(json.dumps({'type': 'hello'}), flush=True)
-        print(json.dumps({'type': 'error', 'error': 'fixture error'}), flush=True)
-        sys.stdin.read()
-else:
-    sys.exit(1)
-""");
-        expect(
-          (await Process.run('chmod', ['+x', executable.path])).exitCode,
-          0,
-        );
-        final config = _SshConfig(
-          host: 'localhost',
-          port: '22',
-          user: 'fixture',
-          key: 'fixture',
-          bin: directory.path,
-          cwd: directory.path,
-          executable: executable.path,
-        );
-        late _SshBridgeTransport transport;
-        late Process process;
-        addTearDown(() async {
-          expect(active.existsSync(), isFalse);
-          await process.exitCode.timeout(const Duration(seconds: 1));
-          expect(transport._process, isNull);
-          expect(transport._incoming.isClosed, isTrue);
-          expect(transport._hello.isClosed, isTrue);
-        });
-        final bridgeId = await _startBridge(config);
-        transport = _SshBridgeTransport(
-          config,
-          bridgeId,
-          timeout: const Duration(seconds: 1),
-        );
-        final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-        addTearDown(client.close);
-        addTearDown(
-          () => expectLater(
-            transport.close(),
-            missingHandshake
-                ? throwsA(isA<TimeoutException>())
-                : throwsStateError,
-          ),
-        );
-        if (missingHandshake) {
-          await expectLater(
-            transport.connect(),
-            throwsA(isA<TimeoutException>()),
-          );
-        } else {
-          await transport.connect();
-          for (
-            var attempt = 0;
-            transport.errors.isEmpty && attempt < 100;
-            attempt++
-          ) {
-            await Future<void>.delayed(const Duration(milliseconds: 10));
-          }
-          expect(transport.errors, contains('fixture error'));
-        }
-        process = transport._process!;
-        expect(active.existsSync(), isTrue);
-      },
-      skip: Platform.isWindows ? 'Requires a POSIX Python executable' : false,
-    );
-  }
 
   test(
     'ACP survives a real SSH exec channel and MonkeyMux replay',

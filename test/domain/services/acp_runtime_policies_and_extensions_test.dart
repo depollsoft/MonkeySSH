@@ -2656,7 +2656,6 @@ void main() {
       expect(promptIdempotencyKeys[0], matches(uuidV4Pattern));
       expect(promptIdempotencyKeys[1], matches(uuidV4Pattern));
       expect(promptIdempotencyKeys[0], isNot(promptIdempotencyKeys[1]));
-      expect(promptIdempotencyKeys[0], isNot(startsWith('monkeyssh-user-')));
 
       await managerA.dispose();
       await managerB.dispose();

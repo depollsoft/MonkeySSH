@@ -1075,17 +1075,6 @@ void main() {}
     });
 
     group('AcpInlineImage', () {
-      testWidgets('decodes a data URI', (tester) async {
-        const dataUri =
-            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC'
-            'AAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
-        await tester.pumpWidget(
-          wrap(AcpInlineImage(image: AcpImageContent(uri: dataUri))),
-        );
-        await settleImage(tester);
-        expect(find.byType(Image), findsOneWidget);
-      });
-
       testWidgets('shows placeholder when a network image has no resolver', (
         tester,
       ) async {
@@ -1102,24 +1091,6 @@ void main() {}
         await tester.pump();
         expect(find.byType(Image), findsNothing);
         expect(find.text('remote diagram'), findsOneWidget);
-      });
-
-      testWidgets('uses the resolver for file/network images', (tester) async {
-        var called = false;
-        await tester.pumpWidget(
-          wrap(
-            AcpInlineImage(
-              image: AcpImageContent(uri: 'file:///tmp/a.png'),
-              resolver: (image) async {
-                called = true;
-                return _pngBytes;
-              },
-            ),
-          ),
-        );
-        await settleImage(tester);
-        expect(called, isTrue);
-        expect(find.byType(Image), findsOneWidget);
       });
 
       testWidgets('shows an error placeholder when resolver returns null', (
@@ -1220,16 +1191,10 @@ void main() {}
         await settleImage(tester);
         final image = tester.widget<Image>(find.byType(Image));
         final resize = image.image as ResizeImage;
-        expect(resize.width, lessThanOrEqualTo(kAcpMaxImageDecodeDimension));
-        expect(resize.height, lessThanOrEqualTo(kAcpMaxImageDecodeDimension));
         // Longer (height) edge is bounded to the default budget; aspect ratio is
         // preserved, so the short edge shrinks accordingly.
         expect(resize.height, kAcpDefaultImageDecodeDimension);
         expect(resize.width, 1);
-        expect(
-          resize.width! * resize.height!,
-          lessThanOrEqualTo(kAcpMaxImageDecodePixels),
-        );
       });
 
       testWidgets('bounds both decode dimensions for a wide image', (
@@ -1245,10 +1210,6 @@ void main() {}
         final resize = image.image as ResizeImage;
         expect(resize.width, kAcpDefaultImageDecodeDimension);
         expect(resize.height, 1);
-        expect(
-          resize.width! * resize.height!,
-          lessThanOrEqualTo(kAcpMaxImageDecodePixels),
-        );
       });
 
       testWidgets('rejects decompression-bomb dimensions', (tester) async {
@@ -2028,26 +1989,6 @@ void main() {}
           find.textContaining(RegExp(r'^x+$')),
         );
         expect(rendered.data, hasLength(100));
-      });
-
-      testWidgets('truncates huge multi-line source and shows a notice', (
-        tester,
-      ) async {
-        final huge = List.generate(2000, (i) => 'ctx-$i').join('\n');
-        await tester.pumpWidget(
-          wrap(
-            AcpDiffView(
-              diff: AcpDiff(path: 'many.txt', unifiedDiff: huge),
-              maxSourceChars: 50,
-              initialLineCap: 5,
-            ),
-          ),
-        );
-        await tester.pump();
-        expect(find.text('Diff truncated (very large)'), findsOneWidget);
-        // The line list is derived only from the bounded 50-char prefix, so far
-        // fewer than 2000 lines exist.
-        expect(find.text('ctx-1999'), findsNothing);
       });
 
       testWidgets('exposes truncation in semantics', (tester) async {

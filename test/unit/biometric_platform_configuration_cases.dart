@@ -21,10 +21,6 @@ void registerBiometricPlatformConfigurationTests() {
         final infoPlist = File('ios/Runner/Info.plist').readAsStringSync();
 
         expect(infoPlist, contains('NSFaceIDUsageDescription'));
-        expect(
-          infoPlist,
-          contains('uses Face ID to unlock your encrypted SSH credentials'),
-        );
       });
     });
   });

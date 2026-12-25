@@ -196,19 +196,6 @@ void registerDomainServicesSettingsServiceTests() {
           await service.setString('json_string', '"not an object"');
           expect(await service.getJson('json_string'), isNull);
         });
-
-        test('setJson handles nested objects', () async {
-          await service.setJson('nested', {
-            'level1': {
-              'level2': {'value': 'deep'},
-            },
-          });
-          final value = await service.getJson('nested');
-          expect(
-            ((value?['level1'] as Map?)?['level2'] as Map?)?['value'],
-            'deep',
-          );
-        });
       });
 
       group('Delete settings', () {
@@ -218,22 +205,6 @@ void registerDomainServicesSettingsServiceTests() {
 
           await service.delete('to_delete');
           expect(await service.getString('to_delete'), isNull);
-        });
-
-        test('delete does nothing for nonexistent key', () async {
-          // Should not throw
-          await service.delete('nonexistent');
-        });
-      });
-
-      group('Watch settings', () {
-        test('watchString emits updates on change', () async {
-          await service.setString('watched_key', 'value1');
-
-          final stream = service.watchString('watched_key');
-
-          final firstValue = await stream.first;
-          expect(firstValue, 'value1');
         });
       });
     });

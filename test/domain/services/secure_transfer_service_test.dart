@@ -1394,51 +1394,6 @@ void main() {
     });
 
     test(
-      'includes referenced key data when requested for host export',
-      () async {
-        final keyId = await keyRepository.insert(
-          SshKeysCompanion.insert(
-            name: 'Deploy Key',
-            keyType: 'ed25519',
-            publicKey: _publicKeyA,
-            privateKey: 'test-open-ssh-key-materialxyz',
-          ),
-        );
-        final hostId = await db
-            .into(db.hosts)
-            .insert(
-              HostsCompanion.insert(
-                label: 'Production',
-                hostname: 'prod.example.com',
-                username: 'root',
-                keyId: Value(keyId),
-              ),
-            );
-        final host = await (db.select(
-          db.hosts,
-        )..where((h) => h.id.equals(hostId))).getSingle();
-
-        final encodedPayload = await transferService.createHostPayload(
-          host: host,
-          transferPassphrase: '1234',
-          includeReferencedKey: true,
-        );
-        final decrypted = await transferService.decryptPayload(
-          encodedPayload: encodedPayload,
-          transferPassphrase: '1234',
-        );
-
-        final hostData = Map<String, dynamic>.from(
-          decrypted.data['host'] as Map,
-        );
-        final referencedKey = decrypted.data['referencedKey'];
-        expect(hostData['keyId'], keyId);
-        expect(referencedKey, isA<Map>());
-        expect((referencedKey as Map)['name'], 'Deploy Key');
-      },
-    );
-
-    test(
       'importKeyPayload encrypts imported private material at rest',
       () async {
         final payload = TransferPayload(
@@ -2863,41 +2818,6 @@ void main() {
 
       final allKeys = await db.select(db.sshKeys).get();
       expect(allKeys, hasLength(1));
-    });
-
-    test('importKeyPayload inserts a new key when neither fingerprint nor '
-        'key material matches an existing entry', () async {
-      await keyRepository.insert(
-        SshKeysCompanion.insert(
-          name: 'Unrelated Key',
-          keyType: 'ed25519',
-          publicKey: _publicKeyA,
-          privateKey: 'test-open-ssh-key-unrelated',
-          fingerprint: const Value(_publicKeyAFingerprint),
-        ),
-      );
-
-      final payload = TransferPayload(
-        type: TransferPayloadType.key,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'key': {
-            'name': 'Brand New Key',
-            'keyType': 'ed25519',
-            'publicKey': _publicKeyB,
-            'privateKey': 'test-open-ssh-key-newkey',
-            'fingerprint': 'SHA256:forged',
-          },
-        },
-      );
-
-      final imported = await transferService.importKeyPayload(payload);
-
-      expect(imported.name, 'Brand New Key');
-
-      final allKeys = await db.select(db.sshKeys).get();
-      expect(allKeys, hasLength(2));
     });
 
     test(

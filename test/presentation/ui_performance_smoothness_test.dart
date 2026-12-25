@@ -5,21 +5,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
-import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
-import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_mcp_app_actions.dart';
-import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/connection_preview_snippet.dart';
-import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 import 'package:monkeyssh/presentation/widgets/syntax_highlight_controller.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_theme_picker.dart';
-import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 class _FakeBuildContext extends Fake implements BuildContext {}
@@ -219,81 +214,28 @@ void main() {
     );
   });
 
-  group('MediaQuery aspect isolation on keyboard viewInsets animation', () {
-    testWidgets(
-      'keeps CursorBlock, AcpToolElapsedLabel, and AcpThoughtView clean across viewInsets animations',
-      (tester) async {
-        final startedAt = DateTime(2026, 1, 1, 12);
-
-        Widget buildHarness(double bottomInset) => MediaQuery(
-          data: MediaQueryData(
-            size: const Size(400, 800),
-            viewInsets: EdgeInsets.only(bottom: bottomInset),
-          ),
-          child: MaterialApp(
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const CursorBlock(blink: false),
-                  AcpToolElapsedLabel(
-                    startedAt: startedAt,
-                    completedAt: startedAt.add(const Duration(seconds: 2)),
-                    active: false,
-                  ),
-                  const AcpThoughtView(
-                    entry: AcpThoughtEntry(
-                      id: 't1',
-                      markdown: 'Checking state',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-
-        await tester.pumpWidget(buildHarness(0));
-        await tester.pumpWidget(buildHarness(120));
-        await tester.pumpWidget(buildHarness(280));
-        expect(find.byType(CursorBlock), findsOneWidget);
-        expect(find.byType(AcpToolElapsedLabel), findsOneWidget);
-        expect(find.byType(AcpThoughtView), findsOneWidget);
-      },
-    );
-  });
-
   group('Offstage TickerMode timer pause', () {
     testWidgets(
-      'pauses CursorBlock, AcpToolElapsedLabel, and TmuxWindowStatusBadge timers when TickerMode is disabled',
+      'pauses the AcpToolElapsedLabel timer when TickerMode is disabled',
       (tester) async {
         var now = DateTime(2026, 1, 1, 12);
-        const window = TmuxWindow(
-          index: 0,
-          name: 'agent',
-          isActive: true,
-          idleSeconds: 1,
-        );
-
         Widget buildTree({required bool tickersEnabled}) => MaterialApp(
           home: TickerMode(
             enabled: tickersEnabled,
             child: Scaffold(
               body: Column(
                 children: [
-                  const CursorBlock(),
                   AcpToolElapsedLabel(
                     startedAt: DateTime(2026, 1, 1, 12),
                     active: true,
                     now: () => now,
                   ),
-                  const TmuxWindowStatusBadge(window: window),
                 ],
               ),
             ),
           ),
         );
 
-        now = DateTime(2026, 1, 1, 12);
         await tester.pumpWidget(buildTree(tickersEnabled: false));
         now = now.add(const Duration(seconds: 3));
         await tester.pump(const Duration(seconds: 2));

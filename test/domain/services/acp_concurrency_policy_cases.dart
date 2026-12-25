@@ -65,15 +65,6 @@ void registerAcpConcurrencyPolicyTests() {
         expect(decision, const AcpConcurrencyAllowed());
       });
 
-      test('allows a Pro user to reopen a session that is already live', () {
-        final decision = policy.evaluate(
-          currentLiveSessionKeys: const {'session-a'},
-          candidateSessionKey: 'session-a',
-          isProUnlocked: true,
-        );
-        expect(decision, const AcpConcurrencyAllowed());
-      });
-
       test('AcpConcurrencyRequiresChoice has value equality', () {
         final a = AcpConcurrencyRequiresChoice(
           blockingSessionKeys: const ['session-a'],

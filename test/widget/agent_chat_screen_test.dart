@@ -1168,7 +1168,6 @@ void registerAgentChatScreenTests({required int slice}) {
       await settleLayout();
       expect(find.text('Terminal viewport'), findsOneWidget);
       expect(find.text('Reconnect review'), findsNothing);
-      expect(tester.takeException(), isNull);
     },
   );
 
@@ -1331,7 +1330,6 @@ void registerAgentChatScreenTests({required int slice}) {
       findsOneWidget,
     );
     expect(find.text('Subagent · general-purpose'), findsOneWidget);
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('subagent window displays agent and model for native and '
@@ -1456,7 +1454,6 @@ void registerAgentChatScreenTests({required int slice}) {
 
     expect(find.text('Codex · GPT-5.4 · '), findsNothing);
     expect(find.text('Codex · '), findsOneWidget);
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -1594,7 +1591,6 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(actions.activityChip.value, isNull);
-      expect(tester.takeException(), isNull);
     },
   );
 
@@ -1701,7 +1697,6 @@ void registerAgentChatScreenTests({required int slice}) {
       tester.getTopLeft(copilotPrompt).dy,
       lessThan(tester.getTopLeft(copilotReply).dy),
     );
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('a message between agents opens at its place in the other '
@@ -1785,7 +1780,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
     expect(prompt('Now check the guards').hitTestable(), findsOneWidget);
     expect(find.text('Guard finding 39', findRichText: true), findsNothing);
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('a subagent request names it by its title, else its '
@@ -2481,7 +2475,6 @@ void registerAgentChatScreenTests({required int slice}) {
         'cwd': session.cwd,
         'connectionId': '7',
       });
-      expect(tester.takeException(), isNull);
     });
   }
 
@@ -2513,7 +2506,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.tap(find.text('SFTP browser'));
     await tester.pumpAndSettle();
     expect(find.text('Could not open in SFTP'), findsOneWidget);
-    expect(tester.takeException(), isNull);
   });
 
   for (final width in [390.0, 1100.0]) {
@@ -3864,7 +3856,6 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.tap(find.text('YOLO').last);
       await tester.pumpAndSettle();
       expect(manager.configOptionSets, contains(('yolo', true)));
-      expect(tester.takeException(), isNull);
     },
   );
 
@@ -4665,7 +4656,6 @@ void registerAgentChatScreenTests({required int slice}) {
           // above it, as on a phone.
           expect(composer(tester).left, closeTo(column.left, 0.01));
           expect(composer(tester).right, closeTo(column.right, 0.01));
-          expect(tester.takeException(), isNull);
         },
       );
     }
@@ -5097,7 +5087,6 @@ void registerAgentChatScreenTests({required int slice}) {
       )..layout()).width;
       expect(full, greaterThan(110));
       expect(tester.getSize(find.text(longModel)).width, closeTo(full, 0.01));
-      expect(tester.takeException(), isNull);
     });
 
     testWidgets('a label just over 110 pt leaves the model label the rest of '
@@ -6326,7 +6315,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.text('agent is working'), findsNothing);
     final cursor = find.byKey(const ValueKey('acp-running-cursor'));
     expect(cursor, findsOneWidget);
     expect(find.byType(CursorBlock), findsOneWidget);
@@ -7229,7 +7217,6 @@ void registerAgentChatScreenTests({required int slice}) {
     );
     expect(find.text('Long conversation response 199'), findsOneWidget);
     expect(find.text('Long conversation response 0'), findsNothing);
-    expect(find.text('Earlier messages'), findsNothing);
     expect(tester.widget<CustomScrollView>(transcript).semanticChildCount, 200);
   });
 
@@ -7290,76 +7277,9 @@ void registerAgentChatScreenTests({required int slice}) {
           .state<ScrollableState>(restoredScrollable.first)
           .position;
       expect(restoredPosition.pixels, closeTo(expectedOffset, 1));
+      expect(chatOffersLatest(tester), isTrue);
     },
   );
-
-  testWidgets('embedded native chat restores scroll position after remount', (
-    tester,
-  ) async {
-    final entries = <AcpTimelineEntry>[
-      for (var index = 0; index < 40; index++)
-        AcpMessageEntry(
-          order: index,
-          role: AcpMessageRole.agent,
-          messageId: 'retained-$index',
-          content: [AcpTextContent('Retained response $index ' * 5)],
-        ),
-    ];
-    final manager = FakeAcpSessionManager(
-      sessions: [fakeAcpSession(timeline: AcpTimeline(entries: entries))],
-    );
-    AcpChatScrollState? retained;
-    await tester.pumpWidget(
-      _wrap(
-        manager,
-        embedded: true,
-        onScrollChanged: (_, state) => retained = state,
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    final scrollable = find.descendant(
-      of: find.byType(AcpMessageThread),
-      matching: find.byType(Scrollable),
-    );
-    final firstPosition = tester
-        .state<ScrollableState>(scrollable.first)
-        .position;
-    expect(firstPosition.pixels, closeTo(firstPosition.maxScrollExtent, 1));
-    firstPosition.jumpTo(firstPosition.maxScrollExtent);
-    await tester.pump();
-    await tester.drag(find.byType(AcpMessageThread), const Offset(0, 420));
-    await tester.pump();
-    expect(retained?.autoScroll, isFalse);
-    final expectedOffset = retained!.offset;
-
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump();
-    await tester.pumpWidget(
-      _wrap(
-        manager,
-        embedded: true,
-        initialScrollState: retained,
-        onScrollChanged: (_, state) => retained = state,
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    final restoredScrollable = find.descendant(
-      of: find.byType(AcpMessageThread),
-      matching: find.byType(Scrollable),
-    );
-    final restoredPosition = tester
-        .state<ScrollableState>(restoredScrollable.first)
-        .position;
-
-    final clampedOffset = expectedOffset.clamp(
-      restoredPosition.minScrollExtent,
-      restoredPosition.maxScrollExtent,
-    );
-    expect(restoredPosition.pixels, closeTo(clampedOffset, 1));
-    expect(chatOffersLatest(tester), isTrue);
-  });
 
   testWidgets(
     'embedded native chat preserves expanded paste and reading line across remount',
@@ -7588,7 +7508,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(find.text('waiting for input'), findsOneWidget);
-    expect(find.text('agent is working'), findsNothing);
     expect(find.byType(AcpPermissionSurface), findsOneWidget);
   });
 

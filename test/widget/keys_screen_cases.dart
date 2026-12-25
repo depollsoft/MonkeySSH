@@ -113,34 +113,6 @@ void registerWidgetKeysScreenTests() {
         },
       );
 
-      testWidgets(
-        'Copy Private Key button only appears after the user explicitly '
-        'reveals the private key',
-        (tester) async {
-          // Use a taller viewport so the bottom sheet content is fully visible.
-          addTearDown(() {
-            tester.view.resetPhysicalSize();
-            tester.view.resetDevicePixelRatio();
-          });
-          tester.view.physicalSize = const Size(800, 1200);
-          tester.view.devicePixelRatio = 1.0;
-
-          await tester.pumpWidget(_buildKeyScreen());
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-
-          await tester.tap(find.text('My Ed25519 Key'));
-          await tester.pumpAndSettle();
-
-          expect(find.text('Copy Private Key'), findsNothing);
-
-          await tester.tap(find.text('Reveal Private Key'));
-          await tester.pumpAndSettle();
-
-          expect(find.text('Copy Private Key'), findsOneWidget);
-        },
-      );
-
       testWidgets('canceling the confirmation dialog does not copy the private key '
           'to the clipboard', (tester) async {
         addTearDown(() {

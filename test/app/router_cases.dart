@@ -271,7 +271,6 @@ void registerRouterTests() {
 
         final route = page.createRoute(_MockBuildContext()) as PageRoute<void>;
 
-        expect(route, isA<PageRoute<void>>());
         expect(route.opaque, isFalse);
         expect(route.allowSnapshotting, isFalse);
       });

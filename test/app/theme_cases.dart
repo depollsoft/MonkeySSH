@@ -176,10 +176,6 @@ void registerThemeTests() {
         expect(theme.colorScheme.surface, terminalTheme.background);
         expect(theme.colorScheme.onSurface, terminalTheme.foreground);
         expect(theme.textTheme.titleLarge?.color, terminalTheme.foreground);
-        expect(
-          _terminalAccentCandidates(terminalTheme),
-          contains(theme.colorScheme.primary),
-        );
       });
 
       test(

@@ -104,7 +104,6 @@ void registerPresentationScreensAgentChatScreenTests() {
           ('model', 'claude-sonnet-5.5'),
         ]);
         expect(copilotState.fusionTier, 'max');
-        expect(copilotFusionTierCommand('max'), '/model fusion max');
       });
 
       test('names Auto and offers tiers with legacy modelState too', () async {

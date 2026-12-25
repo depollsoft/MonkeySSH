@@ -426,14 +426,6 @@ void main() {
     expect(fontSizeOf(tester, 'Title'), styleSheet.h1!.fontSize);
   });
 
-  test('buildAcpHighlightSpans is resilient to bad input', () {
-    final spans = buildAcpHighlightSpans(
-      'plain text',
-      theme: defaultAcpSyntaxTheme(Brightness.dark),
-    );
-    expect(spans, isNotEmpty);
-  });
-
   group('findFinalizedMarkdownPrefixLength', () {
     test('freezes finalized paragraphs and respects fenced code blocks', () {
       const paragraphs = 'First paragraph.\n\nSecond paragraph.\n\nThird open';

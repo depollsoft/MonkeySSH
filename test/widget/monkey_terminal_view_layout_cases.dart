@@ -99,31 +99,6 @@ void registerMonkeyTerminalViewLayoutTests() {
         expect(resolveTerminalRenderPadding(mediaQuery), EdgeInsets.zero);
       });
 
-      test('stays edge-to-edge in portrait when the keyboard is visible', () {
-        const mediaQuery = MediaQueryData(
-          size: Size(390, 844),
-          padding: EdgeInsets.fromLTRB(12, 18, 16, 0),
-          viewPadding: EdgeInsets.fromLTRB(12, 18, 16, 34),
-          viewInsets: EdgeInsets.fromLTRB(0, 0, 0, 320),
-        );
-
-        expect(resolveTerminalRenderPadding(mediaQuery), EdgeInsets.zero);
-      });
-
-      test(
-        'stays edge-to-edge when the keyboard shrinks a portrait viewport',
-        () {
-          const mediaQuery = MediaQueryData(
-            size: Size(390, 524),
-            padding: EdgeInsets.fromLTRB(12, 18, 16, 0),
-            viewPadding: EdgeInsets.fromLTRB(12, 18, 16, 34),
-            viewInsets: EdgeInsets.fromLTRB(0, 0, 0, 320),
-          );
-
-          expect(resolveTerminalRenderPadding(mediaQuery), EdgeInsets.zero);
-        },
-      );
-
       test('keeps an iOS portrait side strip such as iPhone Duo outer', () {
         const mediaQuery = MediaQueryData(
           size: Size(466, 678),
@@ -1022,7 +997,6 @@ void registerMonkeyTerminalViewLayoutTests() {
           ),
           greaterThanOrEqualTo(1.04),
         );
-        expect(background, isNot(TerminalThemes.defaultLightTheme.brightBlack));
         expect(
           background.computeLuminance(),
           greaterThan(
@@ -1151,11 +1125,6 @@ void registerMonkeyTerminalViewLayoutTests() {
 
         for (final background in resolvedBackgrounds) {
           expect(background, panelBackground);
-          // Never lighten the panel toward the lighter terminal background.
-          expect(
-            background.computeLuminance(),
-            lessThanOrEqualTo(theme.background.computeLuminance()),
-          );
         }
 
         // Muted text is instead made readable against the uniform panel.

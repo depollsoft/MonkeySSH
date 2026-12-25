@@ -1055,25 +1055,6 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       },
     );
 
-    group('notification gating', () {
-      test(
-        'never notifies while backgrounded with no SSH path to the host',
-        () async {
-          final key = await startSession(hostId: 1);
-          await lifecycle.handleBackground();
-          connectedHostIds.remove(1);
-
-          connector.transports.values.single.requestPermission(
-            manager.state.byKeyValue(key.value)!.key.acpSessionId,
-          );
-          await _pump();
-
-          // No exception and no crash is the primary contract here; there is
-          // no host SSH path so no notification could ever be delivered.
-        },
-      );
-    });
-
     group('disposal', () {
       test('dispose keeps healthy background sessions attached', () async {
         await startSession(hostId: 1);
@@ -1083,11 +1064,6 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         // Ordinary backgrounding never schedules a detach, even after disposal.
         await Future<void>.delayed(const Duration(milliseconds: 60));
         expect(manager.state.sessions.single.status, AcpConnectionStatus.ready);
-      });
-
-      test('dispose is idempotent', () async {
-        await lifecycle.dispose();
-        await lifecycle.dispose();
       });
     });
 

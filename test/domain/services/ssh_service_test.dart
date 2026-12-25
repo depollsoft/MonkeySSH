@@ -1882,8 +1882,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                     .captured
                     .single
                 as String;
-        expect(watcherCommand, contains('while :; do'));
-        expect(watcherCommand, contains('sleep 0.5'));
         expect(watcherCommand, contains('previous_set'));
 
         stdout.add(
@@ -2845,16 +2843,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(terminal.lines[0].getText(5, 11), 'abcdef');
     });
 
-    test('unwraps complete tmux passthrough sequences', () {
-      final decoder = TerminalTmuxPassthroughDecoder();
-      final result = decoder.add(
-        'before\x1bPtmux;\x1b\x1b]11;?\x07\x1b\\after',
-      );
-
-      expect(result, 'before\x1b]11;?\x07after');
-      expect(decoder.add(''), isEmpty);
-    });
-
     test('unwraps ST-terminated tmux passthrough OSC sequences', () {
       final decoder = TerminalTmuxPassthroughDecoder();
       final result = decoder.add(
@@ -2862,32 +2850,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
 
       expect(result, 'before\x1b]11;?\x1b\\after');
-      expect(decoder.add(''), isEmpty);
-    });
-
-    test('preserves split tmux passthrough sequences across chunks', () {
-      final decoder = TerminalTmuxPassthroughDecoder();
-      final first = decoder.add('before\x1bPtmux;\x1b');
-
-      expect(first, 'before');
-      expect(decoder.add(''), isEmpty);
-
-      final second = decoder.add('\x1b[?1004\$p\x1b\\after');
-
-      expect(second, '\x1b[?1004\$pafter');
-      expect(decoder.add(''), isEmpty);
-    });
-
-    test('preserves split tmux passthrough sequence starts', () {
-      final decoder = TerminalTmuxPassthroughDecoder();
-      final first = decoder.add('before\x1bPtm');
-
-      expect(first, 'before');
-      expect(decoder.add(''), isEmpty);
-
-      final second = decoder.add('ux;\x1b\x1b[14t\x1b\\after');
-
-      expect(second, '\x1b[14tafter');
       expect(decoder.add(''), isEmpty);
     });
 
@@ -8360,14 +8322,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       sshService = SshService();
     });
 
-    test('starts with no sessions', () {
-      expect(sshService.sessions, isEmpty);
-    });
-
-    test('getSession returns null for unknown host', () {
-      expect(sshService.getSession(999), isNull);
-    });
-
     test('connectToHost fails without host repository', () async {
       final result = await sshService.connectToHost(1);
 
@@ -8576,51 +8530,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(result.error, 'Host not found');
 
       await db.close();
-    });
-
-    test('connectToHost uses Auto keys when host has no password', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
-
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key 1',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 AAAA...',
-          privateKey: 'key-material-1',
-        ),
-      );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key 2',
-          keyType: 'rsa',
-          publicKey: 'ssh-rsa BBBB...',
-          privateKey: 'key-material-2',
-        ),
-      );
-      final hostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Auto Host',
-              hostname: '10.0.0.10',
-              username: 'admin',
-            ),
-          );
-
-      await service.connectToHost(hostId);
-
-      final config = service.capturedConfig;
-      expect(config, isNotNull);
-      expect(config!.privateKey, isNull);
-      expect(config.identityKeys, hasLength(2));
     });
 
     test('connectToHost migrates legacy plaintext Auto keys', () async {

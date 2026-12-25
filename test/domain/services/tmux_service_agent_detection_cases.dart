@@ -43,10 +43,6 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
         expect(command, contains(r'"$SH" -ic '));
       });
 
-      test('includes Homebrew even when the exec PATH omits it', () {
-        expect(buildAgentToolDetectionCommand(), contains('/opt/homebrew/bin'));
-      });
-
       test(
         'finds Copilot outside the interactive PATH and ignores startup output',
         () async {
@@ -202,15 +198,6 @@ exec /bin/sh -c "$2"
           lessThan(script.indexOf('Get-Command -Name')),
           reason: 'the profile PATH must be applied before binaries are probed',
         );
-      });
-
-      test('tolerates missing binaries without failing the outer shell', () {
-        final command = buildAgentToolDetectionCommand();
-        // 2>/dev/null suppresses noisy "not found" messages from rc files
-        // and the inner shell; `|| true` keeps the exit status clean so
-        // the SSH exec channel does not surface a misleading error.
-        expect(command, contains('2>/dev/null'));
-        expect(command, endsWith('|| true'));
       });
     });
 

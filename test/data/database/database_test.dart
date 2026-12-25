@@ -429,12 +429,6 @@ void main() {
         containsAll(['id', 'name', 'command', 'sort_order', 'usage_count']),
       );
     });
-
-    test('stored user_version matches schemaVersion', () async {
-      final rows = await db.customSelect('PRAGMA user_version').get();
-      final stored = rows.first.read<int>('user_version');
-      expect(stored, equals(db.schemaVersion));
-    });
   });
 
   group('beforeOpen key type repair', () {

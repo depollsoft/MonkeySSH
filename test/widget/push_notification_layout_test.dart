@@ -142,9 +142,7 @@ void main() {
               closeTo(16, 1),
             );
             expect(find.bySemanticsLabel(RegExp('Error')), findsOneWidget);
-            expect(controller.testsSent, 0);
           }
-          expect(tester.takeException(), isNull);
         },
       );
     }

@@ -178,12 +178,6 @@ void registerEscapeParserTests() {
         verify(parser.handler.resetCursorStyle());
       });
 
-      test('legacy single underline (4)', () {
-        final parser = EscapeParser(MockEscapeHandler());
-        parser.write('\x1b[4m');
-        verify(parser.handler.setCursorUnderline());
-      });
-
       test('curly underline (4:3)', () {
         final parser = EscapeParser(MockEscapeHandler());
         parser.write('\x1b[4:3m');

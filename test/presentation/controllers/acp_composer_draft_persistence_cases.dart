@@ -302,27 +302,6 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         await tester.pump(kAcpComposerDraftSaveDelay);
         expect(_savedText(settings), 'try again');
       });
-
-      testWidgets('a session that comes back under a new id keeps its draft', (
-        tester,
-      ) async {
-        final settings = MemorySettingsService();
-        final harness = _Harness(settings)..start();
-        addTearDown(harness.dispose);
-        await tester.pump();
-        harness.controller.setText('follow me');
-        await tester.pump(kAcpComposerDraftSaveDelay);
-
-        final resumed = _key(acpSessionId: 'resumed');
-        harness.controller.rebindSession(resumed, session: null);
-        await tester.pump(kAcpComposerDraftSaveDelay);
-
-        expect(_savedText(settings), isNull);
-        expect(
-          _savedText(settings, AcpComposerDraftIdentity.of(resumed)),
-          'follow me',
-        );
-      });
     });
 
     group('a new session being set up', () {

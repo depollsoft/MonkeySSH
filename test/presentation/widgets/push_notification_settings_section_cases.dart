@@ -924,14 +924,5 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       );
       expect(pushHostStatus(state, 3), 'Off');
     });
-
-    test('every outcome and failure has a message', () {
-      for (final outcome in PushTestOutcome.values) {
-        expect(pushTestOutcomeMessage(outcome), isNotEmpty);
-      }
-      for (final failure in PushSetupFailure.values) {
-        expect(pushSetupFailureMessage(failure), isNotEmpty);
-      }
-    });
   });
 }

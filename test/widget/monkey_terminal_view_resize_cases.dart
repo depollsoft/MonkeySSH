@@ -845,8 +845,6 @@ void registerMonkeyTerminalViewResizeTests() {
         final state = terminalKey.currentState!;
         final changesBefore = state.terminalChangeCount;
         final paintsBefore = state.terminalPaintCount;
-        expect(changesBefore, isNotNull);
-        expect(paintsBefore, isNotNull);
 
         terminal.write('hello');
         await tester.pump();

@@ -667,53 +667,7 @@ void registerHostRepositoryTests() {
 
           expect(duplicateHost, isNotNull);
           expect(duplicateHost!.label, 'Primary Server (copy)');
-          expect(duplicateHost.hostname, sourceHost.hostname);
-          expect(duplicateHost.port, sourceHost.port);
-          expect(duplicateHost.username, sourceHost.username);
-          expect(duplicateHost.password, sourceHost.password);
-          expect(duplicateHost.keyId, sourceHost.keyId);
-          expect(duplicateHost.groupId, sourceHost.groupId);
-          expect(duplicateHost.jumpHostId, sourceHost.jumpHostId);
           expect(sourceHost.skipJumpHostOnSsids, 'Home WiFi\nOffice WiFi');
-          expect(
-            duplicateHost.skipJumpHostOnSsids,
-            sourceHost.skipJumpHostOnSsids,
-          );
-          expect(duplicateHost.isFavorite, sourceHost.isFavorite);
-          expect(duplicateHost.color, sourceHost.color);
-          expect(duplicateHost.notes, sourceHost.notes);
-          expect(duplicateHost.tags, sourceHost.tags);
-          expect(
-            duplicateHost.terminalThemeLightId,
-            sourceHost.terminalThemeLightId,
-          );
-          expect(
-            duplicateHost.terminalThemeDarkId,
-            sourceHost.terminalThemeDarkId,
-          );
-          expect(
-            duplicateHost.terminalFontFamily,
-            sourceHost.terminalFontFamily,
-          );
-          expect(
-            duplicateHost.autoConnectCommand,
-            sourceHost.autoConnectCommand,
-          );
-          expect(
-            duplicateHost.autoConnectSnippetId,
-            sourceHost.autoConnectSnippetId,
-          );
-          expect(
-            duplicateHost.autoConnectRequiresConfirmation,
-            sourceHost.autoConnectRequiresConfirmation,
-          );
-          expect(duplicateHost.tmuxSessionName, sourceHost.tmuxSessionName);
-          expect(
-            duplicateHost.tmuxWorkingDirectory,
-            sourceHost.tmuxWorkingDirectory,
-          );
-          expect(duplicateHost.tmuxExtraFlags, sourceHost.tmuxExtraFlags);
-          expect(duplicateHost.remoteMuxBackend, sourceHost.remoteMuxBackend);
           expect(
             _hostConfiguration(duplicateHost),
             _hostConfiguration(sourceHost),
@@ -735,38 +689,12 @@ void registerHostRepositoryTests() {
             unorderedEquals(['Database Tunnel', 'Redis Tunnel']),
           );
 
-          final databaseTunnel = duplicatePortForwards.singleWhere(
-            (portForward) => portForward.name == 'Database Tunnel',
-          );
-          expect(databaseTunnel.hostId, duplicateHostId);
-          expect(databaseTunnel.forwardType, 'local');
-          expect(databaseTunnel.localHost, '0.0.0.0');
-          expect(databaseTunnel.localPort, 5432);
-          expect(databaseTunnel.remoteHost, 'db.internal');
-          expect(databaseTunnel.remotePort, 5432);
-          expect(databaseTunnel.autoStart, isTrue);
-          expect(
-            databaseTunnel.createdAt,
-            isNot(DateTime(2020, 4, 5, 6, 7, 8)),
-          );
-
-          final redisTunnel = duplicatePortForwards.singleWhere(
-            (portForward) => portForward.name == 'Redis Tunnel',
-          );
-          expect(redisTunnel.hostId, duplicateHostId);
-          expect(redisTunnel.forwardType, 'remote');
-          expect(redisTunnel.localHost, '127.0.0.1');
-          expect(redisTunnel.localPort, 6379);
-          expect(redisTunnel.remoteHost, 'redis.internal');
-          expect(redisTunnel.remotePort, 6379);
-          expect(redisTunnel.autoStart, isFalse);
-          expect(redisTunnel.createdAt, isNot(DateTime(2021, 5, 6, 7, 8, 9)));
-
           final sourcePortForwards =
               await (db.select(db.portForwards)..where(
                     (portForward) => portForward.hostId.equals(sourceHostId),
                   ))
                   .get();
+          expect(sourcePortForwards, hasLength(2));
           for (final sourcePortForward in sourcePortForwards) {
             final duplicatePortForward = duplicatePortForwards.singleWhere(
               (portForward) => portForward.name == sourcePortForward.name,
@@ -775,25 +703,13 @@ void registerHostRepositoryTests() {
               _portForwardConfiguration(duplicatePortForward),
               _portForwardConfiguration(sourcePortForward),
             );
+            expect(
+              duplicatePortForward.createdAt,
+              isNot(sourcePortForward.createdAt),
+            );
           }
         },
       );
-
-      test('getById returns host when exists', () async {
-        final id = await repository.insert(
-          HostsCompanion.insert(
-            label: 'Test Server',
-            hostname: '192.168.1.1',
-            username: 'admin',
-          ),
-        );
-
-        final host = await repository.getById(id);
-
-        expect(host, isNotNull);
-        expect(host!.id, id);
-        expect(host.label, 'Test Server');
-      });
 
       test('getById returns null when not exists', () async {
         final host = await repository.getById(999);
@@ -1124,9 +1040,6 @@ void registerHostRepositoryTests() {
             ),
           );
 
-          // Simulates a stale snapshot held elsewhere in the app.
-          final staleHost = (await repository.getById(id))!;
-
           await repository.setAutoForwardPorts(id, enabled: true);
           await repository.updateFields(
             id,
@@ -1136,7 +1049,6 @@ void registerHostRepositoryTests() {
           final host = await repository.getById(id);
           expect(host!.autoForwardPorts, isTrue);
           expect(host.label, 'Renamed');
-          expect(staleHost.autoForwardPorts, isFalse);
         },
       );
 

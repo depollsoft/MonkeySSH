@@ -884,16 +884,11 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
     test('does not save what a restart would lose', () async {
       bridge.says('Hello', id: 'one');
       await open();
-      final wire = host.attachments.single.wire
-        ..requestPermission('session-1', id: 'ask');
+      host.attachments.single.wire.requestPermission('session-1', id: 'ask');
       await pumpAcpEventLoop();
-      if (state().pendingPermissions.isNotEmpty) {
-        await manager.detachSession(key);
-        expect(await store.read(key), isNull);
-      } else {
-        // Without a capability binding the request is declined at once.
-        expect(wire.responses, contains('ask'));
-      }
+      expect(state().pendingPermissions, hasLength(1));
+      await manager.detachSession(key);
+      expect(await store.read(key), isNull);
     });
 
     test('does not save a chat of a bridge that is not shared', () async {

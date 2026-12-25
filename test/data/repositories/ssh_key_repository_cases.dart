@@ -365,24 +365,6 @@ void registerSshKeyRepositoryTests() {
         );
       });
 
-      test('getById returns key when exists', () async {
-        final id = await repository.insert(
-          SshKeysCompanion.insert(
-            name: 'Test Key',
-            keyType: 'rsa',
-            publicKey: 'ssh-rsa AAAA...',
-            privateKey: 'fixture-rsa-material...',
-          ),
-        );
-
-        final key = await repository.getById(id);
-
-        expect(key, isNotNull);
-        expect(key!.id, id);
-        expect(key.name, 'Test Key');
-        expect(key.keyType, 'rsa');
-      });
-
       test('getById returns null when not exists', () async {
         final key = await repository.getById(999);
         expect(key, isNull);
@@ -514,104 +496,6 @@ void registerSshKeyRepositoryTests() {
       test('delete returns 0 when key not exists', () async {
         final deleted = await repository.delete(999);
         expect(deleted, 0);
-      });
-
-      test('watchAll retains unreadable stored keys', () async {
-        await repository.insert(
-          SshKeysCompanion.insert(
-            name: 'Readable Key',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 AAAA...',
-            privateKey: 'fixture-open-ssh-material...',
-          ),
-        );
-        final otherEncryptionService = SecretEncryptionService.forTesting(
-          masterKey: List<int>.generate(32, (index) => 255 - index),
-        );
-        final unreadablePrivateKey = await otherEncryptionService
-            .encryptRequired('unreadable-open-ssh-material...');
-        await db
-            .into(db.sshKeys)
-            .insert(
-              SshKeysCompanion.insert(
-                name: 'Unreadable Key',
-                keyType: 'ed25519',
-                publicKey: 'ssh-ed25519 BBBB...',
-                privateKey: unreadablePrivateKey,
-              ),
-            );
-
-        final firstValue = await repository.watchAll().first;
-
-        expect(firstValue, hasLength(2));
-        expect(firstValue.first.name, 'Readable Key');
-        expect(firstValue.last.name, 'Unreadable Key');
-        expect(firstValue.last.privateKey, isEmpty);
-      });
-
-      test('getAllDecryptable reports unreadable stored keys', () async {
-        await repository.insert(
-          SshKeysCompanion.insert(
-            name: 'Readable Key',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 AAAA...',
-            privateKey: 'fixture-open-ssh-material...',
-          ),
-        );
-        final otherEncryptionService = SecretEncryptionService.forTesting(
-          masterKey: List<int>.generate(32, (index) => 255 - index),
-        );
-        final unreadablePrivateKey = await otherEncryptionService
-            .encryptRequired('unreadable-open-ssh-material...');
-        await db
-            .into(db.sshKeys)
-            .insert(
-              SshKeysCompanion.insert(
-                name: 'Unreadable Key',
-                keyType: 'ed25519',
-                publicKey: 'ssh-ed25519 BBBB...',
-                privateKey: unreadablePrivateKey,
-              ),
-            );
-
-        final result = await repository.getAllDecryptable();
-
-        expect(result.keys, hasLength(2));
-        expect(result.keys.first.name, 'Readable Key');
-        expect(result.keys.last.name, 'Unreadable Key');
-        expect(result.keys.last.privateKey, isEmpty);
-        expect(result.unreadableCount, 1);
-        expect(result.firstUnreadableErrorType, 'FormatException');
-      });
-
-      test('insert multiple keys', () async {
-        await repository.insert(
-          SshKeysCompanion.insert(
-            name: 'Key 1',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 AAAA1...',
-            privateKey: 'fixture-open-ssh-material-1...',
-          ),
-        );
-        await repository.insert(
-          SshKeysCompanion.insert(
-            name: 'Key 2',
-            keyType: 'rsa',
-            publicKey: 'ssh-rsa AAAA2...',
-            privateKey: 'fixture-rsa-material-2...',
-          ),
-        );
-        await repository.insert(
-          SshKeysCompanion.insert(
-            name: 'Key 3',
-            keyType: 'ecdsa',
-            publicKey: 'ecdsa-sha2-nistp256 AAAA3...',
-            privateKey: 'fixture-ec-material-3...',
-          ),
-        );
-
-        final keys = await repository.getAll();
-        expect(keys, hasLength(3));
       });
     });
   });

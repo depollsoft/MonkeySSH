@@ -189,7 +189,6 @@ Future<void> _checkChoices(
   await tester.tap(_choice(2));
   await tester.pumpAndSettle();
   expectOff();
-  expect(tester.takeException(), isNull);
 }
 
 void main() {

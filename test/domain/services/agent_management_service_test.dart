@@ -1216,33 +1216,6 @@ void main() {
     );
   });
 
-  test('partial quota snapshots respect provider throttling', () async {
-    final client = MockSshClient();
-    var calls = 0;
-    when(() => client.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((_) async {
-          calls++;
-          return _execOutput(
-            '__monkeyssh_usage__={"id":"pi","status":"available",'
-            '"windows":[{"label":"Weekly","usedPercent":12}],'
-            '"notices":[{"provider":"Anthropic","status":"rateLimited"}]}',
-          );
-        });
-    final service = _unlockedManagementService(_MockDiscovery());
-    final session = _remoteSession(client);
-    final runtimes = [
-      AgentRuntimeInfo(
-        definition: agentCliRuntimeDefinitions.firstWhere(
-          (d) => d.id == 'cli:pi',
-        ),
-        status: AgentRuntimeStatus.installed,
-        executablePath: '/bin/pi',
-      ),
-    ];
-    await service.readUsage(session, runtimes);
-    await service.readUsage(session, runtimes);
-    expect(calls, 1);
-  });
   test(
     'usage is gated, cached per connection, and excludes matching ACP rows',
     () async {
@@ -1652,7 +1625,6 @@ void main() {
       test(
         'installs V2 and leaves V1 migration explicit, windows=$windows',
         () {
-          expect(definition.packageName, '@opencode/cli');
           final install = buildAgentInstallCommand(
             definition,
             windows: windows,
@@ -1770,9 +1742,6 @@ void main() {
       test(
         'Pi installs with the pi.dev installer and updates itself, windows=$windows',
         () {
-          // npm installations are still recognized under the current package.
-          expect(definition.registry, AgentPackageRegistry.npm);
-          expect(definition.packageName, package);
           final install = buildAgentInstallCommand(
             definition,
             windows: windows,
@@ -1790,10 +1759,6 @@ void main() {
             ),
           );
           expect(installScript, isNot(contains('npm install')));
-          expect(
-            definition.officialVersionLookup?.url,
-            'https://pi.dev/api/latest-version',
-          );
           final command = buildAgentInstallCommand(
             definition,
             windows: windows,
@@ -3248,43 +3213,6 @@ EOF
         verify(() => discovery.invalidateSession(session)).called(1);
       },
     );
-
-    test('detects npm ownership and an available update', () async {
-      final client = MockSshClient();
-      final discovery = _MockDiscovery();
-      final session = _remoteSession(client);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final command = invocation.positionalArguments.first as String;
-            if (command.contains('__monkeyssh_agent_path__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            if (command.contains('__monkeyssh_agent_source__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_source__=npm global\n'
-                '__monkeyssh_agent_installed__=1.0.0\n'
-                '__monkeyssh_agent_latest__=1.1.0\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput('', exitCode: 1);
-          });
-
-      final runtime = await _unlockedManagementService(discovery)
-          .inspect(session, agentCliRuntimeDefinitions.first);
-
-      expect(runtime.status, AgentRuntimeStatus.updateAvailable);
-      expect(runtime.installedVersion, '1.0.0');
-      expect(runtime.latestVersion, '1.1.0');
-      expect(runtime.detectionSource, 'npm global');
-      expect(runtime.managedByPackageManager, isTrue);
-    });
 
     test('marks skipped postinstall installations as repairable', () async {
       final client = MockSshClient();

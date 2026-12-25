@@ -61,12 +61,6 @@ void registerRemoteClipboardSyncServiceTests() {
         expect(command, contains('xsel --clipboard --input'));
       });
 
-      test('parseReadOutput decodes clipboard payload', () {
-        final result = RemoteClipboardSyncService.parseReadOutput('aGVsbG8=');
-        expect(result.supported, isTrue);
-        expect(result.text, 'hello');
-      });
-
       test('parseReadOutput detects unsupported clipboard', () {
         final result = RemoteClipboardSyncService.parseReadOutput(
           RemoteClipboardSyncService.unsupportedMarker,

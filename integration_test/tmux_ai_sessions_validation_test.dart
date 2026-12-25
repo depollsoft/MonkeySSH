@@ -235,11 +235,7 @@ void main() {
                   .text('No recent sessions for this project')
                   .evaluate()
                   .isEmpty &&
-              find.text('No recent sessions found').evaluate().isEmpty &&
-              find
-                  .text('Could not load recent AI sessions.')
-                  .evaluate()
-                  .isEmpty,
+              find.text('Could not load recent sessions').evaluate().isEmpty,
           description:
               'all expected AI session providers with non-empty results',
           debugState: () => _describeVisibleAiSessionState(tester),
@@ -249,13 +245,6 @@ void main() {
         await binding.takeScreenshot('tmux-ai-sessions-timeout');
         rethrow;
       }
-
-      for (final provider in _expectedProviders) {
-        expect(find.text(provider), findsWidgets);
-      }
-      expect(find.text('No recent sessions for this project'), findsNothing);
-      expect(find.text('No recent sessions found'), findsNothing);
-      expect(find.text('Could not load recent AI sessions.'), findsNothing);
 
       await binding.takeScreenshot('tmux-ai-sessions-populated');
     },

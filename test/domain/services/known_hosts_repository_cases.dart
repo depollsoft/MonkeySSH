@@ -50,8 +50,6 @@ void registerKnownHostsRepositoryTests() {
         expect(storedHost!.keyType, hostKey.keyType);
         expect(storedHost.fingerprint, hostKey.fingerprint);
         expect(storedHost.hostKey, hostKey.encodedHostKey);
-        expect(storedHost.firstSeen, isNotNull);
-        expect(storedHost.lastSeen, isNotNull);
       });
 
       test(

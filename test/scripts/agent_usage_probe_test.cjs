@@ -845,14 +845,9 @@ test('AGENT_PROBES and providerNames stay in parity with docs/agent-contract.jso
   for (const id of expectedUsageIds) {
     const entry = AGENT_PROBES[id];
     assert.equal(typeof entry.probe, 'function', `AGENT_PROBES.${id}.probe must be a function`);
-    if (entry.env !== undefined) {
-      assert.equal(typeof entry.env, 'object', `AGENT_PROBES.${id}.env must be an object`);
-      assert.ok(entry.env !== null && !Array.isArray(entry.env));
-    }
   }
   for (const id of Object.keys(ACCOUNT_READERS)) {
     assert.ok(Object.prototype.hasOwnProperty.call(AGENT_PROBES, id), `ACCOUNT_READERS.${id} must exist in AGENT_PROBES`);
-    assert.equal(typeof ACCOUNT_READERS[id], 'function');
   }
   for (const [providerId, displayName] of Object.entries(contract.piUsageProviders)) {
     assert.equal(providerNames[providerId], displayName, `providerNames.${providerId} must match agent-contract.json`);

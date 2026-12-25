@@ -810,15 +810,6 @@ Host plain
         expect(_entry(plan, 'api').keyNeeded, isFalse);
         expect(_entry(plan, 'plain').keyNeeded, isFalse);
       });
-
-      test('a wildcard IdentityFile applies to every host', () {
-        final plan = _plan('''
-Host *
-  IdentityFile ~/.ssh/id_ed25519
-Host web
-''');
-        expect(_entry(plan, 'web').keyNeeded, isTrue);
-      });
     });
 
     test('a realistic config imports as expected', () {

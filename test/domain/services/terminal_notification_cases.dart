@@ -217,7 +217,6 @@ void registerDomainServicesTerminalNotificationTests() {
         expect(slash?.identifier, 'build/a');
         expect(plus?.identifier, 'build+a');
         expect(spaced?.identifier, 'build job');
-        expect(slash?.identifier, isNot(plus?.identifier));
         expect(parser.handleOsc('99', ['i=${'x' * 129}', 'Too long']), isNull);
         expect(parser.handleOsc('99', ['i=bad\u0007id', 'Control']), isNull);
       });

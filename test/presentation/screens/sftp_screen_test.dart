@@ -304,67 +304,6 @@ SftpName _fileEntry(String name, {int? size}) => SftpName(
   attr: _fileAttrs(size: size),
 );
 
-class _SftpSelectionHost extends StatefulWidget {
-  const _SftpSelectionHost({
-    required this.hostId,
-    required this.connectionId,
-    required this.constraints,
-  });
-
-  final int hostId;
-  final int connectionId;
-  final RemoteFilePickerConstraints constraints;
-
-  @override
-  State<_SftpSelectionHost> createState() => _SftpSelectionHostState();
-}
-
-class _SftpSelectionHostState extends State<_SftpSelectionHost> {
-  Object? _result = _pendingResult;
-  bool _pickerOpen = true;
-
-  @override
-  Widget build(BuildContext context) => Navigator(
-    pages: [
-      MaterialPage<void>(
-        key: const ValueKey<String>('selection-base'),
-        child: Scaffold(
-          body: Center(
-            child: Text(switch (_result) {
-              _PendingSelectionResult() => 'pending',
-              null => 'cancelled',
-              final List<RemoteFileSelection> files =>
-                files.map((file) => file.remotePath).join('|'),
-              final Object other => other.toString(),
-            }),
-          ),
-        ),
-      ),
-      if (_pickerOpen)
-        MaterialPage<void>(
-          key: const ValueKey<String>('selection-picker'),
-          child: SftpScreen(
-            hostId: widget.hostId,
-            connectionId: widget.connectionId,
-            selectionConstraints: widget.constraints,
-            showCloseButton: true,
-          ),
-        ),
-    ],
-    // ignore: deprecated_member_use
-    onPopPage: (route, result) {
-      if (!route.didPop(result)) {
-        return false;
-      }
-      setState(() {
-        _pickerOpen = false;
-        _result = result;
-      });
-      return true;
-    },
-  );
-}
-
 class _PublicSftpSelectionHost extends StatefulWidget {
   const _PublicSftpSelectionHost({
     required this.hostId,
@@ -413,12 +352,6 @@ class _PublicSftpSelectionHostState extends State<_PublicSftpSelectionHost> {
     ),
   );
 }
-
-class _PendingSelectionResult {
-  const _PendingSelectionResult();
-}
-
-const _pendingResult = _PendingSelectionResult();
 
 /// A 2x2 PNG that decodes, unlike [_onePixelPngBytes], whose zlib checksum
 /// is wrong.
@@ -802,33 +735,6 @@ void main() {
       },
     );
 
-    testWidgets('cancelling remote file picker returns null', (tester) async {
-      final sshClient = ClosableMockSshClient();
-      final sftp = _MockSftpClient();
-      final session = _sftpSession(sshClient);
-      addTearDown(session.close);
-      when(sshClient.sftp).thenAnswer((_) async => sftp);
-      when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
-      when(() => sftp.listdir('/home/demo'))
-          .thenAnswer((_) async => [_fileEntry('notes.txt', size: 7)]);
-
-      await tester.pumpWidget(
-        _buildSftpTestApp(
-          session: session,
-          child: const _SftpSelectionHost(
-            hostId: 1,
-            connectionId: 7,
-            constraints: RemoteFilePickerConstraints(),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Cancel'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('cancelled'), findsOneWidget);
-    });
-
     testWidgets(
       'public remote picker dismisses input, lists workspace files, and returns selection',
       (tester) async {
@@ -952,6 +858,8 @@ void main() {
             'sftp-cache-test-',
           );
           addTearDown(() => directory.deleteSync(recursive: true));
+          Iterable<File> partialFiles() =>
+              directory.listSync(recursive: true).whereType<File>();
           const channel = MethodChannel('plugins.flutter.io/path_provider');
           tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
             channel,
@@ -1017,21 +925,28 @@ void main() {
             } else {
               service.completion.complete();
             }
-            // Real time: the cancelled download's continuation must run
-            // before the next frame is pumped. Keep headroom for loaded CI
-            // shards.
-            await Future<void>.delayed(const Duration(milliseconds: 200));
+            // The cancelled download deletes its partial file on the real
+            // disk, before the next frame is pumped.
+            while (partialFiles().isNotEmpty) {
+              await Future<void>.delayed(const Duration(milliseconds: 5));
+            }
           });
           await tester.pump();
           expect(observer.pops, 1);
           expect(find.text('Loading video preview'), findsOneWidget);
           await tester.pumpAndSettle();
           expect(find.byType(SftpScreen), findsOneWidget);
-          expect(find.text('Video preview cancelled'), findsOneWidget);
-          expect(
-            directory.listSync(recursive: true).whereType<File>(),
-            isEmpty,
-          );
+          final message = find.text('Video preview cancelled');
+          // The last of the real disk work ends at its own pace. Without the
+          // message the test ends at its own time limit.
+          while (message.evaluate().isEmpty) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump();
+          }
+          expect(message, findsOneWidget);
+          expect(partialFiles(), isEmpty);
           expect(tester.takeException(), isNull);
         },
       );

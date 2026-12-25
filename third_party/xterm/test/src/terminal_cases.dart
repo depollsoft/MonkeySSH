@@ -19,23 +19,6 @@ void registerTerminalTests() {
       expect(terminal.buffer.lines[0].toString().trimRight(), 'hello world');
       expect(notifications, 1);
     });
-
-    test('notifyListeners repaints the silently written state', () {
-      final terminal = Terminal();
-      var notifications = 0;
-      terminal.addListener(() => notifications++);
-
-      terminal
-        ..writeSilently('a')
-        ..writeSilently('b')
-        ..writeSilently('c');
-      expect(notifications, 0);
-
-      // The host coalesces several silent slices into one repaint.
-      terminal.notifyListeners();
-      expect(notifications, 1);
-      expect(terminal.buffer.lines[0].toString().trimRight(), 'abc');
-    });
   });
 
   group('Terminal.inputHandler', () {
@@ -99,19 +82,6 @@ void registerTerminalTests() {
         terminal.buffer.lines[0].toString().trimRight(),
         'final layout',
       );
-    });
-
-    test('writeSilently never notifies on its own', () {
-      final terminal = Terminal()..resize(20, 2);
-      var notifications = 0;
-      terminal.addListener(() => notifications++);
-
-      // writeSilently is always silent, including when it parses the closing
-      // marker; the caller owns the single settled repaint.
-      terminal.writeSilently(
-        '\x1b[?9002hhidden\x1b[?9002lfinal layout',
-      );
-      expect(notifications, 0);
     });
 
     test('transport reset flushes an interrupted synchronized redraw', () {

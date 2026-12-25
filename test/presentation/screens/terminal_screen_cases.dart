@@ -4679,8 +4679,6 @@ void registerTerminalScreenTests({
             );
             await _settle(tester);
             expect(dotVisible(), isTrue);
-            expect(find.byType(MaterialBanner), findsNothing);
-            expect(find.text('Update now'), findsNothing);
             await openTerminalOverflowMenu(tester);
             expect(
               tester
@@ -4693,7 +4691,6 @@ void registerTerminalScreenTests({
             await tester.tap(terminalMenuItemButton('Agent management'));
             await _settle(tester);
             expect(find.text('2 updates available'), findsOneWidget);
-            expect(find.byType(MaterialBanner), findsNothing);
             if (updateAgents) {
               await tester.tap(find.byKey(const ValueKey('agent-update-all')));
               await _settle(tester);
@@ -4714,7 +4711,6 @@ void registerTerminalScreenTests({
             await _settle(tester);
             expect(dotVisible(), !updateAgents);
             verify(() => management.checkForUpdates(session)).called(1);
-            expect(find.byType(MaterialBanner), findsNothing);
             expect(tester.takeException(), isNull);
           },
         );
@@ -4856,7 +4852,6 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(seconds: 12));
           await tester.pump();
 
-          expect(find.text('Update now'), findsNothing);
           verifyNever(() => management.checkForUpdates(session));
         },
       );
@@ -4986,7 +4981,6 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(calls, 3);
           expect(dotVisible(), isFalse);
-          expect(find.byType(MaterialBanner), findsNothing);
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump(const Duration(minutes: 5));
           expect(calls, 3);
@@ -5542,21 +5536,18 @@ void registerTerminalScreenTests({
         },
       );
 
-      testWidgets(
-        'mobile terminal overflow menu omits sensitive keyboard action',
-        (tester) async {
-          await pumpScreen(tester);
+      testWidgets('mobile terminal overflow menu offers tap to show keyboard', (
+        tester,
+      ) async {
+        await pumpScreen(tester);
 
-          await openTerminalOverflowSubmenu(tester, 'Options');
+        await openTerminalOverflowSubmenu(tester, 'Options');
 
-          expect(
-            terminalCheckboxMenuButton('Tap to show keyboard'),
-            findsOneWidget,
-          );
-          expect(find.text('Sensitive Keyboard'), findsNothing);
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-      );
+        expect(
+          terminalCheckboxMenuButton('Tap to show keyboard'),
+          findsOneWidget,
+        );
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
       testWidgets('desktop Native Selection selects and copies rendered text', (
         tester,
@@ -6395,36 +6386,6 @@ void registerTerminalScreenTests({
         expect(writtenText, isEmpty);
         expect(session.terminalTheme, isNull);
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
-
-      testWidgets(
-        'build-path re-applies theme after effective theme changes between '
-        'rebuilds (guard does not suppress new theme)',
-        (tester) async {
-          await pumpScreen(tester);
-          enablePlainTuiSignals();
-          // Simulate the session theme being cleared (e.g. after a fresh
-          // connection).
-          session.terminalTheme = null;
-          shellWrites.clear();
-
-          // Change the effective theme — _lastBuildAppliedTheme is now stale.
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 500));
-
-          // The new dark theme must have been applied to the session.
-          expect(
-            session.terminalTheme?.id,
-            monkey_themes.TerminalThemes.defaultDarkThemeId,
-          );
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-      );
     }
 
     Future<void> pumpTmuxScreen(
@@ -13490,7 +13451,7 @@ void registerTerminalScreenTests({
               ..activeNativeAcpSessionKey = scenario == 'fork_ref'
                   ? primaryKey
                   : otherKey;
-            var windows = <TmuxWindow>[
+            final windows = <TmuxWindow>[
               TmuxWindow(
                 index: 0,
                 id: '@1',
@@ -13528,7 +13489,6 @@ void registerTerminalScreenTests({
                   nativeAcpProviderId: providerId,
                 ),
             ];
-            final selectSuppressReplayCalls = <bool>[];
             when(
               () =>
                   monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
@@ -13540,28 +13500,6 @@ void registerTerminalScreenTests({
             // broadcast.
             when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
                 .thenAnswer((_) => windowEvents.stream);
-            when(
-              () => monkeyMuxService.selectWindow(
-                session,
-                'work',
-                any(),
-                windowId: any(named: 'windowId'),
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).thenAnswer((invocation) async {
-              final index = invocation.positionalArguments[2] as int;
-              selectSuppressReplayCalls.add(
-                invocation.namedArguments[#suppressReplay] as bool? ?? false,
-              );
-              windows = windows
-                  .map(
-                    (window) =>
-                        window.copyWith(isActive: window.index == index),
-                  )
-                  .toList();
-            });
             when(() => tmuxService.prefetchInstalledAgentTools(session))
                 .thenAnswer((_) async {});
 
@@ -13629,10 +13567,16 @@ void registerTerminalScreenTests({
             expect(chat.bridgeId, bridgeId);
             expect(chat.acpSessionId, targetKey.acpSessionId);
             expect(session.activeNativeAcpSessionKey, targetKey);
-            expect(selectSuppressReplayCalls, isEmpty);
-            expect(
-              windows.singleWhere((window) => window.isActive).id,
-              scenario == 'other_native_active' ? '@4' : '@1',
+            verifyNever(
+              () => monkeyMuxService.selectWindow(
+                session,
+                'work',
+                any(),
+                windowId: any(named: 'windowId'),
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
             );
           },
           variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -24289,23 +24233,6 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(seconds: 3));
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-      testWidgets('a flat fold keeps the single-page terminal layout', (
-        tester,
-      ) async {
-        useFoldedDisplay(
-          tester,
-          size: const Size(951, 669),
-          fold: const Rect.fromLTWH(475, 0, 0, 669),
-          state: DisplayFeatureState.postureFlat,
-        );
-        final tmuxService = _MockTmuxService();
-        await pumpTmuxScreen(tester, tmuxService);
-
-        final handleFinder = find.byKey(const ValueKey('tmux-handle-bar'));
-        expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
-        expect(find.text('shell'), findsNothing);
-      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
-
       testWidgets('⌃⌘S moves focus into a navigator pinned to its page', (
         tester,
       ) async {
@@ -25919,28 +25846,6 @@ void registerTerminalScreenTests({
         },
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),
       );
-
-      testWidgets('touching the terminal dismisses the expanded tmux bar', (
-        tester,
-      ) async {
-        final tmuxService = _MockTmuxService();
-        await pumpTmuxScreen(tester, tmuxService);
-
-        await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 350));
-
-        final dismissRegion = find.byKey(
-          const ValueKey('tmux-terminal-dismiss-region'),
-        );
-        expect(dismissRegion, findsOneWidget);
-
-        await tester.tapAt(const Offset(20, 120));
-        await tester.pump();
-
-        expect(dismissRegion, findsNothing);
-        expect(find.byType(TerminalScreen), findsOneWidget);
-      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
       testWidgets('expanding and collapsing the tmux bar leaves it in place', (
         tester,

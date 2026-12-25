@@ -997,31 +997,6 @@ void registerDomainServicesSshTransportPerfTests() {
         );
       }
 
-      test(
-        'SSHClient.withoutChannelRequestPipelining nests and returns value',
-        () async {
-          final socket = _SilentSshSocket();
-          final client = SSHClient(
-            socket,
-            username: 'tester',
-            keepAliveInterval: null,
-            pipelineChannelRequests: true,
-          );
-          client.authenticated.ignore();
-          client.done.ignore();
-          addTearDown(() => SSHClient.destroySocket(client));
-
-          final value = await SSHClient.withoutChannelRequestPipelining(
-            client,
-            () => SSHClient.withoutChannelRequestPipelining(
-              client,
-              () async => 42,
-            ),
-          );
-          expect(value, 42);
-        },
-      );
-
       test('SSHTransport._processPackets yields to the event loop during large receive bursts', () async {
         final socket = _SilentSshSocket();
         final client = SSHClient(

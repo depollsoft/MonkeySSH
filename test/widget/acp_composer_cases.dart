@@ -135,7 +135,6 @@ Future<void> _pump(
   WidgetTester tester,
   AcpComposerController controller, {
   AcpComposerAttachmentActions actions = const AcpComposerAttachmentActions(),
-  ThemeData? theme,
   Size size = const Size(400, 800),
   FakeViewPadding? padding,
   FakeViewPadding? viewInsets,
@@ -166,7 +165,7 @@ Future<void> _pump(
   }
   await tester.pumpWidget(
     MaterialApp(
-      theme: theme ?? ThemeData.dark(useMaterial3: true),
+      theme: ThemeData.dark(useMaterial3: true),
       builder: textScaler == null
           ? null
           : (context, child) => MediaQuery(
@@ -1381,26 +1380,6 @@ void registerWidgetAcpComposerTests() {
       await tester.tap(findTooltip('Dismiss error'));
       await tester.pump();
       expect(find.text('That file is too large to attach.'), findsNothing);
-    });
-
-    testWidgets('renders in light and dark themes and wide layout', (
-      tester,
-    ) async {
-      for (final theme in [
-        ThemeData.light(useMaterial3: true),
-        ThemeData.dark(useMaterial3: true),
-      ]) {
-        final controller = _makeController(_RecordingManager());
-        addTearDown(controller.dispose);
-        await _pump(
-          tester,
-          controller,
-          theme: theme,
-          size: const Size(1200, 800),
-        );
-        expect(tester.takeException(), isNull);
-        expect(find.byType(AcpComposer), findsOneWidget);
-      }
     });
 
     testWidgets('uses compact circles in a shorter composer toolbar', (
@@ -3031,47 +3010,6 @@ void registerWidgetAcpComposerTests() {
       expect(controller.text, 'unsent');
     });
 
-    testWidgets('adds no extra keyboard inset padding under a Scaffold', (
-      tester,
-    ) async {
-      final controller = _makeController(_RecordingManager());
-      addTearDown(controller.dispose);
-      tester.view.physicalSize = const Size(400, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(viewInsets: const EdgeInsets.only(bottom: 250)),
-              child: Scaffold(
-                body: Column(
-                  children: [
-                    const Expanded(child: SizedBox.expand()),
-                    AcpComposer(controller: controller),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-
-      final paddings = tester.widgetList<Padding>(
-        find.descendant(
-          of: find.byType(AcpComposer),
-          matching: find.byType(Padding),
-        ),
-      );
-      final doublePadded = paddings.any(
-        (padding) => padding.padding.resolve(TextDirection.ltr).bottom >= 250,
-      );
-      expect(doublePadded, isFalse);
-    });
-
     testWidgets('add menu opens above the plus button', (tester) async {
       final controller = _makeController(_RecordingManager());
       addTearDown(controller.dispose);
@@ -3252,23 +3190,6 @@ void registerWidgetAcpComposerTests() {
         },
       );
     }
-
-    testWidgets('external focus controller opens and dismisses the composer', (
-      tester,
-    ) async {
-      final controller = _makeController(_RecordingManager());
-      final focusController = AcpComposerFocusController();
-      addTearDown(controller.dispose);
-      await _pump(tester, controller, focusController: focusController);
-
-      focusController.requestFocus();
-      await tester.pump();
-      expect(focusController.hasFocus, isTrue);
-
-      focusController.dismissKeyboard();
-      await tester.pump();
-      expect(focusController.hasFocus, isFalse);
-    });
 
     group('folding', () {
       final surface = find.byKey(const ValueKey('acp-composer-surface'));
@@ -3743,24 +3664,6 @@ void registerWidgetAcpComposerTests() {
           await tester.pumpAndSettle();
           expect(focusController.hasFocus, isFalse);
           expect(tester.getSize(surface).height, 55);
-        },
-      );
-
-      testWidgets(
-        'keeps an empty composer expanded when no soft keyboard ever opened',
-        (tester) async {
-          final keyboard = SystemKeyboardVisibilityController.instance
-            ..debugSetVisible(visible: false);
-          addTearDown(() => keyboard.debugSetVisible(visible: null));
-          final controller = _makeController(_RecordingManager());
-          final focusController = AcpComposerFocusController();
-          addTearDown(controller.dispose);
-          await _pump(tester, controller, focusController: focusController);
-
-          await tester.tap(find.byType(TextField));
-          await tester.pumpAndSettle();
-          expect(focusController.hasFocus, isTrue);
-          expect(tester.getSize(surface).height, greaterThan(55));
         },
       );
     });

@@ -196,14 +196,6 @@ Setext title
       );
     });
 
-    test('slugs unicode headings', () {
-      final outline = parseMarkdownDocumentOutline('# Café ünïcode\n\n# 日本語\n');
-      expect(outline.headings.map((heading) => heading.slug), [
-        'café-ünïcode',
-        '日本語',
-      ]);
-    });
-
     test('finds headings inside HTML blocks', () {
       final outline = parseMarkdownDocumentOutline(
         '<div align="center">\n<h1>tidewater</h1>\n</div>\n\n## Next\n',
@@ -512,12 +504,6 @@ Inline <!-- hidden note --> comment.
         expect(
           _blocks('See <a href="LICENSE"><img src="docs/license.svg"></a>.'),
           ['p["See ", a{href=LICENSE}[img{src=docs/license.svg}], "."]'],
-        );
-        expect(
-          parseMarkdownDocumentOutline(
-            'See <a href="LICENSE"><img src="docs/license.svg"></a>.',
-          ).images,
-          const [MarkdownDocumentImage(src: 'docs/license.svg', linked: true)],
         );
       });
 

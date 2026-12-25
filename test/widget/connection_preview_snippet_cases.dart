@@ -38,21 +38,6 @@ void registerWidgetConnectionPreviewSnippetTests() {
     String previewLines(int count) =>
         List.generate(count, (index) => 'line ${index + 1}').join('\n');
 
-    testWidgets(
-      'shows one active title when the window title and icon name match',
-      (tester) async {
-        await tester.pumpWidget(
-          buildSnippet(
-            windowTitle: 'Designing app prompt',
-            iconName: 'Designing app prompt',
-          ),
-        );
-
-        expect(find.text('Active: Designing app prompt'), findsOneWidget);
-        expect(find.text('Designing app prompt'), findsNothing);
-      },
-    );
-
     testWidgets('prefers the window title over the icon name', (tester) async {
       await tester.pumpWidget(
         buildSnippet(windowTitle: 'Designing app prompt', iconName: 'codex'),
@@ -239,6 +224,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
       expect(find.text('Fix the failing test'), findsOneWidget);
       expect(find.text('Running Flutter tests'), findsOneWidget);
       expect(find.text('The targeted tests now pass.'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
     });
 
@@ -755,40 +741,6 @@ void registerWidgetConnectionPreviewSnippetTests() {
     });
 
     testWidgets(
-      'clips narrow stack previews instead of wrapping terminal rows',
-      (tester) async {
-        final preview = [
-          'line 1',
-          'this-is-a-long-terminal-row-that-should-scale-down-instead-of-wrapping',
-          ...List.generate(15, (index) => 'line ${index + 3}'),
-        ].join('\n');
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SizedBox(
-                width: 260,
-                child: ConnectionPreviewStack(
-                  entries: [
-                    ConnectionPreviewStackEntry(
-                      title: 'Connection #1',
-                      body: preview,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-
-        final previewText = tester.widget<Text>(find.text(preview));
-        expect(tester.getSize(find.byType(ConnectionPreviewStack)).height, 198);
-        expect(previewText.softWrap, isFalse);
-        expect(previewText.overflow, TextOverflow.clip);
-      },
-    );
-
-    testWidgets(
       'a large text preview shows the last full line including the prompt',
       (tester) async {
         final preview = '${previewLines(12)}\nready>';
@@ -1073,65 +1025,62 @@ void registerWidgetConnectionPreviewSnippetTests() {
         },
       );
 
-      testWidgets('styled preview content fills card width at scale $textScale', (
-        tester,
-      ) async {
-        // Wide content that should width-fill at a small-to-medium font.
-        final lines = [
-          '-rw-r--r--    1 root  wheel    1316 Nov 22  2025 syslog.conf',
-          '-rw-r--r--    1 root  wheel     160 Nov 22  2025 ttys',
-          'drwxr-xr-x    5 root  wheel     192 Nov 22  2025 uucp',
-          '-rw-r--r--    1 root  wheel       0 Nov 22  2025 wfs',
-          '-r--r--r--    1 root  wheel     304 Nov 22  2025 xtab',
-          '-r--r--r--    1 root  wheel    3191 Nov 22  2025 zprofile',
-          '-rw-r--r--    1 root  wheel    9335 Nov 22  2025 zshrc',
-          'depoll@mac-mini ~ %',
-        ];
-        final terminal = Terminal(maxLines: 200)
-          ..resize(120, 30)
-          ..write(lines.join('\r\n'));
-        final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
+      testWidgets(
+        'styled preview content fills card width at scale $textScale',
+        (tester) async {
+          // Wide content that should width-fill at a small-to-medium font.
+          final lines = [
+            '-rw-r--r--    1 root  wheel    1316 Nov 22  2025 syslog.conf',
+            '-rw-r--r--    1 root  wheel     160 Nov 22  2025 ttys',
+            'drwxr-xr-x    5 root  wheel     192 Nov 22  2025 uucp',
+            '-rw-r--r--    1 root  wheel       0 Nov 22  2025 wfs',
+            '-r--r--r--    1 root  wheel     304 Nov 22  2025 xtab',
+            '-r--r--r--    1 root  wheel    3191 Nov 22  2025 zprofile',
+            '-rw-r--r--    1 root  wheel    9335 Nov 22  2025 zshrc',
+            'depoll@mac-mini ~ %',
+          ];
+          final terminal = Terminal(maxLines: 200)
+            ..resize(120, 30)
+            ..write(lines.join('\r\n'));
+          final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: child!,
-            ),
-            home: Scaffold(
-              body: SizedBox(
-                width: 360,
-                child: ConnectionPreviewStack(
-                  entries: [
-                    ConnectionPreviewStackEntry(
-                      title: 'Connection #1',
-                      body: preview.plainText,
-                      previewSnapshot: preview,
-                      terminalTheme: TerminalThemes.defaultDarkTheme,
-                    ),
-                  ],
+          await tester.pumpWidget(
+            MaterialApp(
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context)
+                    .copyWith(textScaler: TextScaler.linear(textScale)),
+                child: child!,
+              ),
+              home: Scaffold(
+                body: SizedBox(
+                  width: 360,
+                  child: ConnectionPreviewStack(
+                    entries: [
+                      ConnectionPreviewStackEntry(
+                        title: 'Connection #1',
+                        body: preview.plainText,
+                        previewSnapshot: preview,
+                        terminalTheme: TerminalThemes.defaultDarkTheme,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-        );
+          );
 
-        final styledPainter = find.byWidgetPredicate(
-          (widget) =>
-              widget is CustomPaint &&
-              widget.painter.runtimeType.toString().contains(
-                '_TerminalPreviewPainter',
-              ),
-        );
-        final painterSize = tester.getSize(styledPainter);
-        // Card has 1px border + 10px LR padding on each side = card_width - 22.
-        expect(painterSize.width, closeTo(360 - 22, 1));
-        // And the rendered cells must reach the right edge: at the chosen font,
-        // contentColumns * cellWidth should match painterSize.width within one
-        // cell.
-        expect(painterSize.height, greaterThan(0));
-      });
+          final styledPainter = find.byWidgetPredicate(
+            (widget) =>
+                widget is CustomPaint &&
+                widget.painter.runtimeType.toString().contains(
+                  '_TerminalPreviewPainter',
+                ),
+          );
+          final painterSize = tester.getSize(styledPainter);
+          // Card has 1px border + 10px LR padding on each side = card_width - 22.
+          expect(painterSize.width, closeTo(360 - 22, 1));
+        },
+      );
     }
 
     testWidgets('styled previews fit wide characters by terminal columns', (

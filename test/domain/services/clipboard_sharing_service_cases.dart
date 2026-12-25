@@ -147,14 +147,6 @@ void registerDomainServicesClipboardSharingServiceTests() {
         });
 
         group('decodePayload', () {
-          test('decodes valid base64', () {
-            final encoded = base64Encode(utf8.encode('Hello, World!'));
-            expect(
-              ClipboardSharingService.decodePayload(encoded),
-              'Hello, World!',
-            );
-          });
-
           test('decodes UTF-8 content', () {
             final encoded = base64Encode(utf8.encode('こんにちは'));
             expect(ClipboardSharingService.decodePayload(encoded), 'こんにちは');
@@ -180,11 +172,6 @@ void registerDomainServicesClipboardSharingServiceTests() {
         });
 
         group('encodePayload', () {
-          test('encodes text to base64', () {
-            final encoded = ClipboardSharingService.encodePayload('Hello');
-            expect(base64Decode(encoded), utf8.encode('Hello'));
-          });
-
           test('round-trips through decode', () {
             const original = 'ssh root@example.com';
             final encoded = ClipboardSharingService.encodePayload(original);
@@ -199,14 +186,6 @@ void registerDomainServicesClipboardSharingServiceTests() {
               'SGVsbG8=',
             );
             expect(response, '\x1b]52;c;SGVsbG8=\x07');
-          });
-
-          test('builds empty response', () {
-            final response = ClipboardSharingService.buildOsc52Response(
-              'c',
-              '',
-            );
-            expect(response, '\x1b]52;c;\x07');
           });
 
           test('uses the provided target', () {

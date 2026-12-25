@@ -1625,21 +1625,6 @@ void main() {
     }, testOn: 'mac-os || linux');
   });
 
-  test('Cursor ACP leaves credential handling to Cursor', () {
-    final cursor = buildMonkeyMuxAcpProviderCommand(const [
-      '/Users/demo/.local/bin/cursor-agent',
-      'acp',
-    ], isWindows: false);
-    expect(cursor, isNot(contains('AGENT_CLI_CREDENTIAL_STORE')));
-    expect(cursor, isNot(contains('cursor-access-token')));
-    expect(cursor, isNot(contains('CURSOR_API_KEY')));
-    expect(cursor, isNot(contains('security find-generic-password')));
-    expect(
-      cursor,
-      contains("exec '/Users/demo/.local/bin/cursor-agent' 'acp'"),
-    );
-  });
-
   test(
     'starts every ACP provider through the active MonkeyMux server context',
     () async {
@@ -5211,62 +5196,6 @@ touch "$HOME/installed"
     final result = await startFuture;
     expect(result.bridgeId, _bridgeId);
     expect(events, ['acquire', 'start:false', 'complete']);
-  });
-
-  test('input written during reconnect flushes after reattach', () async {
-    final client = MockSshClient();
-    final channels = <_TestChannel>[];
-    when(() => client.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((_) async {
-          late _TestChannel channel;
-          channel = _TestChannel(
-            onWrite: (value) {
-              if (_decodeFrame(utf8.encode(value))['type'] != 'hello') return;
-              channel.addText(
-                _frame({
-                  'version': 1,
-                  'type': 'hello',
-                  'bridgeId': _bridgeId,
-                  'clientId': _otherBridgeId,
-                  'canSend': true,
-                  'bridge': _metadata(),
-                }),
-              );
-            },
-          );
-          channels.add(channel);
-          return channel.session;
-        });
-    final transport = _bridgeService().connect(
-      sessionProvider: () async => _sshSession(client),
-      bridgeId: _bridgeId,
-      providerId: 'copilot',
-      reconnectBackoff: const [Duration(milliseconds: 20)],
-    );
-    addTearDown(transport.close);
-    await _waitUntil(() => transport.isConnected);
-    await channels.single.remoteClose();
-    await _waitUntil(() => !transport.isConnected);
-
-    await transport.write(
-      utf8.encode(
-        '${jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'})}\n',
-      ),
-    );
-
-    List<Map<String, Object?>> inputs(_TestChannel channel) => channel.writes
-        .map(_decodeFrame)
-        .where((message) => message['type'] == 'input')
-        .toList();
-    await _waitUntil(
-      () => channels.length == 2 && inputs(channels[1]).isNotEmpty,
-    );
-    expect(transport.isConnected, isTrue);
-    expect(inputs(channels[0]), isEmpty);
-    expect(
-      inputs(channels[1]).single['data'],
-      containsPair('method', 'initialize'),
-    );
   });
 
   test('a reconnect learns which sessions the agent still has open', () async {

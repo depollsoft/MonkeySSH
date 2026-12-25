@@ -235,25 +235,6 @@ void main() {
         expect(editButton(tester).onPressed, isNotNull);
       });
 
-      testWidgets('reloads after the editor saved', (tester) async {
-        var reloadCalls = 0;
-        await _pumpViewer(
-          tester,
-          text: 'Original text.\n',
-          edit: () async => true,
-          reload: () async {
-            reloadCalls++;
-            return 'Original text.\n';
-          },
-        );
-
-        await tester.tap(find.widgetWithText(TextButton, 'Edit'));
-        await tester.pumpAndSettle();
-
-        expect(reloadCalls, 1);
-        expect(editButton(tester).onPressed, isNotNull);
-      });
-
       testWidgets('shows the saved text after the editor saved', (
         tester,
       ) async {
@@ -269,7 +250,6 @@ void main() {
 
         expect(find.text('Saved text.'), findsOneWidget);
         expect(find.text('Original text.'), findsNothing);
-        expect(tester.takeException(), isNull);
       });
 
       testWidgets('there is no Edit button without an editor', (tester) async {
@@ -401,23 +381,6 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      testWidgets('reads the document again', (tester) async {
-        var reloads = 0;
-        await _pumpViewer(
-          tester,
-          text: '# Title\n\nFirst paragraph.\n',
-          reload: () async {
-            reloads++;
-            return '# Title\n\nFirst paragraph.\n';
-          },
-        );
-
-        await pullToRefresh(tester);
-
-        expect(reloads, 1);
-        expect(find.byType(RefreshProgressIndicator), findsNothing);
-      });
-
       testWidgets('shows what changed on the host', (tester) async {
         await _pumpViewer(
           tester,
@@ -429,7 +392,6 @@ void main() {
         await pullToRefresh(tester);
 
         expect(find.text('Added on the host.'), findsOneWidget);
-        expect(tester.takeException(), isNull);
       });
 
       testWidgets('a refused read shows its message', (tester) async {

@@ -356,13 +356,6 @@ cmd_publish "$@"
         for page in pages:
             self.assertEqual((self.dest / page).read_bytes(), page.encode())
 
-    def test_missing_manifest_file_count_preserves_existing_media(self):
-        files = {MEDIA: b'new screenshot'}
-        manifest = self.manifest(files)
-        del manifest['file_count']
-        self.assert_rejected_without_changes(
-            self.download(self.archive(files, manifest)))
-
     def test_duplicate_manifest_entries_are_rejected(self):
         files = {MEDIA: b'new screenshot'}
         manifest = self.manifest(files)

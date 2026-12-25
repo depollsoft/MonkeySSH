@@ -15,6 +15,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/services/acp_inline_transcript_store.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_inline_terminal_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
@@ -119,9 +120,14 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       // Uses login-shell-safe /bin/sh dispatcher so fish/tcsh never parse it.
       expect(cmd, contains('/bin/sh'));
       expect(cmd, contains('monkeyssh-inline-terminal'));
-      // Decoded payload contains profile sourcing, COLORTERM, cd, and command
-      // (either plain or octal-escaped via the decoder script).
-      expect(cmd, anyOf(contains('git status'), contains('printf')));
+      expect(
+        decodeMonkeyMuxLoginShellSafeCommand(cmd).join(' '),
+        allOf(
+          contains('export COLORTERM=truecolor; '),
+          contains(r'''cd -- "$HOME"'/my repo' || exit '''),
+          contains('\ngit status | head -n 5'),
+        ),
+      );
     });
 
     test(

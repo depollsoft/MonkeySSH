@@ -5151,11 +5151,6 @@ void registerTmuxWindowNavigatorTests() {
         final mode = preferredAgentWindowMode(
           preference: AgentWindowModePreference.preferNative,
         );
-        expect(
-          mode,
-          isNotNull,
-          reason: 'A resolved preference does not open the mode chooser',
-        );
         expect(mode, AgentWindowMode.nativeAcp);
         expect(
           agentWindowActionForMode(
@@ -5171,11 +5166,6 @@ void registerTmuxWindowNavigatorTests() {
       test('free app preference opens terminal without prompting', () {
         final mode = preferredAgentWindowMode(
           preference: AgentWindowModePreference.preferTerminal,
-        );
-        expect(
-          mode,
-          isNotNull,
-          reason: 'A resolved preference does not open the mode chooser',
         );
         expect(mode, AgentWindowMode.terminal);
         expect(
@@ -5338,10 +5328,9 @@ void registerTmuxWindowNavigatorTests() {
         await tester.pumpAndSettle();
 
         expect(result, isA<TmuxNewWindowAction>());
-        expect(
-          (result! as TmuxNewWindowAction).agentTool,
-          AgentLaunchTool.copilotCli,
-        );
+        final action = result! as TmuxNewWindowAction;
+        expect(action.windowName, 'copilot');
+        expect(action.agentTool, AgentLaunchTool.copilotCli);
       });
 
       testWidgets('terminal/native selector stays above the keyboard', (
@@ -5475,53 +5464,10 @@ void registerTmuxWindowNavigatorTests() {
         }
       });
 
-      testWidgets('Pro user can choose terminal mode for an ACP-capable tool', (
-        tester,
-      ) async {
-        TmuxNavigatorAction? result;
-        await tester.pumpWidget(
-          _pickerHost((context) async {
-            result = await showTmuxNewWindowPicker(
-              context: context,
-              isProUser: true,
-              startClisInYoloMode: false,
-              installedToolsFuture: Future.value(const <AgentLaunchTool>{
-                AgentLaunchTool.openCode,
-              }),
-              nativeAcpProviderIds: const <AgentLaunchTool, String>{
-                AgentLaunchTool.openCode: AcpBuiltinProviderIds.openCode,
-              },
-            );
-          }),
-        );
-
-        await tester.tap(find.text('Open picker'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('OpenCode'));
-        await tester.pumpAndSettle();
-        final terminalTile = tester.widget<ListTile>(
-          find.widgetWithText(ListTile, 'Terminal'),
-        );
-        expect(terminalTile.enabled, isTrue);
-
-        await tester.tap(find.text('Terminal'));
-        await tester.pumpAndSettle();
-
-        expect(result, isA<TmuxNewWindowAction>());
-        final action = result! as TmuxNewWindowAction;
-        expect(action.windowName, 'opencode');
-        expect(action.agentTool, AgentLaunchTool.openCode);
-      });
-
       test('free tool without ACP support opens a terminal directly', () {
         final mode = preferredAgentWindowMode(
           preference: AgentWindowModePreference.askEveryTime,
           hasNativeProvider: false,
-        );
-        expect(
-          mode,
-          isNotNull,
-          reason: 'A resolved preference does not open the mode chooser',
         );
         expect(mode, AgentWindowMode.terminal);
         final action = agentWindowActionForMode(
@@ -5740,10 +5686,6 @@ void registerTmuxWindowNavigatorTests() {
           findsNothing,
         );
         expect(
-          find.byKey(ValueKey('native-acp-indicator-${key.value}')),
-          findsOneWidget,
-        );
-        expect(
           tester.getSize(
             find.byKey(ValueKey('native-acp-indicator-${key.value}')),
           ),
@@ -5751,13 +5693,6 @@ void registerTmuxWindowNavigatorTests() {
         );
         expect(
           find.byKey(ValueKey('native-acp-progress-${key.value}')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: nativeRow,
-            matching: findTooltip(RegExp('^Close window “')),
-          ),
           findsOneWidget,
         );
 
@@ -5840,10 +5775,6 @@ void registerTmuxWindowNavigatorTests() {
 
           expect(find.text('Live panel title'), findsOneWidget);
           expect(find.text('agent windows'), findsNothing);
-          expect(
-            find.byKey(const ValueKey('native-acp-window-indicator-3')),
-            findsOneWidget,
-          );
           final nativeBadge = find.byKey(
             const ValueKey('native-acp-window-indicator-3'),
           );

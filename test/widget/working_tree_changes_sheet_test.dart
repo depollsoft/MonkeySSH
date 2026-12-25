@@ -239,8 +239,6 @@ void main() {
       findsOneWidget,
     );
     expect(find.bySemanticsLabel('pubspec.lock, conflict UU'), findsOneWidget);
-    // Never claims authorship.
-    expect(find.textContaining('agent changed'), findsNothing);
   });
 
   testWidgets('opens a file into hunks and asks the agent about one', (

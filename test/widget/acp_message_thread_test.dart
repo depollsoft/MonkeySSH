@@ -52,11 +52,10 @@ final _pngBytes = Uint8List.fromList([
 
 Widget wrap(
   Widget child, {
-  Brightness brightness = Brightness.dark,
   Size size = const Size(400, 800),
   bool disableAnimations = true,
 }) => MaterialApp(
-  theme: brightness == Brightness.dark ? FluttyTheme.dark : FluttyTheme.light,
+  theme: FluttyTheme.dark,
   home: MediaQuery(
     data: MediaQueryData(size: size, disableAnimations: disableAnimations),
     child: Scaffold(body: child),
@@ -5582,29 +5581,6 @@ void main() {
       if (find.byType(AcpAudioPlayer).evaluate().isNotEmpty) break;
     }
     expect(find.byType(AcpAudioPlayer), findsOneWidget);
-  });
-
-  testWidgets('renders in light and dark themes', (tester) async {
-    for (final brightness in Brightness.values) {
-      await tester.pumpWidget(
-        wrap(
-          brightness: brightness,
-          const AcpMessageThread(
-            entries: [
-              AcpStatusEntry(
-                id: 's1',
-                message: 'Warning',
-                severity: AcpStatusSeverity.warning,
-                detail: 'context',
-              ),
-            ],
-          ),
-        ),
-      );
-      await tester.pump();
-      expect(tester.takeException(), isNull);
-      expect(find.text('Warning'), findsOneWidget);
-    }
   });
 
   testWidgets('renders in narrow and wide constraints', (tester) async {

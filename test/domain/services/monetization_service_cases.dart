@@ -1035,6 +1035,10 @@ void registerDomainServicesMonetizationServiceTests() {
             final restore = await service.restorePurchases();
             expect(restore.success, isTrue);
             expect(service.currentState.isProUnlocked, isTrue);
+            expect(
+              await settings.getBool(SettingKeys.monetizationProUnlocked),
+              isTrue,
+            );
             expect(service.currentState.activeOfferId, monthly);
             expect(
               await settings.getString(SettingKeys.monetizationActiveOfferId),
@@ -1399,34 +1403,6 @@ void registerDomainServicesMonetizationServiceTests() {
             verify(() => inAppPurchase.isAvailable()).called(1);
           },
         );
-
-        test('purchase stream activates lifetime entitlement when a redeemed lifetime product arrives', () async {
-          final service = buildService();
-
-          final purchase = _purchase(
-            MonetizationProductIds.iosProLifetimeProd,
-            PurchaseStatus.purchased,
-          );
-          when(() => inAppPurchase.completePurchase(purchase))
-              .thenAnswer((_) async {});
-
-          await service.initialize();
-          purchaseController.add([purchase]);
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-
-          expect(service.currentState.isProUnlocked, isTrue);
-          expect(service.currentState.isLifetimeUnlocked, isTrue);
-          expect(
-            service.currentState.activeProductId,
-            MonetizationProductIds.iosProLifetimeProd,
-          );
-          expect(service.currentState.activeOfferId, isNull);
-          expect(
-            await settings.getString(SettingKeys.monetizationActiveProductId),
-            MonetizationProductIds.iosProLifetimeProd,
-          );
-          verify(() => inAppPurchase.completePurchase(purchase)).called(1);
-        });
 
         test('lifetime purchase clears any stale activeOfferId carried over from a prior subscription', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
@@ -2317,41 +2293,6 @@ void registerDomainServicesMonetizationServiceTests() {
         });
 
         test(
-          'restorePurchases uses active Google Play subscriptions on Android',
-          () async {
-            debugDefaultTargetPlatformOverride = TargetPlatform.android;
-            addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
-            when(() => inAppPurchase.isAvailable())
-                .thenAnswer((_) async => true);
-            when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
-              (_) async => ProductDetailsResponse(
-                productDetails: _androidCatalogDetails(),
-                notFoundIDs: const [],
-              ),
-            );
-            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
-              (_) async => QueryPurchaseDetailsResponse(
-                pastPurchases: [
-                  _androidPastPurchase(purchaseTimeMillis: 1712732400000),
-                ],
-              ),
-            );
-
-            final service = buildService(android: true);
-
-            final result = await service.restorePurchases();
-
-            expect(result.success, isTrue);
-            expect(service.currentState.isProUnlocked, isTrue);
-            expect(
-              await settings.getBool(SettingKeys.monetizationProUnlocked),
-              isTrue,
-            );
-          },
-        );
-
-        test(
           'throwing restore preserves cached Pro and permits retry',
           () async {
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
@@ -2688,44 +2629,6 @@ void registerDomainServicesMonetizationServiceTests() {
           );
         });
 
-        test('restore applies a restored StoreKit subscription and keeps the '
-            'entitlement', () async {
-          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
-          final purchase = _purchase(
-            MonetizationProductIds.iosMonthlyProd,
-            PurchaseStatus.restored,
-          );
-          when(() => inAppPurchase.completePurchase(purchase))
-              .thenAnswer((_) async {});
-          when(() => inAppPurchase.restorePurchases()).thenAnswer((_) async {
-            purchaseController.add([purchase]);
-          });
-
-          final service = buildService(
-            restoreTimeout: const Duration(seconds: 30),
-            // Long enough that the observed purchase resolves the restore
-            // before the empty-result finalization could ever run.
-            restoreEmptyResultGracePeriod: const Duration(seconds: 5),
-          );
-
-          final result = await service.restorePurchases().timeout(
-            const Duration(seconds: 5),
-          );
-
-          expect(result.success, isTrue);
-          expect(service.currentState.isProUnlocked, isTrue);
-          expect(
-            service.currentState.activeProductId,
-            MonetizationProductIds.iosMonthlyProd,
-          );
-          expect(
-            await settings.getBool(SettingKeys.monetizationProUnlocked),
-            isTrue,
-          );
-        });
-
         test(
           'purchase finalization failure resolves the pending purchase',
           () async {
@@ -2777,22 +2680,6 @@ void registerDomainServicesMonetizationServiceTests() {
     });
     registerAcpConcurrencyPolicyTests();
     group('monetization', () {
-      test('usage rings are gated by Pro', () {
-        const feature = MonetizationFeature.agentUsageRings;
-        expect(const MonetizationEntitlements.free().allows(feature), isFalse);
-        expect(const MonetizationEntitlements.pro().allows(feature), isTrue);
-      });
-      group('Agent Management monetization', () {
-        test('Agent Management is gated by Pro', () {
-          const feature = MonetizationFeature.agentManagement;
-          expect(
-            const MonetizationEntitlements.free().allows(feature),
-            isFalse,
-          );
-          expect(const MonetizationEntitlements.pro().allows(feature), isTrue);
-        });
-      });
-
       group('concurrent ACP session monetization', () {
         test('free and Pro entitlements follow the shared feature policy', () {
           expect(

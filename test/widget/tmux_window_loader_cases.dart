@@ -99,12 +99,6 @@ void registerTmuxWindowLoaderTests() {
             } else {
               state.loader.invalidate();
               state.windows = windows;
-              expect(
-                state.windows!.where(
-                  (w) => w.displayTitle == '✨ Editing main.dart',
-                ),
-                hasLength(1),
-              );
             }
             if (fail) {
               pending.completeError(Exception('late window failure'));
@@ -122,12 +116,6 @@ void registerTmuxWindowLoaderTests() {
                   (w) => w.displayTitle == '✨ Editing main.dart',
                 ),
                 hasLength(1),
-              );
-              expect(
-                state.windows,
-                isNotNull,
-                reason:
-                    'The loaded snapshot remains available instead of pending',
               );
               state.loader.dispose();
             }

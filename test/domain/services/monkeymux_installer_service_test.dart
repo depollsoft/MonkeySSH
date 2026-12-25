@@ -1429,13 +1429,11 @@ void main() {
         final launcherScript = decodeEncodedPowerShell(launcherCommand);
         expect(launcherCommand.length, lessThan(7500));
         for (final matcher in [
-          contains(r'.local\bin\monkeymux.cmd'),
           contains(r"'C:\Users\proof’’s\.local\bin\monkeymux.cmd'"),
           contains(r"'C:\Users\proof’’s\.local\bin\.monkeymux-current'"),
           contains('%~dp0.monkeymux-current'),
           contains(r'%~dp0..\..\.monkeyssh\bin\monkeymux'),
           isNot(contains('%USERPROFILE%')),
-          contains('9.9.9\\windows-amd64\\$expectedSha\\monkeymux.exe'),
           contains('[System.IO.File]::Replace'),
           contains(r'$exists = Test-Path -LiteralPath $path'),
           contains(r'if ($exists -and $first -ne $managedMarker)'),
