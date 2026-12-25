@@ -11,6 +11,8 @@ import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/presentation/screens/ssh_config_import_screen.dart';
 
+import '../helpers/unmount.dart';
+
 const _config = '''
 Include ~/.ssh/extra
 Host bastion
@@ -44,13 +46,6 @@ Widget _app(
     home: SshConfigImportScreen(initialText: text, maxBytes: maxBytes),
   ),
 );
-
-/// Unmounts the screen so drift can close its watched queries, whose close
-/// timer would otherwise outlive the test.
-Future<void> _unmount(WidgetTester tester) async {
-  await tester.pumpWidget(const SizedBox.shrink());
-  await tester.pump(Duration.zero);
-}
 
 void main() {
   late AppDatabase db;
@@ -104,7 +99,7 @@ void main() {
 
     // nouser is blocked until a username is given.
     expect(find.text('Import 2 Hosts'), findsOneWidget);
-    await _unmount(tester);
+    await unmount(tester);
   });
 
   testWidgets('imports the selection with its jump host and forwards', (
@@ -144,7 +139,7 @@ void main() {
       () => PortForwardRepository(db).getByHostId(app.id),
     ))!;
     expect(forwards.single.localPort, 8080);
-    await _unmount(tester);
+    await unmount(tester);
   });
 
   testWidgets('hosts already saved start unselected', (tester) async {
@@ -165,7 +160,7 @@ void main() {
     expect(find.text('Already saved as Bastion.'), findsOneWidget);
     // app is selected; bastion is not, but app still needs it.
     expect(find.text('Import 2 Hosts'), findsOneWidget);
-    await _unmount(tester);
+    await unmount(tester);
   });
 
   testWidgets('oversized pasted text is refused before parsing', (
@@ -183,7 +178,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('hosts ·'), findsNothing);
-    await _unmount(tester);
+    await unmount(tester);
   });
 
   testWidgets('an oversized clipboard never reaches the editor', (
@@ -215,7 +210,7 @@ void main() {
       find.byKey(const ValueKey('ssh-config-source')),
     );
     expect(field.controller!.text, isEmpty);
-    await _unmount(tester);
+    await unmount(tester);
   });
 
   testWidgets('an oversized edit in the field is refused, not truncated', (
@@ -239,7 +234,7 @@ void main() {
       find.byKey(const ValueKey('ssh-config-source')),
     );
     expect(field.controller!.text, isEmpty);
-    await _unmount(tester);
+    await unmount(tester);
   });
 
   testWidgets('system Back from the preview returns to the config text', (
@@ -283,7 +278,7 @@ void main() {
       find.byKey(const ValueKey('ssh-config-source')),
     );
     expect(field.controller!.text, _config);
-    await _unmount(tester);
+    await unmount(tester);
   });
 
   testWidgets('a host that matches a saved one once the username is typed '
@@ -326,7 +321,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Import 3 Hosts'), findsOneWidget);
-    await _unmount(tester);
+    await unmount(tester);
   });
 
   testWidgets('preview waits for text', (tester) async {
@@ -346,6 +341,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('No hosts to import'), findsOneWidget);
     expect(find.text('Select Hosts to Import'), findsOneWidget);
-    await _unmount(tester);
+    await unmount(tester);
   });
 }
