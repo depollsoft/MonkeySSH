@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dartssh2/dartssh2.dart' show SftpError;
 import 'package:file_picker/file_picker.dart';
@@ -2923,6 +2924,284 @@ void registerTerminalScreenSelectionTests() {
         // Backward probe read soft-wrapped rows 0..1.
         expect(backwardRange.signatureStartRow, 0);
         expect(backwardRange.signatureEndRow, 2);
+      });
+    });
+
+    group('lines wrapped over thousands of rows', () {
+      // One line of minified JSON that fills the scrollback.
+      const columns = 40;
+      const lineCount = 10000;
+      final json =
+          '{"name":"pkg","path":"lib/src/index.js","v":"1.2.3"},' * 8000;
+      String rowText(int row) =>
+          json.substring(row * columns, (row + 1) * columns);
+
+      for (final firstShown in [0, 5000, lineCount - 40]) {
+        test('reads only the rows around row $firstShown', () {
+          final lastShown = firstShown + 39;
+          final scan = resolveTerminalScanRange(
+            firstRow: firstShown,
+            lastRow: lastShown,
+            lineCount: lineCount,
+          );
+          final readRows = <int>{};
+          var wrapChecks = 0;
+          for (final row in [firstShown, firstShown + 20, lastShown]) {
+            final range = resolveTerminalPathSnapshotRowRange(
+              firstRow: scan.first,
+              lineCount: scan.last + 1,
+              row: row,
+              isWrappedAt: (i) {
+                wrapChecks++;
+                return i > 0;
+              },
+              lineTextAt: (i) {
+                readRows.add(i);
+                return rowText(i);
+              },
+            );
+            expect((range.startRow, range.endRow), (scan.first, scan.last));
+          }
+          expect(scan.first, lessThanOrEqualTo(max(0, firstShown - 128)));
+          expect(
+            scan.last,
+            greaterThanOrEqualTo(min(lineCount - 1, lastShown + 128)),
+          );
+          // 40 shown rows, 128 either side, and up to 64 for the step.
+          expect(readRows.length, lessThanOrEqualTo(40 + 2 * (128 + 64)));
+          expect(wrapChecks, lessThanOrEqualTo(3 * 2 * (40 + 2 * (128 + 64))));
+        });
+      }
+
+      test('keeps the rows to read while scrolling a little', () {
+        final ranges = {
+          for (var row = 5000; row < 5064; row++)
+            resolveTerminalScanRange(
+              firstRow: row,
+              lastRow: row + 39,
+              lineCount: lineCount,
+            ),
+        };
+        expect(ranges.length, lessThanOrEqualTo(3));
+      });
+
+      List<({String path, int start, int end})> detectInCut(
+        String text,
+        int start,
+        int end,
+      ) => [
+        for (final match in detectTerminalFilePathMatches(
+          normalizeTerminalFilePathDetectionText(text.substring(start, end)),
+          cutStart: start > 0,
+          cutEnd: end < text.length,
+        ))
+          (
+            path: match.path,
+            start: match.start + start,
+            end: match.end + start,
+          ),
+      ];
+
+      test('finds the same paths in a cut text, and never a part of one', () {
+        final random = Random(7);
+        final text = StringBuffer();
+        const separators = [' ', '"', "'", ' - ', ',', ': ', '":"', '=', ';'];
+        while (text.length < 12000) {
+          final names = [
+            for (var i = 0; i <= random.nextInt(5); i++)
+              'n${random.nextInt(9999)}',
+          ];
+          text
+            ..write(const ['', '/', './', '~/', 'C:/'][random.nextInt(5)])
+            ..write(names.join('/'))
+            ..write(random.nextBool() ? '.dart' : '')
+            ..write(separators[random.nextInt(separators.length)]);
+        }
+        final full = text.toString();
+        final all = detectInCut(full, 0, full.length);
+        expect(all.length, greaterThan(300));
+        for (var i = 0; i < 400; i++) {
+          final start = random.nextInt(full.length - 4000);
+          final end = start + 2500 + random.nextInt(1500);
+          final found = detectInCut(full, start, end);
+          expect(all.toSet().containsAll(found), isTrue, reason: '$start $end');
+          expect(
+            found,
+            containsAll(
+              all.where((m) => m.start > start + 1024 && m.end < end - 1024),
+            ),
+            reason: '$start $end',
+          );
+        }
+      });
+
+      test('keeps the paths of a long list without spaces or quotes', () {
+        final list = [for (var i = 1000; i < 2000; i++) 'lib/src/file_$i.dart']
+            .join(',');
+        const start = 7000;
+        const end = 14000;
+        final found = detectInCut(list, start, end);
+        final all = detectInCut(list, 0, list.length);
+        expect(found.length, greaterThan(200));
+        expect(all.toSet().containsAll(found), isTrue);
+        expect(
+          found,
+          containsAll(
+            all.where((m) => m.start > start + 1024 && m.end < end - 1024),
+          ),
+        );
+      });
+
+      test('finds no path that touches a cut', () {
+        const text = 'open /srv/app/config/main.yaml now';
+        final start = text.indexOf('config');
+        expect(detectInCut(text, start - 1, text.length), isEmpty);
+        expect(detectInCut(text, 0, start), isEmpty);
+        expect(detectInCut(text, 0, start + 9), isEmpty);
+        expect(
+          detectInCut(text, 2, text.length - 1).single.path,
+          '/srv/app/config/main.yaml',
+        );
+      });
+
+      test('finds the same paths in cut text with wide characters', () {
+        const names = ['日本語', '写真', 'über', '👩‍💻', '🎉', 'plain', 'e\u0301t'];
+        final random = Random(11);
+        final text = StringBuffer();
+        while (text.length < 9000) {
+          text
+            ..write(const ['/', '~/', './'][random.nextInt(3)])
+            ..write(
+              [
+                for (var i = 0; i <= random.nextInt(4); i++)
+                  names[random.nextInt(names.length)],
+              ].join('/'),
+            )
+            ..write(random.nextBool() ? '.dart ' : ' 🎉 ');
+        }
+        final full = text.toString();
+        final all = detectInCut(full, 0, full.length);
+        expect(all.length, greaterThan(200));
+        for (var i = 0; i < 100; i++) {
+          // Also between the two halves of an emoji.
+          final start = random.nextInt(4000);
+          final end = start + 3000 + random.nextInt(1500);
+          final found = detectInCut(full, start, end);
+          expect(all.toSet().containsAll(found), isTrue, reason: '$start $end');
+          expect(
+            found,
+            containsAll(
+              all.where((m) => m.start > start + 1024 && m.end < end - 1024),
+            ),
+            reason: '$start $end',
+          );
+        }
+      });
+
+      test('finds what trying a path at every character finds', () {
+        const wordStart = '(?<![A-Za-z0-9_.-])';
+        final pattern = terminalFilePathPattern.pattern;
+        expect(pattern, contains(wordStart));
+        final everywhere = RegExp(pattern.replaceAll(wordStart, ''));
+        List<(int, int, String)> find(RegExp pattern, String text) => [
+          for (final match in pattern.allMatches(text))
+            (match.start, match.end, match[0]!),
+        ];
+
+        const parts = [
+          ...['/', '/', '/', './', '../', '~', '~/', 'C:/', r'D:\', r'\\srv\'],
+          ...['lib', 'main.dart', '.git', 'my-file_2', 'v1.2', '..', 'a', '-'],
+          ...['0123456789abcdef', 'eyJhbGciOi.J9-x_y', 'https://', '@2x'],
+          ...['日本語', '🎉', 'é', ':12:5', '(3,4)', '[id]', 'My Files'],
+          ...[
+            ' ',
+            ' ',
+            '"',
+            "'",
+            ',',
+            ':',
+            ';',
+            r'$',
+            '&',
+            '<',
+            '>',
+            '=',
+            '\n',
+          ],
+        ];
+        final random = Random(13);
+        var found = 0;
+        for (var i = 0; i < 20000; i++) {
+          final text = [
+            for (var j = 0; j <= random.nextInt(12); j++)
+              parts[random.nextInt(parts.length)],
+          ].join();
+          // Also from within a word, or between the halves of an emoji.
+          final cut = text.substring(random.nextInt(text.length));
+          final matches = find(terminalFilePathPattern, cut);
+          expect(matches, find(everywhere, cut), reason: cut);
+          found += matches.length;
+        }
+        expect(found, greaterThan(5000));
+      });
+
+      test('reads a long word without a slash once', () {
+        // Trying each character of the word as the start of a path takes many
+        // seconds and then finds nothing at all.
+        final word = 'deadbeef' * 32 * 1024;
+        final matches = detectTerminalFilePathMatches(
+          normalizeTerminalFilePathDetectionText('$word lib/main.dart'),
+        );
+        expect(matches.single.path, 'lib/main.dart');
+      });
+
+      test('finds no link that touches a cut', () {
+        const url =
+            'https://id.example.com/login?next=https://app.example.com/';
+        const text = 'open $url now';
+        final nested = text.indexOf('https://app');
+        String? linkAt(int offset, int start, int end) =>
+            resolveTerminalLinkAtTextOffset(
+              detectTerminalLinkMatches(
+                text.substring(start, end),
+                cutStart: start > 0,
+                cutEnd: end < text.length,
+              ),
+              offset - start,
+            )?.uri.toString();
+
+        expect(linkAt(nested + 5, 0, text.length), url);
+        expect(linkAt(nested + 5, 2, text.length - 1), url);
+        // The rest of the link alone reads as another complete one.
+        expect(linkAt(nested + 5, nested, text.length), isNull);
+        expect(linkAt(nested + 5, nested - 4, text.length), isNull);
+        expect(linkAt(nested - 2, 0, nested), isNull);
+      });
+    });
+
+    group('TerminalScanCache', () {
+      test('drops the oldest entries over its count or size', () {
+        final cache = TerminalScanCache<String, int>(maxEntries: 3, maxSize: 10)
+          ..add('a', 1, size: 2)
+          ..add('b', 2, size: 2)
+          ..add('c', 3, size: 2)
+          ..add('d', 4, size: 2);
+        expect([cache['a'], cache['b'], cache['d']], [null, 2, 4]);
+        expect((cache.length, cache.totalSize), (3, 6));
+
+        cache.add('e', 5, size: 7);
+        expect([cache['c'], cache['d'], cache['e']], [null, 4, 5]);
+        expect((cache.length, cache.totalSize), (2, 9));
+
+        // The newest entry stays even when it is over the limit alone.
+        cache.add('f', 6, size: 50);
+        expect((cache.length, cache.totalSize, cache['f']), (1, 50, 6));
+
+        cache.add('f', 7, size: 1);
+        expect((cache.length, cache.totalSize, cache['f']), (1, 1, 7));
+
+        cache.clear();
+        expect((cache.length, cache.totalSize, cache['f']), (0, 0, null));
       });
     });
 

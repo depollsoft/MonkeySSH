@@ -61,6 +61,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
             shownRows: _terminalViewKey.currentState?.renderTerminal.shownRows,
           )
         : <CellOffset>[offset];
+    // Nearby cells mostly share one text, so look for its links once.
+    String? searchedText;
+    TerminalLinkMatches? linkMatches;
     for (final candidateOffset in candidateOffsets) {
       final trackedHyperlink = _terminalHyperlinkTracker?.resolveLinkAt(
         candidateOffset,
@@ -79,7 +82,10 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       // Use the cross-rendered-line snapshot (the same one that reconstructs
       // wrapped file paths) so a URL split across a program's bordered TUI
       // lines is rejoined before detection.
-      final linkSnapshot = _buildTerminalPathTapSnapshot(row);
+      final linkSnapshot = _buildTerminalPathTapSnapshot(
+        row,
+        margin: resolveTerminalLineScanRows(_terminal.buffer.viewWidth),
+      );
       if (linkSnapshot == null) {
         continue;
       }
@@ -94,8 +100,16 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       }
       final textOffset =
           linkSnapshot.rowStarts[rowIndex] + rowColumnOffsets[column];
-      final detectedLink = detectTerminalLinkAtTextOffset(
-        linkSnapshot.text,
+      if (linkMatches == null || !identical(searchedText, linkSnapshot.text)) {
+        searchedText = linkSnapshot.text;
+        linkMatches = detectTerminalLinkMatches(
+          linkSnapshot.text,
+          cutStart: linkSnapshot.cutStart,
+          cutEnd: linkSnapshot.cutEnd,
+        );
+      }
+      final detectedLink = resolveTerminalLinkAtTextOffset(
+        linkMatches,
         textOffset,
       );
       if (detectedLink != null) {
@@ -223,8 +237,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return null;
   }
 
-  static const _maxTerminalPathCacheEntries = 256;
-
   int _terminalPathSnapshotRowSignature(
     Buffer buffer,
     int signatureStartRow,
@@ -250,18 +262,35 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return hash;
   }
 
-  _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(int row) {
+  /// Reads the text that a path or link in [row] can span.
+  ///
+  /// A soft-wrapped line can be as long as the scrollback, so this reads at
+  /// most [margin] rows and a few more either side of the shown ones. Every
+  /// shown row gets the same range, so they agree on what is in the line.
+  _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(
+    int row, {
+    int margin = maxTerminalPathContinuationLines,
+  }) {
     final buffer = _terminal.buffer;
     if (row < 0 || row >= buffer.height) {
       return null;
     }
 
+    final shownRows = _terminalViewKey.currentState?.renderTerminal.shownRows;
+    final scan = resolveTerminalScanRange(
+      firstRow: min(row, shownRows?.first ?? row),
+      lastRow: max(row, shownRows?.last ?? row),
+      lineCount: buffer.height,
+      margin: margin,
+    );
+
     // Locate the canonical start of the wrapped-line group so that all rows
     // in the group share the same cache key.
-    var cacheKey = row;
-    while (cacheKey > 0 && buffer.lines[cacheKey].isWrapped) {
-      cacheKey--;
+    var groupStart = row;
+    while (groupStart > scan.first && buffer.lines[groupStart].isWrapped) {
+      groupStart--;
     }
+    final cacheKey = (groupStart, scan.first, scan.last);
 
     // Local resizes reflow the buffer without notifying content listeners.
     // Include geometry so hit tests cannot reuse offsets from the old grid.
@@ -301,7 +330,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     String lineTextAt(int lineIndex) => lineSnapshotAt(lineIndex).text;
 
     final rowRange = resolveTerminalPathSnapshotRowRange(
-      lineCount: buffer.height,
+      firstRow: scan.first,
+      lineCount: scan.last + 1,
       row: row,
       isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
       lineTextAt: lineTextAt,
@@ -329,11 +359,10 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       startRow: startRow,
       rowStarts: rowStarts,
       columnOffsets: columnOffsets,
+      cutStart: startRow == scan.first && startRow > 0,
+      cutEnd: endRow == scan.last && endRow + 1 < buffer.height,
     );
-    if (_terminalPathSnapshotCache.length >= _maxTerminalPathCacheEntries) {
-      _terminalPathSnapshotCache.remove(_terminalPathSnapshotCache.keys.first);
-    }
-    _terminalPathSnapshotCache[cacheKey] = (
+    _terminalPathSnapshotCache.add(cacheKey, (
       startRow: startRow,
       endRow: endRow,
       signatureStartRow: signatureStartRow,
@@ -346,7 +375,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         endRow,
       ),
       snapshot: snapshot,
-    );
+    ), size: columnOffsets.length * buffer.viewWidth);
     return snapshot;
   }
 
@@ -1002,19 +1031,29 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   _TerminalPathSnapshotAnalysis _analyzeTerminalPathSnapshot(
     _TerminalPathTapSnapshot pathSnapshot,
   ) {
-    final cached = _terminalPathAnalysisCache[pathSnapshot.text];
+    final cacheKey = (
+      pathSnapshot.text,
+      pathSnapshot.cutStart,
+      pathSnapshot.cutEnd,
+    );
+    final cached = _terminalPathAnalysisCache[cacheKey];
     if (cached != null) return cached;
     final normalizedSnapshot = normalizeTerminalFilePathDetectionText(
       pathSnapshot.text,
     );
     final analysis = (
-      detectedPaths: detectTerminalFilePathMatches(normalizedSnapshot),
+      detectedPaths: detectTerminalFilePathMatches(
+        normalizedSnapshot,
+        cutStart: pathSnapshot.cutStart,
+        cutEnd: pathSnapshot.cutEnd,
+      ),
       normalizedSnapshot: normalizedSnapshot,
     );
-    if (_terminalPathAnalysisCache.length >= _maxTerminalPathCacheEntries) {
-      _terminalPathAnalysisCache.remove(_terminalPathAnalysisCache.keys.first);
-    }
-    _terminalPathAnalysisCache[pathSnapshot.text] = analysis;
+    _terminalPathAnalysisCache.add(
+      cacheKey,
+      analysis,
+      size: pathSnapshot.text.length,
+    );
     return analysis;
   }
 
@@ -1124,13 +1163,30 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       return null;
     }
 
+    // The prompt can follow output that did not end its line, and that line
+    // can fill the scrollback. Read only the end of one that long, from a row
+    // that stays the same while the cursor moves: completions recognize the
+    // prompt by the text before the typed command.
+    final maxRows = resolveTerminalLineScanRows(buffer.viewWidth);
     var startRow = row;
     while (startRow > 0 && buffer.lines[startRow].isWrapped) {
+      final distance = row - startRow;
+      if (distance >= maxRows ~/ 2 &&
+          identical(buffer.lines[startRow], _terminalCommandCutLine)) {
+        break;
+      }
+      if (distance >= maxRows * 2) {
+        startRow = row - maxRows;
+        _terminalCommandCutLine = buffer.lines[startRow];
+        break;
+      }
       startRow--;
     }
 
     var endRow = row;
-    while (endRow + 1 < buffer.height && buffer.lines[endRow + 1].isWrapped) {
+    while (endRow + 1 < buffer.height &&
+        endRow - row < maxRows &&
+        buffer.lines[endRow + 1].isWrapped) {
       endRow++;
     }
 

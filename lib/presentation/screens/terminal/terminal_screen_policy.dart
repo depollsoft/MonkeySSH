@@ -1658,12 +1658,18 @@ final _terminalLinkPattern = RegExp(
   caseSensitive: false,
 );
 
-final _terminalFilePathPattern = RegExp(
-  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?|/(?:[^\s<>"'$#&|;]+)|\.\.?/(?:[^\s<>"'$#&|;]+)|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)''',
+/// Matches what may be a file path.
+///
+/// A relative path is only tried at the start of a word. Trying it at every
+/// character finds nothing more, since the rest of a word fails where the word
+/// does, but takes quadratic time in a long word such as a hex dump or a token.
+@visibleForTesting
+final terminalFilePathPattern = RegExp(
+  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?|/(?:[^\s<>"'$#&|;]+)|\.\.?/(?:[^\s<>"'$#&|;]+)|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)''',
 );
 
 final _terminalFilePathLineSuffixPattern = RegExp(
-  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?/?|/(?:[^\s<>"'$#&|;]+)?|\.\.?/(?:[^\s<>"'$#&|;]+)?|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?)$''',
+  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?/?|/(?:[^\s<>"'$#&|;]+)?|\.\.?/(?:[^\s<>"'$#&|;]+)?|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?)$''',
 );
 
 // A wrapped `L360:430` range only follows an extension (`main.dartL360:430`);
@@ -2444,7 +2450,7 @@ bool _startsFreshTerminalFilePathLine(String text) =>
     text.startsWith('../');
 
 String? _leadingTerminalFilePathCandidate(String text) {
-  final match = _terminalFilePathPattern.matchAsPrefix(text);
+  final match = terminalFilePathPattern.matchAsPrefix(text);
   if (match == null) {
     return null;
   }
@@ -2600,7 +2606,7 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
             (previousIsBareOrSingleSegmentRootSlash &&
                 !previousHasWordContext)) &&
         trimmedNextText.startsWith('/')) {
-      final nextTokenMatch = _terminalFilePathPattern.matchAsPrefix(
+      final nextTokenMatch = terminalFilePathPattern.matchAsPrefix(
         trimmedNextText,
       );
       if (nextTokenMatch != null) {
@@ -2658,7 +2664,39 @@ bool isTerminalPathContinuationAcrossLines({
 /// wrapped-URL continuation group. Applied symmetrically backward and forward
 /// so every row in an anchored group resolves the exact same row range with
 /// bounded work.
-const _maxTerminalPathContinuationLines = 128;
+const maxTerminalPathContinuationLines = 128;
+
+/// How much of a soft-wrapped line is read around a tapped link, or around the
+/// cursor for the command typed there.
+///
+/// Such a line can fill the whole scrollback, for example minified JSON. This
+/// is several times the longest input line a terminal driver accepts (4,096)
+/// and longer than the links that programs print.
+const _maxTerminalLineScanCharacters = 16 * 1024;
+
+/// Rows of [viewWidth] columns that hold [_maxTerminalLineScanCharacters].
+int resolveTerminalLineScanRows(int viewWidth) => max(
+  maxTerminalPathContinuationLines,
+  (_maxTerminalLineScanCharacters / viewWidth).ceil(),
+);
+
+/// Resolves which rows to read for the paths or links between [firstRow] and
+/// [lastRow]: those rows and at least [margin] more on either side.
+///
+/// The range moves in steps, so scrolling by a few rows finds what an earlier
+/// call read still cached.
+({int first, int last}) resolveTerminalScanRange({
+  required int firstRow,
+  required int lastRow,
+  required int lineCount,
+  int margin = maxTerminalPathContinuationLines,
+}) {
+  const step = 64;
+  return (
+    first: max(0, firstRow - margin) ~/ step * step,
+    last: min(lineCount, ((lastRow + margin) ~/ step + 1) * step) - 1,
+  );
+}
 
 String _joinTerminalPathContinuationLines(String previous, String next) =>
     '${_trimTerminalPathContinuationSuffix(previous)}'
@@ -2703,12 +2741,16 @@ bool _isSingleTokenTerminalContinuationFragment(String lineText) {
 /// Resolves the contiguous row range of the wrapped file-path or URL group
 /// containing [row], preserving accumulated logical-line context across
 /// multi-row hard wraps.
+///
+/// Only rows from [firstRow] up to [lineCount] are read. A group that reaches
+/// either limit may go on past it.
 ({int startRow, int endRow, int signatureStartRow, int signatureEndRow})
 resolveTerminalPathSnapshotRowRange({
   required int lineCount,
   required int row,
   required bool Function(int lineIndex) isWrappedAt,
   required String Function(int lineIndex) lineTextAt,
+  int firstRow = 0,
 }) {
   var signatureStartRow = row;
   var signatureEndRow = row;
@@ -2725,7 +2767,7 @@ resolveTerminalPathSnapshotRowRange({
   ({int start, int end, String text}) softLineAt(int lineIndex) {
     var start = lineIndex;
     recordInspectedRow(start);
-    while (start > 0 && isWrappedAt(start)) {
+    while (start > firstRow && isWrappedAt(start)) {
       start--;
       recordInspectedRow(start);
     }
@@ -2757,7 +2799,7 @@ resolveTerminalPathSnapshotRowRange({
   final backwardLines = <({int start, int end, String text})>[currentLine];
 
   bool extendBackwardTo(int maxLines) {
-    while (backwardLines.last.start > 0) {
+    while (backwardLines.last.start > firstRow) {
       final cursor = backwardLines.last;
       if (!_canBeTerminalPathContinuationNextLine(cursor.text)) {
         return false;
@@ -2781,7 +2823,7 @@ resolveTerminalPathSnapshotRowRange({
     return false;
   }
 
-  final hitBackwardCap = extendBackwardTo(_maxTerminalPathContinuationLines);
+  final hitBackwardCap = extendBackwardTo(maxTerminalPathContinuationLines);
 
   var window = backwardLines.reversed.toList(growable: false);
   var (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
@@ -2795,15 +2837,14 @@ resolveTerminalPathSnapshotRowRange({
     // the chain. Extend backward to cover that anchor and re-evaluate so rows
     // past the original anchor's cap stay standalone instead of splitting off
     // an unanchored suffix.
-    final extraLinesNeeded =
-        _maxTerminalPathContinuationLines - groupStartIndex;
+    final extraLinesNeeded = maxTerminalPathContinuationLines - groupStartIndex;
     extendBackwardTo(backwardLines.length + extraLinesNeeded);
     if (backwardLines.length > window.length) {
       window = backwardLines.reversed.toList(growable: false);
       (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
         window,
       );
-      if (window.length - groupStartIndex > _maxTerminalPathContinuationLines) {
+      if (window.length - groupStartIndex > maxTerminalPathContinuationLines) {
         return (
           startRow: currentLine.start,
           endRow: currentLine.end,
@@ -2818,7 +2859,7 @@ resolveTerminalPathSnapshotRowRange({
 
   var groupLineCount = window.length - groupStartIndex;
   var endRow = currentLine.end;
-  while (groupLineCount < _maxTerminalPathContinuationLines &&
+  while (groupLineCount < maxTerminalPathContinuationLines &&
       endRow + 1 < lineCount) {
     final nextLine = softLineAt(endRow + 1);
     if (!isTerminalPathContinuationAcrossLines(
@@ -2841,6 +2882,50 @@ resolveTerminalPathSnapshotRowRange({
     signatureStartRow: signatureStartRow,
     signatureEndRow: signatureEndRow,
   );
+}
+
+/// A first-in, first-out cache bounded by its number of entries and by the
+/// total size of what they hold.
+class TerminalScanCache<K, V> {
+  /// Creates a cache of at most [maxEntries] entries and [maxSize] in total.
+  TerminalScanCache({required this.maxEntries, required this.maxSize});
+
+  /// The most entries kept.
+  final int maxEntries;
+
+  /// The largest total size kept, except that the newest entry always stays.
+  final int maxSize;
+
+  final _entries = <K, ({V value, int size})>{};
+  var _totalSize = 0;
+
+  /// How many entries are kept.
+  int get length => _entries.length;
+
+  /// The size of all entries kept.
+  int get totalSize => _totalSize;
+
+  /// The value kept for [key].
+  V? operator [](K key) => _entries[key]?.value;
+
+  /// Keeps [value], dropping the oldest entries that no longer fit.
+  void add(K key, V value, {required int size}) {
+    _remove(key);
+    while (_entries.isNotEmpty &&
+        (_entries.length >= maxEntries || _totalSize + size > maxSize)) {
+      _remove(_entries.keys.first);
+    }
+    _entries[key] = (value: value, size: size);
+    _totalSize += size;
+  }
+
+  void _remove(K key) => _totalSize -= _entries.remove(key)?.size ?? 0;
+
+  /// Drops every entry.
+  void clear() {
+    _entries.clear();
+    _totalSize = 0;
+  }
 }
 
 /// Whether a terminal buffer row may contain path-like content.
@@ -3025,15 +3110,66 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
   );
 }
 
-/// Detects path candidates with their original terminal-text ranges.
-List<TerminalPathMatch> detectTerminalFilePathMatches(
-  NormalizedTerminalPathSnapshot normalizedText,
-) {
-  final detectedPaths = <TerminalPathMatch>[];
+/// The longest path that macOS opens, and far longer than those people use, so
+/// one that is further than this from a cut does not touch it.
+const _maxTerminalFilePathLength = 1024;
 
-  for (final match in _terminalFilePathPattern.allMatches(
+/// Resolves which part of [text] holds only complete paths and links, when a
+/// longer text was cut at its start or its end.
+///
+/// What touches a cut may be the rest or the beginning of something longer,
+/// and opening that would open something else. Paths and links both end at a
+/// space, quote or angle bracket. [maxLength] limits how far from the cut a
+/// text without those is given up.
+({int start, int end}) _resolveCompleteTerminalTextRange(
+  String text, {
+  required bool cutStart,
+  required bool cutEnd,
+  int? maxLength,
+}) {
+  bool isSeparator(int offset) => switch (text.codeUnitAt(offset)) {
+    0x20 || 0x09 || 0x0A || 0x0D || 0x22 || 0x27 || 0x3C || 0x3E => true,
+    _ => false,
+  };
+
+  final length = text.length;
+  final limit = min(length, maxLength ?? length);
+  var start = 0;
+  if (cutStart) {
+    while (start < limit && !isSeparator(start)) {
+      start++;
+    }
+  }
+  var end = length;
+  if (cutEnd) {
+    while (length - end < limit && !isSeparator(end - 1)) {
+      end--;
+    }
+  }
+  return (start: start, end: end);
+}
+
+/// Detects path candidates with their original terminal-text ranges.
+///
+/// [cutStart] and [cutEnd] say that the text goes on before or after what was
+/// read; paths that may go on with it are left out.
+List<TerminalPathMatch> detectTerminalFilePathMatches(
+  NormalizedTerminalPathSnapshot normalizedText, {
+  bool cutStart = false,
+  bool cutEnd = false,
+}) {
+  final detectedPaths = <TerminalPathMatch>[];
+  final complete = _resolveCompleteTerminalTextRange(
     normalizedText.text,
-  )) {
+    cutStart: cutStart,
+    cutEnd: cutEnd,
+    maxLength: _maxTerminalFilePathLength,
+  );
+
+  for (final match in terminalFilePathPattern.allMatches(normalizedText.text)) {
+    if (match.start < complete.start || match.end > complete.end) {
+      continue;
+    }
     final previousCharacter = match.start == 0
         ? null
         : normalizedText.text.substring(match.start - 1, match.start);
@@ -3197,26 +3333,68 @@ bool _looksLikeTerminalLinkContinuationAcrossRenderedLines({
   return _isTerminalFilePathBodyCharacter(trimmedNext[0]);
 }
 
+/// The links in a terminal text, and the offsets to look one up by.
+typedef TerminalLinkMatches = ({
+  List<({Uri uri, int start, int end, int normalizedStart, int normalizedEnd})>
+  links,
+  List<int> originalToNormalizedOffsets,
+});
+
 /// Resolves a tappable terminal link at the given text offset, if present.
+({Uri uri, int start, int end})? detectTerminalLinkAtTextOffset(
+  String text,
+  int offset,
+) => resolveTerminalLinkAtTextOffset(detectTerminalLinkMatches(text), offset);
+
+/// Resolves the one of [matches] at [offset] in the text they were found in.
+({Uri uri, int start, int end})? resolveTerminalLinkAtTextOffset(
+  TerminalLinkMatches matches,
+  int offset,
+) {
+  final offsets = matches.originalToNormalizedOffsets;
+  final normalizedOffset = offsets[offset.clamp(0, offsets.length - 1)];
+  for (final link in matches.links) {
+    if (normalizedOffset >= link.normalizedStart &&
+        normalizedOffset < link.normalizedEnd) {
+      return (uri: link.uri, start: link.start, end: link.end);
+    }
+  }
+  return null;
+}
+
+/// Detects the tappable links in [text].
 ///
 /// The text is first normalized so a URL split across rendered lines (e.g. a
 /// long URL wrapped inside a program's bordered TUI, with gutter/scrollbar
 /// decoration between fragments) is rejoined before matching — mirroring the
 /// cross-line reconstruction used for file paths.
-({Uri uri, int start, int end})? detectTerminalLinkAtTextOffset(
-  String text,
-  int offset,
-) {
+///
+/// [cutStart] and [cutEnd] say that the text goes on before or after what was
+/// read; links that may go on with it are left out.
+TerminalLinkMatches detectTerminalLinkMatches(
+  String text, {
+  bool cutStart = false,
+  bool cutEnd = false,
+}) {
   final normalized = normalizeTerminalFilePathDetectionText(
     text,
     continuationPredicate:
         _looksLikeTerminalLinkContinuationAcrossRenderedLines,
   );
-  final clampedOffset = offset.clamp(0, text.length);
-  final normalizedOffset =
-      normalized.originalToNormalizedOffsets[clampedOffset];
+  final complete = _resolveCompleteTerminalTextRange(
+    normalized.text,
+    cutStart: cutStart,
+    cutEnd: cutEnd,
+  );
+  final links =
+      <
+        ({Uri uri, int start, int end, int normalizedStart, int normalizedEnd})
+      >[];
 
   for (final match in _terminalLinkPattern.allMatches(normalized.text)) {
+    if (match.start < complete.start || match.end > complete.end) {
+      continue;
+    }
     final candidate = trimTerminalLinkCandidate(match.group(0)!);
     if (candidate.isEmpty) {
       continue;
@@ -3229,16 +3407,19 @@ bool _looksLikeTerminalLinkContinuationAcrossRenderedLines({
     }
 
     final normalizedEnd = match.start + candidate.length;
-    if (normalizedOffset >= match.start && normalizedOffset < normalizedEnd) {
-      return (
-        uri: uri,
-        start: normalized.normalizedToOriginalStarts[match.start],
-        end: normalized.normalizedToOriginalEnds[normalizedEnd - 1],
-      );
-    }
+    links.add((
+      uri: uri,
+      start: normalized.normalizedToOriginalStarts[match.start],
+      end: normalized.normalizedToOriginalEnds[normalizedEnd - 1],
+      normalizedStart: match.start,
+      normalizedEnd: normalizedEnd,
+    ));
   }
 
-  return null;
+  return (
+    links: links,
+    originalToNormalizedOffsets: normalized.originalToNormalizedOffsets,
+  );
 }
 
 /// Whether a parsed terminal URI is safe to open externally.

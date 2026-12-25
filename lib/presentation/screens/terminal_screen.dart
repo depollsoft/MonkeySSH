@@ -488,6 +488,8 @@ typedef _TerminalPathTapSnapshot = ({
   int startRow,
   List<int> rowStarts,
   List<List<int>> columnOffsets,
+  bool cutStart,
+  bool cutEnd,
 });
 typedef _TerminalPathSnapshotAnalysis = ({
   List<TerminalPathMatch> detectedPaths,
@@ -1273,10 +1275,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   int _lastObservedTerminalBufferRevision = -1;
   int _terminalUserInputGeneration = 0;
 
+  static const _maxTerminalPathCacheEntries = 256;
+
+  /// Characters that each path cache may cover. The analysis of one takes
+  /// about 35 bytes, and output that streams into a long line adds a new
+  /// version of its whole text several times a second.
+  static const _maxTerminalPathCacheCharacters = 256 * 1024;
+
   /// Cache of [_TerminalPathTapSnapshot] objects keyed by the canonical start
-  /// row of each wrapped-line group and validated against per-row revisions.
-  final Map<
-    int,
+  /// row of each wrapped-line group and the rows read around it, and validated
+  /// against per-row revisions.
+  final TerminalScanCache<
+    (int, int, int),
     ({
       int startRow,
       int endRow,
@@ -1286,15 +1296,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _TerminalPathTapSnapshot? snapshot,
     })
   >
-  _terminalPathSnapshotCache = {};
+  _terminalPathSnapshotCache = TerminalScanCache(
+    maxEntries: _maxTerminalPathCacheEntries,
+    maxSize: _maxTerminalPathCacheCharacters,
+  );
 
   (Buffer, int, int, int)? _terminalPathSnapshotCacheGeometry;
 
-  /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text. The
-  /// regex-heavy analysis is deterministic on the snapshot text, so it can be
-  /// shared across rows and across updates that touch other rows.
-  final Map<String, _TerminalPathSnapshotAnalysis> _terminalPathAnalysisCache =
-      {};
+  /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text and
+  /// whether it was cut at its start and end. The regex-heavy analysis is
+  /// deterministic on those, so it can be shared across rows and across
+  /// updates that touch other rows.
+  final TerminalScanCache<(String, bool, bool), _TerminalPathSnapshotAnalysis>
+  _terminalPathAnalysisCache = TerminalScanCache(
+    maxEntries: _maxTerminalPathCacheEntries,
+    maxSize: _maxTerminalPathCacheCharacters,
+  );
+
+  /// The row that the text before the cursor was last read from, when its
+  /// line was too long to read from the start.
+  BufferLine? _terminalCommandCutLine;
 
   late final ProviderSubscription<bool> _sharedClipboardSubscription;
   late final ProviderSubscription<bool> _sharedClipboardLocalReadSubscription;
