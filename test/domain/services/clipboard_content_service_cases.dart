@@ -43,11 +43,11 @@ void registerClipboardContentServiceTests() {
         },
       );
 
-      test('readContentUri throws when response is not a map', () async {
+      Future<void> expectRejected(Object reply) async {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(clipboardChannel, (call) async {
               if (call.method == 'readContentUri') {
-                return 'unexpected-string';
+                return reply;
               }
               return null;
             });
@@ -63,31 +63,16 @@ void registerClipboardContentServiceTests() {
             ),
           ),
         );
-      });
+      }
+
+      test(
+        'readContentUri throws when response is not a map',
+        () => expectRejected('unexpected-string'),
+      );
 
       test(
         'readContentUri throws when response map is missing fields',
-        () async {
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              .setMockMethodCallHandler(clipboardChannel, (call) async {
-                if (call.method == 'readContentUri') {
-                  return <Object?, Object?>{'name': 'file.txt'};
-                }
-                return null;
-              });
-
-          const service = ClipboardContentService();
-          await expectLater(
-            service.readContentUri('content://com.example/file.txt'),
-            throwsA(
-              isA<PlatformException>().having(
-                (e) => e.code,
-                'code',
-                'invalid_clipboard_content',
-              ),
-            ),
-          );
-        },
+        () => expectRejected(<Object?, Object?>{'name': 'file.txt'}),
       );
     });
   });

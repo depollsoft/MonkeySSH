@@ -7,6 +7,19 @@ import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
 import '../../helpers/host_script_shell.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/test_directory.dart';
+
+List<AgentRuntimeDefinition> _alphaAndBeta({String executableSuffix = ''}) => [
+  for (final name in ['alpha', 'beta'])
+    AgentRuntimeDefinition(
+      id: 'cli:$name',
+      label: name,
+      kind: AgentRuntimeKind.cli,
+      executableNames: ['$name$executableSuffix'],
+      registry: AgentPackageRegistry.npm,
+      packageName: name,
+    ),
+];
 
 void main() {
   final ps = Platform.isWindows
@@ -16,8 +29,7 @@ void main() {
     test(
       'Windows ${metadata ? 'metadata' : 'versions'} run concurrently and retain separate records',
       () async {
-        final root = await Directory.systemTemp.createTemp('parallel-probes-');
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('parallel-probes-');
         if (!Platform.isWindows) {
           await Link('${root.path}/powershell.exe').create(ps!);
         }
@@ -40,17 +52,7 @@ while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter 
         await File('${root.path}/npm.ps1').writeAsString(
           "if (\$args[0] -eq 'view') { & ${powerShellSingleQuote(gate.path)} \$args[1]; exit \$LASTEXITCODE }; exit 0;",
         );
-        final definitions = [
-          for (final name in ['alpha', 'beta'])
-            AgentRuntimeDefinition(
-              id: 'cli:$name',
-              label: name,
-              kind: AgentRuntimeKind.cli,
-              executableNames: ['$name.ps1'],
-              registry: AgentPackageRegistry.npm,
-              packageName: name,
-            ),
-        ];
+        final definitions = _alphaAndBeta(executableSuffix: '.ps1');
         final command = metadata
             ? buildAgentMetadataProbeCommand(definitions, windows: true)
             : buildAgentBatchProbeCommand(definitions, windows: true);
@@ -108,8 +110,7 @@ while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter 
   }
 
   test('POSIX metadata requests overlap without mixing records', () async {
-    final root = await Directory.systemTemp.createTemp('parallel-metadata-');
-    addTearDown(() => root.delete(recursive: true));
+    final root = createTestDirectory('parallel-metadata-');
     final bin = Directory('${root.path}/.local/bin')
       ..createSync(recursive: true);
     final curl = File('${bin.path}/curl');
@@ -127,17 +128,7 @@ echo '{"version":"1.2.3"}'
     final npm = File('${bin.path}/npm')
       ..writeAsStringSync('#!/bin/sh\nexit 1\n');
     await Process.run('chmod', ['+x', curl.path, npm.path]);
-    final definitions = [
-      for (final name in ['alpha', 'beta'])
-        AgentRuntimeDefinition(
-          id: 'cli:$name',
-          label: name,
-          kind: AgentRuntimeKind.cli,
-          executableNames: [name],
-          registry: AgentPackageRegistry.npm,
-          packageName: name,
-        ),
-    ];
+    final definitions = _alphaAndBeta();
     final file = File('${root.path}/probe.sh');
     await file.writeAsString(
       buildAgentMetadataProbeCommand(definitions, windows: false),

@@ -39,19 +39,23 @@ void registerAppReviewDemoSshServiceTests() {
       await database.close();
     });
 
-    Future<SftpFile> openDemoFile() async {
+    Future<SshConnectionResult> connectDemoHost(String name) async {
       final hostId = await database
           .into(database.hosts)
           .insert(
             HostsCompanion.insert(
-              label: '${AppReviewDemoService.demoHostLabelPrefix} Upload tests',
+              label: '${AppReviewDemoService.demoHostLabelPrefix} $name',
               hostname: '127.0.0.1',
               port: const Value(2201),
               username: 'reviewer',
               tags: const Value('app-review,demo,monkeymux'),
             ),
           );
-      final result = await service.connectToHost(hostId);
+      return service.connectToHost(hostId);
+    }
+
+    Future<SftpFile> openDemoFile() async {
+      final result = await connectDemoHost('Upload tests');
       expect(result.success, isTrue);
       final sftp = await service.getSession(result.connectionId!)!.sftp();
       return sftp.open(
@@ -189,18 +193,7 @@ void registerAppReviewDemoSshServiceTests() {
     );
 
     test('demo exec and shell channels close like abandoned execs', () async {
-      final hostId = await database
-          .into(database.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: '${AppReviewDemoService.demoHostLabelPrefix} Close tests',
-              hostname: '127.0.0.1',
-              port: const Value(2201),
-              username: 'reviewer',
-              tags: const Value('app-review,demo,monkeymux'),
-            ),
-          );
-      final result = await service.connectToHost(hostId);
+      final result = await connectDemoHost('Close tests');
       final client = service.getSession(result.connectionId!)!.client;
 
       final exec = await client.execute('uname -a');
@@ -212,139 +205,132 @@ void registerAppReviewDemoSshServiceTests() {
       await shell.done.timeout(const Duration(seconds: 1));
     });
 
-    test('connectToHost creates a usable local App Review demo session', () async {
-      final hostId = await database
-          .into(database.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label:
-                  '${AppReviewDemoService.demoHostLabelPrefix} MonkeyMux workspace',
-              hostname: '127.0.0.1',
-              port: const Value(2201),
-              username: 'reviewer',
-              tags: const Value('app-review,demo,monkeymux'),
+    test(
+      'connectToHost creates a usable local App Review demo session',
+      () async {
+        final result = await connectDemoHost('MonkeyMux workspace');
+
+        expect(result.success, isTrue);
+        expect(result.connectionId, isNotNull);
+
+        final session = service.getSession(result.connectionId!);
+        expect(session, isNotNull);
+
+        final shell = await session!.getShell();
+        final banner = await session.shellStdoutStream.first.timeout(
+          const Duration(seconds: 1),
+        );
+        expect(banner, contains('MonkeySSH App Review Demo'));
+
+        shell.write(Uint8List.fromList(utf8.encode('pwd\r')));
+        final pwdOutput = await session.shellStdoutStream.firstWhere(
+          (chunk) => chunk.contains('/home/reviewer/work/monkeyssh-demo'),
+        );
+        expect(pwdOutput, contains('/home/reviewer/work/monkeyssh-demo'));
+
+        final forward = await session.client.forwardLocal('localhost', 3000);
+        // Deliver request data after the constructor's scheduled close begins.
+        await Future<void>.delayed(Duration.zero);
+        forward.sink.add(
+          utf8.encode('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'),
+        );
+        await forward.flush();
+        final response = await forward.stream.expand((bytes) => bytes).toList();
+        expect(utf8.decode(response), startsWith('HTTP/1.1 200 OK'));
+        await forward.done;
+
+        final sftp = await session.sftp();
+        final files = await sftp.listdir('/home/reviewer/work/monkeyssh-demo');
+        expect(files.map((file) => file.filename), contains('README.md'));
+
+        const uploadedText = 'streamed demo upload';
+        const uploadedPath = '/home/reviewer/work/monkeyssh-demo/upload.txt';
+        expect(await RemoteFileService.exists(sftp, uploadedPath), isFalse);
+        await const RemoteFileService().uploadBytes(
+          sftp: sftp,
+          remotePath: uploadedPath,
+          bytes: Uint8List.fromList(utf8.encode(uploadedText)),
+        );
+        expect(await RemoteFileService.exists(sftp, uploadedPath), isTrue);
+        var uploadedFile = await sftp.open(uploadedPath);
+        expect(utf8.decode(await uploadedFile.readBytes()), uploadedText);
+        await uploadedFile.close();
+        expect(
+          (await sftp.listdir('/home/reviewer/work/monkeyssh-demo'))
+              .map((file) => file.filename),
+          contains('upload.txt'),
+        );
+
+        const shorterText = 'short';
+        await const RemoteFileService().uploadBytes(
+          sftp: sftp,
+          remotePath: uploadedPath,
+          bytes: Uint8List.fromList(utf8.encode(shorterText)),
+        );
+        uploadedFile = await sftp.open(uploadedPath);
+        expect(utf8.decode(await uploadedFile.readBytes()), shorterText);
+        await uploadedFile.close();
+
+        final binaryBytes = Uint8List.fromList(
+          List<int>.generate(20 * 1024, (index) => index % 256),
+        );
+        const binaryPath = '/home/reviewer/work/monkeyssh-demo/image.bin';
+        await const RemoteFileService().uploadBytes(
+          sftp: sftp,
+          remotePath: binaryPath,
+          bytes: binaryBytes,
+        );
+        final binaryFile = await sftp.open(binaryPath);
+        expect(await binaryFile.readBytes(), orderedEquals(binaryBytes));
+        await binaryFile.close();
+
+        final mux = MonkeyMuxService(
+          installer: MonkeyMuxInstallerService(
+            manifestFuture: Future.value(
+              const MonkeyMuxManifest(version: 'demo', entries: []),
             ),
-          );
-
-      final result = await service.connectToHost(hostId);
-
-      expect(result.success, isTrue);
-      expect(result.connectionId, isNotNull);
-
-      final session = service.getSession(result.connectionId!);
-      expect(session, isNotNull);
-
-      final shell = await session!.getShell();
-      final banner = await session.shellStdoutStream.first.timeout(
-        const Duration(seconds: 1),
-      );
-      expect(banner, contains('MonkeySSH App Review Demo'));
-
-      shell.write(Uint8List.fromList(utf8.encode('pwd\r')));
-      final pwdOutput = await session.shellStdoutStream.firstWhere(
-        (chunk) => chunk.contains('/home/reviewer/work/monkeyssh-demo'),
-      );
-      expect(pwdOutput, contains('/home/reviewer/work/monkeyssh-demo'));
-
-      final forward = await session.client.forwardLocal('localhost', 3000);
-      // Deliver request data after the constructor's scheduled close begins.
-      await Future<void>.delayed(Duration.zero);
-      forward.sink.add(
-        utf8.encode('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'),
-      );
-      await forward.flush();
-      final response = await forward.stream.expand((bytes) => bytes).toList();
-      expect(utf8.decode(response), startsWith('HTTP/1.1 200 OK'));
-      await forward.done;
-
-      final sftp = await session.sftp();
-      final files = await sftp.listdir('/home/reviewer/work/monkeyssh-demo');
-      expect(files.map((file) => file.filename), contains('README.md'));
-
-      const uploadedText = 'streamed demo upload';
-      const uploadedPath = '/home/reviewer/work/monkeyssh-demo/upload.txt';
-      expect(await RemoteFileService.exists(sftp, uploadedPath), isFalse);
-      await const RemoteFileService().uploadBytes(
-        sftp: sftp,
-        remotePath: uploadedPath,
-        bytes: Uint8List.fromList(utf8.encode(uploadedText)),
-      );
-      expect(await RemoteFileService.exists(sftp, uploadedPath), isTrue);
-      var uploadedFile = await sftp.open(uploadedPath);
-      expect(utf8.decode(await uploadedFile.readBytes()), uploadedText);
-      await uploadedFile.close();
-      expect(
-        (await sftp.listdir('/home/reviewer/work/monkeyssh-demo'))
-            .map((file) => file.filename),
-        contains('upload.txt'),
-      );
-
-      const shorterText = 'short';
-      await const RemoteFileService().uploadBytes(
-        sftp: sftp,
-        remotePath: uploadedPath,
-        bytes: Uint8List.fromList(utf8.encode(shorterText)),
-      );
-      uploadedFile = await sftp.open(uploadedPath);
-      expect(utf8.decode(await uploadedFile.readBytes()), shorterText);
-      await uploadedFile.close();
-
-      final binaryBytes = Uint8List.fromList(
-        List<int>.generate(20 * 1024, (index) => index % 256),
-      );
-      const binaryPath = '/home/reviewer/work/monkeyssh-demo/image.bin';
-      await const RemoteFileService().uploadBytes(
-        sftp: sftp,
-        remotePath: binaryPath,
-        bytes: binaryBytes,
-      );
-      final binaryFile = await sftp.open(binaryPath);
-      expect(await binaryFile.readBytes(), orderedEquals(binaryBytes));
-      await binaryFile.close();
-
-      final mux = MonkeyMuxService(
-        installer: MonkeyMuxInstallerService(
-          manifestFuture: Future.value(
-            const MonkeyMuxManifest(version: 'demo', entries: []),
+            remoteFileService: const RemoteFileService(),
           ),
-          remoteFileService: const RemoteFileService(),
-        ),
-      );
-      final copilotScreen = session.shellStdoutStream.firstWhere(
-        (chunk) => chunk.contains('GitHub Copilot CLI'),
-      );
-      final windows = await mux.listWindows(session, 'review-workspace');
-      expect(await copilotScreen, contains('Review PR #643'));
-      expect(windows, hasLength(4));
-      expect(
-        windows.singleWhere((window) => window.isActive).name,
-        'Copilot CLI',
-      );
+        );
+        final copilotScreen = session.shellStdoutStream.firstWhere(
+          (chunk) => chunk.contains('GitHub Copilot CLI'),
+        );
+        final windows = await mux.listWindows(session, 'review-workspace');
+        expect(await copilotScreen, contains('Review PR #643'));
+        expect(windows, hasLength(4));
+        expect(
+          windows.singleWhere((window) => window.isActive).name,
+          'Copilot CLI',
+        );
 
-      final codexScreen = session.shellStdoutStream.firstWhere(
-        (chunk) => chunk.contains('Codex CLI (demo)'),
-      );
-      await mux.createWindow(
-        session,
-        'review-workspace',
-        command: 'codex --yolo',
-        name: 'Codex',
-      );
-      expect(await codexScreen, contains('Patch ready'));
-      final withCodex = await mux.listWindows(session, 'review-workspace');
-      expect(withCodex, hasLength(5));
-      expect(withCodex.singleWhere((window) => window.isActive).name, 'Codex');
+        final codexScreen = session.shellStdoutStream.firstWhere(
+          (chunk) => chunk.contains('Codex CLI (demo)'),
+        );
+        await mux.createWindow(
+          session,
+          'review-workspace',
+          command: 'codex --yolo',
+          name: 'Codex',
+        );
+        expect(await codexScreen, contains('Patch ready'));
+        final withCodex = await mux.listWindows(session, 'review-workspace');
+        expect(withCodex, hasLength(5));
+        expect(
+          withCodex.singleWhere((window) => window.isActive).name,
+          'Codex',
+        );
 
-      final claudeScreen = session.shellStdoutStream.firstWhere(
-        (chunk) => chunk.contains('Claude Code v'),
-      );
-      await mux.selectWindow(session, 'review-workspace', 1);
-      expect(await claudeScreen, contains('Working directory'));
-      final selected = await mux.listWindows(session, 'review-workspace');
-      expect(
-        selected.singleWhere((window) => window.isActive).name,
-        'Claude Code',
-      );
-    });
+        final claudeScreen = session.shellStdoutStream.firstWhere(
+          (chunk) => chunk.contains('Claude Code v'),
+        );
+        await mux.selectWindow(session, 'review-workspace', 1);
+        expect(await claudeScreen, contains('Working directory'));
+        final selected = await mux.listWindows(session, 'review-workspace');
+        expect(
+          selected.singleWhere((window) => window.isActive).name,
+          'Claude Code',
+        );
+      },
+    );
   });
 }

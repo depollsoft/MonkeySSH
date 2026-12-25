@@ -298,20 +298,8 @@ esac
         ]);
         final casePids = [for (var i = 0; i < cases.length; i++) 100 + i];
         final panePids = {43, 44, 45, ...casePids};
-        final result = await Process.run(
-          '/bin/sh',
-          ['-c', buildAgentActiveSessionMetadataCommand(panePids)],
-          environment: {
-            'HOME': probe.home.path,
-            'PATH': '${probe.bin}:/usr/bin:/bin',
-            ...hostScriptShell,
-          },
-          includeParentEnvironment: false,
-        );
-        expect(result.exitCode, 0, reason: result.stderr.toString());
-        expect(result.stderr.toString(), isEmpty);
         final metadata = parseAgentActiveSessionMetadataOutput(
-          result.stdout.toString(),
+          await probe.run(panePids: panePids),
           panePids,
         );
         expect(metadata.keys, unorderedEquals(casePids));
@@ -332,8 +320,6 @@ esac
       test(
         'Codex active-session metadata honors CODEX_HOME over default ~/.codex',
         () async {
-          final probe = await _CodexProbe.create();
-          addTearDown(() => probe.home.delete(recursive: true));
           final customRoot = Directory('${probe.home.path}/custom-codex');
           const customOpenId = '33333333-3333-4333-8333-333333333333';
           const customResumeId = '44444444-4444-4444-8444-444444444444';
@@ -372,24 +358,8 @@ esac
             '${customSessions.path}/rollout-$customOpenId.jsonl\n',
           );
 
-          final result = await Process.run(
-            '/bin/sh',
-            [
-              '-c',
-              buildAgentActiveSessionMetadataCommand(const {42, 43}),
-            ],
-            environment: {
-              'HOME': probe.home.path,
-              'CODEX_HOME': '${customRoot.path}/',
-              'PATH': '${probe.bin}:/usr/bin:/bin',
-              ...hostScriptShell,
-            },
-            includeParentEnvironment: false,
-          );
-          expect(result.exitCode, 0, reason: result.stderr.toString());
-          expect(result.stderr.toString(), isEmpty);
           final metadata = parseAgentActiveSessionMetadataOutput(
-            result.stdout.toString(),
+            await probe.run(codexHome: '${customRoot.path}/'),
             const {42, 43},
           );
           expect(metadata[42]?.sessionId, customOpenId);
@@ -403,27 +373,8 @@ esac
           // matching also reads from CODEX_HOME instead of ~/.codex.
           await File('${probe.home.path}/open-42').delete();
           await probe.processes(['42 1 codex codex']);
-          final recentResult = await Process.run(
-            '/bin/sh',
-            [
-              '-c',
-              buildAgentActiveSessionMetadataCommand(const {42}),
-            ],
-            environment: {
-              'HOME': probe.home.path,
-              'CODEX_HOME': customRoot.path,
-              'PATH': '${probe.bin}:/usr/bin:/bin',
-              ...hostScriptShell,
-            },
-            includeParentEnvironment: false,
-          );
-          expect(
-            recentResult.exitCode,
-            0,
-            reason: recentResult.stderr.toString(),
-          );
           final recentMeta = parseAgentActiveSessionMetadataOutput(
-            recentResult.stdout.toString(),
+            await probe.run(panePids: const {42}, codexHome: customRoot.path),
             const {42},
           );
           expect(recentMeta[42]?.sessionId, customOpenId);
@@ -514,15 +465,16 @@ fi
         '${home.path}/.codex/sessions/2026/09/08/rollout-$id.jsonl\n',
       );
 
-  Future<String> run() async {
+  Future<String> run({
+    Set<int> panePids = const {42, 43},
+    String? codexHome,
+  }) async {
     final result = await Process.run(
       '/bin/sh',
-      [
-        '-c',
-        buildAgentActiveSessionMetadataCommand({42, 43}),
-      ],
+      ['-c', buildAgentActiveSessionMetadataCommand(panePids)],
       environment: {
         'HOME': home.path,
+        'CODEX_HOME': ?codexHome,
         'PATH': '$bin:/usr/bin:/bin',
         ...hostScriptShell,
       },

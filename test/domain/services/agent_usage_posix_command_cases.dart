@@ -86,54 +86,40 @@ void registerDomainServicesAgentUsagePosixCommandTests() {
           'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
         };
 
-        // 1. Cold cache emits miss marker.
-        final cold = await Process.run(
+        Future<ProcessResult> run(String command) => Process.run(
           '/bin/sh',
-          [
-            '-c',
-            buildCachedPosixAgentUsageCommand(
-              sha256Hex: sha256Hex,
-              agents: agents,
-            ),
-          ],
+          ['-c', command],
           environment: env,
           includeParentEnvironment: false,
         );
+        Future<ProcessResult> runCached() => run(
+          buildCachedPosixAgentUsageCommand(
+            sha256Hex: sha256Hex,
+            agents: agents,
+          ),
+        );
+        Future<ProcessResult> runBootstrap() => run(
+          buildBootstrapPosixAgentUsageCommand(
+            source: source,
+            sha256Hex: sha256Hex,
+            agents: agents,
+          ),
+        );
+
+        // 1. Cold cache emits miss marker.
+        final cold = await runCached();
         expect(cold.exitCode, 0);
         expect((cold.stdout as String).trim(), posixAgentUsageCacheMissMarker);
 
         // 2. Bootstrap writes private cache file and runs the probe.
-        final boot = await Process.run(
-          '/bin/sh',
-          [
-            '-c',
-            buildBootstrapPosixAgentUsageCommand(
-              source: source,
-              sha256Hex: sha256Hex,
-              agents: agents,
-            ),
-          ],
-          environment: env,
-          includeParentEnvironment: false,
-        );
+        final boot = await runBootstrap();
         expect(boot.exitCode, 0);
         expect(boot.stdout as String, contains('__monkeyssh_usage__='));
         expect(cacheFile.existsSync(), isTrue);
         expect(cacheFile.statSync().mode & 0x1ff, 0x180); // 0600
 
         // 3. Valid cached execution succeeds without miss marker.
-        final cached = await Process.run(
-          '/bin/sh',
-          [
-            '-c',
-            buildCachedPosixAgentUsageCommand(
-              sha256Hex: sha256Hex,
-              agents: agents,
-            ),
-          ],
-          environment: env,
-          includeParentEnvironment: false,
-        );
+        final cached = await runCached();
         expect(cached.exitCode, 0);
         expect(cached.stdout as String, contains('__monkeyssh_usage__='));
         expect(
@@ -143,18 +129,7 @@ void registerDomainServicesAgentUsagePosixCommandTests() {
 
         // 4. Tampered cache file is NOT executed and triggers a cache miss.
         await cacheFile.writeAsString(r"process.stdout.write('PWNED\n');");
-        final tampered = await Process.run(
-          '/bin/sh',
-          [
-            '-c',
-            buildCachedPosixAgentUsageCommand(
-              sha256Hex: sha256Hex,
-              agents: agents,
-            ),
-          ],
-          environment: env,
-          includeParentEnvironment: false,
-        );
+        final tampered = await runCached();
         expect(tampered.exitCode, 0);
         expect(tampered.stdout as String, isNot(contains('PWNED')));
         expect(
@@ -163,19 +138,7 @@ void registerDomainServicesAgentUsagePosixCommandTests() {
         );
 
         // 5. Bootstrap atomically repairs the tampered cache file.
-        final repaired = await Process.run(
-          '/bin/sh',
-          [
-            '-c',
-            buildBootstrapPosixAgentUsageCommand(
-              source: source,
-              sha256Hex: sha256Hex,
-              agents: agents,
-            ),
-          ],
-          environment: env,
-          includeParentEnvironment: false,
-        );
+        final repaired = await runBootstrap();
         expect(repaired.exitCode, 0);
         expect(repaired.stdout as String, contains('__monkeyssh_usage__='));
         expect(await cacheFile.readAsString(), probeJs);
@@ -185,37 +148,14 @@ void registerDomainServicesAgentUsagePosixCommandTests() {
         await target.writeAsString(probeJs);
         await cacheFile.delete();
         await Link(cacheFile.path).create(target.path);
-        final symlinkRun = await Process.run(
-          '/bin/sh',
-          [
-            '-c',
-            buildCachedPosixAgentUsageCommand(
-              sha256Hex: sha256Hex,
-              agents: agents,
-            ),
-          ],
-          environment: env,
-          includeParentEnvironment: false,
-        );
+        final symlinkRun = await runCached();
         expect(symlinkRun.exitCode, 0);
         expect(
           (symlinkRun.stdout as String).trim(),
           posixAgentUsageCacheMissMarker,
         );
 
-        final symlinkRepair = await Process.run(
-          '/bin/sh',
-          [
-            '-c',
-            buildBootstrapPosixAgentUsageCommand(
-              source: source,
-              sha256Hex: sha256Hex,
-              agents: agents,
-            ),
-          ],
-          environment: env,
-          includeParentEnvironment: false,
-        );
+        final symlinkRepair = await runBootstrap();
         expect(symlinkRepair.exitCode, 0);
         expect(FileSystemEntity.isLinkSync(cacheFile.path), isFalse);
       } finally {
