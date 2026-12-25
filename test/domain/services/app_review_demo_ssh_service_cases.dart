@@ -262,6 +262,28 @@ void registerAppReviewDemoSshServiceTests() {
       expect(files.map((file) => file.filename), contains('README.md'));
       expect((await sftp.listdir('/')).map((file) => file.filename), ['home']);
 
+      const notes = '/home/reviewer/notes';
+      await sftp.mkdir(notes);
+      await sftp.mkdir('$notes/old');
+      await (await sftp.open(
+        '$notes/old/a.txt',
+        mode: SftpFileOpenMode.create,
+      )).close();
+      await sftp.rename(notes, '/home/reviewer/plans');
+      expect(await RemoteFileService.exists(sftp, notes), isFalse);
+      expect(
+        (await sftp.listdir('/home/reviewer/plans/old'))
+            .map((file) => file.filename),
+        ['a.txt'],
+      );
+      await expectLater(
+        sftp.rmdir('/home/reviewer/plans/old'),
+        throwsA(isA<SftpStatusError>()),
+      );
+      await sftp.remove('/home/reviewer/plans/old/a.txt');
+      await sftp.rmdir('/home/reviewer/plans/old');
+      expect(await sftp.listdir('/home/reviewer/plans'), isEmpty);
+
       const uploadedText = 'streamed demo upload';
       const uploadedPath = '/home/reviewer/work/monkeyssh-demo/upload.txt';
       expect(await RemoteFileService.exists(sftp, uploadedPath), isFalse);
