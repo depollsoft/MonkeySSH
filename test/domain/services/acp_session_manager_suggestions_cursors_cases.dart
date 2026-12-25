@@ -1262,6 +1262,27 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['early']);
         });
 
+        test('hears a subagent again that the host says is left', () async {
+          launch('early');
+          answer([
+            () async => page([says('a-2', 'oldest')], children: ['early']),
+          ]);
+          agent.push(key.acpSessionId, before('u1'));
+          await _pump();
+          // All that is here goes, without asking the host.
+          rewoundElsewhere('before:u1');
+          await _pump();
+          work('early', 'unheard');
+          agent.push(key.acpSessionId, says('u9', 'edited', user: true));
+          await _pump();
+          expect(messages(), ['edited']);
+          rewoundElsewhere('before:u0');
+          await _pump();
+          work('early', 'on');
+          await _pump();
+          expect(messages(), ['oldest', 'on']);
+        });
+
         test('keeps the subagents from before a place it knows', () async {
           launch('early');
           answer([

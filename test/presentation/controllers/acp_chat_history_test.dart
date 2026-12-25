@@ -863,6 +863,20 @@ void main() {
       expect(history.restedSize, greaterThan(size + 100000));
     });
 
+    test('lists every prompt that came and went meanwhile', () async {
+      start(liveMaxEntries: 15);
+      view();
+      await settle();
+      history.rest();
+      // More than the live timeline holds.
+      for (var turn = 0; turn < 12; turn++) {
+        FakeHistoryHost.apply(live, host.addTurn());
+      }
+      session = FakeHistoryHost.session(live.snapshot());
+      await catchUp();
+      expect(dotsOf(view()), allPrompts(52));
+    });
+
     test('counts the list of prompts', () async {
       final sizes = <int>[];
       for (final turns in [40, 240]) {
