@@ -2132,16 +2132,23 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       },
     );
 
-    test('SFTP writes never move a folder aside', () async {
-      final sftp = _NoReplaceSftp(const SftpFileMode.value((1 << 14) | 0x1ED));
-      await expectLater(
-        AcpSftpRemoteFileSystem(() async => sftp)
-            .write('/workspace/script', Uint8List.fromList([1])),
-        throwsA(isA<SftpStatusError>()),
-      );
-      expect(sftp.renames, 1);
-      expect(sftp.files, {'/workspace/script': 'old'});
-    });
+    for (final before in ['a folder', 'a file']) {
+      test('SFTP writes never move a folder aside that was $before', () async {
+        const folder = SftpFileMode.value((1 << 14) | 0x1ED);
+        final sftp = _NoReplaceSftp(
+          before == 'a folder'
+              ? folder
+              : const SftpFileMode.value((1 << 15) | 0x1A4),
+        )..modeAfterUpload = folder;
+        await expectLater(
+          AcpSftpRemoteFileSystem(() async => sftp)
+              .write('/workspace/script', Uint8List.fromList([1])),
+          throwsA(isA<SftpStatusError>()),
+        );
+        expect(sftp.renames, 1);
+        expect(sftp.files, {'/workspace/script': 'old'});
+      });
+    }
   });
 }
 
@@ -2377,8 +2384,15 @@ final class _NoReplaceSftp extends _ModePreservingSftp {
   _NoReplaceSftp(super._existingMode);
 
   final files = <String, String>{'/workspace/script': 'old'};
+  SftpFileMode? modeAfterUpload;
   bool refusesNew = false;
   int renames = 0;
+
+  @override
+  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async =>
+      files.length > 1 && modeAfterUpload != null
+      ? SftpFileAttrs(mode: modeAfterUpload)
+      : await super.stat(path, followLink: followLink);
 
   @override
   Future<SftpFile> open(

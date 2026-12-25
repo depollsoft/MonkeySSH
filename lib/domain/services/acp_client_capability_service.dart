@@ -346,11 +346,13 @@ final class AcpSftpRemoteFileSystem implements AcpRemoteFileSystem {
       try {
         await sftp.rename(temporaryPath, path);
       } on SftpStatusError catch (error) {
-        if (error.code != SftpStatusCode.failure ||
-            existingMode?.type != SftpFileType.regularFile) {
+        if (error.code != SftpStatusCode.failure || existingMode == null) {
           rethrow;
         }
-        // Without posix-rename the path must be free first.
+        // Without posix-rename the path must be free first. The upload took a
+        // while, so look again: only a regular file may step aside.
+        final current = await sftp.stat(path, followLink: false);
+        if (current.mode?.type != SftpFileType.regularFile) rethrow;
         final asidePath = '$temporaryPath.orig';
         await sftp.rename(path, asidePath);
         try {
