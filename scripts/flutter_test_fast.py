@@ -160,7 +160,8 @@ def main(argv: list[str]) -> int:
         return 127
     root = find_repo_root(Path.cwd())
     flutter_root = Path(flutter).resolve().parents[1]
-    build_missing_assets(root)
+    if not {'-h', '--help'}.intersection(argv):
+        build_missing_assets(root)
     command = direct_tool_command(Path(flutter)) or [flutter]
     command += ['test', *reporter_arguments(argv)]
     env = {**os.environ, 'FLUTTER_ROOT': str(flutter_root)}

@@ -170,6 +170,18 @@ class TestRunSetupTest(unittest.TestCase):
             fast.build_missing_assets(root)
             self.assertEqual(manifest.read_text(), 'built\n')
 
+    def test_help_does_not_build_assets(self):
+        done = mock.Mock(returncode=0)
+        with mock.patch.object(fast, 'build_missing_assets') as build, mock.patch.object(
+            fast, 'keep_largest_kernels'
+        ), mock.patch.object(fast.subprocess, 'run', return_value=done), mock.patch.object(
+            fast.shutil, 'which', return_value='/opt/flutter/bin/flutter'
+        ):
+            for argv, builds in ((['--help'], 0), (['-h'], 0), (['test/a_test.dart'], 1)):
+                build.reset_mock()
+                self.assertEqual(fast.main(argv), 0)
+                self.assertEqual(build.call_count, builds)
+
     def test_prints_only_failures_unless_asked_or_in_a_terminal(self):
         quiet = ['--reporter=failures-only']
         with mock.patch.object(fast.sys, 'stdout') as stdout:
