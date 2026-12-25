@@ -1086,7 +1086,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               ? (value) {
                   setState(() => _startClisInYoloMode = value ?? false);
                   _updateDirtyState();
-                  _syncAutoConnectCommandFromPreset();
                 }
               : null,
         ),
@@ -1289,7 +1288,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                   }
                   setState(() => _selectedAgentLaunchTool = value);
                   _updateDirtyState();
-                  _syncAutoConnectCommandFromPreset();
                 }
               : null,
         ),
@@ -1322,7 +1320,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                   }
                   setState(() => _selectedAgentMuxBackend = value);
                   _updateDirtyState();
-                  _syncAutoConnectCommandFromPreset();
                 }
               : null,
         ),
@@ -1393,7 +1390,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                 ? (value) {
                     setState(() => _disableAgentTmuxStatusBar = value ?? false);
                     _updateDirtyState();
-                    _syncAutoConnectCommandFromPreset();
                   }
                 : null,
           ),
@@ -1948,9 +1944,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       }
     });
     _updateDirtyState();
-    if (value == HostStartupMode.agent) {
-      _syncAutoConnectCommandFromPreset();
-    }
   }
 
   Future<void> _loadPresetSessionNames() async {
@@ -2064,7 +2057,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         }
       });
       _updateDirtyState();
-      _syncAutoConnectCommandFromPreset();
     } else {
       await _handleStartupModeSelection(HostStartupMode.monkeyMux);
     }
@@ -2319,40 +2311,20 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
 
   void _handleAgentPresetFieldChanged() {
     setState(() {});
-    _syncAutoConnectCommandFromPreset();
   }
 
   String? _validateAgentTmuxExtraFlags(String? value) =>
       validateAgentTmuxExtraFlags(value, _currentDraft());
 
   String? _tryBuildAgentLaunchCommand(
-    AgentLaunchPreset? preset, {
-    bool? startInYoloMode,
+    AgentLaunchPreset preset, {
+    required bool startInYoloMode,
   }) {
-    if (preset == null) {
-      return null;
-    }
     try {
-      return buildAgentLaunchCommand(
-        preset,
-        startInYoloMode: startInYoloMode ?? _startClisInYoloMode,
-      );
+      return buildAgentLaunchCommand(preset, startInYoloMode: startInYoloMode);
     } on FormatException {
       return null;
     }
-  }
-
-  void _syncAutoConnectCommandFromPreset() {
-    final preset = _buildCurrentAgentLaunchPreset();
-    if (preset == null) {
-      return;
-    }
-    final command = _tryBuildAgentLaunchCommand(preset);
-    if (command == null) {
-      _autoConnectCommandController.clear();
-      return;
-    }
-    _autoConnectCommandController.text = command;
   }
 
   Future<void> _selectTheme({required bool isLight}) async {

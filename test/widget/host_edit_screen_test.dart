@@ -1263,6 +1263,20 @@ void main() {
       },
     );
 
+    testWidgets('keeps the custom command after a look at the agent startup', (
+      tester,
+    ) async {
+      await _pumpHostCreateScreen(tester, hasPro: true);
+      await _selectStartupMode(tester, 'Run custom command');
+      const command = Key('host-auto-connect-command-field');
+      await tester.enterText(find.byKey(command), 'htop');
+
+      await _selectStartupMode(tester, 'Launch coding agent');
+      await _selectStartupMode(tester, 'Run custom command');
+
+      expect(_fieldText(tester, command), 'htop');
+    });
+
     testWidgets('shows one selected coding agent icon in closed dropdown', (
       tester,
     ) async {
