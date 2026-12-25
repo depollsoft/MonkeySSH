@@ -244,6 +244,23 @@ void registerUnitAuthServiceTests() {
           });
         }
 
+        test('accepts a PIN record written by an earlier version', () async {
+          // PBKDF2-HMAC-SHA256 of PIN 482913 with 120,000 iterations, computed
+          // outside the app.
+          when(() => mockStorage.read(key: 'flutty_pin_hash')).thenAnswer(
+            (_) async => jsonEncode({
+              'version': 1,
+              'iterations': 120000,
+              'hash': 'fz5Omg/IY5NjOrexuLYgci8AW5Q7zXSmOcXCn13T4WY=',
+            }),
+          );
+          when(() => mockStorage.read(key: 'flutty_pin_salt'))
+              .thenAnswer((_) async => _validPinSalt);
+
+          expect(await authService.verifyPin('482913'), true);
+          expect(await authService.verifyPin('482914'), false);
+        });
+
         for (final (description, stored) in [
           ('legacy PIN hash format', 'legacy-hash-value'),
           (
