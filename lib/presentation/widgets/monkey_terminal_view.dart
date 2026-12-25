@@ -483,7 +483,6 @@ class MonkeyTerminalView extends StatefulWidget {
     this.textStyle = const TerminalStyle(),
     this.padding,
     this.scrollController,
-    this.autoResize = true,
     this.resizeTerminalToViewport = true,
     this.focusNode,
     this.cursorFocusNode,
@@ -532,10 +531,6 @@ class MonkeyTerminalView extends StatefulWidget {
 
   /// Scroll controller for the inner [Scrollable] widget.
   final ScrollController? scrollController;
-
-  /// Should this widget automatically notify the underlying terminal when its
-  /// size changes. [true] by default.
-  final bool autoResize;
 
   /// Whether viewport changes should resize the terminal buffer itself.
   ///
@@ -987,7 +982,6 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
         'terminalViewHeight': widget.terminal.viewHeight,
         'hasFocus': _focusNode.hasFocus,
         'usesExternalFocusNode': widget.focusNode != null,
-        'autoResize': widget.autoResize,
         'simulateScroll': widget.simulateScroll,
         'touchScrollToTerminal': widget.touchScrollToTerminal,
       },
@@ -1282,7 +1276,6 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
           controller: _controller,
           offset: offset,
           alignToTrailingEdges: shouldAlignTerminalToTrailingEdges(mediaQuery),
-          autoResize: widget.autoResize,
           resizeTerminalToViewport: widget.resizeTerminalToViewport,
           resizeBottomInset: mediaQuery.viewInsets.bottom,
           liveOutputAutoScroll: widget._liveOutputAutoScroll,
@@ -2063,7 +2056,6 @@ class _TerminalView extends LeafRenderObjectWidget {
     required this.controller,
     required this.offset,
     required this.alignToTrailingEdges,
-    required this.autoResize,
     required this.resizeTerminalToViewport,
     required this.resizeBottomInset,
     required this.liveOutputAutoScroll,
@@ -2087,8 +2079,6 @@ class _TerminalView extends LeafRenderObjectWidget {
   final ViewportOffset offset;
 
   final bool alignToTrailingEdges;
-
-  final bool autoResize;
 
   final bool resizeTerminalToViewport;
 
@@ -2126,7 +2116,6 @@ class _TerminalView extends LeafRenderObjectWidget {
       controller: controller,
       offset: offset,
       alignToTrailingEdges: alignToTrailingEdges,
-      autoResize: autoResize,
       resizeTerminalToViewport: resizeTerminalToViewport,
       resizeBottomInset: resizeBottomInset,
       liveOutputAutoScroll: liveOutputAutoScroll,
@@ -2154,7 +2143,6 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..controller = controller
       ..offset = offset
       ..alignToTrailingEdges = alignToTrailingEdges
-      ..autoResize = autoResize
       ..resizeTerminalToViewport = resizeTerminalToViewport
       ..resizeBottomInset = resizeBottomInset
       ..liveOutputAutoScroll = liveOutputAutoScroll
@@ -3454,7 +3442,6 @@ class MonkeyRenderTerminal extends RenderBox
     required TerminalController controller,
     required ViewportOffset offset,
     required bool alignToTrailingEdges,
-    required bool autoResize,
     required bool resizeTerminalToViewport,
     required double resizeBottomInset,
     required bool liveOutputAutoScroll,
@@ -3474,7 +3461,6 @@ class MonkeyRenderTerminal extends RenderBox
        _controller = controller,
        _offset = offset,
        _alignToTrailingEdges = alignToTrailingEdges,
-       _autoResize = autoResize,
        _resizeTerminalToViewport = resizeTerminalToViewport,
        _resizeBottomInset = resizeBottomInset,
        _liveOutputAutoScroll = liveOutputAutoScroll,
@@ -3535,16 +3521,6 @@ class MonkeyRenderTerminal extends RenderBox
   set alignToTrailingEdges(bool value) {
     if (value == _alignToTrailingEdges) return;
     _alignToTrailingEdges = value;
-    markNeedsLayout();
-  }
-
-  bool _autoResize;
-  set autoResize(bool value) {
-    if (value == _autoResize) return;
-    _autoResize = value;
-    if (!_autoResize) {
-      _cancelPendingTerminalResize();
-    }
     markNeedsLayout();
   }
 
@@ -4762,7 +4738,8 @@ class MonkeyRenderTerminal extends RenderBox
       // persistent host mismatch or a pixel-only change. Explicit
       // refresh/reconciliation still uses notifyIfUnchanged.
       if (!hasCachedViewportSize || viewportSizeChanged || notifyIfUnchanged) {
-        _notifyTerminalResizeIfNeeded(
+        _resizeTerminalIfNeeded(
+          resizeTerminal: false,
           viewportSize: viewportSize,
           pixelSize: pixelSize,
           immediate:
@@ -4786,7 +4763,8 @@ class MonkeyRenderTerminal extends RenderBox
     _viewportPixelSize = pixelSize;
 
     if ((hasCachedViewportSize && pixelSizeChanged) || notifyIfUnchanged) {
-      _notifyTerminalResizeIfNeeded(
+      _resizeTerminalIfNeeded(
+        resizeTerminal: false,
         viewportSize: viewportSize,
         pixelSize: pixelSize,
         immediate: notifyIfUnchanged || immediateResize,
@@ -4852,7 +4830,7 @@ class MonkeyRenderTerminal extends RenderBox
       terminalViewportResizeThrottleDuration,
       () {
         _viewportResizeThrottleTimer = null;
-        if (_isDebouncingKeyboardResize || !_autoResize) {
+        if (_isDebouncingKeyboardResize) {
           return;
         }
         final pendingResize = _pendingTerminalResize;
@@ -4886,14 +4864,14 @@ class MonkeyRenderTerminal extends RenderBox
     }
   }
 
+  /// Resizes the terminal to its viewport, or with [resizeTerminal] off only
+  /// reports the viewport size.
   void _resizeTerminalIfNeeded({
     TerminalSize? viewportSize,
     ({int width, int height})? pixelSize,
     bool immediate = false,
+    bool resizeTerminal = true,
   }) {
-    if (!_autoResize) {
-      return;
-    }
     final nextViewportSize = viewportSize ?? _viewportSize;
     if (nextViewportSize == null) {
       return;
@@ -4901,64 +4879,21 @@ class MonkeyRenderTerminal extends RenderBox
     final nextPixelSize =
         pixelSize ?? resolveTerminalResizePixelDimensions(viewportSize: size);
 
-    if (_isDebouncingKeyboardResize) {
-      _pendingTerminalResize = (
-        viewportSize: nextViewportSize,
-        pixelSize: nextPixelSize,
-        resizeTerminal: true,
-      );
-      return;
-    }
-
-    if (!immediate && _shouldThrottleViewportResize()) {
-      _pendingTerminalResize = (
-        viewportSize: nextViewportSize,
-        pixelSize: nextPixelSize,
-        resizeTerminal: true,
-      );
-      _scheduleViewportResizeThrottleFlush();
-      return;
-    }
-
-    if (!immediate) {
-      _lastViewportResizeFrameStamp =
-          SchedulerBinding.instance.currentSystemFrameTimeStamp;
-    }
-    _applyTerminalResize(nextViewportSize, nextPixelSize);
-  }
-
-  void _notifyTerminalResizeIfNeeded({
-    required TerminalSize viewportSize,
-    required ({int width, int height}) pixelSize,
-    bool immediate = false,
-  }) {
-    if (!_autoResize) {
-      return;
-    }
-
-    if (_isDebouncingKeyboardResize) {
-      final pendingResize = _pendingTerminalResize;
-      if (pendingResize != null && pendingResize.resizeTerminal) {
-        return;
-      }
-      _pendingTerminalResize = (
-        viewportSize: viewportSize,
-        pixelSize: pixelSize,
-        resizeTerminal: false,
-      );
-      return;
-    }
-
-    if (!immediate && _shouldThrottleViewportResize()) {
-      final pendingResize = _pendingTerminalResize;
-      if (pendingResize == null || !pendingResize.resizeTerminal) {
+    final throttled =
+        !_isDebouncingKeyboardResize &&
+        !immediate &&
+        _shouldThrottleViewportResize();
+    if (_isDebouncingKeyboardResize || throttled) {
+      // A report must not replace a resize that is still waiting.
+      if (resizeTerminal ||
+          !(_pendingTerminalResize?.resizeTerminal ?? false)) {
         _pendingTerminalResize = (
-          viewportSize: viewportSize,
-          pixelSize: pixelSize,
-          resizeTerminal: false,
+          viewportSize: nextViewportSize,
+          pixelSize: nextPixelSize,
+          resizeTerminal: resizeTerminal,
         );
       }
-      _scheduleViewportResizeThrottleFlush();
+      if (throttled) _scheduleViewportResizeThrottleFlush();
       return;
     }
 
@@ -4966,7 +4901,11 @@ class MonkeyRenderTerminal extends RenderBox
       _lastViewportResizeFrameStamp =
           SchedulerBinding.instance.currentSystemFrameTimeStamp;
     }
-    _notifyTerminalResize(viewportSize, pixelSize);
+    if (resizeTerminal) {
+      _applyTerminalResize(nextViewportSize, nextPixelSize);
+    } else {
+      _notifyTerminalResize(nextViewportSize, nextPixelSize);
+    }
   }
 
   void _applyTerminalResize(
@@ -5012,7 +4951,7 @@ class MonkeyRenderTerminal extends RenderBox
         _isDebouncingKeyboardResize = false;
         final pendingResize = _pendingTerminalResize;
         _pendingTerminalResize = null;
-        if (pendingResize == null || !_autoResize) {
+        if (pendingResize == null) {
           return;
         }
         _lastViewportResizeFrameStamp =

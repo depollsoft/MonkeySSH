@@ -13,7 +13,7 @@ void registerMonkeyTerminalViewSelectionTests() {
       TerminalController controller, {
       required bool useSystemSelection,
       double width = 640,
-      bool autoResize = false,
+      bool resizeTerminalToViewport = false,
     }) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -24,7 +24,7 @@ void registerMonkeyTerminalViewSelectionTests() {
               child: MonkeyTerminalView(
                 terminal,
                 controller: controller,
-                autoResize: autoResize,
+                resizeTerminalToViewport: resizeTerminalToViewport,
                 hardwareKeyboardOnly: true,
                 useSystemSelection: useSystemSelection,
               ),
@@ -111,7 +111,7 @@ void registerMonkeyTerminalViewSelectionTests() {
           '$change preserves selection, system selection: $useSystemSelection',
           (tester) async {
             final evict = change == 'scrollback eviction';
-            final autoResize = change == 'viewport resize';
+            final resizeTerminalToViewport = change == 'viewport resize';
             final terminal = Terminal(maxLines: evict ? 32 : 100)
               ..resize(evict ? 40 : 80, evict ? 4 : 6)
               ..write(
@@ -129,7 +129,7 @@ void registerMonkeyTerminalViewSelectionTests() {
               terminal,
               controller,
               useSystemSelection: useSystemSelection,
-              autoResize: autoResize,
+              resizeTerminalToViewport: resizeTerminalToViewport,
             );
             final initialWidth = terminal.viewWidth;
             selectWord(
@@ -141,14 +141,14 @@ void registerMonkeyTerminalViewSelectionTests() {
             if (evict) {
               expect(terminal.buffer.lines.length, 32);
               terminal.write('\r\nnewest');
-            } else if (autoResize) {
+            } else if (resizeTerminalToViewport) {
               final resizedRender = await pumpTerminal(
                 tester,
                 terminal,
                 controller,
                 useSystemSelection: useSystemSelection,
                 width: 320,
-                autoResize: true,
+                resizeTerminalToViewport: true,
               );
               expect(resizedRender, same(render));
               expect(terminal.viewWidth, lessThan(initialWidth));

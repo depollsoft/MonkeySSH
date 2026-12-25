@@ -339,8 +339,9 @@ void registerMonkeyTerminalViewTouchScrollTests() {
               width: 300,
               height: 200,
               child: MonkeyTerminalView(
+                key: ObjectKey(terminal),
                 terminal,
-                autoResize: false,
+                resizeTerminalToViewport: false,
                 hardwareKeyboardOnly: true,
                 touchScrollToTerminal: true,
               ),
@@ -491,7 +492,7 @@ void registerMonkeyTerminalViewTouchScrollTests() {
             height: 200,
             child: MonkeyTerminalView(
               terminal,
-              autoResize: false,
+              resizeTerminalToViewport: false,
               hardwareKeyboardOnly: true,
               touchScrollToTerminal: true,
             ),
@@ -567,7 +568,7 @@ void registerMonkeyTerminalViewTouchScrollTests() {
             height: 200,
             child: MonkeyTerminalView(
               terminal,
-              autoResize: false,
+              resizeTerminalToViewport: false,
               hardwareKeyboardOnly: true,
               touchScrollToTerminal: true,
             ),
@@ -673,7 +674,7 @@ void registerMonkeyTerminalViewTouchScrollTests() {
             height: 200,
             child: MonkeyTerminalView(
               terminal,
-              autoResize: false,
+              resizeTerminalToViewport: false,
               hardwareKeyboardOnly: true,
               touchScrollToTerminal: true,
             ),

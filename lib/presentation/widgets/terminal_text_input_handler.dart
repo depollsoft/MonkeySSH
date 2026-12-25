@@ -430,15 +430,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
   LogicalKeyboardKey? _hardwareRepeatingLogicalKey;
   final Set<LogicalKeyboardKey> _textInputHandledHardwareKeys =
       <LogicalKeyboardKey>{};
-  ({
-    TerminalKey key,
-    bool ctrl,
-    bool alt,
-    bool shift,
-    bool meta,
-    bool hasShortcutModifier,
-  })?
-  _hardwareRepeatInput;
   bool _isInputConnectionShown = false;
   final _appShortcutKeyFilter = AppShortcutKeyFilter();
 
@@ -678,44 +669,25 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
   }) {
     _stopHardwareKeyRepeat();
     _hardwareRepeatingLogicalKey = logicalKey;
-    _hardwareRepeatInput = (
-      key: key,
+    void sendRepeat() => _ime.sendHardwareTerminalKey(
+      key,
       ctrl: ctrl,
       alt: alt,
       shift: shift,
       meta: meta,
       hasShortcutModifier: hasShortcutModifier,
+      type: TerminalKeyEventType.repeat,
     );
-    bool dispatchRepeat() {
-      if (!mounted) {
-        _stopHardwareKeyRepeat();
-        return false;
-      }
-      final repeatInput = _hardwareRepeatInput;
-      if (repeatInput == null) {
-        return false;
-      }
-      _ime.sendHardwareTerminalKey(
-        repeatInput.key,
-        ctrl: repeatInput.ctrl,
-        alt: repeatInput.alt,
-        shift: repeatInput.shift,
-        meta: repeatInput.meta,
-        hasShortcutModifier: repeatInput.hasShortcutModifier,
-        type: TerminalKeyEventType.repeat,
-      );
-      return true;
-    }
 
     _hardwareKeyRepeatStartTimer = Timer(
       terminalIosHardwareKeyRepeatStartDelay,
       () {
-        if (dispatchRepeat()) {
-          _hardwareKeyRepeatTimer = Timer.periodic(
-            terminalIosHardwareKeyRepeatInterval,
-            (_) => dispatchRepeat(),
-          );
-        }
+        // Set before the first repeat, so a stop that it causes cancels it.
+        _hardwareKeyRepeatTimer = Timer.periodic(
+          terminalIosHardwareKeyRepeatInterval,
+          (_) => sendRepeat(),
+        );
+        sendRepeat();
       },
     );
   }
@@ -729,7 +701,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
     _hardwareKeyRepeatStartTimer = null;
     _hardwareKeyRepeatTimer = null;
     _hardwareRepeatingLogicalKey = null;
-    _hardwareRepeatInput = null;
     if (logicalKey == null) {
       _ime.cancelAndroidBackspace();
       _textInputHandledHardwareKeys.clear();

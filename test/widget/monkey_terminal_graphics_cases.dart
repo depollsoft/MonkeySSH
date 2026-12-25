@@ -337,7 +337,7 @@ void registerMonkeyTerminalGraphicsTests() {
             height: 180,
             child: MonkeyTerminalView(
               terminal,
-              autoResize: false,
+              resizeTerminalToViewport: false,
               hardwareKeyboardOnly: true,
               liveOutputAutoScroll: false,
             ),
