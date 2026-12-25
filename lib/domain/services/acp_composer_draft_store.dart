@@ -287,15 +287,12 @@ class AcpComposerDraftStore {
   Future<void> follow(
     AcpComposerDraftIdentity from,
     AcpComposerDraftIdentity to,
-  ) {
-    final following = _following.then((_) => _follow(from, to));
-    _following = following.catchError((Object error) {
-      _log('follow_failed', error);
-    });
-    return following;
-  }
+  ) => _following.run(
+    () => _follow(from, to),
+    onError: (error, _) => _log('follow_failed', error),
+  );
 
-  Future<void> _following = Future<void>.value();
+  final _following = SerialTaskQueue();
 
   Future<void> _follow(
     AcpComposerDraftIdentity from,

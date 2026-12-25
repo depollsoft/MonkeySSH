@@ -658,6 +658,8 @@ abstract class _AsyncSettingsNotifier<T> extends Notifier<T> {
   bool _disposed = false;
   Future<void>? _initialization;
   var _stateRevision = 0;
+  Future<void> _writeChain = Future<void>.value();
+  int _latestWriteToken = 0;
 
   T get _defaultValue;
 
@@ -709,6 +711,24 @@ abstract class _AsyncSettingsNotifier<T> extends Notifier<T> {
   void _setPersistedState(T value) {
     _stateRevision++;
     state = value;
+  }
+
+  /// Publishes [value] at once and saves it with [write]. Writes run in
+  /// order, and one that a newer choice overtook is skipped.
+  Future<void> _publishThenPersist(
+    T value,
+    Future<void> Function() write,
+  ) async {
+    _setPersistedState(value);
+    final writeToken = ++_latestWriteToken;
+    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
+      if (_disposed || writeToken != _latestWriteToken) {
+        return;
+      }
+      await write();
+    });
+    _writeChain = nextWrite;
+    await nextWrite;
   }
 }
 
@@ -853,9 +873,6 @@ double clampFontSize(num size) => size.isFinite
 
 /// Notifier for font size with write capability.
 class FontSizeNotifier extends _AsyncSettingsNotifier<double> {
-  Future<void> _writeChain = Future<void>.value();
-  int _latestWriteToken = 0;
-
   @override
   double get _defaultValue => 14;
 
@@ -875,16 +892,10 @@ class FontSizeNotifier extends _AsyncSettingsNotifier<double> {
   /// Set the font size, clamped to the supported range.
   Future<void> setFontSize(double requestedSize) async {
     final size = clampFontSize(requestedSize);
-    _setPersistedState(size);
-    final writeToken = ++_latestWriteToken;
-    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
-      if (_disposed || writeToken != _latestWriteToken) {
-        return;
-      }
-      await _settings.setInt(SettingKeys.terminalFontSize, size.round());
-    });
-    _writeChain = nextWrite;
-    await nextWrite;
+    await _publishThenPersist(
+      size,
+      () => _settings.setInt(SettingKeys.terminalFontSize, size.round()),
+    );
   }
 }
 
@@ -952,35 +963,16 @@ final confirmMuxWindowCloseNotifierProvider = _booleanSettingsProvider(
 
 /// Notifier for large-screen mux sidebar expansion with optimistic updates
 /// and serialized persistence.
-class MuxSidebarExpandedNotifier extends _AsyncSettingsNotifier<bool> {
-  Future<void> _writeChain = Future<void>.value();
-  int _latestWriteToken = 0;
-
-  @override
-  bool get _defaultValue => false;
-
-  @override
-  bool? _tryLoadSync(SettingsService settings) => settings.isPreloaded
-      ? settings.peekBool(SettingKeys.muxSidebarExpanded)
-      : null;
-
-  @override
-  Future<bool> _loadValue(SettingsService settings) =>
-      settings.getBool(SettingKeys.muxSidebarExpanded);
+class MuxSidebarExpandedNotifier extends BooleanSettingsNotifier {
+  /// Creates the notifier for the mux sidebar setting.
+  MuxSidebarExpandedNotifier()
+    : super(SettingKeys.muxSidebarExpanded, defaultValue: false);
 
   /// Persists whether the large-screen mux sidebar should stay expanded.
-  Future<void> setExpanded({required bool expanded}) async {
-    _setPersistedState(expanded);
-    final writeToken = ++_latestWriteToken;
-    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
-      if (_disposed || writeToken != _latestWriteToken) {
-        return;
-      }
-      await _settings.setBool(SettingKeys.muxSidebarExpanded, value: expanded);
-    });
-    _writeChain = nextWrite;
-    await nextWrite;
-  }
+  Future<void> setExpanded({required bool expanded}) => _publishThenPersist(
+    expanded,
+    () => _settings.setBool(_key, value: expanded),
+  );
 }
 
 /// Provider for large-screen mux sidebar expansion with write capability.
@@ -1280,40 +1272,19 @@ bool defaultShowKeyboardToolbar(TargetPlatform platform) =>
 
 /// Notifier for terminal extended keyboard toolbar visibility with optimistic
 /// updates and serialized persistence.
-class ShowKeyboardToolbarNotifier extends _AsyncSettingsNotifier<bool> {
-  Future<void> _writeChain = Future<void>.value();
-  int _latestWriteToken = 0;
-
-  @override
-  bool get _defaultValue => defaultShowKeyboardToolbar(defaultTargetPlatform);
-
-  @override
-  bool? _tryLoadSync(SettingsService settings) => settings.isPreloaded
-      ? settings.peekBool(
-          SettingKeys.showKeyboardToolbar,
-          defaultValue: _defaultValue,
-        )
-      : null;
-
-  @override
-  Future<bool> _loadValue(SettingsService settings) => settings.getBool(
-    SettingKeys.showKeyboardToolbar,
-    defaultValue: _defaultValue,
-  );
+class ShowKeyboardToolbarNotifier extends BooleanSettingsNotifier {
+  /// Creates the notifier for the keyboard toolbar setting.
+  ShowKeyboardToolbarNotifier()
+    : super(
+        SettingKeys.showKeyboardToolbar,
+        defaultValue: defaultShowKeyboardToolbar(defaultTargetPlatform),
+      );
 
   /// Persists whether the terminal extended keyboard toolbar should be shown.
-  Future<void> setVisible({required bool visible}) async {
-    _setPersistedState(visible);
-    final writeToken = ++_latestWriteToken;
-    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
-      if (_disposed || writeToken != _latestWriteToken) {
-        return;
-      }
-      await _settings.setBool(SettingKeys.showKeyboardToolbar, value: visible);
-    });
-    _writeChain = nextWrite;
-    await nextWrite;
-  }
+  Future<void> setVisible({required bool visible}) => _publishThenPersist(
+    visible,
+    () => _settings.setBool(_key, value: visible),
+  );
 }
 
 /// Provider for terminal extended keyboard toolbar visibility with write

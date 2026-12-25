@@ -339,13 +339,8 @@ Future<void> _clearWithPlugin(PushNotificationClearRequest request) async {
 
 /// A 31-bit notification id derived from [collapse] (FNV-1a), stable across
 /// isolates and runs.
-int pushNotificationIdFor(String collapse) {
-  var hash = 0x811c9dc5;
-  for (final unit in utf8.encode(collapse)) {
-    hash = ((hash ^ unit) * 0x01000193) & 0xffffffff;
-  }
-  return hash & 0x7fffffff;
-}
+int pushNotificationIdFor(String collapse) =>
+    fnv1a32(utf8.encode(collapse)) & 0x7fffffff;
 
 Future<void> _postWithPlugin(PushNotificationPost post) async {
   try {

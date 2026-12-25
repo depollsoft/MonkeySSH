@@ -543,6 +543,13 @@ List<int> localNotificationSlots(
       slot,
 ];
 
+/// The 32-bit FNV-1a hash of [units], for notification ids that must stay the
+/// same across runs and isolates.
+int fnv1a32(Iterable<int> units) => units.fold(
+  0x811c9dc5,
+  (hash, unit) => ((hash ^ unit) * 0x01000193) & 0xffffffff,
+);
+
 /// A notification slot for one multiplexer window. A window has two, as its
 /// pushes do (see MonkeyMux's collapse key): one for a request its program
 /// waits on ([request], an approval or a question) and one for everything
@@ -562,11 +569,7 @@ int buildWindowNotificationId(
 }) {
   final value =
       'window|$hostId|$tmuxSessionName|$windowKey${request ? '|request' : ''}';
-  var hash = 0x811c9dc5;
-  for (final unit in utf8.encode(value)) {
-    hash = ((hash ^ unit) * 0x01000193) & 0xffffffff;
-  }
-  return 0x20000000 | (hash & 0x1fffffff);
+  return 0x20000000 | (fnv1a32(utf8.encode(value)) & 0x1fffffff);
 }
 
 /// Who posted the notification showing in each window slot (see
@@ -777,12 +780,7 @@ int acpNotificationIdFor(AcpNotificationPayload payload) {
   final value =
       '${payload.kind.name}|${payload.hostId}|${payload.providerId}|'
       '${payload.bridgeId}|${payload.acpSessionId}';
-  var hash = 0x811c9dc5;
-  for (final codeUnit in value.codeUnits) {
-    hash ^= codeUnit;
-    hash = (hash * 0x01000193) & 0xffffffff;
-  }
-  return 0x40000000 | (hash & 0x3fffffff);
+  return 0x40000000 | (fnv1a32(value.codeUnits) & 0x3fffffff);
 }
 
 /// Payload attached to an ACP agent notification.

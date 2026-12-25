@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'auth_service.dart';
+import 'serial_task_queue.dart';
 import 'settings_service.dart';
 
 /// Whether [platform] supports hiding the app window in the OS app switcher.
@@ -52,15 +53,12 @@ class AppPrivacyCoverService {
 
   final MethodChannel _channel;
   bool? _lastSentEnabled;
-  Future<void> _pendingUpdate = Future<void>.value();
+  final _updates = SerialTaskQueue();
 
   /// Updates the native app-switcher privacy cover state if supported on this
   /// platform.
-  Future<void> setEnabled({required bool enabled}) {
-    final next = _pendingUpdate.then((_) => _applyEnabled(enabled));
-    _pendingUpdate = next.catchError((Object _) {});
-    return next;
-  }
+  Future<void> setEnabled({required bool enabled}) =>
+      _updates.run(() => _applyEnabled(enabled));
 
   Future<void> _applyEnabled(bool enabled) async {
     if (!supportsAppSwitcherPrivacyCover(defaultTargetPlatform)) {

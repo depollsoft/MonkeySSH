@@ -181,31 +181,17 @@ class HostOrchestratorPolicyCoordinator {
 
     // Every recovered snapshot supersedes outstanding unverified leases,
     // including those for hosts that are now confirmed off.
-    if (recovering) _initialSnapshotRevision = ++_nextRevision;
-    if (prevMap == null) {
-      if (recovering) {
-        for (final entry in nextMap.entries) {
-          if (entry.value.agentOrchestrator) {
-            _bumpPolicyRevision(entry.key);
-            _scheduleSync(entry.key, enabled: true);
-            pendingConnectHosts.remove(entry.key);
-          }
-        }
-      } else {
-        _initialSnapshotRevision = ++_nextRevision;
-      }
-      for (final hostId in pendingConnectHosts) {
-        _scheduleSync(
-          hostId,
-          enabled: nextMap[hostId]?.agentOrchestrator ?? false,
-        );
-      }
-      return;
+    final isFirstSnapshot = prevMap == null && !recovering;
+    if (recovering || isFirstSnapshot) {
+      _initialSnapshotRevision = ++_nextRevision;
     }
 
-    final hostIds = {...prevMap.keys, ...nextMap.keys};
+    // The first snapshot changes no policy. It only answers waiting hosts.
+    final hostIds = isFirstSnapshot
+        ? const <int>{}
+        : {...?prevMap?.keys, ...nextMap.keys};
     for (final hostId in hostIds) {
-      final wasOrchestrator = prevMap[hostId]?.agentOrchestrator ?? false;
+      final wasOrchestrator = prevMap?[hostId]?.agentOrchestrator ?? false;
       final isOrchestrator = nextMap[hostId]?.agentOrchestrator ?? false;
       if (wasOrchestrator != isOrchestrator) {
         _bumpPolicyRevision(hostId);

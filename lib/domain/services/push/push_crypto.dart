@@ -85,17 +85,14 @@ Future<String> derivePushHostRef({
 }
 
 Future<SecretKey> _payloadKey({
-  required List<int> devicePrivateSeed,
-  required List<int> devicePublicKey,
-  required List<int> ephemeralPublicKey,
+  required List<int> privateSeed,
+  required List<int> remotePublicKey,
+  required List<int> salt,
 }) async {
-  final keyPair = await _x25519.newKeyPairFromSeed(devicePrivateSeed);
+  final keyPair = await _x25519.newKeyPairFromSeed(privateSeed);
   final shared = await _x25519.sharedSecretKey(
     keyPair: keyPair,
-    remotePublicKey: SimplePublicKey(
-      ephemeralPublicKey,
-      type: KeyPairType.x25519,
-    ),
+    remotePublicKey: SimplePublicKey(remotePublicKey, type: KeyPairType.x25519),
   );
   final sharedBytes = await shared.extractBytes();
   // A low-order ephemeral key forces an all-zero secret; refuse it.
@@ -104,7 +101,7 @@ Future<SecretKey> _payloadKey({
   }
   return Hkdf(hmac: Hmac.sha256(), outputLength: _keyBytes).deriveKey(
     secretKey: SecretKey(sharedBytes),
-    nonce: <int>[...ephemeralPublicKey, ...devicePublicKey],
+    nonce: salt,
     info: utf8.encode(pushPayloadInfo),
   );
 }
@@ -122,9 +119,9 @@ Future<Uint8List?> openPushPayload({
   try {
     final ephemeralPublic = sealed.sublist(0, _keyBytes);
     final key = await _payloadKey(
-      devicePrivateSeed: device.seed,
-      devicePublicKey: device.publicKey,
-      ephemeralPublicKey: ephemeralPublic,
+      privateSeed: device.seed,
+      remotePublicKey: ephemeralPublic,
+      salt: [...ephemeralPublic, ...device.publicKey],
     );
     final cipherEnd = sealed.length - _tagBytes;
     final plaintext = await AesGcm.with256bits().decrypt(
@@ -155,17 +152,11 @@ Future<String> sealPushPayloadForTesting({
   required List<int> nonce,
 }) async {
   final ephemeral = await pushDeviceKeyPairFromSeed(ephemeralSeed);
-  final keyPair = await _x25519.newKeyPairFromSeed(ephemeralSeed);
-  final shared = await _x25519.sharedSecretKey(
-    keyPair: keyPair,
-    remotePublicKey: SimplePublicKey(devicePublicKey, type: KeyPairType.x25519),
+  final key = await _payloadKey(
+    privateSeed: ephemeralSeed,
+    remotePublicKey: devicePublicKey,
+    salt: [...ephemeral.publicKey, ...devicePublicKey],
   );
-  final key = await Hkdf(hmac: Hmac.sha256(), outputLength: _keyBytes)
-      .deriveKey(
-        secretKey: SecretKey(await shared.extractBytes()),
-        nonce: <int>[...ephemeral.publicKey, ...devicePublicKey],
-        info: utf8.encode(pushPayloadInfo),
-      );
   final box = await AesGcm.with256bits().encrypt(
     plaintext,
     secretKey: key,
