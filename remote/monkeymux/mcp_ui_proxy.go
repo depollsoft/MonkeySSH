@@ -931,8 +931,11 @@ type mcpUiServerEntry struct {
 
 	mu        sync.Mutex
 	sessionID string
-	stdioConn *mcpUiStdioBridgeConn
-	httpProxy *mcpUiHTTPProxy
+	// stdioClaims counts the proxy connections that hold the entry, from the
+	// moment their token is looked up.
+	stdioClaims int
+	stdioConn   *mcpUiStdioBridgeConn
+	httpProxy   *mcpUiHTTPProxy
 }
 
 // usage reports whether the agent holds the server's proxy open, or anyone a
@@ -945,7 +948,13 @@ func (e *mcpUiServerEntry) usage() (connected bool, lastRequest int64) {
 		defer p.mu.RUnlock()
 		return p.openRequests > 0, p.lastRequest
 	}
-	return e.stdioConn != nil, 0
+	return e.stdioClaims > 0 || e.stdioConn != nil, 0
+}
+
+func (e *mcpUiServerEntry) releaseStdioClaim() {
+	e.mu.Lock()
+	e.stdioClaims--
+	e.mu.Unlock()
 }
 
 // closeIfIdle closes the server and reports true unless it is in use. The
@@ -954,7 +963,7 @@ func (e *mcpUiServerEntry) usage() (connected bool, lastRequest int64) {
 func (e *mcpUiServerEntry) closeIfIdle() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.stdioConn != nil {
+	if e.stdioClaims > 0 || e.stdioConn != nil {
 		return false
 	}
 	if e.httpProxy != nil {
@@ -1300,6 +1309,21 @@ func (b *acpBridge) rewriteSessionMcpServers(
 	if !b.isMcpUiEnabled() {
 		return raw, nil
 	}
+	// A setup that brings no wrapped servers also retires the session's
+	// earlier ones once the agent has answered it. Otherwise a session that
+	// holds every slot could never have its servers wrapped again.
+	track := func(entries []*mcpUiServerEntry) {
+		if requestID == "" {
+			return
+		}
+		state := b.ensureMcpUiState()
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if !state.closed {
+			state.pendingSetup[requestID] = mcpUiPendingSetup{method: method, entries: entries}
+		}
+	}
+	track(nil)
 	var msg map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return raw, nil
@@ -1393,20 +1417,7 @@ func (b *acpBridge) rewriteSessionMcpServers(
 		rollback()
 		return raw, nil
 	}
-	if requestID != "" && len(created) > 0 {
-		state := b.ensureMcpUiState()
-		state.mu.Lock()
-		if !state.closed {
-			if state.pendingSetup == nil {
-				state.pendingSetup = map[string]mcpUiPendingSetup{}
-			}
-			state.pendingSetup[requestID] = mcpUiPendingSetup{
-				method:  method,
-				entries: slices.Clone(created),
-			}
-		}
-		state.mu.Unlock()
-	}
+	track(slices.Clone(created))
 	return encodedMsg, rollback
 }
 
@@ -1610,7 +1621,9 @@ func (b *acpBridge) wrapHTTPMcpServer(
 	return rewritten, entry, true
 }
 
-func (b *acpBridge) lookupMcpUiServerByToken(token string) *mcpUiServerEntry {
+// claimMcpUiServerByToken returns the server a stdio proxy belongs to and
+// keeps it from being dropped until releaseStdioClaim.
+func (b *acpBridge) claimMcpUiServerByToken(token string) *mcpUiServerEntry {
 	if token == "" {
 		return nil
 	}
@@ -1631,6 +1644,11 @@ func (b *acpBridge) lookupMcpUiServerByToken(token string) *mcpUiServerEntry {
 		if len(candidate) == len(tokenBytes) && subtle.ConstantTimeCompare([]byte(candidate), tokenBytes) == 1 {
 			matched = entry
 		}
+	}
+	if matched != nil {
+		matched.mu.Lock()
+		matched.stdioClaims++
+		matched.mu.Unlock()
 	}
 	return matched
 }
@@ -1669,7 +1687,10 @@ func (b *acpBridge) handleMcpProxyConnection(
 		})
 		return
 	}
-	entry := b.lookupMcpUiServerByToken(hello.ClientToken)
+	entry := b.claimMcpUiServerByToken(hello.ClientToken)
+	if entry != nil {
+		defer entry.releaseStdioClaim()
+	}
 	if entry == nil || entry.transport != "stdio" {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
