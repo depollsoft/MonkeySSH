@@ -32,6 +32,61 @@ Widget _wrap(
   ),
 );
 
+AcpSessionState _session(
+  AcpTimeline timeline, {
+  required Map<String, AcpChildActivity> childStates,
+  Map<String, AcpLiveTool> liveTools = const {},
+}) => AcpSessionState(
+  key: AcpSessionKey.of(
+    hostId: 1,
+    providerId: 'claude',
+    bridgeId: 'bridge',
+    acpSessionId: 'root',
+  ),
+  providerLabel: 'Claude',
+  cwd: '/repo',
+  status: AcpConnectionStatus.ready,
+  createdAt: DateTime(2026),
+  lastActivityAt: DateTime(2026),
+  timeline: timeline,
+  childStates: childStates,
+  liveTools: liveTools,
+);
+
+p.AcpSubagentTranscriptEntry _agent(
+  String id,
+  String title, {
+  String status = 'Working',
+  String? parentId,
+}) => p.AcpSubagentTranscriptEntry(
+  id: 'sub-$id',
+  launchToolCallId: acpChildGroup(id),
+  parentToolCallId: parentId == null ? null : acpChildGroup(parentId),
+  sessionId: id,
+  owner: p.AcpStatusEntry(
+    id: 'owner-$id',
+    message: title,
+    subagentStatus: status,
+  ),
+  entries: const [],
+);
+
+Future<void> _pumpActivity(
+  WidgetTester tester, {
+  required List<AcpOngoingItem> items,
+  required List<p.AcpSubagentTranscriptEntry> agents,
+}) => tester.pumpWidget(
+  _wrap(
+    AcpOngoingActivityList(
+      items: items,
+      agents: agents,
+      onOpenAgent: (_) {},
+      onSelect: (_) {},
+      onStop: (_) {},
+    ),
+  ),
+);
+
 List<p.AcpTimelineEntry> _thread(AcpChildActivity live) {
   final builder = AcpTimelineBuilder()
     ..apply(
@@ -42,23 +97,8 @@ List<p.AcpTimelineEntry> _thread(AcpChildActivity live) {
         'description': 'general-purpose',
       }),
     );
-  final now = DateTime(2026);
   return mapAcpSessionTimeline(
-    AcpSessionState(
-      key: AcpSessionKey.of(
-        hostId: 1,
-        providerId: 'claude',
-        bridgeId: 'bridge',
-        acpSessionId: 'root',
-      ),
-      providerLabel: 'Claude',
-      cwd: '/repo',
-      status: AcpConnectionStatus.ready,
-      createdAt: now,
-      lastActivityAt: now,
-      timeline: builder.snapshot(),
-      childStates: {'child': live},
-    ),
+    _session(builder.snapshot(), childStates: {'child': live}),
   );
 }
 
@@ -253,20 +293,8 @@ void registerWidgetAcpSubagentControlsTests() {
                 'description': 'Scout',
               }),
             );
-          final now = DateTime(2026);
-          final session = AcpSessionState(
-            key: AcpSessionKey.of(
-              hostId: 1,
-              providerId: 'claude',
-              bridgeId: 'bridge',
-              acpSessionId: 'root',
-            ),
-            providerLabel: 'Claude',
-            cwd: '/repo',
-            status: AcpConnectionStatus.ready,
-            createdAt: now,
-            lastActivityAt: now,
-            timeline: builder.snapshot(),
+          final session = _session(
+            builder.snapshot(),
             childStates: {
               'codex-1': _live('running', canCancel: false),
               'dup-1': _live('idle', canCancel: false),
@@ -327,7 +355,6 @@ void registerWidgetAcpSubagentControlsTests() {
       'subagent panel nests subtasks and child subagents beneath their '
       'owning agent without duplicating tickers or owner names',
       (tester) async {
-        final now = DateTime(2026, 12, 5, 7, 34);
         final builder = AcpTimelineBuilder()
           ..apply(
             AcpActivityUpdate({
@@ -375,19 +402,8 @@ void registerWidgetAcpSubagentControlsTests() {
               'title': 'Codex · Review PR #1141',
             }),
           );
-        final session = AcpSessionState(
-          key: AcpSessionKey.of(
-            hostId: 1,
-            providerId: 'claude',
-            bridgeId: 'bridge',
-            acpSessionId: 'root',
-          ),
-          providerLabel: 'Claude',
-          cwd: '/repo',
-          status: AcpConnectionStatus.ready,
-          createdAt: now,
-          lastActivityAt: now,
-          timeline: builder.snapshot(),
+        final session = _session(
+          builder.snapshot(),
           childStates: {
             'claude': _live('running'),
             'verifier': _live('running'),
@@ -501,7 +517,6 @@ void registerWidgetAcpSubagentControlsTests() {
       'nested subagent panel stacks title, subtitle, then status cleanly at '
       'large text scale and keeps light-theme AA contrast',
       (tester) async {
-        final now = DateTime(2026, 12, 5, 7, 34);
         final builder = AcpTimelineBuilder()
           ..apply(
             AcpActivityUpdate({
@@ -526,19 +541,8 @@ void registerWidgetAcpSubagentControlsTests() {
             }),
             childSessionId: 'claude',
           );
-        final session = AcpSessionState(
-          key: AcpSessionKey.of(
-            hostId: 1,
-            providerId: 'claude',
-            bridgeId: 'bridge',
-            acpSessionId: 'root',
-          ),
-          providerLabel: 'Claude',
-          cwd: '/repo',
-          status: AcpConnectionStatus.ready,
-          createdAt: now,
-          lastActivityAt: now,
-          timeline: builder.snapshot(),
+        final session = _session(
+          builder.snapshot(),
           childStates: const {
             'claude': (
               status: 'running',
@@ -657,42 +661,11 @@ void registerWidgetAcpSubagentControlsTests() {
     testWidgets(
       'reordering subagents during dwell keeps still-dwelling tools hidden',
       (tester) async {
-        p.AcpSubagentTranscriptEntry makeAgent(
-          String id,
-          String title, {
-          String statusLabel = 'Working',
-        }) => p.AcpSubagentTranscriptEntry(
-          id: 'sub-$id',
-          launchToolCallId: acpChildGroup(id),
-          sessionId: id,
-          owner: p.AcpStatusEntry(
-            id: 'owner-$id',
-            message: title,
-            subagentStatus: statusLabel,
-          ),
-          entries: const [],
-        );
-
-        Future<void> render({
-          required List<AcpOngoingItem> items,
-          required List<p.AcpSubagentTranscriptEntry> agents,
-        }) => tester.pumpWidget(
-          _wrap(
-            AcpOngoingActivityList(
-              items: items,
-              agents: agents,
-              onOpenAgent: (_) {},
-              onSelect: (_) {},
-              onStop: (_) {},
-            ),
-          ),
-        );
-
-        final alpha = makeAgent('alpha', 'Alpha agent');
-        final beta = makeAgent('beta', 'Beta agent');
+        final alpha = _agent('alpha', 'Alpha agent');
+        final beta = _agent('beta', 'Beta agent');
 
         // Initial mount with both agents idle on tools.
-        await render(items: const [], agents: [alpha, beta]);
+        await _pumpActivity(tester, items: const [], agents: [alpha, beta]);
         await tester.pump();
 
         // Start a brand-new foreground tool on Alpha so it enters dwell.
@@ -705,7 +678,11 @@ void registerWidgetAcpSubagentControlsTests() {
           ownerGroupId: acpChildGroup('alpha'),
           startedAt: DateTime.now(),
         );
-        await render(items: [dwellingTool], agents: [alpha, beta]);
+        await _pumpActivity(
+          tester,
+          items: [dwellingTool],
+          agents: [alpha, beta],
+        );
         await tester.pump(const Duration(milliseconds: 100));
         expect(find.text('Run focused tests'), findsNothing);
 
@@ -717,7 +694,8 @@ void registerWidgetAcpSubagentControlsTests() {
           'Permission',
           AcpActivityRequestTarget('root-perm'),
         );
-        await render(
+        await _pumpActivity(
+          tester,
           items: [rootDecision, dwellingTool],
           agents: [alpha, beta],
         );
@@ -734,11 +712,12 @@ void registerWidgetAcpSubagentControlsTests() {
           const AcpActivityRequestTarget('beta-perm'),
           ownerGroupId: acpChildGroup('beta'),
         );
-        await render(
+        await _pumpActivity(
+          tester,
           items: [rootDecision, dwellingTool, betaDecision],
           agents: [
             alpha,
-            makeAgent('beta', 'Beta agent', statusLabel: 'Needs input'),
+            _agent('beta', 'Beta agent', status: 'Needs input'),
           ],
         );
         await tester.pump(const Duration(milliseconds: 100));
@@ -756,29 +735,10 @@ void registerWidgetAcpSubagentControlsTests() {
       'queued foreground tools share the dwell lifecycle across pending to '
       'running transitions',
       (tester) async {
-        final alpha = p.AcpSubagentTranscriptEntry(
-          id: 'sub-alpha',
-          launchToolCallId: acpChildGroup('alpha'),
-          sessionId: 'alpha',
-          owner: const p.AcpStatusEntry(
-            id: 'owner-alpha',
-            message: 'Alpha agent',
-            subagentStatus: 'Working',
-          ),
-          entries: const [],
-        );
+        final alpha = _agent('alpha', 'Alpha agent');
 
-        Future<void> render(List<AcpOngoingItem> items) => tester.pumpWidget(
-          _wrap(
-            AcpOngoingActivityList(
-              items: items,
-              agents: [alpha],
-              onOpenAgent: (_) {},
-              onSelect: (_) {},
-              onStop: (_) {},
-            ),
-          ),
-        );
+        Future<void> render(List<AcpOngoingItem> items) =>
+            _pumpActivity(tester, items: items, agents: [alpha]);
 
         await render(const []);
         await tester.pump();
@@ -826,17 +786,7 @@ void registerWidgetAcpSubagentControlsTests() {
       'completed running tool does not reappear after remaining background '
       'work finishes',
       (tester) async {
-        final alpha = p.AcpSubagentTranscriptEntry(
-          id: 'sub-alpha',
-          launchToolCallId: acpChildGroup('alpha'),
-          sessionId: 'alpha',
-          owner: const p.AcpStatusEntry(
-            id: 'owner-alpha',
-            message: 'Alpha agent',
-            subagentStatus: 'Working',
-          ),
-          entries: const [],
-        );
+        final alpha = _agent('alpha', 'Alpha agent');
         final runningTool = AcpOngoingItem(
           AcpActivityKind.tool,
           AcpActivityPhase.running,
@@ -856,17 +806,8 @@ void registerWidgetAcpSubagentControlsTests() {
           subtitle: 'Until stopped',
         );
 
-        Future<void> render(List<AcpOngoingItem> items) => tester.pumpWidget(
-          _wrap(
-            AcpOngoingActivityList(
-              items: items,
-              agents: [alpha],
-              onOpenAgent: (_) {},
-              onSelect: (_) {},
-              onStop: (_) {},
-            ),
-          ),
-        );
+        Future<void> render(List<AcpOngoingItem> items) =>
+            _pumpActivity(tester, items: items, agents: [alpha]);
 
         // Mount with both an active tool and an ongoing watch.
         await render([runningTool, watchItem]);
@@ -895,29 +836,8 @@ void registerWidgetAcpSubagentControlsTests() {
       'single-line nested subtask and compact subagent without Stop keep 48dp '
       'hit targets',
       (tester) async {
-        final parent = p.AcpSubagentTranscriptEntry(
-          id: 'sub-parent',
-          launchToolCallId: acpChildGroup('parent'),
-          sessionId: 'parent',
-          owner: const p.AcpStatusEntry(
-            id: 'owner-parent',
-            message: 'Parent agent',
-            subagentStatus: 'Working',
-          ),
-          entries: const [],
-        );
-        final childAgent = p.AcpSubagentTranscriptEntry(
-          id: 'sub-child',
-          launchToolCallId: acpChildGroup('child'),
-          parentToolCallId: acpChildGroup('parent'),
-          sessionId: 'child',
-          owner: const p.AcpStatusEntry(
-            id: 'owner-child',
-            message: 'Compact child',
-            subagentStatus: 'Working',
-          ),
-          entries: const [],
-        );
+        final parent = _agent('parent', 'Parent agent');
+        final childAgent = _agent('child', 'Compact child', parentId: 'parent');
         final subtask = AcpOngoingItem(
           AcpActivityKind.tool,
           AcpActivityPhase.running,
@@ -962,17 +882,7 @@ void registerWidgetAcpSubagentControlsTests() {
       'scroll cues exclude bottom safe-area inset so rows extending below the '
       'safe boundary still reveal scroll affordances',
       (tester) async {
-        final parent = p.AcpSubagentTranscriptEntry(
-          id: 'sub-parent',
-          launchToolCallId: acpChildGroup('parent'),
-          sessionId: 'parent',
-          owner: const p.AcpStatusEntry(
-            id: 'owner-parent',
-            message: 'Parent agent',
-            subagentStatus: 'Working',
-          ),
-          entries: const [],
-        );
+        final parent = _agent('parent', 'Parent agent');
         final items = [
           for (var i = 1; i <= 3; i++)
             AcpOngoingItem(

@@ -4,8 +4,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_composer_draft.dart';
-import 'package:monkeyssh/domain/models/acp_session_keys.dart';
-import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_restored_draft_banner.dart';
@@ -14,34 +12,23 @@ import '../helpers/tooltip_finder.dart';
 import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
-AcpSessionKey _key() => AcpSessionKey.of(
-  hostId: 1,
-  providerId: 'copilot',
-  bridgeId: 'bridge',
-  acpSessionId: 'session',
-);
-
 AcpComposerController _restoredController(
   RecordingAcpSessionManager manager, {
+  String text = 'Summarise the failing CI run',
   int unavailable = 0,
-}) {
-  final now = DateTime(2026);
-  return AcpComposerController(
-    manager: manager,
-    sessionKey: _key(),
-    initialSession: AcpSessionState(
-      key: _key(),
-      providerLabel: 'Copilot',
-      cwd: '/home',
-      status: AcpConnectionStatus.ready,
-      createdAt: now,
-      lastActivityAt: now,
-    ),
-  )..restoreDraft(
-    AcpComposerDraftSnapshot(text: 'Summarise the failing CI run'),
-    notice: AcpRestoredDraftNotice(unavailableAttachmentCount: unavailable),
-  );
-}
+  List<String> unavailableNames = const [],
+}) =>
+    AcpComposerController(
+      manager: manager,
+      sessionKey: fakeAcpKey(),
+      initialSession: fakeAcpSession(),
+    )..restoreDraft(
+      AcpComposerDraftSnapshot(text: text),
+      notice: AcpRestoredDraftNotice(
+        unavailableAttachmentCount: unavailable,
+        unavailableAttachmentNames: unavailableNames,
+      ),
+    );
 
 Future<void> _pump(
   WidgetTester tester,
@@ -186,26 +173,12 @@ void registerWidgetAcpRestoredDraftBannerTests() {
       tester,
     ) async {
       final manager = RecordingAcpSessionManager();
-      final now = DateTime(2026);
-      final controller =
-          AcpComposerController(
-            manager: manager,
-            sessionKey: _key(),
-            initialSession: AcpSessionState(
-              key: _key(),
-              providerLabel: 'Copilot',
-              cwd: '/home',
-              status: AcpConnectionStatus.ready,
-              createdAt: now,
-              lastActivityAt: now,
-            ),
-          )..restoreDraft(
-            AcpComposerDraftSnapshot(text: ''),
-            notice: const AcpRestoredDraftNotice(
-              unavailableAttachmentCount: 1,
-              unavailableAttachmentNames: ['Pasted image.png'],
-            ),
-          );
+      final controller = _restoredController(
+        manager,
+        text: '',
+        unavailable: 1,
+        unavailableNames: ['Pasted image.png'],
+      );
       addTearDown(controller.dispose);
       await _pump(tester, controller);
 
