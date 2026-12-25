@@ -541,14 +541,12 @@ const _sftpLanguageDisplayNames = <String, String>{
   'graphql': 'GraphQL',
   'groovy': 'Groovy',
   'haskell': 'Haskell',
-  'hcl': 'HCL',
   'ini': 'INI / TOML',
   'java': 'Java',
   'javascript': 'JavaScript',
   'json': 'JSON',
   'julia': 'Julia',
   'kotlin': 'Kotlin',
-  'latex': 'LaTeX',
   'less': 'Less',
   'lua': 'Lua',
   'makefile': 'Makefile',
@@ -571,12 +569,12 @@ const _sftpLanguageDisplayNames = <String, String>{
   'sql': 'SQL',
   'swift': 'Swift',
   'tcl': 'Tcl',
+  'tex': 'LaTeX',
   'typescript': 'TypeScript',
   'vbnet': 'VB.NET',
   'x86asm': 'Assembly',
   'xml': 'HTML / XML',
   'yaml': 'YAML',
-  'zig': 'Zig',
 };
 
 /// Formats the snackbar message shown after copying a remote path.

@@ -60,7 +60,6 @@ const _extensionLanguages = <String, String>{
   '.mm': 'objectivec',
   '.rs': 'rust',
   '.go': 'go',
-  '.zig': 'zig',
   '.asm': 'x86asm',
   '.s': 'x86asm',
 
@@ -105,7 +104,7 @@ const _extensionLanguages = <String, String>{
   // Markup / documentation
   '.md': 'markdown',
   '.markdown': 'markdown',
-  '.tex': 'latex',
+  '.tex': 'tex',
   '.rst': 'plaintext',
 
   // Database
@@ -113,8 +112,6 @@ const _extensionLanguages = <String, String>{
 
   // DevOps / infra
   '.dockerfile': 'dockerfile',
-  '.tf': 'hcl',
-  '.hcl': 'hcl',
   '.cmake': 'cmake',
 
   // Misc
