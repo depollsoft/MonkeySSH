@@ -1094,7 +1094,7 @@ class _ToolCallDetails extends StatelessWidget {
     final rawOutput = toolCall.rawOutput?.trim();
     if (rawOutput == null || rawOutput.isEmpty) return null;
     final alreadyDisplayed = switch (presentation) {
-      AcpEditToolPresentation() => false,
+      final AcpEditToolPresentation p => p.textBeforeDiffs.isNotEmpty,
       AcpSearchToolPresentation() => false,
       final AcpReadToolPresentation p => p.content?.trim().isNotEmpty ?? false,
       final AcpFetchToolPresentation p => p.content?.trim().isNotEmpty ?? false,

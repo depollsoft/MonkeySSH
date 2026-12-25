@@ -136,6 +136,40 @@ void main() {
       expect(find.textContaining('compiling...'), findsOneWidget);
     });
 
+    for (final status in [AcpToolStatus.completed, AcpToolStatus.failed]) {
+      testWidgets('shows the text before the diffs once when ${status.name}', (
+        tester,
+      ) async {
+        await tester.pumpWidget(
+          _wrap(
+            AcpToolCallView(
+              initiallyExpanded: true,
+              toolCall: AcpToolCall(
+                id: 'text-and-diff',
+                title: 'Edit files',
+                kind: AcpToolKind.edit,
+                status: status,
+                rawOutput: 'On branch main',
+                presentation: AcpEditToolPresentation(
+                  textBeforeDiffs: 'On branch main',
+                  diffs: const [
+                    AcpDiff(path: 'a.txt', unifiedDiff: '@@ -1 +1 @@\n-a\n+b'),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          find.textContaining('On branch main', findRichText: true),
+          findsOneWidget,
+        );
+        expect(find.byType(AcpDiffView), findsOneWidget);
+      });
+    }
+
     testWidgets('renders edit presentation with diff stats and tappable path', (
       tester,
     ) async {

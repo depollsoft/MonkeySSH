@@ -2455,10 +2455,22 @@ AcpToolCallEntry _mapToolCall(
     );
     if (synthesized.isNotEmpty) diffs.addAll(synthesized);
   }
-  final rawOutput = textualDiffs.isEmpty ? selectedRawOutput : null;
+  // Several diffs are cut out of the output; the text before them, such as
+  // what `git status && git diff` prints first, is still the tool's output.
+  final diffStart = textualDiffs.isEmpty
+      ? 0
+      : selectedRawOutput!.indexOf(textualDiffs.first.unifiedDiff);
+  final textBeforeDiffs = diffStart > 0
+      ? selectedRawOutput!.substring(0, diffStart).trimRight()
+      : '';
+  final rawOutput = textualDiffs.isEmpty
+      ? selectedRawOutput
+      : textBeforeDiffs.isEmpty
+      ? null
+      : textBeforeDiffs;
   final presentationVisibleBlocks = textualDiffs.isEmpty
       ? rawVisibleOutputBlocks
-      : const <String>[];
+      : [?rawOutput];
   final terminalIdList = terminalIds.toList();
   final displayTerminalList = displayTerminalsById.values.toList(
     growable: false,
@@ -2491,6 +2503,7 @@ AcpToolCallEntry _mapToolCall(
     selectedRawOutput: rawOutput,
     rawOutputIsStructured: textualDiffs.isEmpty && rawOutputIsStructured,
     diffs: diffs,
+    textBeforeDiffs: textBeforeDiffs,
     locations: mappedLocations,
     terminalIds: terminalIdList,
     displayTerminals: displayTerminalList,

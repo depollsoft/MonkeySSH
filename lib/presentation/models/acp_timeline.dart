@@ -1248,6 +1248,7 @@ final class AcpEditToolPresentation extends AcpToolPresentation {
   /// Creates an edit tool presentation.
   AcpEditToolPresentation({
     required List<AcpDiff> diffs,
+    this.textBeforeDiffs = '',
     this.addedLines = 0,
     this.removedLines = 0,
     this.isNewFile = false,
@@ -1256,6 +1257,9 @@ final class AcpEditToolPresentation extends AcpToolPresentation {
 
   /// Unified diffs associated with this edit.
   final List<AcpDiff> diffs;
+
+  /// What the tool printed before [diffs], or empty.
+  final String textBeforeDiffs;
 
   /// Total added lines across [diffs].
   final int addedLines;
@@ -1272,6 +1276,7 @@ final class AcpEditToolPresentation extends AcpToolPresentation {
   @override
   List<Object?> get props => [
     diffs,
+    textBeforeDiffs,
     addedLines,
     removedLines,
     isNewFile,

@@ -8,6 +8,8 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+import 'package:monkeyssh/presentation/models/acp_tool_presentation_mapper.dart'
+    show countAcpDiffChanges;
 
 AcpSessionState _stateForTool(AcpToolCallEntry entry) {
   final now = DateTime.utc(2026, 3, 1, 12);
@@ -262,33 +264,46 @@ void registerAcpToolPresentationMapperTests() {
       },
     );
 
-    for (final (name, header) in [
-      ('git diffs', (String file) => 'diff --git a/$file b/$file\n'),
-      ('plain diffs', (String file) => ''),
+    for (final (tool, kind) in [
+      ('edit', AcpToolKind.edit),
+      ('command', AcpToolKind.execute),
     ]) {
-      test('keeps the text before several $name', () {
-        String diff(String file) =>
-            '${header(file)}--- a/$file\n+++ b/$file\n@@ -1 +1 @@\n-one\n+two\n';
-        final call = _mapOne(
-          AcpToolCallEntry(
-            toolCallId: 'status-and-diff',
-            order: 0,
-            toolKind: AcpToolKind.execute,
-            status: AcpToolStatus.completed,
-            content: [
-              AcpToolContentBlock(
-                content: AcpTextContent(
-                  'On branch main\n${diff('a.txt')}${diff('b.txt')}',
+      for (final (name, header) in [
+        ('git diffs', (String file) => 'diff --git a/$file b/$file\n'),
+        ('plain diffs', (String file) => ''),
+      ]) {
+        test('keeps the text before several $name of a $tool call', () {
+          // Neither line may count as an added line or name a file.
+          const before = '+ git status\n+++ On branch main';
+          String diff(String file) =>
+              '${header(file)}--- a/$file\n+++ b/$file\n'
+              '@@ -1 +1 @@\n-one\n+two\n';
+          final call = _mapOne(
+            AcpToolCallEntry(
+              toolCallId: 'status-and-diff',
+              order: 0,
+              toolKind: kind,
+              status: AcpToolStatus.completed,
+              content: [
+                AcpToolContentBlock(
+                  content: AcpTextContent(
+                    '$before\n${diff('a.txt')}${diff('b.txt')}',
+                  ),
                 ),
-              ),
-            ],
-          ),
-        );
+              ],
+            ),
+          );
 
-        expect(call.diffs.map((d) => d.path), ['a.txt', 'b.txt']);
-        expect(call.diffs.first.unifiedDiff, startsWith('On branch main\n'));
-        expect(call.diffs.last.unifiedDiff, isNot(contains('On branch main')));
-      });
+          expect(call.diffs.map((d) => d.path), ['a.txt', 'b.txt']);
+          expect(countAcpDiffChanges(call.diffs), (added: 2, removed: 2));
+          expect(call.rawOutput, before);
+          expect(switch (call.presentation) {
+            final p.AcpCommandToolPresentation shell => shell.primaryOutput,
+            final p.AcpEditToolPresentation edit => edit.textBeforeDiffs,
+            _ => null,
+          }, before);
+        });
+      }
     }
 
     test(

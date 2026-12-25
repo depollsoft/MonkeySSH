@@ -493,8 +493,7 @@ List<AcpDiff> extractAcpDiffsFromText(String output) {
   if (gitDiffStarts.length > 1) {
     final diffs = <AcpDiff>[];
     for (var i = 0; i < gitDiffStarts.length; i++) {
-      // The first diff keeps the text before it, as a single diff does.
-      final start = diffs.isEmpty ? 0 : gitDiffStarts[i];
+      final start = gitDiffStarts[i];
       final end = i + 1 < gitDiffStarts.length
           ? gitDiffStarts[i + 1]
           : output.length;
@@ -514,7 +513,7 @@ List<AcpDiff> extractAcpDiffsFromText(String output) {
   if (fileHeaderStarts.length > 1) {
     final diffs = <AcpDiff>[];
     for (var i = 0; i < fileHeaderStarts.length; i++) {
-      final start = diffs.isEmpty ? 0 : fileHeaderStarts[i];
+      final start = fileHeaderStarts[i];
       final end = i + 1 < fileHeaderStarts.length
           ? fileHeaderStarts[i + 1]
           : output.length;
@@ -927,6 +926,7 @@ AcpToolPresentation? buildAcpToolPresentation({
   required List<AcpToolLocation> locations,
   required List<String> terminalIds,
   required int maxToolTextChars,
+  String textBeforeDiffs = '',
   List<AcpDisplayTerminal> displayTerminals = const [],
   Map<String, Object?>? rawOutputMap,
   String? promotedReason,
@@ -1001,6 +1001,7 @@ AcpToolPresentation? buildAcpToolPresentation({
         );
     return AcpEditToolPresentation(
       diffs: diffs,
+      textBeforeDiffs: textBeforeDiffs,
       addedLines: counts.added,
       removedLines: counts.removed,
       isNewFile: isNewFile,
