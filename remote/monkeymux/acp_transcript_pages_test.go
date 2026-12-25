@@ -5,10 +5,12 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func historyTestUpdate(sessionID, kind, fields string) string {
@@ -312,6 +314,56 @@ func TestAcpHistoryPlacesSubagentsWhereTheyStarted(t *testing.T) {
 		[]string{"prompt 0", "tool 0", "done t0", "answer 0", "child child", "from the child"})
 }
 
+// A subagent can work for much longer than one page.
+func TestAcpHistoryPageNamesWhoseWorkItHas(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 1, 10)
+	publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
+	publishTranscriptTest(t, bridge, childAnnouncement("child", "grandchild"))
+	publishTranscriptTest(t, bridge, childAnnouncement("root", "silent"))
+	publishHistoryTurns(t, bridge, 1, 12, 100*1024)
+	publishTranscriptTest(t, bridge, sessionChunk("grandchild", "still at it"))
+	publishHistoryTurns(t, bridge, 13, 1, 10)
+
+	attach := attachHistoryTest(t, bridge)
+	epoch := attach.request(acpHistoryRequest{Op: "index"}).Epoch
+	first := attach.request(acpHistoryRequest{Op: "page", Epoch: epoch})
+	if want := map[string]string{"child": "root", "grandchild": "child", "silent": "root"}; !maps.Equal(first.Parents, want) {
+		t.Errorf("the first page names %v, want %v", first.Parents, want)
+	}
+	last := attach.request(acpHistoryRequest{Op: "page", Epoch: epoch, Before: &bridge.transcript.serial})
+	said := historyTestSaid(t, last.Frames)
+	if !slices.Contains(said, "still at it") || slices.Contains(said, "child child") {
+		t.Fatalf("the last page says %q", said)
+	}
+	if want := map[string]string{"child": "root", "grandchild": "child"}; !maps.Equal(last.Parents, want) {
+		t.Errorf("the last page names %v, want %v", last.Parents, want)
+	}
+}
+
+func TestAcpHistoryIndexListsEveryPrompt(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	const count = 6000
+	for turn := range count {
+		publishTranscriptTest(t, bridge, historyTestText("user_message_chunk", fmt.Sprintf("u%d", turn),
+			fmt.Sprintf("prompt %d %s", turn, strings.Repeat("x", 200))))
+	}
+	index := attachHistoryTest(t, bridge).request(acpHistoryRequest{Op: "index"})
+	if len(index.Prompts) != count {
+		t.Fatalf("%d of %d prompts", len(index.Prompts), count)
+	}
+	runes := 0
+	for turn, prompt := range index.Prompts {
+		if !strings.HasPrefix(prompt.Text, fmt.Sprintf("prompt %d ", turn)) {
+			t.Fatalf("prompt %d is %q", turn, prompt.Text)
+		}
+		runes += utf8.RuneCountInString(prompt.Text)
+	}
+	if runes > acpHistoryIndexRunes {
+		t.Errorf("the index has %d characters", runes)
+	}
+}
+
 func TestAcpHistoryRefusesPositionsOfAReplacedConversation(t *testing.T) {
 	bridge := newHistoryTestBridge(t)
 	publishHistoryTurns(t, bridge, 0, 120, 100*1024)
@@ -377,6 +429,68 @@ func TestAcpTranscriptOlderViewIsNotToldItHasASpilledConversation(t *testing.T) 
 		}
 		return
 	}
+}
+
+func limitSpillTest(t *testing.T, total, file int64) {
+	t.Helper()
+	previousTotal, previousFile := acpSpillMaxBytes, acpSpillFileMaxBytes
+	acpSpillMaxBytes, acpSpillFileMaxBytes = total, file
+	t.Cleanup(func() { acpSpillMaxBytes, acpSpillFileMaxBytes = previousTotal, previousFile })
+}
+
+// allHistorySaid pages through a conversation from its first message.
+func allHistorySaid(t *testing.T, attach historyTestAttach) []string {
+	t.Helper()
+	epoch := attach.request(acpHistoryRequest{Op: "index"}).Epoch
+	var said []string
+	for from := uint64(0); ; {
+		page := attach.request(acpHistoryRequest{Op: "page", Epoch: epoch, From: from})
+		if page.To <= page.From {
+			return said
+		}
+		from = page.To
+		said = append(said, historyTestSaid(t, page.Frames)...)
+	}
+}
+
+// Once the files are full, a conversation loses its start and never a part
+// from its middle.
+func TestAcpSpillLosesTheOldestMessagesFirst(t *testing.T) {
+	limitSpillTest(t, 4*1024*1024, 1024*1024)
+	bridge := newHistoryTestBridge(t)
+	said := publishHistoryTurns(t, bridge, 0, 250, 100*1024)
+
+	attach := attachHistoryTest(t, bridge)
+	if attach.request(acpHistoryRequest{Op: "index"}).Complete {
+		t.Error("the conversation is called complete")
+	}
+	kept := allHistorySaid(t, attach)
+	// What is in memory, and most of what fits in the files.
+	if len(kept) < 4*100 || len(kept) >= len(said) {
+		t.Fatalf("%d of %d messages are left", len(kept), len(said))
+	}
+	assertHistorySaid(t, kept, said[len(said)-len(kept):])
+	var size int64
+	for _, file := range bridge.transcript.spills {
+		size += file.size
+	}
+	if size > acpSpillMaxBytes || bridge.transcript.bytes > acpTranscriptTailMaxBytes {
+		t.Errorf("%d bytes in files, %d in memory", size, bridge.transcript.bytes)
+	}
+}
+
+// A load that does not fit costs itself its start, and not the history that
+// is still there if it fails.
+func TestAcpSpillOfALoadLeavesTheEarlierHistory(t *testing.T) {
+	limitSpillTest(t, 5*1024*1024, 1024*1024)
+	bridge := newHistoryTestBridge(t)
+	said := publishHistoryTurns(t, bridge, 0, 110, 100*1024)
+
+	trackTranscriptTestRequest(t, bridge,
+		`{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":"root","cwd":"/"}}`)
+	publishHistoryTurns(t, bridge, 0, 250, 100*1024)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","error":{"code":-32603,"message":"no"}}`)
+	assertHistorySaid(t, allHistorySaid(t, attachHistoryTest(t, bridge)), said)
 }
 
 func TestAcpSpillFilesEndWithTheBridge(t *testing.T) {

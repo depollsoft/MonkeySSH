@@ -16,13 +16,17 @@ import (
 // The file is private to the bridge: only its user can read it, and it has no
 // name once it is open, or goes when the bridge ends where that is impossible.
 
-const (
+// Tests use smaller files.
+var (
 	// acpSpillMaxBytes bounds the files of one bridge. Past it the oldest
 	// entries are lost, as they are when no file can be written.
-	acpSpillMaxBytes = 512 * 1024 * 1024
+	acpSpillMaxBytes int64 = 512 * 1024 * 1024
 	// acpSpillFileMaxBytes is where the next file starts. A file is deleted as
 	// a whole, once nothing in it is part of the transcript any more.
-	acpSpillFileMaxBytes = 64 * 1024 * 1024
+	acpSpillFileMaxBytes int64 = 64 * 1024 * 1024
+)
+
+const (
 	// acpSpillStepBytes is how far below its budget the memory is brought at
 	// once, so that not every message of a long turn walks the transcript.
 	acpSpillStepBytes = 256 * 1024
@@ -152,6 +156,40 @@ func (b *acpBridge) writeSpillLocked(data json.RawMessage) (acpSpilledData, erro
 	current.size += int64(len(data))
 	current.refs++
 	return spilled, nil
+}
+
+// forgetOldestSpillLocked removes the oldest entries of the transcript, up to
+// the last one whose data is in the oldest file, and returns them. With staged
+// they are those of a load that is under way, and of the rest otherwise: a load
+// never costs the history that it would replace.
+func (b *acpBridge) forgetOldestSpillLocked(staged bool) []*acpTranscriptEntry {
+	var oldest *acpSpillFile
+	last := -1
+	for index, entry := range b.transcript.entries {
+		file := entry.spilled.file
+		if file == nil || (b.stagedLoadLocked(entry) != nil) != staged {
+			continue
+		}
+		if oldest == nil {
+			oldest = file
+		}
+		if file == oldest {
+			last = index
+		}
+	}
+	var forgotten []*acpTranscriptEntry
+	b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
+		if index > last || acpSessionStateKind(entry.kind) || (b.stagedLoadLocked(entry) != nil) != staged {
+			return false
+		}
+		forgotten = append(forgotten, entry)
+		return true
+	})
+	if len(forgotten) > 0 {
+		// There can be room for a file now.
+		b.transcript.spillFailed = false
+	}
+	return forgotten
 }
 
 // releaseSpillLocked gives up one hold on a file, and deletes the file with

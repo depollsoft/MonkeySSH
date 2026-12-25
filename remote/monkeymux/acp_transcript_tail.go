@@ -683,13 +683,26 @@ func (b *acpBridge) trimTranscriptLocked() {
 			inFlight := entry.load != nil && b.transcript.loads[entry.load.id] == entry.load
 			return index < newest && !acpSessionStateKind(entry.kind) && inFlight == staged
 		}
-		for index, entry := range b.transcript.entries {
-			if b.transcript.bytes <= budget-acpSpillStepBytes {
-				return
+		spill := func() bool {
+			for index, entry := range b.transcript.entries {
+				if b.transcript.bytes <= budget-acpSpillStepBytes {
+					return true
+				}
+				if evictable(index, entry) && !b.spillEntryLocked(entry) {
+					return false
+				}
 			}
-			if evictable(index, entry) && !b.spillEntryLocked(entry) {
+			return true
+		}
+		// Where nothing more fits, the oldest entries make room. Dropping the
+		// newer ones that are still in memory would leave a gap.
+		for !spill() {
+			forgotten := b.forgetOldestSpillLocked(staged)
+			if len(forgotten) == 0 {
 				break
 			}
+			lost = append(lost, forgotten...)
+			newest = len(b.transcript.entries) - 1
 		}
 		b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
 			if b.transcript.bytes <= budget || entry.spilled.file != nil || !evictable(index, entry) {

@@ -30,8 +30,12 @@ const (
 	// one wire frame. The pictures in it hardly compress.
 	acpHistoryPageMaxBytes = acpMaxFrameBytes / 2
 	acpHistoryPromptRunes  = 160
-	acpHistoryPromptsMax   = 5000
-	acpHistoryAnchorsMax   = 64
+	// acpHistoryIndexRunes bounds the text of an index. It lists every prompt,
+	// and says less of each when there are very many, but enough for the app to
+	// tell the messages that MonkeyMux wrote.
+	acpHistoryIndexRunes     = 5000 * acpHistoryPromptRunes
+	acpHistoryPromptMinRunes = 64
+	acpHistoryAnchorsMax     = 64
 )
 
 type acpHistoryRequest struct {
@@ -78,6 +82,9 @@ type acpHistoryReply struct {
 	First bool   `json:"first,omitempty"`
 	// Frames are the page's notifications as the agent sent them.
 	Frames []json.RawMessage `json:"frames,omitempty"`
+	// Parents has, for each subagent heard from in Frames and those above it,
+	// the session that started it, which can be on another page.
+	Parents map[string]string `json:"parents,omitempty"`
 }
 
 // acpHistoryUnits says where the message, tool call or other unit begins that
@@ -399,7 +406,15 @@ func (b *acpBridge) historyIndexLocked(request acpHistoryRequest) acpHistoryRepl
 			break
 		}
 	}
-	reply.Prompts = prompts[max(0, len(prompts)-acpHistoryPromptsMax):]
+	if count := len(prompts); count*acpHistoryPromptRunes > acpHistoryIndexRunes {
+		limit := max(acpHistoryIndexRunes/count, acpHistoryPromptMinRunes)
+		for index := range prompts {
+			if text := []rune(prompts[index].Text); len(text) > limit {
+				prompts[index].Text = string(text[:limit])
+			}
+		}
+	}
+	reply.Prompts = prompts
 	return reply
 }
 
@@ -483,9 +498,23 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 		spilled acpSpilledData
 	}
 	var frames []frame
+	heard := func(sessionID string) {
+		for sessionID != request.SessionID && reply.Parents[sessionID] == "" {
+			parent := b.childParentLocked(sessionID)
+			if parent == "" {
+				return
+			}
+			if reply.Parents == nil {
+				reply.Parents = map[string]string{}
+			}
+			reply.Parents[sessionID] = parent
+			sessionID = parent
+		}
+	}
 	children := b.historyChildrenLocked(belongs, reply, request.Before == nil && last == len(spans))
 	announce := func(until uint64) {
 		for len(children) > 0 && children[0].announcedAt <= until {
+			heard(children[0].Update.Child)
 			frames = append(frames, frame{data: acpChildAnnouncement(children[0])})
 			children = children[1:]
 		}
@@ -498,6 +527,7 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 			continue
 		}
 		announce(entry.serial)
+		heard(entry.sessionID)
 		if file := entry.spilled.file; file != nil {
 			file.refs++
 			frames = append(frames, frame{spilled: entry.spilled})
