@@ -931,6 +931,29 @@ func TestHandoffTaskSendSwitchesOptionsAndKeepsSessionOnError(t *testing.T) {
 	}
 }
 
+func TestHandoffTaskSendSwitchesBackAModeTheAgentChanged(t *testing.T) {
+	child := newHandoffTestAgent(t, "Turn done.")
+	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+		`{"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"plan","name":"Plan"},{"value":"code","name":"Code"}]}` +
+		`]}`
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Draft a plan","wait_seconds":10}`); isErr {
+		t.Fatal(text)
+	}
+	child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"code"}}}`)
+	if text, isErr := rig.call("task_send", `{"task_id":"t1","message":"Plan again","mode":"plan","wait_seconds":10}`); isErr {
+		t.Fatal(text)
+	}
+	select {
+	case call := <-child.modelCalls:
+		if !strings.Contains(call, `"configId":"mode"`) || !strings.Contains(call, `"value":"plan"`) {
+			t.Fatalf("mode call = %s", call)
+		}
+	default:
+		t.Fatal("the agent was left in the mode it had changed to")
+	}
+}
+
 func TestHandoffListAgentsLiveProbe(t *testing.T) {
 	t.Run("probe discovers live options with safeCommand and autoApprove=false", func(t *testing.T) {
 		child := newHandoffTestAgent(t, "Should never be prompted.")

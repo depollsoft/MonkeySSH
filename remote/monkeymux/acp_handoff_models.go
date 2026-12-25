@@ -792,6 +792,9 @@ func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, para
 		if task.sessionOpts.hasLegacyModes {
 			task.sessionOpts.legacyMode = reported
 		}
+		if spec := task.sessionOpts.modeSpec(); spec.optionID != "" {
+			task.sessionOpts.setSelectCurrent(spec.optionID, reported)
+		}
 		wakeLocked()
 		s.mu.Unlock()
 		return false
