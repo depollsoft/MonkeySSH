@@ -1757,6 +1757,30 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         # LPT packing keeps shard weights tightly balanced.
         self.assertLessEqual(max(weights) - min(weights), max(weights) * 0.15)
 
+    def test_sliced_suites_have_an_entry_point_for_every_slice(self):
+        # A missing entry point would drop its slice of the tests in silence.
+        screens = ROOT / 'test/presentation/screens'
+        parts = {}
+        for path in screens.glob('terminal_screen*_test.dart'):
+            call = re.search(
+                r'registerTerminalScreenTests\(\s*partIndex: (\d+)(?:,\s*slice: (\d+))?(?:,\s*slices: (\d+))?,?\s*\)',
+                path.read_text(encoding='utf-8'))
+            if call:
+                part, index, count = (int(value or default) for value, default in zip(call.groups(), (0, 0, 1)))
+                parts.setdefault(part, []).append((index, count))
+        cases = (screens / 'terminal_screen_cases.dart').read_text(encoding='utf-8')
+        self.assertEqual(set(parts), {int(n) for n in re.findall(r'partIndex == (\d+)', cases)})
+        for part, slices in parts.items():
+            self.assertEqual(sorted(slices), [(i, len(slices)) for i in range(len(slices))], part)
+
+        chat = (ROOT / 'test/widget/agent_chat_screen_test.dart').read_text(encoding='utf-8')
+        count = int(re.search(r'TestSlice\(slice, count: (\d+)\)', chat)[1])
+        indexes = [
+            int(call[1]) for path in (ROOT / 'test/widget').glob('agent_chat_screen*_test.dart')
+            if (call := re.search(r'=> registerAgentChatScreenTests\(slice: (\d+)\)', path.read_text(encoding='utf-8')))
+        ]
+        self.assertEqual(sorted(indexes), list(range(count)))
+
     def test_ci_test_shard_uses_history_and_runs_slowest_first(self):
         # With identical source and misleading filenames, the longest
         # suites should start on different runners, ahead of the short ones.

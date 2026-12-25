@@ -97,6 +97,7 @@ import '../helpers/mocks.dart';
 import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
+import '../helpers/test_slice.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
@@ -607,7 +608,14 @@ class _UsageReader extends Fake implements AgentManagementService {
   }
 }
 
-void main() {
+void main() => registerAgentChatScreenTests(slice: 0);
+
+/// Registers one of the two slices of this suite.
+void registerAgentChatScreenTests({required int slice}) {
+  final tests = TestSlice(slice, count: 2);
+  final test = tests.test;
+  final testWidgets = tests.testWidgets;
+
   Future<
     ({
       _UsageReader reader,
