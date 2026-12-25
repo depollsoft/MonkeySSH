@@ -274,7 +274,7 @@ func writeAgentLaunchFile(directory, relative, source string) (string, error) {
 	if closeErr != nil {
 		return "", closeErr
 	}
-	return path, os.Rename(file.Name(), path)
+	return path, replaceFile(file.Name(), path)
 }
 
 func envEntryMatchesKey(entry, key string, caseInsensitive bool) bool {
