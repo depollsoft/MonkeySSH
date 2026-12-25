@@ -1173,8 +1173,7 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
   @override
   void connectionClosed() {
     _connection = null;
-    _isInputConnectionShown = false;
-    _AndroidTerminalImeKeyBridge.setEnabled(this, enabled: false);
+    _setInputConnectionShown(shown: false);
     _stopHardwareKeyRepeat();
     _ime
       ..cancelDeferredTrailingBackspaceImeClear()

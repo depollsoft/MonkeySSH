@@ -636,10 +636,12 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   void _handleTerminalKeyboardVisibilityChanged() {
     if (_keyboardVisibilityRebuildScheduled || !mounted) return;
     _keyboardVisibilityRebuildScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _keyboardVisibilityRebuildScheduled = false;
-      if (mounted) setState(() {});
-    });
+    WidgetsBinding.instance
+      ..addPostFrameCallback((_) {
+        _keyboardVisibilityRebuildScheduled = false;
+        if (mounted) setState(() {});
+      })
+      ..ensureVisualUpdate();
   }
 
   void _stopProcess() {
