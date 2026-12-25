@@ -88,6 +88,22 @@ class CiTest(unittest.TestCase):
         queued = {**job('Tests', check=9), 'status': 'QUEUED', 'startedAt': None}
         self.assertEqual(step(pull(), [again[0], queued, *newer])[0], PENDING)
 
+    def test_a_newer_run_cancelled_before_it_started_is_not_a_pass(self):
+        cancelled = [{**job(name, 'CANCELLED', run=2), 'startedAt': None} for name in ('Detect Changes', 'CI')]
+        self.assertEqual(step(pull(), [*PASSED, *cancelled])[0], BAD)
+
+    def test_a_run_that_starts_again_waits_for_its_new_results(self):
+        for result in ('SUCCESS', 'FAILURE'):
+            before = [job('Detect Changes', 'SUCCESS'), job('Go', result, started=2), job('CI', result, started=3)]
+            changes = job('Detect Changes', started=5, check=9)
+            self.assertEqual(step(pull(), [*before, changes])[0], PENDING)
+            changes = job('Detect Changes', 'SUCCESS', started=5, check=9)
+            self.assertEqual(step(pull(), [*before, changes])[0], PENDING)
+            self.assertEqual(step(pull(), [*before, changes, job('Go', started=6, check=10)])[0], PENDING)
+            again = [changes, job('Go', 'SUCCESS', started=6, check=10)]
+            self.assertEqual(step(pull(), [*before, *again])[0], PENDING)
+            self.assertEqual(step(pull(), [*before, *again, job('CI', 'SUCCESS', started=7, check=11)])[0], OK)
+
     def test_a_job_that_ran_again_replaces_its_failure(self):
         checks = [job('Tests', 'SUCCESS', started=5, check=9), job('Tests', 'FAILURE'),
                   job('CI', 'SUCCESS', started=6, check=10), job('CI', 'FAILURE')]

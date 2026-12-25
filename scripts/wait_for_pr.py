@@ -101,6 +101,30 @@ def fetch_commit_checks(owner: str, name: str, oid: str) -> list[dict]:
     return _all_checks(page)[1]
 
 
+def started(job: dict) -> str:
+    """Return a sortable start time. A job yet to start is later than any other."""
+    if job['startedAt']:
+        return job['startedAt']
+    # A job cancelled before it started has no time of its own.
+    return '9' if job['status'] != 'COMPLETED' else job['checkSuite']['workflowRun']['createdAt']
+
+
+def latest_attempt(jobs: dict[str, dict]) -> list[dict]:
+    """Leave out results that a run which was started again has yet to replace.
+
+    GitHub adds the jobs of a new attempt one by one, as the jobs they need finish.
+    """
+    first = started(jobs[CHANGES_JOB]) if CHANGES_JOB in jobs else ''
+    gate = jobs.get(REQUIRED_CHECK)
+    # Every other job needs the first one, and the gate needs all of them.
+    outdated = gate and any(job['status'] != 'COMPLETED' or started(job) > started(gate)
+                            for job in jobs.values()
+                            if job is not gate and job['conclusion'] != 'SKIPPED')
+    return [job for name, job in jobs.items()
+            if not (job is gate and outdated and gate['status'] == 'COMPLETED')
+            and not (job['conclusion'] in FAILED and started(job) < first)]
+
+
 def current_run(checks: list[dict]) -> list[dict]:
     """Return the checks of the newest CI run that really validates the commit."""
     runs: dict[str, dict[str, dict]] = {}
@@ -112,12 +136,10 @@ def current_run(checks: list[dict]) -> list[dict]:
 
     def last_activity(jobs: list[dict]) -> str:
         # Running an old run again keeps its ID, so go by when its jobs started.
-        # One that has not started is newer than any that has.
-        return max('9' if job['status'] != 'COMPLETED' and not job['startedAt']
-                   else job['startedAt'] or '' for job in jobs if job['conclusion'] != 'SKIPPED')
+        return max(started(job) for job in jobs if job['conclusion'] != 'SKIPPED')
 
     real = [
-        list(jobs.values()) for jobs in runs.values()
+        latest_attempt(jobs) for jobs in runs.values()
         if CHANGES_JOB not in jobs or jobs[CHANGES_JOB]['conclusion'] != 'SKIPPED'
     ]
     real = [jobs for jobs in real if any(job['conclusion'] != 'SKIPPED' for job in jobs)]
