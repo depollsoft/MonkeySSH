@@ -116,7 +116,43 @@ final class _FakeRealpathSftp extends Fake implements SftpClient {
 
 void main() {
   group('Finding 1 — Drop allow_always fallback', () {
-    test('evaluatePermissionRequest prompts when allow_once is not offered under both autoAcceptEdits and yolo', () async {
+    test('selectAutoApproveOption selects allow_once only and returns null when absent', () {
+      const alwaysOnly = [
+        AcpPermissionOption(
+          id: 'always',
+          name: 'Always allow',
+          kind: AcpPermissionOptionKind.allowAlways,
+        ),
+        AcpPermissionOption(
+          id: 'reject',
+          name: 'Reject',
+          kind: AcpPermissionOptionKind.rejectOnce,
+        ),
+      ];
+      expect(
+        AcpPermissionPolicyEvaluator.selectAutoApproveOption(alwaysOnly),
+        isNull,
+      );
+
+      const withOnce = [
+        AcpPermissionOption(
+          id: 'always',
+          name: 'Always allow',
+          kind: AcpPermissionOptionKind.allowAlways,
+        ),
+        AcpPermissionOption(
+          id: 'once',
+          name: 'Allow once',
+          kind: AcpPermissionOptionKind.allowOnce,
+        ),
+      ];
+      expect(
+        AcpPermissionPolicyEvaluator.selectAutoApproveOption(withOnce)?.id,
+        'once',
+      );
+    });
+
+    test('evaluatePermissionRequest prompts when only allow_always is offered under both autoAcceptEdits and yolo', () async {
       const req = AcpPermissionRequest(
         sessionId: 's1',
         toolCall: AcpToolCallUpdate(

@@ -1404,6 +1404,34 @@ void registerDomainServicesMonetizationServiceTests() {
           },
         );
 
+        test('purchase stream activates lifetime entitlement when a redeemed lifetime product arrives', () async {
+          final service = buildService();
+
+          final purchase = _purchase(
+            MonetizationProductIds.iosProLifetimeProd,
+            PurchaseStatus.purchased,
+          );
+          when(() => inAppPurchase.completePurchase(purchase))
+              .thenAnswer((_) async {});
+
+          await service.initialize();
+          purchaseController.add([purchase]);
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+
+          expect(service.currentState.isProUnlocked, isTrue);
+          expect(service.currentState.isLifetimeUnlocked, isTrue);
+          expect(
+            service.currentState.activeProductId,
+            MonetizationProductIds.iosProLifetimeProd,
+          );
+          expect(service.currentState.activeOfferId, isNull);
+          expect(
+            await settings.getString(SettingKeys.monetizationActiveProductId),
+            MonetizationProductIds.iosProLifetimeProd,
+          );
+          verify(() => inAppPurchase.completePurchase(purchase)).called(1);
+        });
+
         test('lifetime purchase clears any stale activeOfferId carried over from a prior subscription', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
           addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -2291,6 +2319,41 @@ void registerDomainServicesMonetizationServiceTests() {
             isFalse,
           );
         });
+
+        test(
+          'restorePurchases uses active Google Play subscriptions on Android',
+          () async {
+            debugDefaultTargetPlatformOverride = TargetPlatform.android;
+            addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+            when(() => inAppPurchase.isAvailable())
+                .thenAnswer((_) async => true);
+            when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
+              (_) async => ProductDetailsResponse(
+                productDetails: _androidCatalogDetails(),
+                notFoundIDs: const [],
+              ),
+            );
+            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+              (_) async => QueryPurchaseDetailsResponse(
+                pastPurchases: [
+                  _androidPastPurchase(purchaseTimeMillis: 1712732400000),
+                ],
+              ),
+            );
+
+            final service = buildService(android: true);
+
+            final result = await service.restorePurchases();
+
+            expect(result.success, isTrue);
+            expect(service.currentState.isProUnlocked, isTrue);
+            expect(
+              await settings.getBool(SettingKeys.monetizationProUnlocked),
+              isTrue,
+            );
+          },
+        );
 
         test(
           'throwing restore preserves cached Pro and permits retry',

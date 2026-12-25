@@ -10,6 +10,8 @@ void registerWifiPlatformConfigurationTests() {
             .readAsStringSync();
 
         expect(manifest, contains('android.permission.ACCESS_WIFI_STATE'));
+        expect(manifest, contains('android.permission.ACCESS_COARSE_LOCATION'));
+        expect(manifest, contains('android.permission.ACCESS_FINE_LOCATION'));
       });
 
       test('ios enables Wi-Fi SSID entitlement and location prompt', () {
@@ -25,6 +27,11 @@ void registerWifiPlatformConfigurationTests() {
           infoPlist,
           contains('NSLocationAlwaysAndWhenInUseUsageDescription'),
         );
+        // AppPermissionsPlugin.swift reads NSLocationWhenInUseUsageDescription
+        // from the bundle before calling requestWhenInUseAuthorization and
+        // reports denied without prompting when it is absent, which would
+        // break Wi-Fi SSID lookup.
+        expect(infoPlist, contains('NSLocationWhenInUseUsageDescription'));
         expect(infoPlist, contains('current Wi-Fi network name'));
       });
     });

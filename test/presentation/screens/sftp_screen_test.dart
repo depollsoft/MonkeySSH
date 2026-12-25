@@ -858,6 +858,8 @@ void main() {
             'sftp-cache-test-',
           );
           addTearDown(() => directory.deleteSync(recursive: true));
+          // Only a missing cleanup or message takes this long.
+          const hangGuard = Duration(seconds: 20);
           Iterable<File> partialFiles() =>
               directory.listSync(recursive: true).whereType<File>();
           const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -927,7 +929,8 @@ void main() {
             }
             // The cancelled download deletes its partial file on the real
             // disk, before the next frame is pumped.
-            while (partialFiles().isNotEmpty) {
+            final waited = Stopwatch()..start();
+            while (partialFiles().isNotEmpty && waited.elapsed < hangGuard) {
               await Future<void>.delayed(const Duration(milliseconds: 5));
             }
           });
@@ -937,9 +940,9 @@ void main() {
           await tester.pumpAndSettle();
           expect(find.byType(SftpScreen), findsOneWidget);
           final message = find.text('Video preview cancelled');
-          // The last of the real disk work ends at its own pace. Without the
-          // message the test ends at its own time limit.
-          while (message.evaluate().isEmpty) {
+          // The last of the real disk work ends at its own pace.
+          final waited = Stopwatch()..start();
+          while (message.evaluate().isEmpty && waited.elapsed < hangGuard) {
             await tester.runAsync(
               () => Future<void>.delayed(const Duration(milliseconds: 5)),
             );

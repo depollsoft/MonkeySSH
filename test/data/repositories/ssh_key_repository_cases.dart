@@ -497,6 +497,74 @@ void registerSshKeyRepositoryTests() {
         final deleted = await repository.delete(999);
         expect(deleted, 0);
       });
+
+      test('watchAll retains unreadable stored keys', () async {
+        await repository.insert(
+          SshKeysCompanion.insert(
+            name: 'Readable Key',
+            keyType: 'ed25519',
+            publicKey: 'ssh-ed25519 AAAA...',
+            privateKey: 'fixture-open-ssh-material...',
+          ),
+        );
+        final otherEncryptionService = SecretEncryptionService.forTesting(
+          masterKey: List<int>.generate(32, (index) => 255 - index),
+        );
+        final unreadablePrivateKey = await otherEncryptionService
+            .encryptRequired('unreadable-open-ssh-material...');
+        await db
+            .into(db.sshKeys)
+            .insert(
+              SshKeysCompanion.insert(
+                name: 'Unreadable Key',
+                keyType: 'ed25519',
+                publicKey: 'ssh-ed25519 BBBB...',
+                privateKey: unreadablePrivateKey,
+              ),
+            );
+
+        final firstValue = await repository.watchAll().first;
+
+        expect(firstValue, hasLength(2));
+        expect(firstValue.first.name, 'Readable Key');
+        expect(firstValue.last.name, 'Unreadable Key');
+        expect(firstValue.last.privateKey, isEmpty);
+      });
+
+      test('getAllDecryptable reports unreadable stored keys', () async {
+        await repository.insert(
+          SshKeysCompanion.insert(
+            name: 'Readable Key',
+            keyType: 'ed25519',
+            publicKey: 'ssh-ed25519 AAAA...',
+            privateKey: 'fixture-open-ssh-material...',
+          ),
+        );
+        final otherEncryptionService = SecretEncryptionService.forTesting(
+          masterKey: List<int>.generate(32, (index) => 255 - index),
+        );
+        final unreadablePrivateKey = await otherEncryptionService
+            .encryptRequired('unreadable-open-ssh-material...');
+        await db
+            .into(db.sshKeys)
+            .insert(
+              SshKeysCompanion.insert(
+                name: 'Unreadable Key',
+                keyType: 'ed25519',
+                publicKey: 'ssh-ed25519 BBBB...',
+                privateKey: unreadablePrivateKey,
+              ),
+            );
+
+        final result = await repository.getAllDecryptable();
+
+        expect(result.keys, hasLength(2));
+        expect(result.keys.first.name, 'Readable Key');
+        expect(result.keys.last.name, 'Unreadable Key');
+        expect(result.keys.last.privateKey, isEmpty);
+        expect(result.unreadableCount, 1);
+        expect(result.firstUnreadableErrorType, 'FormatException');
+      });
     });
   });
 }

@@ -387,6 +387,10 @@ func TestAcpTranscriptOutlivesRawReplayEviction(t *testing.T) {
 		if index == deltas/2 {
 			// Count the first half as large enough to fill the raw replay.
 			bridge.mu.Lock()
+			if least := (index + 1) * len(delta); bridge.replayBytes < least {
+				bridge.mu.Unlock()
+				t.Fatalf("replay counts %d bytes for %d deltas, want at least %d", bridge.replayBytes, index+1, least)
+			}
 			bridge.replay[index].bytes += acpReplayMaxBytes
 			bridge.replayBytes += acpReplayMaxBytes
 			bridge.mu.Unlock()

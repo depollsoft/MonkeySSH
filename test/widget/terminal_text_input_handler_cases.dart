@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/domain/models/auto_connect_command.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_key_input.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
@@ -2797,6 +2798,37 @@ void registerWidgetTerminalTextInputHandlerTests() {
             await disposeTerminalInputHarness(tester, harness);
           },
         );
+      },
+    );
+
+    testWidgets(
+      'sends nothing of an unbracketed multiline paste that was declined',
+      (tester) async {
+        final reviews = <TerminalCommandReview>[];
+        final harness = await pumpTerminalInputHarness(
+          tester,
+          attachController: false,
+          onReviewInsertedText: (review) async {
+            reviews.add(review);
+            return false;
+          },
+        );
+        (tester.state(find.byType(TerminalTextInputHandler)) as TextInputClient)
+            .updateEditingValue(
+              const TextEditingValue(
+                text: '${_deleteDetectionMarker}echo ready\necho deploy',
+                selection: TextSelection.collapsed(offset: 24),
+              ),
+            );
+        await tester.pump();
+        await tester.pump();
+        expect(reviews, hasLength(1));
+        expect(
+          reviews.single.reasons,
+          contains(TerminalCommandReviewReason.multiline),
+        );
+        expect(harness.terminalOutput, isEmpty);
+        await disposeTerminalInputHarness(tester, harness);
       },
     );
 

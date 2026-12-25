@@ -115,21 +115,20 @@ void registerPermissionPlatformConfigurationTests() {
       );
     });
 
-    test(
-      'android declares the camera, microphone and notification permissions',
-      () {
-        final manifest = File('android/app/src/main/AndroidManifest.xml')
-            .readAsStringSync();
+    test('android declares every permission the plugin requests', () {
+      final manifest = File('android/app/src/main/AndroidManifest.xml')
+          .readAsStringSync();
 
-        for (final permission in [
-          'android.permission.CAMERA',
-          'android.permission.RECORD_AUDIO',
-          'android.permission.POST_NOTIFICATIONS',
-        ]) {
-          expect(manifest, contains(permission));
-        }
-      },
-    );
+      for (final permission in [
+        'android.permission.CAMERA',
+        'android.permission.RECORD_AUDIO',
+        'android.permission.ACCESS_COARSE_LOCATION',
+        'android.permission.ACCESS_FINE_LOCATION',
+        'android.permission.POST_NOTIFICATIONS',
+      ]) {
+        expect(manifest, contains(permission));
+      }
+    });
 
     test('ios compiles and registers the plugin', () {
       final project = File('ios/Runner.xcodeproj/project.pbxproj')
