@@ -99,7 +99,7 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           ).timeout(const Duration(seconds: 3));
           expect(background, contains('${custom.path}/claude'));
         },
-        skip: Platform.isWindows,
+        skip: Platform.isWindows ? 'Requires a POSIX shell.' : false,
       );
 
       test('login-only tool directories reach the picker, management and native chat', () async {
@@ -621,6 +621,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
               .writeAsString('{"id":"thread-1","thread_name":"Retry loop"}\n');
           expect(await title(), 'Retry loop');
         },
+        skip: Platform.isWindows ? 'Requires a POSIX shell.' : false,
       );
 
       test('ignores stale Copilot locks when a pane PID is reused', () async {

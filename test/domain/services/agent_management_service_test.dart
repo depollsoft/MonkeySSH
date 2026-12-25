@@ -2153,7 +2153,7 @@ esac
     for (final snapshot in offlineSnapshots.values) {
       expect(snapshot.latestVersionOutput, isNull);
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('POSIX metadata reports a Pi installer launcher ahead of a leftover npm package', () async {
     final root = await Directory.systemTemp.createTemp('monkeyssh-pi-layout-');
@@ -2242,7 +2242,7 @@ esac
     final npm = await probe('bash');
     expect(npm?.detectionSource, 'npm global');
     expect(npm?.installedVersionOutput, '1.0.0');
-  });
+  }, skip: Platform.isWindows);
 
   test(
     'POSIX metadata reports Homebrew only for a copy in the formula keg',
@@ -2325,6 +2325,7 @@ esac
       expect(other?.detectionSource, isNull);
       expect(other?.installedVersionOutput, isNull);
     },
+    skip: Platform.isWindows,
   );
 
   test('the Pi installer sees the user own PATH', () async {
@@ -2458,7 +2459,7 @@ EOF
         );
       }
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('Windows metadata checks the Pi installer layout before npm', () {
     final definition = agentCliRuntimeDefinitions.singleWhere(
@@ -2546,7 +2547,7 @@ EOF
       expect(snapshots['cli:cursor']?.versionOutput, '2026.09.02-c22c1a3');
       expect(sentinel.existsSync(), isFalse);
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('detects Cursor Agent when only the agent alternate executable is installed', () async {
     final cursorCli = agentCliRuntimeDefinitions.singleWhere(
@@ -3635,6 +3636,7 @@ EOF
           );
           expect(refused.exitCode, isNot(0));
         },
+        skip: Platform.isWindows,
       );
     }
 
@@ -4550,7 +4552,7 @@ EOF
           reason: shell,
         );
       }
-    });
+    }, skip: Platform.isWindows);
 
     for (final windows in [false, true]) {
       test('queries every standalone ACP package, windows=$windows', () {
