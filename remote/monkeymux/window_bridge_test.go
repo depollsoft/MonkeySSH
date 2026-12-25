@@ -233,6 +233,10 @@ func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {
 // running. One that hangs up because it is just stopping counts as stopped.
 func TestStopAcpBridgeIfIdleHandlesTheBridgesAnswer(t *testing.T) {
 	setupAcpStartTest(t)
+	// A slow answer must not look like a hangup on a busy machine.
+	previousTimeout := acpRequestTimeout
+	acpRequestTimeout = 10 * time.Second
+	t.Cleanup(func() { acpRequestTimeout = previousTimeout })
 	for _, tc := range []struct{ answer, want string }{
 		{answer: "native ACP chat is responding", want: "native ACP chat is responding"},
 		{answer: "unknown ACP bridge command", want: "older MonkeyMux bridge"},
