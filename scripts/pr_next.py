@@ -135,7 +135,9 @@ def ci_state(pr: dict, now: datetime) -> tuple[str, list[str]]:
         causes = [job for job in failed if job['name'] != 'CI'] or failed
         return 'failed', [f'{job["name"]} {job["detailsUrl"]}' for job in causes]
     gate = next((job for job in jobs if job['name'] == 'CI'), None)
-    if jobs and (gate is None or gate['status'] != 'COMPLETED'):
+    # When one job is run again, the gate keeps its old verdict until that job ends. The gate does not wait for the job that
+    # takes off the label.
+    if jobs and (gate is None or any(job['status'] != 'COMPLETED' for job in jobs if job['name'] != 'Clear ready-for-ci label')):
         return 'running', []
     # A cancelled run ends with a skipped gate.
     return ('passed' if gate and gate['conclusion'] == 'SUCCESS' else 'not started'), []

@@ -93,6 +93,11 @@ class AssessTest(unittest.TestCase):
         self.assert_next(pull(checks=[*rerun, *passed(2)]), False, 'https://ci/1/Go Tests')
         self.assert_next(pull(checks=[check('Go Tests', 'QUEUED', None, run=1), *passed(2)]), True, 'CI is running')
 
+    def test_waits_for_a_job_that_is_run_again(self):
+        self.assert_next(pull(checks=[check('Tests', 'IN_PROGRESS', None), check('CI')]), True, 'CI is running')
+        label = check('Clear ready-for-ci label', 'QUEUED', None)
+        self.assert_next(pull(checks=[*passed(), label]), False, 'CI passed')
+
     def test_reports_a_gate_that_fails_by_itself(self):
         checks = [check('Tests'), check('CI', conclusion='TIMED_OUT')]
         self.assert_next(pull(checks=checks), False, 'https://ci/1/CI')
