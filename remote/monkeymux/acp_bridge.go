@@ -128,6 +128,7 @@ type acpWireMessage struct {
 	CanSend           bool            `json:"canSend,omitempty"`
 	Error             string          `json:"error,omitempty"`
 	Command           string          `json:"command,omitempty"`
+	UntilEnded        bool            `json:"untilEnded,omitempty"` // a status request to answer when the chat ends
 	Bridge            *acpBridgeInfo  `json:"bridge,omitempty"`
 	Bridges           []acpBridgeInfo `json:"bridges,omitempty"`
 	childAnnouncement bool            // marks a replay copy after its latest workspace snapshot is sent
@@ -536,6 +537,7 @@ type acpBridge struct {
 	stopOnce                    sync.Once
 	done                        chan struct{}
 	servedDone                  chan struct{}
+	ended                       chan struct{} // guarded by mu; see endLocked
 	servedDoneOnce              sync.Once
 }
 
@@ -762,7 +764,7 @@ func acpWaitCommand(args []string) {
 	id := args[0]
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	if err := waitForAcpBridge(id, acpBridgeStatus, ticker.C, os.Stdout); err != nil {
+	if err := waitForAcpBridge(id, acpWaitStatus(), ticker.C, os.Stdout); err != nil {
 		fatal(err)
 	}
 }
@@ -780,8 +782,7 @@ func waitForAcpBridge(id string, status func(string) (acpBridgeInfo, error), tic
 				fmt.Fprint(output, "The agent keeps running when this terminal disconnects.\r\n")
 				introduced = true
 			}
-			switch info.State {
-			case "exited", "stopped", "protocol_error":
+			if acpStateEnded(info.State) {
 				return nil
 			}
 		} else if isStaleUnixSocketError(err) {
@@ -1776,7 +1777,7 @@ func (b *acpBridge) waitForProvider() {
 	}
 	b.mu.Lock()
 	if b.state != "stopped" {
-		b.state = "exited"
+		b.endLocked("exited")
 		b.lastActivity = time.Now()
 	}
 	b.pendingRequests = map[string]struct{}{}
@@ -3717,7 +3718,7 @@ func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 func (b *acpBridge) failProviderProtocol() {
 	b.mu.Lock()
 	if b.state == "running" {
-		b.state = "protocol_error"
+		b.endLocked("protocol_error")
 		b.lastActivity = time.Now()
 	}
 	b.mu.Unlock()
@@ -3862,6 +3863,9 @@ func (b *acpBridge) handleConnection(conn net.Conn) {
 func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 	switch message.Command {
 	case "status":
+		if message.UntilEnded {
+			b.waitEnded(conn, acpStatusHold)
+		}
 		info := b.snapshot()
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
@@ -5058,7 +5062,7 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 	// client or orchestrator prompt can queue new provider input between the
 	// idle check and shutdown.
 	b.snapshotStoppingSessionsLocked()
-	b.state = "stopped"
+	b.endLocked("stopped")
 	b.lastActivity = time.Now()
 	stdin := b.stdin
 	b.stdin = nil
@@ -5085,7 +5089,7 @@ func (b *acpBridge) claimUnattachedStop() bool {
 		return false
 	}
 	b.snapshotStoppingSessionsLocked()
-	b.state = "stopped"
+	b.endLocked("stopped")
 	return true
 }
 
@@ -5110,7 +5114,7 @@ func (b *acpBridge) beginStop() {
 	b.beginStopOnce.Do(func() {
 		b.mu.Lock()
 		b.snapshotStoppingSessionsLocked()
-		b.state = "stopped"
+		b.endLocked("stopped")
 		b.lastActivity = time.Now()
 		clients := make([]*acpBridgeClient, 0, len(b.clients))
 		for _, client := range b.clients {
@@ -5249,13 +5253,18 @@ func acpBridgeStatusFromConn(conn net.Conn) (acpBridgeInfo, error) {
 }
 
 func acpBridgeStatusFromConnWithTimeout(conn net.Conn, timeout time.Duration) (acpBridgeInfo, error) {
+	return acpBridgeRequestStatus(conn, timeout, false)
+}
+
+func acpBridgeRequestStatus(conn net.Conn, timeout time.Duration, untilEnded bool) (acpBridgeInfo, error) {
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return acpBridgeInfo{}, err
 	}
 	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "command",
-		Command: "status",
+		Version:    acpBridgeProtocolVersion,
+		Type:       "command",
+		Command:    "status",
+		UntilEnded: untilEnded,
 	}); err != nil {
 		return acpBridgeInfo{}, err
 	}
