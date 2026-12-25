@@ -2689,11 +2689,14 @@ void registerDomainServicesAcpSessionManagerTests() {
         Future<AcpSessionState> reconnect({
           required List<Map<String, Object?>> loaded,
           void Function(_FakeAcpServer server)? andThen,
+          void Function(_FakeAcpServer server)? whileLoading,
         }) async {
+          final gate = Completer<void>();
           final connector =
               _FakeConnector(
                   serverFactory: (_, _) => _FakeAcpServer(
                     supportsResume: false,
+                    loadResponseGate: gate.future,
                     replayUpdatesOnLoad: loaded,
                   ),
                 )
@@ -2713,13 +2716,22 @@ void registerDomainServicesAcpSessionManagerTests() {
                   andThen?.call(server);
                 };
           final loadManager = buildManagerWith(connector);
-          final launched = await loadManager.reconnectSession(
+          final opening = loadManager.reconnectSession(
             hostId: 1,
             providerId: AcpBuiltinProviderIds.copilotCli,
             bridgeId: 'replay-bridge',
             acpSessionId: 'hist-session',
             cwd: '/repo',
           );
+          await _waitUntil(
+            () =>
+                connector.servers['replay-bridge']?.loadRequests.isNotEmpty ??
+                false,
+          );
+          whileLoading?.call(connector.servers['replay-bridge']!);
+          await _pump();
+          gate.complete();
+          final launched = await opening;
           final key = (launched as AcpSessionLaunchStarted).key;
           return loadManager.state.byKeyValue(key.value)!;
         }
@@ -2746,6 +2758,21 @@ void registerDomainServicesAcpSessionManagerTests() {
           final state = await reconnect(loaded: const []);
           expect(texts(state), ['Replayed tail']);
           expect(state.availableCommands.single.name, 'review');
+        });
+
+        test('is before what the host asks while the load runs', () async {
+          final state = await reconnect(
+            loaded: const [],
+            whileLoading: (server) =>
+                server.pushNotification(kAcpHostPromptMethod, const {
+                  'sessionId': 'hist-session',
+                  'requestId': 'request',
+                  'prompt': [
+                    {'type': 'text', 'text': 'Go on'},
+                  ],
+                }),
+          );
+          expect(texts(state), ['Replayed tail', 'Go on']);
         });
 
         for (final (loaded, shown) in [
@@ -3795,9 +3822,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           ('the host', kAcpHostPromptMethod),
           ('another device', kAcpPeerPromptMethod),
         ]) {
-          for (final refused in [false, true]) {
-            test('shows what $who asked during a load that '
-                '${refused ? 'was refused' : 'brought nothing'}', () async {
+          for (final (outcome, brought, error) in [
+            ('brought nothing', null, null),
+            ('was refused', null, 'no'),
+            ('brought it', 'Ask 19', null),
+          ]) {
+            test('shows what $who asked during a load that $outcome', () async {
               final gate = Completer<void>();
               final connector = bridge();
               final manager = buildManagerWith(connector);
@@ -3805,16 +3835,24 @@ void registerDomainServicesAcpSessionManagerTests() {
               final server = connector.servers['bridge']!
                 ..replayTextOnLoad = null
                 ..loadAnswerGate = gate.future
-                ..loadErrorMessage = refused ? 'no' : null;
+                ..loadErrorMessage = error;
               expect(manager.loadEarlierMessages(key), isTrue);
               await _waitUntil(() => asked(connector).contains('session/load'));
-              server.pushNotification(method, const {
-                'sessionId': session,
-                'requestId': 'request',
-                'prompt': [
-                  {'type': 'text', 'text': 'Go on'},
-                ],
-              });
+              for (var index = 0; index < 20; index++) {
+                server.pushNotification(method, {
+                  'sessionId': session,
+                  'requestId': 'request-$index',
+                  'prompt': [
+                    {'type': 'text', 'text': 'Ask $index'},
+                  ],
+                });
+              }
+              if (brought != null) {
+                server.pushUpdate(session, {
+                  'sessionUpdate': 'user_message_chunk',
+                  'content': {'type': 'text', 'text': brought},
+                });
+              }
               await _pump();
               gate.complete();
               await _waitUntil(
@@ -3823,7 +3861,21 @@ void registerDomainServicesAcpSessionManagerTests() {
                     AcpEarlierMessages.loading,
               );
               await _pump();
-              expect(textsOf(stateOf(manager)), ['The end, attach 1', 'Go on']);
+              if (brought != null) {
+                expect(textsOf(stateOf(manager)), [brought]);
+                return;
+              }
+              expect(textsOf(stateOf(manager)), [
+                'The end, attach 1',
+                for (var index = 0; index < 20; index++) 'Ask $index',
+              ]);
+              // The agent never got the last one.
+              server.pushNotification(kAcpPeerPromptWithdrawnMethod, const {
+                'sessionId': session,
+                'requestId': 'request-19',
+              });
+              await _pump();
+              expect(textsOf(stateOf(manager)).last, 'Ask 18');
             });
           }
         }
