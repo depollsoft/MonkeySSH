@@ -184,6 +184,15 @@ class LogTest(unittest.TestCase):
         self.assertEqual(excerpt[-1], '##[error]1 failed')
         self.assertLess(len(excerpt), 15)
 
+    def test_excerpt_holds_nothing_a_terminal_acts_on(self):
+        for sequence in ('\x1b]52;c;ZXZpbA==\x07', '\x1b]0;title\x1b\\', '\x1b[2J', '\x1b[1;31m', '\x1bPq\x1b\\',
+                         '\x9b2J', '\x08', '\x07', '\x1bc', '\x1b]52;c;never ended'):
+            shown = wait_for_pr.log_excerpt(f'a\tb {sequence}\n##[error]{sequence}')
+            with self.subTest(repr(sequence)):
+                self.assertNotRegex(shown, '[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+                self.assertNotIn('ZXZpbA', shown)
+                self.assertIn('a\tb', shown)
+
     def test_excerpt_ends_at_the_last_error(self):
         lines = [f'line {i}' for i in range(9)] + ['##[error]early', 'line 9', '##[error]exit code 1', 'cleanup']
         log = '\n'.join(f'2026-01-01T00:00:00.0000000Z {line}' for line in lines)

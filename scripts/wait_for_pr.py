@@ -195,10 +195,17 @@ def job_log(repo: str, job_id: int) -> str:
         return gh('api', flag, path)
 
 
+def plain(line: str) -> str:
+    """Leave out whatever a terminal would act on: a log can hold anything."""
+    line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)  # colours and cursor movement
+    line = re.sub(r'\x1b[\]PX^_].*?(\x07|\x1b\\|$)', '', line)  # titles, clipboard, images
+    return re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', line)
+
+
 def log_excerpt(log: str, tail: int = 25) -> str:
     """Return the failed tests a job logged and the lines before its last error."""
     text = [re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ', '', line) for line in log.splitlines()]
-    text = [re.sub(r'\x1b\[[0-9;]*m', '', line).removeprefix('##[group]') for line in text]
+    text = [plain(line).removeprefix('##[group]') for line in text]
     # Without passed tests and stack frames, which bury everything else.
     text = [line for line in text
             if line.strip() and line != '##[endgroup]' and not re.match(r'\s*(✅|#\d+ |<asynchronous suspension>)', line)]
