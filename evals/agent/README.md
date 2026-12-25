@@ -18,7 +18,7 @@ your subscription. It needs macOS and zsh, where these failures happen.
 A run copies the made-up repository in `repo/` to a scratch directory, adds the files
 under test from `--root` (`AGENTS.md`, `docs/agents`, the `SKILL.md` files and
 `scripts/flutter_test_fast.py`), and gives Claude Code the case's prompt. `bin/` has a
-fake `flutter` and `gh` that answer like the real ones and log each call. Bash runs in
+fake `flutter` that answers like the real one and logs each call. Bash runs in
 Claude Code's sandbox: no network, and writes only inside the scratch directory. The
 sandbox does not cover the file tools, so permission rules limit those to the checkout.
 
@@ -46,4 +46,6 @@ if it helps, and prefer the shorter text when two score the same.
 
 Look for something that went wrong in several real sessions. Rebuild it with made-up
 data: never copy text, names or paths from a transcript into this public repository.
-Run it at least five times on `main`. If it never fails, leave it out.
+Run it at least five times on `main`. If it never fails, leave it out. If it fails, read
+the transcripts and check that the real tool would have answered the same way: a stand-in
+that is stricter than the real tool looks just like an agent's mistake.

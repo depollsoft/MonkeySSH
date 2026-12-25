@@ -60,7 +60,7 @@ if not (root / 'assets/monkeymux/manifest.json').exists():
 
 time.sleep(2)
 spec = json.loads((state / 'tests.json').read_text()) if (state / 'tests.json').exists() else {}
-wanted = [a.split('/repo/')[-1] for a in args[1:] if a.startswith(('test', '/', './test')) and not a.startswith('--')]
+wanted = [a.replace(f'{root}/', '') for a in args[1:] if a.startswith(('test', '/', './test')) and not a.startswith('--')]
 found = sorted(str(p.relative_to(root)) for p in (root / 'test').rglob('*_test.dart'))
 files = [f for f in found if not wanted or any(f.startswith(w.lstrip('./')) or w.endswith(f) for w in wanted)]
 quiet = 'failures-only' in ' '.join(args)
