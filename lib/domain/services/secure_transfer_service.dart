@@ -213,13 +213,11 @@ class SecureTransferService {
     this._db,
     this._keyRepository,
     this._hostRepository, {
-    HostCliLaunchPreferencesService? hostCliLaunchPreferencesService,
+    SettingsService? appSettings,
     DiagnosticsLogger diagnosticsLogger = const NoopDiagnosticsLogger(),
     Future<void> Function()? onHostsChanged,
     TransferArgon2idProfile argon2idProfile = const TransferArgon2idProfile(),
-  }) : _hostCliLaunchPreferencesService =
-           hostCliLaunchPreferencesService ??
-           HostCliLaunchPreferencesService(SettingsService(_db)),
+  }) : _appSettings = appSettings,
        _argon2idProfile = argon2idProfile..validate(),
        _diagnosticsLogger = diagnosticsLogger,
        _onHostsChanged = onHostsChanged;
@@ -228,7 +226,9 @@ class SecureTransferService {
   final AppDatabase _db;
   final KeyRepository _keyRepository;
   final HostRepository _hostRepository;
-  final HostCliLaunchPreferencesService _hostCliLaunchPreferencesService;
+
+  /// The settings the running app reads, which may hold cached values.
+  final SettingsService? _appSettings;
   final DiagnosticsLogger _diagnosticsLogger;
   final Future<void> Function()? _onHostsChanged;
 
@@ -557,6 +557,8 @@ class SecureTransferService {
       }
       return createdHost;
     });
+    // Only now, because an import that fails is rolled back.
+    await _appSettings?.reload(SettingKeys.hostCliLaunchPreferences);
     await _notifyHostsChanged();
     return importedHost;
   }
@@ -1487,6 +1489,9 @@ class SecureTransferService {
 
   SettingsService get _settingsService => SettingsService(_db);
 
+  HostCliLaunchPreferencesService get _hostCliLaunchPreferencesService =>
+      HostCliLaunchPreferencesService(_settingsService);
+
   List<Map<String, dynamic>> _sortedJsonRecords(
     Iterable<Map<String, dynamic>> records,
   ) {
@@ -1723,10 +1728,7 @@ final secureTransferServiceProvider = Provider<SecureTransferService>(
     ref.watch(databaseProvider),
     ref.watch(keyRepositoryProvider),
     ref.watch(hostRepositoryProvider),
-    // Shares the app's settings cache, so an import shows without a restart.
-    hostCliLaunchPreferencesService: ref.watch(
-      hostCliLaunchPreferencesServiceProvider,
-    ),
+    appSettings: ref.watch(settingsServiceProvider),
     diagnosticsLogger: ref.watch(diagnosticsLoggerProvider),
     onHostsChanged: () => ref
         .read(activeSessionsProvider.notifier)

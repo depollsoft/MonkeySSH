@@ -1578,23 +1578,23 @@ void main() {
       expect(importedPreferences.startInYoloMode, isTrue);
     });
 
-    test(
-      'the running app sees CLI launch preferences of an imported host',
-      () async {
+    group('CLI launch preferences in the running app', () {
+      late ProviderContainer container;
+
+      Future<Host> importHost(HostRepository hosts) async {
         final settings = SettingsService(db);
         await settings.preload();
-        final container = ProviderContainer(
+        container = ProviderContainer(
           overrides: [
             databaseProvider.overrideWithValue(db),
             settingsServiceProvider.overrideWithValue(settings),
             keyRepositoryProvider.overrideWithValue(keyRepository),
-            hostRepositoryProvider.overrideWithValue(hostRepository),
+            hostRepositoryProvider.overrideWithValue(hosts),
             activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
           ],
         );
         addTearDown(container.dispose);
-
-        final imported = await container
+        return container
             .read(secureTransferServiceProvider)
             .importHostPayload(
               TransferPayload(
@@ -1614,13 +1614,32 @@ void main() {
                 },
               ),
             );
+      }
+
+      test('are those of the imported host', () async {
+        final imported = await importHost(hostRepository);
 
         final preferences = await container
             .read(hostCliLaunchPreferencesServiceProvider)
             .getPreferencesForHost(imported.id);
         expect(preferences.startInYoloMode, isTrue);
-      },
-    );
+      });
+
+      test('are unchanged by an import that fails', () async {
+        // The import fails after it has written the preferences.
+        await expectLater(
+          importHost(_ForgetfulHostRepository(db, encryptionService)),
+          throwsFormatException,
+        );
+
+        // The next host may get the ID the import had used.
+        expect(await hostRepository.getAll(), isEmpty);
+        final preferences = await container
+            .read(hostCliLaunchPreferencesServiceProvider)
+            .getPreferencesForHost(1);
+        expect(preferences.isEmpty, isTrue);
+      });
+    });
 
     test(
       'marks imported auto-connect commands for review before first run',
@@ -3134,4 +3153,12 @@ class _KnownHostFixture {
     'firstSeen': firstSeen.toIso8601String(),
     'lastSeen': lastSeen.toIso8601String(),
   };
+}
+
+/// Stores hosts but never finds them again.
+class _ForgetfulHostRepository extends HostRepository {
+  _ForgetfulHostRepository(super.db, super.encryptionService);
+
+  @override
+  Future<Host?> getById(int id) async => null;
 }
