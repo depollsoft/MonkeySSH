@@ -381,7 +381,7 @@ jobs:
        (inputs.build-ios && inputs.ios-reuse-ipa-artifact-name == '') ||
        inputs.build-macos)
     # Use Apple's verifier on a Mac only for a matching signed cache entry.
-    runs-on: ${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubicloud-standard-4' }}
+    runs-on: ${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       android-source-sha: ${{ inputs.android-reuse-source-sha || steps.source-sha.outputs.value }}
