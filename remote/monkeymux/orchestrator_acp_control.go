@@ -380,6 +380,10 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 					cur.mergeConfigOptions(answer.ConfigOptions)
 					b.sessionOptions[sessionID] = cur
 					b.mu.Unlock()
+					if _, kept, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, opt.id); ok && isBool && kept != boolVal {
+						return fmt.Errorf("%s did not set config option %q to %t (kept %t)",
+							label, handoffClip(opt.id, handoffMaxModelLabelClip), boolVal, kept)
+					}
 				}
 				b.mu.Lock()
 				cur := b.sessionOptions[sessionID]
