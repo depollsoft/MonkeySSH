@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -494,6 +495,7 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 
 	// The data of entries in a file is read without the lock.
 	type frame struct {
+		kind    string
 		data    json.RawMessage
 		spilled acpSpilledData
 	}
@@ -515,7 +517,7 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 	announce := func(until uint64) {
 		for len(children) > 0 && children[0].announcedAt <= until {
 			heard(children[0].Update.Child)
-			frames = append(frames, frame{data: acpChildAnnouncement(children[0])})
+			frames = append(frames, frame{kind: "subagent_update", data: acpChildAnnouncement(children[0])})
 			children = children[1:]
 		}
 	}
@@ -530,25 +532,38 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 		heard(entry.sessionID)
 		if file := entry.spilled.file; file != nil {
 			file.refs++
-			frames = append(frames, frame{spilled: entry.spilled})
+			frames = append(frames, frame{kind: entry.kind, spilled: entry.spilled})
 			continue
 		}
-		frames = append(frames, frame{data: entry.encoded()})
+		frames = append(frames, frame{kind: entry.kind, data: entry.encoded()})
 	}
 	announce(b.transcript.serial)
 	b.mu.Unlock()
 
+	// Where not all of it fits, the newest counts: a later update of a tool
+	// call replaces what the ones before it said.
+	left := acpHistoryPageMaxBytes
+	fits := make([]bool, len(frames))
+	for index := len(frames) - 1; index >= 0; index-- {
+		if size := len(frames[index].data) + frames[index].spilled.length; size <= left {
+			fits[index], left = true, left-size
+		}
+	}
 	reply.Frames = make([]json.RawMessage, 0, len(frames))
-	size := 0
-	for _, frame := range frames {
+	noted := map[string]bool{}
+	for index, frame := range frames {
 		if frame.spilled.file != nil {
-			if size+frame.spilled.length > acpHistoryPageMaxBytes {
-				continue
-			}
 			frame.data, _ = frame.spilled.read()
 		}
-		if frame.data != nil && size+len(frame.data) <= acpHistoryPageMaxBytes {
-			size += len(frame.data)
+		if !fits[index] {
+			// One note is enough for a message that comes in pieces.
+			if strings.HasSuffix(frame.kind, "_chunk") && noted[frame.kind] {
+				continue
+			}
+			noted[frame.kind] = true
+			frame.data = acpHistoryStandIn(frame.data)
+		}
+		if frame.data != nil {
 			reply.Frames = append(reply.Frames, frame.data)
 		}
 	}
@@ -558,6 +573,65 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 	}
 	b.mu.Unlock()
 	return reply
+}
+
+const (
+	acpHistoryLeftOutNote = "[Part of this is too large to show here.]"
+	// acpHistoryStandInMaxBytes bounds what is left of an update without its
+	// content.
+	acpHistoryStandInMaxBytes = 16 * 1024
+)
+
+// acpHistoryStandIn returns the update in data with a note in place of its
+// content, for a page it does not fit in, or nil if it is large without that.
+func acpHistoryStandIn(data json.RawMessage) json.RawMessage {
+	var notification, params, update map[string]json.RawMessage
+	if json.Unmarshal(data, &notification) != nil ||
+		json.Unmarshal(notification["params"], &params) != nil ||
+		json.Unmarshal(params["update"], &update) != nil {
+		return nil
+	}
+	var kind string
+	if json.Unmarshal(update["sessionUpdate"], &kind) != nil {
+		return nil
+	}
+	encode := func(value any) json.RawMessage {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil
+		}
+		return encoded
+	}
+	text := map[string]any{"type": "text", "text": "\n\n" + acpHistoryLeftOutNote + "\n\n"}
+	output := base64.StdEncoding.EncodeToString([]byte("\r\n" + acpHistoryLeftOutNote + "\r\n"))
+	switch kind {
+	case "tool_call", "tool_call_update":
+		delete(update, "rawInput")
+		delete(update, "rawOutput")
+		if _, has := update["content"]; has {
+			update["content"] = encode([]any{map[string]any{"type": "content", "content": text}})
+		}
+	case "tool_call_content_chunk":
+		update["content"] = encode(map[string]any{"type": "content", "content": text})
+	case "terminal_update":
+		if _, has := update["output"]; has {
+			update["output"] = encode(map[string]any{"data": output})
+		}
+	case "terminal_output_chunk":
+		update["data"] = encode(output)
+	default:
+		if strings.HasSuffix(kind, "_chunk") {
+			update["content"] = encode(text)
+		} else if _, has := update["content"]; has {
+			update["content"] = encode([]any{text})
+		}
+	}
+	params["update"] = encode(update)
+	notification["params"] = encode(params)
+	if encoded := encode(notification); len(encoded) <= acpHistoryStandInMaxBytes {
+		return encoded
+	}
+	return nil
 }
 
 // acpHistoryPageSpans picks the spans of a page. It starts at a prompt if one

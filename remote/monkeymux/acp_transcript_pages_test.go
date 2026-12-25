@@ -431,6 +431,37 @@ func TestAcpTranscriptOlderViewIsNotToldItHasASpilledConversation(t *testing.T) 
 	}
 }
 
+// Each update of a tool call can carry all of its output so far.
+func TestAcpHistoryPageHasTheNewestOfALargeToolCall(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call", `"toolCallId":"build","title":"Build"`))
+	for step := range 14 {
+		publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update", fmt.Sprintf(
+			`"toolCallId":"build","rawOutput":"x","content":[{"type":"content","content":{"type":"text","text":"step %d %s"}}]`,
+			step, strings.Repeat("x", 900*1024))))
+	}
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update", `"toolCallId":"build","status":"completed"`))
+	attach := attachHistoryTest(t, bridge)
+	page := attach.request(acpHistoryRequest{Op: "page", Epoch: attach.request(acpHistoryRequest{Op: "index"}).Epoch})
+	if count := len(page.Frames); count != 16 {
+		t.Fatalf("%d of 16 updates", count)
+	}
+	size := 0
+	for _, frame := range page.Frames {
+		size += len(frame)
+	}
+	if size > acpHistoryPageMaxBytes+acpHistoryStandInMaxBytes {
+		t.Errorf("the page holds %d bytes", size)
+	}
+	first, last := page.Frames[1], page.Frames[14]
+	if !bytes.Contains(first, []byte(acpHistoryLeftOutNote)) || bytes.Contains(first, []byte("rawOutput")) {
+		t.Errorf("the first update is %.300s", first)
+	}
+	if !bytes.Contains(last, []byte("step 13 ")) {
+		t.Errorf("the last output is %.300s", last)
+	}
+}
+
 func limitSpillTest(t *testing.T, total, file int64) {
 	t.Helper()
 	previousTotal, previousFile := acpSpillMaxBytes, acpSpillFileMaxBytes
@@ -551,6 +582,15 @@ func TestAcpHistoryPageStaysWithinAWireFrame(t *testing.T) {
 	}
 	if pictures < 10 || pictures >= 14 {
 		t.Errorf("%d of 14 pictures arrived", pictures)
+	}
+	notes := 0
+	for _, text := range said {
+		if strings.Contains(text, acpHistoryLeftOutNote) {
+			notes++
+		}
+	}
+	if notes != 1 {
+		t.Errorf("%d notes about what was left out", notes)
 	}
 	for _, want := range []string{"answer 0", "prompt 1", "answer 1"} {
 		if !slices.Contains(said, want) {
