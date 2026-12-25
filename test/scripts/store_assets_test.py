@@ -171,10 +171,11 @@ class StoreAssetsTest(unittest.TestCase):
                 self.assertNotIn('Restored store assets', result.stdout)
                 self.assertNotIn('Extracted ', result.stdout)
 
-    def publish(self, generate, platform, *, missing_screenshots=False, case_id='default'):
+    def publish(self, generate, platform, *, missing_screenshots=False,
+                release_asset='store-assets.tar.gz', case_id='default'):
         events = self.root / f'publish-events-{case_id}'
         events.write_text('')
-        env = dict(os.environ, TEST_EVENTS=str(events),
+        env = dict(os.environ, TEST_EVENTS=str(events), TEST_RELEASE_ASSET=release_asset,
                    TEST_MISSING='true' if missing_screenshots else 'false')
         result = subprocess.run(
             ['bash', '-c', '''
@@ -182,7 +183,10 @@ source "$1" help >/dev/null
 shift
 repo_slug() { echo offline/fixture; }
 require_command() { :; }
-gh() { echo "gh $*" >> "$TEST_EVENTS"; }
+gh() {
+  echo "gh $*" >> "$TEST_EVENTS"
+  case "$*" in *'--json assets'*) echo "$TEST_RELEASE_ASSET" ;; esac
+}
 cmd_download() { echo restore >> "$TEST_EVENTS"; }
 python3() { echo "python $*" >> "$TEST_EVENTS"; }
 validation_python() { echo python3; }
@@ -240,6 +244,12 @@ cmd_publish "$@"
                      or (event.startswith('python ') and '--gallery-only' not in event)],
                     expected,
                 )
+
+    def test_partial_publish_continues_when_the_release_lost_its_archive(self):
+        result, events = self.publish('screenshots', 'ios', release_asset='gallery.png')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('restore', events)
+        self.assertIn('python scripts/generate_store_screenshots.py ios', events)
 
     def run_in(self, workdir, *command):
         # Sourcing cds to the real repository; run from a fixture tree so
