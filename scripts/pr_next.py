@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 import sys
@@ -24,6 +25,8 @@ import time
 
 COPILOT = 'copilot-pull-request-reviewer'
 FAILED = ('FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED')
+# CI takes the label off within seconds.
+LABEL_PATIENCE = timedelta(minutes=5)
 QUERY = '''
 query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks: String) {
   repository(owner: $owner, name: $repo) {
@@ -37,10 +40,10 @@ query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks:
         pageInfo { hasNextPage endCursor }
         nodes { id isResolved path line comments(first: 30) { nodes { author { login } body } } }
       }
-      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { contexts(first: 100, after: $checks) {
+      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $checks) {
         pageInfo { hasNextPage endCursor }
         nodes { ... on CheckRun {
-          name status conclusion detailsUrl checkSuite { workflowRun { databaseId createdAt workflow { name } } }
+          name status conclusion startedAt detailsUrl checkSuite { workflowRun { databaseId createdAt workflow { name } } }
         } }
       } } } } }
       timelineItems(last: 50, itemTypes: [LABELED_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
@@ -48,7 +51,7 @@ query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks:
           __typename
           ... on LabeledEvent { createdAt label { name } }
           ... on AddedToMergeQueueEvent { createdAt }
-          ... on RemovedFromMergeQueueEvent { createdAt reason }
+          ... on RemovedFromMergeQueueEvent { createdAt reason beforeCommit { parents(last: 1) { nodes { oid } } } }
         }
       }
     }
@@ -103,24 +106,31 @@ def events(pr: dict, kind: str) -> list[dict]:
 
 
 def current_run(pr: dict) -> list[dict]:
-    """The jobs of the newest CI run that tests the head. A run for another label skips them and repeats the last verdict."""
+    """The jobs of the CI run that tested the head last. A run for another label skips them and repeats the last verdict."""
     runs: dict[int, list[dict]] = {}
     for check in pr['checks']:
         run = (check.get('checkSuite') or {}).get('workflowRun')
         if run and run['workflow']['name'] == 'CI':
             runs.setdefault(run['databaseId'], []).append(check)
     real = [jobs for jobs in runs.values() if any(job['name'] != 'CI' and job['conclusion'] != 'SKIPPED' for job in jobs)]
-    return max(real, key=lambda jobs: jobs[0]['checkSuite']['workflowRun']['createdAt'], default=[])
+
+    def last_start(jobs: list[dict]) -> tuple[bool, str]:
+        # A run keeps its creation time when it is run again.
+        return (any(job['status'] != 'COMPLETED' for job in jobs),
+                max(job['startedAt'] or job['checkSuite']['workflowRun']['createdAt'] for job in jobs))
+
+    return max(real, key=last_start, default=[])
 
 
-def ci_state(pr: dict) -> tuple[str, list[str]]:
+def ci_state(pr: dict, now: datetime) -> tuple[str, list[str]]:
     """The state of CI on the head, and the names of failed jobs."""
     jobs = current_run(pr)
     asked = max((event['createdAt'] for event in events(pr, 'LabeledEvent') if event['label']['name'] == 'ready-for-ci'), default='')
     # CI takes the label off as it starts, but it can fail to. Then the run is newer than the label.
     if 'ready-for-ci' in [label['name'] for label in pr['labels']['nodes']] and (
             not jobs or jobs[0]['checkSuite']['workflowRun']['createdAt'] < asked):
-        return 'about to start', []
+        stuck = asked and now - datetime.fromisoformat(asked.replace('Z', '+00:00')) > LABEL_PATIENCE
+        return 'did not start' if stuck else 'about to start', []
     failed = [job for job in jobs if job['conclusion'] in FAILED]
     if failed:
         causes = [job for job in failed if job['name'] != 'CI'] or failed
@@ -132,7 +142,7 @@ def ci_state(pr: dict) -> tuple[str, list[str]]:
     return ('passed' if gate and gate['conclusion'] == 'SUCCESS' else 'not started'), []
 
 
-def assess(pr: dict, number: int, queue_run: dict | None = None) -> Status:
+def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime | None = None) -> Status:
     head = pr['headRefOid']
     facts = [f'#{number} {pr["title"]}', f'head {head[:9]}']
     if pr['state'] == 'MERGED':
@@ -140,14 +150,14 @@ def assess(pr: dict, number: int, queue_run: dict | None = None) -> Status:
     if pr['state'] != 'OPEN':
         return Status(False, 'The pull request is closed.', facts)
     if pr['isDraft']:
-        return Status(False, 'It is a draft, which Copilot does not review. Run `gh pr ready` when it is done.', facts)
+        return Status(False, f'It is a draft, which Copilot does not review. Run `gh pr ready {number}` when it is done.', facts)
     if pr['mergeable'] == 'CONFLICTING':
         return Status(False, 'It conflicts with main. Merge origin/main into the branch and push.', facts)
 
     reviewed = any(r['commit'] and r['commit']['oid'] == head and (r['author'] or {}).get('login') == COPILOT
                    for r in pr['reviews']['nodes'])
     threads = [thread for thread in pr['reviewThreads']['nodes'] if not thread['isResolved']]
-    ci, failed = ci_state(pr)
+    ci, failed = ci_state(pr, now or datetime.now(timezone.utc))
     facts += [f'review of this head: {"done" if reviewed else "not in yet"}, {len(threads)} open threads', f'CI on this head: {ci}']
     if pr['mergeQueueEntry']:
         facts.append(f'merge queue: {pr["mergeQueueEntry"]["state"].lower()}, position {pr["mergeQueueEntry"]["position"]}')
@@ -164,8 +174,10 @@ def assess(pr: dict, number: int, queue_run: dict | None = None) -> Status:
     if ci == 'running':
         return Status(True, 'CI is running.', facts)
     if ci == 'about to start':
-        return Status(True, 'ready-for-ci is set, and CI should start in a moment. If it has not after five minutes, remove '
-                            'the label and add it again.', facts)
+        return Status(True, 'ready-for-ci is set, and CI should start in a moment.', facts)
+    if ci == 'did not start':
+        return Status(False, 'ready-for-ci has been set for more than five minutes and CI has not started. Remove the label and '
+                             f'add it again: gh pr edit {number} --remove-label ready-for-ci, then --add-label.', facts)
     if not reviewed:
         return Status(True, 'Wait for Copilot to review this head.' + (
             ' `ready-for-ci` now would test a commit that its comments may replace.' if ci == 'not started' else ''), facts)
@@ -185,8 +197,12 @@ def assess(pr: dict, number: int, queue_run: dict | None = None) -> Status:
 
 def dropped(pr: dict) -> dict | None:
     """The last time the merge queue let go of the present head without merging it."""
-    pushed = pr['commits']['nodes'][0]['commit']['committedDate']
-    return next((event for event in reversed(events(pr, 'RemovedFromMergeQueueEvent')) if event['createdAt'] > pushed), None)
+    def tested(event: dict) -> str | None:
+        # The queue's own merge commit. Its parents are main and the head it tested.
+        parents = ((event.get('beforeCommit') or {}).get('parents') or {}).get('nodes')
+        return parents[0]['oid'] if parents else None
+
+    return next((event for event in reversed(events(pr, 'RemovedFromMergeQueueEvent')) if tested(event) == pr['headRefOid']), None)
 
 
 def look(number: int) -> Status:

@@ -31,10 +31,9 @@ jobs at 5, and `preview-ios.yml` holds one of them for the same commit.
     rounds. Run `scripts/dev_check.sh` and push intermediate fixes without
     burning CI, Android/iOS preview builds, Firebase Distribution, or Play
     Internal App Sharing.
-  - Add `ready-for-ci` (`gh pr edit <n> --add-label ready-for-ci`, or
-    `gh pr create --label ready-for-ci` for a finished single-commit PR) only
-    when the PR head is an actual merge candidate: Copilot has reviewed that
-    commit and no review thread is open.
+  - Add `ready-for-ci` (`gh pr edit <n> --add-label ready-for-ci`) only when the
+    PR head is an actual merge candidate: Copilot has reviewed that commit and no
+    review thread is open. So never create a PR with the label.
   - The label also builds the Android and iOS previews. Add it as well when the
     user wants to try a change on a device, and leave the merge to them.
   - `ci.yml` consumes and clears `ready-for-ci` automatically as soon as the

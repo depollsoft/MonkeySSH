@@ -1,5 +1,6 @@
 """Tests for the order of steps in scripts/pr_next.py."""
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -14,9 +15,12 @@ HEAD = 'a' * 40
 OLD = 'b' * 40
 
 
-def check(name: str, status: str = 'COMPLETED', conclusion: 'str | None' = 'SUCCESS', flow: str = 'CI', run: int = 1) -> dict:
-    return {'name': name, 'status': status, 'conclusion': conclusion, 'detailsUrl': f'https://ci/{run}/{name}', 'checkSuite': {
-        'workflowRun': {'databaseId': run, 'createdAt': f'2026-01-02T0{run}:00:00Z', 'workflow': {'name': flow}}}}
+def check(name: str, status: str = 'COMPLETED', conclusion: 'str | None' = 'SUCCESS', flow: str = 'CI', run: int = 1,
+          hour: int = 0) -> dict:
+    """A job of a run that was created at hour [run]. A rerun starts its jobs at a later [hour]."""
+    return {'name': name, 'status': status, 'conclusion': conclusion, 'startedAt': f'2026-01-02T0{hour or run}:01:00Z',
+            'detailsUrl': f'https://ci/{run}/{name}', 'checkSuite': {'workflowRun': {
+                'databaseId': run, 'createdAt': f'2026-01-02T0{run}:00:00Z', 'workflow': {'name': flow}}}}
 
 
 def passed(run: int = 1) -> list:
@@ -29,6 +33,10 @@ def event(kind: str, hour: int, **extra) -> dict:
 
 def labelled(hour: int) -> dict:
     return event('Labeled', hour, label={'name': 'ready-for-ci'})
+
+
+def removed(hour: int, head: str = HEAD, reason: str = 'FAILED_CHECKS') -> dict:
+    return event('RemovedFromMergeQueue', hour, reason=reason, beforeCommit={'parents': {'nodes': [{'oid': head}]}})
 
 
 READY = {'nodes': [{'name': 'ready-for-ci'}]}
@@ -44,15 +52,15 @@ def pull(reviewed: 'str | None' = HEAD, threads: int = 0, checks: 'list | None' 
             {'id': f'PRRT_{i}', 'isResolved': False, 'path': 'a.dart', 'line': 3,
              'comments': {'nodes': [{'author': None, 'body': 'Please look.'}]}} for i in range(threads)
         ]},
-        'commits': {'nodes': [{'commit': {'committedDate': '2026-01-01T00:00:00Z'}}]}, 'checks': checks or [],
+        'commits': {'nodes': [{'commit': {}}]}, 'checks': checks or [],
         'timelineItems': {'nodes': list(events)},
         **extra,
     }
 
 
 class AssessTest(unittest.TestCase):
-    def assert_next(self, pr: dict, waiting: bool, text: str, queue_run: dict | None = None) -> pr_next.Status:
-        status = pr_next.assess(pr, 7, queue_run)
+    def assert_next(self, pr: dict, waiting: bool, text: str, queue_run: dict | None = None, minute: int = 31) -> pr_next.Status:
+        status = pr_next.assess(pr, 7, queue_run, datetime(2026, 1, 2, 1, minute, tzinfo=timezone.utc))
         self.assertEqual(status.waiting, waiting, status.next)
         self.assertIn(text, status.next)
         return status
@@ -80,6 +88,11 @@ class AssessTest(unittest.TestCase):
         self.assert_next(pull(checks=[*passed(1), *failed]), False, 'https://ci/2/Go Tests')
         self.assert_next(pull(checks=[*passed(1), check('Go Tests', 'QUEUED', None, run=2)]), True, 'CI is running')
 
+    def test_a_rerun_of_an_older_run_counts_as_the_newest(self):
+        rerun = [check('Go Tests', conclusion='FAILURE', run=1, hour=3), check('CI', conclusion='FAILURE', run=1, hour=3)]
+        self.assert_next(pull(checks=[*rerun, *passed(2)]), False, 'https://ci/1/Go Tests')
+        self.assert_next(pull(checks=[check('Go Tests', 'QUEUED', None, run=1), *passed(2)]), True, 'CI is running')
+
     def test_reports_a_gate_that_fails_by_itself(self):
         checks = [check('Tests'), check('CI', conclusion='TIMED_OUT')]
         self.assert_next(pull(checks=checks), False, 'https://ci/1/CI')
@@ -106,6 +119,10 @@ class AssessTest(unittest.TestCase):
         failed = [check('Tests', conclusion='FAILURE')]
         self.assert_next(pull(checks=failed, labels=READY, events=[labelled(1)]), True, 'should start in a moment')
 
+    def test_says_when_the_label_did_not_start_ci(self):
+        self.assert_next(pull(labels=READY, events=[labelled(1)]), True, 'should start in a moment', minute=34)
+        self.assert_next(pull(labels=READY, events=[labelled(1)]), False, '--remove-label ready-for-ci', minute=36)
+
     def test_a_label_that_ci_failed_to_take_off_holds_nothing_up(self):
         self.assert_next(pull(checks=passed(2), labels=READY, events=[labelled(1)]), False, 'CI passed')
 
@@ -120,13 +137,17 @@ class AssessTest(unittest.TestCase):
         queued = {'mergeQueueEntry': {'state': 'AWAITING_CHECKS', 'position': 1}}
         self.assert_next(pull(checks=passed(), **queued), True, 'in the merge queue')
         run = {'url': 'https://ci/run/9', 'databaseId': 9}
-        status = self.assert_next(pull(checks=passed(), events=[event('RemovedFromMergeQueue', 3, reason='FAILED_CHECKS')]), False, 'queue it again', run)
+        status = self.assert_next(pull(checks=passed(), events=[removed(3)]), False, 'queue it again', run)
         self.assertIn('gh run view 9 --log-failed', '\n'.join(status.facts))
+
+    def test_a_drop_of_an_earlier_head_says_nothing_about_this_one(self):
+        self.assert_next(pull(checks=passed(), events=[removed(3, OLD)]), False, 'CI passed')
+        self.assert_next(pull(checks=passed(), events=[event('RemovedFromMergeQueue', 3, beforeCommit=None)]), False, 'CI passed')
 
     def test_says_when_it_merged_or_conflicts(self):
         self.assert_next(pull(state='MERGED'), False, 'Merged')
         self.assert_next(pull(mergeable='CONFLICTING'), False, 'conflicts with main')
-        self.assert_next(pull(isDraft=True), False, 'draft')
+        self.assert_next(pull(isDraft=True), False, 'gh pr ready 7')
 
 
 class FetchTest(unittest.TestCase):
@@ -164,8 +185,7 @@ class FetchTest(unittest.TestCase):
                     'url': f'https://ci/{number}', 'createdAt': f'2026-01-02T0{hour}:45:00Z'}
 
         page = self.page([], passed(), events=[
-            event('AddedToMergeQueue', 1), event('RemovedFromMergeQueue', 2, reason='FAILED_CHECKS'),
-            event('AddedToMergeQueue', 4), event('RemovedFromMergeQueue', 6, reason='manual')])
+            event('AddedToMergeQueue', 1), removed(2), event('AddedToMergeQueue', 4), removed(6, reason='manual')])
         self.assertNotIn('failed queue run', '\n'.join(self.look([page], (run(1, 1),)).facts))
         self.assertIn('https://ci/2', '\n'.join(self.look([page], (run(2, 4), run(1, 1))).facts))
 
