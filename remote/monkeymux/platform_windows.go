@@ -751,8 +751,14 @@ func killCommandProcessGroup(cmd *exec.Cmd) {
 	_ = cmd.Process.Kill()
 }
 
+// processStartTime reports no time for a process that has ended, even while
+// its parent still holds a handle to it: the process table omits it then too.
 func processStartTime(pid int) time.Time {
-	return inspectProcess(pid).started
+	snapshot := inspectProcessTimes(pid)
+	if !snapshot.running {
+		return time.Time{}
+	}
+	return snapshot.started
 }
 
 func processExecutablePath(pid int) string {
@@ -801,6 +807,26 @@ func processIDAlive(pid int) bool {
 // state: a terminated process reports a real exit code even while a handle to
 // it is open.
 func inspectProcess(pid int) processSnapshot {
+	snapshot := inspectProcessTimes(pid)
+	if pid <= 0 || !snapshot.known {
+		return snapshot
+	}
+	// Toolhelp exposes the executable but not the argument list, so the image
+	// cannot identify which session a helper serves. A pid missing from the
+	// cached table may simply have started since it was taken, and reporting
+	// no image at all would leave ownership unresolved, so the table is read
+	// again before giving up.
+	if info, ok := cachedProcessTable(time.Now())[pid]; ok {
+		snapshot.image = info.comm
+	} else if info, ok := readProcessTable()[pid]; ok {
+		snapshot.image = info.comm
+	}
+	return snapshot
+}
+
+// inspectProcessTimes is inspectProcess without the image, which takes a read
+// of the process table.
+func inspectProcessTimes(pid int) processSnapshot {
 	if pid <= 0 {
 		return processSnapshot{known: true}
 	}
@@ -828,16 +854,6 @@ func inspectProcess(pid int) processSnapshot {
 		&user,
 	); err == nil {
 		snapshot.started = time.Unix(0, creation.Nanoseconds()).UTC()
-	}
-	// Toolhelp exposes the executable but not the argument list, so the image
-	// cannot identify which session a helper serves. A pid missing from the
-	// cached table may simply have started since it was taken, and reporting
-	// no image at all would leave ownership unresolved, so the table is read
-	// again before giving up.
-	if info, ok := cachedProcessTable(time.Now())[pid]; ok {
-		snapshot.image = info.comm
-	} else if info, ok := readProcessTable()[pid]; ok {
-		snapshot.image = info.comm
 	}
 	return snapshot
 }

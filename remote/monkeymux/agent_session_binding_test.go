@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1171,6 +1172,241 @@ func TestAgentSessionBindingReplacementDoesNotInheritExactID(t *testing.T) {
 	if w.agentSessionID != bindingTestIDs[1] || !w.agentSessionIdentityExact {
 		t.Fatalf("replacement inherited old identity: %q", w.agentSessionID)
 	}
+}
+
+// bindingTestScans counts process-table scans and gives each process its own
+// start time; a pid missing from starts has none.
+func bindingTestScans(t *testing.T, cwd string, processes map[int]processInfo, starts map[int]time.Time, files map[int][]string) *int {
+	t.Helper()
+	bindingTestProcesses(t, cwd, time.Time{}, processes, files)
+	scans := new(int)
+	processTableForMetadata = func() map[int]processInfo { *scans++; return processes }
+	processStartedAtForMetadata = func(pid int) time.Time { return starts[pid] }
+	return scans
+}
+
+func TestAgentSessionBindingKnownSessionScansOnlyWhenItsAgentChanges(t *testing.T) {
+	for _, hook := range []bool{false, true} {
+		for _, change := range []string{"exit", "pid reuse", "no start time", "failed scan"} {
+			t.Run(fmt.Sprintf("hook=%v/%s", hook, change), func(t *testing.T) {
+				cwd, write := bindingTestStore(t, "codex")
+				started := time.Now().Add(-time.Minute)
+				w := bindingTestWindow("codex", cwd, "@1", started)
+				w.proc = bindingTestProcess{pid: 100}
+				s := &muxServer{windows: []*muxWindow{w}}
+				processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"}}
+				starts := map[int]time.Time{101: started}
+				files := map[int][]string{101: {write(bindingTestIDs[0], cwd, time.Now())}}
+				scans := bindingTestScans(t, cwd, processes, starts, files)
+				poll := func() int {
+					t.Helper()
+					before := *scans
+					bindingTestNextPoll(s, w)
+					s.refreshAgentSessionBinding(w.id)
+					if w.agentSessionID != bindingTestIDs[0] || !w.agentSessionIdentityExact {
+						t.Fatalf("session changed: %q, exact=%v", w.agentSessionID, w.agentSessionIdentityExact)
+					}
+					return *scans - before
+				}
+				wantPID := 101
+				if hook {
+					wantPID = 0
+					w.applyAgentIdentityPayloadLocked(identityTestPayload(agentIdentity{Tool: "codex", ID: bindingTestIDs[0], Source: "hook"}))
+				} else {
+					poll()
+				}
+				if poll() != 1 {
+					t.Fatal("known session was not scanned for its agent")
+				}
+				for range 5 {
+					if poll() != 0 {
+						t.Fatal("scanned although the agent of a known session is still running")
+					}
+				}
+				watch := w.agentSessionWatch
+				if watch.pid != wantPID || watch.exited {
+					t.Fatalf("skipping scans changed the watch: pid=%d exited=%v", watch.pid, watch.exited)
+				}
+				wantExited := false
+				switch change {
+				case "exit":
+					delete(processes, 101)
+					delete(starts, 101)
+					wantExited = !hook
+				case "pid reuse":
+					processes[101] = processInfo{pid: 101, ppid: 1, comm: "vim", args: "vim"}
+					starts[101] = started.Add(time.Second)
+				case "no start time":
+					delete(starts, 101)
+				case "failed scan":
+					delete(starts, 101)
+					processTableForMetadata = func() map[int]processInfo { *scans++; return nil }
+				}
+				for range 2 {
+					if poll() != 1 {
+						t.Fatal("did not scan although the agent may have ended")
+					}
+				}
+				if w.agentSessionWatch != watch || watch.exited != wantExited || watch.pid != wantPID {
+					t.Fatalf("exited=%v, want %v; pid=%d, want %d", watch.exited, wantExited, watch.pid, wantPID)
+				}
+			})
+		}
+	}
+}
+
+func TestAgentSessionBindingIgnoresAgentStartedDuringScan(t *testing.T) {
+	cwd, _ := bindingTestStore(t, "codex")
+	w := bindingTestWindow("codex", cwd, "@1", time.Now())
+	w.proc = bindingTestProcess{pid: 100}
+	w.applyAgentIdentityPayloadLocked(identityTestPayload(agentIdentity{Tool: "codex", ID: bindingTestIDs[0], Source: "hook"}))
+	s := &muxServer{windows: []*muxWindow{w}}
+	processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"}}
+	// Whatever has the pid now started after the refresh, so it may not be the
+	// process that the scan listed.
+	scans := bindingTestScans(t, cwd, processes, map[int]time.Time{101: time.Now().Add(time.Hour)}, nil)
+	for want := 1; want <= 3; want++ {
+		bindingTestNextPoll(s, w)
+		s.refreshAgentSessionBinding(w.id)
+		if *scans != want {
+			t.Fatalf("scans = %d, want %d", *scans, want)
+		}
+	}
+}
+
+func TestAgentSessionBindingUnknownSessionAlwaysScans(t *testing.T) {
+	cwd, _ := bindingTestStore(t, "codex")
+	started := time.Now().Add(-time.Minute)
+	w := bindingTestWindow("codex", cwd, "@1", started)
+	w.proc = bindingTestProcess{pid: 100}
+	s := &muxServer{windows: []*muxWindow{w}}
+	processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"}}
+	scans := bindingTestScans(t, cwd, processes, map[int]time.Time{101: started}, nil)
+	for want := 1; want <= 5; want++ {
+		bindingTestNextPoll(s, w)
+		s.refreshAgentSessionBinding(w.id)
+		if *scans != want || w.agentSessionIdentityExact {
+			t.Fatalf("scans = %d, want %d; exact=%v", *scans, want, w.agentSessionIdentityExact)
+		}
+	}
+}
+
+// Whichever window is polled releases the session of an agent that ended in
+// another one, so that a hook can bind it elsewhere.
+func TestAgentSessionBindingReleasesSessionOfAgentEndedInAnotherWindow(t *testing.T) {
+	cwd, write := bindingTestStore(t, "codex")
+	started := time.Now().Add(-time.Minute)
+	first, second := bindingTestWindow("codex", cwd, "@1", started), bindingTestWindow("codex", cwd, "@2", started)
+	first.proc, second.proc = bindingTestProcess{pid: 100}, bindingTestProcess{pid: 200}
+	s := &muxServer{windows: []*muxWindow{first, second}}
+	processes := map[int]processInfo{
+		100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"},
+		200: {pid: 200, comm: "zsh"}, 201: {pid: 201, ppid: 200, comm: "codex", args: "codex"},
+	}
+	starts := map[int]time.Time{101: started, 201: started}
+	files := map[int][]string{101: {write(bindingTestIDs[0], cwd, time.Now())}, 201: {write(bindingTestIDs[1], cwd, time.Now())}}
+	scans := bindingTestScans(t, cwd, processes, starts, files)
+	for range 3 {
+		for _, w := range s.windows {
+			bindingTestNextPoll(s, w)
+			s.refreshAgentSessionBinding(w.id)
+		}
+	}
+	settled := *scans
+	bindingTestNextPoll(s, second)
+	s.refreshAgentSessionBinding(second.id)
+	if *scans != settled || second.agentSessionID != bindingTestIDs[1] {
+		t.Fatalf("live agents were scanned again: %d scans, session %q", *scans-settled, second.agentSessionID)
+	}
+
+	delete(processes, 101)
+	delete(starts, 101)
+	bindingTestNextPoll(s, second)
+	s.refreshAgentSessionBinding(second.id)
+	if !first.agentSessionWatch.exited || first.agentSessionID != bindingTestIDs[0] {
+		t.Fatalf("ended agent kept its session reserved: exited=%v id=%q", first.agentSessionWatch.exited, first.agentSessionID)
+	}
+	second.agentIdentityServer = s
+	second.applyAgentIdentityPayloadLocked(identityTestPayload(agentIdentity{Tool: "codex", ID: bindingTestIDs[0], Source: "hook"}))
+	if second.agentSessionID != bindingTestIDs[0] {
+		t.Fatalf("hook could not bind the released session: %q", second.agentSessionID)
+	}
+}
+
+// A suspended agent keeps running, but the one started in its place owns the
+// window from then on.
+func TestAgentSessionBindingScansWhenForegroundChanges(t *testing.T) {
+	cwd, write := bindingTestStore(t, "codex")
+	started := time.Now().Add(-time.Minute)
+	w := bindingTestWindow("codex", cwd, "@1", started)
+	w.proc, w.foregroundPid = bindingTestProcess{pid: 100}, 101
+	s := &muxServer{windows: []*muxWindow{w}}
+	processes := map[int]processInfo{
+		100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "sh", args: "sh start-agent"},
+		102: {pid: 102, ppid: 101, comm: "codex", args: "codex"},
+	}
+	starts := map[int]time.Time{102: started}
+	files := map[int][]string{102: {write(bindingTestIDs[0], cwd, time.Now())}}
+	scans := bindingTestScans(t, cwd, processes, starts, files)
+	for range 3 {
+		bindingTestNextPoll(s, w)
+		s.refreshAgentSessionBinding(w.id)
+	}
+	if w.agentSessionID != bindingTestIDs[0] || w.agentSessionWatch.settledPID != 102 {
+		t.Fatalf("first agent did not settle: %q", w.agentSessionID)
+	}
+	before := *scans
+	processes[103] = processInfo{pid: 103, ppid: 100, comm: "codex", args: "codex"}
+	starts[103] = started.Add(30 * time.Second)
+	files[103] = []string{write(bindingTestIDs[1], cwd, time.Now())}
+	w.foregroundPid = 103
+	bindingTestNextPoll(s, w)
+	s.refreshAgentSessionBinding(w.id)
+	if *scans == before || w.agentSessionID != bindingTestIDs[1] {
+		t.Fatalf("second agent inherited the first one's session: %q", w.agentSessionID)
+	}
+}
+
+// Refreshes take a start time as a sign that the process table still lists the
+// process, also for one that has ended but that its parent has not waited for.
+func TestProcessStartTimeAgreesWithProcessTable(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(executable)
+	child.Env = append(os.Environ(), "MONKEYMUX_TEST_STAND_IN=1")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := child.Process.Pid
+	wait := func(state string, want bool) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			processes, started := readProcessTable(), processStartTime(pid)
+			_, listed := processes[pid]
+			if processes != nil && listed == want && started.IsZero() == !want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: listed=%v, start time %v; want both: %v", state, listed, started, want)
+			}
+		}
+	}
+	wait("running", true)
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); inspectProcess(pid).running; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("killed process keeps running")
+		}
+	}
+	// Unix keeps a zombie in the table. Windows drops an ended process from it,
+	// even while the parent holds a handle through which it can still be opened.
+	wait("ended", runtime.GOOS != "windows")
+	_ = child.Wait()
+	wait("waited for", false)
 }
 
 func TestAgentSessionBindingResumeBeforeStoreCreation(t *testing.T) {
