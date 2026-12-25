@@ -1391,7 +1391,67 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(script, contains(r'$__flBuf=[byte[]]::new(2)'));
       expect(script, contains(r'OpenStandardInput().ReadAsync($__flBuf,0,1)'));
       expect(script, contains(r'if($__flEnded.Wait(500)){break}'));
+      // Every poll of the WMI-backed cmdlet loads the host's WMI service.
+      expect(script, isNot(contains('Get-NetTCPConnection')));
+      expect(script, contains('GetActiveTcpListeners()'));
     });
+
+    test('Windows watcher exits when sshd dies without an EOF', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final session = _testSession(
+        client,
+        connectionId: 7,
+        hostname: 'dev.example.com',
+      );
+
+      // The outer cmd.exe stands in for sshd. The harness keeps the write end
+      // of stdin open after killing it, so only the owner check can end the
+      // watcher.
+      final command = session.buildAutomaticPortForwardWatcherCommand();
+      final harness =
+          '''
+\$psi=New-Object System.Diagnostics.ProcessStartInfo
+\$psi.FileName='cmd.exe'
+\$psi.Arguments='/c "cmd.exe /c $command"'
+\$psi.UseShellExecute=\$false
+\$psi.RedirectStandardInput=\$true
+\$psi.RedirectStandardOutput=\$true
+\$owner=[System.Diagnostics.Process]::Start(\$psi)
+do{
+  \$line=\$owner.StandardOutput.ReadLine()
+}while(\$null -ne \$line -and \$line -ne '$_automaticPortWatcherSnapshotEndMarker')
+'snapshot=' + (\$null -ne \$line)
+\$rest=\$owner.StandardOutput.ReadToEndAsync()
+'aliveBeforeKill=' + (-not \$rest.Wait(3000))
+\$owner.Kill()
+'exitedAfterKill=' + \$rest.Wait(10000)
+\$owner.StandardInput.Close()
+''';
+      final process = await Process.start('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-EncodedCommand',
+        encodePowerShellCommand(harness),
+      ]);
+      addTearDown(
+        () => Process.run('taskkill', ['/PID', '${process.pid}', '/T', '/F']),
+      );
+      process.stderr.drain<void>().ignore();
+      final output = await process.stdout
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 45));
+
+      expect(const LineSplitter().convert(output), [
+        'snapshot=True',
+        'aliveBeforeKill=True',
+        'exitedAfterKill=True',
+      ]);
+    }, skip: Platform.isWindows ? false : 'Needs Windows PowerShell');
 
     test('Windows watcher exits when its channel sends EOF', () async {
       final client = MockSshClient();

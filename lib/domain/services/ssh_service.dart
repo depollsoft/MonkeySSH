@@ -6909,15 +6909,24 @@ class SshSession {
       'then :; '
       'else printf "$_automaticPortDiscoveryUnavailableMarker\\n"; fi;';
 
+  /// Lists reachable listeners as `LISTEN address:port` lines.
+  ///
+  /// This asks the TCP table directly. `Get-NetTCPConnection` goes through WMI,
+  /// where one query takes about a hundred times as long and keeps the host's
+  /// shared WMI service busy, and the watcher asks twice a second.
+  static const _windowsListenerLinesPipeline =
+      '[System.Net.NetworkInformation.IPGlobalProperties]::'
+      'GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { '
+      r'$__flAddress=$_.Address.ToString(); '
+      r"if($__flAddress -eq '0.0.0.0' -or $__flAddress -eq '::' -or "
+      r"$__flAddress -eq '::1' -or $__flAddress -like '127.*'){ "
+      r"'LISTEN ' + $__flAddress + ':' + [string]$_.Port } } | "
+      'Sort-Object -Unique';
+
   String _windowsAutomaticPortDiscoveryCommand() {
     const body =
-        'try{Get-NetTCPConnection -State Listen -ErrorAction Stop | '
-        r"Where-Object { $_.LocalAddress -eq '0.0.0.0' -or "
-        r"$_.LocalAddress -eq '::' -or $_.LocalAddress -eq '::1' -or "
-        r"$_.LocalAddress -like '127.*' } | "
-        'Sort-Object LocalPort,LocalAddress -Unique | ForEach-Object { '
-        r"[void]$__flOut.AppendLine(('LISTEN ' + $_.LocalAddress + ':' + "
-        r'[string]$_.LocalPort)) }} catch { '
+        'try{$_windowsListenerLinesPipeline | ForEach-Object { '
+        r'[void]$__flOut.AppendLine($_) }} catch { '
         r"[void]$__flOut.AppendLine('__monkeyssh_port_discovery_unavailable__')};"
         r"[void]$__flOut.AppendLine('__monkeyssh_port_discovery_done__');";
     return buildWindowsPowerShellCommand(powerShellUtf8OutputScript(body));
@@ -6933,7 +6942,12 @@ class SshSession {
     // exits. This loop writes only when the listeners change, so it would
     // never notice a closed pipe. It waits on stdin instead: the app never
     // writes there, so the read completes only when the channel ends.
-    const script = r'''
+    //
+    // A connection that drops can end sshd without that EOF, which left the
+    // watcher polling for days. So it also watches the process that started
+    // its shell, and exits when that process is gone.
+    const script =
+        r'''
 $ErrorActionPreference='SilentlyContinue'
 $ProgressPreference='SilentlyContinue'
 $__flUtf8=New-Object System.Text.UTF8Encoding($false)
@@ -6948,20 +6962,14 @@ $__flEnded=$null
 try{
   $__flEnded=[System.Console]::OpenStandardInput().ReadAsync($__flBuf,0,1)
 }catch{}
+$__flOwner=$null
+$__flOwnerKnown=$false
 $previous=$null
 while($true){
   try{
-    $lines=@(
-      Get-NetTCPConnection -State Listen -ErrorAction Stop |
-      Where-Object {
-        $_.LocalAddress -eq '0.0.0.0' -or
-        $_.LocalAddress -eq '::' -or
-        $_.LocalAddress -eq '::1' -or
-        $_.LocalAddress -like '127.*'
-      } |
-      Sort-Object LocalPort,LocalAddress -Unique |
-      ForEach-Object { 'LISTEN ' + $_.LocalAddress + ':' + [string]$_.LocalPort }
-    )
+    $lines=@('''
+        '$_windowsListenerLinesPipeline)\n'
+        r'''
     $snapshot=[string]::Join("`n",$lines)
   }catch{
     $snapshot='__monkeyssh_port_discovery_unavailable__'
@@ -6973,6 +6981,23 @@ while($true){
     $previous=$snapshot
   }
   if($snapshot -eq '__monkeyssh_port_discovery_unavailable__'){break}
+  if(-not $__flOwnerKnown){
+    $__flOwnerKnown=$true
+    try{
+      $__flId=$PID
+      foreach($__flStep in 1,2){
+        $__flId=(Get-CimInstance Win32_Process -Filter "ProcessId=$__flId" -Property ParentProcessId -ErrorAction Stop).ParentProcessId
+      }
+    }catch{$__flId=0}
+    if($__flId){
+      try{
+        $__flOwner=[System.Diagnostics.Process]::GetProcessById($__flId)
+      }catch{break}
+      # Holding the handle keeps Windows from reusing the process id.
+      try{$null=$__flOwner.Handle}catch{}
+    }
+  }
+  if($__flOwner -and $__flOwner.HasExited){break}
   try{
     if($__flEnded){
       if($__flEnded.Wait(500)){break}
