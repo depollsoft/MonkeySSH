@@ -20,12 +20,6 @@ import 'settings_service.dart';
 import 'ssh_service.dart';
 import 'tmux_service.dart';
 
-/// Settings key holding completed checklist steps per host.
-///
-/// The value is a JSON object keyed by host ID, so migration import remaps
-/// and merges it like the other host-scoped settings.
-const hostSetupChecklistSettingKey = SettingKeys.hostSetupChecklist;
-
 /// One checklist step, in the order the checklist suggests them.
 enum HostSetupStep {
   /// The host signs in with a key instead of a saved password.
@@ -161,15 +155,9 @@ class HostSetupChecklist {
     return null;
   }
 
-  /// Number of completed steps in the full checklist.
-  int get doneCount => doneCountFor(HostSetupStep.values);
-
   /// Counts completed steps among those required by the current flow.
   int doneCountFor(Iterable<HostSetupStep> steps) =>
       steps.where((step) => statusOf(step) == HostSetupStepStatus.done).length;
-
-  /// Whether every step is done.
-  bool get isComplete => doneCount == HostSetupStep.values.length;
 
   /// Whether a connection probe could change a step: MonkeyMux or the agent
   /// check isn't done yet. A "missing" result is re-checked on each new
@@ -275,7 +263,7 @@ class HostSetupChecklistStore {
   /// a stream-query timer behind.
   Future<Map<int, HostSetupPersistedState>> load() async =>
       decodeHostSetupPersistedState(
-        await _settings.getString(hostSetupChecklistSettingKey),
+        await _settings.getString(SettingKeys.hostSetupChecklist),
       );
 
   /// Hides the setup invitation without changing completed steps.
@@ -297,7 +285,7 @@ class HostSetupChecklistStore {
   Future<void> _update(
     int hostId,
     Map<String, dynamic> Function(Map<String, dynamic> current) change,
-  ) => _settings.updateJson(hostSetupChecklistSettingKey, (current) {
+  ) => _settings.updateJson(SettingKeys.hostSetupChecklist, (current) {
     final next = Map<String, dynamic>.of(current ?? const {});
     final existing = next['$hostId'];
     next['$hostId'] = change(

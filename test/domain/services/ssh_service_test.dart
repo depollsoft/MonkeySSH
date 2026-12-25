@@ -1065,8 +1065,10 @@ class _CancellableConnectSshService extends SshService {
   }
 }
 
-class _EnabledTerminalNotificationsNotifier
-    extends TerminalNotificationsNotifier {
+class _EnabledTerminalNotificationsNotifier extends BooleanSettingsNotifier {
+  _EnabledTerminalNotificationsNotifier()
+    : super(SettingKeys.terminalNotifications, defaultValue: true);
+
   @override
   bool build() => true;
 

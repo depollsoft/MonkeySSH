@@ -57,7 +57,7 @@ void registerDomainServicesHostSetupChecklistServiceTests() {
         final checklist = _checklist();
         expect(checklist.nextStep, HostSetupStep.keyLogin);
         expect(checklist.nextAgentStep, isNull);
-        expect(checklist.doneCount, 0);
+        expect(checklist.doneCountFor(HostSetupStep.values), 0);
       });
 
       test('starting a chat skips key login without completing it', () {
@@ -70,7 +70,7 @@ void registerDomainServicesHostSetupChecklistServiceTests() {
         );
         expect(checklist.nextStep, HostSetupStep.keyLogin);
         expect(checklist.nextAgentStep, HostSetupStep.agentSignIn);
-        expect(checklist.doneCount, 2);
+        expect(checklist.doneCountFor(HostSetupStep.values), 2);
       });
 
       test('a key or no saved password counts as key login', () {
@@ -130,7 +130,7 @@ void registerDomainServicesHostSetupChecklistServiceTests() {
           ),
         );
         expect(needsSignIn.nextStep, HostSetupStep.agentSignIn);
-        expect(needsSignIn.doneCount, 3);
+        expect(needsSignIn.doneCountFor(HostSetupStep.values), 3);
       });
 
       test('a negative probe still wants a probe on the next connection', () {
@@ -165,7 +165,10 @@ void registerDomainServicesHostSetupChecklistServiceTests() {
           ),
           hasAgentSession: true,
         );
-        expect(checklist.isComplete, isTrue);
+        expect(
+          checklist.doneCountFor(HostSetupStep.values),
+          HostSetupStep.values.length,
+        );
         expect(checklist.nextStep, isNull);
       });
     });

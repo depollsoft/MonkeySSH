@@ -19,8 +19,9 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 
-class _TerminalNotifications extends TerminalNotificationsNotifier {
-  _TerminalNotifications({required this.enabled});
+class _TerminalNotifications extends BooleanSettingsNotifier {
+  _TerminalNotifications({required this.enabled})
+    : super(SettingKeys.terminalNotifications, defaultValue: true);
 
   final bool enabled;
 

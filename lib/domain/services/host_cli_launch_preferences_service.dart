@@ -12,8 +12,10 @@ class HostCliLaunchPreferencesService {
 
   /// Loads the saved launch preferences for [hostId].
   Future<HostCliLaunchPreferences> getPreferencesForHost(int hostId) async {
-    final preferences = await _readPreferenceMap();
-    final value = preferences[hostId.toString()];
+    final preferences = await _settings.getJson(
+      SettingKeys.hostCliLaunchPreferences,
+    );
+    final value = preferences?[hostId.toString()];
     if (value is! Map<String, dynamic>) {
       return const HostCliLaunchPreferences();
     }
@@ -43,9 +45,6 @@ class HostCliLaunchPreferencesService {
         final savedPreferences = (current ?? {})..remove(hostId.toString());
         return savedPreferences.isEmpty ? null : savedPreferences;
       });
-
-  Future<Map<String, dynamic>> _readPreferenceMap() async =>
-      await _settings.getJson(SettingKeys.hostCliLaunchPreferences) ?? {};
 }
 
 /// Provider for [HostCliLaunchPreferencesService].

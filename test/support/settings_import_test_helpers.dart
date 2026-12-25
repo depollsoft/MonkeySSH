@@ -148,8 +148,10 @@ class StaticThemeModeNotifier extends ThemeModeNotifier {
   ThemeMode build() => ThemeMode.system;
 }
 
-class StaticTerminalThemesApplyToAppNotifier
-    extends TerminalThemesApplyToAppNotifier {
+class StaticTerminalThemesApplyToAppNotifier extends BooleanSettingsNotifier {
+  StaticTerminalThemesApplyToAppNotifier()
+    : super(SettingKeys.terminalThemesApplyToApp, defaultValue: true);
+
   @override
   bool build() => true;
 }
@@ -169,7 +171,9 @@ class StaticCursorStyleNotifier extends CursorStyleNotifier {
   String build() => 'block';
 }
 
-class StaticBellSoundNotifier extends BellSoundNotifier {
+class StaticBellSoundNotifier extends BooleanSettingsNotifier {
+  StaticBellSoundNotifier() : super(SettingKeys.bellSound, defaultValue: true);
+
   @override
   bool build() => true;
 }
