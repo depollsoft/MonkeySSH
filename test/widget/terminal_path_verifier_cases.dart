@@ -1002,6 +1002,118 @@ void registerTerminalPathVerifierTests() {
         );
       });
 
+      test('five seconds without a reply count from the last reply', () {
+        withScreen(
+          ['lib/early.txt', 'lib/silent.txt'],
+          (_, path) => path.endsWith('early.txt')
+              ? Future.delayed(
+                  const Duration(milliseconds: 100),
+                  SftpFileAttrs.new,
+                )
+              : Completer<SftpFileAttrs>().future,
+          (async, verifier, sftp, _) {
+            // Checks start at 50 ms, so the last reply is at 150 ms.
+            async.elapse(const Duration(milliseconds: 5140));
+            verifyNever(sftp.close);
+            async.elapse(const Duration(milliseconds: 20));
+            verify(sftp.close).called(1);
+          },
+        );
+      });
+
+      test('short batches share one refresh limit and lose no result', () {
+        withScreen(['lib/first.txt'], (_, _) async => SftpFileAttrs(), (
+          async,
+          verifier,
+          _,
+          refreshes,
+        ) {
+          // Each path is a batch of its own, one every 60 ms.
+          for (var i = 0; i < 20; i++) {
+            async.elapse(const Duration(milliseconds: 60));
+            verifier.primeTerminalFilePathVerification('lib/later$i.txt');
+          }
+          async.elapse(const Duration(milliseconds: 50));
+          final lastResult = async.elapsed;
+          expect(
+            verifier.isInteractiveTerminalFilePath('lib/later19.txt'),
+            isTrue,
+          );
+          async.elapse(const Duration(seconds: 1));
+          for (var i = 1; i < refreshes.length; i++) {
+            expect(
+              refreshes[i] - refreshes[i - 1],
+              greaterThanOrEqualTo(const Duration(milliseconds: 100)),
+            );
+          }
+          expect(refreshes.length, greaterThan(5));
+          expect(refreshes.last, greaterThanOrEqualTo(lastResult));
+        });
+      });
+
+      for (final gap in [0, 1, 40]) {
+        test('results are shown when a check fails $gap ms after them', () {
+          final sent = <String>[];
+          withScreen(
+            ['lib/a.txt', 'lib/b.txt', 'lib/broken.txt'],
+            (_, path) {
+              sent.add(path);
+              final failsAt = 60 + gap;
+              return Future.delayed(
+                Duration(
+                  milliseconds: path.endsWith('a.txt')
+                      ? 20
+                      : path.endsWith('b.txt')
+                      ? 60
+                      : failsAt,
+                ),
+                () {
+                  if (path.endsWith('broken.txt')) {
+                    // ignore: only_throw_errors
+                    throw SftpAbortError('SFTP channel closed');
+                  }
+                  return SftpFileAttrs();
+                },
+              );
+            },
+            (async, verifier, sftp, refreshes) {
+              // The second result lands in the cooldown after the first.
+              async.elapse(const Duration(milliseconds: 111));
+              expect(refreshes, hasLength(1));
+              async.elapse(const Duration(seconds: 1));
+              expect(refreshes, hasLength(2));
+              expect(
+                verifier.isInteractiveTerminalFilePath('lib/b.txt'),
+                isTrue,
+              );
+              verify(sftp.close).called(1);
+              // That refresh does not bring the broken check back.
+              async.elapse(const Duration(minutes: 1));
+              expect(sent, hasLength(3));
+              // Later output does.
+              verifier.primeTerminalFilePathVerification('lib/broken.txt');
+              async.elapse(const Duration(seconds: 1));
+              expect(sent, hasLength(4));
+            },
+          );
+        });
+      }
+
+      test('results of a directory that was left are not shown', () {
+        withScreen(['lib/a.txt'], (_, _) async => SftpFileAttrs(), (
+          async,
+          verifier,
+          _,
+          refreshes,
+        ) {
+          async.elapse(const Duration(milliseconds: 55));
+          expect(verifier.isInteractiveTerminalFilePath('lib/a.txt'), isTrue);
+          verifier.resetVerifiedTerminalPathCache();
+          async.elapse(const Duration(seconds: 1));
+          expect(refreshes, isEmpty);
+        });
+      });
+
       test('a screen of 200 paths is checked once', () {
         final paths = [for (var i = 0; i < 200; i++) 'src/dir$i/file.txt'];
         var sent = 0;

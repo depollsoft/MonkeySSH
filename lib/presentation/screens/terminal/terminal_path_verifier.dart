@@ -21,7 +21,10 @@ const _terminalPathVerificationBatchDelay = Duration(milliseconds: 50);
 /// answers one `stat` after the other, so this only fills the wait between them.
 const _maxConcurrentTerminalPathVerifications = 16;
 
-/// Results that land within this time of each other share one refresh.
+/// Replies to checks sent together land close together and share one refresh.
+const _terminalPathVerificationGatherDelay = Duration(milliseconds: 16);
+
+/// Shortest time between two refreshes, whatever batches the results are from.
 const _terminalPathVerificationNotifyInterval = Duration(milliseconds: 100);
 typedef _VerifiedTerminalPath = ({
   String terminalPath,
@@ -70,6 +73,8 @@ class TerminalPathVerifier {
   void cancelPendingBatch() {
     _terminalPathVerificationBatchTimer?.cancel();
     _terminalPathVerificationNotifyTimer?.cancel();
+    _terminalPathVerificationNotifyTimer = null;
+    _unshownResultsAreCurrent = null;
   }
 
   final Map<String, _VerifiedTerminalPath> _verifiedTerminalPathCache =
@@ -92,12 +97,24 @@ class TerminalPathVerifier {
   final Map<String, Future<SftpFileAttrs>> _pendingStats = {};
   Future<String>? _pendingHomeDirectory;
 
-  /// Replies received so far, which tell a slow server from a silent one.
-  int _terminalPathVerificationReplies = 0;
+  /// Restarts the timeout of every waiting request when a reply arrives, which
+  /// tells a slow server from a silent one.
+  final Set<void Function()> _restartReplyTimeouts = {};
 
   /// Starts more checks for newly queued paths while a batch runs.
   void Function()? _extendTerminalPathVerificationBatch;
+
+  /// Runs while a refresh waits for more results, and then until the next
+  /// refresh is allowed.
   Timer? _terminalPathVerificationNotifyTimer;
+
+  /// Set while results wait for a refresh: whether they still belong to the
+  /// directory and connection on screen.
+  bool Function()? _unshownResultsAreCurrent;
+
+  /// Paths a failed batch gave up on. The refresh that shows its last results
+  /// must not queue them again, but later output may.
+  final Set<String> _abandonedTerminalPathVerificationKeys = {};
   String? _terminalPathCacheScope;
   SshSession? _terminalPathVerificationSession;
   Future<SftpClient?>? _terminalPathVerificationSftpFuture;
@@ -127,7 +144,9 @@ class TerminalPathVerifier {
     _verifiedTerminalPathCache.clear();
     _resolvedPathExists.clear();
     _activeTerminalPathVerificationKeys.clear();
+    _abandonedTerminalPathVerificationKeys.clear();
     _pendingTerminalPathVerifications.clear();
+    _unshownResultsAreCurrent = null;
   }
 
   void _cacheVerifiedTerminalPath(
@@ -173,6 +192,7 @@ class TerminalPathVerifier {
     _terminalPathVerificationBackoffUntil = null;
     _pendingTerminalPathVerifications.clear();
     _activeTerminalPathVerificationKeys.clear();
+    _abandonedTerminalPathVerificationKeys.clear();
     _forgetPendingRequests();
   }
 
@@ -352,7 +372,7 @@ class TerminalPathVerifier {
     final request = sftp.stat(resolvedPath);
     _pendingStats[resolvedPath] = request;
     request.whenComplete(() {
-      _terminalPathVerificationReplies++;
+      _recordReply(sftp);
       if (identical(_pendingStats[resolvedPath], request)) {
         _pendingStats.remove(resolvedPath);
       }
@@ -366,7 +386,7 @@ class TerminalPathVerifier {
     final request = sftp.absolute('.');
     _pendingHomeDirectory = request;
     request.whenComplete(() {
-      _terminalPathVerificationReplies++;
+      _recordReply(sftp);
       if (identical(_pendingHomeDirectory, request)) {
         _pendingHomeDirectory = null;
       }
@@ -374,17 +394,38 @@ class TerminalPathVerifier {
     return request;
   }
 
+  void _recordReply(SftpClient sftp) {
+    // Requests of a discarded client fail late and say nothing about this one.
+    if (identical(sftp, _terminalPathVerificationSftp)) {
+      for (final restart in _restartReplyTimeouts) {
+        restart();
+      }
+    }
+  }
+
   /// Waits for [request] until the server has sent no reply at all for the
   /// timeout. A server that answers one request after the other reaches the
   /// last of several only after the rest, which is not a failure.
   Future<T> _awaitTerminalPathVerificationReply<T>(Future<T> request) async {
-    while (true) {
-      final replies = _terminalPathVerificationReplies;
-      try {
-        return await request.timeout(_terminalPathVerificationTimeout);
-      } on TimeoutException {
-        if (_terminalPathVerificationReplies == replies) rethrow;
-      }
+    final silence = Completer<T>();
+    Timer? timeout;
+    void restart() {
+      timeout?.cancel();
+      timeout = Timer(
+        _terminalPathVerificationTimeout,
+        () => silence.completeError(
+          TimeoutException('No SFTP reply', _terminalPathVerificationTimeout),
+        ),
+      );
+    }
+
+    restart();
+    _restartReplyTimeouts.add(restart);
+    try {
+      return await Future.any([request, silence.future]);
+    } finally {
+      _restartReplyTimeouts.remove(restart);
+      timeout?.cancel();
     }
   }
 
@@ -464,6 +505,7 @@ class TerminalPathVerifier {
     final cacheKey = _terminalPathCacheKey(terminalPath);
     if (_verifiedTerminalPathCache.containsKey(cacheKey) ||
         _activeTerminalPathVerificationKeys.contains(cacheKey) ||
+        _abandonedTerminalPathVerificationKeys.contains(cacheKey) ||
         _pendingTerminalPathVerifications.containsKey(cacheKey)) {
       return;
     }
@@ -542,21 +584,6 @@ class TerminalPathVerifier {
         mounted &&
         scope == _currentTerminalPathCacheScope() &&
         identical(session, _activeSession());
-    var cacheChanged = false;
-    void notifyCacheChanged() {
-      cacheChanged = false;
-      onCacheChanged();
-      _terminalPathVerificationNotifyTimer = Timer(
-        _terminalPathVerificationNotifyInterval,
-        () {
-          _terminalPathVerificationNotifyTimer = null;
-          if (cacheChanged && ownsScope()) {
-            notifyCacheChanged();
-          }
-        },
-      );
-    }
-
     try {
       final sftp = await _resolveTerminalPathVerificationSftp(
         session,
@@ -585,15 +612,19 @@ class TerminalPathVerifier {
               scope: scope,
               workingDirectory: workingDirectory,
             );
-            if (batch.isCompleted || !ownsScope()) return;
-            _activeTerminalPathVerificationKeys.remove(entry.key);
+            // This result may have arrived together with the failure that ended
+            // the batch, and then it still has to be shown.
+            if (!ownsScope() ||
+                !_verifiedTerminalPathCache.containsKey(entry.key)) {
+              return;
+            }
+            if (!batch.isCompleted) {
+              _activeTerminalPathVerificationKeys.remove(entry.key);
+            }
             // A positive or negative result was cached: refresh underlines so
             // an optimistic link shrinks to (or drops below) the verified
             // extent.
-            cacheChanged = true;
-            if (_terminalPathVerificationNotifyTimer == null) {
-              notifyCacheChanged();
-            }
+            _showResults(ownsScope);
           } on TimeoutException {
             rethrow;
           } on SftpStatusError {
@@ -642,13 +673,16 @@ class TerminalPathVerifier {
         _extendTerminalPathVerificationBatch = startChecks;
         await batch.future;
       }
-      if (!ownsScope()) return null;
     } on Object catch (error, stackTrace) {
       if (!ownsScope()) return null;
       // Background verification is opportunistic. Abandon this batch on a
       // client failure instead of retrying it indefinitely while output is
       // idle. New output can enqueue these paths again, respecting channel
       // backoff; failures must not be cached as nonexistent paths.
+      _abandonedTerminalPathVerificationKeys
+        ..addAll(_activeTerminalPathVerificationKeys)
+        ..addAll(_pendingTerminalPathVerifications.keys);
+      _startRefreshTimer();
       _pendingTerminalPathVerifications.clear();
       if (_isTerminalPathVerificationBackedOff()) {
         return null;
@@ -665,14 +699,36 @@ class TerminalPathVerifier {
     } finally {
       _extendTerminalPathVerificationBatch = null;
       _activeTerminalPathVerificationKeys.clear();
-      _terminalPathVerificationNotifyTimer?.cancel();
-      _terminalPathVerificationNotifyTimer = null;
-    }
-
-    if (cacheChanged && ownsScope()) {
-      onCacheChanged();
     }
     return null;
+  }
+
+  /// Refreshes the screen for a new result, together with others that land soon
+  /// after it. Outlives the batch, so short batches share the same limit and a
+  /// failed one still shows what it found.
+  void _showResults(bool Function() areCurrent) {
+    _unshownResultsAreCurrent = areCurrent;
+    _startRefreshTimer();
+  }
+
+  void _startRefreshTimer() => _terminalPathVerificationNotifyTimer ??= Timer(
+    _terminalPathVerificationGatherDelay,
+    _refreshForUnshownResults,
+  );
+
+  void _refreshForUnshownResults() {
+    _terminalPathVerificationNotifyTimer = null;
+    final areCurrent = _unshownResultsAreCurrent;
+    _unshownResultsAreCurrent = null;
+    if (areCurrent == null || !areCurrent()) {
+      _abandonedTerminalPathVerificationKeys.clear();
+      return;
+    }
+    onCacheChanged();
+    _terminalPathVerificationNotifyTimer = Timer(
+      _terminalPathVerificationNotifyInterval,
+      _refreshForUnshownResults,
+    );
   }
 
   Future<String?> _resolveVerifiedTerminalFilePathWithSftp(
