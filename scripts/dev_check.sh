@@ -162,7 +162,7 @@ collect_changed_files() {
   base="$(resolve_base_ref)"
   merge_base="$(git merge-base "$base" HEAD 2>/dev/null || echo "$base")"
   {
-    git diff --name-only --diff-filter=ACM "$merge_base" --
+    git diff --name-only --diff-filter=ACMR "$merge_base" --
     git ls-files --others --exclude-standard
   } | awk 'NF && !seen[$0]++'
 }
