@@ -229,7 +229,8 @@ class AcpChatHistory extends ChangeNotifier {
     final opening = ++_openings;
     final generation = _generation;
     await _open(prompt, opening);
-    if (_disposed || _opened?.serial == opening) return;
+    // A chat that is no longer on screen asks for nothing more.
+    if (_disposed || opening != _openings || _opened?.serial == opening) return;
     if (generation == _generation && !_indexIsOld) return;
     // The conversation was rewound since the prompt was listed. It can still
     // have the prompt.

@@ -827,6 +827,25 @@ void main() {
       expect(rowsOf(view()), turns(30, 41));
     });
 
+    test('asks for nothing more for a prompt that was on its way', () async {
+      start();
+      view();
+      await settle();
+      reads(rowsOf(view()).first, nearStart: true);
+      await settle();
+      final gate = host.gate = Completer<void>();
+      final opening = open(10);
+      await settle();
+      history.rest(anchorRow: view().entries.first.id);
+      final asked = host.requests.length;
+      final size = history.restedSize;
+      gate.complete();
+      await opening;
+      await settle();
+      expect(host.requests, hasLength(asked));
+      expect(history.restedSize, size);
+    });
+
     test('is kept with only the pages around it', () async {
       start(turns: 200);
       view();
