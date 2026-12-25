@@ -66,6 +66,9 @@ class _Bridge {
   /// Whether the agent refuses to open it.
   bool refuses = false;
 
+  /// Whether the agent refuses to send the conversation again.
+  bool refusesLoad = false;
+
   MonkeyMuxAcpBridgeMetadata get metadata => MonkeyMuxAcpBridgeMetadata(
     id: id,
     providerId: providerId,
@@ -139,6 +142,9 @@ class _Attachment {
               'requestId': '$id',
               'prompt': params['prompt'],
             }, author: run);
+          return true;
+        case 'session/load' when bridge.refusesLoad:
+          wire.replyError(id, -32000, 'No');
           return true;
         case 'session/load':
           // The agent's own copy of the conversation.
@@ -450,6 +456,29 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
         'agent: More',
       ]);
       expect(state().earlierMessages, AcpEarlierMessages.none);
+    });
+
+    test('keeps no copy that has parts of the chat twice', () async {
+      bridge
+        ..says('The end', id: 'one')
+        ..turnsInFlight = 1
+        ..refusesLoad = true;
+      host.replayedBytes = 3 * 1024 * 1024;
+      await open();
+      // What ran was a load, which sends all of it to this device too.
+      bridge
+        ..update(const {
+          'sessionUpdate': 'user_message_chunk',
+          'content': {'type': 'text', 'text': 'Hello'},
+        })
+        ..says('The end', id: 'two')
+        ..turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(host.attachments.single.wire.methods, contains('session/load'));
+      expect(state().promptStatus, AcpPromptStatus.idle);
+      await restart();
+      await manager.loadSavedChats(1);
+      expect(showSaved(), isNull);
     });
 
     test('shows the copy before the host is asked anything', () async {

@@ -8407,6 +8407,7 @@ class _SessionController {
         _replacementSessionId == null &&
         !_needsInitialHistory &&
         !_historyGap &&
+        !_repeatsHistory &&
         !_historyRestoreUnavailable &&
         warning != AcpSessionErrorKind.historyUnavailable &&
         warning != AcpSessionErrorKind.replayOverflow;
