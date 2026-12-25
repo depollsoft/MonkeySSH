@@ -2270,6 +2270,44 @@ void main() {
       },
     );
 
+    testWidgets('shows a remote forward from the server to this device', (
+      tester,
+    ) async {
+      final fixture = HostEditFixture(
+        host: _testHost(
+          id: 1,
+          label: 'Forwarding Host',
+          autoConnectRequiresConfirmation: false,
+        ),
+      );
+      await fixture.setSurfaceSize(tester);
+      await fixture.pump(
+        tester,
+        portForwards: [
+          PortForward(
+            id: 1,
+            name: 'Webhook',
+            hostId: 1,
+            forwardType: 'remote',
+            localHost: 'localhost',
+            localPort: 3000,
+            remoteHost: '0.0.0.0',
+            remotePort: 9000,
+            autoStart: true,
+            createdAt: DateTime(2026),
+          ),
+        ],
+      );
+
+      final endpoint = find.text('R 0.0.0.0:9000 → localhost:3000');
+      await tester.scrollUntilVisible(
+        endpoint,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(endpoint, findsOneWidget);
+    });
+
     testWidgets('keeps auto-run command read-only without Pro access', (
       tester,
     ) async {

@@ -14,7 +14,6 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/monetization.dart';
-import '../../domain/models/port_forward_type.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
@@ -41,6 +40,7 @@ import '../widgets/host_agent_features_section.dart';
 import '../widgets/host_agent_forwarding_section.dart';
 import '../widgets/host_notifications_section.dart';
 import '../widgets/host_port_forward_editor_sheet.dart';
+import '../widgets/port_forward_fields.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
 import '../widgets/system_vertical_bar.dart';
@@ -2801,10 +2801,7 @@ class _PortForwardTile extends StatelessWidget {
         style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w500),
       ),
       subtitle: Text(
-        isDynamicPortForwardType(portForward.forwardType)
-            ? '${dynamicPortForwardListenerLabel(portForward.localPort)} · SOCKS5'
-            : '${portForward.localPort} → '
-                  '${portForward.remoteHost}:${portForward.remotePort}',
+        portForwardEndpointLabel(portForward),
         style: FluttyTheme.monoStyle.copyWith(
           fontSize: 12,
           color: colorScheme.onSurfaceVariant,

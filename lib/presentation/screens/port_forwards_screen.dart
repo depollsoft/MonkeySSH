@@ -18,6 +18,7 @@ import '../widgets/brand_empty_state.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/brand_list_skeleton.dart';
 import '../widgets/delete_confirmation_dialog.dart';
+import '../widgets/port_forward_fields.dart';
 import '../widgets/system_vertical_bar.dart';
 import 'port_forward_browser_screen.dart';
 
@@ -370,12 +371,7 @@ class _PortForwardListTile extends ConsumerWidget {
               canOpenPortForwardInBrowser(portForward);
     final socksNote = socksSupport?.forwardRowNote;
     final isLocal = portForward.forwardType == 'local';
-    final endpoint = isDynamic
-        ? 'D ${dynamicPortForwardListenerLabel(portForward.localPort)} · '
-              'SOCKS5 via host'
-        : isLocal
-        ? 'L ${portForward.localHost}:${portForward.localPort} → ${portForward.remoteHost}:${portForward.remotePort}'
-        : 'R ${portForward.remoteHost}:${portForward.remotePort} → ${portForward.localHost}:${portForward.localPort}';
+    final endpoint = portForwardEndpointLabel(portForward);
     final scheme = theme.colorScheme;
     final details = FluttyTheme.monoStyle.copyWith(
       fontSize: 13,
