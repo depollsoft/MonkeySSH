@@ -1005,6 +1005,8 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
       meta: meta,
       hasShortcutModifier: hasShortcutModifier,
       type: type,
+      // The platform typed it without the toolbar's Shift.
+      character: shift == physicalShift ? event.character : null,
     );
 
     if (handled &&

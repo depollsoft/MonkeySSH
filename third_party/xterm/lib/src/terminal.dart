@@ -596,7 +596,8 @@ class Terminal
     }
   }
 
-  /// Sends a key event to the underlying program.
+  /// Sends a key event to the underlying program. [character] is the text the
+  /// key typed, when known.
   ///
   /// See also:
   /// - [textInput]
@@ -608,6 +609,7 @@ class Terminal
     bool ctrl = false,
     bool meta = false,
     TerminalKeyEventType type = TerminalKeyEventType.press,
+    String? character,
   }) {
     final event = TerminalKeyboardEvent(
       key: key,
@@ -616,6 +618,7 @@ class Terminal
       ctrl: ctrl,
       meta: meta,
       type: type,
+      character: character,
       state: this,
       altBuffer: isUsingAltBuffer,
       platform: platform,

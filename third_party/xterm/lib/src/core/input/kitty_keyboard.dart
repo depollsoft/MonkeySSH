@@ -133,12 +133,23 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
       : reportEventTypes && isRelease
           ? 3
           : null;
+  final reportShiftedKey =
+      event.shift && flags & KittyKeyboardFlags.reportAlternateKeys != 0;
+  // A chord or a release types nothing.
+  final reportText = reportAll &&
+      flags & KittyKeyboardFlags.reportAssociatedText != 0 &&
+      key.isText &&
+      !isRelease &&
+      !(event.alt || event.ctrl || event.meta);
   return key.encode(
     modifiers: _kittyModifierValue(event),
     eventType: eventType,
-    includeAlternateKeys: flags & KittyKeyboardFlags.reportAlternateKeys != 0,
-    includeAssociatedText:
-        reportAll && flags & KittyKeyboardFlags.reportAssociatedText != 0,
+    shiftedCode: reportShiftedKey ? key.shiftedCode : null,
+    associatedText: reportText
+        ? _associatedTextCodepoints(
+            event.character ?? key.usText(shift: event.shift),
+          )
+        : null,
   );
 }
 
@@ -152,14 +163,16 @@ String? encodeKittyTextInput(String text, int flags) {
     return null;
   }
 
+  final codepoints = _associatedTextCodepoints(text);
+  return codepoints == null ? null : '\x1b[0;;${codepoints}u';
+}
+
+String? _associatedTextCodepoints(String text) {
   final codepoints = text.runes
       .where(_isAllowedAssociatedTextCodepoint)
       .map((rune) => rune.toString())
       .join(':');
-  if (codepoints.isEmpty) {
-    return null;
-  }
-  return '\x1b[0;;${codepoints}u';
+  return codepoints.isEmpty ? null : codepoints;
 }
 
 bool _isAllowedAssociatedTextCodepoint(int rune) =>
@@ -395,22 +408,26 @@ class _KittyKey {
   bool get isModifierOrLock =>
       (code >= 57358 && code <= 57360) || (code >= 57441 && code <= 57454);
 
+  /// What this text key types on a US keyboard.
+  String usText({required bool shift}) {
+    if (!shift) return String.fromCharCode(code);
+    if (code >= 48 && code <= 57) return ')!@#\$%^&*('[code - 48];
+    return String.fromCharCode(shiftedCode ?? code);
+  }
+
   String encode({
     required int modifiers,
     required int? eventType,
-    required bool includeAlternateKeys,
-    required bool includeAssociatedText,
+    required int? shiftedCode,
+    required String? associatedText,
   }) {
     if (suffix != 'u') {
       return _encodeLegacy(modifiers: modifiers, eventType: eventType);
     }
 
-    final keyCode = includeAlternateKeys && shiftedCode != null
-        ? '$code:$shiftedCode'
-        : '$code';
+    final keyCode = shiftedCode != null ? '$code:$shiftedCode' : '$code';
     final modifierField =
         eventType == null ? '$modifiers' : '$modifiers:$eventType';
-    final associatedText = includeAssociatedText && isText ? '$code' : null;
     if (associatedText != null) {
       return '\x1b[$keyCode;$modifierField;${associatedText}u';
     }

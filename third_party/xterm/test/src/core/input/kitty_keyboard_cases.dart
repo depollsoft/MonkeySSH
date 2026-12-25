@@ -161,6 +161,44 @@ void registerKittyKeyboardTests() {
       expect(output.first, '\x1b[57442u');
     });
 
+    test('reports the text a key typed', () {
+      final output = <String>[];
+      final terminal = Terminal(onOutput: output.add);
+      terminal.write('\x1b[=26u');
+
+      terminal.keyInput(TerminalKey.keyA);
+      expect(output.removeLast(), '\x1b[97;1;97u');
+      terminal.keyInput(TerminalKey.keyA, shift: true);
+      expect(output.removeLast(), '\x1b[97;2;65u');
+      terminal.keyInput(TerminalKey.digit7, shift: true);
+      expect(output.removeLast(), '\x1b[55;2;38u');
+      terminal.keyInput(TerminalKey.space, shift: true);
+      expect(output.removeLast(), '\x1b[32;2;32u');
+
+      // The keyboard layout and Caps Lock decide what the key typed.
+      terminal.keyInput(TerminalKey.digit7, shift: true, character: '/');
+      expect(output.removeLast(), '\x1b[55;2;47u');
+      terminal.keyInput(TerminalKey.keyA, character: 'A');
+      expect(output.removeLast(), '\x1b[97;1;65u');
+
+      // Neither a chord nor a release types anything.
+      terminal.keyInput(TerminalKey.keyA, ctrl: true, character: 'a');
+      expect(output.removeLast(), '\x1b[97;5u');
+      terminal.keyInput(TerminalKey.keyA, type: TerminalKeyEventType.release);
+      expect(output.removeLast(), '\x1b[97;1:3u');
+    });
+
+    test('reports the shifted key only while Shift is held', () {
+      final output = <String>[];
+      final terminal = Terminal(onOutput: output.add);
+      terminal.write('\x1b[=5u');
+
+      terminal.keyInput(TerminalKey.keyA, ctrl: true);
+      expect(output.removeLast(), '\x1b[97;5u');
+      terminal.keyInput(TerminalKey.keyA, ctrl: true, shift: true);
+      expect(output.removeLast(), '\x1b[97:65;6u');
+    });
+
     test('reports text input as associated codepoints when requested', () {
       final output = <String>[];
       final terminal = Terminal(onOutput: output.add);
