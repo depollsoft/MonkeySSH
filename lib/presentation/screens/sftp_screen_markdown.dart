@@ -151,8 +151,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
   /// Forgets loaded images once no document or preview is left to show them.
   void _endMarkdownSession() {
     _markdownSessionCount--;
-    if (_markdownSessionCount <= 0) {
-      _markdownSessionCount = 0;
+    if (_markdownSessionCount == 0) {
       _markdownImageCache.clear();
     }
   }
@@ -415,7 +414,7 @@ class _MarkdownImageCache {
         _deliveredBytes += bytes.length;
         _sizes[key] = bytes.length;
         _retainedBytes += bytes.length;
-        _evict(keep: key);
+        _evict();
         return bytes;
       },
       onError: (Object _) {
@@ -442,15 +441,9 @@ class _MarkdownImageCache {
     }
   }
 
-  void _evict({required String keep}) {
+  void _evict() {
     while (_retainedBytes > _budgetBytes && _sizes.length > 1) {
-      final oldest = _sizes.keys.firstWhere(
-        (key) => key != keep,
-        orElse: () => keep,
-      );
-      if (oldest == keep) {
-        return;
-      }
+      final oldest = _sizes.keys.first;
       _retainedBytes -= _sizes.remove(oldest)!;
       _entries.remove(oldest);
     }

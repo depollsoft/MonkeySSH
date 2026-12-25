@@ -39,18 +39,6 @@ const _remoteTextEditorContentTransformKey = ValueKey<String>(
   'remoteTextEditorContentTransform',
 );
 
-/// Resolves the effective text style for the remote editor.
-@visibleForTesting
-TextStyle resolveRemoteEditorTextStyle(
-  String fontFamily, {
-  required TargetPlatform platform,
-  double? fontSize,
-}) => resolveMonospaceTextStyle(
-  fontFamily,
-  platform: platform,
-  fontSize: fontSize,
-);
-
 /// Clamps the remote editor font size into the supported zoom range.
 @visibleForTesting
 double clampRemoteEditorFontSize(num size) =>
@@ -140,34 +128,6 @@ String describeRemoteEditorFailure(Object error, {required String action}) {
       : 'Could not $action. Check permissions and try again.';
 }
 
-/// Builds the remote text editor screen for widget and integration tests.
-@visibleForTesting
-Widget buildRemoteTextEditorScreenForTesting({
-  required String fileName,
-  required TextEditingController controller,
-  required Future<void> Function(String text) onSave,
-  String? filePath,
-  bool isNewFile = false,
-  RemoteEditorConflictHandler? conflictHandler,
-  ScrollController? horizontalScrollController,
-  TerminalThemeData? terminalTheme,
-  String fontFamily = 'monospace',
-  double initialFontSize = 14,
-  RemoteEditorPreviewBuilder? previewBuilder,
-}) => RemoteTextEditorScreen(
-  fileName: fileName,
-  filePath: filePath,
-  isNewFile: isNewFile,
-  controller: controller,
-  onSave: onSave,
-  conflictHandler: conflictHandler,
-  horizontalScrollController: horizontalScrollController,
-  terminalTheme: terminalTheme,
-  fontFamily: fontFamily,
-  initialFontSize: initialFontSize,
-  previewBuilder: previewBuilder,
-);
-
 /// Returns the cached selection caret X from [state], or null if not yet
 /// computed. For use in tests to verify cache hit/miss behaviour.
 @visibleForTesting
@@ -197,8 +157,8 @@ class RemoteTextEditorScreen extends StatefulWidget {
     required this.fileName,
     required this.controller,
     required this.onSave,
-    required this.fontFamily,
-    required this.initialFontSize,
+    this.fontFamily = 'monospace',
+    this.initialFontSize = 14,
     this.filePath,
     this.isNewFile = false,
     this.conflictHandler,
@@ -923,7 +883,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     TerminalThemeData? terminalTheme,
   ) {
     final colors = _resolveEditorColors(theme, terminalTheme);
-    return resolveRemoteEditorTextStyle(
+    return resolveMonospaceTextStyle(
       widget.fontFamily,
       platform: theme.platform,
       fontSize: _fontSize,

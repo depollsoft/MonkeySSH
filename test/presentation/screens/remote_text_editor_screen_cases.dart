@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_text_style.dart';
 
 import '../../helpers/tooltip_finder.dart';
 
@@ -23,7 +24,7 @@ Widget _buildRemoteEditorWithKeyboardInset({
       builder: (context, inset, _) => MediaQuery(
         data: MediaQuery.of(context)
             .copyWith(viewInsets: EdgeInsets.only(bottom: inset)),
-        child: buildRemoteTextEditorScreenForTesting(
+        child: RemoteTextEditorScreen(
           onSave: (_) async {},
           fileName: 'notes.txt',
           controller: controller,
@@ -187,7 +188,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
               builder: (context) => TextButton(
                 onPressed: () => Navigator.of(context).push<bool>(
                   MaterialPageRoute(
-                    builder: (_) => buildRemoteTextEditorScreenForTesting(
+                    builder: (_) => RemoteTextEditorScreen(
                       fileName: 'notes.txt',
                       controller: controller,
                       onSave: (text) {
@@ -258,7 +259,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         required TextEditingController controller,
         ScrollController? horizontalScrollController,
       }) => MaterialApp(
-        home: buildRemoteTextEditorScreenForTesting(
+        home: RemoteTextEditorScreen(
           onSave: (_) async {},
           fileName: 'test.txt',
           controller: controller,
@@ -376,12 +377,11 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         await tester.pumpWidget(
           MaterialApp(
             home: StatefulBuilder(
-              builder: (context, setState) =>
-                  buildRemoteTextEditorScreenForTesting(
-                    onSave: (_) async {},
-                    fileName: 'test.txt',
-                    controller: controller1,
-                  ),
+              builder: (context, setState) => RemoteTextEditorScreen(
+                onSave: (_) async {},
+                fileName: 'test.txt',
+                controller: controller1,
+              ),
             ),
           ),
         );
@@ -390,7 +390,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         // Rebuild with controller2 by replacing the widget tree.
         await tester.pumpWidget(
           MaterialApp(
-            home: buildRemoteTextEditorScreenForTesting(
+            home: RemoteTextEditorScreen(
               onSave: (_) async {},
               fileName: 'test.txt',
               controller: controller2,
@@ -457,7 +457,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
     group('RemoteTextEditorScreen wrapping', () {
       Widget buildEditor({required TextEditingController controller}) =>
           MaterialApp(
-            home: buildRemoteTextEditorScreenForTesting(
+            home: RemoteTextEditorScreen(
               onSave: (_) async {},
               fileName: 'authorized_keys',
               controller: controller,
@@ -493,10 +493,10 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
       });
     });
 
-    group('buildRemoteTextEditorScreenForTesting', () {
+    group('RemoteTextEditorScreen', () {
       test('uses Menlo for the system monospace font on iOS', () {
         expect(
-          resolveRemoteEditorTextStyle(
+          resolveMonospaceTextStyle(
             'monospace',
             platform: TargetPlatform.iOS,
           ).fontFamily,
@@ -506,7 +506,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
 
       test('uses the configured terminal font family when provided', () {
         expect(
-          resolveRemoteEditorTextStyle(
+          resolveMonospaceTextStyle(
             'Custom Mono',
             platform: TargetPlatform.android,
           ).fontFamily,
@@ -522,7 +522,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: buildRemoteTextEditorScreenForTesting(
+            home: RemoteTextEditorScreen(
               onSave: (_) async {},
               fileName: 'notes.txt',
               controller: controller,
@@ -543,7 +543,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: buildRemoteTextEditorScreenForTesting(
+            home: RemoteTextEditorScreen(
               onSave: (_) async {},
               fileName: 'notes.txt',
               filePath: '/home/demo/project/notes.txt',
@@ -574,7 +574,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
                 onPressed: () {
                   Navigator.of(context).push(
                     MaterialPageRoute<String>(
-                      builder: (_) => buildRemoteTextEditorScreenForTesting(
+                      builder: (_) => RemoteTextEditorScreen(
                         onSave: (_) async {},
                         fileName: 'notes.txt',
                         controller: controller,
@@ -608,7 +608,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
 
           await tester.pumpWidget(
             MaterialApp(
-              home: buildRemoteTextEditorScreenForTesting(
+              home: RemoteTextEditorScreen(
                 onSave: (_) async {},
                 fileName: 'notes.txt',
                 controller: controller,
@@ -642,7 +642,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           await tester.binding.setSurfaceSize(const Size(420, 720));
           await tester.pumpWidget(
             MaterialApp(
-              home: buildRemoteTextEditorScreenForTesting(
+              home: RemoteTextEditorScreen(
                 onSave: (_) async {},
                 fileName: 'notes.txt',
                 controller: controller,
@@ -786,7 +786,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         await tester.binding.setSurfaceSize(const Size(420, 720));
         await tester.pumpWidget(
           MaterialApp(
-            home: buildRemoteTextEditorScreenForTesting(
+            home: RemoteTextEditorScreen(
               onSave: (_) async {},
               fileName: 'notes.txt',
               controller: controller,
@@ -822,7 +822,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         await tester.pumpWidget(
           MaterialApp(
             theme: ThemeData(platform: TargetPlatform.macOS),
-            home: buildRemoteTextEditorScreenForTesting(
+            home: RemoteTextEditorScreen(
               onSave: (_) async {},
               fileName: 'notes.txt',
               controller: controller,
@@ -854,7 +854,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         await tester.pumpWidget(
           MaterialApp(
             theme: ThemeData(platform: TargetPlatform.iOS),
-            home: buildRemoteTextEditorScreenForTesting(
+            home: RemoteTextEditorScreen(
               onSave: (_) async {},
               fileName: 'notes.txt',
               controller: controller,
@@ -876,7 +876,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           await tester.pumpWidget(
             MaterialApp(
               theme: ThemeData(platform: TargetPlatform.iOS),
-              home: buildRemoteTextEditorScreenForTesting(
+              home: RemoteTextEditorScreen(
                 onSave: (_) async {},
                 fileName: 'notes.txt',
                 controller: controller,
@@ -958,7 +958,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         Future<void> Function(String text)? onSave,
       }) => MaterialApp(
         theme: ThemeData(platform: platform),
-        home: buildRemoteTextEditorScreenForTesting(
+        home: RemoteTextEditorScreen(
           onSave: onSave ?? (_) async {},
           fileName: 'README.md',
           controller: controller,
@@ -983,13 +983,12 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
                     onPressed: () async {
                       editorResult = await Navigator.of(context).push<Object?>(
                         MaterialPageRoute(
-                          builder: (context) =>
-                              buildRemoteTextEditorScreenForTesting(
-                                onSave: (_) => saving.future,
-                                fileName: 'README.md',
-                                controller: controller,
-                                previewBuilder: _previewText,
-                              ),
+                          builder: (context) => RemoteTextEditorScreen(
+                            onSave: (_) => saving.future,
+                            fileName: 'README.md',
+                            controller: controller,
+                            previewBuilder: _previewText,
+                          ),
                         ),
                       );
                     },
@@ -1146,7 +1145,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
               builder: (context) => TextButton(
                 onPressed: () => Navigator.of(context).push<Object?>(
                   MaterialPageRoute(
-                    builder: (_) => buildRemoteTextEditorScreenForTesting(
+                    builder: (_) => RemoteTextEditorScreen(
                       onSave: (_) async {},
                       fileName: 'README.md',
                       controller: controller,
