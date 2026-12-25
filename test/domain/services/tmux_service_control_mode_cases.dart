@@ -11,6 +11,7 @@ import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/shell_quoting.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
@@ -185,6 +186,40 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             r'refresh-client -t "$client"',
           ),
         );
+      });
+
+      test('every tmux call of a script finds a Homebrew tmux', () async {
+        final client = _MockSshClient();
+        final session = _buildSession(client, connectionId: 1069);
+        const service = TmuxService();
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.single as String;
+              commands.add(command);
+              return _buildOpenExecSession(
+                stdout: command.contains('command -v tmux')
+                    ? 'zsh\n/opt/homebrew/bin/tmux\n${_doneMarker()}'
+                    : _doneMarker(),
+              );
+            });
+        Future<String> themeCommand() async {
+          await service.refreshTerminalTheme(
+            session,
+            'main',
+            TerminalThemes.dracula,
+          );
+          return commands.last;
+        }
+
+        final beforeLookup = await themeCommand();
+        expect(beforeLookup, contains(remoteZshLoginPathPrefix));
+        expect(beforeLookup, contains(remoteSystemPathPrefix));
+
+        await service.foregroundSessionNameOrThrow(session);
+        final afterLookup = await themeCommand();
+        expect(afterLookup, contains('/opt/homebrew/bin/tmux -u list-panes'));
+        expect(afterLookup, isNot(matches(RegExp('(?<!/)tmux -u '))));
       });
 
       test('parses foreground client names for control refresh', () {
