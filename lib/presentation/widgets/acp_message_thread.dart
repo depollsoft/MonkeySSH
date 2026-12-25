@@ -310,6 +310,7 @@ final class AcpThreadHistory {
   /// Creates the surroundings of a thread's entries.
   const AcpThreadHistory({
     required this.onOpenPrompt,
+    required this.onCancelOpen,
     required this.onVisibleRows,
     this.earlierPrompts = const [],
     this.laterPrompts = const [],
@@ -341,6 +342,10 @@ final class AcpThreadHistory {
   /// Loads the entries at a prompt that is not among the thread's. Completes
   /// when they are here, or cannot be loaded.
   final Future<void> Function(AcpHistoryPrompt prompt) onOpenPrompt;
+
+  /// Has a prompt that [onOpenPrompt] still loads stay away. The reader went
+  /// somewhere else.
+  final VoidCallback onCancelOpen;
 
   /// Reports the first and last entry on screen, and whether the reader is
   /// near the thread's first or last entry.
@@ -918,6 +923,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final generation = ++_searchRevealGeneration;
     _userOwnsScrollPosition = true;
     _heldPromptStop = null;
+    _letGoOfOpeningPrompt();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || widget.searchFocus?.serial != focus.serial) return;
       if (focus.entryIndex < 0 || focus.entryIndex >= widget.entries.length) {
@@ -970,6 +976,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     // live-follow like a drag does.
     _userOwnsScrollPosition = true;
     _heldPromptStop = null;
+    _letGoOfOpeningPrompt();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted ||
           divider.entryIndex < 0 ||
@@ -2320,6 +2327,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
   }
 
+  /// Stays with where the reader went instead of the prompt that is loading.
+  void _letGoOfOpeningPrompt() {
+    if (_openingPrompt == null) return;
+    _openingPrompt = null;
+    widget.history?.onCancelOpen();
+  }
+
   void _scrollToLatest() {
     if (!_controller.hasClients) return;
     _showPromptNavigation();
@@ -2328,7 +2342,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _searchRevealSeeking = false;
     setState(() {
       _heldPromptStop = null;
-      _openingPrompt = null;
+      _letGoOfOpeningPrompt();
     });
     widget.onJumpToLatest?.call();
     _setTargetAtViewportTop(false);
@@ -2456,7 +2470,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         setState(() {
           _awaitingInitialTailJump = false;
           _heldPromptStop = null;
-          _openingPrompt = null;
+          _letGoOfOpeningPrompt();
         });
       }
       _setTargetAtViewportTop(false);
@@ -2475,9 +2489,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     // A newer jump takes over from one still seeking its prompt.
     final generation = ++_searchRevealGeneration;
     _searchRevealSeeking = false;
-    setState(
-      () => _heldPromptStop = widget.entries.elementAtOrNull(entryIndex)?.id,
-    );
+    setState(() {
+      _heldPromptStop = widget.entries.elementAtOrNull(entryIndex)?.id;
+      _letGoOfOpeningPrompt();
+    });
     unawaited(
       _scrollEntryIntoView(
         entryIndex,
@@ -2496,6 +2511,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     setState(() {
       _awaitingInitialTailJump = false;
       _heldPromptStop = widget.entries.firstOrNull?.id;
+      _letGoOfOpeningPrompt();
     });
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (!_hasEarlierChildren) {

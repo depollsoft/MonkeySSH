@@ -693,6 +693,68 @@ void main() {
       expect(tool.toolCall.status, AcpToolStatus.failed);
     });
 
+    test('is another message when a prompt came between', () async {
+      await startWithPages();
+      final before = rowsOf(view());
+      for (final (text, answers) in [
+        ('Another', ['Another']),
+        (' answer', ['Another answer']),
+      ]) {
+        comes([
+          if (text == 'Another')
+            {
+              'sessionUpdate': 'user_message_chunk',
+              'content': {'type': 'text', 'text': 'Again'},
+            },
+          {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'answer-19',
+            'content': {'type': 'text', 'text': text},
+          },
+        ]);
+        expect(rowsOf(view()), [...before, 'Again', ...answers]);
+      }
+    });
+
+    test('is the message after the last prompt that has its ID', () async {
+      start(liveMaxEntries: 12);
+      view();
+      await settle();
+      reads(rowsOf(view()).first, nearStart: true);
+      await settle();
+      expect(rowsOf(view()), contains('Answer 33'));
+      Map<String, Object?> says(String text) => {
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': 'answer-33',
+        'content': {'type': 'text', 'text': text},
+      };
+      comes([
+        {
+          'sessionUpdate': 'user_message_chunk',
+          'content': {'type': 'text', 'text': 'Again'},
+        },
+        says('Another'),
+      ]);
+      for (var tool = 0; tool < 14; tool++) {
+        view();
+        comes([
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'since-$tool',
+            'title': 'Since $tool',
+          },
+        ]);
+      }
+      final before = rowsOf(view());
+      expect(before, containsAll(['Answer 33', 'Another']));
+      expect(live.snapshot().entries.whereType<domain.AcpMessageEntry>(), []);
+      comes([says(' answer')]);
+      expect(rowsOf(view()), [
+        for (final row in before)
+          if (row == 'Another') 'Another answer' else row,
+      ]);
+    });
+
     test('is one row when the start was dropped only now', () async {
       start(liveMaxEntries: 12);
       view();

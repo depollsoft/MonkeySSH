@@ -4012,6 +4012,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               !session.attached || session.status != AcpConnectionStatus.ready,
           opened: view.opened,
           onOpenPrompt: _history.open,
+          onCancelOpen: _history.cancelOpen,
           onVisibleRows: _history.show,
         );
 

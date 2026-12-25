@@ -248,6 +248,10 @@ class AcpChatHistory extends ChangeNotifier {
     _pagesChanged(earlier: !after);
   }
 
+  /// Gives up the prompt that [open] is loading, if any. The reader went
+  /// somewhere else meanwhile.
+  void cancelOpen() => _openings++;
+
   /// Shows [prompt], which the live timeline has.
   void _openLive(AcpHistoryPrompt prompt, AcpHistoryIndex index, int opening) {
     final place = index.prompts.indexOf(prompt);
@@ -830,22 +834,27 @@ class AcpChatHistory extends ChangeNotifier {
     Map<Object, int> places,
     Iterable<domain.AcpTimelineEntry> since,
   ) {
+    bool isOwnMessage(domain.AcpTimelineEntry entry) =>
+        entry is domain.AcpMessageEntry && _ownerOf(entry) == null;
+    bool isPrompt(domain.AcpTimelineEntry entry) =>
+        entry is domain.AcpMessageEntry &&
+        entry.role == domain.AcpMessageRole.user &&
+        isOwnMessage(entry);
     final entries = List.of(paged);
     final placesSince = <Object, int>{};
+    var lastPrompt = paged.lastIndexWhere(isPrompt);
     for (final entry in since) {
       final identity = _identityOf(entry);
-      final place = places[identity] ?? placesSince[identity];
-      if (place != null) {
+      final place = placesSince[identity] ?? places[identity];
+      // The agent can use the ID of a message of its own again, for another
+      // one after the next prompt.
+      if (place != null && (place >= lastPrompt || !isOwnMessage(entry))) {
         // What came since the page did belongs where the entry began.
         entries[place] = _continued(entries[place], entry);
         continue;
       }
-      // The agent can use the ID of a message of its own again, for another
-      // one after the next prompt.
-      if (identity != null &&
-          (entry is! domain.AcpMessageEntry || _ownerOf(entry) != null)) {
-        placesSince[identity] = entries.length;
-      }
+      if (identity != null) placesSince[identity] = entries.length;
+      if (isPrompt(entry)) lastPrompt = entries.length;
       entries.add(entry);
     }
     return entries;

@@ -79,6 +79,7 @@ class _ChatState extends State<_Chat> {
           hasLater: view.hasLater,
           opened: view.opened,
           onOpenPrompt: widget.history.open,
+          onCancelOpen: widget.history.cancelOpen,
           onVisibleRows: widget.history.show,
         ),
       ),
@@ -311,8 +312,32 @@ void main() {
     await tester.drag(find.byType(CustomScrollView), const Offset(0, -200));
     await tester.pump();
     expect(promptRailStops(tester).current, lessThan(12));
+    final read = onScreen(tester).first;
     host.gate!.complete();
     await tester.pumpAndSettle();
+    expect(onScreen(tester).first, read);
+  });
+
+  testWidgets('goes to the dot chosen last, whichever is here first', (
+    tester,
+  ) async {
+    await pumpChat(tester);
+    selectStop(tester, 9);
+    await tester.pumpAndSettle();
+    host.gate = Completer<void>();
+    for (final (stop, prompt) in [(12, 'Prompt 12'), (10, 'Prompt 10')]) {
+      selectStop(tester, 50);
+      await tester.pump();
+      expect(promptRailStops(tester).current, 50);
+      selectStop(tester, stop);
+      await tester.pumpAndSettle();
+      expect(onScreen(tester).first, prompt);
+      expect(promptRailStops(tester).current, stop);
+    }
+    host.gate!.complete();
+    await tester.pumpAndSettle();
+    expect(onScreen(tester).first, 'Prompt 10');
+    expect(promptRailStops(tester).current, 10);
   });
 
   testWidgets('scrolling on from there reaches the newest message', (
