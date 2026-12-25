@@ -929,11 +929,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
   Future<void> _pastePickedMedia() async {
     if (_isRestartingActiveTerminalWindow) return;
-    unawaited(
-      ref
-          .read(telemetryServiceProvider)
-          .logTerminalPasteUsed(source: 'picked_media', requiredReview: false),
-    );
     final pickerRequest = resolveTerminalUploadPickerRequest(media: true);
     if (shouldUsePhotoLibraryPickerForTerminalMedia(
       platform: defaultTargetPlatform,
@@ -954,16 +949,12 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       itemLabelPlural: pickerRequest.itemLabelPlural,
       allowMultiple: pickerRequest.allowMultiple,
       failureContext: pickerRequest.failureContext,
+      telemetrySource: 'picked_media',
     );
   }
 
   Future<void> _pastePickedFiles() async {
     if (_isRestartingActiveTerminalWindow) return;
-    unawaited(
-      ref
-          .read(telemetryServiceProvider)
-          .logTerminalPasteUsed(source: 'picked_files', requiredReview: false),
-    );
     final pickerRequest = resolveTerminalUploadPickerRequest(media: false);
     await _pickAndPasteFiles(
       dialogTitle: pickerRequest.dialogTitle,
@@ -972,6 +963,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       itemLabelPlural: pickerRequest.itemLabelPlural,
       allowMultiple: pickerRequest.allowMultiple,
       failureContext: pickerRequest.failureContext,
+      telemetrySource: 'picked_files',
     );
   }
 
@@ -1023,6 +1015,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         selectedFiles,
         itemLabelSingular: itemLabelSingular,
         itemLabelPlural: itemLabelPlural,
+        telemetrySource: 'picked_media',
       );
     } on Object catch (error) {
       _handlePickedFileFailure(error, failureContext);
@@ -1036,6 +1029,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     required String itemLabelPlural,
     required bool allowMultiple,
     required String failureContext,
+    required String telemetrySource,
   }) async {
     try {
       final result = await FilePicker.pickFiles(
@@ -1054,6 +1048,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         result,
         itemLabelSingular: itemLabelSingular,
         itemLabelPlural: itemLabelPlural,
+        telemetrySource: telemetrySource,
       );
     } on Object catch (error) {
       _handlePickedFileFailure(error, failureContext);
@@ -1497,8 +1492,8 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     List<PlatformFile> selectedFiles, {
     required String itemLabelSingular,
     required String itemLabelPlural,
+    required String telemetrySource,
     bool confirm = true,
-    String telemetrySource = 'picked_files',
     Object? inputTarget,
   }) async {
     if (!mounted) {

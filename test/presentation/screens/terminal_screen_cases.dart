@@ -7,6 +7,7 @@ import 'dart:ui';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
 import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
@@ -66,6 +67,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/device_debug_service.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -88,11 +90,13 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
+import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
@@ -552,6 +556,42 @@ class _MockAgentManagementService extends Mock
 Future<void> _completeSftpClose(Invocation _) async {}
 
 class _MockRemoteFileService extends Mock implements RemoteFileService {}
+
+class _FakeFilePicker extends FilePickerPlatform {
+  List<PlatformFile> files = [];
+
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async => files;
+}
+
+class _PasteTelemetryService extends TelemetryService {
+  _PasteTelemetryService()
+    : super(
+        status: TelemetryServiceStatus.disabledByBuild,
+        collectionEnabled: false,
+        diagnosticsLogger: const NoopDiagnosticsLogger(),
+      );
+
+  final pasteSources = <String>[];
+
+  @override
+  Future<void> logTerminalPasteUsed({
+    required String source,
+    required bool requiredReview,
+  }) async => pasteSources.add(source);
+}
 
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
@@ -6965,6 +7005,66 @@ void registerTerminalScreenTests({
           await tester.pump();
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
       }
+
+      testWidgets('a picked upload counts once, and only when it is pasted', (
+        tester,
+      ) async {
+        final files = _MockRemoteFileService();
+        final sftp = _MockSftpClient();
+        when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+        when(() => files.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/home/test');
+        when(
+          () => files.ensureDirectoryExists(
+            sftp,
+            any(),
+            mode: any(named: 'mode'),
+          ),
+        ).thenAnswer((_) async {});
+        when(
+          () => files.uploadStream(
+            sftp: sftp,
+            remotePath: any(named: 'remotePath'),
+            stream: any(named: 'stream'),
+            applyPrivateMode: any(named: 'applyPrivateMode'),
+            onProgress: any(named: 'onProgress'),
+          ),
+        ).thenAnswer((_) async {});
+        final picker = _FakeFilePicker();
+        final previousPicker = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = picker;
+        addTearDown(() => FilePickerPlatform.instance = previousPicker);
+        final telemetry = _PasteTelemetryService();
+        await pumpScreen(
+          tester,
+          remoteFileService: files,
+          overrides: [telemetryServiceProvider.overrideWithValue(telemetry)],
+        );
+        await _settle(tester);
+        Future<void> choose(String label) async {
+          await openTerminalOverflowSubmenu(tester, 'Paste');
+          await tester.tap(terminalMenuItemButton(label));
+          await _settle(tester);
+        }
+
+        await choose('Paste media');
+        await choose('Paste files');
+        expect(telemetry.pasteSources, isEmpty);
+
+        picker.files = [
+          AppPlatformFile(name: 'photo.png', bytes: Uint8List.fromList([1])),
+        ];
+        for (final label in ['Paste media', 'Paste files']) {
+          await choose(label);
+          await tester.tap(find.text('Upload and paste'));
+          await _settle(tester);
+          await tester.pump(const Duration(milliseconds: 300));
+          await _settle(tester);
+        }
+        expect(telemetry.pasteSources, ['picked_media', 'picked_files']);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
       for (final windowChange in ['none', 'away', 'awayAndBack']) {
         testWidgets(
