@@ -265,40 +265,15 @@ class HostEditState {
   /// Returns a copy with selected fields replaced.
   HostEditState copyWith({
     bool? isLoading,
-    Object? existingHost = _sentinel,
+    Host? existingHost,
     HostCliLaunchPreferences? cliLaunchPreferences,
-    Object? initialDraft = _sentinel,
+    HostEditDraft? initialDraft,
   }) => HostEditState(
     isLoading: isLoading ?? this.isLoading,
-    existingHost: identical(existingHost, _sentinel)
-        ? this.existingHost
-        : existingHost as Host?,
+    existingHost: existingHost ?? this.existingHost,
     cliLaunchPreferences: cliLaunchPreferences ?? this.cliLaunchPreferences,
-    initialDraft: identical(initialDraft, _sentinel)
-        ? this.initialDraft
-        : initialDraft as HostEditDraft?,
+    initialDraft: initialDraft ?? this.initialDraft,
   );
-}
-
-const _sentinel = Object();
-
-/// Parameters for saving a host edit draft.
-class HostEditSaveRequest {
-  /// Creates a [HostEditSaveRequest].
-  const HostEditSaveRequest({
-    required this.draft,
-    required this.hasAutomationAccess,
-    required this.hasAgentPresetAccess,
-  });
-
-  /// Current form draft.
-  final HostEditDraft draft;
-
-  /// Whether the user can save auto-connect automation fields.
-  final bool hasAutomationAccess;
-
-  /// Whether the user can save coding-agent preset fields.
-  final bool hasAgentPresetAccess;
 }
 
 /// View-model boundary for host edit load, validation, dirty state, and saving.
@@ -323,7 +298,7 @@ class HostEditViewModel extends Notifier<HostEditState> {
     final host = await ref.read(hostRepositoryProvider).getById(editingHostId);
     if (!ref.mounted) return null;
     if (host == null) {
-      state = state.copyWith(isLoading: false, existingHost: null);
+      state = state.copyWith(isLoading: false);
       return null;
     }
 
@@ -458,11 +433,18 @@ class HostEditViewModel extends Notifier<HostEditState> {
     }
   }
 
-  /// Persists [request] using [SaveHostCommand].
-  Future<int> save(HostEditSaveRequest request) async {
+  /// Persists [draft] using [SaveHostCommand].
+  ///
+  /// Auto-connect automation and coding-agent preset fields are saved only
+  /// with [hasAutomationAccess] and [hasAgentPresetAccess].
+  Future<int> save({
+    required HostEditDraft draft,
+    required bool hasAutomationAccess,
+    required bool hasAgentPresetAccess,
+  }) async {
     final input = await _buildSaveInput(
-      draft: request.draft,
-      hasAutomationAccess: request.hasAutomationAccess,
+      draft: draft,
+      hasAutomationAccess: hasAutomationAccess,
     );
 
     final savedHostId = await ref
@@ -472,24 +454,23 @@ class HostEditViewModel extends Notifier<HostEditState> {
           existingHostId: hostId,
           existingHost: state.existingHost,
           presetAction: _buildPresetAction(
-            draft: request.draft,
-            hasAutomationAccess: request.hasAutomationAccess,
-            hasAgentPresetAccess: request.hasAgentPresetAccess,
+            draft: draft,
+            hasAutomationAccess: hasAutomationAccess,
+            hasAgentPresetAccess: hasAgentPresetAccess,
           ),
           cliPreferences: HostCliLaunchPreferences(
-            startInYoloMode: request.hasAgentPresetAccess
-                ? request.draft.startClisInYoloMode
+            startInYoloMode: hasAgentPresetAccess
+                ? draft.startClisInYoloMode
                 : state.cliLaunchPreferences.startInYoloMode,
           ),
         );
 
     // A new plain-shell host is offered MonkeyMux on its first connection.
-    if (hostId == null &&
-        request.draft.selectedStartupMode == HostStartupMode.none) {
+    if (hostId == null && draft.selectedStartupMode == HostStartupMode.none) {
       await ref.read(monkeyMuxOfferServiceProvider).markPending(savedHostId);
     }
     ref.invalidate(allHostsProvider);
-    state = state.copyWith(initialDraft: request.draft);
+    state = state.copyWith(initialDraft: draft);
     return savedHostId;
   }
 

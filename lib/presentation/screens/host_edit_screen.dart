@@ -1643,11 +1643,9 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       await ref
           .read(hostEditViewModelProvider(widget.hostId).notifier)
           .save(
-            HostEditSaveRequest(
-              draft: draft,
-              hasAutomationAccess: hasAutomationAccess,
-              hasAgentPresetAccess: hasAgentPresetAccess,
-            ),
+            draft: draft,
+            hasAutomationAccess: hasAutomationAccess,
+            hasAgentPresetAccess: hasAgentPresetAccess,
           );
       unawaited(_applySavedAutomaticPortForwarding());
       if (widget.hostId == null) {

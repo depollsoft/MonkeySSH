@@ -2053,11 +2053,12 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   /// when no row has that number.
   Future<void>? selectWindowNumberFromKeyboard(int number) {
     final targets = _keyboardTargets;
-    final index = resolveAppShortcutWindowNumber(number, [
-      for (final target in targets)
-        target.window?.index ?? _nativeAcpWindowIndex(target.session!),
-    ]);
-    if (index == null) {
+    final index = targets.indexWhere(
+      (target) =>
+          (target.window?.index ?? _nativeAcpWindowIndex(target.session!)) ==
+          number,
+    );
+    if (index < 0) {
       return null;
     }
     return _activateKeyboardTarget(targets[index]);

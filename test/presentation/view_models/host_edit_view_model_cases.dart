@@ -197,11 +197,9 @@ void registerPresentationViewModelsHostEditViewModelTests() {
           viewModel.markInitialDraft(_draft());
           Future<void> save(HostEditDraft draft) async {
             await viewModel.save(
-              HostEditSaveRequest(
-                draft: draft,
-                hasAutomationAccess: true,
-                hasAgentPresetAccess: true,
-              ),
+              draft: draft,
+              hasAutomationAccess: true,
+              hasAgentPresetAccess: true,
             );
           }
 
@@ -270,11 +268,9 @@ void registerPresentationViewModelsHostEditViewModelTests() {
             Future<int> create(HostEditDraft draft) => container
                 .read(hostEditViewModelProvider(null).notifier)
                 .save(
-                  HostEditSaveRequest(
-                    draft: draft,
-                    hasAutomationAccess: true,
-                    hasAgentPresetAccess: true,
-                  ),
+                  draft: draft,
+                  hasAutomationAccess: true,
+                  hasAgentPresetAccess: true,
                 );
             final offers = container.read(monkeyMuxOfferServiceProvider);
 
@@ -332,11 +328,9 @@ void registerPresentationViewModelsHostEditViewModelTests() {
               required bool hasAutomationAccess,
             }) async {
               await viewModel.save(
-                HostEditSaveRequest(
-                  draft: draft,
-                  hasAutomationAccess: hasAutomationAccess,
-                  hasAgentPresetAccess: hasAutomationAccess,
-                ),
+                draft: draft,
+                hasAutomationAccess: hasAutomationAccess,
+                hasAgentPresetAccess: hasAutomationAccess,
               );
               return (await repository.getById(id))!;
             }
@@ -429,15 +423,13 @@ void registerPresentationViewModelsHostEditViewModelTests() {
           viewModel.markInitialDraft(_draft());
 
           await viewModel.save(
-            HostEditSaveRequest(
-              draft: _draft(
-                startupMode: HostStartupMode.snippet,
-                autoConnectMode: AutoConnectCommandMode.snippet,
-                snippetId: snippetId,
-              ),
-              hasAutomationAccess: true,
-              hasAgentPresetAccess: true,
+            draft: _draft(
+              startupMode: HostStartupMode.snippet,
+              autoConnectMode: AutoConnectCommandMode.snippet,
+              snippetId: snippetId,
             ),
+            hasAutomationAccess: true,
+            hasAgentPresetAccess: true,
           );
 
           final host = (await repository.getById(id))!;

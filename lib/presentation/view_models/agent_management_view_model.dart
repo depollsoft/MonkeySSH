@@ -72,7 +72,6 @@ class AgentManagementViewModel extends ChangeNotifier {
   bool backgroundRefreshing = false;
   bool checkingUsage = false;
   final Set<String> checkingUsageIds = <String>{};
-  bool _hasTrackedUsageIds = false;
   int usageGeneration = 0;
   int _refreshGeneration = 0;
   int? _activeRefreshSessionRevision;
@@ -121,8 +120,7 @@ class AgentManagementViewModel extends ChangeNotifier {
   /// Whether either a foreground or background version refresh is in flight.
   bool get isRefreshing => refreshing || backgroundRefreshing;
 
-  bool isCheckingUsage(String id) =>
-      checkingUsage && (!_hasTrackedUsageIds || checkingUsageIds.contains(id));
+  bool isCheckingUsage(String id) => checkingUsageIds.contains(id);
 
   void initialize() {
     // Open on the last probe of this connection (or persisted host snapshot)
@@ -231,25 +229,20 @@ class AgentManagementViewModel extends ChangeNotifier {
 
   void _subscribeDiscoveryProgress() {
     _discoveryProgressSubscription?.cancel();
-    Stream<List<AgentRuntimeInfo>>? stream;
-    try {
-      stream = service().watchDiscoveryProgress(session());
-    } on Object {
-      stream = null;
-    }
-    if (stream == null) return;
-    _discoveryProgressSubscription = stream.listen((partial) {
-      if (!mounted || !isRefreshing || busy) return;
-      final actionSession = session();
-      final syncState = _sessionSyncState(actionSession);
-      if (_activeRefreshSessionRevision != null &&
-          syncState.revision != _activeRefreshSessionRevision) {
-        return;
-      }
-      final merged = _mergeProgressiveDiscovery(partial);
-      _reconcileSnapshotIntoSessionRuntimes(actionSession, merged);
-      _change(() => runtimes = merged);
-    });
+    _discoveryProgressSubscription = service()
+        .watchDiscoveryProgress(session())
+        ?.listen((partial) {
+          if (!mounted || !isRefreshing || busy) return;
+          final actionSession = session();
+          final syncState = _sessionSyncState(actionSession);
+          if (_activeRefreshSessionRevision != null &&
+              syncState.revision != _activeRefreshSessionRevision) {
+            return;
+          }
+          final merged = _mergeProgressiveDiscovery(partial);
+          _reconcileSnapshotIntoSessionRuntimes(actionSession, merged);
+          _change(() => runtimes = merged);
+        });
   }
 
   List<AgentRuntimeInfo> _mergeProgressiveDiscovery(
@@ -324,7 +317,6 @@ class AgentManagementViewModel extends ChangeNotifier {
         .toList();
     _change(() {
       checkingUsage = true;
-      _hasTrackedUsageIds = true;
       checkingUsageIds
         ..clear()
         ..addAll([
@@ -353,7 +345,6 @@ class AgentManagementViewModel extends ChangeNotifier {
       if (!mounted || generation != usageGeneration) return;
       _change(() {
         this.usage = usage;
-        checkingUsageIds.clear();
       });
     } on Object {
       if (!mounted || generation != usageGeneration) return;
@@ -365,13 +356,11 @@ class AgentManagementViewModel extends ChangeNotifier {
                 status: AgentUsageStatus.unavailable,
               ),
         };
-        checkingUsageIds.clear();
       });
     } finally {
       if (mounted && generation == usageGeneration) {
         _change(() {
           checkingUsage = false;
-          _hasTrackedUsageIds = false;
           checkingUsageIds.clear();
         });
       }
