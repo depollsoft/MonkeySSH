@@ -23,26 +23,34 @@ import sys
 import time
 
 COPILOT = 'copilot-pull-request-reviewer'
+FAILED = ('FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED')
 QUERY = '''
-query($owner: String!, $repo: String!, $number: Int!) {
+query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      title url state isDraft headRefName headRefOid mergeable createdAt
+      title state isDraft headRefOid mergeable
       autoMergeRequest { enabledAt }
       mergeQueueEntry { state position }
-      labels(first: 20) { nodes { name } }
-      reviews(last: 60) { nodes { author { login } state submittedAt commit { oid } } }
-      reviewThreads(first: 100) { nodes {
-        id isResolved path line
-        comments(first: 30) { nodes { author { login } body } }
-      } }
-      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { contexts(first: 100) { nodes {
-        __typename
-        ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
-      } } } } } }
-      timelineItems(last: 5, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes {
-        ... on RemovedFromMergeQueueEvent { createdAt reason }
-      } }
+      labels(first: 100) { nodes { name } }
+      reviews(last: 60) { nodes { author { login } commit { oid } } }
+      reviewThreads(first: 100, after: $threads) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id isResolved path line comments(first: 30) { nodes { author { login } body } } }
+      }
+      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { contexts(first: 100, after: $checks) {
+        pageInfo { hasNextPage endCursor }
+        nodes { ... on CheckRun {
+          name status conclusion detailsUrl checkSuite { workflowRun { databaseId createdAt workflow { name } } }
+        } }
+      } } } } }
+      timelineItems(last: 50, itemTypes: [LABELED_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes {
+          __typename
+          ... on LabeledEvent { createdAt label { name } }
+          ... on AddedToMergeQueueEvent { createdAt }
+          ... on RemovedFromMergeQueueEvent { createdAt reason }
+        }
+      }
     }
   }
 }'''
@@ -63,35 +71,65 @@ def gh(*args: str) -> str:
 
 
 def fetch(number: int) -> dict:
+    """The pull request, with all its threads, and all checks of its head under `checks`."""
     owner, repo = json.loads(gh('repo', 'view', '--json', 'nameWithOwner'))['nameWithOwner'].split('/')
-    data = json.loads(gh(
-        'api', 'graphql', '-f', f'query={QUERY}', '-F', f'owner={owner}', '-F', f'repo={repo}', '-F', f'number={number}'))
-    return data['data']['repository']['pullRequest']
+    pr, cursors = None, {}
+    while True:
+        after = [arg for name, cursor in cursors.items() for arg in ('-f', f'{name}={cursor}')]
+        page = json.loads(gh('api', 'graphql', '-f', f'query={QUERY}', '-f', f'owner={owner}', '-f', f'repo={repo}',
+                             '-F', f'number={number}', *after))['data']['repository']['pullRequest']
+        rollup = page['commits']['nodes'][0]['commit']['statusCheckRollup']
+        parts = {'threads': page['reviewThreads'], **({'checks': rollup['contexts']} if rollup else {})}
+        if pr is None:
+            pr = {**page, 'checks': []}
+        else:
+            pr['reviewThreads']['nodes'] += parts['threads']['nodes']
+        pr['checks'] += [check for check in parts.get('checks', {'nodes': []})['nodes'] if check.get('name')]
+        cursors.update({name: part['pageInfo']['endCursor'] for name, part in parts.items() if part['pageInfo']['endCursor']})
+        if not any(part['pageInfo']['hasNextPage'] for part in parts.values()):
+            return pr
 
 
-def failed_queue_run(number: int) -> dict | None:
-    runs = json.loads(gh('run', 'list', '--event', 'merge_group', '--limit', '40', '--json',
+def failed_queue_run(number: int, added: str, removed: str) -> dict | None:
+    """The run that failed while the pull request was in the queue between these two times."""
+    runs = json.loads(gh('run', 'list', '--event', 'merge_group', '--limit', '60', '--json',
                          'databaseId,headBranch,conclusion,url,createdAt'))
-    return next((run for run in runs if f'/pr-{number}-' in run['headBranch'] and run['conclusion'] == 'failure'), None)
+    return next((run for run in runs if f'/pr-{number}-' in run['headBranch'] and run['conclusion'].upper() in FAILED
+                 and added <= run['createdAt'] <= removed), None)
+
+
+def events(pr: dict, kind: str) -> list[dict]:
+    return [item for item in pr['timelineItems']['nodes'] if item.get('__typename') == kind]
+
+
+def current_run(pr: dict) -> list[dict]:
+    """The jobs of the newest CI run that tests the head. A run for another label skips them and repeats the last verdict."""
+    runs: dict[int, list[dict]] = {}
+    for check in pr['checks']:
+        run = (check.get('checkSuite') or {}).get('workflowRun')
+        if run and run['workflow']['name'] == 'CI':
+            runs.setdefault(run['databaseId'], []).append(check)
+    real = [jobs for jobs in runs.values() if any(job['name'] != 'CI' and job['conclusion'] != 'SKIPPED' for job in jobs)]
+    return max(real, key=lambda jobs: jobs[0]['checkSuite']['workflowRun']['createdAt'], default=[])
 
 
 def ci_state(pr: dict) -> tuple[str, list[str]]:
-    """The state of the required `CI` check on the head, and the names of failed checks. Previews don't count."""
-    rollup = pr['commits']['nodes'][0]['commit']['statusCheckRollup'] if pr['commits']['nodes'] else None
-    checks = [item for item in (rollup or {'contexts': {'nodes': []}})['contexts']['nodes'] if item.get('name')]
-    checks = [item for item in checks if workflow(item) == 'CI']
-    failed = [f'{c["name"]} {c["detailsUrl"]}' for c in checks if c['conclusion'] in ('FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE')]
-    gate = [check for check in checks if check['name'] == 'CI']
-    if any(check['conclusion'] == 'SUCCESS' for check in gate) and all(check['status'] == 'COMPLETED' for check in gate):
-        return 'passed', []
-    # Without the label, the gate itself reports a failure. That is not a failed test.
-    if [name for name in failed if not name.startswith('CI ')]:
-        return 'failed', failed
-    return ('running' if any(check['status'] != 'COMPLETED' for check in checks) else 'not started'), []
-
-
-def workflow(check: dict) -> str:
-    return (((check.get('checkSuite') or {}).get('workflowRun') or {}).get('workflow') or {}).get('name', '')
+    """The state of CI on the head, and the names of failed jobs."""
+    jobs = current_run(pr)
+    asked = max((event['createdAt'] for event in events(pr, 'LabeledEvent') if event['label']['name'] == 'ready-for-ci'), default='')
+    # CI takes the label off as it starts, but it can fail to. Then the run is newer than the label.
+    if 'ready-for-ci' in [label['name'] for label in pr['labels']['nodes']] and (
+            not jobs or jobs[0]['checkSuite']['workflowRun']['createdAt'] < asked):
+        return 'about to start', []
+    failed = [job for job in jobs if job['conclusion'] in FAILED]
+    if failed:
+        causes = [job for job in failed if job['name'] != 'CI'] or failed
+        return 'failed', [f'{job["name"]} {job["detailsUrl"]}' for job in causes]
+    gate = next((job for job in jobs if job['name'] == 'CI'), None)
+    if jobs and (gate is None or gate['status'] != 'COMPLETED'):
+        return 'running', []
+    # A cancelled run ends with a skipped gate.
+    return ('passed' if gate and gate['conclusion'] == 'SUCCESS' else 'not started'), []
 
 
 def assess(pr: dict, number: int, queue_run: dict | None = None) -> Status:
@@ -125,17 +163,17 @@ def assess(pr: dict, number: int, queue_run: dict | None = None) -> Status:
         return Status(False, 'CI failed:\n' + '\n'.join(failed), facts)
     if ci == 'running':
         return Status(True, 'CI is running.', facts)
-    if 'ready-for-ci' in [label['name'] for label in pr['labels']['nodes']]:
+    if ci == 'about to start':
         return Status(True, 'ready-for-ci is set, and CI should start in a moment. If it has not after five minutes, remove '
                             'the label and add it again.', facts)
+    if not reviewed:
+        return Status(True, 'Wait for Copilot to review this head.' + (
+            ' `ready-for-ci` now would test a commit that its comments may replace.' if ci == 'not started' else ''), facts)
     if ci == 'not started':
-        if not reviewed:
-            return Status(True, 'Wait for Copilot to review this head. `ready-for-ci` now would test a commit that its '
-                                'comments may replace.', facts)
         return Status(False, f'Reviewed, nothing open. If you are to merge it, start CI: gh pr edit {number} --add-label ready-for-ci', facts)
-    removed = pr['timelineItems']['nodes']
+    removed = dropped(pr)
     if removed and not pr['autoMergeRequest']:
-        facts.append(f'the merge queue dropped it at {removed[-1]["createdAt"]}: {removed[-1].get("reason") or "no reason given"}')
+        facts.append(f'the merge queue dropped it at {removed["createdAt"]}: {removed.get("reason") or "no reason given"}')
         if queue_run:
             facts.append(f'failed queue run: {queue_run["url"]}\n  gh run view {queue_run["databaseId"]} --log-failed')
         return Status(False, 'Read the failed queue run. Fix the cause, or queue it again if the cause was not this change: '
@@ -145,13 +183,20 @@ def assess(pr: dict, number: int, queue_run: dict | None = None) -> Status:
     return Status(False, f'CI passed. If you are to merge it: gh pr merge {number} --merge --auto', facts)
 
 
+def dropped(pr: dict) -> dict | None:
+    """The last time the merge queue let go of the present head without merging it."""
+    pushed = pr['commits']['nodes'][0]['commit']['committedDate']
+    return next((event for event in reversed(events(pr, 'RemovedFromMergeQueueEvent')) if event['createdAt'] > pushed), None)
+
+
 def look(number: int) -> Status:
     pr = fetch(number)
-    # A removal from before the last commit was about another version of the change.
-    since = pr['commits']['nodes'][0]['commit']['committedDate'] if pr['commits']['nodes'] else ''
-    pr['timelineItems']['nodes'] = [item for item in pr['timelineItems']['nodes'] if item['createdAt'] > since]
-    dropped = pr['state'] == 'OPEN' and pr['timelineItems']['nodes'] and not pr['mergeQueueEntry']
-    return assess(pr, number, failed_queue_run(number) if dropped else None)
+    removed = dropped(pr) if pr['state'] == 'OPEN' and not pr['mergeQueueEntry'] else None
+    if not removed:
+        return assess(pr, number)
+    added = max((event['createdAt'] for event in events(pr, 'AddedToMergeQueueEvent')
+                 if event['createdAt'] < removed['createdAt']), default='')
+    return assess(pr, number, failed_queue_run(number, added, removed['createdAt']))
 
 
 def answer(thread: str, text: str | None, resolve: bool) -> None:
