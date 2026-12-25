@@ -1970,8 +1970,12 @@ class _ShellHost {
 
   /// Commands other than the launcher refresh and cleanup, which run later.
   List<String> get checks => harness.commands
-      .where((c) => c.contains('uname -s') || !c.contains('.local/bin'))
-      .where((c) => !c.contains(' mac-launcher') && !c.contains('prune-builds'))
+      .where(
+        (c) =>
+            !c.contains('mkdir -p') &&
+            !c.contains(' mac-launcher') &&
+            !c.contains(' prune-builds'),
+      )
       .toList();
 }
 
