@@ -189,6 +189,19 @@ class ArgumentsTest(unittest.TestCase):
             seen.add(warm.fingerprint(self.root, self.root))
         self.assertEqual(len(seen), 4)
 
+    def test_fingerprint_ignores_a_stamp_written_again(self):
+        (self.root / 'pubspec.yaml').write_text('')
+        stamp = self.root / 'bin' / 'cache' / 'engine.stamp'
+        stamp.parent.mkdir(parents=True)
+        stamp.write_text('abc')
+        before = warm.fingerprint(self.root, self.root)
+        stamp.unlink()
+        stamp.write_text('abc')
+        os.utime(stamp, (1, 1))
+        self.assertEqual(warm.fingerprint(self.root, self.root), before)
+        stamp.write_text('def')
+        self.assertNotEqual(warm.fingerprint(self.root, self.root), before)
+
 
 class CommandsTest(unittest.TestCase):
     def test_reads_the_commands_of_a_verbose_run(self):

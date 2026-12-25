@@ -269,10 +269,13 @@ def fingerprint(root: Path, flutter_root: Path) -> str:
         SCRIPT, root / 'pubspec.yaml', root / 'pubspec.lock', root / 'dart_test.yaml',
         root / '.dart_tool' / 'package_config.json', *sorted(root.glob('third_party/*/pubspec.yaml')),
         cache / 'flutter_tools.stamp', cache / 'engine.stamp', cache / 'engine-dart-sdk.stamp',
-        *asset_files(root),
     ]
     digest = hashlib.sha256()
     for path in files:
+        # By content: every `flutter` command, in any worktree, writes engine.stamp again.
+        content = path.read_bytes() if path.is_file() else b'missing'
+        digest.update(f'{path}={hashlib.sha256(content).hexdigest()}\n'.encode())
+    for path in asset_files(root):
         digest.update(f'{path}={signature(path)}\n'.encode())
     return digest.hexdigest()
 
@@ -737,6 +740,8 @@ def main(argv: list[str]) -> int:
             return code
     except Unsupported:
         return run_normally(argv)
+    print('No test compiler is running for this worktree yet, so this run is a normal one.',
+          file=sys.stderr, flush=True)
     code = run_normally(argv)
     start_server(root)
     return code
