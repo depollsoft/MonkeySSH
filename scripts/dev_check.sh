@@ -175,6 +175,8 @@ collect_changed_files() {
 changed_files=()
 changed_dart=()
 changed_go=false
+changed_go_files=()
+changed_helper=false
 changed_scripts=()
 
 if [[ "$mode" == "changed" ]]; then
@@ -187,7 +189,14 @@ if [[ "$mode" == "changed" ]]; then
     *.dart) changed_dart+=("$f") ;;
     esac
     case "$f" in
-    remote/monkeymux/*) changed_go=true ;;
+    remote/monkeymux/*)
+      changed_go=true
+      [[ "$f" == *.go ]] && changed_go_files+=("$f")
+      case "$f" in
+      *_test.go | *.md) ;;
+      *) changed_helper=true ;;
+      esac
+      ;;
     scripts/* | test/scripts/*) changed_scripts+=("$f") ;;
     esac
   done < <(collect_changed_files)
@@ -305,6 +314,17 @@ for path in sorted(selected):
 PY
 }
 
+# A running MonkeyMux server is only replaced by a helper with another version.
+check_helper_version() {
+  local merge_base
+  merge_base="$(git merge-base "$(resolve_base_ref)" HEAD)"
+  if ! git diff "$merge_base" -- remote/monkeymux/main.go | grep -E '^\+[[:space:]]*monkeyMuxVersion[[:space:]]+=' >/dev/null; then
+    echo "error: remote/monkeymux changed, but monkeyMuxVersion in main.go did not." >&2
+    echo "Raise it, or servers that are already running keep the old helper." >&2
+    return 1
+  fi
+}
+
 run_tests() {
   if [[ "$mode" == "all" ]]; then
     echo "Running full Flutter test suite (-j $TEST_JOBS --no-pub)..."
@@ -331,16 +351,26 @@ run_tests() {
   fi
 
   if [[ "$changed_go" == true ]]; then
+    if [[ "$changed_helper" == true ]]; then
+      check_helper_version
+    fi
     echo "Running Go checks in remote/monkeymux..."
-    (
-      cd "$REPO_ROOT/remote/monkeymux"
-      unformatted="$(gofmt -l .)"
-      if [[ -n "$unformatted" ]]; then
-        echo "gofmt reported unformatted files:" >&2
-        echo "$unformatted" >&2
+    local go_file
+    for go_file in ${changed_go_files[@]+"${changed_go_files[@]}"}; do
+      # An older Windows checkout can still have CRLF, which gofmt counts as a difference.
+      if [[ -n "$(tr -d '\r' <"$go_file" | gofmt -l)" ]]; then
+        echo "gofmt reported an unformatted file: $go_file" >&2
         exit 1
       fi
+    done
+    (
+      cd "$REPO_ROOT/remote/monkeymux"
       go vet ./...
+      if [[ "$(go env GOOS)" == windows ]]; then
+        # Most tests are marked !windows. This at least compiles them.
+        echo "Vetting the Linux build and its tests..."
+        GOOS=linux CGO_ENABLED=0 go vet ./...
+      fi
       if [[ "$do_race" == false ]]; then
         python3 "$REPO_ROOT/scripts/go_test_parallel.py"
       fi

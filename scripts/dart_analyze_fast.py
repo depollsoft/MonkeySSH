@@ -46,6 +46,10 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from flutter_test_fast import get_packages  # noqa: E402
+
 SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_IDLE_TIMEOUT = 1200  # 20 minutes
 CONNECT_TIMEOUT = 1.5
@@ -1012,6 +1016,8 @@ def main(argv: list[str] | None = None) -> int:
 
     root = (args.root or find_repo_root(Path.cwd())).resolve()
     dart_bin = resolve_dart_bin()
+    if not (args._daemon or args.stop or args.status):
+        get_packages(root)  # Without packages every import is an error.
     fingerprint = compute_config_fingerprint(root, dart_bin)
     sock_path = socket_path_for(root)
 

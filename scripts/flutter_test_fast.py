@@ -16,6 +16,9 @@ It saves time in two places:
 
 The compiler recompiles each source file that is newer than the kernel it starts
 from, so a kernel that is put back keeps its original modification time.
+
+In a new worktree it first builds the MonkeyMux assets, which Git ignores and
+without which every test run fails with "Failed to build asset bundle".
 """
 
 from __future__ import annotations
@@ -134,12 +137,44 @@ def keep_largest_kernels(root: Path, flutter_root: Path) -> None:
             print(f'Could not keep the test kernel: {error}', file=sys.stderr)
 
 
+def bash() -> str:
+    """Git's own bash on Windows, where `bash` alone can mean WSL."""
+    if os.name == 'nt':
+        core = subprocess.run(['git', '--exec-path'], capture_output=True, text=True, check=False).stdout.strip()
+        for parent in Path(core).parents:
+            if (parent / 'bin' / 'bash.exe').is_file():
+                return str(parent / 'bin' / 'bash.exe')
+    return 'bash'
+
+
+def prepare_checkout(root: Path) -> None:
+    """Add what a new worktree lacks before Flutter can build it."""
+    script = root / 'scripts' / 'build_monkeymux_assets.sh'
+    if script.is_file() and not (root / 'assets' / 'monkeymux' / 'manifest.json').is_file():
+        print('New worktree: building the MonkeyMux assets.', file=sys.stderr, flush=True)
+        subprocess.run([bash(), 'scripts/build_monkeymux_assets.sh'], cwd=root, stdout=sys.stderr, check=False)
+    get_packages(root)
+
+
+def get_packages(root: Path) -> None:
+    """Run `flutter pub get` if this checkout never has."""
+    if (root / 'pubspec.yaml').is_file() and not (root / '.dart_tool' / 'package_config.json').is_file():
+        print('New checkout: running `flutter pub get`.', file=sys.stderr, flush=True)
+        done = subprocess.run(
+            [shutil.which('flutter') or 'flutter', 'pub', 'get'], cwd=root, capture_output=True, text=True,
+            encoding='utf-8', errors='replace', check=False,
+        )
+        if done.returncode:
+            print(done.stdout + done.stderr, file=sys.stderr)
+
+
 def main(argv: list[str]) -> int:
     flutter = shutil.which('flutter')
     if flutter is None:
         print('Could not locate `flutter` on PATH', file=sys.stderr)
         return 127
     root = find_repo_root(Path.cwd())
+    prepare_checkout(root)
     flutter_root = Path(flutter).resolve().parents[1]
     command = direct_tool_command(Path(flutter)) or [flutter]
     command.append('test')

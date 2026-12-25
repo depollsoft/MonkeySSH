@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Run a command on a clean copy of main, to compare it with this checkout.
+
+    python3 scripts/on_main.py flutter test test/foo_test.dart
+    python3 scripts/on_main.py --dir remote/monkeymux go test -run Foo .
+
+It answers "does this fail on main too?" and "how was it before my change?"
+without touching your edits, this worktree's index or the stash list, which all
+worktrees of a clone share. The copy is a temporary worktree of the commit this
+branch started from (`--ref` picks another) and is removed afterwards.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from flutter_test_fast import prepare_checkout  # noqa: E402
+
+
+def git(*args: str, cwd: Path | None = None) -> str:
+    done = subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True, encoding='utf-8')
+    if done.returncode:
+        raise SystemExit(f'git {" ".join(args)}: {done.stderr.strip()}')
+    return done.stdout.strip()
+
+
+@contextmanager
+def clean_copy(ref: str | None = None) -> Iterator[Path]:
+    """Yields a temporary worktree of `ref`, by default the point where HEAD left origin/main."""
+    commit = git('rev-parse', '--verify', f'{ref}^{{commit}}') if ref else git('merge-base', 'HEAD', 'origin/main')
+    folder = Path(tempfile.mkdtemp(prefix='monkeyssh-main-'))
+    tree = folder / 'MonkeySSH'
+    try:
+        print(f'Checking out {commit[:12]} in {tree}', file=sys.stderr, flush=True)
+        git('worktree', 'add', '--detach', str(tree), commit)
+        yield tree
+    finally:
+        # --force: test runs leave build output behind. Only this copy is removed.
+        subprocess.run(['git', 'worktree', 'remove', '--force', str(tree)], capture_output=True, check=False)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--ref', help='commit to use instead of the one this branch started from')
+    parser.add_argument('--dir', default='.', help='folder of the repository to run in')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not args.command:
+        parser.error('name the command to run')
+    with clean_copy(args.ref) as tree:
+        if any('flutter' in word for word in args.command):
+            prepare_checkout(tree)
+        program = shutil.which(args.command[0]) or args.command[0]
+        return subprocess.run([program, *args.command[1:]], cwd=tree / args.dir, env={**os.environ}).returncode
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

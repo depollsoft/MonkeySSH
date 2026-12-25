@@ -152,5 +152,33 @@ class DirectToolCommandTest(unittest.TestCase):
                 script.unlink()
 
 
+
+class PrepareCheckoutTest(unittest.TestCase):
+    """A new worktree has neither the MonkeyMux assets nor resolved packages."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        write(self.root / 'scripts' / 'build_monkeymux_assets.sh', '', 10)
+        write(self.root / 'pubspec.yaml', '', 10)
+
+    def commands(self) -> list[list[str]]:
+        done = subprocess.CompletedProcess([], 0, '', '')
+        with mock.patch.object(fast.subprocess, 'run', return_value=done) as run:
+            fast.prepare_checkout(self.root)
+        return [call.args[0] for call in run.call_args_list if call.args[0][1] != '--exec-path']
+
+    def test_builds_what_is_missing(self):
+        commands = self.commands()
+        self.assertEqual(commands[0][1:], ['scripts/build_monkeymux_assets.sh'])
+        self.assertEqual(commands[1][1:], ['pub', 'get'])
+
+    def test_does_nothing_once_both_are_there(self):
+        write(self.root / 'assets' / 'monkeymux' / 'manifest.json', '{}', 10)
+        write(self.root / '.dart_tool' / 'package_config.json', '{}', 10)
+        self.assertEqual(self.commands(), [])
+
+
 if __name__ == '__main__':
     unittest.main()
