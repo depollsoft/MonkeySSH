@@ -201,7 +201,7 @@ void registerAndroidSshServiceCrashRegressionTests() {
         final transfer = _body(activity, 'handleTransferIntent');
         expect(
           transfer.indexOf('transferExecutor.execute'),
-          lessThan(transfer.indexOf('readBoundedContent(')),
+          lessThan(transfer.indexOf('readShare(')),
         );
         expect(
           transfer,

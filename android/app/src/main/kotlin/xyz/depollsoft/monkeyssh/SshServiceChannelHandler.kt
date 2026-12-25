@@ -1,6 +1,5 @@
 package xyz.depollsoft.monkeyssh
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -147,12 +146,6 @@ object SshServiceChannelHandler {
         return try {
             context.startActivity(launchIntent)
             true
-        } catch (error: SecurityException) {
-            Log.w(TAG, "Battery optimization settings launch denied", error)
-            false
-        } catch (error: ActivityNotFoundException) {
-            Log.w(TAG, "Battery optimization settings activity missing", error)
-            false
         } catch (error: RuntimeException) {
             Log.w(TAG, "Battery optimization settings launch failed", error)
             false
