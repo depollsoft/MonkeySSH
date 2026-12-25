@@ -37,9 +37,7 @@ class TransferSettingsBody extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final secondary = settingsSecondaryColor(context);
-    final monetizationState =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.watch);
     final hasTransferAccess = monetizationState.allowsFeature(
       MonetizationFeature.migrationImportExport,
     );

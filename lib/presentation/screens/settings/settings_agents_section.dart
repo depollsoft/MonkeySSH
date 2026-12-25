@@ -24,9 +24,7 @@ class AgentsSettingsBody extends ConsumerWidget {
     final agentWindowMode = ref.watch(
       agentWindowModePreferenceNotifierProvider,
     );
-    final agentAccess =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final agentAccess = currentMonetizationState(ref.watch);
     final canManageAgents = agentAccess.allowsFeature(
       MonetizationFeature.agentManagement,
     );

@@ -28,9 +28,7 @@ final agentUsageRingsClockProvider = Provider<DateTime Function()>(
 
 /// Pro entitlement and the loaded, persisted preference must both allow checks.
 final agentUsageRingsEnabledProvider = Provider<bool>((ref) {
-  final access =
-      ref.watch(monetizationStateProvider).asData?.value ??
-      ref.watch(monetizationServiceProvider).currentState;
+  final access = currentMonetizationState(ref.watch);
   return access.allowsFeature(MonetizationFeature.agentUsageRings) &&
       (ref.watch(showUsageRingsProvider).asData?.value ?? false);
 });

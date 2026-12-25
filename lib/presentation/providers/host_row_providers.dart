@@ -206,9 +206,7 @@ final connectionPreviewProvider = Provider.autoDispose
       final liveConnection = ref
           .read(activeSessionsProvider.notifier)
           .getActiveConnection(args.connectionId);
-      final monetizationState =
-          ref.watch(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.watch);
       final hasHostThemeAccess = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );

@@ -4163,9 +4163,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final brightness = _resolveTerminalThemeBrightness();
     _lastThemeDependencyBrightness = brightness;
     final themeService = ref.read(terminalThemeServiceProvider);
-    final monetizationState =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.read);
     final theme = await themeService.getThemeForHost(
       _host,
       brightness,
@@ -4374,9 +4372,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     while (true) {
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.read);
 
       if (!mounted || !isCurrentConnect()) return;
       final useHostThemeOverrides = monetizationState.allowsFeature(
@@ -10189,9 +10185,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final session = _sessionsNotifier?.getSession(connectionId);
     if (session == null) return const SizedBox.shrink();
 
-    final monetizationState =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.watch);
     final isProUser = monetizationState.allowsFeature(
       MonetizationFeature.agentLaunchPresets,
     );
@@ -10709,9 +10703,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return false;
     }
     if (ref.read(authStateProvider) == AuthState.locked) return false;
-    final monetization =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetization = currentMonetizationState(ref.read);
     return monetization.allowsFeature(
       MonetizationFeature.concurrentAcpSessions,
     );
@@ -10908,9 +10900,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         final session = _sessionsNotifier?.getSession(connectionId);
         if (session == null) return;
 
-        final monetizationState =
-            ref.read(monetizationStateProvider).asData?.value ??
-            ref.read(monetizationServiceProvider).currentState;
+        final monetizationState = currentMonetizationState(ref.read);
         final isProUser = monetizationState.allowsFeature(
           MonetizationFeature.agentLaunchPresets,
         );
@@ -15789,9 +15779,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final activeSession = _connectionId == null
         ? null
         : ref.read(activeSessionsProvider.notifier).getSession(_connectionId!);
-    final agentAccess =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final agentAccess = currentMonetizationState(ref.watch);
     final canManageAgents = agentAccess.allowsFeature(
       MonetizationFeature.agentManagement,
     );
@@ -17196,9 +17184,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
-    final monetizationState =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.read);
     final hasHostThemeAccess = monetizationState.allowsFeature(
       MonetizationFeature.hostSpecificThemes,
     );

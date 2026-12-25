@@ -575,9 +575,7 @@ class _SubscriptionCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final state = currentMonetizationState(ref.watch);
 
     return SettingsGroupCard(
       children: [
@@ -636,9 +634,7 @@ class _HubCategories extends ConsumerWidget {
     final authState = ref.watch(authStateProvider);
     final telemetryService = ref.watch(telemetryServiceProvider);
     final telemetryEnabled = ref.watch(telemetryCollectionNotifierProvider);
-    final monetizationState =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.watch);
     final hasTransferAccess = monetizationState.allowsFeature(
       MonetizationFeature.migrationImportExport,
     );

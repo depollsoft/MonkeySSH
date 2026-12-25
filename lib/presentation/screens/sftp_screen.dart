@@ -529,9 +529,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       session = connectionId == null
           ? null
           : sessionsNotifier.getSession(connectionId);
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.read);
       final useHostThemeOverrides = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
@@ -2729,9 +2727,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         deferAutomaticForwarding: true,
       );
       try {
-        final plan =
-            ref.read(monetizationStateProvider).asData?.value ??
-            ref.read(monetizationServiceProvider).currentState;
+        final plan = currentMonetizationState(ref.read);
         final result = await connect(
           cancellationToken: token,
           forceNew: true,
@@ -3897,9 +3893,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final session = preferredConnectionId == null
           ? null
           : sessionsNotifier.getSession(preferredConnectionId);
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.read);
       final useHostThemeOverrides = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );

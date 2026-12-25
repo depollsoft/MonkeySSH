@@ -432,9 +432,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     final keysAsync = ref.watch(allKeysProvider);
     final hostsAsync = ref.watch(allHostsProvider);
     final snippetsAsync = ref.watch(allSnippetsProvider);
-    final monetizationState =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.watch);
     final hasAutomationAccess = monetizationState.allowsFeature(
       MonetizationFeature.autoConnectAutomation,
     );
@@ -1629,9 +1627,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
 
     setState(() => _isBusy = true);
     try {
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.read);
       final hasAutomationAccess = monetizationState.allowsFeature(
         MonetizationFeature.autoConnectAutomation,
       );

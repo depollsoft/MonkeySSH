@@ -54,9 +54,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
         return;
       }
       final monetizationService = ref.read(monetizationServiceProvider);
-      final state =
-          ref.read(monetizationStateProvider).asData?.value ??
-          monetizationService.currentState;
+      final state = currentMonetizationState(ref.read);
       if (!state.isLoading &&
           state.offers.isEmpty &&
           !state.isLifetimeUnlocked) {
@@ -182,9 +180,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
   }
 
   String _productTypeForOffer(String offerId) {
-    final state =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final state = currentMonetizationState(ref.read);
     for (final offer in state.offers) {
       if (offer.id == offerId) {
         return offer.billingPeriod.name;
@@ -250,9 +246,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final manageSubscriptionUrl = _manageSubscriptionUrl();
-    final state =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final state = currentMonetizationState(ref.watch);
     final isLifetimeUnlocked = state.isLifetimeUnlocked;
     final isCatalogLoading = state.isLoading && state.offers.isEmpty;
     final isBusy = state.isLoading || _restoreInProgress;

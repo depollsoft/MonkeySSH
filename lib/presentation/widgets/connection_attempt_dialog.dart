@@ -22,9 +22,7 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
 }) async {
   final navigator = Navigator.of(context, rootNavigator: true);
   final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
-  final monetizationState =
-      ref.read(monetizationStateProvider).asData?.value ??
-      ref.read(monetizationServiceProvider).currentState;
+  final monetizationState = currentMonetizationState(ref.read);
   final useHostThemeOverrides = monetizationState.allowsFeature(
     MonetizationFeature.hostSpecificThemes,
   );
