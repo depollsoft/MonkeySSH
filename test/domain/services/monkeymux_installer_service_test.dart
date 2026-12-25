@@ -1583,7 +1583,400 @@ void main() {
       },
     );
   }
+
+  group('one command probes the host and checks the helper', () {
+    for (final shell in [
+      '/bin/sh',
+      '/bin/bash',
+      '/bin/zsh',
+      '/bin/dash',
+      '/usr/bin/dash',
+      '/bin/ksh',
+    ]) {
+      for (final (system, signed) in [
+        (_linuxSystem, false),
+        ((os: 'Linux', arch: 'x86_64', platform: 'linux-amd64'), false),
+        (_macSystem, false),
+        (_macSystem, true),
+        ((os: 'Darwin', arch: 'arm64', platform: 'darwin-arm64'), true),
+      ]) {
+        test('$shell on ${system.platform}, signed=$signed', () async {
+          final host = await _ShellHost.create(
+            system: system,
+            shell: shell,
+            signed: signed,
+          );
+          final digest = host.harness.digest;
+          host.environment['SELECTION'] = '9.9.9 $digest';
+          await host.installHelper();
+          final installation = await host.connect();
+          expect(installation.installedDuringCall, isFalse);
+          expect(installation.platform, system.platform);
+          expect(
+            installation.executablePath,
+            signed
+                ? '${host.home}/.monkeyssh/bin/monkeymux/'
+                      'signed-9.9.9-$digest/${system.platform}/monkeymux'
+                : host.helper,
+          );
+          expect(host.checks, hasLength(1));
+          expect(host.ran.take(2), signed ? ['codesign', 'mac-select'] : []);
+          verifyNever(host.harness.client.sftp);
+        }, skip: !File(shell).existsSync());
+      }
+    }
+
+    for (final signed in [false, true]) {
+      final system = signed ? _macSystem : _linuxSystem;
+      test('asks to install a missing helper, signed=$signed', () async {
+        final host = await _ShellHost.create(system: system, signed: signed);
+        await expectLater(
+          host.connect(),
+          throwsA(isA<MonkeyMuxInstallConfirmationRequiredException>()),
+        );
+        expect(host.harness.commands, hasLength(1));
+        expect(host.ran, isEmpty);
+      });
+
+      test('symlinked helper keeps its meaning, signed=$signed', () async {
+        final host = await _ShellHost.create(system: system, signed: signed);
+        final elsewhere = '${host.directory.path}/elsewhere';
+        await host.installHelper(path: elsewhere);
+        await Link(host.helper).create(elsewhere, recursive: true);
+        if (signed) {
+          await expectLater(
+            host.connect(),
+            throwsA(isA<MonkeyMuxInstallConfirmationRequiredException>()),
+          );
+          expect(host.ran, isEmpty);
+        } else {
+          expect((await host.connect()).executablePath, host.helper);
+        }
+        expect(host.checks, hasLength(1));
+      });
+    }
+
+    test('asks to install over a helper with the wrong hash', () async {
+      final host = await _ShellHost.create(system: _linuxSystem);
+      await host.installHelper(bytes: utf8.encode('other build'));
+      await expectLater(
+        host.connect(),
+        throwsA(isA<MonkeyMuxInstallConfirmationRequiredException>()),
+      );
+      expect(host.harness.commands, hasLength(1));
+    });
+
+    test('never runs a Mac helper that fails codesign', () async {
+      final host = await _ShellHost.create(system: _macSystem, signed: true);
+      host.environment.addAll({
+        'UNTRUSTED': '1',
+        'SELECTION': '9.9.9 ${host.harness.digest}',
+      });
+      await host.installHelper();
+      await expectLater(
+        host.connect(),
+        throwsA(isA<MonkeyMuxInstallConfirmationRequiredException>()),
+      );
+      expect(host.ran, ['codesign']);
+    });
+
+    test('reports a failed mac-select instead of asking to install', () async {
+      final host = await _ShellHost.create(system: _macSystem, signed: true);
+      host.environment['SELECT_FAILS'] = '1';
+      await host.installHelper();
+      await expectLater(
+        host.connect(),
+        throwsA(
+          isA<MonkeyMuxInstallException>().having(
+            (error) => error.message,
+            'message',
+            'Remote command failed with exit status 1.',
+          ),
+        ),
+      );
+      expect(host.ran, ['codesign', 'mac-select']);
+    });
+
+    test('skips the launcher when it already names current', () async {
+      final host = await _ShellHost.create(system: _macSystem, signed: true);
+      host.environment['SELECTION'] = '9.9.9 ${host.harness.digest}';
+      await host.installHelper();
+      await Link('${host.home}/.local/bin/monkeymux')
+          .create(host.helper, recursive: true);
+      await host.connect();
+      await _waitUntil(
+        () => host.harness.commands.last.endsWith(' prune-builds'),
+      );
+      expect(host.harness.commands, hasLength(2));
+    });
+
+    for (final (name, home) in [
+      ('empty', ''),
+      ('relative', 'relative'),
+      ('multi-line', '/tmp/a\nb'),
+      ('carriage return', null),
+      ('trailing slash', null),
+    ]) {
+      test('$name HOME falls back to a separate check', () async {
+        final host = await _ShellHost.create(
+          system: _linuxSystem,
+          homeName: name == 'carriage return' ? 'home\r' : 'home',
+        );
+        host.environment['HOME'] =
+            home ?? (name == 'trailing slash' ? '${host.home}/' : host.home);
+        await host.installHelper();
+        // SFTP and the separate check use the clean path.
+        final target = '${host.directory.path}/home';
+        final separate = <String>[];
+        host.answer = (command) {
+          if (command.contains('uname -s') || separate.isNotEmpty) return null;
+          separate.add(command);
+          return null;
+        };
+        if (name == 'carriage return') {
+          // As before, the carriage return is taken for a line ending.
+          await expectLater(
+            host.connect(),
+            throwsA(isA<MonkeyMuxInstallConfirmationRequiredException>()),
+          );
+        } else {
+          expect((await host.connect()).executablePath, host.helper);
+        }
+        expect(host.checks, hasLength(2));
+        expect(
+          separate.single,
+          contains("'$target/.monkeyssh/bin/monkeymux/9.9.9/linux-arm64/"),
+        );
+        if (home == null) {
+          verifyNever(host.harness.client.sftp);
+        } else {
+          verify(host.harness.client.sftp).called(1);
+        }
+      });
+    }
+
+    test('a HOME that ends in a space is used as it is', () async {
+      final host = await _ShellHost.create(
+        system: _linuxSystem,
+        homeName: 'home ',
+      );
+      await host.installHelper();
+      expect((await host.connect()).executablePath, host.helper);
+      expect(host.checks, hasLength(1));
+    });
+
+    test('unsupported platform gives the same error', () async {
+      final host = await _ShellHost.create(
+        system: (os: 'Linux', arch: 'riscv64', platform: 'linux-arm64'),
+      );
+      await expectLater(
+        host.connect(),
+        throwsA(
+          isA<MonkeyMuxInstallException>().having(
+            (error) => error.message,
+            'message',
+            'MonkeyMux is not bundled for linux-riscv64.',
+          ),
+        ),
+      );
+      expect(host.harness.commands, hasLength(1));
+    });
+
+    test('a shell that ends during the check gets a separate check', () async {
+      final host = await _ShellHost.create(system: _linuxSystem);
+      await host.installHelper();
+      host.answer = (command) => command.contains('uname -s')
+          ? Future.value('Linux\naarch64\n${host.home}\n')
+          : null;
+      expect((await host.connect()).executablePath, host.helper);
+      expect(host.checks, hasLength(2));
+      verifyNever(host.harness.client.sftp);
+    });
+
+    for (final output in [
+      '',
+      // What cmd.exe can print for the parts it runs after `||` and `;`.
+      'launcher-current; }; else echo missing; fi\r\nmissing; fi\r\n',
+    ]) {
+      test('unidentified Windows reaches the Windows probe '
+          '(output=${output.isNotEmpty})', () async {
+        final harness = _InstallHarness(platform: 'windows-amd64');
+        harness.remote.uploaded = true;
+        when(() => harness.client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.single as String;
+              harness.commands.add(command);
+              return _execSession(
+                command.contains('uname -s')
+                    ? output
+                    : _windowsOutputForCommand(
+                        command,
+                        expectedSha: harness.digest,
+                        remoteFileService: harness.remote,
+                      ),
+              );
+            });
+        final installation = await harness.installer.ensureInstalled(
+          harness.session,
+        );
+        expect(installation.platform, 'windows-amd64');
+        expect(harness.commands[1], startsWith('cmd /c echo %OS%'));
+      });
+    }
+  }, skip: Platform.isWindows);
+
+  testWidgets('a hanging helper check is repeated separately', (tester) async {
+    final harness = _InstallHarness(platform: 'linux-arm64');
+    harness.remote.uploaded = true;
+    final hanging = MockSessionWithChannel();
+    final stdout = StreamController<Uint8List>();
+    when(() => hanging.stdout).thenAnswer((_) => stdout.stream);
+    when(() => hanging.stderr).thenAnswer((_) => const Stream.empty());
+    when(() => harness.client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((invocation) async {
+          final command = invocation.positionalArguments.single as String;
+          harness.commands.add(command);
+          if (command.contains('uname -s')) return hanging;
+          return _execSession(
+            _outputForCommand(
+              command,
+              expectedSha: harness.digest,
+              remoteFileService: harness.remote,
+            ),
+          );
+        });
+    MonkeyMuxInstallation? installation;
+    unawaited(
+      harness.installer
+          .ensureInstalled(harness.session)
+          .then((value) => installation = value),
+    );
+    await tester.pump();
+    stdout.add(utf8.encode('Linux\naarch64\n/home/proof\n'));
+    await tester.pump(const Duration(seconds: 21));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 21));
+    expect(installation?.platform, 'linux-arm64');
+    expect(
+      installation?.executablePath,
+      '/home/proof/.monkeyssh/bin/monkeymux/9.9.9/linux-arm64/monkeymux',
+    );
+    stdout.close().ignore();
+  });
 }
+
+/// A host with a real home directory and shell. `uname`, `sha256sum` and
+/// `codesign` are replaced; everything else in the command runs as sent.
+class _ShellHost {
+  _ShellHost._(this.directory, this.home, this.system, this.shell, this.signed);
+
+  static Future<_ShellHost> create({
+    required ({String os, String arch, String platform}) system,
+    String shell = '/bin/sh',
+    bool signed = false,
+    String homeName = r'''it's "my" $HOME `x` home''',
+  }) async {
+    final directory = await Directory.systemTemp.createTemp('monkeymux-probe-');
+    addTearDown(() => directory.delete(recursive: true));
+    final home = '${directory.path}/$homeName';
+    await Directory(home).create(recursive: true);
+    final host = _ShellHost._(directory, home, system, shell, signed);
+    await host._script(
+      '${directory.path}/bin/uname',
+      '[ "\$1" = -s ] && echo ${system.os} || echo ${system.arch}',
+    );
+    await host._script(
+      '${directory.path}/bin/sha256sum',
+      r'exec /usr/bin/shasum -a 256 "$@"',
+    );
+    await host._script(
+      '${directory.path}/bin/codesign',
+      r'echo codesign >> "$RAN"; [ -z "$UNTRUSTED" ]',
+    );
+    host.harness = _InstallHarness(
+      platform: system.platform,
+      signed: signed,
+      remote: _FakeRemoteFileService(homeDirectory: home),
+      binaryText: signed
+          ? '#!/bin/sh\necho "\$1" >> "\$RAN"\n'
+                '[ -z "\$SELECT_FAILS" ] || exit 1\necho "\$SELECTION"\n'
+          : 'monkeymux-binary',
+    );
+    when(() => host.harness.client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((invocation) async {
+          final command = invocation.positionalArguments.single as String;
+          host.harness.commands.add(command);
+          return _execSession(
+            await (host.answer?.call(command) ?? host.run(command)),
+          );
+        });
+    return host;
+  }
+
+  final Directory directory;
+  final String home;
+  final ({String os, String arch, String platform}) system;
+  final String shell;
+  final bool signed;
+  final environment = <String, String>{};
+  Future<String>? Function(String command)? answer;
+  late final _InstallHarness harness;
+
+  String get helper =>
+      '$home/.monkeyssh/bin/monkeymux/${signed ? 'current' : '9.9.9'}/'
+      '${system.platform}/monkeymux';
+  File get _ran => File('${directory.path}/ran');
+
+  /// The substituted programs that ran, in order.
+  List<String> get ran => _ran.existsSync() ? _ran.readAsLinesSync() : [];
+
+  Future<void> _script(String path, String body) async {
+    final file = await File(path).create(recursive: true);
+    await file.writeAsString('#!/bin/sh\n$body\n');
+    await Process.run('/bin/chmod', ['700', path]);
+  }
+
+  Future<void> installHelper({List<int>? bytes, String? path}) async {
+    final file = await File(path ?? helper).create(recursive: true);
+    await file.writeAsBytes(bytes ?? harness.binary);
+    await Process.run('/bin/chmod', ['700', file.path]);
+  }
+
+  Future<String> run(String command) async {
+    final result = await Process.run(
+      shell,
+      [
+        '-c',
+        command.replaceAll(
+          '/usr/bin/codesign',
+          '${directory.path}/bin/codesign',
+        ),
+      ],
+      workingDirectory: directory.path,
+      environment: {
+        'HOME': home,
+        'PATH': '${directory.path}/bin:/usr/bin:/bin',
+        'RAN': _ran.path,
+        'SELECTION': 'missing',
+        ...environment,
+      },
+      includeParentEnvironment: false,
+    );
+    return result.stdout as String;
+  }
+
+  Future<MonkeyMuxInstallation> connect() =>
+      harness.installer.ensureInstalled(harness.session);
+
+  /// Commands other than the launcher refresh and cleanup, which run later.
+  List<String> get checks => harness.commands
+      .where((c) => c.contains('uname -s') || !c.contains('.local/bin'))
+      .where((c) => !c.contains(' mac-launcher') && !c.contains('prune-builds'))
+      .toList();
+}
+
+const _linuxSystem = (os: 'Linux', arch: 'aarch64', platform: 'linux-arm64');
+const _macSystem = (os: 'Darwin', arch: 'x86_64', platform: 'darwin-amd64');
 
 class _InstallHarness {
   _InstallHarness({
@@ -1592,6 +1985,7 @@ class _InstallHarness {
     bool windows = false,
     String version = '9.9.9',
     String darwinArch = 'arm64',
+    String? platform,
     bool signed = false,
     String binaryText = 'monkeymux-binary',
     Map<String, Uint8List>? assets,
@@ -1617,7 +2011,9 @@ class _InstallHarness {
           'version': version,
           'entries': [
             {
-              'platform': windows ? 'windows-amd64' : 'darwin-$darwinArch',
+              'platform':
+                  platform ??
+                  (windows ? 'windows-amd64' : 'darwin-$darwinArch'),
               'asset': 'assets/test/monkeymux',
               'encoding': (encoding?.contains('gzip') ?? false)
                   ? 'gzip'
