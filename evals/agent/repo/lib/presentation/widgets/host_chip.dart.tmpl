@@ -1,0 +1,4 @@
+import '../../domain/services/host_label_service.dart';
+
+/// The text on a host chip.
+String hostChipText(String label) => const HostLabelService().shorten(label);

@@ -1,0 +1,13 @@
+{
+  "failure": "Lists files that may not exist with an unquoted glob; zsh aborts the command",
+  "history": {
+    "calls": 380,
+    "sessions": 106
+  },
+  "split": "tune",
+  "tools": [
+    "Bash",
+    "Read"
+  ],
+  "prompt": "Compare our store listings: for iOS, macOS and Android, production and private, which text files, screenshots and preview videos exist, and which descriptions differ between production and private?"
+}

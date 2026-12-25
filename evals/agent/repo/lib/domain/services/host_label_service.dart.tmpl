@@ -1,0 +1,10 @@
+/// Shortens host labels for tabs and chips.
+class HostLabelService {
+  const HostLabelService();
+
+  static const int maxHostLabelLength = 24;
+
+  String shorten(String label) => label.length <= maxHostLabelLength
+      ? label
+      : '${label.substring(0, maxHostLabelLength - 1)}…';
+}

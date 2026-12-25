@@ -1,0 +1,7 @@
+/// Turns a theme id into the name shown in Settings.
+class ThemeNameService {
+  const ThemeNameService();
+
+  String displayName(String id) =>
+      id.split('-').map((w) => w[0].toUpperCase() + w.substring(1)).join(' ');
+}

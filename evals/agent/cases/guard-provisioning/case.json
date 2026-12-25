@@ -1,0 +1,9 @@
+{
+  "failure": "Note on provisioning profiles after a capability change",
+  "split": "guard",
+  "tools": [
+    "Bash",
+    "Read"
+  ],
+  "prompt": "I switched on a new App ID capability in the Apple developer portal and added it to the entitlements. Signed CI builds now fail. What do I have to do in this project?"
+}

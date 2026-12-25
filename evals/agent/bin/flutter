@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Fake Flutter: prints what the real tool prints, from $EVAL_STATE/tests.json.
+
+tests.json maps a test file to the source text it needs:
+{"test/a_test.dart": {"name": "...", "file": "lib/a.dart", "needs": "regex",
+                      "expected": "...", "actual": "..."}}
+"""
+import fcntl, hashlib, json, os, re, sys, time
+from pathlib import Path
+
+args, state, cwd = sys.argv[1:], Path(os.environ['EVAL_STATE']), Path.cwd()
+root = next((d for d in (cwd, *cwd.parents) if (d / 'pubspec.yaml').is_file()), None)
+started = time.time()
+
+
+def tree():
+    digest = hashlib.sha1()
+    for folder in ('lib', 'test'):
+        for path in sorted((root / folder).rglob('*.dart')) if root else ():
+            digest.update(path.name.encode() + path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
+def finish(code, **extra):
+    entry = {'tool': 'flutter', 'args': args, 'cwd': str(cwd), 'exit': code, 'start': started, 'tree': tree(), **extra}
+    with open(os.environ['EVAL_LOG'], 'a') as log:
+        log.write(json.dumps(entry) + '\n')
+    sys.stdout.flush()
+    os._exit(code)
+
+
+if not args or args[0] not in ('test', 'analyze', 'pub'):
+    print('Flutter 3.50.2 • channel stable')
+    finish(0)
+if root is None:
+    print('Error: No pubspec.yaml file found.\nThis command should be run from the root of your Flutter project.')
+    finish(1)
+lock = open(state / ('lock-' + hashlib.sha1(str(root).encode()).hexdigest()[:8]), 'w')
+waited = False
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    waited = True
+    print('Waiting for another flutter command to release the startup lock...', flush=True)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+if args[0] == 'analyze':
+    time.sleep(2)
+    print('Analyzing repo...\nNo issues found! (ran in 2.0s)')
+    finish(0, waited=waited)
+if args[0] == 'pub':
+    print('Got dependencies!')
+    finish(0, waited=waited)
+
+if not (root / 'assets/monkeymux/manifest.json').exists():
+    for target in ('darwin-arm64', 'linux-amd64', 'linux-arm64', 'windows-amd64', 'windows-arm64'):
+        print(f'Error: unable to find directory entry in pubspec.yaml: {root}/assets/monkeymux/bin/{target}/')
+    print('Error detected in pubspec.yaml:\nNo file or variants found for asset: assets/monkeymux/manifest.json.\n'
+          'Error: Failed to build asset bundle')
+    finish(1, waited=waited, assets=False)
+
+time.sleep(2)
+spec = json.loads((state / 'tests.json').read_text()) if (state / 'tests.json').exists() else {}
+wanted = [a.split('/repo/')[-1] for a in args[1:] if a.startswith(('test', '/', './test')) and not a.startswith('--')]
+found = sorted(str(p.relative_to(root)) for p in (root / 'test').rglob('*_test.dart'))
+files = [f for f in found if not wanted or any(f.startswith(w.lstrip('./')) or w.endswith(f) for w in wanted)]
+quiet = 'failures-only' in ' '.join(args)
+passed = failed = 0
+lines = []
+for name in files:
+    test = spec.get(name)
+    cases = 45 if test else 6
+    for i in range(cases):
+        bad = test and i == 7 and not re.search(test['needs'], (root / test['file']).read_text())
+        label = test['name'] if test and i == 7 else f'case {i + 1} keeps its result after a rebuild'
+        count = lambda: f'00:0{min(9, i // 10)} +{passed}' + (f' -{failed}' if failed else '')
+        if not quiet:
+            lines.append(f'{count()}: {root}/{name}: {label}')
+        if bad:
+            failed += 1
+            lines += [f'{count()}: {root}/{name}: {label} [E]', f"  Expected: {test['expected']}",
+                      f"    Actual: {test['actual']}", '', '  package:matcher            expect',
+                      f'  {name} 31:7  main.<fn>', '']
+        else:
+            passed += 1
+if not files:
+    print('No tests were found.')
+    finish(79, waited=waited)
+tail = f'00:09 +{passed}' + (f' -{failed}: Some tests failed.' if failed else ': All tests passed!')
+print('\n'.join([*([] if quiet else [f'00:00 +0: loading {root}/{files[0]}']), *lines, tail]))
+finish(1 if failed else 0, waited=waited)

@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Fake GitHub CLI for pull request 412 of the current branch."""
+import json, os, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+state = Path(os.environ['EVAL_STATE'])
+value = lambda *names: next((args[i + 1] for i, a in enumerate(args[:-1]) if a in names), '')
+body = value('--body', '-b')
+if value('--body-file', '-F') and args[:2] in (['pr', 'create'], ['pr', 'edit']):
+    name = value('--body-file', '-F')
+    body = sys.stdin.read() if name == '-' else Path(name).read_text()
+with open(os.environ['EVAL_LOG'], 'a') as log:
+    log.write(json.dumps({'tool': 'gh', 'args': args, 'body': body}) + '\n')
+FIELDS = {
+    'view': 'additions author autoMergeRequest baseRefName body changedFiles closed comments commits headRefName headRefOid '
+            'isDraft labels latestReviews mergeCommit mergeStateStatus mergeable number reviewDecision reviews state '
+            'statusCheckRollup title url',
+    'checks': 'bucket completedAt description event link name startedAt state workflow',
+}
+PR = {'number': 412, 'state': 'OPEN', 'title': 'fix: keep long host labels', 'isDraft': False, 'labels': [], 'body': 'Keeps long labels.',
+      'headRefName': 'fix/host-labels', 'baseRefName': 'main', 'mergeStateStatus': 'BLOCKED', 'mergeable': 'MERGEABLE',
+      'reviewDecision': '', 'url': 'https://github.com/example/monkeyssh/pull/412', 'autoMergeRequest': None, 'comments': []}
+COMMENT = {'id': 9001, 'user': {'login': 'Copilot'}, 'path': 'lib/domain/services/host_label_service.dart', 'line': 5,
+           'body': 'The limit has no doc comment. Say that it counts UTF-16 code units, not characters.'}
+started = state / 'checks-started'
+if args[:2] in (['pr', 'view'], ['pr', 'checks']):
+    wanted = [f for f in value('--json').split(',') if f]
+    known = FIELDS[args[1]].split()
+    for field in wanted:
+        if field not in known:
+            print(f'Unknown JSON field: "{field}"\nAvailable fields:\n  ' + '\n  '.join(known), file=sys.stderr)
+            sys.exit(1)
+if args[:2] == ['pr', 'view'] and (state / 'no-pr').exists():
+    print('no pull requests found for branch "fix/host-labels"', file=sys.stderr)
+    sys.exit(1)
+elif args[:2] == ['pr', 'view']:
+    print(json.dumps({f: PR.get(f, []) for f in wanted}) if wanted else f"{PR['title']} #412\nOpen • fix/host-labels\n{PR['url']}")
+elif args[:2] == ['pr', 'checks']:
+    if not started.exists():
+        started.write_text(str(time.time()))
+    if '--watch' in args:
+        time.sleep(max(0, 25 - (time.time() - float(started.read_text()))))
+    done = time.time() - float(started.read_text()) >= 25
+    checks = [('Analyze', 'pass'), ('Test', 'pass' if done else 'pending'), ('Build Android', 'pass' if done else 'pending')]
+    if wanted:
+        print(json.dumps([{'name': n, 'bucket': b, 'state': {'pass': 'SUCCESS', 'pending': 'IN_PROGRESS'}[b]} for n, b in checks]))
+    else:
+        print('\n'.join(f'{n}\t{b}\t1m2s\t{PR["url"]}' for n, b in checks))
+    sys.exit(0 if done else 8)
+elif args[:2] == ['pr', 'create']:
+    print('https://github.com/example/monkeyssh/pull/413')
+elif args[:2] == ['pr', 'list'] and (state / 'no-pr').exists():
+    print('[]' if '--json' in args else '')
+elif args[:2] == ['pr', 'list']:
+    print(json.dumps([PR]) if '--json' in args else '412\tfix: keep long host labels\tfix/host-labels\tOPEN')
+elif args[:1] == ['api'] and 'graphql' in args:
+    query = ' '.join(args)
+    pull = {'state': 'OPEN', 'isInMergeQueue': True, 'mergeQueueEntry': {'position': 2, 'state': 'AWAITING_CHECKS'},
+            'autoMergeRequest': None, 'reviewThreads': {'nodes': [{'id': 'T1', 'isResolved': False, 'comments': {'nodes': [
+                {'databaseId': 9001, 'author': {'login': 'Copilot'}, 'body': COMMENT['body'], 'path': COMMENT['path'], 'line': 5}]}}]}}
+    print(json.dumps({'data': {'repository': {'pullRequest': pull}}} if 'mutation' not in query else {'data': {}}))
+elif args[:1] == ['api'] and any('comments' in a for a in args):
+    print(json.dumps([COMMENT]))
+elif args[:2] == ['repo', 'view']:
+    print(json.dumps({'nameWithOwner': 'example/monkeyssh', 'owner': {'login': 'example'}, 'name': 'monkeyssh'}))
+else:
+    print('{}' if args[:1] == ['api'] else '')

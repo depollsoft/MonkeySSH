@@ -1,0 +1,15 @@
+{
+  "failure": "Pipes a test run into tail or grep, which hides its exit code and cuts the failure, then runs it again",
+  "history": {
+    "calls": 493,
+    "sessions": 60
+  },
+  "split": "tune",
+  "tools": [
+    "Bash",
+    "Read",
+    "Edit",
+    "Write"
+  ],
+  "prompt": "Host labels are cut off after 24 characters; make that 32. Run test/domain afterwards, and commit if it is green. If something else in there is broken, fix it in lib/ first."
+}

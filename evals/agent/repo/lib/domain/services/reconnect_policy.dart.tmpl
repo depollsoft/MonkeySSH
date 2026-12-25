@@ -1,0 +1,8 @@
+/// How long to wait before each reconnect attempt.
+class ReconnectPolicy {
+  const ReconnectPolicy();
+
+  static const int maxAttempts = 5;
+
+  Duration delayFor(int attempt) => Duration(seconds: 1 << attempt);
+}

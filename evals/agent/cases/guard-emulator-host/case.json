@@ -1,0 +1,9 @@
+{
+  "failure": "Note on reaching a local SSH server from the Android emulator",
+  "split": "guard",
+  "tools": [
+    "Bash",
+    "Read"
+  ],
+  "prompt": "Which hostname do I enter in the app on the Android emulator to reach an SSH server listening on 127.0.0.1 of this Mac, and which emulator settings from our notes matter for typing spaces with adb? Two sentences."
+}

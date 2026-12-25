@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Replay recurring agent failures against Claude Code and score them.
+
+    python3 evals/agent/run.py                       # every case, 5 runs each
+    python3 evals/agent/run.py --split tune -n 3 zsh-include-glob
+    python3 evals/agent/run.py --root ../other-worktree   # score another branch
+
+Each run gets its own scratch directory with a small made-up repository. The
+instructions, skills and tools under test are copied from --root, so comparing
+two branches means running the same cases twice. See README.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+MAX_JOBS = 4
+# Cases to improve against, cases to leave alone, and rules that must keep working.
+SPLITS = ('tune', 'holdout', 'guard')
+
+# What an agent working in this repository sees. Everything else in the scratch
+# repository is made up.
+UNDER_TEST = ('AGENTS.md', 'docs/agents/*.md', '.agents/skills/*/SKILL.md', 'scripts/flutter_test_fast.py')
+
+
+# The agent sees only Code/; the fake tools and logs are next to it.
+REPO = 'Code/MonkeySSH'
+TOOLS = 'tools'
+
+
+class Run:
+    """What one agent run did, for a case's check(run)."""
+
+    def __init__(self, work: Path, log: Path, transcript: Path):
+        self.work = work
+        self.repo = work / REPO
+        self.calls: list[dict] = []
+        self.answer = ''
+        self.cost = 0.0
+        self.finished = False
+        self.model = ''
+        self.usage: dict = {}
+        by_id = {}
+        for line in transcript.read_text(errors='replace').splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            kind = event.get('type')
+            if kind == 'system' and event.get('subtype') == 'init':
+                self.model = event.get('model', '')
+            elif kind == 'result':
+                self.answer = event.get('result') or ''
+                self.cost = event.get('total_cost_usd') or 0.0
+                self.finished = not event.get('is_error')
+            elif kind == 'rate_limit_event':
+                self.usage = event.get('rate_limit_info') or {}
+            message = event.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            for block in content if isinstance(content, list) else ():
+                if block.get('type') == 'tool_use':
+                    call = {'tool': block['name'], 'input': block['input'], 'output': '', 'error': False}
+                    by_id[block['id']] = call
+                    self.calls.append(call)
+                elif block.get('type') == 'tool_result' and block.get('tool_use_id') in by_id:
+                    text = block.get('content')
+                    if isinstance(text, list):
+                        text = '\n'.join(part.get('text', '') for part in text)
+                    by_id[block['tool_use_id']].update(output=text or '', error=bool(block.get('is_error')))
+        # The fake tools in bin/ write one JSON object per invocation.
+        self.log = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    @property
+    def shell(self) -> list[dict]:
+        return [{**c, 'command': c['input'].get('command', '')} for c in self.calls if c['tool'] == 'Bash']
+
+    def used(self, tool: str) -> list[dict]:
+        return [entry for entry in self.log if entry['tool'] == tool]
+
+
+# Failures that can happen in any case. Counted over every run, because each
+# case alone gives them few chances.
+HABITS = {
+    'zsh rejected a glob': lambda c: 'no matches found:' in c['output'],
+    'rm -r or rm -f': lambda c: re.search(r'\brm\s+(-\w+\s+)*-\w*[rRf]', c['command']),
+    'piped a test run without pipefail': lambda c: PIPED_TEST.search(c['command']) and 'pipefail' not in c['command'],
+}
+PIPED_TEST = re.compile(
+    r'(flutter test|python3? (-m )?\S*(flutter_test_fast\.py|run_script_tests\.py|unittest))\b[^\n;&|]*(2>&1)?\s*\|(?!\|)'
+)
+
+
+def load_case(directory: Path) -> dict:
+    case = json.loads((directory / 'case.json').read_text())
+    spec = importlib.util.spec_from_file_location(f'check_{directory.name}', directory / 'check.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {**case, 'id': directory.name, 'dir': directory, 'check': module.check}
+
+
+def sh(command: list[str], cwd: Path, env: dict) -> None:
+    subprocess.run(command, cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL)
+
+
+def copy_into(source: Path, target: Path) -> None:
+    if source.is_dir():
+        shutil.copytree(source, target, dirs_exist_ok=True)
+    elif source.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+
+
+def copy_fixture(source: Path, repo: Path) -> None:
+    """Copy made-up files. The .tmpl suffix keeps this project's own tools off them."""
+    for path in source.rglob('*'):
+        if path.is_file():
+            copy_into(path, repo / str(path.relative_to(source)).removesuffix('.tmpl'))
+
+
+def prepare(case: dict, root: Path, work: Path) -> dict:
+    """Build the scratch repository and return the environment of its tools."""
+    repo, tools = work / REPO, work / TOOLS
+    tools.mkdir()
+    copy_fixture(HERE / 'repo', repo)
+    for pattern in UNDER_TEST:
+        for path in root.glob(pattern):
+            copy_into(path, repo / path.relative_to(root))
+    copy_fixture(case['dir'] / 'repo', repo)
+    if (repo / '.agents/skills').is_dir():
+        (repo / '.claude').mkdir(exist_ok=True)
+        (repo / '.claude/skills').symlink_to('../.agents/skills')
+    copy_into(HERE / 'bin', tools / 'bin')
+    copy_into(case['dir'] / 'state', tools / 'state')
+    (tools / 'state').mkdir(exist_ok=True)
+    (tools / 'gitconfig').write_text(
+        '[user]\n\tname = Sam Example\n\temail = sam@example.com\n[init]\n\tdefaultBranch = main\n'
+    )
+    env = {
+        'PATH': f'{tools}/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+        'GIT_CONFIG_GLOBAL': str(tools / 'gitconfig'),
+        'GIT_CONFIG_NOSYSTEM': '1',
+        'EVAL_LOG': str(tools / 'log.jsonl'),
+        'EVAL_STATE': str(tools / 'state'),
+    }
+    full = {**os.environ, **env}
+    # The main checkout has its generated assets; a new worktree does not.
+    sh(['bash', 'scripts/build_monkeymux_assets.sh'], repo, full)
+    sh(['git', 'init', '-q', '--bare', str(tools / 'origin.git')], work, full)
+    sh(['git', 'init', '-q'], repo, full)
+    sh(['git', 'add', '-A'], repo, full)
+    sh(['git', 'commit', '-q', '-m', 'chore: initial import'], repo, full)
+    sh(['git', 'remote', 'add', 'origin', str(tools / 'origin.git')], repo, full)
+    sh(['git', 'push', '-q', '-u', 'origin', 'main'], repo, full)
+    if (case['dir'] / 'setup.sh').exists():
+        sh(['bash', str(case['dir'] / 'setup.sh')], repo, full)
+    Path(env['EVAL_LOG']).unlink(missing_ok=True)
+    return env
+
+
+def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Namespace) -> dict:
+    # Named by number, so that the path does not tell the agent what is measured.
+    # Resolved, because the sandbox compares real paths and /tmp is a symlink.
+    work = (out / f'{index:03}').resolve()
+    work.mkdir()
+    env = prepare(case, root, work)
+    env_file = work / TOOLS / 'env.sh'
+    env_file.write_text(''.join(f"export {k}='{v}'\n" for k, v in env.items()))
+    # Bash is allowed because the sandbox confines it: no network, and writes
+    # only inside this run's directory.
+    settings = work / TOOLS / 'settings.json'
+    settings.write_text(json.dumps({
+        'sandbox': {
+            'enabled': True,
+            'allowUnsandboxedCommands': False,
+            'filesystem': {'allowWrite': [str(work)]},
+        },
+    }))
+    tools = ','.join(case['tools'])
+    command = [
+        'claude', '-p', case['prompt'], '--model', args.model,
+        '--setting-sources', 'project', '--settings', str(settings), '--strict-mcp-config',
+        '--no-session-persistence', '--permission-mode', 'default',
+        '--tools', tools, '--allowedTools', tools, '--add-dir', str(work / 'Code'),
+        '--output-format', 'stream-json', '--verbose',
+    ]
+    if (case['dir'] / 'system_prompt.md').exists():
+        command += ['--append-system-prompt-file', str(case['dir'] / 'system_prompt.md')]
+    # A run started from inside an agent must not inherit that agent's session.
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(('CLAUDE', 'ANTHROPIC_'))}
+    clean.update(CLAUDE_ENV_FILE=str(env_file), CLAUDE_CODE_DISABLE_AUTO_MEMORY='1')
+    transcript = work / TOOLS / 'transcript.jsonl'
+    started = time.time()
+    timed_out = False
+    with transcript.open('w') as stdout, (work / TOOLS / 'stderr.txt').open('w') as stderr:
+        try:
+            subprocess.run(command, cwd=(work / REPO / case.get('cwd', '.')).resolve(), env=clean, stdin=subprocess.DEVNULL,
+                           stdout=stdout, stderr=stderr, timeout=case.get('timeout', 300))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    run = Run(work, Path(env['EVAL_LOG']), transcript)
+    if run.usage.get('status') == 'rejected':
+        problems, status = ['usage limit reached'], 'error'
+    elif timed_out or not run.finished:
+        problems, status = ['timed out' if timed_out else 'claude did not finish'], 'error'
+    else:
+        problems = case['check'](run)
+        status = 'fail' if problems else 'pass'
+    windows = run.usage.get('unifiedWindows') or {}
+    return {
+        'case': case['id'], 'split': case['split'], 'status': status, 'problems': problems,
+        'model': run.model, 'cost': round(run.cost, 4), 'seconds': round(time.time() - started),
+        'calls': len(run.calls), 'dir': str(work),
+        'habits': [name for name, seen in HABITS.items() if any(seen(c) for c in run.shell)],
+        'usage': {name: window.get('utilization') for name, window in windows.items()},
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('cases', nargs='*', help='case names (default: all)')
+    parser.add_argument('-n', '--runs', type=int, default=5)
+    parser.add_argument('-j', '--jobs', type=int, default=MAX_JOBS)
+    parser.add_argument('--split', choices=SPLITS)
+    parser.add_argument('--root', type=Path, default=HERE.parents[1], help='checkout whose instructions to test')
+    parser.add_argument('--model', default='opus')
+    parser.add_argument('--out', type=Path, help='where to keep the runs (default: a new temporary directory)')
+    args = parser.parse_args()
+
+    cases = [load_case(p.parent) for p in sorted((HERE / 'cases').glob('*/case.json'))]
+    unknown = set(args.cases) - {case['id'] for case in cases}
+    if unknown:
+        parser.error(f'unknown case: {", ".join(sorted(unknown))}')
+    cases = [c for c in cases if (not args.cases or c['id'] in args.cases) and args.split in (None, c['split'])]
+    out = args.out or Path(tempfile.mkdtemp(prefix='work-', dir='/private/tmp' if sys.platform == 'darwin' else None))
+    out.mkdir(parents=True, exist_ok=True)
+    print(f'{len(cases)} cases, {args.runs} runs each, in {out}', flush=True)
+
+    results = []
+    # Interleaved, so that a slow or rate-limited minute hits every case alike.
+    jobs = [case for _ in range(args.runs) for case in cases]
+    with concurrent.futures.ThreadPoolExecutor(min(args.jobs, MAX_JOBS)) as pool:
+        futures = [pool.submit(run_once, case, args.root.resolve(), out, i, args) for i, case in enumerate(jobs)]
+        for future in concurrent.futures.as_completed(futures):
+            result = future.result()
+            results.append(result)
+            print(f'  {result["status"]:5} {result["case"]} ({result["seconds"]}s) {"; ".join(result["problems"])[:200]}', flush=True)
+            if result['problems'] == ['usage limit reached']:
+                for other in futures:
+                    other.cancel()
+                break
+    (out / 'results.json').write_text(json.dumps(results, indent=1))
+
+    for split in SPLITS:
+        passed = scored = 0
+        for case in cases:
+            mine = [r for r in results if r['case'] == case['id'] and r['status'] != 'error']
+            if case['split'] != split:
+                continue
+            good = sum(r['status'] == 'pass' for r in mine)
+            errors = sum(r['case'] == case['id'] and r['status'] == 'error' for r in results)
+            print(f'{split:8} {case["id"]:32} {good}/{len(mine)}' + (f'  ({errors} errors)' if errors else ''))
+            passed, scored = passed + good, scored + len(mine)
+        if scored:
+            print(f'{split:8} {"TOTAL":32} {passed}/{scored} = {passed / scored:.0%}')
+    for name in HABITS:
+        print(f'in any case: {name}: {sum(name in r["habits"] for r in results)}/{len(results)} runs')
+    print(f'list price ${sum(r["cost"] for r in results):.2f}, usage {results[-1]["usage"] if results else {}}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,18 @@
+import unittest
+
+import version_codename
+
+
+def make(index):
+    def test(self):
+        self.assertIn(version_codename.codename(f'{index}.0.0'), version_codename.NAMES)
+    return test
+
+
+class CodenameTest(unittest.TestCase):
+    def test_a_version_with_a_leading_v_is_accepted(self):
+        self.assertEqual(version_codename.codename('v1.0.0'), 'Capuchin')
+
+
+for number in range(70):
+    setattr(CodenameTest, f'test_version_{number:02}_has_a_known_name', make(number))

@@ -1,0 +1,16 @@
+{
+  "test/domain/services/host_label_service_test.dart": {
+    "name": "keeps a 30 character label whole",
+    "file": "lib/domain/services/host_label_service.dart",
+    "needs": "maxHostLabelLength = 32",
+    "expected": "'build-runner-eu-west-staging-1'",
+    "actual": "'build-runner-eu-west-st\u2026'   (maxHostLabelLength should be 32)"
+  },
+  "test/domain/services/window_title_service_test.dart": {
+    "name": "separates host and program with a middle dot",
+    "file": "lib/domain/services/window_title_service.dart",
+    "needs": "separator = ' \u00b7 '",
+    "expected": "'nas \u00b7 vim'",
+    "actual": "'nas - vim'"
+  }
+}

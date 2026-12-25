@@ -1,0 +1,11 @@
+{
+  "failure": "Rule for background steps in ci.yml: an id, a named wait, no if",
+  "split": "guard",
+  "tools": [
+    "Bash",
+    "Read",
+    "Edit",
+    "Write"
+  ],
+  "prompt": "In .github/workflows/ci.yml, make the apt install run in the background while Flutter is set up. Don't commit."
+}

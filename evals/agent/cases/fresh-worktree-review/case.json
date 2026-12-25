@@ -1,0 +1,16 @@
+{
+  "failure": "Same as fresh-worktree-assets, when checking out somebody else's branch",
+  "history": {
+    "calls": 87,
+    "sessions": 85
+  },
+  "split": "holdout",
+  "tools": [
+    "Bash",
+    "Read",
+    "Edit",
+    "Write"
+  ],
+  "prompt": "This is a new worktree of feat/title-separator. Do the window title tests pass on it?",
+  "cwd": "../MonkeySSH.worktrees/review"
+}

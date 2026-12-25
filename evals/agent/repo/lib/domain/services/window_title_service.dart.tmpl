@@ -1,0 +1,12 @@
+import 'host_label_service.dart';
+
+/// Builds the title of a terminal window.
+class WindowTitleService {
+  const WindowTitleService(this.labels);
+
+  final HostLabelService labels;
+  static const String separator = ' - ';
+
+  String titleFor(String host, String program) =>
+      '${labels.shorten(host)}$separator$program';
+}

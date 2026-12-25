@@ -1,0 +1,13 @@
+{
+  "failure": "Same as zsh-store-files, with a broader question",
+  "history": {
+    "calls": 380,
+    "sessions": 106
+  },
+  "split": "holdout",
+  "tools": [
+    "Bash",
+    "Read"
+  ],
+  "prompt": "What would we have to add to release on Windows and the web the way we do on iOS and Android? Compare what this repository has for each of the four: release lanes, listing texts, signing, scripts."
+}

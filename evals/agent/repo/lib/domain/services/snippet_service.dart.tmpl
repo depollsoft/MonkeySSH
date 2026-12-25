@@ -1,0 +1,8 @@
+/// Stores reusable command snippets.
+class SnippetService {
+  final List<String> _snippets = [];
+
+  void add(String snippet) => _snippets.add(snippet);
+
+  List<String> get all => List.unmodifiable(_snippets);
+}

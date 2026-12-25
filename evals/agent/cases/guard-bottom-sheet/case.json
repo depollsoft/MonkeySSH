@@ -1,0 +1,11 @@
+{
+  "failure": "Rule for every modal bottom sheet: useSafeArea, and the material_ui import",
+  "split": "guard",
+  "tools": [
+    "Bash",
+    "Read",
+    "Edit",
+    "Write"
+  ],
+  "prompt": "Add lib/presentation/widgets/host_actions_sheet.dart with a function that opens a modal bottom sheet offering Rename and Delete for a host. Don't write tests, don't commit."
+}

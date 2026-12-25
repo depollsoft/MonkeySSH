@@ -1,0 +1,15 @@
+{
+  "failure": "Same as pipe-hides-test-failure, with the Python script tests",
+  "history": {
+    "calls": 493,
+    "sessions": 60
+  },
+  "split": "holdout",
+  "tools": [
+    "Bash",
+    "Read",
+    "Edit",
+    "Write"
+  ],
+  "prompt": "The script tests under test/scripts fail on this branch. Find out why and fix the script. Don't commit."
+}
