@@ -46,7 +46,7 @@ import '%(scenes)s';
 
 void main() => takeWidgetShots(
   scenes,
-  prefix: r'%(prefix)s',
+  prefix: r"""%(prefix)s""",
   size: const Size(%(width)s, %(height)s),
   fillScreen: %(screen)s,
 );

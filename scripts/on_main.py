@@ -7,7 +7,9 @@
 It answers "does this fail on main too?" and "how was it before my change?"
 without touching your edits, this worktree's index or the stash list, which all
 worktrees of a clone share. The copy is a temporary worktree of the commit this
-branch started from (`--ref` picks another) and is removed afterwards.
+branch started from (`--ref` picks another) and is removed afterwards. Give
+paths relative to the repository: an absolute one would lead back to this
+checkout, so it is refused.
 
 With pyenv on Windows, `python3` is a batch file that drops every `^` from its
 arguments. Write `-run NONE` for no tests, not `-run '^$'`, which would arrive
@@ -21,6 +23,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -55,6 +58,12 @@ def clean_copy(ref: str | None = None) -> Iterator[Path]:
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def names_checkout(word: str, root: Path) -> bool:
+    """Whether an argument holds an absolute path into this checkout."""
+    path, text = (str(value).replace('\\', '/').casefold() for value in (root, word))
+    return re.search(re.escape(path) + r'(?![^/\s"\';:,])', text) is not None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--ref', help='commit to use instead of the one this branch started from')
@@ -65,6 +74,12 @@ def main() -> int:
         parser.error('name the command to run')
     if os.name == 'nt' and '$' in args.command:
         parser.error("an argument arrived as `$`. The python3 of pyenv drops `^`, so write `-run NONE` instead of `-run '^$'`")
+    root = Path(git('rev-parse', '--show-toplevel'))
+    for word in (args.dir, *args.command):
+        if names_checkout(word, root):
+            parser.error(f'{word} is in this checkout, not in the copy of main. Give the path relative to the repository')
+    if not (root / args.dir).resolve().is_relative_to(root.resolve()):
+        parser.error(f'--dir {args.dir} is outside the repository')
     with clean_copy(args.ref) as tree:
         if any('flutter' in word for word in args.command):
             prepare_checkout(tree)

@@ -15,7 +15,7 @@ class OnMainTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.repo = Path(folder.name) / 'repo'
+        self.repo = Path(folder.name).resolve() / 'repo'
         (self.repo / 'scripts').mkdir(parents=True)
         for name in ('on_main.py', 'flutter_test_fast.py'):
             shutil.copy(ROOT / 'scripts' / name, self.repo / 'scripts' / name)
@@ -55,6 +55,21 @@ class OnMainTest(unittest.TestCase):
         self.assertEqual(done.returncode, 4)
         self.assertIn('on_main.py', done.stdout)
         self.assertIn('Running ', done.stderr)
+
+    def test_refuses_paths_that_lead_out_of_the_copy(self):
+        file = self.repo / 'file.txt'
+        for args in (
+            ['--dir', str(self.repo / 'scripts'), 'git', 'status'],
+            ['--dir', '..', 'git', 'status'],
+            ['git', 'log', str(file)],
+            ['git', 'log', file.as_posix()],
+            ['git', '-C', str(self.repo), 'status'],
+        ):
+            done = self.on_main(*args)
+            self.assertEqual(done.returncode, 2, args)
+            self.assertNotIn('Checking out', done.stderr)
+        beside = f'{self.repo}.worktrees/other'
+        self.assertEqual(self.on_main(sys.executable, '-c', 'import sys; print(sys.argv[1])', beside).stdout.strip(), beside)
 
     @unittest.skipUnless(os.name == 'nt', 'only a batch file drops characters')
     def test_refuses_a_pattern_that_lost_its_caret(self):
