@@ -59,9 +59,9 @@ START_WAIT = 90.0
 COMPILE_WAIT = 120.0
 # Annotations for a whole file are read by the `test` package's own loader.
 FILE_ANNOTATION = re.compile(
-    r'^\s*@\s*(?:\w+\s*\.\s*)?(TestOn|Timeout|Skip|Tags|Retry|OnPlatform)\b', re.MULTILINE)
+    r'@\s*(?:\w+\s*\.\s*)?(TestOn|Timeout|Skip|Tags|Retry|OnPlatform)\b')
 # The only thing in dart_test.yaml that changes nothing: names of tags.
-HARMLESS_CONFIG = re.compile(r'(\s*(#.*)?\n|tags:\s*\n|  [\w-]+:\s*(\{\})?\s*\n)*')
+HARMLESS_CONFIG = re.compile(r'\s*(#.*)?|tags:\s*|  [\w-]+:\s*(\{\})?\s*')
 
 # Matches no file, not even a missing one, so the file counts as changed.
 UNKNOWN = ()
@@ -293,8 +293,8 @@ def fingerprint(root: Path, flutter_root: Path) -> str:
     digest = hashlib.sha256()
     for path in files:
         # By content: every `flutter` command, in any worktree, writes engine.stamp again.
-        content = path.read_bytes() if path.is_file() else b'missing'
-        digest.update(f'{path}={hashlib.sha256(content).hexdigest()}\n'.encode())
+        content = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        digest.update(f'{path}={content}\n'.encode())
     for path in asset_files(root):
         digest.update(f'{path}={signature(path)}\n'.encode())
     return digest.hexdigest()
@@ -467,7 +467,10 @@ def prepare(root: Path) -> tuple[list[str], list[str], dict[str, str]]:
     work.mkdir(parents=True, exist_ok=True)
     for pattern in ('compiler-*.dill*', 'run-*.dill', 'run-*.json'):
         for leftover in work.glob(pattern):  # From a process that was killed.
-            if not running(int(re.split(r'[-.]', leftover.name)[1])):
+            # After a day the process with that ID is a different one.
+            seen = signature(leftover)
+            if seen and (not running(int(re.split(r'[-.]', leftover.name)[1]))
+                         or time.time_ns() - seen[0] > 86400 * 10 ** 9):
                 leftover.unlink(missing_ok=True)
     recorded, test = work / 'environment.json', work / 'prepare_test.dart'
     recorded.unlink(missing_ok=True)
@@ -544,7 +547,7 @@ class Server:
             except Exception as error:  # The client falls back when it gets no answer.
                 print(f'request failed: {error!r}', file=sys.stderr, flush=True)
 
-    def serve(self) -> None:
+    def serve(self, file_lock) -> None:
         flutter_root = find_flutter_root()
         for _ in range(3):
             self.fingerprint = fingerprint(self.root, flutter_root)
@@ -576,6 +579,8 @@ class Server:
             finally:
                 if (signature(self.path) or (0, 0, 0, 0))[3] == identity:
                     self.path.unlink(missing_ok=True)
+                # From here on another process may start.
+                file_lock.close()
                 # Let a compile that somebody waits for finish.
                 self.lock.acquire(timeout=COMPILE_WAIT)
                 if self.compiler is not None:
@@ -612,7 +617,7 @@ def serve(root: Path) -> int:
     except OSError:
         return 0  # Another one is starting or running.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    Server(root).serve()
+    Server(root).serve(lock)
     return 0
 
 
@@ -636,7 +641,8 @@ def parse_arguments(argv: list[str], root: Path) -> argparse.Namespace:
     if not 0 < len(args.files) <= MAX_FILES:
         raise Unsupported('not a run of a few test files')
     config = root / 'dart_test.yaml'
-    if config.is_file() and not HARMLESS_CONFIG.fullmatch(config.read_text(encoding='utf-8') + '\n'):
+    if config.is_file() and not all(map(
+            HARMLESS_CONFIG.fullmatch, config.read_text(encoding='utf-8').splitlines())):
         raise Unsupported('dart_test.yaml changes how tests run')
     if 'DART_TEST_CONFIG' in os.environ or (Path.home() / '.dart_test.yaml').exists():
         raise Unsupported('there is a test configuration for all packages')
@@ -727,8 +733,8 @@ def run_warm(root: Path, args: argparse.Namespace) -> int | None:
     if several:
         print(f"{totals['passed']} passed, {totals['skipped']} skipped, {totals['failed']} failed")
     if left:
-        options = [f'{flag}={value}' for flag, values in (
-            ('--name', args.name), ('--plain-name', args.plain_name)) for value in values]
+        options = [part for flag, values in (('--name', args.name), ('--plain-name', args.plain_name))
+                   for value in values for part in (flag, value)]
         code = run_normally([*options, *(['--no-pub'] if args.no_pub else []),
                              f'--concurrency={args.concurrency}', *left])
         if code not in (0, 79):

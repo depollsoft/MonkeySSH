@@ -191,17 +191,17 @@ class ArgumentsTest(unittest.TestCase):
                 self.parse(*argv)
 
     def test_annotations_for_the_whole_file_go_to_flutter(self):
-        for text in ("@t.Timeout(Duration(seconds: 1))", "  @Skip('x')", "@ t . Retry(2)"):
+        for text in ("@t.Timeout(Duration(seconds: 1))", "  @Skip('x')", "@deprecated @Skip('x')", '/* a */ @Skip()', "@ t . Retry(2)"):
             (self.root / 'test' / 'a_test.dart').write_text(f'{text}\nlibrary;\n')
             with self.subTest(text), self.assertRaises(warm.Unsupported):
                 self.parse('test/a_test.dart')
 
     def test_only_accepts_a_configuration_that_names_tags(self):
         config = self.root / 'dart_test.yaml'
-        for text in ('', '# note\ntags:\n  windows-ci: {}\n', 'tags:\n  slow:'):
+        for text in ('', '# note\ntags:\n  windows-ci: {}\n', 'tags:\n  slow:', 'tags:\n' + '  a:\n\n' * 60):
             config.write_text(text)
             self.parse('test/a_test.dart')
-        for text in ('run_skipped: true\n', 'tags:\n  slow:\n    skip: true\n', 'tags:\n  slow: {skip: true}\n'):
+        for text in ('run_skipped: true\n', 'tags:\n' + '  a:\n\n' * 60 + 'run_skipped: true\n', 'tags:\n  slow:\n    skip: true\n', 'tags:\n  slow: {skip: true}\n'):
             config.write_text(text)
             with self.subTest(text), self.assertRaises(warm.Unsupported):
                 self.parse('test/a_test.dart')
@@ -218,7 +218,7 @@ class ArgumentsTest(unittest.TestCase):
                     mock.patch.object(warm, 'run_normally', return_value=code) as normal, \
                     mock.patch('builtins.print'):
                 self.assertEqual(warm.run_warm(self.root, args), want)
-            normal.assert_called_once_with(['--name=^a b', '--no-pub', '--concurrency=2', 'test/b_test.dart'])
+            normal.assert_called_once_with(['--name', '^a b', '--no-pub', '--concurrency=2', 'test/b_test.dart'])
 
     def test_fingerprint_follows_packages_and_assets(self):
         (self.root / 'art').mkdir()
