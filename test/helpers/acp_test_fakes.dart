@@ -249,6 +249,22 @@ class FakeAcpTransport implements AcpTransport {
     },
   );
 
+  /// Asks to edit [path] in session `s1`, with only "allow once" on offer.
+  void requestEdit(String id, String path) =>
+      request(id, 'session/request_permission', <String, Object?>{
+        'sessionId': 's1',
+        'toolCall': <String, Object?>{
+          'toolCallId': 'edit-$id',
+          'kind': 'edit',
+          'locations': [
+            {'path': path},
+          ],
+        },
+        'options': const [
+          {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
+        ],
+      });
+
   /// Sends a successful JSON-RPC result for [id].
   void reply(Object? id, Object? result) =>
       push(<String, Object?>{'jsonrpc': '2.0', 'id': id, 'result': result});
@@ -292,6 +308,8 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     this.defaultProviderLabel = 'Copilot CLI',
     this.supportsAgentHandoff = false,
     this.sharesAttach = false,
+    this.authBrowserUrls,
+    this.supportsPrivateAuthUrlPolling = true,
   });
 
   /// Whether attached bridges advertise the agent handoff tools.
@@ -299,6 +317,12 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
 
   /// Whether attached bridges use shared-attach multi-client semantics.
   bool sharesAttach;
+
+  /// Sign-in URLs that attached bridges ask the device to open.
+  final Stream<Uri>? authBrowserUrls;
+
+  /// Whether attached bridges can poll an agent for its sign-in URL.
+  final bool supportsPrivateAuthUrlPolling;
 
   /// Creates the [FakeAcpTransport] for each [connect] call.
   final FakeAcpTransport Function(
@@ -503,6 +527,8 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       },
       supportsAgentHandoff: () => supportsAgentHandoff,
       sharesAttach: () => sharesAttach,
+      authBrowserUrls: authBrowserUrls,
+      supportsPrivateAuthUrlPolling: () => supportsPrivateAuthUrlPolling,
       isTransportConnected: () =>
           isTransportConnectedByBridge[bridgeId] ?? false,
       reconnectNow: ({bool resetAttempts = false}) {

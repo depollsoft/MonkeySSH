@@ -4,7 +4,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -31,100 +30,14 @@ import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_session_page_cache.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
-import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 
-Future<void> _settle([int rounds = 6]) async {
-  for (var i = 0; i < rounds; i++) {
-    await Future<void>.delayed(Duration.zero);
-  }
-}
+import '../../helpers/acp_test_fakes.dart';
+import '../../helpers/fake_realpath_sftp.dart';
+import '../../helpers/manual_timer.dart';
+import '../../helpers/recording_diagnostics_logger.dart';
 
-/// Capturing diagnostics logger to verify no raw secrets/details are logged.
-final class _CapturingDiagnostics implements DiagnosticsLogger {
-  final List<
-    ({String level, String category, String event, Map<String, Object?> fields})
-  >
-  entries = [];
-
-  @override
-  void debug(String category, String event, {Map<String, Object?>? fields}) =>
-      entries.add((
-        level: 'debug',
-        category: category,
-        event: event,
-        fields: fields ?? const {},
-      ));
-
-  @override
-  void info(String category, String event, {Map<String, Object?>? fields}) =>
-      entries.add((
-        level: 'info',
-        category: category,
-        event: event,
-        fields: fields ?? const {},
-      ));
-
-  @override
-  void warning(String category, String event, {Map<String, Object?>? fields}) =>
-      entries.add((
-        level: 'warning',
-        category: category,
-        event: event,
-        fields: fields ?? const {},
-      ));
-
-  @override
-  void error(String category, String event, {Map<String, Object?>? fields}) =>
-      entries.add((
-        level: 'error',
-        category: category,
-        event: event,
-        fields: fields ?? const {},
-      ));
-}
-
-/// Fake bidirectional JSON-RPC transport for standalone client/capability tests.
-final class _DirectTransport implements AcpTransport {
-  final _incoming = StreamController<List<int>>.broadcast();
-  final List<Map<String, Object?>> sentMessages = <Map<String, Object?>>[];
-  var _closed = false;
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    if (_closed) throw const AcpTransportClosedException();
-    final line = utf8.decode(bytes).trim();
-    sentMessages.add((jsonDecode(line) as Map).cast<String, Object?>());
-  }
-
-  @override
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
-    await _incoming.close();
-  }
-
-  void push(Map<String, Object?> message) {
-    _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
-  }
-
-  void sendRequest(Object id, String method, [Object? params]) =>
-      push({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': ?params});
-
-  void sendNotification(String method, [Object? params]) =>
-      push({'jsonrpc': '2.0', 'method': method, 'params': ?params});
-
-  Map<String, Object?>? responseFor(Object id) => sentMessages
-      .where(
-        (m) =>
-            m['id'] == id &&
-            (m.containsKey('result') || m.containsKey('error')),
-      )
-      .lastOrNull;
-}
+Future<void> _settle() => pumpEventQueue(times: 6);
 
 /// In-memory remote filesystem supporting symlinks and dangling symlinks.
 final class _FakeFileSystem implements AcpRemoteFileSystem {
@@ -160,63 +73,6 @@ final class _FakeFileSystem implements AcpRemoteFileSystem {
 }
 
 final class _FakeTerminalExecutor extends Fake implements AcpTerminalExecutor {}
-
-final class _DanglingSymlinkSftp extends Fake implements SftpClient {
-  _DanglingSymlinkSftp({
-    required this.existingRealpaths,
-    required this.danglingLinks,
-  });
-
-  final Map<String, String> existingRealpaths;
-  final Set<String> danglingLinks;
-
-  @override
-  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
-    if (followLink) {
-      if (existingRealpaths.containsKey(path)) return SftpFileAttrs();
-      // ignore: only_throw_errors
-      throw SftpStatusError(SftpStatusCode.noSuchFile, 'no such file');
-    }
-    if (existingRealpaths.containsKey(path) || danglingLinks.contains(path)) {
-      return SftpFileAttrs();
-    }
-    // ignore: only_throw_errors
-    throw SftpStatusError(SftpStatusCode.noSuchFile, 'no such file');
-  }
-
-  @override
-  Future<String> absolute(String path) async {
-    final target = existingRealpaths[path];
-    if (target == null) {
-      // ignore: only_throw_errors
-      throw SftpStatusError(SftpStatusCode.noSuchFile, 'no such file');
-    }
-    return target;
-  }
-}
-
-final class _ManualTimer implements Timer {
-  _ManualTimer(this.delay, this.callback);
-
-  final Duration delay;
-  final void Function() callback;
-  var _active = true;
-
-  void fire() {
-    if (!_active) return;
-    _active = false;
-    callback();
-  }
-
-  @override
-  void cancel() => _active = false;
-
-  @override
-  bool get isActive => _active;
-
-  @override
-  int get tick => 0;
-}
 
 /// Scriptable mock ACP server for end-to-end [AcpSessionManager] tests.
 final class _ScriptedAcpServer {
@@ -678,7 +534,7 @@ void main() {
     test(
       'capability service enforces ask, autoAcceptEdits, and yolo fail-closed',
       () async {
-        final transport = _DirectTransport();
+        final transport = FakeAcpTransport(sync: false);
         final client = AcpClient(AcpJsonRpcConnection(transport: transport));
         final files = _FakeFileSystem()
           ..canonicalWritePaths['/workspace/escape-link/f.dart'] = '/etc/passwd'
@@ -693,18 +549,18 @@ void main() {
         )..attach(client);
 
         // 1. Validated fs/write_text_file auto-approves under autoAcceptEdits
-        transport.sendRequest('w-ok', 'fs/write_text_file', {
+        transport.request('w-ok', 'fs/write_text_file', {
           'sessionId': 's1',
           'path': '/workspace/a.dart',
           'content': 'hello',
         });
         await _settle();
-        expect(transport.responseFor('w-ok')?['result'], isNull);
+        expect(transport.responses['w-ok']?['result'], isNull);
         expect(utf8.decode(files.files['/workspace/a.dart']!), 'hello');
 
         // 2. Prior tool_call provides kind + path, permission omits kind -> allow_once
         transport
-          ..sendNotification('session/update', {
+          ..notify('session/update', {
             'sessionId': 's1',
             'update': {
               'sessionUpdate': 'tool_call',
@@ -715,7 +571,7 @@ void main() {
               ],
             },
           })
-          ..sendRequest('p-edit', 'session/request_permission', {
+          ..request('p-edit', 'session/request_permission', {
             'sessionId': 's1',
             'toolCall': {'toolCallId': 'edit-1'},
             'options': [
@@ -724,35 +580,31 @@ void main() {
             ],
           });
         await _settle();
-        expect(transport.responseFor('p-edit')?['result'], {
+        expect(transport.responses['p-edit']?['result'], {
           'outcome': {'outcome': 'selected', 'optionId': 'once'},
         });
 
         // 3. allow_always is never selected when allow_once is absent (prompts user)
-        transport.sendRequest(
-          'p-always-fallback',
-          'session/request_permission',
-          {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-2',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/workspace/b.dart'},
-              ],
-            },
-            'options': [
-              {'optionId': 'always', 'name': 'Always', 'kind': 'allow_always'},
+        transport.request('p-always-fallback', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {
+            'toolCallId': 'edit-2',
+            'kind': 'edit',
+            'locations': [
+              {'path': '/workspace/b.dart'},
             ],
           },
-        );
+          'options': [
+            {'optionId': 'always', 'name': 'Always', 'kind': 'allow_always'},
+          ],
+        });
         await _settle();
-        expect(transport.responseFor('p-always-fallback'), isNull);
+        expect(transport.responses['p-always-fallback'], isNull);
         expect(registry.requests, hasLength(1));
 
         // 4. execute, command subject, outside, symlink escape, dangling -> PROMPT
         transport
-          ..sendRequest('p-exec', 'session/request_permission', {
+          ..request('p-exec', 'session/request_permission', {
             'sessionId': 's1',
             'toolCall': {
               'toolCallId': 'exec-1',
@@ -765,7 +617,7 @@ void main() {
               {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
             ],
           })
-          ..sendRequest('p-cmd-v2', 'session/request_permission', {
+          ..request('p-cmd-v2', 'session/request_permission', {
             'sessionId': 's1',
             'title': 'Run command',
             'subject': {
@@ -777,85 +629,25 @@ void main() {
               {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
             ],
           })
-          ..sendRequest('p-outside', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-outside',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/etc/hosts'},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          })
-          ..sendRequest('p-symlink', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-symlink',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/workspace/escape-link/f.dart'},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          })
-          ..sendRequest('p-dangling', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-dangling',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/workspace/dangling'},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          });
+          ..requestEdit('p-outside', '/etc/hosts')
+          ..requestEdit('p-symlink', '/workspace/escape-link/f.dart')
+          ..requestEdit('p-dangling', '/workspace/dangling');
         await _settle();
         expect(registry.requests, hasLength(6));
 
         // 5. Trailing-whitespace and POSIX-backslash paths fail closed under
         // autoAcceptEdits even when the trimmed/normalized path is inside root.
         transport
-          ..sendRequest('p-trailing-space', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-space',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/workspace/a.dart '},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          })
-          ..sendRequest('p-posix-backslash', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-backslash',
-              'kind': 'edit',
-              'locations': [
-                {'path': r'/workspace/foo\bar'},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          });
+          ..requestEdit('p-trailing-space', '/workspace/a.dart ')
+          ..requestEdit('p-posix-backslash', r'/workspace/foo\bar');
         await _settle();
-        expect(transport.responseFor('p-trailing-space'), isNull);
-        expect(transport.responseFor('p-posix-backslash'), isNull);
+        expect(transport.responses['p-trailing-space'], isNull);
+        expect(transport.responses['p-posix-backslash'], isNull);
         expect(registry.requests, hasLength(8));
 
         // 6. YOLO never auto-approves interaction_* user-input questions
         service.setSessionPermissionPolicy('s1', AcpPermissionPolicy.yolo);
-        transport.sendRequest('p-interaction', 'session/request_permission', {
+        transport.request('p-interaction', 'session/request_permission', {
           'sessionId': 's1',
           'toolCall': {'toolCallId': 'interaction_42', 'title': 'Pick one'},
           'options': [
@@ -864,7 +656,7 @@ void main() {
           ],
         });
         await _settle();
-        expect(transport.responseFor('p-interaction'), isNull);
+        expect(transport.responses['p-interaction'], isNull);
         expect(registry.requests, hasLength(9));
 
         await service.close();
@@ -958,7 +750,7 @@ void main() {
     });
 
     test('SFTP canonicalizeWritePath fails closed on dangling symlinks and walks up nested dirs', () async {
-      final sftp = _DanglingSymlinkSftp(
+      final sftp = FakeRealpathSftp(
         existingRealpaths: {'/workspace': '/real/workspace'},
         danglingLinks: {'/workspace/dangling', '/workspace/dangling_dir'},
       );
@@ -1559,13 +1351,13 @@ void main() {
   group('Item 4 — Post-Settle Continuations (BackgroundWorkTracker)', () {
     test('keeps agentTurn alive on tool_call_update, plan_update, pending requests, Copilot signals, and v2 state_update', () {
       var now = DateTime(2026, 12, 1, 12);
-      final timers = <_ManualTimer>[];
+      final timers = <ManualTimer>[];
       var expirations = 0;
       final tracker = AcpBackgroundWorkTracker(
         clock: () => now,
         onExpired: () => expirations++,
         timer: (delay, callback) {
-          final t = _ManualTimer(delay, callback);
+          final t = ManualTimer(delay, callback);
           timers.add(t);
           return t;
         },
@@ -1786,7 +1578,7 @@ void main() {
 
   group('Item 8 — MCP-over-ACP Wiring in AcpClientCapabilityService', () {
     test('routes mcp/message (Rev 1 & Rev 2), mcp/connect, mcp/disconnect, and notifications; omits from unattendedCapabilities', () async {
-      final transport = _DirectTransport();
+      final transport = FakeAcpTransport(sync: false);
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       final registry = AcpPendingRequestRegistry();
       final service = AcpClientCapabilityService(
@@ -1817,55 +1609,48 @@ void main() {
         ),
       );
 
-      transport.sendRequest('mcp-r1', 'mcp/message', {
+      transport.request('mcp-r1', 'mcp/message', {
         'serverId': 'local-tools',
         'requestId': 'req-1',
         'sessionId': 's1',
         'method': 'tools/list',
       });
       await _settle();
-      expect(transport.responseFor('mcp-r1')?['result'], {
+      expect(transport.responses['mcp-r1']?['result'], {
         'result': {'echo': 'tools/list'},
       });
       expect(
-        transport.sentMessages.any(
+        transport.notifications.any(
           (m) =>
-              m['method'] == 'mcp/message' &&
-              (m['params'] as Map?)?['method'] == 'notifications/progress',
+              m.method == 'mcp/message' &&
+              m.params['method'] == 'notifications/progress',
         ),
         isTrue,
       );
 
-      transport.sendRequest('mcp-conn', 'mcp/connect', {
-        'serverId': 'local-tools',
-      });
+      transport.request('mcp-conn', 'mcp/connect', {'serverId': 'local-tools'});
       await _settle();
       final connId =
-          (transport.responseFor('mcp-conn')?['result']
-                  as Map?)?['connectionId']
+          (transport.responses['mcp-conn']?['result'] as Map?)?['connectionId']
               as String?;
       expect(connId, isNotNull);
 
       transport
-        ..sendRequest('mcp-r2', 'mcp/message', {
+        ..request('mcp-r2', 'mcp/message', {
           'connectionId': connId,
           'method': 'tools/call',
         })
-        ..sendNotification('mcp/message', {
+        ..notify('mcp/message', {
           'connectionId': connId,
           'method': 'notifications/cancelled',
         });
       await _settle();
-      expect(transport.responseFor('mcp-r2')?['result'], {
-        'echo': 'tools/call',
-      });
+      expect(transport.responses['mcp-r2']?['result'], {'echo': 'tools/call'});
       expect(receivedNotifs.map((n) => n.method), ['notifications/cancelled']);
 
-      transport.sendRequest('mcp-disc', 'mcp/disconnect', {
-        'connectionId': connId,
-      });
+      transport.request('mcp-disc', 'mcp/disconnect', {'connectionId': connId});
       await _settle();
-      expect(transport.responseFor('mcp-disc')?['result'], isA<Map>());
+      expect(transport.responses['mcp-disc']?['result'], isA<Map>());
 
       await service.close();
       await client.close();
@@ -2107,7 +1892,7 @@ void main() {
     });
 
     test('Copilot opt-in meta, Antigravity systemPrompt.append, Mistral retrying & -31001, and unprompted cancel/resume guard', () async {
-      final diagnostics = _CapturingDiagnostics();
+      final diagnostics = RecordingDiagnosticsLogger();
       late _ScriptedAcpServer activeServer;
       final connector = _FakeConnector(
         serverFactory: (bridgeId, providerId) =>
@@ -2199,7 +1984,7 @@ void main() {
       expect(notice!.severity, 'warning');
       expect(notice.title, contains('Rate limited'));
       expect(
-        diagnostics.entries.any(
+        diagnostics.events.any(
           (e) => e.fields.values.any((v) => '$v'.contains('SECRET_TOKEN_123')),
         ),
         isFalse,
@@ -2543,7 +2328,7 @@ void main() {
     });
 
     test('Review fixes — UUID idempotency keys, sanitized retry diagnostics, and preserved permissionPolicy on start/resume/reconnect', () async {
-      final diagnostics = _CapturingDiagnostics();
+      final diagnostics = RecordingDiagnosticsLogger();
       late _ScriptedAcpServer activeServer;
       final promptIdempotencyKeys = <String>[];
 
@@ -2613,13 +2398,13 @@ void main() {
         'detail': 'PRIVATE_DETAIL',
       });
       await _settle();
-      final retryLogs = diagnostics.entries
-          .where((e) => e.event == 'agent_retrying')
+      final retryLogs = diagnostics.events
+          .where((e) => e.message == 'agent_retrying')
           .toList();
       expect(retryLogs, hasLength(1));
       expect(retryLogs.single.fields['category'], 'unknown');
       expect(
-        diagnostics.entries.any(
+        diagnostics.events.any(
           (e) => e.fields.values.any((v) => '$v'.contains('secret')),
         ),
         isFalse,

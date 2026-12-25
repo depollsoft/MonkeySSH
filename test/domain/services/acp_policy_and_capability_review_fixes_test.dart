@@ -1,64 +1,19 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
-import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
 
-Future<void> _settle([int rounds = 6]) async {
-  for (var i = 0; i < rounds; i++) {
-    await Future<void>.delayed(Duration.zero);
-  }
-}
+import '../../helpers/acp_test_fakes.dart';
+import '../../helpers/fake_realpath_sftp.dart';
 
-final class _DirectTransport implements AcpTransport {
-  final _incoming = StreamController<List<int>>.broadcast();
-  final List<Map<String, Object?>> sentMessages = <Map<String, Object?>>[];
-  var _closed = false;
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    if (_closed) throw const AcpTransportClosedException();
-    final line = utf8.decode(bytes).trim();
-    sentMessages.add((jsonDecode(line) as Map).cast<String, Object?>());
-  }
-
-  @override
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
-    await _incoming.close();
-  }
-
-  void push(Map<String, Object?> message) {
-    _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
-  }
-
-  void sendRequest(Object id, String method, [Object? params]) =>
-      push({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': ?params});
-
-  void sendNotification(String method, [Object? params]) =>
-      push({'jsonrpc': '2.0', 'method': method, 'params': ?params});
-
-  Map<String, Object?>? responseFor(Object id) => sentMessages
-      .where(
-        (m) =>
-            m['id'] == id &&
-            (m.containsKey('result') || m.containsKey('error')),
-      )
-      .lastOrNull;
-}
+Future<void> _settle([int rounds = 6]) => pumpEventQueue(times: rounds);
 
 final class _ControlledFileSystem implements AcpRemoteFileSystem {
   final Map<String, String> canonicalPaths = <String, String>{};
@@ -91,27 +46,25 @@ final class _ControlledFileSystem implements AcpRemoteFileSystem {
   Future<void> write(String path, Uint8List bytes) async {}
 }
 
-final class _FakeRealpathSftp extends Fake implements SftpClient {
-  _FakeRealpathSftp({required this.existingRealpaths});
-
-  final Map<String, String> existingRealpaths;
-
-  @override
-  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
-    if (existingRealpaths.containsKey(path)) return SftpFileAttrs();
-    // ignore: only_throw_errors
-    throw SftpStatusError(SftpStatusCode.noSuchFile, 'no such file');
-  }
-
-  @override
-  Future<String> absolute(String path) async {
-    final target = existingRealpaths[path];
-    if (target == null) {
-      // ignore: only_throw_errors
-      throw SftpStatusError(SftpStatusCode.noSuchFile, 'no such file');
-    }
-    return target;
-  }
+/// A capability service for a fake agent. It accepts edits in [root] without
+/// asking, and is closed when the test ends.
+(FakeAcpTransport, AcpPendingRequestRegistry, AcpClientCapabilityService)
+_autoEditService(AcpRemoteFileSystem files, {String root = '/workspace'}) {
+  final transport = FakeAcpTransport(sync: false);
+  final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+  final registry = AcpPendingRequestRegistry();
+  final service = AcpClientCapabilityService(
+    fileSystem: files,
+    terminalExecutor: null,
+    allowedRoots: [root],
+    registry: registry,
+    permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+  )..attach(client);
+  addTearDown(() async {
+    await service.close();
+    await client.close();
+  });
+  return (transport, registry, service);
 }
 
 void main() {
@@ -299,26 +252,14 @@ void main() {
     });
 
     test('tracks incremental tool_call_content_chunk diffs and fails closed on outside or unknown chunks', () async {
-      final transport = _DirectTransport();
-      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-      final files = _ControlledFileSystem();
-      final registry = AcpPendingRequestRegistry();
-      final service = AcpClientCapabilityService(
-        fileSystem: files,
-        terminalExecutor: null,
-        allowedRoots: const ['/workspace'],
-        registry: registry,
-        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-      )..attach(client);
-      addTearDown(() async {
-        await service.close();
-        await client.close();
-      });
+      final (transport, registry, _) = _autoEditService(
+        _ControlledFileSystem(),
+      );
 
       // 1. Initial tool_call targets /workspace/a.dart, then a
       // tool_call_content_chunk appends a diff targeting /etc/passwd -> PROMPT.
       transport
-        ..sendNotification('session/update', {
+        ..notify('session/update', {
           'sessionId': 's1',
           'update': {
             'sessionUpdate': 'tool_call',
@@ -329,7 +270,7 @@ void main() {
             ],
           },
         })
-        ..sendNotification('session/update', {
+        ..notify('session/update', {
           'sessionId': 's1',
           'update': {
             'sessionUpdate': 'tool_call_content_chunk',
@@ -341,7 +282,7 @@ void main() {
             },
           },
         })
-        ..sendRequest('p-chunk-escape', 'session/request_permission', {
+        ..request('p-chunk-escape', 'session/request_permission', {
           'sessionId': 's1',
           'toolCall': {'toolCallId': 'edit-chunk-escape'},
           'options': [
@@ -349,12 +290,12 @@ void main() {
           ],
         });
       await _settle();
-      expect(transport.responseFor('p-chunk-escape'), isNull);
+      expect(transport.responses['p-chunk-escape'], isNull);
       expect(registry.requests, hasLength(1));
 
       // 2. Unclassifiable tool_call_content_chunk marks call unknown -> PROMPT.
       transport
-        ..sendNotification('session/update', {
+        ..notify('session/update', {
           'sessionId': 's1',
           'update': {
             'sessionUpdate': 'tool_call',
@@ -365,7 +306,7 @@ void main() {
             ],
           },
         })
-        ..sendNotification('session/update', {
+        ..notify('session/update', {
           'sessionId': 's1',
           'update': {
             'sessionUpdate': 'tool_call_content_chunk',
@@ -373,7 +314,7 @@ void main() {
             'content': {'type': 'future_binary_patch'},
           },
         })
-        ..sendRequest('p-chunk-unknown', 'session/request_permission', {
+        ..request('p-chunk-unknown', 'session/request_permission', {
           'sessionId': 's1',
           'toolCall': {'toolCallId': 'edit-chunk-unknown'},
           'options': [
@@ -381,12 +322,12 @@ void main() {
           ],
         });
       await _settle();
-      expect(transport.responseFor('p-chunk-unknown'), isNull);
+      expect(transport.responses['p-chunk-unknown'], isNull);
       expect(registry.requests, hasLength(2));
 
       // 3. Clean in-workspace diff chunk auto-approves cleanly.
       transport
-        ..sendNotification('session/update', {
+        ..notify('session/update', {
           'sessionId': 's1',
           'update': {
             'sessionUpdate': 'tool_call',
@@ -397,7 +338,7 @@ void main() {
             ],
           },
         })
-        ..sendNotification('session/update', {
+        ..notify('session/update', {
           'sessionId': 's1',
           'update': {
             'sessionUpdate': 'tool_call_content_chunk',
@@ -410,7 +351,7 @@ void main() {
             },
           },
         })
-        ..sendRequest('p-chunk-ok', 'session/request_permission', {
+        ..request('p-chunk-ok', 'session/request_permission', {
           'sessionId': 's1',
           'toolCall': {'toolCallId': 'edit-chunk-ok'},
           'options': [
@@ -418,7 +359,7 @@ void main() {
           ],
         });
       await _settle();
-      expect(transport.responseFor('p-chunk-ok')?['result'], {
+      expect(transport.responses['p-chunk-ok']?['result'], {
         'outcome': {'outcome': 'selected', 'optionId': 'once'},
       });
     });
@@ -426,7 +367,7 @@ void main() {
 
   group('Finding 3 — SFTP literal-backslash realpath containment bypass & Windows path style', () {
     test('rejects clean POSIX input whose SFTP realpath target or resolvedParent contains a literal backslash', () async {
-      final sftp = _FakeRealpathSftp(
+      final sftp = FakeRealpathSftp(
         existingRealpaths: const {
           '/workspace': '/workspace',
           // Clean symlink path inside /workspace resolving to an outside POSIX
@@ -449,51 +390,14 @@ void main() {
 
       // End-to-end through AcpClientCapabilityService: clean input path must
       // prompt instead of auto-approving!
-      final transport = _DirectTransport();
-      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-      final registry = AcpPendingRequestRegistry();
-      final service = AcpClientCapabilityService(
-        fileSystem: fs,
-        terminalExecutor: null,
-        allowedRoots: const ['/workspace'],
-        registry: registry,
-        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-      )..attach(client);
-      addTearDown(() async {
-        await service.close();
-        await client.close();
-      });
+      final (transport, registry, _) = _autoEditService(fs);
 
       transport
-        ..sendRequest('p-realpath-bs', 'session/request_permission', {
-          'sessionId': 's1',
-          'toolCall': {
-            'toolCallId': 'edit-bs-1',
-            'kind': 'edit',
-            'locations': [
-              {'path': '/workspace/escape-link'},
-            ],
-          },
-          'options': [
-            {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-          ],
-        })
-        ..sendRequest('p-parent-bs', 'session/request_permission', {
-          'sessionId': 's1',
-          'toolCall': {
-            'toolCallId': 'edit-bs-2',
-            'kind': 'edit',
-            'locations': [
-              {'path': '/workspace/escape-dir/new-file.dart'},
-            ],
-          },
-          'options': [
-            {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-          ],
-        });
+        ..requestEdit('p-realpath-bs', '/workspace/escape-link')
+        ..requestEdit('p-parent-bs', '/workspace/escape-dir/new-file.dart');
       await _settle();
-      expect(transport.responseFor('p-realpath-bs'), isNull);
-      expect(transport.responseFor('p-parent-bs'), isNull);
+      expect(transport.responses['p-realpath-bs'], isNull);
+      expect(transport.responses['p-parent-bs'], isNull);
       expect(registry.requests, hasLength(2));
     });
 
@@ -502,41 +406,16 @@ void main() {
         ..canonicalPaths['/workspace'] = r'/home/user\workspace'
         ..canonicalWritePaths['/workspace/a.dart'] =
             '/home/user/workspace/a.dart';
-      final transport = _DirectTransport();
-      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-      final registry = AcpPendingRequestRegistry();
-      final service = AcpClientCapabilityService(
-        fileSystem: files,
-        terminalExecutor: null,
-        allowedRoots: const ['/workspace'],
-        registry: registry,
-        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-      )..attach(client);
-      addTearDown(() async {
-        await service.close();
-        await client.close();
-      });
+      final (transport, registry, _) = _autoEditService(files);
 
-      transport.sendRequest('p-bad-root', 'session/request_permission', {
-        'sessionId': 's1',
-        'toolCall': {
-          'toolCallId': 'edit-root',
-          'kind': 'edit',
-          'locations': [
-            {'path': '/workspace/a.dart'},
-          ],
-        },
-        'options': [
-          {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-        ],
-      });
+      transport.requestEdit('p-bad-root', '/workspace/a.dart');
       await _settle();
-      expect(transport.responseFor('p-bad-root'), isNull);
+      expect(transport.responses['p-bad-root'], isNull);
       expect(registry.requests, hasLength(1));
     });
 
     test('auto-approves validated Windows native and relative paths on Windows hosts while rejecting escapes', () async {
-      final sftp = _FakeRealpathSftp(
+      final sftp = FakeRealpathSftp(
         existingRealpaths: const {
           '/C:/workspace': '/C:/workspace',
           '/C:/workspace/lib/main.dart': '/C:/workspace/lib/main.dart',
@@ -547,101 +426,31 @@ void main() {
         () async => sftp,
         remoteIsWindows: true,
       );
-      final transport = _DirectTransport();
-      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-      final registry = AcpPendingRequestRegistry();
-      final service = AcpClientCapabilityService(
-        fileSystem: fs,
-        terminalExecutor: null,
-        allowedRoots: const ['/C:/workspace'],
-        registry: registry,
-        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-      )..attach(client);
-      addTearDown(() async {
-        await service.close();
-        await client.close();
-      });
+      final (transport, registry, _) = _autoEditService(
+        fs,
+        root: '/C:/workspace',
+      );
 
       // Absolute Windows backslash path and relative backslash path inside
       // workspace auto-approve under autoAcceptEdits.
       transport
-        ..sendRequest('p-win-abs', 'session/request_permission', {
-          'sessionId': 's1',
-          'toolCall': {
-            'toolCallId': 'win-1',
-            'kind': 'edit',
-            'locations': [
-              {'path': r'C:\workspace\lib\main.dart'},
-            ],
-          },
-          'options': [
-            {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-          ],
-        })
-        ..sendRequest('p-win-rel', 'session/request_permission', {
-          'sessionId': 's1',
-          'toolCall': {
-            'toolCallId': 'win-2',
-            'kind': 'edit',
-            'locations': [
-              {'path': r'lib\main.dart'},
-            ],
-          },
-          'options': [
-            {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-          ],
-        })
+        ..requestEdit('p-win-abs', r'C:\workspace\lib\main.dart')
+        ..requestEdit('p-win-rel', r'lib\main.dart')
         // Escapes: outside drive folder, parent traversal, UNC path -> PROMPT.
-        ..sendRequest('p-win-out', 'session/request_permission', {
-          'sessionId': 's1',
-          'toolCall': {
-            'toolCallId': 'win-3',
-            'kind': 'edit',
-            'locations': [
-              {'path': r'C:\other\secret.txt'},
-            ],
-          },
-          'options': [
-            {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-          ],
-        })
-        ..sendRequest('p-win-trav', 'session/request_permission', {
-          'sessionId': 's1',
-          'toolCall': {
-            'toolCallId': 'win-4',
-            'kind': 'edit',
-            'locations': [
-              {'path': r'..\other\secret.txt'},
-            ],
-          },
-          'options': [
-            {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-          ],
-        })
-        ..sendRequest('p-win-unc', 'session/request_permission', {
-          'sessionId': 's1',
-          'toolCall': {
-            'toolCallId': 'win-5',
-            'kind': 'edit',
-            'locations': [
-              {'path': r'\\server\share\file.txt'},
-            ],
-          },
-          'options': [
-            {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-          ],
-        });
+        ..requestEdit('p-win-out', r'C:\other\secret.txt')
+        ..requestEdit('p-win-trav', r'..\other\secret.txt')
+        ..requestEdit('p-win-unc', r'\\server\share\file.txt');
       await _settle();
 
-      expect(transport.responseFor('p-win-abs')?['result'], {
+      expect(transport.responses['p-win-abs']?['result'], {
         'outcome': {'outcome': 'selected', 'optionId': 'once'},
       });
-      expect(transport.responseFor('p-win-rel')?['result'], {
+      expect(transport.responses['p-win-rel']?['result'], {
         'outcome': {'outcome': 'selected', 'optionId': 'once'},
       });
-      expect(transport.responseFor('p-win-out'), isNull);
-      expect(transport.responseFor('p-win-trav'), isNull);
-      expect(transport.responseFor('p-win-unc'), isNull);
+      expect(transport.responses['p-win-out'], isNull);
+      expect(transport.responses['p-win-trav'], isNull);
+      expect(transport.responses['p-win-unc'], isNull);
       expect(registry.requests, hasLength(3));
     });
   });
@@ -653,34 +462,9 @@ void main() {
       final files = _ControlledFileSystem()
         ..writeCanonicalGate = gate
         ..writeCanonicalStarted = started;
-      final transport = _DirectTransport();
-      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-      final registry = AcpPendingRequestRegistry();
-      final service = AcpClientCapabilityService(
-        fileSystem: files,
-        terminalExecutor: null,
-        allowedRoots: const ['/workspace'],
-        registry: registry,
-        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-      )..attach(client);
-      addTearDown(() async {
-        await service.close();
-        await client.close();
-      });
+      final (transport, registry, service) = _autoEditService(files);
 
-      transport.sendRequest('p-race-policy', 'session/request_permission', {
-        'sessionId': 's1',
-        'toolCall': {
-          'toolCallId': 'edit-race-1',
-          'kind': 'edit',
-          'locations': [
-            {'path': '/workspace/a.dart'},
-          ],
-        },
-        'options': [
-          {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-        ],
-      });
+      transport.requestEdit('p-race-policy', '/workspace/a.dart');
       await started.future;
 
       // User switches session to Ask while SFTP canonicalization is in flight.
@@ -688,7 +472,7 @@ void main() {
       gate.complete();
       await _settle();
 
-      expect(transport.responseFor('p-race-policy'), isNull);
+      expect(transport.responses['p-race-policy'], isNull);
       expect(registry.requests, hasLength(1));
     });
 
@@ -698,7 +482,7 @@ void main() {
       final files = _ControlledFileSystem()
         ..writeCanonicalGate = gate
         ..writeCanonicalStarted = started;
-      final transport = _DirectTransport();
+      final transport = FakeAcpTransport(sync: false);
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       final registry = AcpPendingRequestRegistry();
       var chatOpen = true;
@@ -722,19 +506,7 @@ void main() {
         await client.close();
       });
 
-      transport.sendRequest('p-race-detach', 'session/request_permission', {
-        'sessionId': 's1',
-        'toolCall': {
-          'toolCallId': 'edit-race-detach',
-          'kind': 'edit',
-          'locations': [
-            {'path': '/workspace/a.dart'},
-          ],
-        },
-        'options': [
-          {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-        ],
-      });
+      transport.requestEdit('p-race-detach', '/workspace/a.dart');
       await started.future;
 
       // Another device sharing the bridge may have the chat open by now.
@@ -742,7 +514,7 @@ void main() {
       gate.complete();
       await _settle();
 
-      expect(transport.responseFor('p-race-detach'), isNull);
+      expect(transport.responses['p-race-detach'], isNull);
       expect(registry.requests, hasLength(1));
     });
 
@@ -752,41 +524,16 @@ void main() {
       final files = _ControlledFileSystem()
         ..writeCanonicalGate = gate
         ..writeCanonicalStarted = started;
-      final transport = _DirectTransport();
-      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-      final registry = AcpPendingRequestRegistry();
-      final service = AcpClientCapabilityService(
-        fileSystem: files,
-        terminalExecutor: null,
-        allowedRoots: const ['/workspace'],
-        registry: registry,
-        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-      )..attach(client);
-      addTearDown(() async {
-        await service.close();
-        await client.close();
-      });
+      final (transport, registry, service) = _autoEditService(files);
 
-      transport.sendRequest('p-race-roots', 'session/request_permission', {
-        'sessionId': 's1',
-        'toolCall': {
-          'toolCallId': 'edit-race-2',
-          'kind': 'edit',
-          'locations': [
-            {'path': '/workspace/a.dart'},
-          ],
-        },
-        'options': [
-          {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-        ],
-      });
+      transport.requestEdit('p-race-roots', '/workspace/a.dart');
       await started.future;
 
       service.setSessionAllowedRoots('s1', const ['/workspace', '/extra']);
       gate.complete();
       await _settle();
 
-      expect(transport.responseFor('p-race-roots'), isNull);
+      expect(transport.responses['p-race-roots'], isNull);
       expect(registry.requests, hasLength(1));
     });
 
@@ -796,23 +543,10 @@ void main() {
       final files = _ControlledFileSystem()
         ..writeCanonicalGate = gate
         ..writeCanonicalStarted = started;
-      final transport = _DirectTransport();
-      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-      final registry = AcpPendingRequestRegistry();
-      final service = AcpClientCapabilityService(
-        fileSystem: files,
-        terminalExecutor: null,
-        allowedRoots: const ['/workspace'],
-        registry: registry,
-        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-      )..attach(client);
-      addTearDown(() async {
-        await service.close();
-        await client.close();
-      });
+      final (transport, registry, _) = _autoEditService(files);
 
       transport
-        ..sendNotification('session/update', {
+        ..notify('session/update', {
           'sessionId': 's1',
           'update': {
             'sessionUpdate': 'tool_call',
@@ -823,7 +557,7 @@ void main() {
             ],
           },
         })
-        ..sendRequest('p-race-tool', 'session/request_permission', {
+        ..request('p-race-tool', 'session/request_permission', {
           'sessionId': 's1',
           'toolCall': {'toolCallId': 'edit-race-3'},
           'options': [
@@ -834,7 +568,7 @@ void main() {
 
       // While SFTP validates /workspace/a.dart, the agent appends an outside
       // file target to the same tool call via tool_call_content_chunk.
-      transport.sendNotification('session/update', {
+      transport.notify('session/update', {
         'sessionId': 's1',
         'update': {
           'sessionUpdate': 'tool_call_content_chunk',
@@ -850,7 +584,7 @@ void main() {
       gate.complete();
       await _settle();
 
-      expect(transport.responseFor('p-race-tool'), isNull);
+      expect(transport.responses['p-race-tool'], isNull);
       expect(registry.requests, hasLength(1));
     });
   });

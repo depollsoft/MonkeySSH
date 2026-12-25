@@ -36,12 +36,14 @@ class _Agent {
     this.authStatus = true,
     this.providers = true,
     this.logout = false,
+    this.fork = false,
     this.quota,
   });
 
   final bool authStatus;
   final bool providers;
   final bool logout;
+  final bool fork;
   void Function(String method)? beforeReply;
 
   Map<String, Object?> status = {
@@ -86,7 +88,10 @@ class _Agent {
 
   Map<String, Object?> get capabilities => <String, Object?>{
     'loadSession': true,
-    'sessionCapabilities': <String, Object?>{'resume': <String, Object?>{}},
+    'sessionCapabilities': <String, Object?>{
+      'resume': <String, Object?>{},
+      if (fork) 'fork': <String, Object?>{},
+    },
     'auth': <String, Object?>{
       if (authStatus) 'status': <String, Object?>{},
       if (logout) 'logout': <String, Object?>{},
@@ -226,12 +231,13 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
 
     AcpSessionManager build(
       FakeAcpBridgeConnector connector, {
+      AcpModelProviderStore? modelProviders,
       Duration authStatusRefreshWait = const Duration(milliseconds: 50),
     }) {
       final manager = AcpSessionManager(
         connector: connector,
         recentSessions: AcpRecentSessionsService(settings),
-        modelProviders: store,
+        modelProviders: modelProviders ?? store,
         isProUnlocked: () => true,
         diagnostics: const NoopDiagnosticsLogger(),
         authStatusRefreshWait: authStatusRefreshWait,
@@ -248,6 +254,22 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
       );
       expect(result, isA<AcpSessionLaunchStarted>());
       return (result as AcpSessionLaunchStarted).key;
+    }
+
+    /// Reports that the transport of [key] went down and came back.
+    void bounceTransport(FakeAcpBridgeConnector connector, AcpSessionKey key) {
+      for (final status in [
+        MonkeyMuxAcpTransportStatus.reconnecting,
+        MonkeyMuxAcpTransportStatus.connected,
+      ]) {
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            status: status,
+            bridgeId: key.bridgeId,
+            lastDeliveredSequence: 0,
+          ),
+        );
+      }
     }
 
     AcpAuthStatus? authOf(AcpSessionManager manager, AcpSessionKey key) =>
@@ -368,16 +390,7 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         expect(usedOf(manager, key), 20);
 
         agent.quota = plan(30);
-        MonkeyMuxAcpTransportState transport(
-          MonkeyMuxAcpTransportStatus status,
-        ) => MonkeyMuxAcpTransportState(
-          status: status,
-          bridgeId: key.bridgeId,
-          lastDeliveredSequence: 0,
-        );
-        connector.stateControllers.last
-          ..add(transport(MonkeyMuxAcpTransportStatus.reconnecting))
-          ..add(transport(MonkeyMuxAcpTransportStatus.connected));
+        bounceTransport(connector, key);
         await pumpAcpEventLoop();
         expect(usedOf(manager, key), 30);
       });
@@ -392,18 +405,7 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         final held = agent.heldQuotaRequests = [];
         final reading = manager.refreshQuota(key);
         await pumpAcpEventLoop();
-        for (final status in [
-          MonkeyMuxAcpTransportStatus.reconnecting,
-          MonkeyMuxAcpTransportStatus.connected,
-        ]) {
-          connector.stateControllers.last.add(
-            MonkeyMuxAcpTransportState(
-              status: status,
-              bridgeId: key.bridgeId,
-              lastDeliveredSequence: 0,
-            ),
-          );
-        }
+        bounceTransport(connector, key);
         await pumpAcpEventLoop();
         expect(held, hasLength(1));
 
@@ -581,16 +583,7 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         final wire = connector.transports[key.bridgeId]!;
 
         agent.status = {'state': 'unauthenticated'};
-        MonkeyMuxAcpTransportState transport(
-          MonkeyMuxAcpTransportStatus status,
-        ) => MonkeyMuxAcpTransportState(
-          status: status,
-          bridgeId: key.bridgeId,
-          lastDeliveredSequence: 0,
-        );
-        connector.stateControllers.last
-          ..add(transport(MonkeyMuxAcpTransportStatus.reconnecting))
-          ..add(transport(MonkeyMuxAcpTransportStatus.connected));
+        bounceTransport(connector, key);
         await pumpAcpEventLoop();
 
         expect(
@@ -831,31 +824,12 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
       });
 
       test('restartAfterSignIn with requireRestart blocks shared bridges and preserves auth failure', () async {
-        final agent = _Agent(authStatus: false)
+        final agent = _Agent(authStatus: false, fork: true)
           ..failPromptWithAuthRequired = true;
-        final transport = FakeAcpTransport(
-          agentCapabilities: {
-            ...agent.capabilities,
-            'sessionCapabilities': {
-              'resume': <String, Object?>{},
-              'fork': <String, Object?>{},
-            },
-          },
-          autoReplyPrompt: true,
-          onRequest: (t, id, method, _) {
-            if (method == 'session/prompt' &&
-                agent.failPromptWithAuthRequired) {
-              t.replyError(id, -32000, 'Authentication required');
-              return true;
-            }
-            return false;
-          },
-        );
-        final connector = FakeAcpBridgeConnector(
-          transportFactory: (_, _, _, {required takeOver}) => transport,
-        );
+        final connector = agent.connector();
         final manager = build(connector);
         final key = await start(manager);
+        final transport = connector.transports[key.bridgeId]!;
         final forked = await manager.forkSession(key);
         expect(forked, isA<AcpSessionLaunchStarted>());
         final siblingKey = (forked as AcpSessionLaunchStarted).key;
@@ -916,27 +890,11 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
       });
 
       test('a fork starts from what the connection already knows', () async {
-        final agent = _Agent();
-        final transport = FakeAcpTransport(
-          agentCapabilities: {
-            ...agent.capabilities,
-            'sessionCapabilities': {
-              'resume': <String, Object?>{},
-              'fork': <String, Object?>{},
-            },
-          },
-          onRequest: (transport, id, method, params) {
-            if (method != 'auth/status') return false;
-            transport.reply(id, agent.status);
-            return true;
-          },
-        );
-        final manager = build(
-          FakeAcpBridgeConnector(
-            transportFactory: (_, _, _, {required takeOver}) => transport,
-          ),
-        );
+        final agent = _Agent(fork: true);
+        final connector = agent.connector();
+        final manager = build(connector);
         final key = await start(manager);
+        final transport = connector.transports[key.bridgeId]!;
         await pumpAcpEventLoop();
 
         final fork = await manager.forkSession(key);
@@ -1277,14 +1235,7 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         );
         final agent = _Agent(authStatus: false);
         final connector = agent.connector();
-        final manager = AcpSessionManager(
-          connector: connector,
-          recentSessions: AcpRecentSessionsService(settings),
-          modelProviders: otherDevice,
-          isProUnlocked: () => true,
-          diagnostics: const NoopDiagnosticsLogger(),
-        );
-        addTearDown(manager.dispose);
+        final manager = build(connector, modelProviders: otherDevice);
         final key = await start(manager);
 
         expect(
