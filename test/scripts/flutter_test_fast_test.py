@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -170,14 +171,31 @@ class TestRunSetupTest(unittest.TestCase):
             fast.build_missing_assets(root)
             self.assertEqual(manifest.read_text(), 'built\n')
 
-    def test_help_does_not_build_assets(self):
+    @unittest.skipIf(os.name == 'nt', 'bash on Windows may be WSL')
+    def test_parallel_runs_build_the_assets_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / 'assets' / 'monkeymux'
+            write(
+                root / 'scripts' / 'build_monkeymux_assets.sh',
+                f'mkdir -p "{assets}"; echo built >>"{assets}/log"; sleep 0.3; echo {{}} >"{assets}/manifest.json"',
+                1,
+            )
+            runs = [threading.Thread(target=fast.build_missing_assets, args=(root,)) for _ in range(3)]
+            for run in runs:
+                run.start()
+            for run in runs:
+                run.join()
+            self.assertEqual((assets / 'log').read_text(), 'built\n')
+
+    def test_builds_no_assets_for_help_or_without_test_assets(self):
         done = mock.Mock(returncode=0)
         with mock.patch.object(fast, 'build_missing_assets') as build, mock.patch.object(
             fast, 'keep_largest_kernels'
         ), mock.patch.object(fast.subprocess, 'run', return_value=done), mock.patch.object(
             fast.shutil, 'which', return_value='/opt/flutter/bin/flutter'
         ):
-            for argv, builds in ((['--help'], 0), (['-h'], 0), (['test/a_test.dart'], 1)):
+            for argv, builds in ((['--help'], 0), (['-h'], 0), (['--no-test-assets', 'test'], 0), (['test/a_test.dart'], 1)):
                 build.reset_mock()
                 self.assertEqual(fast.main(argv), 0)
                 self.assertEqual(build.call_count, builds)

@@ -29,6 +29,11 @@ import shutil
 import subprocess
 import sys
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 # A kernel this much smaller than the kept one came from a smaller test. One
 # nearly as large is worth more than the kept one because it is newer.
 REPLACE_RATIO = 0.9
@@ -140,11 +145,20 @@ def keep_largest_kernels(root: Path, flutter_root: Path) -> None:
 def build_missing_assets(root: Path) -> None:
     """Build the generated assets that pubspec.yaml lists; tests need them."""
     script = root / 'scripts' / 'build_monkeymux_assets.sh'
+    manifest = root / 'assets' / 'monkeymux' / 'manifest.json'
     bash = shutil.which('bash')
-    if bash and script.is_file() and not (root / 'assets/monkeymux/manifest.json').exists():
-        print('Building the missing MonkeyMux assets...', file=sys.stderr, flush=True)
-        # If this fails, the test run reports what is missing.
-        subprocess.run([bash, str(script)], stdout=sys.stderr)
+    if not bash or not script.is_file() or manifest.exists():
+        return
+    lock_path = root / 'build' / 'monkeymux_assets.lock'
+    lock_path.parent.mkdir(exist_ok=True)
+    with lock_path.open('w') as lock:
+        if fcntl:
+            # Another run may be building them, and a build starts by deleting.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if not manifest.exists():
+            print('Building the missing MonkeyMux assets...', file=sys.stderr, flush=True)
+            # If this fails, the test run reports what is missing.
+            subprocess.run([bash, str(script)], stdout=sys.stderr)
 
 
 def reporter_arguments(argv: list[str]) -> list[str]:
@@ -160,7 +174,7 @@ def main(argv: list[str]) -> int:
         return 127
     root = find_repo_root(Path.cwd())
     flutter_root = Path(flutter).resolve().parents[1]
-    if not {'-h', '--help'}.intersection(argv):
+    if not {'-h', '--help', '--no-test-assets'}.intersection(argv):
         build_missing_assets(root)
     command = direct_tool_command(Path(flutter)) or [flutter]
     command += ['test', *reporter_arguments(argv)]
