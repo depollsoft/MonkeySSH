@@ -101,29 +101,19 @@ final class _MuseSessionDiscoveryAdapter extends _AgentSessionDiscoveryAdapter {
   @override
   List<String> get requiredLoginEnvVars => const <String>['XDG_DATA_HOME'];
 
+  // Muse owns the index. Read it without creating or modifying the database.
   @override
   Future<_ToolDiscoveryResult> discover(
     AgentSessionDiscoveryService service,
     SshSession session,
     _AgentSessionDiscoveryRequest request,
-  ) => _discoverMuseSessions(
-    service,
-    session,
-    request.workingDirectory,
-    request.relatedWorkingDirectories,
-    request.max,
-    previewOnly: request.previewOnly,
-  );
-
-  // Muse owns the index. Read it without creating or modifying the database.
-  Future<_ToolDiscoveryResult> _discoverMuseSessions(
-    AgentSessionDiscoveryService service,
-    SshSession session,
-    String? workingDirectory,
-    List<String> relatedWorkingDirectories,
-    int max, {
-    bool previewOnly = false,
-  }) async {
+  ) async {
+    final _AgentSessionDiscoveryRequest(
+      :workingDirectory,
+      :relatedWorkingDirectories,
+      :max,
+      :previewOnly,
+    ) = request;
     try {
       final limit = _sessionScanLimit(max, previewOnly: previewOnly);
       final scope = buildSqlWorkingDirectoryScopeClause([

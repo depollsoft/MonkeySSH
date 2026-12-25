@@ -173,23 +173,13 @@ final class _PiSessionDiscoveryAdapter extends _AgentSessionDiscoveryAdapter {
     AgentSessionDiscoveryService service,
     SshSession session,
     _AgentSessionDiscoveryRequest request,
-  ) => _discoverPiSessions(
-    service,
-    session,
-    request.workingDirectory,
-    request.relatedWorkingDirectories,
-    request.max,
-    previewOnly: request.previewOnly,
-  );
-
-  Future<_ToolDiscoveryResult> _discoverPiSessions(
-    AgentSessionDiscoveryService service,
-    SshSession session,
-    String? workingDirectory,
-    List<String> relatedWorkingDirectories,
-    int max, {
-    bool previewOnly = false,
-  }) async {
+  ) async {
+    final _AgentSessionDiscoveryRequest(
+      :workingDirectory,
+      :relatedWorkingDirectories,
+      :max,
+      :previewOnly,
+    ) = request;
     try {
       final scanLimit = _sessionScanLimit(max, previewOnly: previewOnly);
       final metadataReadLimit = _sessionMetadataReadLimit(
@@ -243,19 +233,14 @@ final class _PiSessionDiscoveryAdapter extends _AgentSessionDiscoveryAdapter {
         }
         try {
           final header = parsePiSessionHeader(snapshot.content);
-          final sessionId = header.sessionId?.trim();
-          final sessionWorkingDirectory = header.workingDirectory?.trim();
-          if (sessionId == null ||
-              sessionId.isEmpty ||
-              sessionWorkingDirectory == null ||
-              sessionWorkingDirectory.isEmpty) {
+          if (!header.valid) {
             hadError = true;
             continue;
           }
           rows.add((
             file: file,
-            id: sessionId,
-            cwd: sessionWorkingDirectory,
+            id: header.sessionId!,
+            cwd: header.workingDirectory!,
             // The header timestamp is creation time. File mtime tracks the
             // latest turn and is therefore the picker ordering authority.
             at: file.modifiedAt ?? header.createdAt,

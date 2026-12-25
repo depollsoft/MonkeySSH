@@ -200,23 +200,13 @@ final class _CodexSessionDiscoveryAdapter
     AgentSessionDiscoveryService service,
     SshSession session,
     _AgentSessionDiscoveryRequest request,
-  ) => _discoverCodexSessions(
-    service,
-    session,
-    request.workingDirectory,
-    request.relatedWorkingDirectories,
-    request.max,
-    previewOnly: request.previewOnly,
-  );
-
-  Future<_ToolDiscoveryResult> _discoverCodexSessions(
-    AgentSessionDiscoveryService service,
-    SshSession session,
-    String? workingDirectory,
-    List<String> relatedWorkingDirectories,
-    int max, {
-    bool previewOnly = false,
-  }) async {
+  ) async {
+    final _AgentSessionDiscoveryRequest(
+      :workingDirectory,
+      :relatedWorkingDirectories,
+      :max,
+      :previewOnly,
+    ) = request;
     try {
       final scanLimit = _sessionScanLimit(max, previewOnly: previewOnly);
       final metadataReadLimit = _sessionMetadataReadLimit(
