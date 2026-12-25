@@ -1349,11 +1349,12 @@ class RemoteFileService {
         // The rename waits for all of these, so they share a round trip. A
         // change of owner clears setuid and setgid. A server that answers out
         // of order could then drop them, so those files go one at a time.
+        final inTurn = (mode?.value ?? 0) & _setIdBits != 0;
         final replies = _sendTogether([
           temporaryFile.close,
           for (final attrs in access) () => sftp.setStat(temporaryPath, attrs),
           () async => beforeReplace?.call(),
-        ], inTurn: (mode?.value ?? 0) & _setIdBits != 0);
+        ], inTurn: inTurn);
         // A failed close can mean a full disk, where writing in place would
         // destroy the original, so it counts before a refused owner or mode.
         await replies.first;
@@ -1362,6 +1363,9 @@ class RemoteFileService {
             await reply;
           }
         } on SftpStatusError {
+          // A change the check already saw ends the save, although writing in
+          // place checks again. In turn, that check was never sent.
+          if (!inTurn) await replies.last;
           return await writeInPlace();
         }
         await replies.last;

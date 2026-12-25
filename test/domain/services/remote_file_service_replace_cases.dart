@@ -245,6 +245,29 @@ void registerRemoteFileServiceReplaceTests() {
       });
     }
 
+    test(
+      'a change seen by the first check prevents the in-place write',
+      () async {
+        sftp.failures['chown'] = denied;
+        var checks = 0;
+        final result = service.replaceFileBytes(
+          sftp: sftp,
+          remotePath: _path,
+          bytes: Uint8List.fromList([9]),
+          beforeReplace: () async {
+            await sftp.stat(_path);
+            // The file looks unchanged again by the second check.
+            if (++checks == 1) throw const FormatException('changed');
+          },
+        );
+        final trips = await sftp.drive(result);
+        await expectLater(result, throwsFormatException);
+        expect(checks, 1);
+        expect(trips.expand((trip) => trip), isNot(contains('truncate')));
+        expectUntouched();
+      },
+    );
+
     test('the in-place write heeds its own check, not the first', () async {
       sftp.failures['chown'] = denied;
       // Another program writes right after the first check is answered.
