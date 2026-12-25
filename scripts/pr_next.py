@@ -113,13 +113,12 @@ def current_run(pr: dict) -> list[dict]:
         if run and run['workflow']['name'] == 'CI':
             runs.setdefault(run['databaseId'], []).append(check)
     real = [jobs for jobs in runs.values() if any(job['name'] != 'CI' and job['conclusion'] != 'SKIPPED' for job in jobs)]
+    return max(real, key=lambda jobs: (any(job['status'] != 'COMPLETED' for job in jobs), last_start(jobs)), default=[])
 
-    def last_start(jobs: list[dict]) -> tuple[bool, str]:
-        # A run keeps its creation time when it is run again.
-        return (any(job['status'] != 'COMPLETED' for job in jobs),
-                max(job['startedAt'] or job['checkSuite']['workflowRun']['createdAt'] for job in jobs))
 
-    return max(real, key=last_start, default=[])
+def last_start(jobs: list[dict]) -> str:
+    """When the newest job of a run began. The run itself keeps its creation time when it is run again."""
+    return max(job['startedAt'] or job['checkSuite']['workflowRun']['createdAt'] for job in jobs)
 
 
 def ci_state(pr: dict, now: datetime) -> tuple[str, list[str]]:
@@ -128,7 +127,7 @@ def ci_state(pr: dict, now: datetime) -> tuple[str, list[str]]:
     asked = max((event['createdAt'] for event in events(pr, 'LabeledEvent') if event['label']['name'] == 'ready-for-ci'), default='')
     # CI takes the label off as it starts, but it can fail to. Then the run is newer than the label.
     if 'ready-for-ci' in [label['name'] for label in pr['labels']['nodes']] and (
-            not jobs or jobs[0]['checkSuite']['workflowRun']['createdAt'] < asked):
+            not jobs or last_start(jobs) < asked):
         stuck = asked and now - datetime.fromisoformat(asked.replace('Z', '+00:00')) > LABEL_PATIENCE
         return 'did not start' if stuck else 'about to start', []
     failed = [job for job in jobs if job['conclusion'] in FAILED]

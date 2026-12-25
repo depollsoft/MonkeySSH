@@ -125,6 +125,8 @@ class AssessTest(unittest.TestCase):
 
     def test_a_label_that_ci_failed_to_take_off_holds_nothing_up(self):
         self.assert_next(pull(checks=passed(2), labels=READY, events=[labelled(1)]), False, 'CI passed')
+        rerun = [check('Tests', run=1, hour=3), check('CI', run=1, hour=3)]
+        self.assert_next(pull(checks=rerun, labels=READY, events=[labelled(2)]), False, 'CI passed')
 
     def test_does_not_offer_the_merge_before_the_review(self):
         self.assert_next(pull(OLD, checks=passed()), True, 'Wait for Copilot')
