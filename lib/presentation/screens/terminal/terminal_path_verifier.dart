@@ -13,6 +13,10 @@ import 'terminal_screen_policy.dart';
 const _maxVerifiedTerminalPathCacheEntries = 1024;
 const _maxPendingTerminalPathVerifications = 128;
 const _terminalPathVerificationTimeout = Duration(seconds: 5);
+
+/// Longest wait for one reply while the server still answers other requests.
+/// Leaves a server that needs a second for each check time for sixteen.
+const _terminalPathVerificationLongestWait = Duration(seconds: 20);
 const _terminalPathVerificationChannelBackoff = Duration(seconds: 10);
 const _terminalPathVerificationBatchDelay = Duration(milliseconds: 50);
 
@@ -405,18 +409,21 @@ class TerminalPathVerifier {
 
   /// Waits for [request] until the server has sent no reply at all for the
   /// timeout. A server that answers one request after the other reaches the
-  /// last of several only after the rest, which is not a failure.
+  /// last of several only after the rest, which is not a failure. One that
+  /// never answers [request] but keeps answering others is given up on later.
   Future<T> _awaitTerminalPathVerificationReply<T>(Future<T> request) async {
     final silence = Completer<T>();
+    void giveUp() {
+      if (!silence.isCompleted) {
+        silence.completeError(TimeoutException('No SFTP reply'));
+      }
+    }
+
+    final limit = Timer(_terminalPathVerificationLongestWait, giveUp);
     Timer? timeout;
     void restart() {
       timeout?.cancel();
-      timeout = Timer(
-        _terminalPathVerificationTimeout,
-        () => silence.completeError(
-          TimeoutException('No SFTP reply', _terminalPathVerificationTimeout),
-        ),
-      );
+      timeout = Timer(_terminalPathVerificationTimeout, giveUp);
     }
 
     restart();
@@ -426,6 +433,7 @@ class TerminalPathVerifier {
     } finally {
       _restartReplyTimeouts.remove(restart);
       timeout?.cancel();
+      limit.cancel();
     }
   }
 
@@ -594,9 +602,14 @@ class TerminalPathVerifier {
       }
 
       final batch = Completer<void>();
+      // Paths queued after the client was dropped wait for the next batch,
+      // which opens a new one.
+      bool canCheckMore() =>
+          !batch.isCompleted &&
+          identical(sftp, _terminalPathVerificationSftp) &&
+          _pendingTerminalPathVerifications.isNotEmpty;
       Future<void> verifyPaths() async {
-        while (!batch.isCompleted &&
-            _pendingTerminalPathVerifications.isNotEmpty) {
+        while (canCheckMore()) {
           if (!ownsScope()) return;
           final entry = _pendingTerminalPathVerifications.entries.first;
           _pendingTerminalPathVerifications.remove(entry.key);
@@ -649,9 +662,8 @@ class TerminalPathVerifier {
 
       var running = 0;
       void startChecks() {
-        while (!batch.isCompleted &&
-            running < _maxConcurrentTerminalPathVerifications &&
-            _pendingTerminalPathVerifications.isNotEmpty) {
+        while (canCheckMore() &&
+            running < _maxConcurrentTerminalPathVerifications) {
           running++;
           verifyPaths().then(
             (_) {

@@ -1021,6 +1021,48 @@ void registerTerminalPathVerifierTests() {
         );
       });
 
+      test('a check that is never answered ends while others are', () {
+        withScreen(
+          ['lib/silent.txt'],
+          (_, path) => path.endsWith('silent.txt')
+              ? Completer<SftpFileAttrs>().future
+              : Future.delayed(
+                  const Duration(milliseconds: 100),
+                  SftpFileAttrs.new,
+                ),
+          (async, verifier, sftp, _) {
+            for (var second = 0; second < 20; second++) {
+              verifier.primeTerminalFilePathVerification('lib/$second.txt');
+              async.elapse(const Duration(seconds: 1));
+            }
+            verifyNever(sftp.close);
+            async.elapse(const Duration(milliseconds: 100));
+            verify(sftp.close).called(1);
+          },
+        );
+      });
+
+      test('paths queued after the client was dropped are still checked', () {
+        withScreen(
+          ['lib/slow.txt'],
+          (_, path) => Future.delayed(
+            Duration(milliseconds: path.endsWith('slow.txt') ? 1000 : 100),
+            SftpFileAttrs.new,
+          ),
+          (async, verifier, _, _) {
+            async.elapse(const Duration(milliseconds: 200));
+            verifier
+              ..disposeTerminalPathVerificationSftp()
+              ..primeTerminalFilePathVerification('lib/later.txt');
+            async.elapse(const Duration(seconds: 2));
+            expect(
+              verifier.isInteractiveTerminalFilePath('lib/later.txt'),
+              isTrue,
+            );
+          },
+        );
+      });
+
       test('short batches share one refresh limit and lose no result', () {
         withScreen(['lib/first.txt'], (_, _) async => SftpFileAttrs(), (
           async,
