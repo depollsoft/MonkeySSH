@@ -738,8 +738,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: linux
-            os: ubicloud-standard-8
+          # Each Linux entry runs every fourth test. The first one also does
+          # the formatting and vet checks.
+          - name: linux 1/4
+            os: ubicloud-standard-4
+            shard: 0
+            checks: true
+          - name: linux 2/4
+            os: ubicloud-standard-4
+            shard: 1
+          - name: linux 3/4
+            os: ubicloud-standard-4
+            shard: 2
+          - name: linux 4/4
+            os: ubicloud-standard-4
+            shard: 3
           - name: windows
             os: windows-2025
     defaults:
@@ -756,7 +769,7 @@ jobs:
       - name: Fetch MonkeyMux assets
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ matrix.name == 'linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
+          source: ${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       - uses: actions/setup-go@v7.1.0
@@ -767,13 +780,13 @@ jobs:
       # Prevent cmd/go's 5-day GOCACHE trim from deleting -race / cross-GOOS
       # entries when go vet runs first on a cache archive older than 5 days.
       - name: Refresh restored Go build cache timestamps
-        if: matrix.name == 'linux'
+        if: runner.os == 'Linux'
         run: find "$(go env GOCACHE)" -type f -exec touch -c {} + 2>/dev/null || true
 
       # Checked on Linux only: the repository has no .gitattributes, so a
       # Windows runner checks out CRLF and gofmt would flag every file.
       - name: Check formatting
-        if: matrix.name == 'linux'
+        if: matrix.checks
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -783,8 +796,9 @@ jobs:
           fi
 
       - name: Vet
+        if: matrix.checks || runner.os == 'Windows'
         run: |
-          if [ "${{ matrix.name }}" = "linux" ]; then
+          if [ "$RUNNER_OS" = "Linux" ]; then
             go vet ./...
           else
             CGO_ENABLED=0 go vet ./...
@@ -795,9 +809,11 @@ jobs:
       # CGO_ENABLED=1 when gcc is on PATH, and a blocking ConPTY close under
       # cgo can stall `go test` until the job is cancelled.
       - name: Test
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          if [ "${{ matrix.name }}" = "linux" ]; then
-            go test -race ./...
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python3 ../../scripts/ci_go_test_shard.py --total-shards 4 --shard-index "$SHARD"
           else
             CGO_ENABLED=0 go test -timeout 8m -count=1 ./...
           fi
@@ -805,7 +821,7 @@ jobs:
       # Vet the platform-gated sources (including their tests) that this
       # runner's own GOOS excludes from the checks above.
       - name: Vet other platforms
-        if: matrix.name == 'linux'
+        if: matrix.checks
         run: |
           pids=()
           for goos in darwin windows; do

@@ -176,7 +176,9 @@ def classify(paths):
         )
         result['windows'] |= windows_test_input
         result['windows_native'] |= path in WINDOWS_TEST_INPUTS
-        result['go'] |= daemon or payload or contract or path == '.github/workflows/ci.yml'
+        result['go'] |= daemon or payload or contract or path in {
+            '.github/workflows/ci.yml', 'scripts/ci_go_test_shard.py',
+        }
         result['functions'] |= (
             path.startswith('functions/')
             or path in FUNCTIONS_PATHS

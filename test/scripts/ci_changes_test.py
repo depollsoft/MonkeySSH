@@ -806,7 +806,7 @@ class WorkflowContractsTest(unittest.TestCase):
         )
         self.assertEqual(
             go_fetch['with']['source'],
-            "${{ matrix.name == 'linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}",
+            "${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}",
         )
         # Build Android caches the Android NDK in background alongside CMake.
         android_steps = jobs['build-android']['steps']
@@ -960,6 +960,32 @@ class WorkflowContractsTest(unittest.TestCase):
             'flutter-test-failures-${{ matrix.shard-index }}',
             'monkeymux-assets', 'terminal-test-failures',
         ])
+
+    def test_go_suite_runs_every_test_in_exactly_one_linux_shard(self):
+        import ci_go_test_shard as sharder
+        job = self.workflows['ci.yml']['jobs']['go-test']
+        entries = job['strategy']['matrix']['include']
+        linux = [entry for entry in entries if 'shard' in entry]
+        self.assertEqual([entry['shard'] for entry in linux], list(range(len(linux))))
+        self.assertTrue(all(entry['os'].startswith('ubicloud-') for entry in linux))
+        # A missing matrix value equals 0 in an `if:`, so the Linux-only checks
+        # hang on a flag that Windows lacks, not on the shard number.
+        self.assertEqual([entry.get('checks') for entry in linux], [True] + [None] * (len(linux) - 1))
+        self.assertEqual([entry for entry in entries if 'shard' not in entry],
+                         [{'name': 'windows', 'os': 'windows-2025'}])
+        steps = {step.get('name'): step for step in job['steps']}
+        self.assertEqual(steps['Check formatting']['if'], 'matrix.checks')
+        self.assertEqual(steps['Vet other platforms']['if'], 'matrix.checks')
+        self.assertEqual(steps['Vet']['if'], "matrix.checks || runner.os == 'Windows'")
+        self.assertIn(f'ci_go_test_shard.py --total-shards {len(linux)} ', steps['Test']['run'])
+        self.assertNotIn('if', steps['Test'])
+        self.assertTrue(changes.classify(['scripts/ci_go_test_shard.py'])['go'])
+
+        listing = 'TestA\nTestB\nExampleC\nFuzzD\nTestE\nok  \texample.com/pkg\t0.1s\n?   \texample.com/x\t[no test files]\n'
+        names = sharder.parse_names(listing)
+        self.assertEqual(names, ['TestA', 'TestB', 'ExampleC', 'FuzzD', 'TestE'])
+        shards = [sharder.select_shard(names, 4, index) for index in range(4)]
+        self.assertEqual(sorted(name for shard in shards for name in shard), sorted(names))
 
     def test_flutter_setup_is_shared_and_pins_the_action(self):
         action = json.loads(subprocess.check_output(
