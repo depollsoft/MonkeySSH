@@ -485,6 +485,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
       final stagingFolder = staging = await (await getTemporaryDirectory())
           .createTemp('sftp-export-');
       final downloadProgress = activeProgress!;
+      final locals = <int, File>{};
       final report = await runSftpBatch<RemoteFileSelection>(
         items: files,
         nameOf: resultNameOf,
@@ -492,6 +493,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         maxConcurrent: sftpBatchMaxConcurrentFiles,
         maxBytesInFlight: _batchDownloadBytesInFlight,
         sizeOf: (file) => file.sizeBytes,
+        retryRefused: true,
         run: (file, index) async {
           downloadProgress.start(
             index,
@@ -502,8 +504,9 @@ extension _SftpScreenBatchActions on _SftpScreenState {
           // from two remote folders stay apart (the iOS share sheet and
           // destination folders identify files by base name), and names
           // holding `\\` or `:` cannot point outside it. The name is taken
-          // at once, as other files download at the same time.
-          final local = File(
+          // at once, as other files download at the same time, and kept for
+          // another try.
+          final local = locals[index] ??= File(
             reserveLocalExportPath(stagingFolder.path, file.displayName),
           );
           final cancelToken = RemoteFileDownloadCancelToken();
@@ -516,13 +519,6 @@ extension _SftpScreenBatchActions on _SftpScreenState {
               onProgress: (bytes) => downloadProgress.updateBytes(index, bytes),
               cancelToken: cancelToken,
             );
-          } on Object {
-            try {
-              await local.delete();
-            } on FileSystemException {
-              // The staging folder is removed as a whole later.
-            }
-            rethrow;
           } finally {
             removeCancel();
           }

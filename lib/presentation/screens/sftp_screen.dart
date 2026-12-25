@@ -3135,6 +3135,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final destinationDirectory = _currentPath;
+    final linkNames = [
+      for (final entry in _files)
+        if (entry.attr.isSymbolicLink) entry.filename,
+    ];
     final telemetryService = ref.read(telemetryServiceProvider);
     final remoteFileService = ref.read(remoteFileServiceProvider);
     late final List<PlatformFile> result;
@@ -3186,7 +3190,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final startedAt = DateTime.now();
     final targets = sftpUploadTargetKeys([
       for (final file in selectedFiles) file.name,
+      ...linkNames,
     ]);
+    final linkTargets = targets.skip(selectedFiles.length).toSet();
     int? sizeBytes = 0;
     final uploads = <({PlatformFile file, int? size, String target})>[];
     for (final (index, file) in selectedFiles.indexed) {
@@ -3211,8 +3217,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       total: selectedFiles.length,
     );
     _beginBatch(progress);
-    // Whether each target existed when its upload was first tried.
-    final targetExisted = <int, bool>{};
+    // What was at each target when its upload was first tried.
+    final firstEntries = <int, SftpFileAttrs?>{};
     final SftpBatchReport report;
     try {
       // A failure stops the batch: the rest usually fail the same way, and a
@@ -3227,19 +3233,23 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         maxBytesInFlight: RemoteFileService.maxInFlightUploadBytes,
         sizeOf: (upload) => upload.size,
         targetOf: (upload) => upload.target,
+        // A link can lead to a file that another upload of the batch writes.
+        mustRunAlone: (upload) => linkTargets.contains(upload.target),
+        retryRefused: true,
         run: (upload, index) async {
           final (:file, size: totalBytes, target: _) = upload;
           final remotePath = joinRemotePath(destinationDirectory, file.name);
           final entry = await _remoteEntryAttrs(sftp, remotePath);
           final existed = entry != null;
-          final existedBefore = targetExisted[index];
-          targetExisted[index] = existed;
-          if (existedBefore == null) {
-            // A link can lead to a file that another upload is writing.
-            if (entry != null && entry.isSymbolicLink && uploads.length > 1) {
+          if (!firstEntries.containsKey(index)) {
+            firstEntries[index] = entry;
+            // The folder showed no link here, so others may be running.
+            if (entry != null &&
+                entry.isSymbolicLink &&
+                !linkTargets.contains(upload.target)) {
               throw const SftpBatchRunAloneException();
             }
-          } else if (existedBefore != existed) {
+          } else if (!isSameSftpEntry(firstEntries[index], entry)) {
             // The first try or another program changed what is there, so
             // this is no longer the upload that was asked for.
             throw const SftpBatchItemFailure('The server refused it');

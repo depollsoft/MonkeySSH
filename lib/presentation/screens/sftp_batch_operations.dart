@@ -253,13 +253,14 @@ const sftpBatchMaxConcurrentFiles = 16;
 /// Items start in order, up to [maxConcurrent] at once. With [sizeOf], an item
 /// starts beside others only while their sizes add up to at most
 /// [maxBytesInFlight], so a large file, or one of unknown size, has the
-/// connection to itself. Items with the same [targetOf] run one after the
-/// other.
+/// connection to itself, as does one that [mustRunAlone]. Items with the same
+/// [targetOf] run one after the other.
 ///
 /// A server may refuse an item only because others are in progress, for
-/// example when it runs out of file handles. An item that fails that way is
-/// run once more with nothing beside it, and if that works, fewer items run
-/// at once from then on.
+/// example when it runs out of file handles. With [retryRefused], an item that
+/// fails that way is run once more with nothing beside it, and if that works,
+/// fewer items run at once from then on. [run] must then check that the other
+/// try still means the same.
 ///
 /// After a cancellation nothing starts any more, and every item that did not
 /// complete is skipped. With [stopOnFailure], the first item runs alone until
@@ -274,13 +275,17 @@ Future<SftpBatchReport> runSftpBatch<T>({
   int maxConcurrent = 1,
   int maxBytesInFlight = 0,
   int? Function(T item)? sizeOf,
+  bool Function(T item)? mustRunAlone,
   Object Function(T item)? targetOf,
+  bool retryRefused = false,
 }) async {
   if (items.isEmpty) return const SftpBatchReport([]);
   final results = List<SftpBatchItemResult?>.filled(items.length, null);
   final running = <int, _SftpBatchRun>{};
-  // Items to run again alone, with the limit they were refused under.
-  final again = SplayTreeMap<int, int?>();
+  // Items to run again alone.
+  final again = SplayTreeSet<int>();
+  // What the server refused those items with, and the limit at that time.
+  final refusals = <int, ({SftpStatusError error, int limit})>{};
   final finished = Completer<void>();
   Object? firstError;
   // Why the items without a result were not run, once nothing may start.
@@ -293,6 +298,9 @@ Future<SftpBatchReport> runSftpBatch<T>({
   bool mayStart(_SftpBatchRun candidate) {
     if (running.isEmpty) return true;
     if (running.length >= limit || (stopOnFailure && !anyDone)) return false;
+    if (candidate.alone || running.values.any((other) => other.alone)) {
+      return false;
+    }
     var bytes = candidate.bytes;
     for (final other in running.values) {
       if (candidate.target != null && candidate.target == other.target) {
@@ -316,7 +324,7 @@ Future<SftpBatchReport> runSftpBatch<T>({
       end(SftpBatchOutcome.done);
       anyDone = true;
       // It works alone, so it was refused for running beside others.
-      if (current.refusedLimit == limit) limit = max(1, limit ~/ 2);
+      if (refusals[index]?.limit == limit) limit = max(1, limit ~/ 2);
     } on SftpBatchItemSkipped catch (skip) {
       end(SftpBatchOutcome.skipped, skip.detail);
     } on Object catch (error) {
@@ -327,12 +335,14 @@ Future<SftpBatchReport> runSftpBatch<T>({
         end(SftpBatchOutcome.skipped, 'Cancelled');
       } else if (error is SftpBatchRunAloneException) {
         runAgain = true;
-        again[index] = null;
-      } else if (current.shared &&
+        again.add(index);
+      } else if (retryRefused &&
+          current.shared &&
           error is SftpStatusError &&
           error.code == SftpStatusCode.failure) {
         runAgain = true;
-        again[index] = current.limit;
+        again.add(index);
+        refusals[index] = (error: error, limit: current.limit);
       } else {
         firstError ??= error;
         end(SftpBatchOutcome.failed, describeSftpBatchError(error));
@@ -368,28 +378,39 @@ Future<SftpBatchReport> runSftpBatch<T>({
         stopDetail = 'Cancelled';
       }
       if (stopDetail != null) break;
-      final index = again.firstKey() ?? next;
+      final runsAgain = again.isNotEmpty;
+      final index = runsAgain ? again.first : next;
       final size = sizeOf?.call(items[index]);
       final candidate = _SftpBatchRun(
         size: size,
-        bytes: sizeOf == null ? 0 : size ?? maxBytesInFlight,
+        bytes: sizeOf == null ? 0 : size ?? maxBytesInFlight + 1,
         target: targetOf?.call(items[index]),
         limit: limit,
-        refusedLimit: again[index],
+        alone: runsAgain || (mustRunAlone?.call(items[index]) ?? false),
       );
-      if (again.isNotEmpty ? running.isNotEmpty : !mayStart(candidate)) return;
-      if (again.isNotEmpty) {
+      if (!mayStart(candidate)) return;
+      if (runsAgain) {
         again.remove(index);
-        start(index, candidate);
-        return;
+      } else {
+        next++;
       }
-      next++;
       start(index, candidate);
     }
     if (running.isEmpty && !finished.isCompleted) finished.complete();
   };
   startItems();
   await finished.future;
+  // The other try never came, so the refusal is what happened.
+  for (final index in again) {
+    if (refusals[index]?.error case final error?) {
+      firstError ??= error;
+      results[index] = SftpBatchItemResult(
+        nameOf(items[index]),
+        SftpBatchOutcome.failed,
+        detail: describeSftpBatchError(error),
+      );
+    }
+  }
   return SftpBatchReport(
     [
       for (final (index, result) in results.indexed)
@@ -414,45 +435,68 @@ class _SftpBatchRun {
     required this.bytes,
     required this.target,
     required this.limit,
-    required this.refusedLimit,
+    required this.alone,
   });
 
   final int? size;
 
-  /// Bytes to count against the limit; the whole limit for an unknown size.
+  /// Bytes to count against the limit; more than the limit when unknown.
   final int bytes;
   final Object? target;
 
   /// Most items allowed at once when this one started.
   final int limit;
 
-  /// The [limit] of the run that was refused, when this is another try.
-  final int? refusedLimit;
+  /// Whether nothing may run beside this item.
+  final bool alone;
 
   /// Whether another item was in progress at any point of this run.
   bool shared = false;
 }
 
-final _combiningMark = RegExp(r'\p{M}|[\u1100-\u11FF]', unicode: true);
-final _composableText = RegExp(
-  r'(?:[\x00-\x7F]\p{M}+|[^\x00-\x7F])+',
+/// Characters that a file system which ignores how accents are encoded can
+/// store in more than one way: combining marks, Hangul parts, and characters
+/// that only exist as an alias of others.
+final _aliasedCharacter = RegExp(
+  r'[\p{M}\u0374\u0387\u1100-\u11FF\u1F00-\u1FFF\u2000\u2001\u2126\u212B'
+  r'\u2329\u232A\uF900-\uFAFF\u{2F800}-\u{2FA1F}]',
   unicode: true,
 );
+final _nonAscii = RegExp(r'[^\x00-\x7F]');
 
 /// Keys that are equal for [names] that may be one file on some server.
 ///
 /// macOS and Windows servers ignore case, Windows also trailing dots and
-/// spaces, and macOS treats composed and decomposed accents as equal. Only
-/// when a name holds a combining mark are all accented parts compared as one
-/// placeholder, which can only cost speed.
+/// spaces, and macOS how accents are encoded. Names that are not plain ASCII
+/// all get one key when the batch holds such an encoding, which can only cost
+/// speed.
 List<String> sftpUploadTargetKeys(List<String> names) {
   final folded = [
     for (final name in names)
-      name.toLowerCase().replaceAll(RegExp(r'[. ]+$'), ''),
+      name
+          // The aliases of ASCII characters.
+          .replaceAll('\u037E', ';')
+          .replaceAll('\u1FEF', '`')
+          .toUpperCase()
+          .toLowerCase()
+          .replaceAll('\u00DF', 'ss')
+          .replaceAll(RegExp(r'[. ]+$'), ''),
   ];
-  if (!folded.any(_combiningMark.hasMatch)) return folded;
-  return [for (final name in folded) name.replaceAll(_composableText, '*')];
+  if (!names.any(_aliasedCharacter.hasMatch)) return folded;
+  return [
+    for (final name in folded)
+      if (_nonAscii.hasMatch(name)) '\u0000' else name,
+  ];
 }
+
+/// Whether [before] and [after], from two looks at one path, show the same
+/// unchanged entry, or both show none.
+bool isSameSftpEntry(SftpFileAttrs? before, SftpFileAttrs? after) =>
+    before?.mode?.value == after?.mode?.value &&
+    before?.size == after?.size &&
+    before?.modifyTime == after?.modifyTime &&
+    before?.userID == after?.userID &&
+    (before == null) == (after == null);
 
 /// Whether [error] reports a user cancellation.
 bool isSftpBatchCancellation(Object error) =>

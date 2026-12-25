@@ -232,13 +232,14 @@ void registerPresentationScreensSftpBatchOperationsTests() {
               maxBytesInFlight: 1000,
               sizeOf: (item) => sizes[item],
               targetOf: (item) => targets[item],
+              retryRefused: true,
               run: (item, _) async {
                 expect(progress.cancelRequested, isFalse);
                 running.add(item);
                 expect(running.length, lessThanOrEqualTo(maxConcurrent));
                 if (running.length > 1) {
                   expect(
-                    running.fold(0, (sum, i) => sum + (sizes[i] ?? 1000)),
+                    running.fold(0, (sum, i) => sum + (sizes[i] ?? 1001)),
                     lessThanOrEqualTo(1000),
                   );
                 }
@@ -400,6 +401,7 @@ void registerPresentationScreensSftpBatchOperationsTests() {
           progress: progress,
           stopOnFailure: true,
           maxConcurrent: 16,
+          retryRefused: true,
           run: (item, _) async {
             await Future<void>.value();
             if (open == 3) {
@@ -425,6 +427,7 @@ void registerPresentationScreensSftpBatchOperationsTests() {
             items: [0, 1, 2, 3],
             nameOf: (item) => '$item',
             progress: SftpBatchProgress(verb: 'Deleting', total: 4),
+            retryRefused: true,
             maxConcurrent: 4,
             run: (item, _) async {
               tries.add(item);
@@ -441,6 +444,90 @@ void registerPresentationScreensSftpBatchOperationsTests() {
           ]);
         },
       );
+
+      test('a refusal without another try stays in the report', () async {
+        for (final cancel in [true, false]) {
+          final progress = SftpBatchProgress(verb: 'Uploading', total: 5);
+          final gates = [for (var i = 0; i < 5; i++) Completer<void>()];
+          final batch = runSftpBatch<int>(
+            items: [0, 1, 2, 3, 4],
+            nameOf: (item) => '$item',
+            progress: progress,
+            maxConcurrent: 3,
+            stopOnFailure: true,
+            retryRefused: true,
+            run: (item, _) => gates[item].future,
+          );
+          gates[0].complete();
+          await pumpEventQueue();
+          gates[1].completeError(
+            SftpStatusError(SftpStatusCode.failure, 'Failure'),
+          );
+          await pumpEventQueue();
+          if (cancel) {
+            progress.cancel();
+            gates[2].complete();
+          } else {
+            gates[2].completeError(TimeoutException('slow'));
+          }
+          gates[3].complete();
+          final report = await batch;
+          expect(report.firstError, isNotNull);
+          expect(_shown(report), [
+            ('0', SftpBatchOutcome.done, null),
+            ('1', SftpBatchOutcome.failed, 'The server refused it'),
+            if (cancel)
+              ('2', SftpBatchOutcome.done, null)
+            else
+              ('2', SftpBatchOutcome.failed, 'Timed out'),
+            ('3', SftpBatchOutcome.done, null),
+            (
+              '4',
+              SftpBatchOutcome.skipped,
+              cancel ? 'Cancelled' : 'Not attempted',
+            ),
+          ]);
+        }
+      });
+
+      test('without retryRefused a refused file is tried once', () async {
+        final tries = <int>[];
+        final report = await runSftpBatch<int>(
+          items: [0, 1, 2],
+          nameOf: (item) => '$item',
+          progress: SftpBatchProgress(verb: 'Deleting', total: 3),
+          maxConcurrent: 4,
+          run: (item, _) async {
+            tries.add(item);
+            await Future<void>.value();
+            if (item == 1) _refuse();
+          },
+        );
+        expect(tries, [0, 1, 2]);
+        expect(report.doneCount, 2);
+      });
+
+      test('a file that must run alone keeps its place', () async {
+        final started = <int>[];
+        var running = 0;
+        final report = await runSftpBatch<int>(
+          items: [0, 1, 2, 3],
+          nameOf: (item) => '$item',
+          progress: SftpBatchProgress(verb: 'Uploading', total: 4),
+          maxConcurrent: 4,
+          mustRunAlone: (item) => item == 1,
+          run: (item, _) async {
+            started.add(item);
+            running++;
+            if (item == 1) expect(running, 1);
+            await pumpEventQueue(times: 2);
+            if (item == 1) expect(running, 1);
+            running--;
+          },
+        );
+        expect(started, [0, 1, 2, 3]);
+        expect(report.allDone, isTrue);
+      });
 
       test('a file can ask to run alone', () async {
         var running = 0;
@@ -471,16 +558,26 @@ void registerPresentationScreensSftpBatchOperationsTests() {
         sftpUploadTargetKeys(['Notes.TXT', 'notes.txt', 'notes.txt.', 'b']),
         ['notes.txt', 'notes.txt', 'notes.txt', 'b'],
       );
-      final [composed, decomposed, plain] = sftpUploadTargetKeys([
-        'caf\u00e9.txt',
-        'cafe\u0301.txt',
-        'cafe.txt',
-      ]);
-      expect(composed, decomposed);
-      expect(composed, isNot(plain));
+      for (final (first, second) in [
+        ('caf\u00e9.txt', 'cafe\u0301.txt'),
+        ('\u1f71.txt', '\u03ac.txt'),
+        ('\u212b.txt', '\u00e5.txt'),
+        ('\u212a.txt', 'k.txt'),
+        ('\u1fef.txt', '`.txt'),
+        ('stra\u00dfe', 'STRASSE'),
+      ]) {
+        final [a, b, other] = sftpUploadTargetKeys([first, second, 'c.txt']);
+        expect(a, b, reason: '$first $second');
+        expect(a, isNot(other));
+      }
       expect(
-        sftpUploadTargetKeys(['\u5199\u771f.jpg', '\u65c5\u884c.jpg']).toSet(),
-        hasLength(2),
+        sftpUploadTargetKeys([
+          '\u5199\u771f.jpg',
+          '\u65c5\u884c.jpg',
+          'caf\u00e9.txt',
+          'cafe.txt',
+        ]).toSet(),
+        hasLength(4),
       );
     });
 

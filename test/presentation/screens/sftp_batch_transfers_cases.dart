@@ -36,6 +36,7 @@ class _BusyServer extends InMemorySftpClient {
   int openHandles = 0;
   int peakHandles = 0;
   int refusedOpens = 0;
+  void Function(String path)? onRefusedOpen;
   Future<void>? _lastReply;
 
   /// Applies a request, then answers it. A lost connection answers with an
@@ -88,6 +89,7 @@ class _BusyServer extends InMemorySftpClient {
   }) => request(() async {
     if (maxHandles case final most? when openHandles >= most) {
       refusedOpens++;
+      onRefusedOpen?.call(path);
       // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
     }
@@ -388,9 +390,14 @@ void registerPresentationScreensSftpBatchTransfersTests() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
-    for (final posixRename in [true, false]) {
-      testWidgets('a link and the file it leads to are written one after the '
-          'other, posix-rename: $posixRename', (tester) async {
+    for (final (posixRename, linkLast) in [
+      (true, true),
+      (true, false),
+      (false, true),
+      (false, false),
+    ]) {
+      testWidgets('a link and the file it leads to are written in order, '
+          'posix-rename: $posixRename, link last: $linkLast', (tester) async {
         final server = _BusyServer()
           ..posixRename = posixRename
           ..links['$_home/link.txt'] = '$_home/real.txt'
@@ -399,8 +406,9 @@ void registerPresentationScreensSftpBatchTransfersTests() {
           _Picker(
             files: [
               _localFile('first.txt', [0]),
-              _localFile('real.txt', [1]),
+              if (linkLast) _localFile('real.txt', [1]),
               _localFile('link.txt', [2]),
+              if (!linkLast) _localFile('real.txt', [1]),
               _localFile('other.txt', [3]),
             ],
           ),
@@ -408,16 +416,54 @@ void registerPresentationScreensSftpBatchTransfersTests() {
         await _pumpBrowser(tester, server);
         await _upload(tester);
         expect(find.text('Uploaded 4 files'), findsOneWidget);
-        expect(server.files['$_home/real.txt'], [2]);
+        expect(server.files['$_home/real.txt'], [if (linkLast) 2 else 1]);
         expect(server.links['$_home/link.txt'], '$_home/real.txt');
-        expect(server.files.keys.where((p) => p.contains('.monkeyssh')), []);
         expect(
-          server.directories.where((p) => p.contains('.monkeyssh')),
+          [
+            ...server.files.keys,
+            ...server.directories,
+          ].where((path) => path.contains('.monkeyssh')),
           isEmpty,
         );
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets('a refused replacement is not tried again on a changed file', (
+      tester,
+    ) async {
+      final server = _BusyServer()
+        ..maxHandles = 1
+        ..writeFile('$_home/a.txt', [0])
+        ..writeFile('$_home/b.txt', [0])
+        ..writeFile('$_home/c.txt', [0]);
+      // Another program changes c.txt after its first try was refused.
+      server.onRefusedOpen = (path) =>
+          server.writeFile('$_home/c.txt', [7, 7], modifyTime: server.now + 5);
+      _usePicker(
+        _Picker(
+          files: [
+            _localFile('a.txt', [1]),
+            _localFile('b.txt', [2, 2, 2]),
+            _localFile('c.txt', [3, 3, 3]),
+          ],
+        ),
+      );
+      await _pumpBrowser(tester, server);
+      await _upload(tester);
+      expect(server.refusedOpens, 1);
+      expect(server.files['$_home/a.txt'], [1]);
+      expect(server.files['$_home/b.txt'], [2, 2, 2]);
+      expect(server.files['$_home/c.txt'], [7, 7]);
+      expect(
+        find.text(
+          'Uploaded 2 of 3 files. '
+          'Upload failed. Check the connection and try again.',
+        ),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets('Cancel tells the truth about every upload in flight', (
       tester,
