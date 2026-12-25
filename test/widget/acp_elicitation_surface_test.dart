@@ -53,6 +53,18 @@ AcpSessionElicitation _url(String url, {String key = 's:url'}) => _item(key, {
   'message': 'Connect your account',
 });
 
+AcpSessionElicitation _slug() => _item('s:slug', {
+  'sessionId': 's',
+  'mode': 'form',
+  'message': 'Name the branch',
+  'requestedSchema': {
+    'type': 'object',
+    'properties': {
+      'slug': {'type': 'string', 'title': 'Slug', 'pattern': r'^[a-z-]+$'},
+    },
+  },
+});
+
 /// Claude Code's AskUserQuestion with two questions, as its ACP adapter
 /// sends it.
 AcpSessionElicitation _claudeQuestions({
@@ -432,18 +444,7 @@ void main() {
 
   testWidgets('closing during the pattern check sends nothing', (tester) async {
     final calls = _Calls();
-    final slug = _item('s:slug', {
-      'sessionId': 's',
-      'mode': 'form',
-      'message': 'Name the branch',
-      'requestedSchema': {
-        'type': 'object',
-        'properties': {
-          'slug': {'type': 'string', 'title': 'Slug', 'pattern': r'^[a-z-]+$'},
-        },
-      },
-    });
-    await tester.pumpWidget(_host(calls, items: [slug]));
+    await tester.pumpWidget(_host(calls, items: [_slug()]));
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'fix-payments');
@@ -653,19 +654,7 @@ void main() {
 
   testWidgets('submit checks patterns off the UI isolate', (tester) async {
     final calls = _Calls();
-    final slug = _item('s:slug', {
-      'sessionId': 's',
-      'mode': 'form',
-      'message': 'Name the branch',
-      'requestedSchema': {
-        'type': 'object',
-        'properties': {
-          'slug': {'type': 'string', 'title': 'Slug', 'pattern': r'^[a-z-]+$'},
-        },
-        'required': ['slug'],
-      },
-    });
-    await tester.pumpWidget(_host(calls, items: [slug]));
+    await tester.pumpWidget(_host(calls, items: [_slug()]));
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
 

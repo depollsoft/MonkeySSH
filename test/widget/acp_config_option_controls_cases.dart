@@ -10,6 +10,17 @@ import 'package:monkeyssh/presentation/widgets/acp_config_option_controls.dart';
 import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
+const _modelOption = AcpSelectConfigOption(
+  id: 'model',
+  name: 'Model',
+  category: 'model',
+  currentValue: 'fast',
+  options: [
+    AcpConfigValue(value: 'fast', name: 'Fast'),
+    AcpConfigValue(value: 'smart', name: 'Smart'),
+  ],
+);
+
 Future<void> _pump(
   WidgetTester tester,
   Widget child, {
@@ -32,16 +43,7 @@ void registerAcpConfigOptionControlsTests() {
           tester,
           AcpConfigOptionControls(
             options: const [
-              AcpSelectConfigOption(
-                id: 'model',
-                name: 'Model',
-                category: 'model',
-                currentValue: 'fast',
-                options: [
-                  AcpConfigValue(value: 'fast', name: 'Fast'),
-                  AcpConfigValue(value: 'smart', name: 'Smart'),
-                ],
-              ),
+              _modelOption,
               AcpBooleanConfigOption(
                 id: 'yolo',
                 name: 'Auto-approve',
@@ -260,18 +262,7 @@ void registerAcpConfigOptionControlsTests() {
       await _pump(
         tester,
         AcpConfigOptionControls(
-          options: const [
-            AcpSelectConfigOption(
-              id: 'model',
-              name: 'Model',
-              category: 'model',
-              currentValue: 'fast',
-              options: [
-                AcpConfigValue(value: 'fast', name: 'Fast'),
-                AcpConfigValue(value: 'smart', name: 'Smart'),
-              ],
-            ),
-          ],
+          options: const [_modelOption],
           onSetConfigOption: (id, value) async => calls.add((id, value)),
         ),
       );

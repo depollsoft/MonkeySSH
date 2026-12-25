@@ -29,6 +29,8 @@ Future<void> _pumpThread(
   Map<String, List<AcpForkPoint>> forkPoints = const {},
   Size size = const Size(400, 800),
   double textScale = 1,
+  ScrollController? controller,
+  bool followTail = false,
   Widget? below,
 }) async {
   FluttyTheme.debugUseSystemFonts = true;
@@ -49,6 +51,8 @@ Future<void> _pumpThread(
             children: [
               Expanded(
                 child: AcpMessageThread(
+                  controller: controller,
+                  followTail: followTail,
                   entries: entries,
                   entryActions: AcpEntryActions(
                     forkPoints: forkPoints,
@@ -527,35 +531,10 @@ void registerWidgetAcpEntryActionsTests() {
     testWidgets('a corner reaching into the row above leaves its taps', (
       tester,
     ) async {
-      FluttyTheme.debugUseSystemFonts = true;
-      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-      tester.view.physicalSize = const Size(400, 800);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: FluttyTheme.light,
-          home: MediaQuery(
-            data: const MediaQueryData(
-              size: Size(400, 800),
-              textScaler: TextScaler.linear(8 / 15),
-            ),
-            child: Scaffold(
-              body: AcpMessageThread(
-                entries: [
-                  _reply('msg-1', '${List.filled(60, 'w').join(' ')} end'),
-                  _reply('msg-2', 'Next.'),
-                ],
-                entryActions: AcpEntryActions(
-                  onCopy: (text, label) {},
-                  now: () => _now,
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpThread(tester, [
+        _reply('msg-1', '${List.filled(60, 'w').join(' ')} end'),
+        _reply('msg-2', 'Next.'),
+      ], textScale: 8 / 15);
       final row = tester.getRect(find.byType(AcpTrailingCorner).first);
       final below = tester.getRect(_corner.last);
       // The second reply's tap area reaches up into the first reply.
@@ -575,39 +554,19 @@ void registerWidgetAcpEntryActionsTests() {
     testWidgets('a corner hanging across the earlier history seam', (
       tester,
     ) async {
-      FluttyTheme.debugUseSystemFonts = true;
-      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-      tester.view.physicalSize = const Size(400, 600);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
       final controller = ScrollController();
       addTearDown(controller.dispose);
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: FluttyTheme.light,
-          home: MediaQuery(
-            data: const MediaQueryData(
-              size: Size(400, 600),
-              textScaler: TextScaler.linear(8 / 15),
-            ),
-            child: Scaffold(
-              body: AcpMessageThread(
-                controller: controller,
-                followTail: true,
-                entries: [
-                  for (var i = 0; i < 200; i++)
-                    _reply('msg-$i', '${List.filled(30, 'w').join(' ')} $i'),
-                ],
-                entryActions: AcpEntryActions(
-                  onCopy: (text, label) {},
-                  now: () => _now,
-                ),
-              ),
-            ),
-          ),
-        ),
+      await _pumpThread(
+        tester,
+        [
+          for (var i = 0; i < 200; i++)
+            _reply('msg-$i', '${List.filled(30, 'w').join(' ')} $i'),
+        ],
+        size: const Size(400, 600),
+        textScale: 8 / 15,
+        controller: controller,
+        followTail: true,
       );
-      await tester.pumpAndSettle();
       controller.jumpTo(-120);
       await tester.pumpAndSettle();
 
