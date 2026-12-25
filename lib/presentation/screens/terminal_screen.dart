@@ -17653,7 +17653,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       keyboardAppearance: keyboardAppearance,
       padding: terminalViewportPadding,
       resizeTerminalToViewport: !clipsMonkeyMuxSharedGrid,
-      notifyPixelSizeChanges: !clipsMonkeyMuxSharedGrid,
       deleteDetection: !isMobile,
       autofocus: !isMobile,
       readOnly: _isRestartingActiveTerminalWindow,

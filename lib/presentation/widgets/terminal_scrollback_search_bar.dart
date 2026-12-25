@@ -215,16 +215,12 @@ class TerminalScrollbackSearchBar extends StatefulWidget {
     super.key,
   });
 
-  /// Height of the bar at the default text size, excluding any bottom
-  /// safe-area padding. Large text makes it taller; see [heightFor].
-  static const height = 60.0;
-
   /// Largest text scale the bar follows. Past it the bar's text stops
   /// growing, so the bar never takes over a phone's terminal.
   static const maxTextScale = 2.0;
 
   /// Height of the bar when the system text scale is [textScaler], excluding
-  /// any bottom safe-area padding. It is [height] up to about 1.9x, where
+  /// any bottom safe-area padding. It is 60 px up to about 1.9x, where
   /// the query line no longer fits the 48 px field.
   static double heightFor(TextScaler textScaler) {
     final line = _queryLineExtent(_barTextScaler(textScaler));
@@ -391,9 +387,6 @@ class _TerminalScrollbackSearchBarState
   }
 
   void _handleSearchChanged() {
-    if (!mounted) {
-      return;
-    }
     final search = widget.controller;
     final revealed = search.revealRequest != _handledRevealRequest;
     if (revealed) {
