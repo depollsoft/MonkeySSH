@@ -140,6 +140,7 @@ import '../../helpers/terminal_screen_mux_fixture.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/test_slice.dart';
 import '../../helpers/tooltip_finder.dart';
+import '../../helpers/view_size.dart';
 import '../../support/fake_acp_session_manager.dart';
 import '../../support/fake_agent_worktree.dart';
 import '../../support/fake_git_working_tree_service.dart';
@@ -174,14 +175,16 @@ String _trueColorLoginShellCommand(
 // A background SSH probe opens its own non-PTY channel.
 SSHPtyConfig? _interactivePty() => any(named: 'pty', that: isNotNull);
 
+const _sshConfig = SshConnectionConfig(
+  hostname: 'terminal.example.com',
+  port: 22,
+  username: 'root',
+);
+
 void _stubTrueColorLoginShell(
   SSHClient client,
   SSHSession shell, {
-  SshConnectionConfig config = const SshConnectionConfig(
-    hostname: 'terminal.example.com',
-    port: 22,
-    username: 'root',
-  ),
+  SshConnectionConfig config = _sshConfig,
   VoidCallback? onOpen,
 }) {
   when(
@@ -555,6 +558,64 @@ class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
     when(close).thenAnswer(_completeSftpClose);
   }
+}
+
+/// A finished remote command that printed [output].
+SSHSession _execResult(String output) {
+  final channel = MockSSHSession();
+  when(() => channel.stdout)
+      .thenAnswer((_) => Stream.value(utf8.encode(output)));
+  when(() => channel.stderr).thenAnswer((_) => const Stream<Uint8List>.empty());
+  when(() => channel.done).thenAnswer((_) async {});
+  return channel;
+}
+
+/// Answers the clipboard plugins until the test ends: text with [read], if it
+/// is given, and no files, once [filesGate] completes. Passes copied text to
+/// [write].
+void _mockClipboard(
+  WidgetTester tester, {
+  String Function()? read,
+  ValueChanged<String>? write,
+  Future<void>? filesGate,
+}) {
+  const pasteboard = MethodChannel('pasteboard');
+  final messenger = tester.binding.defaultBinaryMessenger
+    ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      switch (call.method) {
+        case 'Clipboard.getData' when read != null:
+          return {'text': read()};
+        case 'Clipboard.hasStrings' when read != null:
+          return {'value': true};
+        case 'Clipboard.setData':
+          write?.call((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    })
+    ..setMockMethodCallHandler(pasteboard, (call) async {
+      if (call.method != 'files') return null;
+      await filesGate;
+      return <String>[];
+    });
+  addTearDown(
+    () => messenger
+      ..setMockMethodCallHandler(SystemChannels.platform, null)
+      ..setMockMethodCallHandler(pasteboard, null),
+  );
+}
+
+/// Records the URLs the app opens until the test ends.
+List<String> _recordLaunchedUrls(WidgetTester tester) {
+  const channel = MethodChannel('plugins.flutter.io/url_launcher');
+  final launchedUrls = <String>[];
+  final messenger = tester.binding.defaultBinaryMessenger
+    ..setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'launch') return false;
+      launchedUrls.add((call.arguments! as Map)['url']! as String);
+      return true;
+    });
+  addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  return launchedUrls;
 }
 
 class _FakeSshSession extends Fake implements SshSession {}
@@ -1283,6 +1344,22 @@ TextEditingValue _editingValue(String text, {required int selectionOffset}) =>
       ),
     );
 
+Future<void> _setThemeMode(WidgetTester tester, ThemeMode mode) =>
+    ProviderScope.containerOf(tester.element(find.byType(TerminalScreen)))
+        .read(themeModeNotifierProvider.notifier)
+        .setThemeMode(mode);
+
+MonkeyRenderTerminal _terminalRender(WidgetTester tester) => tester
+    .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+    .renderTerminal;
+
+Offset _cellCenter(WidgetTester tester, CellOffset offset) {
+  final render = _terminalRender(tester);
+  return render.localToGlobal(
+    render.getOffset(offset) + render.cellSize.center(Offset.zero),
+  );
+}
+
 /// Registers one part of the suite, or one of the [slices] of that part.
 void registerTerminalScreenTests({
   required int partIndex,
@@ -1668,20 +1745,40 @@ void registerTerminalScreenTests({
           ),
         );
         await _settle(tester);
-        return tester
-            .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-            .renderTerminal;
+        return _terminalRender(tester);
       }
 
-      Offset cellCenter(
-        MonkeyRenderTerminal renderTerminal,
-        CellOffset offset,
-      ) => renderTerminal.localToGlobal(
-        renderTerminal.getOffset(offset) +
-            renderTerminal.cellSize.center(Offset.zero),
-      );
-
       String rowLabel(int row) => 'row ${row.toString().padLeft(2, '0')}';
+
+      Terminal numberedTerminal() {
+        final terminal = Terminal(maxLines: 120);
+        for (var row = 0; row < 60; row += 1) {
+          terminal.write('${rowLabel(row)}\r\n');
+        }
+        return terminal;
+      }
+
+      // The keyboard shrinks the terminal while it is up.
+      Future<MonkeyRenderTerminal> pumpAfterKeyboardResize(
+        WidgetTester tester,
+        Terminal terminal,
+        TerminalController controller,
+      ) async {
+        for (final height in [320.0, 160.0]) {
+          await pumpSelectableTerminal(
+            tester,
+            terminal: terminal,
+            controller: controller,
+            height: height,
+          );
+        }
+        return pumpSelectableTerminal(
+          tester,
+          terminal: terminal,
+          controller: controller,
+          height: 320,
+        );
+      }
 
       testWidgets('anchors selection handles at terminal line bottoms', (
         tester,
@@ -1697,7 +1794,7 @@ void registerTerminalScreenTests({
 
         renderTerminal.dispatchSelectionEvent(
           SelectWordSelectionEvent(
-            globalPosition: cellCenter(renderTerminal, const CellOffset(2, 0)),
+            globalPosition: _cellCenter(tester, const CellOffset(2, 0)),
           ),
         );
         await tester.pump();
@@ -1718,29 +1815,13 @@ void registerTerminalScreenTests({
       testWidgets(
         'keeps updating selection when a handle is dragged above the viewport',
         (tester) async {
-          final terminal = Terminal(maxLines: 120);
-          for (var row = 0; row < 60; row += 1) {
-            terminal.write('${rowLabel(row)}\r\n');
-          }
+          final terminal = numberedTerminal();
           final controller = TerminalController();
 
-          var renderTerminal = await pumpSelectableTerminal(
+          final renderTerminal = await pumpAfterKeyboardResize(
             tester,
-            terminal: terminal,
-            controller: controller,
-            height: 320,
-          );
-          renderTerminal = await pumpSelectableTerminal(
-            tester,
-            terminal: terminal,
-            controller: controller,
-            height: 160,
-          );
-          renderTerminal = await pumpSelectableTerminal(
-            tester,
-            terminal: terminal,
-            controller: controller,
-            height: 320,
+            terminal,
+            controller,
           );
 
           final topVisibleRow = renderTerminal.getCellOffset(Offset.zero).y;
@@ -1751,28 +1832,19 @@ void registerTerminalScreenTests({
           renderTerminal
             ..dispatchSelectionEvent(
               SelectionEdgeUpdateEvent.forStart(
-                globalPosition: cellCenter(
-                  renderTerminal,
-                  CellOffset(0, endRow),
-                ),
+                globalPosition: _cellCenter(tester, CellOffset(0, endRow)),
               ),
             )
             ..dispatchSelectionEvent(
               SelectionEdgeUpdateEvent.forEnd(
-                globalPosition: cellCenter(
-                  renderTerminal,
-                  CellOffset(6, endRow),
-                ),
+                globalPosition: _cellCenter(tester, CellOffset(6, endRow)),
               ),
             );
           await tester.pump();
 
           renderTerminal.dispatchSelectionEvent(
             SelectionEdgeUpdateEvent.forStart(
-              globalPosition: cellCenter(
-                renderTerminal,
-                CellOffset(0, targetRow),
-              ),
+              globalPosition: _cellCenter(tester, CellOffset(0, targetRow)),
             ),
           );
           await tester.pump();
@@ -1786,37 +1858,21 @@ void registerTerminalScreenTests({
       testWidgets(
         'repaints controller-driven selection after keyboard-sized resize',
         (tester) async {
-          final terminal = Terminal(maxLines: 120);
-          for (var row = 0; row < 60; row += 1) {
-            terminal.write('${rowLabel(row)}\r\n');
-          }
+          final terminal = numberedTerminal();
           final controller = TerminalController();
 
-          var renderTerminal = await pumpSelectableTerminal(
+          final renderTerminal = await pumpAfterKeyboardResize(
             tester,
-            terminal: terminal,
-            controller: controller,
-            height: 320,
-          );
-          renderTerminal = await pumpSelectableTerminal(
-            tester,
-            terminal: terminal,
-            controller: controller,
-            height: 160,
-          );
-          renderTerminal = await pumpSelectableTerminal(
-            tester,
-            terminal: terminal,
-            controller: controller,
-            height: 320,
+            terminal,
+            controller,
           );
 
           expect(renderTerminal.debugNeedsPaint, isFalse);
 
           renderTerminal.dispatchSelectionEvent(
             SelectWordSelectionEvent(
-              globalPosition: cellCenter(
-                renderTerminal,
+              globalPosition: _cellCenter(
+                tester,
                 CellOffset(4, renderTerminal.getCellOffset(Offset.zero).y + 1),
               ),
             ),
@@ -1831,10 +1887,7 @@ void registerTerminalScreenTests({
       testWidgets('refreshTerminalDisplay reveals latest output', (
         tester,
       ) async {
-        final terminal = Terminal(maxLines: 120);
-        for (var row = 0; row < 60; row += 1) {
-          terminal.write('${rowLabel(row)}\r\n');
-        }
+        final terminal = numberedTerminal();
         final controller = TerminalController();
 
         await pumpSelectableTerminal(
@@ -1868,10 +1921,7 @@ void registerTerminalScreenTests({
       testWidgets('refreshTerminalDisplay relayouts without revealing output', (
         tester,
       ) async {
-        final terminal = Terminal(maxLines: 120);
-        for (var row = 0; row < 60; row += 1) {
-          terminal.write('${rowLabel(row)}\r\n');
-        }
+        final terminal = numberedTerminal();
         final controller = TerminalController();
 
         final renderTerminal = await pumpSelectableTerminal(
@@ -1901,29 +1951,13 @@ void registerTerminalScreenTests({
       testWidgets('handle drag keeps updating after keyboard-sized resize', (
         tester,
       ) async {
-        final terminal = Terminal(maxLines: 120);
-        for (var row = 0; row < 60; row += 1) {
-          terminal.write('${rowLabel(row)}\r\n');
-        }
+        final terminal = numberedTerminal();
         final controller = TerminalController();
 
-        var renderTerminal = await pumpSelectableTerminal(
+        final renderTerminal = await pumpAfterKeyboardResize(
           tester,
-          terminal: terminal,
-          controller: controller,
-          height: 320,
-        );
-        renderTerminal = await pumpSelectableTerminal(
-          tester,
-          terminal: terminal,
-          controller: controller,
-          height: 160,
-        );
-        renderTerminal = await pumpSelectableTerminal(
-          tester,
-          terminal: terminal,
-          controller: controller,
-          height: 320,
+          terminal,
+          controller,
         );
 
         final topVisibleRow = renderTerminal.getCellOffset(Offset.zero).y;
@@ -1931,7 +1965,7 @@ void registerTerminalScreenTests({
         final targetRow = topVisibleRow + 1;
 
         await tester.longPressAt(
-          cellCenter(renderTerminal, CellOffset(5, selectedRow)),
+          _cellCenter(tester, CellOffset(5, selectedRow)),
         );
         await _settle(tester);
         expect(controller.selection, isNotNull);
@@ -1948,8 +1982,7 @@ void registerTerminalScreenTests({
         );
         await tester.dragFrom(
           startHandlePosition,
-          cellCenter(renderTerminal, CellOffset(0, targetRow)) -
-              startHandlePosition,
+          _cellCenter(tester, CellOffset(0, targetRow)) - startHandlePosition,
         );
         await _settle(tester);
 
@@ -1973,6 +2006,42 @@ void registerTerminalScreenTests({
     late List<List<int>> shellWrites;
     late WakelockPlusPlatformInterface originalWakelockPlatform;
     late FakeWakelockPlusPlatform wakelockPlatform;
+
+    // Unlike the session that setUp leaves, this one has no terminal yet, so
+    // the screen opens its shell as on a new connection.
+    SshSession newSession({int connectionId = 7, SSHClient? client}) =>
+        SshSession(
+          connectionId: connectionId,
+          hostId: host.id,
+          client: client ?? sshClient,
+          config: _sshConfig,
+        );
+
+    // The next connection, whose shell stays open and prints nothing. Records
+    // the commands that open it in [commands].
+    SshSession newReconnectSession({List<String>? commands}) {
+      final client = ClosableMockSshClient();
+      final shell = MockSSHSession();
+      final done = Completer<void>();
+      final stdout = StreamController<Uint8List>.broadcast();
+      addTearDown(stdout.close);
+      when(() => client.execute(any(), pty: _interactivePty()))
+          .thenAnswer((invocation) async {
+            commands?.add(invocation.positionalArguments.single as String);
+            return shell;
+          });
+      when(() => client.shell(pty: _interactivePty()))
+          .thenAnswer((_) async => shell);
+      when(() => shell.stdout).thenAnswer((_) => stdout.stream);
+      when(() => shell.stderr)
+          .thenAnswer((_) => const Stream<Uint8List>.empty());
+      when(() => shell.done).thenAnswer((_) => done.future);
+      when(() => shell.write(any())).thenAnswer((_) {});
+      when(() => shell.resizeTerminal(any(), any(), any(), any()))
+          .thenAnswer((_) {});
+      when(shell.close).thenAnswer((_) {});
+      return newSession(connectionId: session.connectionId + 1, client: client);
+    }
 
     if (partIndex == 0) {
       test('uses terminal theme brightness for keyboard appearance', () {
@@ -2036,17 +2105,11 @@ void registerTerminalScreenTests({
         }
       });
 
-      session = SshSession(
-        connectionId: 7,
-        hostId: host.id,
-        client: sshClient,
-        config: const SshConnectionConfig(
-          hostname: 'terminal.example.com',
-          port: 22,
-          username: 'root',
-        ),
-      )..getOrCreateTerminal();
+      session = newSession()..getOrCreateTerminal();
     });
+
+    String shellOutput() =>
+        utf8.decode(shellWrites.expand((chunk) => chunk).toList());
 
     tearDown(() async {
       wakelockPlusPlatformInstance = originalWakelockPlatform;
@@ -2119,6 +2182,40 @@ void registerTerminalScreenTests({
                   initialTmuxWindowRequiresVisibleSession,
             ),
           ),
+    );
+
+    // A router showing the terminal, which can also open [other].
+    GoRouter terminalRouter(GoRoute other) {
+      final router = GoRouter(
+        initialLocation:
+            '/terminal/${host.id}?connectionId=${session.connectionId}',
+        routes: [
+          GoRoute(
+            path: '/terminal/:hostId',
+            name: Routes.terminal,
+            builder: (context, state) => TerminalScreen(
+              hostId: host.id,
+              connectionId: session.connectionId,
+            ),
+          ),
+          other,
+        ],
+      );
+      addTearDown(router.dispose);
+      return router;
+    }
+
+    GoRouter terminalAndSftpRouter(
+      void Function(Map<String, String> query) onSftpOpened,
+    ) => terminalRouter(
+      GoRoute(
+        path: '/sftp/:hostId',
+        name: Routes.sftp,
+        builder: (context, state) {
+          onSftpOpened(state.uri.queryParameters);
+          return const Scaffold(body: Text('SFTP opened'));
+        },
+      ),
     );
 
     void stubTmuxWindows(
@@ -2338,20 +2435,8 @@ void registerTerminalScreenTests({
               var reads = 0;
               final writes = <String>[];
               final activeSessions = _TestActiveSessionsNotifier(session);
-              SSHSession readResult(String text) {
-                final channel = MockSSHSession();
-                when(() => channel.stdout).thenAnswer(
-                  (_) => Stream.value(
-                    Uint8List.fromList(
-                      utf8.encode(base64Encode(utf8.encode(text))),
-                    ),
-                  ),
-                );
-                when(() => channel.stderr)
-                    .thenAnswer((_) => const Stream<Uint8List>.empty());
-                when(() => channel.done).thenAnswer((_) async {});
-                return channel;
-              }
+              SSHSession readResult(String text) =>
+                  _execResult(base64Encode(utf8.encode(text)));
 
               when(() => sshClient.execute(any(that: contains('pbpaste'))))
                   .thenAnswer((_) async {
@@ -2360,19 +2445,7 @@ void registerTerminalScreenTests({
                         ? pendingRead.future
                         : readResult('initial');
                   });
-              tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-                SystemChannels.platform,
-                (call) async {
-                  if (call.method == 'Clipboard.setData') {
-                    writes.add((call.arguments as Map)['text'] as String);
-                  }
-                  return null;
-                },
-              );
-              addTearDown(
-                () => tester.binding.defaultBinaryMessenger
-                    .setMockMethodCallHandler(SystemChannels.platform, null),
-              );
+              _mockClipboard(tester, write: writes.add);
               await pumpScreen(
                 tester,
                 activeSessions: activeSessions,
@@ -2393,12 +2466,7 @@ void registerTerminalScreenTests({
                 case 'disable':
                   session.clipboardSharingEnabled = false;
                 case 'replace':
-                  activeSessions.session = SshSession(
-                    connectionId: session.connectionId,
-                    hostId: host.id,
-                    client: sshClient,
-                    config: session.config,
-                  )..getOrCreateTerminal();
+                  activeSessions.session = newSession()..getOrCreateTerminal();
               }
               await tester.pump();
               pendingRead.complete(readResult('stale clipboard'));
@@ -2431,40 +2499,15 @@ void registerTerminalScreenTests({
                 .thenAnswer((_) async {
                   reads++;
                   await hold?.future;
-                  final channel = MockSSHSession();
-                  when(() => channel.stdout).thenAnswer(
-                    (_) => Stream.value(
-                      utf8.encode(base64Encode(utf8.encode(hostClipboard))),
-                    ),
-                  );
-                  when(() => channel.stderr)
-                      .thenAnswer((_) => const Stream<Uint8List>.empty());
-                  when(() => channel.done).thenAnswer((_) async {});
-                  return channel;
+                  return _execResult(base64Encode(utf8.encode(hostClipboard)));
                 });
-            final messenger = tester.binding.defaultBinaryMessenger;
-            const pasteboard = MethodChannel('pasteboard');
-            messenger
-              ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
-                switch (call.method) {
-                  case 'Clipboard.setData':
-                    clipboard = (call.arguments as Map)['text'] as String;
-                  case 'Clipboard.getData':
-                    return {'text': clipboard};
-                  case 'Clipboard.hasStrings':
-                    return {'value': true};
-                }
-                return null;
-              })
-              ..setMockMethodCallHandler(
-                pasteboard,
-                (call) async => call.method == 'files' ? <String>[] : null,
-              );
+            _mockClipboard(
+              tester,
+              read: () => clipboard,
+              write: (text) => clipboard = text,
+            );
             final level = UserEngagementMonitor.instance.level;
             addTearDown(() {
-              messenger
-                ..setMockMethodCallHandler(SystemChannels.platform, null)
-                ..setMockMethodCallHandler(pasteboard, null);
               level.value = UserEngagement.interacting;
               returnToForeground(tester);
             });
@@ -2513,10 +2556,7 @@ void registerTerminalScreenTests({
             await _settle(tester);
             expect(clipboard, 'new');
             if (next == 'paste') {
-              expect(
-                utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-                contains('new'),
-              );
+              expect(shellOutput(), contains('new'));
             }
             await tester.pumpWidget(const SizedBox.shrink());
             await tester.pump();
@@ -2535,28 +2575,13 @@ void registerTerminalScreenTests({
               var remoteReads = 0;
               var remoteText = 'initial remote clipboard';
               final clipboardWrites = <String>[];
-              tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-                SystemChannels.platform,
-                (call) async {
-                  if (call.method == 'Clipboard.getData') {
-                    localReads++;
-                    return {'text': 'local clipboard text'};
-                  }
-                  if (call.method == 'Clipboard.setData') {
-                    clipboardWrites.add(
-                      (call.arguments as Map<Object?, Object?>)['text']!
-                          as String,
-                    );
-                  }
-                  if (call.method == 'Clipboard.hasStrings') {
-                    return {'value': true};
-                  }
-                  return null;
+              _mockClipboard(
+                tester,
+                read: () {
+                  localReads++;
+                  return 'local clipboard text';
                 },
-              );
-              addTearDown(
-                () => tester.binding.defaultBinaryMessenger
-                    .setMockMethodCallHandler(SystemChannels.platform, null),
+                write: clipboardWrites.add,
               );
               when(() => sshClient.execute(any())).thenAnswer((
                 invocation,
@@ -2564,20 +2589,9 @@ void registerTerminalScreenTests({
                 final command = invocation.positionalArguments.single as String;
                 final isRead = command.contains('pbpaste');
                 if (isRead) remoteReads++;
-                final channel = MockSSHSession();
-                when(() => channel.stdout).thenAnswer(
-                  (_) => Stream.value(
-                    Uint8List.fromList(
-                      utf8.encode(
-                        isRead ? base64Encode(utf8.encode(remoteText)) : '',
-                      ),
-                    ),
-                  ),
+                return _execResult(
+                  isRead ? base64Encode(utf8.encode(remoteText)) : '',
                 );
-                when(() => channel.stderr)
-                    .thenAnswer((_) => const Stream<Uint8List>.empty());
-                when(() => channel.done).thenAnswer((_) async {});
-                return channel;
               });
 
               await pumpScreen(
@@ -2626,22 +2640,7 @@ void registerTerminalScreenTests({
       testWidgets(
         'stops both clipboard sync timers once the remote reports unsupported',
         (tester) async {
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            (call) async {
-              if (call.method == 'Clipboard.getData') {
-                return {'text': 'local clipboard text'};
-              }
-              if (call.method == 'Clipboard.hasStrings') {
-                return {'value': true};
-              }
-              return null;
-            },
-          );
-          addTearDown(
-            () => tester.binding.defaultBinaryMessenger
-                .setMockMethodCallHandler(SystemChannels.platform, null),
-          );
+          _mockClipboard(tester, read: () => 'local clipboard text');
           var remoteSupported = true;
           when(() => sshClient.execute(any())).thenAnswer((invocation) async {
             final command = invocation.positionalArguments.single as String;
@@ -2651,14 +2650,7 @@ void registerTerminalScreenTests({
                 : isRead
                 ? base64Encode(utf8.encode('remote text'))
                 : '';
-            final channel = MockSSHSession();
-            when(() => channel.stdout).thenAnswer(
-              (_) => Stream.value(Uint8List.fromList(utf8.encode(output))),
-            );
-            when(() => channel.stderr)
-                .thenAnswer((_) => const Stream<Uint8List>.empty());
-            when(() => channel.done).thenAnswer((_) async {});
-            return channel;
+            return _execResult(output);
           });
 
           final timers = <_TrackedPeriodicTimer>[];
@@ -2770,32 +2762,13 @@ void registerTerminalScreenTests({
         tester,
       ) async {
         var localReads = 0;
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          (call) async {
-            if (call.method == 'Clipboard.getData') {
-              localReads++;
-              return {'text': 'pasted text'};
-            }
-            if (call.method == 'Clipboard.hasStrings') return {'value': true};
-            return null;
+        _mockClipboard(
+          tester,
+          read: () {
+            localReads++;
+            return 'pasted text';
           },
         );
-        const pasteboard = MethodChannel('pasteboard');
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          pasteboard,
-          (call) async => call.method == 'files' ? <String>[] : null,
-        );
-        addTearDown(() {
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            null,
-          );
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            pasteboard,
-            null,
-          );
-        });
         await pumpScreen(tester);
         await _settle(tester);
         expect(localReads, 0);
@@ -2804,10 +2777,7 @@ void registerTerminalScreenTests({
         await tester.tap(findTooltip('Paste'));
         await _settle(tester);
         expect(localReads, 1);
-        expect(
-          utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-          contains('pasted text'),
-        );
+        expect(shellOutput(), contains('pasted text'));
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -2819,26 +2789,7 @@ void registerTerminalScreenTests({
           final png = Uint8List.fromList([
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7, //
           ]);
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            (call) async {
-              if (call.method == 'Clipboard.getData') {
-                return {'text': 'caption'};
-              }
-              if (call.method == 'Clipboard.hasStrings') return {'value': true};
-              return null;
-            },
-          );
-          const pasteboard = MethodChannel('pasteboard');
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            pasteboard,
-            (call) async => call.method == 'files' ? <String>[] : null,
-          );
-          addTearDown(() {
-            tester.binding.defaultBinaryMessenger
-              ..setMockMethodCallHandler(SystemChannels.platform, null)
-              ..setMockMethodCallHandler(pasteboard, null);
-          });
+          _mockClipboard(tester, read: () => 'caption');
           await pumpScreen(tester);
           await _settle(tester);
           // The pasteboard plugin reads images the way of the host the test
@@ -2856,9 +2807,7 @@ void registerTerminalScreenTests({
 
           // The program gets the clipboard's types, not the text, and the image
           // is not uploaded.
-          final event = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(),
-          );
+          final event = shellOutput();
           expect(event, startsWith('\x1b]5522;type=read:status=OK:pw='));
           expect(event, contains(b64('image/png text/plain\n')));
           expect(event, isNot(contains('caption')));
@@ -2874,10 +2823,7 @@ void registerTerminalScreenTests({
             b64('image/png'),
           ]);
           await _settle(tester);
-          expect(
-            utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-            contains(';${base64Encode(png)}\x1b\\'),
-          );
+          expect(shellOutput(), contains(';${base64Encode(png)}\x1b\\'));
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
         },
@@ -2890,24 +2836,7 @@ void registerTerminalScreenTests({
           'whileQueued=$whileQueued',
           (tester) async {
             String b64(String value) => base64Encode(utf8.encode(value));
-            tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-              SystemChannels.platform,
-              (call) async => switch (call.method) {
-                'Clipboard.getData' => {'text': 'caption'},
-                'Clipboard.hasStrings' => {'value': true},
-                _ => null,
-              },
-            );
-            const pasteboard = MethodChannel('pasteboard');
-            tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-              pasteboard,
-              (call) async => call.method == 'files' ? <String>[] : null,
-            );
-            addTearDown(() {
-              tester.binding.defaultBinaryMessenger
-                ..setMockMethodCallHandler(SystemChannels.platform, null)
-                ..setMockMethodCallHandler(pasteboard, null);
-            });
+            _mockClipboard(tester, read: () => 'caption');
             await pumpScreen(
               tester,
               sharedClipboard: true,
@@ -2939,9 +2868,7 @@ void registerTerminalScreenTests({
             platform.release();
             await _settle(tester);
 
-            final written = utf8.decode(
-              shellWrites.expand((chunk) => chunk).toList(),
-            );
+            final written = shellOutput();
             expect(written, isNot(contains(':pw=')));
             expect(written, contains('\x1b[200~caption\x1b[201~'));
             expect(
@@ -3032,9 +2959,7 @@ void registerTerminalScreenTests({
               await tester.tap(find.text('Insert command'));
               await _settle(tester);
             }
-            final output = utf8.decode(
-              shellWrites.expand((chunk) => chunk).toList(),
-            );
+            final output = shellOutput();
             expect(
               output,
               cancel
@@ -3076,6 +3001,14 @@ void registerTerminalScreenTests({
       }
     }
 
+    // Leaves five seconds between its keys for a test to interrupt it in.
+    Future<void> insertSlowKeysSnippet() => SnippetRepository(db).insert(
+      SnippetsCompanion.insert(
+        name: 'Slow keys',
+        command: '{key:ctrl+c}{delay:5000}{key:shift+tab}',
+      ),
+    );
+
     // Records when each shell write happened, on the test's fake clock.
     List<({Duration at, String data})> timeShellWrites(WidgetTester tester) {
       final writes = <({Duration at, String data})>[];
@@ -3090,9 +3023,6 @@ void registerTerminalScreenTests({
       });
       return writes;
     }
-
-    String shellOutput() =>
-        utf8.decode(shellWrites.expand((chunk) => chunk).toList());
 
     if (partIndex == 0) {
       for (final kitty in [false, true]) {
@@ -3253,12 +3183,7 @@ void registerTerminalScreenTests({
       testWidgets('typing in the terminal stops a running snippet sequence', (
         tester,
       ) async {
-        await SnippetRepository(db).insert(
-          SnippetsCompanion.insert(
-            name: 'Slow keys',
-            command: '{key:ctrl+c}{delay:5000}{key:shift+tab}',
-          ),
-        );
+        await insertSlowKeysSnippet();
         await pumpScreen(tester);
         await _settle(tester);
         shellWrites.clear();
@@ -3306,12 +3231,7 @@ void registerTerminalScreenTests({
       testWidgets('a snippet key sequence stops when the connection drops', (
         tester,
       ) async {
-        await SnippetRepository(db).insert(
-          SnippetsCompanion.insert(
-            name: 'Slow keys',
-            command: '{key:ctrl+c}{delay:5000}{key:shift+tab}',
-          ),
-        );
+        await insertSlowKeysSnippet();
         final activeSessions = _TestActiveSessionsNotifier(session);
         await pumpScreen(tester, activeSessions: activeSessions);
         await _settle(tester);
@@ -3480,27 +3400,7 @@ void registerTerminalScreenTests({
         tester,
       ) async {
         const url = 'https://github.com/depollsoft/MonkeySSH/pull/590';
-        const urlLauncherChannel = MethodChannel(
-          'plugins.flutter.io/url_launcher',
-        );
-        final launchedUrls = <String>[];
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          urlLauncherChannel,
-          (call) async {
-            if (call.method == 'launch') {
-              final arguments = call.arguments! as Map<Object?, Object?>;
-              launchedUrls.add(arguments['url']! as String);
-              return true;
-            }
-            return false;
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            urlLauncherChannel,
-            null,
-          ),
-        );
+        final launchedUrls = _recordLaunchedUrls(tester);
 
         await pumpScreen(tester);
         // How Copilot CLI renders links: plain text with an SGR underline and
@@ -3521,15 +3421,7 @@ void registerTerminalScreenTests({
         }
         expect(urlRow, isNonNegative);
 
-        final render = tester
-            .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-            .renderTerminal;
-        await tester.tapAt(
-          render.localToGlobal(
-            render.getOffset(CellOffset(urlCol, urlRow)) +
-                render.cellSize.center(Offset.zero),
-          ),
-        );
+        await tester.tapAt(_cellCenter(tester, CellOffset(urlCol, urlRow)));
         await _settle(tester);
 
         expect(launchedUrls, [url]);
@@ -3715,26 +3607,7 @@ void registerTerminalScreenTests({
       testWidgets('tapping an OSC 8 hyperlink opens locally without forwarding a mouse '
           'click to the host', (tester) async {
         const url = 'https://github.com/depollsoft/MonkeySSH/issues/1';
-        const urlLauncherChannel = MethodChannel(
-          'plugins.flutter.io/url_launcher',
-        );
-        final launchedUrls = <String>[];
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          urlLauncherChannel,
-          (call) async {
-            if (call.method == 'launch') {
-              launchedUrls.add((call.arguments! as Map)['url']! as String);
-              return true;
-            }
-            return false;
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            urlLauncherChannel,
-            null,
-          ),
-        );
+        final launchedUrls = _recordLaunchedUrls(tester);
 
         await pumpScreen(tester);
         // Copilot CLI emits an OSC 8 hyperlink, closes it at the end of the
@@ -3756,24 +3629,17 @@ void registerTerminalScreenTests({
           );
         await _settle(tester);
 
-        final render = tester
-            .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-            .renderTerminal;
-        Offset cellCenter(CellOffset offset) => render.localToGlobal(
-          render.getOffset(offset) + render.cellSize.center(Offset.zero),
-        );
-
         // Control: tapping an empty cell forwards an SGR mouse report, proving
         // mouse tracking is genuinely active.
         shellWrites.clear();
-        await tester.tapAt(cellCenter(const CellOffset(40, 5)));
+        await tester.tapAt(_cellCenter(tester, const CellOffset(40, 5)));
         await _settle(tester);
         final emptyForward = shellWrites.map(String.fromCharCodes).join();
         expect(emptyForward, contains('\x1b[<'));
 
         // Tapping the hyperlink label opens locally and forwards nothing.
         shellWrites.clear();
-        await tester.tapAt(cellCenter(const CellOffset(3, 3)));
+        await tester.tapAt(_cellCenter(tester, const CellOffset(3, 3)));
         await _settle(tester);
 
         expect(launchedUrls, [url]);
@@ -3784,26 +3650,7 @@ void registerTerminalScreenTests({
       testWidgets('a finger resting on a link past the tap-down delay opens it '
           'once', (tester) async {
         const url = 'https://github.com/depollsoft/MonkeySSH/issues/1';
-        const urlLauncherChannel = MethodChannel(
-          'plugins.flutter.io/url_launcher',
-        );
-        final launchedUrls = <String>[];
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          urlLauncherChannel,
-          (call) async {
-            if (call.method == 'launch') {
-              launchedUrls.add((call.arguments! as Map)['url']! as String);
-              return true;
-            }
-            return false;
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            urlLauncherChannel,
-            null,
-          ),
-        );
+        final launchedUrls = _recordLaunchedUrls(tester);
 
         await pumpScreen(tester);
         session.terminal!.write(
@@ -3812,13 +3659,7 @@ void registerTerminalScreenTests({
         );
         await _settle(tester);
 
-        final render = tester
-            .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-            .renderTerminal;
-        final link = render.localToGlobal(
-          render.getOffset(const CellOffset(3, 3)) +
-              render.cellSize.center(Offset.zero),
-        );
+        final link = _cellCenter(tester, const CellOffset(3, 3));
 
         // The selection recognizer wins the arena on touch platforms, but the
         // terminal's tap recognizer still reports its tap down after
@@ -3842,36 +3683,13 @@ void registerTerminalScreenTests({
         );
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-      testWidgets(
-        'offers reconnect when the active session disappears unexpectedly',
-        (tester) async {
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDoneCompleter = Completer<void>();
-          final reconnectStdoutController =
-              StreamController<Uint8List>.broadcast();
+      for (final (name, staleLookup) in [
+        ('the active session disappears unexpectedly', false),
+        ('the session lookup is stale', true),
+      ]) {
+        testWidgets('offers reconnect when $name', (tester) async {
           final reconnectCompleter = Completer<void>();
-          addTearDown(reconnectStdoutController.close);
-
-          _stubTrueColorLoginShell(reconnectClient, reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdoutController.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDoneCompleter.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-
-          final reconnectSession = SshSession(
-            connectionId: 8,
-            hostId: host.id,
-            client: reconnectClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
+          final reconnectSession = newReconnectSession();
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
@@ -3886,7 +3704,13 @@ void registerTerminalScreenTests({
             ),
           ).called(1);
 
-          await activeSessions.disconnect(session.connectionId);
+          if (staleLookup) {
+            activeSessions.dropSessionButKeepConnectedState(
+              session.connectionId,
+            );
+          } else {
+            await activeSessions.disconnect(session.connectionId);
+          }
           await tester.pump();
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
@@ -3908,7 +3732,7 @@ void registerTerminalScreenTests({
 
           expect(activeSessions.connectForceNewValues, <bool>[true]);
           verify(
-            () => reconnectClient.execute(
+            () => reconnectSession.client.execute(
               _trueColorLoginShellCommand(reconnectSession.config),
               pty: any(named: 'pty'),
             ),
@@ -3916,82 +3740,8 @@ void registerTerminalScreenTests({
           expect(activeSessions.disconnectedConnectionIds, <int>[
             session.connectionId,
           ]);
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.android),
-      );
-
-      testWidgets('offers reconnect when the session lookup is stale', (
-        tester,
-      ) async {
-        final reconnectClient = ClosableMockSshClient();
-        final reconnectShell = MockSSHSession();
-        final reconnectDoneCompleter = Completer<void>();
-        final reconnectStdoutController =
-            StreamController<Uint8List>.broadcast();
-        final reconnectCompleter = Completer<void>();
-        addTearDown(reconnectStdoutController.close);
-
-        _stubTrueColorLoginShell(reconnectClient, reconnectShell);
-        when(() => reconnectShell.stdout)
-            .thenAnswer((_) => reconnectStdoutController.stream);
-        when(() => reconnectShell.stderr)
-            .thenAnswer((_) => const Stream<Uint8List>.empty());
-        when(() => reconnectShell.done)
-            .thenAnswer((_) => reconnectDoneCompleter.future);
-        when(() => reconnectShell.write(any())).thenAnswer((_) {});
-
-        final reconnectSession = SshSession(
-          connectionId: 8,
-          hostId: host.id,
-          client: reconnectClient,
-          config: const SshConnectionConfig(
-            hostname: 'terminal.example.com',
-            port: 22,
-            username: 'root',
-          ),
-        );
-        final activeSessions = _TestActiveSessionsNotifier(
-          session,
-          reconnectSession: reconnectSession,
-          connectCompleter: reconnectCompleter,
-        )..disconnectedConnectionIds.add(reconnectSession.connectionId);
-
-        await pumpScreen(tester, activeSessions: activeSessions);
-        verify(
-          () => sshClient.execute(
-            _trueColorLoginShellCommand(session.config),
-            pty: any(named: 'pty'),
-          ),
-        ).called(1);
-
-        activeSessions.dropSessionButKeepConnectedState(session.connectionId);
-        await tester.pump();
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        expect(find.text('Disconnected'), findsOneWidget);
-        expect(find.text('Reconnect'), findsOneWidget);
-        expect(activeSessions.connectForceNewValues, isEmpty);
-
-        await tester.tap(find.text('Reconnect'));
-        await tester.pump();
-
-        expect(find.text('Connecting to Terminal test host'), findsOneWidget);
-        expect(find.text('Preparing connection…'), findsWidgets);
-
-        reconnectCompleter.complete();
-        await tester.pump();
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        expect(activeSessions.connectForceNewValues, <bool>[true]);
-        verify(
-          () => reconnectClient.execute(
-            _trueColorLoginShellCommand(reconnectSession.config),
-            pty: any(named: 'pty'),
-          ),
-        ).called(1);
-      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
 
       testWidgets('holds wake lock while an opted-in terminal is active', (
         tester,
@@ -4063,10 +3813,7 @@ void registerTerminalScreenTests({
           shellWrites.clear();
           session.terminal!.onOutput?.call('x');
 
-          expect(
-            utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-            'x',
-          );
+          expect(shellOutput(), 'x');
         },
       );
 
@@ -4178,20 +3925,7 @@ void registerTerminalScreenTests({
         'with the find field focused the toolbar keys act on the search, not '
         'the shell',
         (tester) async {
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            (call) async {
-              if (call.method == 'Clipboard.getData') {
-                return {'text': 'nee\ndle'};
-              }
-              if (call.method == 'Clipboard.hasStrings') return {'value': true};
-              return null;
-            },
-          );
-          addTearDown(
-            () => tester.binding.defaultBinaryMessenger
-                .setMockMethodCallHandler(SystemChannels.platform, null),
-          );
+          _mockClipboard(tester, read: () => 'nee\ndle');
           final terminal = session.terminal!;
           for (var row = 0; row < 80; row += 1) {
             terminal.write(row == 5 ? 'cat a/needle\r\n' : 'output $row\r\n');
@@ -4201,8 +3935,6 @@ void registerTerminalScreenTests({
           final scrollController = tester
               .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
               .scrollController!;
-          String shellText() =>
-              utf8.decode(shellWrites.expand((chunk) => chunk).toList());
           Future<void> tapKey(String tooltip) async {
             await tester.ensureVisible(findTooltip(tooltip));
             await tester.tap(findTooltip(tooltip));
@@ -4244,7 +3976,7 @@ void registerTerminalScreenTests({
           expect(scrollController.offset, revealed);
           expect(textField().focusNode!.hasFocus, isTrue);
           expect(textField().controller!.text, 'a/needle');
-          expect(shellText(), isEmpty);
+          expect(shellOutput(), isEmpty);
 
           // With the terminal focused, the toolbar types into the shell again.
           tester
@@ -4257,7 +3989,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tapKey('Pipe');
           await _settle(tester);
-          expect(shellText(), '|');
+          expect(shellOutput(), '|');
           expect(textField().controller!.text, 'a/needle');
 
           // From the field, Escape closes Find.
@@ -4271,7 +4003,7 @@ void registerTerminalScreenTests({
             find.byKey(const ValueKey<String>('terminal-search-bar')),
             findsNothing,
           );
-          expect(shellText(), isEmpty);
+          expect(shellOutput(), isEmpty);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -4379,6 +4111,34 @@ void registerTerminalScreenTests({
         expect(rowsWithHits(), isNot([0]));
       });
 
+      bool dotVisible(WidgetTester tester) => tester
+          .widget<Badge>(
+            find.byKey(const ValueKey('terminal-agent-updates-dot')),
+          )
+          .isLabelVisible;
+
+      _MockTmuxService tmuxForAgentUpdates() {
+        final tmuxService = _MockTmuxService();
+        when(() => tmuxService.invalidateInstalledAgentTools(any()))
+            .thenReturn(null);
+        when(() => tmuxService.prefetchInstalledAgentTools(any()))
+            .thenAnswer((_) async {});
+        return tmuxService;
+      }
+
+      List<AgentRuntimeInfo> outdatedRuntimes(
+        List<AgentRuntimeDefinition> definitions,
+      ) => [
+        for (final definition in definitions.take(2))
+          AgentRuntimeInfo(
+            definition: definition,
+            status: AgentRuntimeStatus.updateAvailable,
+            installedVersion: '1.0.0',
+            latestVersion: '1.1.0',
+            managedByPackageManager: true,
+          ),
+      ];
+
       for (final (updateAgents, adapters) in [
         (false, false),
         (true, false),
@@ -4387,36 +4147,15 @@ void registerTerminalScreenTests({
         testWidgets(
           'agent update dots route to manager and survive resume, updated=$updateAgents, adapters=$adapters',
           (tester) async {
-            tester.view.physicalSize = const Size(390, 844);
-            tester.view.devicePixelRatio = 1;
-            addTearDown(tester.view.resetPhysicalSize);
-            addTearDown(tester.view.resetDevicePixelRatio);
-            session = SshSession(
-              connectionId: session.connectionId,
-              hostId: session.hostId,
-              client: sshClient,
-              config: session.config,
-            );
+            useViewSize(tester, const Size(390, 844));
+            session = newSession();
             final management = _MockAgentManagementService();
-            final tmuxService = _MockTmuxService();
-            when(() => tmuxService.invalidateInstalledAgentTools(any()))
-                .thenReturn(null);
-            when(() => tmuxService.prefetchInstalledAgentTools(any()))
-                .thenAnswer((_) async {});
-            var runtimes = [
-              for (final definition
-                  in (adapters
-                          ? agentStandaloneAcpRuntimeDefinitions
-                          : agentCliRuntimeDefinitions)
-                      .take(2))
-                AgentRuntimeInfo(
-                  definition: definition,
-                  status: AgentRuntimeStatus.updateAvailable,
-                  installedVersion: '1.0.0',
-                  latestVersion: '1.1.0',
-                  managedByPackageManager: true,
-                ),
-            ];
+            final tmuxService = tmuxForAgentUpdates();
+            var runtimes = outdatedRuntimes(
+              adapters
+                  ? agentStandaloneAcpRuntimeDefinitions
+                  : agentCliRuntimeDefinitions,
+            );
             when(() => management.checkForUpdates(session))
                 .thenAnswer((_) async => runtimes);
             when(
@@ -4453,18 +4192,15 @@ void registerTerminalScreenTests({
                 );
               });
             }
-            const dotKey = ValueKey('terminal-agent-updates-dot');
-            bool dotVisible() =>
-                tester.widget<Badge>(find.byKey(dotKey)).isLabelVisible;
             await pumpScreen(
               tester,
               agentManagementService: management,
               tmuxService: tmuxService,
             );
-            expect(dotVisible(), isFalse);
+            expect(dotVisible(tester), isFalse);
             await tester.pump(const Duration(seconds: 10));
             await _settle(tester);
-            expect(dotVisible(), isTrue);
+            expect(dotVisible(tester), isTrue);
             final container = ProviderScope.containerOf(
               tester.element(find.byType(TerminalScreen)),
             );
@@ -4474,14 +4210,14 @@ void registerTerminalScreenTests({
                   .setEnabled(enabled: false),
             );
             await _settle(tester);
-            expect(dotVisible(), isFalse);
+            expect(dotVisible(tester), isFalse);
             unawaited(
               container
                   .read(agentUpdateNotificationsNotifierProvider.notifier)
                   .setEnabled(enabled: true),
             );
             await _settle(tester);
-            expect(dotVisible(), isTrue);
+            expect(dotVisible(tester), isTrue);
             expect(find.byType(MaterialBanner), findsNothing);
             expect(find.text('Update now'), findsNothing);
             await openTerminalOverflowMenu(tester);
@@ -4505,7 +4241,7 @@ void registerTerminalScreenTests({
             }
             await tester.pageBack();
             await _settle(tester);
-            expect(dotVisible(), !updateAgents);
+            expect(dotVisible(tester), !updateAgents);
             await tester.pumpWidget(const SizedBox.shrink());
             await _settle(tester);
             await pumpScreen(
@@ -4515,7 +4251,7 @@ void registerTerminalScreenTests({
             );
             await tester.pump(const Duration(seconds: 12));
             await _settle(tester);
-            expect(dotVisible(), !updateAgents);
+            expect(dotVisible(tester), !updateAgents);
             verify(() => management.checkForUpdates(session)).called(1);
             expect(find.byType(MaterialBanner), findsNothing);
             expect(tester.takeException(), isNull);
@@ -4527,36 +4263,15 @@ void registerTerminalScreenTests({
         testWidgets(
           'agent update dot clears after going back before manager updates finish, verifiedInPlace=$verifiedInPlace',
           (tester) async {
-            tester.view.physicalSize = const Size(390, 844);
-            tester.view.devicePixelRatio = 1;
-            addTearDown(tester.view.resetPhysicalSize);
-            addTearDown(tester.view.resetDevicePixelRatio);
-            session = SshSession(
-              connectionId: session.connectionId,
-              hostId: session.hostId,
-              client: sshClient,
-              config: session.config,
-            );
+            useViewSize(tester, const Size(390, 844));
+            session = newSession();
             final management = _MockAgentManagementService();
-            final tmuxService = _MockTmuxService();
-            when(() => tmuxService.invalidateInstalledAgentTools(any()))
-                .thenReturn(null);
-            when(() => tmuxService.prefetchInstalledAgentTools(any()))
-                .thenAnswer((_) async {});
-            var runtimes = [
-              for (final definition
-                  in (verifiedInPlace
-                          ? agentCliRuntimeDefinitions
-                          : agentStandaloneAcpRuntimeDefinitions)
-                      .take(2))
-                AgentRuntimeInfo(
-                  definition: definition,
-                  status: AgentRuntimeStatus.updateAvailable,
-                  installedVersion: '1.0.0',
-                  latestVersion: '1.1.0',
-                  managedByPackageManager: true,
-                ),
-            ];
+            final tmuxService = tmuxForAgentUpdates();
+            var runtimes = outdatedRuntimes(
+              verifiedInPlace
+                  ? agentCliRuntimeDefinitions
+                  : agentStandaloneAcpRuntimeDefinitions,
+            );
             when(() => management.checkForUpdates(session))
                 .thenAnswer((_) async => runtimes);
             when(() => management.checkForUpdates(session, forceRefresh: true))
@@ -4604,9 +4319,6 @@ void registerTerminalScreenTests({
                 );
               });
             }
-            const dotKey = ValueKey('terminal-agent-updates-dot');
-            bool dotVisible() =>
-                tester.widget<Badge>(find.byKey(dotKey)).isLabelVisible;
             await pumpScreen(
               tester,
               agentManagementService: management,
@@ -4614,7 +4326,7 @@ void registerTerminalScreenTests({
             );
             await tester.pump(const Duration(seconds: 10));
             await _settle(tester);
-            expect(dotVisible(), isTrue);
+            expect(dotVisible(tester), isTrue);
 
             await openTerminalOverflowMenu(tester);
             await tester.tap(terminalMenuItemButton('Agent management'));
@@ -4629,11 +4341,11 @@ void registerTerminalScreenTests({
               find.byKey(const ValueKey('agent-update-all')),
               findsNothing,
             );
-            expect(dotVisible(), isTrue);
+            expect(dotVisible(tester), isTrue);
 
             firstDone.complete();
             await _settle(tester);
-            expect(dotVisible(), isFalse);
+            expect(dotVisible(tester), isFalse);
             await openTerminalOverflowMenu(tester);
             expect(
               tester
@@ -4667,12 +4379,7 @@ void registerTerminalScreenTests({
       testWidgets('agent update dot follows visibility without another probe', (
         tester,
       ) async {
-        session = SshSession(
-          connectionId: session.connectionId,
-          hostId: session.hostId,
-          client: sshClient,
-          config: session.config,
-        );
+        session = newSession();
         final management = _MockAgentManagementService();
         final cli = agentCliRuntimeDefinitions.first;
         final adapter = agentStandaloneAcpRuntimeDefinitions.firstWhere(
@@ -4687,24 +4394,19 @@ void registerTerminalScreenTests({
               ),
           ],
         );
-        bool dotVisible() => tester
-            .widget<Badge>(
-              find.byKey(const ValueKey('terminal-agent-updates-dot')),
-            )
-            .isLabelVisible;
         await pumpScreen(tester, agentManagementService: management);
         await tester.pump(const Duration(seconds: 10));
         await _settle(tester);
-        expect(dotVisible(), isTrue);
+        expect(dotVisible(tester), isTrue);
         final visibility = ProviderScope.containerOf(
           tester.element(find.byType(TerminalScreen)),
         ).read(hiddenAgentToolsProvider(session.hostId).notifier);
         await visibility.setHidden(cli.tool!, hidden: true);
         await _settle(tester);
-        expect(dotVisible(), isFalse);
+        expect(dotVisible(tester), isFalse);
         await visibility.setHidden(cli.tool!, hidden: false);
         await _settle(tester);
-        expect(dotVisible(), isTrue);
+        expect(dotVisible(tester), isTrue);
         verify(() => management.checkForUpdates(session)).called(1);
       });
 
@@ -4728,11 +4430,6 @@ void registerTerminalScreenTests({
                 if (calls == 2) return Future.error(StateError('offline'));
                 return Future.value(<AgentRuntimeInfo>[]);
               });
-          bool dotVisible() => tester
-              .widget<Badge>(
-                find.byKey(const ValueKey('terminal-agent-updates-dot')),
-              )
-              .isLabelVisible;
           await pumpScreen(tester, agentManagementService: management);
           await tester.pump(const Duration(minutes: 5));
           expect(calls, 1);
@@ -4740,11 +4437,11 @@ void registerTerminalScreenTests({
           expect(calls, 1);
           first.complete([update]);
           await _settle(tester);
-          expect(dotVisible(), isTrue);
+          expect(dotVisible(tester), isTrue);
           await tester.pump(const Duration(minutes: 5));
           await _settle(tester);
           expect(calls, 2);
-          expect(dotVisible(), isTrue);
+          expect(dotVisible(tester), isTrue);
           final context = tester.element(find.byType(TerminalScreen));
           unawaited(
             Navigator.of(context).push<void>(
@@ -4788,7 +4485,7 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(minutes: 5));
           await _settle(tester);
           expect(calls, 3);
-          expect(dotVisible(), isFalse);
+          expect(dotVisible(tester), isFalse);
           expect(find.byType(MaterialBanner), findsNothing);
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump(const Duration(minutes: 5));
@@ -4862,31 +4559,7 @@ void registerTerminalScreenTests({
         'the chosen file in the SFTP editor',
         (tester) async {
           final openedQueries = <Map<String, String>>[];
-          final router = GoRouter(
-            initialLocation:
-                '/terminal/${host.id}?connectionId=${session.connectionId}',
-            routes: [
-              GoRoute(
-                path: '/terminal/:hostId',
-                name: Routes.terminal,
-                builder: (context, state) => TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                ),
-              ),
-              GoRoute(
-                path: '/sftp/:hostId',
-                name: Routes.sftp,
-                builder: (context, state) {
-                  openedQueries.add(
-                    Map<String, String>.from(state.uri.queryParameters),
-                  );
-                  return const Scaffold(body: Text('SFTP editor route'));
-                },
-              ),
-            ],
-          );
-          addTearDown(router.dispose);
+          final router = terminalAndSftpRouter(openedQueries.add);
 
           await tester.pumpWidget(
             buildScreen(child: MaterialApp.router(routerConfig: router)),
@@ -4918,7 +4591,7 @@ void registerTerminalScreenTests({
           );
           await _settle(tester);
 
-          expect(find.text('SFTP editor route'), findsOneWidget);
+          expect(find.text('SFTP opened'), findsOneWidget);
           expect(openedQueries, hasLength(1));
           expect(
             openedQueries.last['path'],
@@ -5269,32 +4942,19 @@ void registerTerminalScreenTests({
             ],
           )..getOrCreateTerminal();
           final openedLaunches = <PortForwardBrowserLaunch>[];
-          final router = GoRouter(
-            initialLocation:
-                '/terminal/${host.id}?connectionId=${session.connectionId}',
-            routes: [
-              GoRoute(
-                path: '/terminal/:hostId',
-                name: Routes.terminal,
-                builder: (context, state) => TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                ),
-              ),
-              GoRoute(
-                path: '/port-forwards/browser',
-                name: Routes.portForwardBrowser,
-                builder: (context, state) {
-                  final launch = state.extra! as PortForwardBrowserLaunch;
-                  return _RecordingPortForwardBrowserPage(
-                    launch: launch,
-                    onOpened: openedLaunches.add,
-                  );
-                },
-              ),
-            ],
+          final router = terminalRouter(
+            GoRoute(
+              path: '/port-forwards/browser',
+              name: Routes.portForwardBrowser,
+              builder: (context, state) {
+                final launch = state.extra! as PortForwardBrowserLaunch;
+                return _RecordingPortForwardBrowserPage(
+                  launch: launch,
+                  onOpened: openedLaunches.add,
+                );
+              },
+            ),
           );
-          addTearDown(router.dispose);
 
           await tester.pumpWidget(
             buildScreen(child: MaterialApp.router(routerConfig: router)),
@@ -5365,21 +5025,7 @@ void registerTerminalScreenTests({
         tester,
       ) async {
         String? copied;
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          (call) async {
-            if (call.method == 'Clipboard.setData') {
-              copied = (call.arguments as Map)['text'] as String?;
-            }
-            return null;
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            null,
-          ),
-        );
+        _mockClipboard(tester, write: (text) => copied = text);
         session.terminal!.write('alpha beta\r\n');
         await pumpScreen(tester);
         await openTerminalOverflowMenu(tester);
@@ -5391,9 +5037,7 @@ void registerTerminalScreenTests({
               .useSystemSelection,
           isTrue,
         );
-        final render = tester
-            .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-            .renderTerminal;
+        final render = _terminalRender(tester);
         final start = render.localToGlobal(
           render.getOffset(const CellOffset(0, 0)) +
               Offset(1, render.cellSize.height / 2),
@@ -5451,16 +5095,9 @@ void registerTerminalScreenTests({
           await tester.tapAt(const Offset(2, 2));
           await _settle(tester);
 
-          final state = tester.state<MonkeyTerminalViewState>(
-            find.byType(MonkeyTerminalView),
-          );
-          final renderTerminal = state.renderTerminal;
-          renderTerminal.dispatchSelectionEvent(
+          _terminalRender(tester).dispatchSelectionEvent(
             SelectWordSelectionEvent(
-              globalPosition: renderTerminal.localToGlobal(
-                renderTerminal.getOffset(const CellOffset(0, 0)) +
-                    renderTerminal.cellSize.center(Offset.zero),
-              ),
+              globalPosition: _cellCenter(tester, const CellOffset(0, 0)),
             ),
           );
           await tester.pump();
@@ -5475,27 +5112,14 @@ void registerTerminalScreenTests({
         tester,
       ) async {
         var sftpOpenCount = 0;
-        final router = GoRouter(
-          initialLocation:
-              '/terminal/${host.id}?connectionId=${session.connectionId}',
-          routes: [
-            GoRoute(
-              path: '/terminal/:hostId',
-              name: Routes.terminal,
-              builder: (context, state) => TerminalScreen(
-                hostId: host.id,
-                connectionId: session.connectionId,
-              ),
-            ),
-            GoRoute(
-              path: '/sftp/:hostId',
-              name: Routes.sftp,
-              builder: (context, state) =>
-                  _RecordingSftpPage(onOpened: () => sftpOpenCount += 1),
-            ),
-          ],
+        final router = terminalRouter(
+          GoRoute(
+            path: '/sftp/:hostId',
+            name: Routes.sftp,
+            builder: (context, state) =>
+                _RecordingSftpPage(onOpened: () => sftpOpenCount += 1),
+          ),
         );
-        addTearDown(router.dispose);
 
         await tester.pumpWidget(
           buildScreen(child: MaterialApp.router(routerConfig: router)),
@@ -5829,18 +5453,11 @@ void registerTerminalScreenTests({
           await pumpScreen(tester);
           shellWrites.clear();
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 500));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, isEmpty);
           expect(
             session.terminalTheme?.id,
@@ -5857,20 +5474,13 @@ void registerTerminalScreenTests({
         enablePlainTuiSignals();
         shellWrites.clear();
 
-        final container = ProviderScope.containerOf(
-          tester.element(find.byType(TerminalScreen)),
-        );
-        await container
-            .read(themeModeNotifierProvider.notifier)
-            .setThemeMode(ThemeMode.dark);
+        await _setThemeMode(tester, ThemeMode.dark);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
 
-        final writtenShellText = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final writtenShellText = shellOutput();
         expect(writtenShellText, isNot(contains('\x1b[?997;1n')));
         expect(writtenShellText, isNot(contains('\x1b]10;')));
         expect(writtenShellText, isNot(contains('\x1b]11;')));
@@ -5893,18 +5503,11 @@ void registerTerminalScreenTests({
           expect(session.terminalWin32InputMode, isTrue);
           shellWrites.clear();
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 500));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           final decodedWin32Input = writtenShellText.replaceAllMapped(
             RegExp(r'\x1b\[0;0;(\d+);1;0;1_'),
             (match) => String.fromCharCode(int.parse(match.group(1)!)),
@@ -5928,12 +5531,7 @@ void registerTerminalScreenTests({
           expect(session.terminalWin32InputMode, isTrue);
           shellWrites.clear();
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
 
           shellStdoutController.add(
@@ -5943,9 +5541,7 @@ void registerTerminalScreenTests({
           shellWrites.clear();
           await tester.pump(const Duration(milliseconds: 500));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           final decodedWin32Input = writtenShellText.replaceAllMapped(
             RegExp(r'\x1b\[0;0;(\d+);1;0;1_'),
             (match) => String.fromCharCode(int.parse(match.group(1)!)),
@@ -5973,12 +5569,7 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 20));
           expect(session.terminalColorSchemeUpdatesMode, isTrue);
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           // Let the immediate focus transition finish (its focus-in is 50 ms
           // later); the delayed reports start at 250 ms.
@@ -5993,9 +5584,7 @@ void registerTerminalScreenTests({
           shellWrites.clear();
           await tester.pump(const Duration(seconds: 1));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, isEmpty);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
@@ -6009,18 +5598,11 @@ void registerTerminalScreenTests({
           session.terminalTheme = null;
           shellWrites.clear();
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 500));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, contains('\x1b[O\x1b[I'));
           expect(
             session.terminalTheme?.id,
@@ -6047,9 +5629,7 @@ void registerTerminalScreenTests({
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
 
-        final writtenShellText = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final writtenShellText = shellOutput();
         expect(writtenShellText, isNot(contains('\x1b[?997;1n')));
         expect(writtenShellText, isNot(contains('\x1b]10;')));
         expect(writtenShellText, isNot(contains('\x1b]11;')));
@@ -6081,9 +5661,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 500));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, isNot(contains('\x1b[?997;2n')));
           expect(writtenShellText, isNot(contains('\x1b]10;')));
           expect(writtenShellText, isNot(contains('\x1b]11;')));
@@ -6108,9 +5686,7 @@ void registerTerminalScreenTests({
           await pumpScreen(tester);
           await tester.pump(const Duration(milliseconds: 500));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, contains('\x1b[O\x1b[I'));
           expect(
             session.terminalTheme?.id,
@@ -6137,9 +5713,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 500));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, contains('\x1b[O\x1b[I'));
           expect(
             session.terminalTheme?.id,
@@ -6181,9 +5755,7 @@ void registerTerminalScreenTests({
         session.terminal!.write('\x1b[?1049h');
         await tester.pump();
 
-        final writtenText = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final writtenText = shellOutput();
 
         // The build-path guard (_lastBuildAppliedTheme) must prevent
         // _applyTerminalThemeToSession from being called again — no TUI
@@ -6340,13 +5912,7 @@ void registerTerminalScreenTests({
       ) async {
         final events = StreamController<TmuxWindowChangeEvent>.broadcast();
         addTearDown(events.close);
-        await SnippetRepository(db).insert(
-          SnippetsCompanion.insert(
-            name: 'Slow keys',
-            command: '{key:ctrl+c}{delay:5000}{key:shift+tab}',
-          ),
-        );
-        await markSnippetKeyTokensEscaped(db);
+        await insertSlowKeysSnippet();
         await pumpTmuxScreen(
           tester,
           _MockTmuxService(),
@@ -6355,12 +5921,9 @@ void registerTerminalScreenTests({
         await _settle(tester);
         shellWrites.clear();
 
-        await openTerminalOverflowMenu(tester);
-        await tester.tap(terminalMenuItemButton('Snippets'));
+        await runSnippetFromSheet(tester, 'Slow keys');
         await _settle(tester);
-        await tester.tap(find.text('Slow keys'));
-        await _settle(tester);
-        expect(utf8.decode(shellWrites.expand((c) => c).toList()), '\x03');
+        expect(shellOutput(), '\x03');
 
         events.add(
           const TmuxWindowListEvent([
@@ -6372,10 +5935,7 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(seconds: 6));
         await tester.pump();
 
-        expect(
-          utf8.decode(shellWrites.expand((c) => c).toList()),
-          isNot(contains('\x1b[Z')),
-        );
+        expect(shellOutput(), isNot(contains('\x1b[Z')));
         expect(
           find.text('Snippet stopped: the connection or window changed.'),
           findsOneWidget,
@@ -6389,13 +5949,7 @@ void registerTerminalScreenTests({
       ) async {
         final tmuxService = _MockTmuxService();
         final createWindowCompleter = Completer<void>();
-        await SnippetRepository(db).insert(
-          SnippetsCompanion.insert(
-            name: 'Slow keys',
-            command: '{key:ctrl+c}{delay:5000}{key:shift+tab}',
-          ),
-        );
-        await markSnippetKeyTokensEscaped(db);
+        await insertSlowKeysSnippet();
         await pumpTmuxScreen(tester, tmuxService);
         when(
           () => tmuxService.createWindow(
@@ -6410,12 +5964,9 @@ void registerTerminalScreenTests({
         await _settle(tester);
         shellWrites.clear();
 
-        await openTerminalOverflowMenu(tester);
-        await tester.tap(terminalMenuItemButton('Snippets'));
+        await runSnippetFromSheet(tester, 'Slow keys');
         await _settle(tester);
-        await tester.tap(find.text('Slow keys'));
-        await _settle(tester);
-        expect(utf8.decode(shellWrites.expand((c) => c).toList()), '\x03');
+        expect(shellOutput(), '\x03');
 
         // The server can select the new window while the create request is
         // still in flight, so the sequence must stop before the request ends.
@@ -6429,10 +5980,7 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(seconds: 6));
         await tester.pump();
 
-        expect(
-          utf8.decode(shellWrites.expand((c) => c).toList()),
-          isNot(contains('\x1b[Z')),
-        );
+        expect(shellOutput(), isNot(contains('\x1b[Z')));
         expect(
           find.text('Snippet stopped: the connection or window changed.'),
           findsOneWidget,
@@ -6448,13 +5996,7 @@ void registerTerminalScreenTests({
       ) async {
         final tmuxService = _MockTmuxService();
         final closeWindowCompleter = Completer<void>();
-        await SnippetRepository(db).insert(
-          SnippetsCompanion.insert(
-            name: 'Slow keys',
-            command: '{key:ctrl+c}{delay:5000}{key:shift+tab}',
-          ),
-        );
-        await markSnippetKeyTokensEscaped(db);
+        await insertSlowKeysSnippet();
         await pumpTmuxScreen(tester, tmuxService);
         when(
           () => tmuxService.killWindow(
@@ -6468,12 +6010,9 @@ void registerTerminalScreenTests({
         await _settle(tester);
         shellWrites.clear();
 
-        await openTerminalOverflowMenu(tester);
-        await tester.tap(terminalMenuItemButton('Snippets'));
+        await runSnippetFromSheet(tester, 'Slow keys');
         await _settle(tester);
-        await tester.tap(find.text('Slow keys'));
-        await _settle(tester);
-        expect(utf8.decode(shellWrites.expand((c) => c).toList()), '\x03');
+        expect(shellOutput(), '\x03');
 
         // Closing the active window selects another on the server while the
         // request is in flight, so the sequence must stop before it ends.
@@ -6498,10 +6037,7 @@ void registerTerminalScreenTests({
             extraFlags: any(named: 'extraFlags'),
           ),
         ).called(1);
-        expect(
-          utf8.decode(shellWrites.expand((c) => c).toList()),
-          isNot(contains('\x1b[Z')),
-        );
+        expect(shellOutput(), isNot(contains('\x1b[Z')));
         expect(
           find.text('Snippet stopped: the connection or window changed.'),
           findsOneWidget,
@@ -6645,9 +6181,7 @@ void registerTerminalScreenTests({
           await _settle(tester);
           await tester.pump(const Duration(milliseconds: 300));
           await _settle(tester);
-          final output = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(),
-          );
+          final output = shellOutput();
           expect(
             output,
             interruption == 'typing' || interruption.startsWith('window')
@@ -6672,30 +6206,11 @@ void registerTerminalScreenTests({
             final events = StreamController<TmuxWindowChangeEvent>.broadcast();
             addTearDown(events.close);
             final filesGate = Completer<void>();
-            tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-              SystemChannels.platform,
-              (call) async => switch (call.method) {
-                'Clipboard.getData' => {'text': 'caption'},
-                'Clipboard.hasStrings' => {'value': true},
-                _ => null,
-              },
+            _mockClipboard(
+              tester,
+              read: () => 'caption',
+              filesGate: filesGate.future,
             );
-            const pasteboard = MethodChannel('pasteboard');
-            tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-              pasteboard,
-              (call) async {
-                if (call.method != 'files') {
-                  return null;
-                }
-                await filesGate.future;
-                return <String>[];
-              },
-            );
-            addTearDown(() {
-              tester.binding.defaultBinaryMessenger
-                ..setMockMethodCallHandler(SystemChannels.platform, null)
-                ..setMockMethodCallHandler(pasteboard, null);
-            });
             await pumpTmuxScreen(
               tester,
               _MockTmuxService(),
@@ -6731,7 +6246,7 @@ void registerTerminalScreenTests({
             await _settle(tester);
 
             expect(
-              utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
+              shellOutput(),
               windowChange == 'none'
                   ? contains('caption')
                   : isNot(contains('caption')),
@@ -6770,16 +6285,7 @@ void registerTerminalScreenTests({
         ];
         var foregroundSessionCalls = 0;
         var themeRefreshCount = 0;
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: const SshConnectionConfig(
-            hostname: 'terminal.example.com',
-            port: 22,
-            username: 'root',
-          ),
-        );
+        session = newSession();
         when(() => tmuxService.foregroundSessionNameOrThrow(session))
             .thenAnswer((_) async {
               foregroundSessionCalls += 1;
@@ -6831,9 +6337,7 @@ void registerTerminalScreenTests({
         );
         await tester.pump(const Duration(milliseconds: 400));
 
-        final writtenShellText = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final writtenShellText = shellOutput();
         expect(writtenShellText, contains('\x1b[I'));
         expect(writtenShellText, isNot(contains('\x1b[?997;')));
         expect(writtenShellText, isNot(contains('\x1b]10;')));
@@ -6852,20 +6356,13 @@ void registerTerminalScreenTests({
           );
           shellWrites.clear();
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 75));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 50));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, contains('\x1b[O'));
           expect(writtenShellText, contains('\x1b[I'));
           expect(writtenShellText, isNot(contains('\x1b[?997;')));
@@ -6901,16 +6398,7 @@ void registerTerminalScreenTests({
           tmuxSessionName: sessionName,
           remoteMuxBackend: RemoteMuxBackend.monkeyMux,
         );
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: const SshConnectionConfig(
-            hostname: 'terminal.example.com',
-            port: 22,
-            username: 'root',
-          ),
-        )..terminalFontSize = 10;
+        session = newSession()..terminalFontSize = 10;
         when(() => shellChannel.resizeTerminal(any(), any(), any(), any()))
             .thenAnswer((_) {});
         when(() => sshClient.execute(any(), pty: _interactivePty()))
@@ -7082,16 +6570,7 @@ void registerTerminalScreenTests({
             tmuxSessionName: sessionName,
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
           );
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
+          session = newSession();
           // A Windows OpenSSH banner makes session.remoteIsWindows true; MonkeyMux
           // must still attach (via its ConPTY helper) rather than falling back to
           // a plain shell.
@@ -7278,9 +6757,7 @@ void registerTerminalScreenTests({
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
 
-        final writtenShellText = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final writtenShellText = shellOutput();
         expect(themeRefreshCount, 0);
         expect(writtenShellText, isNot(contains('\x1b[O')));
         expect(writtenShellText, isNot(contains('\x1b[I')));
@@ -7289,20 +6766,13 @@ void registerTerminalScreenTests({
         expect(writtenShellText, isNot(contains('\x1b]4;')));
 
         shellWrites.clear();
-        final container = ProviderScope.containerOf(
-          tester.element(find.byType(TerminalScreen)),
-        );
-        await container
-            .read(themeModeNotifierProvider.notifier)
-            .setThemeMode(ThemeMode.dark);
+        await _setThemeMode(tester, ThemeMode.dark);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 75));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
 
-        final shellTextAfterThemeChange = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final shellTextAfterThemeChange = shellOutput();
         expect(themeRefreshCount, 1);
         expect(
           refreshedThemes.single.id,
@@ -7354,30 +6824,11 @@ void registerTerminalScreenTests({
               ),
             ).thenAnswer((_) async => windows);
             final filesGate = Completer<void>();
-            tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-              SystemChannels.platform,
-              (call) async => switch (call.method) {
-                'Clipboard.getData' => {'text': 'caption'},
-                'Clipboard.hasStrings' => {'value': true},
-                _ => null,
-              },
+            _mockClipboard(
+              tester,
+              read: () => 'caption',
+              filesGate: filesGate.future,
             );
-            const pasteboard = MethodChannel('pasteboard');
-            tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-              pasteboard,
-              (call) async {
-                if (call.method != 'files') {
-                  return null;
-                }
-                await filesGate.future;
-                return <String>[];
-              },
-            );
-            addTearDown(() {
-              tester.binding.defaultBinaryMessenger
-                ..setMockMethodCallHandler(SystemChannels.platform, null)
-                ..setMockMethodCallHandler(pasteboard, null);
-            });
 
             await muxFixture.pump(tester);
             await tester.pump();
@@ -7422,9 +6873,7 @@ void registerTerminalScreenTests({
             filesGate.complete();
             await _settle(tester);
 
-            final written = utf8.decode(
-              shellWrites.expand((chunk) => chunk).toList(),
-            );
+            final written = shellOutput();
             expect(written, isNot(contains(':pw=')));
             expect(
               written,
@@ -7489,14 +6938,8 @@ void registerTerminalScreenTests({
           await tester.pump();
           expect(written(), isNot(contains('\x1b[<')));
 
-          final render = tester
-              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-              .renderTerminal;
           final row = session.terminal!.buffer.absoluteCursorY;
-          final target = render.localToGlobal(
-            render.getOffset(CellOffset(3, row)) +
-                render.cellSize.center(Offset.zero),
-          );
+          final target = _cellCenter(tester, CellOffset(3, row));
           final isDesktop = defaultTargetPlatform == TargetPlatform.macOS;
           await tester.tapAt(
             target,
@@ -7707,12 +7150,7 @@ void registerTerminalScreenTests({
         await tester.pump();
         clearInteractions(monkeyMuxService);
 
-        final container = ProviderScope.containerOf(
-          tester.element(find.byType(TerminalScreen)),
-        );
-        await container
-            .read(themeModeNotifierProvider.notifier)
-            .setThemeMode(ThemeMode.dark);
+        await _setThemeMode(tester, ThemeMode.dark);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 75));
         await tester.pump();
@@ -7805,15 +7243,9 @@ void registerTerminalScreenTests({
         clearInteractions(monkeyMuxService);
         monkeyMuxService.resizeTerminalCalls.clear();
 
-        final container = ProviderScope.containerOf(
-          tester.element(find.byType(TerminalScreen)),
-        );
-
         // Defer a real theme change while backgrounded. It must not redraw the
         // hidden TUI immediately, but resume must deliver one forced refresh.
-        await container
-            .read(themeModeNotifierProvider.notifier)
-            .setThemeMode(ThemeMode.dark);
+        await _setThemeMode(tester, ThemeMode.dark);
         await tester.pump();
         verifyNever(
           () => monkeyMuxService.refreshTerminalTheme(
@@ -7946,15 +7378,9 @@ void registerTerminalScreenTests({
           // Arm the trap so the next refresh (request A) blocks in flight.
           trapIndex = refreshForceFlags.length;
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-
           // A: a real light -> dark change latches the redraw obligation and
           // blocks awaiting the remote.
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           expect(refreshForceFlags.length, trapIndex + 1);
           expect(refreshForceFlags[trapIndex], isTrue);
@@ -8165,9 +7591,7 @@ void registerTerminalScreenTests({
               suppressReplay: any(named: 'suppressReplay'),
             ),
           ).thenAnswer((_) async {
-            writtenAtSelect = utf8.decode(
-              shellWrites.expand((chunk) => chunk).toList(),
-            );
+            writtenAtSelect = shellOutput();
           });
           muxFixture.stubThemeRefresh();
 
@@ -9687,21 +9111,14 @@ void registerTerminalScreenTests({
           await pumpTmuxScreen(tester, tmuxService);
           shellWrites.clear();
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 75));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
 
           // A detached shell must not receive synthetic TUI focus or theme reports.
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, isNot(contains('\x1b[O')));
           expect(writtenShellText, isNot(contains('\x1b[I')));
           expect(writtenShellText, isNot(contains('\x1b[?997;1n')));
@@ -9785,12 +9202,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           expect(refreshCompleters, hasLength(1));
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 75));
           await tester.pump();
@@ -9814,9 +9226,7 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 150));
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, contains('\x1b[O'));
           expect(writtenShellText, contains('\x1b[I'));
           expect(writtenShellText, isNot(contains('\x1b[?997;')));
@@ -9888,21 +9298,14 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 100));
           shellWrites.clear();
 
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
+          await _setThemeMode(tester, ThemeMode.dark);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 75));
           await tester.pump();
 
           expect(refreshCompleters, hasLength(1));
 
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.light);
+          await _setThemeMode(tester, ThemeMode.light);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 75));
           await tester.pump();
@@ -9913,33 +9316,16 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 150));
 
           expect(refreshCompleters, hasLength(2));
-          expect(
-            utf8.decode(
-              shellWrites.expand((chunk) => chunk).toList(growable: false),
-            ),
-            isEmpty,
-          );
+          expect(shellOutput(), isEmpty);
 
           refreshCompleters[1].complete();
           await tester.pump();
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 150));
 
-          expect(
-            utf8.decode(
-              shellWrites.expand((chunk) => chunk).toList(growable: false),
-            ),
-            contains('\x1b[O'),
-          );
-          expect(
-            utf8.decode(
-              shellWrites.expand((chunk) => chunk).toList(growable: false),
-            ),
-            contains('\x1b[I'),
-          );
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          expect(shellOutput(), contains('\x1b[O'));
+          expect(shellOutput(), contains('\x1b[I'));
+          final writtenShellText = shellOutput();
           expect(writtenShellText, isNot(contains('\x1b[?997;')));
           expect(writtenShellText, isNot(contains('\x1b]10;')));
           expect(writtenShellText, isNot(contains('\x1b]11;')));
@@ -10116,9 +9502,6 @@ void registerTerminalScreenTests({
 
     final askAgent = findTooltip('Ask the agent about this hunk');
 
-    String pastedText() =>
-        utf8.decode(shellWrites.expand((write) => write).toList());
-
     if (partIndex == 1) {
       testWidgets(
         'incoming share reviews even plain terminal text and respects Cancel',
@@ -10203,7 +9586,7 @@ void registerTerminalScreenTests({
             }
           }
           expect(confirmations, 1);
-          expect(pastedText(), 'ordinary text');
+          expect(shellOutput(), 'ordinary text');
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -10285,7 +9668,7 @@ void registerTerminalScreenTests({
           refresh.complete(windows);
           await _settle(tester);
           expect(consumed, isFalse);
-          expect(pastedText(), isNot(contains('report')));
+          expect(shellOutput(), isNot(contains('report')));
           expect(find.text('Review paste'), findsOneWidget);
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
@@ -10340,7 +9723,7 @@ void registerTerminalScreenTests({
           await tester.tap(find.widgetWithText(FilledButton, 'Paste'));
           await _settle(tester);
           expect(accepted, isTrue);
-          expect(pastedText(), 'alpha\u202Ebeta\u2069\t\\file\rend');
+          expect(shellOutput(), 'alpha\u202Ebeta\u2069\t\\file\rend');
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -10386,8 +9769,8 @@ void registerTerminalScreenTests({
           await tester.tap(find.text('Paste anyway'));
           await _settle(tester);
 
-          expect(pastedText(), contains('About this hunk in lib/a.dart'));
-          expect(pastedText(), contains('-old'));
+          expect(shellOutput(), contains('About this hunk in lib/a.dart'));
+          expect(shellOutput(), contains('-old'));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -10432,7 +9815,7 @@ void registerTerminalScreenTests({
           expect(shellWrites, isEmpty);
           await tester.tap(find.text('Cancel'));
           await _settle(tester);
-          expect(pastedText(), isNot(contains('About this hunk')));
+          expect(shellOutput(), isNot(contains('About this hunk')));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -10532,7 +9915,7 @@ void registerTerminalScreenTests({
             findsOneWidget,
           );
           expect(find.text('Review prompt paste'), findsNothing);
-          expect(pastedText(), isNot(contains('About this hunk')));
+          expect(shellOutput(), isNot(contains('About this hunk')));
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
         testWidgets(
@@ -11055,10 +10438,7 @@ void registerTerminalScreenTests({
 
           // The emoji is two UTF-16 code units but one character to the shell;
           // a fourth Backspace would erase the space after `cat`.
-          expect(
-            utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-            '\x7f\x7f\x7f\u{1F600}report.txt ',
-          );
+          expect(shellOutput(), '\x7f\x7f\x7f\u{1F600}report.txt ');
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
@@ -11325,9 +10705,7 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(milliseconds: 60));
 
         expect(refreshCount, greaterThan(refreshCountAfterBackgroundWindow));
-        final writtenShellText = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final writtenShellText = shellOutput();
         expect(writtenShellText, contains('\x1b[O'));
         expect(writtenShellText, contains('\x1b[I'));
         expect(writtenShellText, isNot(contains('\x1b[?997;')));
@@ -11437,16 +10815,7 @@ void registerTerminalScreenTests({
             TmuxWindow(index: 0, name: 'shell', isActive: true),
             TmuxWindow(index: 1, name: 'agent', isActive: false),
           ];
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             tmuxSessionName: tmuxSessionName,
@@ -11492,16 +10861,7 @@ void registerTerminalScreenTests({
             TmuxWindow(index: 0, name: 'shell', isActive: true),
             TmuxWindow(index: 1, name: 'agent', isActive: false),
           ];
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             tmuxSessionName: tmuxSessionName,
@@ -14060,12 +13420,7 @@ void registerTerminalScreenTests({
         testWidgets(
           'fresh MonkeyMux shell appears on ${slowWatch ? "watch timeout" : "first terminal snapshot"}',
           (tester) async {
-            session = SshSession(
-              connectionId: session.connectionId,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             when(() => sshClient.execute(any(), pty: _interactivePty()))
                 .thenAnswer((_) async => shellChannel);
             host = _buildHost(
@@ -14176,40 +13531,13 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
           when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((_) async => shellChannel);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
+          final reconnectSession = newReconnectSession();
 
           // Exercise a fresh shell, not the preallocated terminal normally
           // used by this fixture to test reopening an existing connection.
-          session = SshSession(
-            connectionId: session.connectionId,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
@@ -14395,31 +13723,9 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
           when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((_) async => shellChannel);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
+          final reconnectSession = newReconnectSession();
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
@@ -14563,29 +13869,7 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
+          final reconnectSession = newReconnectSession();
 
           session
             ..getOrCreateTerminal()
@@ -14713,29 +13997,7 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
+          final reconnectSession = newReconnectSession();
 
           session
             ..getOrCreateTerminal()
@@ -15903,29 +15165,7 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
+          final reconnectSession = newReconnectSession();
 
           final localShellDone = Completer<void>();
           when(() => shellChannel.done)
@@ -16094,31 +15334,9 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
           when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((_) async => shellChannel);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
+          final reconnectSession = newReconnectSession();
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
@@ -16273,31 +15491,9 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
           when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((_) async => shellChannel);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
+          final reconnectSession = newReconnectSession();
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
@@ -16456,37 +15652,10 @@ void registerTerminalScreenTests({
             .thenAnswer((_) {});
         when(shellChannel.close).thenAnswer((_) {});
 
-        final reconnectClient = ClosableMockSshClient();
-        final reconnectShell = MockSSHSession();
-        final reconnectDone = Completer<void>();
-        final reconnectStdout = StreamController<Uint8List>.broadcast();
-        addTearDown(reconnectStdout.close);
-        when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-            .thenAnswer((_) async => reconnectShell);
-        when(() => reconnectShell.stdout)
-            .thenAnswer((_) => reconnectStdout.stream);
-        when(() => reconnectShell.stderr)
-            .thenAnswer((_) => const Stream<Uint8List>.empty());
-        when(() => reconnectShell.done).thenAnswer((_) => reconnectDone.future);
-        when(() => reconnectShell.write(any())).thenAnswer((_) {});
-        when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-            .thenAnswer((_) {});
-        when(reconnectShell.close).thenAnswer((_) {});
-
         // Use a reused connection with no terminal yet so _openShell runs
         // _finishShellOpen (clearing _isConnecting) before _startPortForwards.
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: session.config,
-        );
-        final reconnectSession = SshSession(
-          connectionId: session.connectionId + 1,
-          hostId: host.id,
-          client: reconnectClient,
-          config: session.config,
-        );
+        session = newSession();
+        final reconnectSession = newReconnectSession();
         final activeSessions = _TestActiveSessionsNotifier(
           session,
           reconnectSession: reconnectSession,
@@ -16634,29 +15803,7 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
+          final reconnectSession = newReconnectSession();
 
           session
             ..getOrCreateTerminal()
@@ -17068,12 +16215,7 @@ void registerTerminalScreenTests({
             tmuxSessionName: 'work',
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
           );
-          final tablet = SshSession(
-            connectionId: 8,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          )..getOrCreateTerminal();
+          final tablet = newSession(connectionId: 8)..getOrCreateTerminal();
           final key = fakeAcpKey(hostId: host.id, bridgeId: 'a' * 32);
           final other = fakeAcpKey(
             hostId: host.id,
@@ -18301,26 +17443,6 @@ void registerTerminalScreenTests({
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
           final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
-          final freshClient = ClosableMockSshClient();
-          final freshShell = MockSSHSession();
-          final freshStdout = StreamController<Uint8List>.broadcast();
-          final freshStderr = StreamController<Uint8List>.broadcast();
-          addTearDown(() async {
-            await freshStdout.close();
-            await freshStderr.close();
-          });
-          when(() => freshShell.stdout).thenAnswer((_) => freshStdout.stream);
-          when(() => freshShell.stderr).thenAnswer((_) => freshStderr.stream);
-          when(() => freshShell.done)
-              .thenAnswer((_) => Completer<void>().future);
-          when(() => freshShell.write(any())).thenAnswer((_) {});
-          when(() => freshShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(freshShell.close).thenAnswer((_) {});
-          when(() => freshClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((_) async => freshShell);
-          when(() => freshClient.shell(pty: _interactivePty()))
-              .thenAnswer((_) async => freshShell);
 
           const bridgeId = 'aaaa9999bbbb8888cccc7777dddd6666';
           final targetKey = fakeAcpKey(
@@ -18350,12 +17472,7 @@ void registerTerminalScreenTests({
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'other';
 
-          final freshSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: freshClient,
-            config: session.config,
-          );
+          final freshSession = newReconnectSession();
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: freshSession,
@@ -25931,12 +25048,7 @@ void registerTerminalScreenTests({
             final worktrees = FakeAgentWorktreeService(
               path: '/work/project.worktrees/agent',
             );
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             host = _buildHost(id: host.id, autoConnectCommand: 'copilot');
             await presetService.setPresetForHost(
               host.id,
@@ -26073,12 +25185,7 @@ void registerTerminalScreenTests({
                     ],
                   ];
             host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             await presetService.setPresetForHost(
               host.id,
               const AgentLaunchPreset(
@@ -26112,9 +25219,7 @@ void registerTerminalScreenTests({
               await tester.pump(const Duration(milliseconds: 500));
             }
 
-            final written = utf8.decode(
-              shellWrites.expand((chunk) => chunk).toList(growable: false),
-            );
+            final written = shellOutput();
             // One probe before the launch, then the pane check until it settles.
             expect(worktrees.tmuxProbes.toSet(), {'agents'});
             expect(
@@ -26152,12 +25257,7 @@ void registerTerminalScreenTests({
               ['/work/project'],
             ];
           host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           await presetService.setPresetForHost(
             host.id,
             const AgentLaunchPreset(
@@ -26191,9 +25291,7 @@ void registerTerminalScreenTests({
             await tester.pump(const Duration(milliseconds: 500));
           }
 
-          final written = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final written = shellOutput();
           expect(worktrees.created, isEmpty);
           // Attach only: if the session ended after the probe, creating it
           // would start the agent in the shared checkout.
@@ -26218,12 +25316,7 @@ void registerTerminalScreenTests({
             path: '/work/project.worktrees/agent',
           );
           host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           await presetService.setPresetForHost(
             host.id,
             const AgentLaunchPreset(
@@ -26257,9 +25350,7 @@ void registerTerminalScreenTests({
             await tester.pump(const Duration(milliseconds: 500));
           }
 
-          final written = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final written = shellOutput();
           expect(worktrees.created, hasLength(1));
           expect(written, contains("-c '/work/project.worktrees/agent'"));
           expect(worktrees.removed, isEmpty);
@@ -26281,12 +25372,7 @@ void registerTerminalScreenTests({
               AgentWorktreeErrorKind.unavailable,
             );
           host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           await presetService.setPresetForHost(
             host.id,
             const AgentLaunchPreset(
@@ -26320,9 +25406,7 @@ void registerTerminalScreenTests({
             await tester.pump(const Duration(milliseconds: 500));
           }
 
-          final written = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final written = shellOutput();
           expect(worktrees.created, isEmpty);
           expect(written, contains("tmux attach-session -t '=agents'"));
           expect(written, isNot(contains('new-session')));
@@ -26343,12 +25427,7 @@ void registerTerminalScreenTests({
           final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
           final monkeyMuxService = _MockMonkeyMuxService();
           final tmuxService = _MockTmuxService();
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             autoConnectCommand: 'copilot',
@@ -26487,12 +25566,7 @@ void registerTerminalScreenTests({
                   )
                 : null;
           final tmuxService = _MockTmuxService();
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             autoConnectCommand: 'copilot',
@@ -26660,12 +25734,7 @@ void registerTerminalScreenTests({
           final worktrees = FakeAgentWorktreeService(
             path: '/work/project.worktrees/agent',
           );
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           host = _buildHost(id: host.id, autoConnectCommand: 'copilot');
           await presetService.setPresetForHost(
             host.id,
@@ -26774,12 +25843,7 @@ void registerTerminalScreenTests({
           path: '/work/project.worktrees/agent',
         )..tmuxAnswers = [null];
         host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: session.config,
-        );
+        session = newSession();
         await presetService.setPresetForHost(
           host.id,
           const AgentLaunchPreset(
@@ -26820,9 +25884,7 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 500));
         }
 
-        final written = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final written = shellOutput();
         expect(worktrees.created, isEmpty);
         expect(worktrees.tmuxProbes, isEmpty);
         expect(written, contains("\x15tmux attach-session -t '=agents'"));
@@ -26873,12 +25935,7 @@ void registerTerminalScreenTests({
             }
             final tmuxService = _MockTmuxService();
             final worktrees = FakeAgentWorktreeService(path: worktreePath);
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             host = _buildHost(id: host.id, autoConnectCommand: 'copilot');
             await presetService.setPresetForHost(
               host.id,
@@ -27077,12 +26134,7 @@ void registerTerminalScreenTests({
             autoConnectCommand: 'codex',
             autoConnectRequiresConfirmation: true,
           );
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           await presetService.setPresetForHost(
             host.id,
             const AgentLaunchPreset(
@@ -27123,9 +26175,7 @@ void registerTerminalScreenTests({
             await tester.pump(const Duration(milliseconds: 500));
           }
 
-          final written = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final written = shellOutput();
           expect(
             find.text('Review imported auto-connect command'),
             findsNothing,
@@ -27147,12 +26197,7 @@ void registerTerminalScreenTests({
         (tester) async {
           final settingsService = SettingsService(db);
           final presetService = AgentLaunchPresetService(settingsService);
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             autoConnectCommand: 'claude',
@@ -27207,34 +26252,14 @@ void registerTerminalScreenTests({
               capabilities: <String>{},
             );
           final tmuxService = _MockTmuxService();
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
           final reconnectCommands = <String>[];
-          addTearDown(() async {
-            await reconnectStdout.close();
-            if (!reconnectDone.isCompleted) {
-              reconnectDone.complete();
-            }
-          });
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
+          session = newSession();
+          final reconnectSession = newReconnectSession(
+            commands: reconnectCommands,
           );
-          final reconnectSession = SshSession(
-            connectionId: 8,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          );
-          final retrySession = SshSession(
+          final retrySession = newSession(
             connectionId: 9,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
+            client: reconnectSession.client,
           );
           host = _buildHost(id: host.id, autoConnectCommand: 'copilot');
           await presetService.setPresetForHost(
@@ -27322,23 +26347,6 @@ void registerTerminalScreenTests({
           when(createAgentWindow).thenAnswer((_) async {});
           when(() => sshClient.execute(any(), pty: _interactivePty()))
               .thenAnswer((_) async => shellChannel);
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((invocation) async {
-                reconnectCommands.add(
-                  invocation.positionalArguments.single as String,
-                );
-                return reconnectShell;
-              });
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
@@ -27420,28 +26428,10 @@ void registerTerminalScreenTests({
           final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
           final monkeyMuxService = _MockMonkeyMuxService();
           final tmuxService = _MockTmuxService();
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
           final reconnectCommands = <String>[];
-          addTearDown(() async {
-            await reconnectStdout.close();
-            if (!reconnectDone.isCompleted) {
-              reconnectDone.complete();
-            }
-          });
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
-          final reconnectSession = SshSession(
-            connectionId: 8,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
+          session = newSession();
+          final reconnectSession = newReconnectSession(
+            commands: reconnectCommands,
           );
           host = _buildHost(id: host.id, autoConnectCommand: 'copilot');
           await presetService.setPresetForHost(
@@ -27505,23 +26495,6 @@ void registerTerminalScreenTests({
                 );
                 return shellChannel;
               });
-          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-              .thenAnswer((invocation) async {
-                reconnectCommands.add(
-                  invocation.positionalArguments.single as String,
-                );
-                return reconnectShell;
-              });
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
@@ -27638,28 +26611,8 @@ void registerTerminalScreenTests({
         final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
         final monkeyMuxService = _MockMonkeyMuxService();
         final tmuxService = _MockTmuxService();
-        final reconnectClient = ClosableMockSshClient();
-        final reconnectShell = MockSSHSession();
-        final reconnectDone = Completer<void>();
-        final reconnectStdout = StreamController<Uint8List>.broadcast();
-        addTearDown(() async {
-          await reconnectStdout.close();
-          if (!reconnectDone.isCompleted) {
-            reconnectDone.complete();
-          }
-        });
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: session.config,
-        );
-        final reconnectSession = SshSession(
-          connectionId: 8,
-          hostId: host.id,
-          client: reconnectClient,
-          config: session.config,
-        );
+        session = newSession();
+        final reconnectSession = newReconnectSession();
         final nativeKey = AcpSessionKey.of(
           hostId: host.id,
           providerId: AcpBuiltinProviderIds.codex,
@@ -27766,17 +26719,6 @@ void registerTerminalScreenTests({
         }
         when(() => sshClient.execute(any(), pty: _interactivePty()))
             .thenAnswer((_) async => shellChannel);
-        when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-            .thenAnswer((_) async => reconnectShell);
-        when(() => reconnectShell.stdout)
-            .thenAnswer((_) => reconnectStdout.stream);
-        when(() => reconnectShell.stderr)
-            .thenAnswer((_) => const Stream<Uint8List>.empty());
-        when(() => reconnectShell.done).thenAnswer((_) => reconnectDone.future);
-        when(() => reconnectShell.write(any())).thenAnswer((_) {});
-        when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-            .thenAnswer((_) {});
-        when(reconnectShell.close).thenAnswer((_) {});
         final activeSessions = _TestActiveSessionsNotifier(
           session,
           reconnectSession: reconnectSession,
@@ -27854,12 +26796,7 @@ void registerTerminalScreenTests({
         'reconnect reloads inline approvals after a synced endpoint change',
         (tester) async {
           host = _buildHost(id: host.id, autoConnectCommand: 'before');
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           final activeSessions = _TestActiveSessionsNotifier(session);
           await pumpScreen(
             tester,
@@ -27916,12 +26853,7 @@ void registerTerminalScreenTests({
           SnippetsCompanion.insert(name: 'Startup', command: 'before'),
         );
         host = _buildHost(id: host.id, autoConnectSnippetId: snippetId);
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: session.config,
-        );
+        session = newSession();
         final activeSessions = _TestActiveSessionsNotifier(session);
         await pumpScreen(
           tester,
@@ -27937,12 +26869,7 @@ void registerTerminalScreenTests({
           (await snippets.getById(snippetId))!.copyWith(command: 'after'),
         );
         host = host.copyWith(autoConnectRequiresConfirmation: true);
-        activeSessions.reconnectSession = SshSession(
-          connectionId: 8,
-          hostId: host.id,
-          client: sshClient,
-          config: session.config,
-        );
+        activeSessions.reconnectSession = newSession(connectionId: 8);
         await tester.tap(find.text('Reconnect'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
@@ -27973,12 +26900,7 @@ void registerTerminalScreenTests({
           ),
         );
         host = _buildHost(id: host.id, autoConnectSnippetId: snippetId);
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: session.config,
-        );
+        session = newSession();
 
         await pumpScreen(tester);
         await tester.pump(const Duration(milliseconds: 300));
@@ -28000,12 +26922,7 @@ void registerTerminalScreenTests({
             autoConnectCommand: resumeCommand,
             autoConnectRequiresConfirmation: true,
           );
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
 
           await pumpScreen(tester);
           await tester.pump(const Duration(milliseconds: 300));
@@ -28048,12 +26965,7 @@ void registerTerminalScreenTests({
               autoConnectCommand: command,
               autoConnectRequiresConfirmation: imported,
             );
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
 
             await pumpScreen(tester, openedFromLink: true);
             await tester.pump(const Duration(milliseconds: 300));
@@ -28095,12 +27007,7 @@ void registerTerminalScreenTests({
             autoConnectCommand: 'hidden command',
             autoConnectRequiresConfirmation: true,
           );
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           await pumpScreen(tester);
           await tester.pump(const Duration(milliseconds: 300));
           expect(
@@ -28131,12 +27038,7 @@ void registerTerminalScreenTests({
             tmuxExtraFlags: withExtraFlags ? '-L lab' : null,
             remoteMuxBackend: RemoteMuxBackend.tmux,
           );
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
 
           await pumpScreen(tester, openedFromLink: true);
           await tester.pump(const Duration(milliseconds: 300));
@@ -28186,12 +27088,7 @@ void registerTerminalScreenTests({
         when(() => portForwards.getById(41)).thenAnswer(
           (_) async => (await portForwards.getByHostId(host.id)).single,
         );
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: session.config,
-        );
+        session = newSession();
 
         final activeSessions = _TestActiveSessionsNotifier(session);
         await tester.pumpWidget(
@@ -28346,12 +27243,7 @@ void registerTerminalScreenTests({
         'incoming share Files connection still offers Start on a normal terminal route',
         (tester) async {
           host = _buildHost(id: host.id, autoForwardPorts: true);
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           final sessions = _TestActiveSessionsNotifier(session)
             ..shareHeldId = 7;
           await pumpScreen(tester, activeSessions: sessions);
@@ -28375,12 +27267,7 @@ void registerTerminalScreenTests({
             autoForwardPorts: true,
             autoConnectCommand: 'echo saved',
           );
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           final active = _TestActiveSessionsNotifier(session);
           await pumpScreen(
             tester,
@@ -28410,12 +27297,7 @@ void registerTerminalScreenTests({
         testWidgets('a link holds open-port detection on its new connection, '
             'link: $openedFromLink, detection: $detectionOn', (tester) async {
           host = _buildHost(id: host.id, autoForwardPorts: detectionOn);
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           final activeSessions = _TestActiveSessionsNotifier(session);
 
           await pumpScreen(
@@ -28449,12 +27331,7 @@ void registerTerminalScreenTests({
           'incoming share reconnect requires another Start (sheet=$viaSheet)',
           (tester) async {
             host = _buildHost(id: host.id, autoForwardPorts: true);
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             when(() => hostRepository.watchById(host.id))
                 .thenAnswer((_) => Stream.value(host));
             final sessions = _TestActiveSessionsNotifier(session);
@@ -28482,12 +27359,7 @@ void registerTerminalScreenTests({
               await tester.pump();
             }
             expect(sessions.automaticForwardReleases, [host.id]);
-            sessions.reconnectSession = SshSession(
-              connectionId: 8,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            sessions.reconnectSession = newSession(connectionId: 8);
             await sessions.disconnect(session.connectionId);
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 100));
@@ -28512,12 +27384,7 @@ void registerTerminalScreenTests({
         'reconnect',
         (tester) async {
           host = _buildHost(id: host.id, autoForwardPorts: true);
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           when(() => hostRepository.watchById(host.id))
               .thenAnswer((_) => Stream.value(host));
           final activeSessions = _TestActiveSessionsNotifier(session);
@@ -28572,12 +27439,7 @@ void registerTerminalScreenTests({
           when(() => hostRepository.getById(2)).thenAnswer((_) async => middle);
           when(() => hostRepository.getById(3))
               .thenAnswer((_) async => upstream);
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-          );
+          session = newSession();
           await pumpScreen(tester);
           await tester.pump(const Duration(milliseconds: 300));
           upstream = upstream.copyWith(hostname: 'changed.test');
@@ -28602,12 +27464,7 @@ void registerTerminalScreenTests({
               autoConnectCommand: command,
               autoConnectRequiresConfirmation: true,
             );
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             when(() => hostRepository.updateFields(any(), any()))
                 .thenAnswer((_) => saved.future);
 
@@ -28659,16 +27516,7 @@ void registerTerminalScreenTests({
         final monkeyMuxService = _MockMonkeyMuxService();
         final tmuxService = _MockTmuxService();
         const sessionName = 'work';
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: const SshConnectionConfig(
-            hostname: 'terminal.example.com',
-            port: 22,
-            username: 'root',
-          ),
-        );
+        session = newSession();
         host = _buildHost(
           id: host.id,
           tmuxSessionName: sessionName,
@@ -28757,16 +27605,7 @@ void registerTerminalScreenTests({
         final monkeyMuxService = _MockMonkeyMuxService();
         final tmuxService = _MockTmuxService();
         const sessionName = 'work';
-        session = SshSession(
-          connectionId: 7,
-          hostId: host.id,
-          client: sshClient,
-          config: const SshConnectionConfig(
-            hostname: 'terminal.example.com',
-            port: 22,
-            username: 'root',
-          ),
-        );
+        session = newSession();
         host = _buildHost(
           id: host.id,
           tmuxSessionName: sessionName,
@@ -28873,12 +27712,7 @@ void registerTerminalScreenTests({
               );
             final tmuxService = _MockTmuxService();
             const sessionName = 'agents';
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             host = _buildHost(id: host.id, autoConnectCommand: 'copilot');
             await presetService.setPresetForHost(
               host.id,
@@ -29130,16 +27964,7 @@ void registerTerminalScreenTests({
             );
           final tmuxService = _MockTmuxService();
           const sessionName = 'work';
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             tmuxSessionName: sessionName,
@@ -29295,12 +28120,7 @@ void registerTerminalScreenTests({
               tmuxSessionName: sessionName,
               remoteMuxBackend: RemoteMuxBackend.monkeyMux,
             );
-            session = SshSession(
-              connectionId: session.connectionId,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             final key = fakeAcpKey(hostId: host.id);
             final manager = FakeAcpSessionManager(
               sessions: [fakeAcpSession(key: key)],
@@ -29493,12 +28313,7 @@ void registerTerminalScreenTests({
                 ],
               );
             final tmux = _MockTmuxService();
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: session.config,
-            );
+            session = newSession();
             host = _buildHost(
               id: host.id,
               tmuxSessionName: sessionName,
@@ -29625,16 +28440,7 @@ void registerTerminalScreenTests({
             );
           final tmuxService = _MockTmuxService();
           const sessionName = 'work';
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             tmuxSessionName: sessionName,
@@ -29723,16 +28529,7 @@ void registerTerminalScreenTests({
             ..runningStatusFuture = statusCompleter.future;
           final tmuxService = _MockTmuxService();
           const sessionName = 'work';
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             tmuxSessionName: sessionName,
@@ -29814,16 +28611,7 @@ void registerTerminalScreenTests({
           final monkeyMuxService = _MockMonkeyMuxService();
           final tmuxService = _MockTmuxService();
           const sessionName = 'work';
-          session = SshSession(
-            connectionId: 7,
-            hostId: host.id,
-            client: sshClient,
-            config: const SshConnectionConfig(
-              hostname: 'terminal.example.com',
-              port: 22,
-              username: 'root',
-            ),
-          );
+          session = newSession();
           host = _buildHost(
             id: host.id,
             tmuxSessionName: sessionName,
@@ -29901,16 +28689,7 @@ void registerTerminalScreenTests({
             final monkeyMuxService = _MockMonkeyMuxService();
             final tmuxService = _MockTmuxService();
             const sessionName = 'work';
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: const SshConnectionConfig(
-                hostname: 'terminal.example.com',
-                port: 22,
-                username: 'root',
-              ),
-            );
+            session = newSession();
             host = _buildHost(
               id: host.id,
               tmuxSessionName: sessionName,
@@ -29982,16 +28761,7 @@ void registerTerminalScreenTests({
             final monkeyMuxService = _MockMonkeyMuxService();
             final tmuxService = _MockTmuxService();
             final sessionName = isPresetPath ? 'agents' : 'work';
-            session = SshSession(
-              connectionId: 7,
-              hostId: host.id,
-              client: sshClient,
-              config: const SshConnectionConfig(
-                hostname: 'terminal.example.com',
-                port: 22,
-                username: 'root',
-              ),
-            );
+            session = newSession();
             host = isPresetPath
                 ? _buildHost(id: host.id, autoConnectCommand: 'copilot')
                 : _buildHost(
@@ -30576,34 +29346,11 @@ void registerTerminalScreenTests({
               when(() => tmuxService.detectInstalledAgentTools(session))
                   .thenAnswer((_) async => const <AgentLaunchTool>{});
             }
-            final router = GoRouter(
-              initialLocation:
-                  '/terminal/${host.id}?connectionId=${session.connectionId}',
-              routes: [
-                GoRoute(
-                  path: '/terminal/:hostId',
-                  name: Routes.terminal,
-                  builder: (context, state) => TerminalScreen(
-                    hostId: host.id,
-                    connectionId: session.connectionId,
-                  ),
-                ),
-                GoRoute(
-                  path: '/sftp/:hostId',
-                  name: Routes.sftp,
-                  builder: (context, state) {
-                    openedPaths.add(
-                      state.uri.queryParameters[restoreKeyboard
-                              ? 'path'
-                              : 'tmuxCwd'] ??
-                          '',
-                    );
-                    return const Scaffold(body: Text('SFTP opened'));
-                  },
-                ),
-              ],
+            final router = terminalAndSftpRouter(
+              (query) => openedPaths.add(
+                query[restoreKeyboard ? 'path' : 'tmuxCwd'] ?? '',
+              ),
             );
-            addTearDown(router.dispose);
 
             await tester.pumpWidget(
               buildScreen(
@@ -30688,20 +29435,14 @@ void registerTerminalScreenTests({
                 ),
               );
               expect(find.text('SFTP opened'), findsOneWidget);
-              expect(
-                utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-                contains('\x1b[O'),
-              );
+              expect(shellOutput(), contains('\x1b[O'));
 
               shellWrites.clear();
               router.pop();
               await _settle(tester);
               await tester.pump(const Duration(milliseconds: 60));
 
-              expect(
-                utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-                contains('\x1b[I'),
-              );
+              expect(shellOutput(), contains('\x1b[I'));
 
               // A failed control query still leaves a usable last directory.
               for (final error in [
@@ -30743,25 +29484,17 @@ void registerTerminalScreenTests({
         expect(find.byType(SelectionArea), findsOneWidget);
         shellWrites.clear();
 
-        final terminalViewState = tester.state<MonkeyTerminalViewState>(
-          find.byType(MonkeyTerminalView),
-        );
-        final renderTerminal = terminalViewState.renderTerminal;
-        final target = renderTerminal.localToGlobal(
-          renderTerminal.getOffset(const CellOffset(2, 0)) +
-              renderTerminal.cellSize.center(Offset.zero),
-        );
+        final renderTerminal = _terminalRender(tester);
+        final target = _cellCenter(tester, const CellOffset(2, 0));
 
         await tester.tapAt(target);
         await tester.pump(const Duration(milliseconds: 80));
         await tester.tapAt(target);
         await _settle(tester);
 
-        final writtenShellText = utf8.decode(
-          shellWrites.expand((chunk) => chunk).toList(growable: false),
-        );
+        final writtenShellText = shellOutput();
         expect(writtenShellText, isNot(contains('\t')));
-        final selection = terminalViewState.renderTerminal.getSelectedContent();
+        final selection = renderTerminal.getSelectedContent();
         expect(selection?.plainText, 'alpha');
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
@@ -30778,21 +29511,14 @@ void registerTerminalScreenTests({
 
           expect(tester.testTextInput.isVisible, isTrue);
 
-          final terminalViewState = tester.state<MonkeyTerminalViewState>(
-            find.byType(MonkeyTerminalView),
-          );
-          final renderTerminal = terminalViewState.renderTerminal;
-          final target = renderTerminal.localToGlobal(
-            renderTerminal.getOffset(const CellOffset(2, 0)) +
-                renderTerminal.cellSize.center(Offset.zero),
-          );
+          final renderTerminal = _terminalRender(tester);
+          final target = _cellCenter(tester, const CellOffset(2, 0));
 
           await tester.longPressAt(target);
           await _settle(tester);
 
           expect(tester.testTextInput.isVisible, isTrue);
-          final selection = terminalViewState.renderTerminal
-              .getSelectedContent();
+          final selection = renderTerminal.getSelectedContent();
           expect(selection?.plainText, 'alpha');
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
@@ -30813,9 +29539,7 @@ void registerTerminalScreenTests({
           await tester.tap(find.byType(MonkeyTerminalView));
           await tester.pump();
 
-          final writtenShellText = utf8.decode(
-            shellWrites.expand((chunk) => chunk).toList(growable: false),
-          );
+          final writtenShellText = shellOutput();
           expect(writtenShellText, contains('\x1B[<0;'));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -30825,35 +29549,13 @@ void registerTerminalScreenTests({
         'terminal URL taps open links while system selection is enabled',
         (tester) async {
           const url = 'https://example.com/docs';
-          const urlLauncherChannel = MethodChannel(
-            'plugins.flutter.io/url_launcher',
-          );
-          final launchedUrls = <String>[];
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            urlLauncherChannel,
-            (call) async {
-              if (call.method == 'launch') {
-                final arguments = call.arguments! as Map<Object?, Object?>;
-                launchedUrls.add(arguments['url']! as String);
-                return true;
-              }
-              return false;
-            },
-          );
-          addTearDown(
-            () => tester.binding.defaultBinaryMessenger
-                .setMockMethodCallHandler(urlLauncherChannel, null),
-          );
+          final launchedUrls = _recordLaunchedUrls(tester);
 
           await pumpScreen(tester);
 
           session.terminal!.write('visit $url');
           await _settle(tester);
 
-          final terminalViewState = tester.state<MonkeyTerminalViewState>(
-            find.byType(MonkeyTerminalView),
-          );
-          final renderTerminal = terminalViewState.renderTerminal;
           final lineText = trimTerminalLinePadding(
             session.terminal!.buffer.lines[0].getText(
               0,
@@ -30864,10 +29566,7 @@ void registerTerminalScreenTests({
           expect(startColumn, isNonNegative);
           final cellOffset = CellOffset(startColumn + (url.length ~/ 2), 0);
 
-          final tapPosition = renderTerminal.localToGlobal(
-            renderTerminal.getOffset(cellOffset) +
-                renderTerminal.cellSize.center(Offset.zero),
-          );
+          final tapPosition = _cellCenter(tester, cellOffset);
           final cancelledTap = await tester.startGesture(tapPosition);
           await cancelledTap.cancel();
           await _settle(tester);
@@ -30936,16 +29635,8 @@ void registerTerminalScreenTests({
           );
           await tester.pump();
 
-          final render = tester
-              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-              .renderTerminal;
           shellWrites.clear();
-          await tester.tapAt(
-            render.localToGlobal(
-              render.getOffset(const CellOffset(2, 0)) +
-                  render.cellSize.center(Offset.zero),
-            ),
-          );
+          await tester.tapAt(_cellCenter(tester, const CellOffset(2, 0)));
           await _settle(tester);
 
           expect(
@@ -30977,13 +29668,7 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(tester.testTextInput.isVisible, isFalse);
 
-          final render = tester
-              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-              .renderTerminal;
-          Offset cell(int x, int y) => render.localToGlobal(
-            render.getOffset(CellOffset(x, y)) +
-                render.cellSize.center(Offset.zero),
-          );
+          Offset cell(int x, int y) => _cellCenter(tester, CellOffset(x, y));
           String written() => shellWrites.map(String.fromCharCodes).join();
           // Test taps carry no timestamps, so later ones are spaced out to stay
           // single taps.
@@ -31035,13 +29720,7 @@ void registerTerminalScreenTests({
           );
           await _settle(tester);
 
-          final render = tester
-              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-              .renderTerminal;
-          Offset cell(int x, int y) => render.localToGlobal(
-            render.getOffset(CellOffset(x, y)) +
-                render.cellSize.center(Offset.zero),
-          );
+          Offset cell(int x, int y) => _cellCenter(tester, CellOffset(x, y));
           String written() => shellWrites.map(String.fromCharCodes).join();
 
           shellWrites.clear();
@@ -31069,13 +29748,7 @@ void registerTerminalScreenTests({
           );
           await _settle(tester);
 
-          final render = tester
-              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-              .renderTerminal;
-          final target = render.localToGlobal(
-            render.getOffset(const CellOffset(4, 0)) +
-                render.cellSize.center(Offset.zero),
-          );
+          final target = _cellCenter(tester, const CellOffset(4, 0));
           await tester.tapAt(target);
           await tester.pump(const Duration(milliseconds: 400));
           tester.testTextInput.updateEditingValue(
@@ -31111,13 +29784,8 @@ void registerTerminalScreenTests({
           );
           await _settle(tester);
 
-          final render = tester
-              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-              .renderTerminal;
-          Offset cell(int x) => render.localToGlobal(
-            render.getOffset(CellOffset(x, 0)) +
-                render.cellSize.center(Offset.zero),
-          );
+          final render = _terminalRender(tester);
+          Offset cell(int x) => _cellCenter(tester, CellOffset(x, 0));
           await tester.longPressAt(cell(3));
           await _settle(tester);
           expect(render.getSelectedContent()?.plainText, isNotEmpty);
@@ -31355,18 +30023,7 @@ void registerTerminalScreenTests({
           session.terminal!.write('alpha');
           await _settle(tester);
 
-          Offset cellCenter(CellOffset offset) {
-            final terminalViewState = tester.state<MonkeyTerminalViewState>(
-              find.byType(MonkeyTerminalView),
-            );
-            final renderTerminal = terminalViewState.renderTerminal;
-            return renderTerminal.localToGlobal(
-              renderTerminal.getOffset(offset) +
-                  renderTerminal.cellSize.center(Offset.zero),
-            );
-          }
-
-          await tester.longPressAt(cellCenter(const CellOffset(2, 0)));
+          await tester.longPressAt(_cellCenter(tester, const CellOffset(2, 0)));
           await _settle(tester);
 
           expect(find.byType(TextField), findsNothing);
@@ -31382,9 +30039,7 @@ void registerTerminalScreenTests({
             ),
             'alpha',
           );
-          final renderTerminal = tester
-              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-              .renderTerminal;
+          final renderTerminal = _terminalRender(tester);
           expect(
             trimTerminalSelectionText(
               renderTerminal.getSelectedContent()!.plainText,
@@ -31412,7 +30067,7 @@ void registerTerminalScreenTests({
 
           renderTerminal.dispatchSelectionEvent(
             SelectWordSelectionEvent(
-              globalPosition: cellCenter(const CellOffset(2, 1)),
+              globalPosition: _cellCenter(tester, const CellOffset(2, 1)),
             ),
           );
           await _settle(tester);
@@ -31440,21 +30095,7 @@ void registerTerminalScreenTests({
           session.terminal!.write(lineText);
           await _settle(tester);
 
-          Offset cellCenter(CellOffset offset) {
-            final terminalViewState = tester.state<MonkeyTerminalViewState>(
-              find.byType(MonkeyTerminalView),
-            );
-            final renderTerminal = terminalViewState.renderTerminal;
-            return renderTerminal.localToGlobal(
-              renderTerminal.getOffset(offset) +
-                  renderTerminal.cellSize.center(Offset.zero),
-            );
-          }
-
-          final terminalViewState = tester.state<MonkeyTerminalViewState>(
-            find.byType(MonkeyTerminalView),
-          );
-          final renderTerminal = terminalViewState.renderTerminal;
+          final renderTerminal = _terminalRender(tester);
           const whitespaceCell = CellOffset(lineText.length + 4, 0);
           expect(
             session.terminal!.buffer.getWordBoundary(whitespaceCell),
@@ -31464,12 +30105,12 @@ void registerTerminalScreenTests({
           renderTerminal
             ..dispatchSelectionEvent(
               SelectWordSelectionEvent(
-                globalPosition: cellCenter(whitespaceCell),
+                globalPosition: _cellCenter(tester, whitespaceCell),
               ),
             )
             ..dispatchSelectionEvent(
               SelectionEdgeUpdateEvent.forEnd(
-                globalPosition: cellCenter(const CellOffset(0, 0)),
+                globalPosition: _cellCenter(tester, const CellOffset(0, 0)),
                 granularity: TextGranularity.word,
               ),
             );
@@ -31754,10 +30395,7 @@ void registerTerminalScreenTests({
         expect(terminalView.inlineUnderlines, hasLength(1));
         final initialUnderline = terminalView.inlineUnderlines.single;
         final scrollController = terminalView.scrollController;
-        final lineHeight = tester
-            .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-            .renderTerminal
-            .lineHeight;
+        final lineHeight = _terminalRender(tester).lineHeight;
         expect(scrollController, isNotNull);
         expect(scrollController!.position.maxScrollExtent, greaterThan(0));
         scrollController.jumpTo(
@@ -32123,33 +30761,10 @@ void registerTerminalScreenTests({
               throw SftpStatusError(SftpStatusCode.noSuchFile, 'missing');
             });
 
-            final router = GoRouter(
-              initialLocation:
-                  '/terminal/${host.id}?connectionId=${session.connectionId}',
-              routes: [
-                GoRoute(
-                  path: '/terminal/:hostId',
-                  name: Routes.terminal,
-                  builder: (context, state) => TerminalScreen(
-                    hostId: host.id,
-                    connectionId: session.connectionId,
-                  ),
-                ),
-                GoRoute(
-                  path: '/sftp/:hostId',
-                  name: Routes.sftp,
-                  builder: (context, state) {
-                    openedPaths.add(state.uri.queryParameters['path'] ?? '');
-                    expect(
-                      state.uri.queryParameters['connectionId'],
-                      session.connectionId.toString(),
-                    );
-                    return const Scaffold(body: Text('SFTP opened'));
-                  },
-                ),
-              ],
-            );
-            addTearDown(router.dispose);
+            final router = terminalAndSftpRouter((query) {
+              openedPaths.add(query['path'] ?? '');
+              expect(query['connectionId'], session.connectionId.toString());
+            });
             await tester.pumpWidget(
               buildScreen(child: MaterialApp.router(routerConfig: router)),
             );
@@ -32171,16 +30786,8 @@ void registerTerminalScreenTests({
               find.byType(MonkeyTerminalView),
             );
             expect(view.resolveLinkTap!(const CellOffset(3, 3)), link);
-            final render = tester
-                .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-                .renderTerminal;
             shellWrites.clear();
-            await tester.tapAt(
-              render.localToGlobal(
-                render.getOffset(const CellOffset(3, 3)) +
-                    render.cellSize.center(Offset.zero),
-              ),
-            );
+            await tester.tapAt(_cellCenter(tester, const CellOffset(3, 3)));
             await _settle(tester);
 
             if (remotePath == null) {
@@ -32232,29 +30839,9 @@ void registerTerminalScreenTests({
           when(() => sftp.stat(remotePath))
               .thenAnswer((_) async => SftpFileAttrs());
 
-          final router = GoRouter(
-            initialLocation:
-                '/terminal/${host.id}?connectionId=${session.connectionId}',
-            routes: [
-              GoRoute(
-                path: '/terminal/:hostId',
-                name: Routes.terminal,
-                builder: (context, state) => TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                ),
-              ),
-              GoRoute(
-                path: '/sftp/:hostId',
-                name: Routes.sftp,
-                builder: (context, state) {
-                  openedPaths.add(state.uri.queryParameters['path'] ?? '');
-                  return const Scaffold(body: Text('SFTP opened'));
-                },
-              ),
-            ],
+          final router = terminalAndSftpRouter(
+            (query) => openedPaths.add(query['path'] ?? ''),
           );
-          addTearDown(router.dispose);
 
           await tester.pumpWidget(
             buildScreen(child: MaterialApp.router(routerConfig: router)),
@@ -32271,15 +30858,10 @@ void registerTerminalScreenTests({
           expect(terminalView.inlineUnderlines, hasLength(1));
           expect(find.byType(SelectionArea), findsOneWidget);
 
-          final terminalState = tester.state<MonkeyTerminalViewState>(
-            find.byType(MonkeyTerminalView),
-          );
           final underline = terminalView.inlineUnderlines.single;
-          final tapPosition = terminalState.renderTerminal.localToGlobal(
-            terminalState.renderTerminal.getOffset(
-                  CellOffset(underline.startColumn, underline.row),
-                ) +
-                terminalState.renderTerminal.cellSize.center(Offset.zero),
+          final tapPosition = _cellCenter(
+            tester,
+            CellOffset(underline.startColumn, underline.row),
           );
 
           final cancelledTap = await tester.startGesture(tapPosition);
@@ -32303,52 +30885,15 @@ void registerTerminalScreenTests({
           const url = 'https://github.com/depollsoft/MonkeySSH/issues/1';
           final sftp = _MockSftpClient();
           final openedPaths = <String>[];
-          final launchedUrls = <String>[];
-          const urlLauncherChannel = MethodChannel(
-            'plugins.flutter.io/url_launcher',
-          );
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            urlLauncherChannel,
-            (call) async {
-              if (call.method == 'launch') {
-                launchedUrls.add((call.arguments! as Map)['url']! as String);
-                return true;
-              }
-              return false;
-            },
-          );
-          addTearDown(
-            () => tester.binding.defaultBinaryMessenger
-                .setMockMethodCallHandler(urlLauncherChannel, null),
-          );
+          final launchedUrls = _recordLaunchedUrls(tester);
 
           when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
           when(() => sftp.stat(remotePath))
               .thenAnswer((_) async => SftpFileAttrs());
 
-          final router = GoRouter(
-            initialLocation:
-                '/terminal/${host.id}?connectionId=${session.connectionId}',
-            routes: [
-              GoRoute(
-                path: '/terminal/:hostId',
-                name: Routes.terminal,
-                builder: (context, state) => TerminalScreen(
-                  hostId: host.id,
-                  connectionId: session.connectionId,
-                ),
-              ),
-              GoRoute(
-                path: '/sftp/:hostId',
-                name: Routes.sftp,
-                builder: (context, state) {
-                  openedPaths.add(state.uri.queryParameters['path'] ?? '');
-                  return const Scaffold(body: Text('SFTP opened'));
-                },
-              ),
-            ],
+          final router = terminalAndSftpRouter(
+            (query) => openedPaths.add(query['path'] ?? ''),
           );
-          addTearDown(router.dispose);
 
           await tester.pumpWidget(
             buildScreen(child: MaterialApp.router(routerConfig: router)),
@@ -32372,14 +30917,8 @@ void registerTerminalScreenTests({
             endsWith(remotePath),
           );
 
-          final render = tester
-              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
-              .renderTerminal;
           final gesture = await tester.startGesture(
-            render.localToGlobal(
-              render.getOffset(const CellOffset(2, 4)) +
-                  render.cellSize.center(Offset.zero),
-            ),
+            _cellCenter(tester, const CellOffset(2, 4)),
           );
           await tester.pump(const Duration(milliseconds: 150));
           await gesture.up();
@@ -32931,29 +31470,7 @@ void registerTerminalScreenTests({
             ..installedVersion = '2.1.50';
           addTearDown(management.dispose);
 
-          final reconnectClient = ClosableMockSshClient();
-          final reconnectShell = MockSSHSession();
-          final reconnectDone = Completer<void>();
-          final reconnectStdout = StreamController<Uint8List>.broadcast();
-          addTearDown(reconnectStdout.close);
-          _stubTrueColorLoginShell(reconnectClient, reconnectShell);
-          when(() => reconnectShell.stdout)
-              .thenAnswer((_) => reconnectStdout.stream);
-          when(() => reconnectShell.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => reconnectShell.done)
-              .thenAnswer((_) => reconnectDone.future);
-          when(() => reconnectShell.write(any())).thenAnswer((_) {});
-          when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
-              .thenAnswer((_) {});
-          when(reconnectShell.close).thenAnswer((_) {});
-
-          final reconnectSession = SshSession(
-            connectionId: session.connectionId + 1,
-            hostId: host.id,
-            client: reconnectClient,
-            config: session.config,
-          )..getOrCreateTerminal();
+          final reconnectSession = newReconnectSession()..getOrCreateTerminal();
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
