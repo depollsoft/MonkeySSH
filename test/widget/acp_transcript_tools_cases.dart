@@ -18,6 +18,7 @@ import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_export_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/view_size.dart';
 
 Widget _app(
@@ -68,6 +69,14 @@ AcpTranscriptExportSource _exportSource({bool reasoning = true}) =>
       ],
     );
 
+AcpThreadSearchFocus _focus(int index, String id, {int serial = 1}) =>
+    AcpThreadSearchFocus(
+      entryIndex: index,
+      childKey: id,
+      entryId: id,
+      serial: serial,
+    );
+
 void registerAcpTranscriptToolsTests() {
   group('transcript search', () {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
@@ -101,19 +110,31 @@ void registerAcpTranscriptToolsTests() {
       expect(bar.right, flushBar.right - 40);
     });
 
-    testWidgets('bar shows the count, the match context and navigates', (
-      tester,
-    ) async {
+    /// Pumps an open search bar over [entries] and searches them for [query].
+    Future<AcpTranscriptSearchController> pumpSearchBar(
+      WidgetTester tester, {
+      List<AcpTimelineEntry>? entries,
+      String? query,
+    }) async {
       final search = AcpTranscriptSearchController()
-        ..updateEntries(_longTranscript())
+        ..updateEntries(entries ?? _longTranscript())
         ..open();
       addTearDown(search.dispose);
       await tester.pumpWidget(_app(AcpTranscriptSearchBar(controller: search)));
-      await tester.enterText(
-        find.byKey(const ValueKey('acp-transcript-search-field')),
-        'NEEDLE',
-      );
-      await tester.pump(const Duration(milliseconds: 200));
+      if (query != null) {
+        await tester.enterText(
+          find.byKey(const ValueKey('acp-transcript-search-field')),
+          query,
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      return search;
+    }
+
+    testWidgets('bar shows the count, the match context and navigates', (
+      tester,
+    ) async {
+      await pumpSearchBar(tester, query: 'NEEDLE');
 
       expect(find.text('2/2'), findsOneWidget);
       expect(
@@ -144,16 +165,11 @@ void registerAcpTranscriptToolsTests() {
     ) async {
       final semantics = tester.ensureSemantics();
       final entries = _longTranscript();
-      final search = AcpTranscriptSearchController()
-        ..updateEntries(entries)
-        ..open();
-      addTearDown(search.dispose);
-      await tester.pumpWidget(_app(AcpTranscriptSearchBar(controller: search)));
-      await tester.enterText(
-        find.byKey(const ValueKey('acp-transcript-search-field')),
-        'needle',
+      final search = await pumpSearchBar(
+        tester,
+        entries: entries,
+        query: 'needle',
       );
-      await tester.pump(const Duration(milliseconds: 200));
       final count = find.byKey(const ValueKey('acp-transcript-search-count'));
       String liveLabel() => tester.getSemantics(count).label;
       bool isLive() => tester
@@ -189,11 +205,7 @@ void registerAcpTranscriptToolsTests() {
       tester,
     ) async {
       final semantics = tester.ensureSemantics();
-      final search = AcpTranscriptSearchController()
-        ..updateEntries(_longTranscript())
-        ..open();
-      addTearDown(search.dispose);
-      await tester.pumpWidget(_app(AcpTranscriptSearchBar(controller: search)));
+      await pumpSearchBar(tester);
       final bar = find.byKey(const ValueKey('acp-transcript-search-bar'));
       final field = find.byKey(const ValueKey('acp-transcript-search-field'));
       await tester.enterText(field, 'needle');
@@ -218,16 +230,7 @@ void registerAcpTranscriptToolsTests() {
     testWidgets('bar says when nothing matches and Escape closes it', (
       tester,
     ) async {
-      final search = AcpTranscriptSearchController()
-        ..updateEntries(_longTranscript())
-        ..open();
-      addTearDown(search.dispose);
-      await tester.pumpWidget(_app(AcpTranscriptSearchBar(controller: search)));
-      await tester.enterText(
-        find.byKey(const ValueKey('acp-transcript-search-field')),
-        'zebra',
-      );
-      await tester.pump(const Duration(milliseconds: 200));
+      final search = await pumpSearchBar(tester, query: 'zebra');
       expect(find.text('0/0'), findsOneWidget);
       expect(find.text('No matches in the loaded transcript'), findsOneWidget);
 
@@ -268,16 +271,7 @@ void registerAcpTranscriptToolsTests() {
         );
         expect(find.textContaining('you · '), findsNothing);
 
-        await tester.pumpWidget(
-          thread(
-            const AcpThreadSearchFocus(
-              entryIndex: 3,
-              childKey: 'agent-3',
-              entryId: 'agent-3',
-              serial: 1,
-            ),
-          ),
-        );
+        await tester.pumpWidget(thread(_focus(3, 'agent-3')));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         // With no summary over it, the match is revealed at the top.
@@ -307,16 +301,7 @@ void registerAcpTranscriptToolsTests() {
       await tester.pumpAndSettle();
       expect(find.text('The needle is here.'), findsNothing);
 
-      await tester.pumpWidget(
-        thread(
-          const AcpThreadSearchFocus(
-            entryIndex: 3,
-            childKey: 'agent-3',
-            entryId: 'agent-3',
-            serial: 1,
-          ),
-        ),
-      );
+      await tester.pumpWidget(thread(_focus(3, 'agent-3')));
       await tester.pumpAndSettle();
       expect(find.text('The needle is here.'), findsOneWidget);
       final highlight = find.byKey(
@@ -340,12 +325,7 @@ void registerAcpTranscriptToolsTests() {
           rawOutput: 'needle in the output',
         ),
       );
-      const focus = AcpThreadSearchFocus(
-        entryIndex: 0,
-        childKey: 'tool',
-        entryId: 'tool',
-        serial: 1,
-      );
+      final focus = _focus(0, 'tool');
       await tester.pumpWidget(
         _app(
           AcpMessageThread(
@@ -390,28 +370,10 @@ void registerAcpTranscriptToolsTests() {
       await tester.pumpAndSettle();
 
       // A far, older target starts seeking; a nearer one supersedes it.
-      await tester.pumpWidget(
-        thread(
-          const AcpThreadSearchFocus(
-            entryIndex: 3,
-            childKey: 'agent-3',
-            entryId: 'agent-3',
-            serial: 1,
-          ),
-        ),
-      );
+      await tester.pumpWidget(thread(_focus(3, 'agent-3')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 30));
-      await tester.pumpWidget(
-        thread(
-          const AcpThreadSearchFocus(
-            entryIndex: 55,
-            childKey: 'agent-55',
-            entryId: 'agent-55',
-            serial: 2,
-          ),
-        ),
-      );
+      await tester.pumpWidget(thread(_focus(55, 'agent-55', serial: 2)));
       await tester.pumpAndSettle();
       expect(find.text('Reply 55'), findsOneWidget);
       expect(find.text('The needle is here.'), findsNothing);
@@ -435,12 +397,7 @@ void registerAcpTranscriptToolsTests() {
         controller.jumpTo(controller.position.maxScrollExtent);
         await tester.pumpAndSettle();
 
-        const far = AcpThreadSearchFocus(
-          entryIndex: 3,
-          childKey: 'agent-3',
-          entryId: 'agent-3',
-          serial: 1,
-        );
+        final far = _focus(3, 'agent-3');
         await tester.pumpWidget(thread(far));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 30));
@@ -482,16 +439,7 @@ void registerAcpTranscriptToolsTests() {
       expect(find.textContaining('needle in the output'), findsNothing);
       expect(find.textContaining('needle in reasoning'), findsNothing);
 
-      await tester.pumpWidget(
-        thread(
-          const AcpThreadSearchFocus(
-            entryIndex: 0,
-            childKey: 'tool',
-            entryId: 'tool',
-            serial: 1,
-          ),
-        ),
-      );
+      await tester.pumpWidget(thread(_focus(0, 'tool')));
       await tester.pumpAndSettle();
       expect(
         find.textContaining('needle in the output', findRichText: true),
@@ -508,16 +456,7 @@ void registerAcpTranscriptToolsTests() {
         findsOneWidget,
       );
 
-      await tester.pumpWidget(
-        thread(
-          const AcpThreadSearchFocus(
-            entryIndex: 1,
-            childKey: 'thought',
-            entryId: 'thought',
-            serial: 2,
-          ),
-        ),
-      );
+      await tester.pumpWidget(thread(_focus(1, 'thought', serial: 2)));
       await tester.pumpAndSettle();
       expect(highlightedCard, findsOneWidget);
       expect(
@@ -575,16 +514,7 @@ void registerAcpTranscriptToolsTests() {
 
       final normalBorder = frameBorder();
 
-      await tester.pumpWidget(
-        thread(
-          const AcpThreadSearchFocus(
-            entryIndex: 1,
-            childKey: 'tool-2',
-            entryId: 'tool-2',
-            serial: 1,
-          ),
-        ),
-      );
+      await tester.pumpWidget(thread(_focus(1, 'tool-2')));
       await tester.pumpAndSettle();
       expect(
         find.textContaining('needle inside grouped tool', findRichText: true),
@@ -651,16 +581,7 @@ void registerAcpTranscriptToolsTests() {
           expect(find.byType(AcpToolCallGroupView), findsOneWidget);
           expect(controller.offset, 0);
 
-          await tester.pumpWidget(
-            thread(
-              const AcpThreadSearchFocus(
-                entryIndex: 24,
-                childKey: 'tool-24',
-                entryId: 'tool-24',
-                serial: 1,
-              ),
-            ),
-          );
+          await tester.pumpWidget(thread(_focus(24, 'tool-24')));
           await tester.pumpAndSettle();
 
           expect(controller.offset, greaterThan(0));
@@ -793,26 +714,11 @@ void registerAcpTranscriptToolsTests() {
     });
 
     testWidgets('copies the Markdown and confirms in place', (tester) async {
-      String? copied;
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copied = (call.arguments as Map)['text'] as String?;
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
+      final copies = recordPlatformCalls('Clipboard.setData');
       await pumpSheet(tester, share: (context, markdown, fileName) async {});
       await tester.tap(find.byKey(const ValueKey('acp-export-copy')));
       await tester.pump();
-      expect(copied, startsWith('# Debug session'));
+      expect(copies, [containsPair('text', startsWith('# Debug session'))]);
       expect(find.text('Copied'), findsOneWidget);
       await tester.pump(const Duration(seconds: 3));
       expect(find.text('Copy'), findsOneWidget);
@@ -838,17 +744,9 @@ void registerAcpTranscriptToolsTests() {
     });
 
     testWidgets('says so when copying fails', (tester) async {
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async => call.method == 'Clipboard.setData'
-            ? throw PlatformException(code: 'TransactionTooLarge')
-            : null,
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
+      recordPlatformCalls(
+        'Clipboard.setData',
+        error: PlatformException(code: 'TransactionTooLarge'),
       );
       await pumpSheet(tester, share: (context, markdown, fileName) async {});
       await tester.tap(find.byKey(const ValueKey('acp-export-copy')));
@@ -864,20 +762,7 @@ void registerAcpTranscriptToolsTests() {
       'does not copy an export too large for the Android clipboard',
       variant: TargetPlatformVariant.only(TargetPlatform.android),
       (tester) async {
-        var copies = 0;
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          (call) async {
-            if (call.method == 'Clipboard.setData') copies++;
-            return null;
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            null,
-          ),
-        );
+        final copies = recordPlatformCalls('Clipboard.setData');
         await pumpSheet(
           tester,
           share: (context, markdown, fileName) async {},
@@ -894,7 +779,7 @@ void registerAcpTranscriptToolsTests() {
         );
         await tester.tap(find.byKey(const ValueKey('acp-export-copy')));
         await tester.pump();
-        expect(copies, 0);
+        expect(copies, isEmpty);
         expect(
           find.text('This transcript is too large to copy. Use Share instead.'),
           findsOneWidget,

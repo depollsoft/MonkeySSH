@@ -3,39 +3,26 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart' as d;
 import 'package:monkeyssh/domain/models/acp_updates.dart' as d;
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/models/acp_unread.dart';
-import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
-import 'package:monkeyssh/presentation/shortcuts/app_shortcut_scope.dart';
-import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
 
+import '../helpers/app_lifecycle.dart';
 import '../helpers/tooltip_finder.dart';
 import '../helpers/view_size.dart';
+import '../support/agent_chat_app.dart';
 import '../support/fake_acp_session_manager.dart';
-
-class _MockSshService extends Mock implements SshService {}
-
-class _MockLaunchPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 Widget _app(Widget child) => MaterialApp(
   theme: FluttyTheme.dark,
@@ -49,44 +36,11 @@ Widget _chat(
   FakeAcpSessionManager manager,
   AcpLastSeenRegistry registry, {
   bool appShortcuts = false,
-}) {
-  final ssh = _MockSshService();
-  final launchPreferences = _MockLaunchPreferences();
-  when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
-  when(() => launchPreferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
-  final key = fakeAcpKey();
-  return ProviderScope(
-    overrides: [
-      acpSessionManagerProvider.overrideWithValue(manager),
-      sshServiceProvider.overrideWithValue(ssh),
-      hostAgentFeaturesProvider.overrideWith(
-        (_, _) => Stream.value(const HostAgentFeatures()),
-      ),
-      hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-        launchPreferences,
-      ),
-      acpLastSeenRegistryProvider.overrideWithValue(registry),
-    ],
-    child: MaterialApp(
-      builder: appShortcuts
-          ? (context, child) => AppShortcutsHost(child: child!)
-          : null,
-      home: MediaQuery(
-        data: const MediaQueryData(size: Size(390, 800)),
-        child: AgentChatScreen(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          attachmentActionsBuilder: (_, _) =>
-              const AcpComposerAttachmentActions(),
-          connectOnMount: false,
-        ),
-      ),
-    ),
-  );
-}
+}) => agentChatApp(
+  manager,
+  overrides: [acpLastSeenRegistryProvider.overrideWithValue(registry)],
+  appShortcuts: appShortcuts,
+);
 
 d.AcpMessageEntry _message(d.AcpMessageRole role, int order, String text) =>
     d.AcpMessageEntry(
@@ -106,6 +60,56 @@ List<d.AcpTimelineEntry> _seenEntries() => [
 
 String _longReply(String heading) =>
     '$heading\n\n${List.filled(24, 'Detailed unread paragraph line.').join('\n\n')}';
+
+final _repliesSource = Object();
+
+/// A chat with one prompt and [replies] long replies. Every one is the same
+/// timeline at another moment.
+AcpSessionState _chatWithReplies(int replies) => fakeAcpSession(
+  timeline: d.AcpTimeline(
+    source: _repliesSource,
+    entries: [
+      _message(d.AcpMessageRole.user, 0, 'Go'),
+      for (var i = 1; i <= replies; i++)
+        _message(d.AcpMessageRole.agent, i, _longReply('Reply $i')),
+    ],
+  ),
+);
+
+/// A registry that saw a chat's prompt, and the chat after a long reply to it.
+(AcpLastSeenRegistry, AcpSessionState) _unreadReply() {
+  final registry = AcpLastSeenRegistry()
+    ..record(fakeAcpKey(), _chatWithReplies(0).timeline);
+  return (registry, _chatWithReplies(1));
+}
+
+/// Pumps [entries] in a thread. Returns its scroll controller and a reader of
+/// the last entry it reported on screen.
+Future<(ScrollController, ({int? index, String? rowId}) Function())>
+_pumpTracked(
+  WidgetTester tester,
+  List<AcpTimelineEntry> entries, {
+  double? height,
+}) async {
+  final controller = ScrollController();
+  addTearDown(controller.dispose);
+  ({int? index, String? rowId}) last = (index: null, rowId: null);
+  await tester.pumpWidget(
+    _app(
+      SizedBox(
+        height: height,
+        child: AcpMessageThread(
+          entries: entries,
+          controller: controller,
+          onLastVisibleEntryChanged: (index, rowId) =>
+              last = (index: index, rowId: rowId),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return (controller, () => last);
+}
 
 /// The digest bar's text, with the non-breaking spaces after counts read as
 /// plain spaces.
@@ -422,34 +426,38 @@ void registerAcpUnreadWidgetTests() {
           sessionError: true,
           partial: true,
         );
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: MediaQuery(
-              data: const MediaQueryData(
-                size: Size(320, 800),
-                textScaler: TextScaler.linear(2),
-              ),
-              child: Scaffold(
-                body: Align(
-                  alignment: Alignment.topCenter,
-                  child: SizedBox(
-                    width: 296,
-                    child: AcpUnreadDigestBar(
-                      state: const AcpUnreadState(
-                        dividerEntryIndex: 0,
-                        earlierHistoryUnavailable: true,
-                        digest: partial,
+        Widget card(Size size, {double maxHeight = double.infinity}) =>
+            MaterialApp(
+              theme: FluttyTheme.dark,
+              home: MediaQuery(
+                data: MediaQueryData(
+                  size: size,
+                  textScaler: const TextScaler.linear(2),
+                  disableAnimations: true,
+                ),
+                child: Scaffold(
+                  body: Align(
+                    alignment: Alignment.topCenter,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: 296,
+                        maxHeight: maxHeight,
                       ),
-                      onJump: () => jumped = true,
-                      onDismiss: () => dismissed = true,
+                      child: AcpUnreadDigestBar(
+                        state: const AcpUnreadState(
+                          dividerEntryIndex: 0,
+                          earlierHistoryUnavailable: true,
+                          digest: partial,
+                        ),
+                        onJump: () => jumped = true,
+                        onDismiss: () => dismissed = true,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ),
-        );
+            );
+        await tester.pumpWidget(card(const Size(320, 800)));
         expect(tester.takeException(), isNull);
         final text = find.byKey(const ValueKey('acp-unread-digest-text'));
         final textWidget = tester.widget<Text>(text);
@@ -484,38 +492,7 @@ void registerAcpUnreadWidgetTests() {
         // the stacked card scrolls its message rather than clipping actions.
         jumped = false;
         dismissed = false;
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: MediaQuery(
-              data: const MediaQueryData(
-                size: Size(320, 180),
-                textScaler: TextScaler.linear(2),
-                disableAnimations: true,
-              ),
-              child: Scaffold(
-                body: Align(
-                  alignment: Alignment.topCenter,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(
-                      maxWidth: 296,
-                      maxHeight: 140,
-                    ),
-                    child: AcpUnreadDigestBar(
-                      state: const AcpUnreadState(
-                        dividerEntryIndex: 0,
-                        earlierHistoryUnavailable: true,
-                        digest: partial,
-                      ),
-                      onJump: () => jumped = true,
-                      onDismiss: () => dismissed = true,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
+        await tester.pumpWidget(card(const Size(320, 180), maxHeight: 140));
         expect(tester.takeException(), isNull);
         final constrainedSurface = tester.getRect(
           find.byKey(const ValueKey('acp-unread-digest-surface')),
@@ -536,38 +513,7 @@ void registerAcpUnreadWidgetTests() {
 
         // Ultra-short transient heights (e.g. mid keyboard animation in
         // landscape) scroll cleanly without a RenderFlex overflow.
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: MediaQuery(
-              data: const MediaQueryData(
-                size: Size(320, 120),
-                textScaler: TextScaler.linear(2),
-                disableAnimations: true,
-              ),
-              child: Scaffold(
-                body: Align(
-                  alignment: Alignment.topCenter,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(
-                      maxWidth: 296,
-                      maxHeight: 40,
-                    ),
-                    child: AcpUnreadDigestBar(
-                      state: const AcpUnreadState(
-                        dividerEntryIndex: 0,
-                        earlierHistoryUnavailable: true,
-                        digest: partial,
-                      ),
-                      onJump: () {},
-                      onDismiss: () {},
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
+        await tester.pumpWidget(card(const Size(320, 120), maxHeight: 40));
         expect(tester.takeException(), isNull);
       },
     );
@@ -719,24 +665,7 @@ void registerAcpUnreadWidgetTests() {
     testWidgets('dismissing hides the digest but keeps the divider', (
       tester,
     ) async {
-      final registry = AcpLastSeenRegistry();
-      final source = Object();
-      final before = fakeAcpSession(
-        timeline: d.AcpTimeline(
-          entries: [_message(d.AcpMessageRole.user, 0, 'Go')],
-          source: source,
-        ),
-      );
-      registry.record(fakeAcpKey(), before.timeline);
-      final after = before.copyWith(
-        timeline: d.AcpTimeline(
-          source: source,
-          entries: [
-            _message(d.AcpMessageRole.user, 0, 'Go'),
-            _message(d.AcpMessageRole.agent, 1, _longReply('Went')),
-          ],
-        ),
-      );
+      final (registry, after) = _unreadReply();
       await tester.pumpWidget(
         _chat(FakeAcpSessionManager(sessions: [after]), registry),
       );
@@ -751,24 +680,7 @@ void registerAcpUnreadWidgetTests() {
     });
 
     testWidgets('the keyboard reaches Jump from the composer', (tester) async {
-      final registry = AcpLastSeenRegistry();
-      final source = Object();
-      final before = fakeAcpSession(
-        timeline: d.AcpTimeline(
-          entries: [_message(d.AcpMessageRole.user, 0, 'Go')],
-          source: source,
-        ),
-      );
-      registry.record(fakeAcpKey(), before.timeline);
-      final after = before.copyWith(
-        timeline: d.AcpTimeline(
-          source: source,
-          entries: [
-            _message(d.AcpMessageRole.user, 0, 'Go'),
-            _message(d.AcpMessageRole.agent, 1, _longReply('Went')),
-          ],
-        ),
-      );
+      final (registry, after) = _unreadReply();
       await tester.pumpWidget(
         _chat(
           FakeAcpSessionManager(sessions: [after]),
@@ -970,31 +882,14 @@ void registerAcpUnreadWidgetTests() {
             markdown: 'Reply $i\n\nfiller paragraph',
           ),
       ];
-      final controller = ScrollController();
-      addTearDown(controller.dispose);
-      int? lastVisible;
-      String? lastRowId;
-      await tester.pumpWidget(
-        _app(
-          AcpMessageThread(
-            entries: entries,
-            controller: controller,
-            onLastVisibleEntryChanged: (index, rowId) {
-              lastVisible = index;
-              lastRowId = rowId;
-            },
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+      final (controller, last) = await _pumpTracked(tester, entries);
       controller.jumpTo(0);
       await tester.pumpAndSettle();
-      expect(lastVisible, isNotNull);
-      expect(lastVisible, lessThan(20));
+      expect(last().index, isNotNull);
+      expect(last().index, lessThan(20));
       controller.jumpTo(controller.position.maxScrollExtent);
       await tester.pumpAndSettle();
-      expect(lastVisible, 39);
-      expect(lastRowId, 'agent-39');
+      expect(last(), (index: 39, rowId: 'agent-39'));
     });
 
     testWidgets('a subagent summary is one visible row', (tester) async {
@@ -1013,27 +908,10 @@ void registerAcpUnreadWidgetTests() {
           ],
         ),
       ];
-      final controller = ScrollController();
-      addTearDown(controller.dispose);
-      int? lastVisible;
-      String? lastRowId;
-      await tester.pumpWidget(
-        _app(
-          AcpMessageThread(
-            entries: entries,
-            controller: controller,
-            onLastVisibleEntryChanged: (index, rowId) {
-              lastVisible = index;
-              lastRowId = rowId;
-            },
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+      final (controller, last) = await _pumpTracked(tester, entries);
       controller.jumpTo(0);
       await tester.pumpAndSettle();
-      expect(lastVisible, 1);
-      expect(lastRowId, 'subagent-helper');
+      expect(last(), (index: 1, rowId: 'subagent-helper'));
     });
 
     testWidgets(
@@ -1051,29 +929,13 @@ void registerAcpUnreadWidgetTests() {
               ),
             ),
         ];
-        final controller = ScrollController();
-        addTearDown(controller.dispose);
-        int? lastVisible;
-        String? lastRowId;
-        await tester.pumpWidget(
-          _app(
-            SizedBox(
-              height: 300,
-              child: AcpMessageThread(
-                entries: entries,
-                controller: controller,
-                onLastVisibleEntryChanged: (index, rowId) {
-                  lastVisible = index;
-                  lastRowId = rowId;
-                },
-              ),
-            ),
-          ),
+        final (controller, last) = await _pumpTracked(
+          tester,
+          entries,
+          height: 300,
         );
-        await tester.pumpAndSettle();
         // Collapsed group fits on screen, so its summary covers the whole run.
-        expect(lastVisible, 17);
-        expect(lastRowId, 't-17');
+        expect(last(), (index: 17, rowId: 't-17'));
 
         await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
         await tester.pumpAndSettle();
@@ -1081,16 +943,15 @@ void registerAcpUnreadWidgetTests() {
         await tester.pumpAndSettle();
         // Expanded group extends past the 300px viewport: report the last
         // visible child row, not the off-screen final tool of the group.
-        expect(lastVisible, isNotNull);
-        expect(lastVisible, lessThan(17));
-        expect(lastRowId, 't-$lastVisible');
+        expect(last().index, isNotNull);
+        expect(last().index, lessThan(17));
+        expect(last().rowId, 't-${last().index}');
 
-        final topLastVisible = lastVisible!;
+        final topLastVisible = last().index!;
         controller.jumpTo(controller.position.maxScrollExtent);
         await tester.pumpAndSettle();
-        expect(lastVisible, greaterThan(topLastVisible));
-        expect(lastVisible, 17);
-        expect(lastRowId, 't-17');
+        expect(last().index, greaterThan(topLastVisible));
+        expect(last(), (index: 17, rowId: 't-17'));
       },
     );
 
@@ -1109,33 +970,17 @@ void registerAcpUnreadWidgetTests() {
               ),
             ),
         ];
-        final controller = ScrollController();
-        addTearDown(controller.dispose);
-        int? lastVisible;
-        String? lastRowId;
-        await tester.pumpWidget(
-          _app(
-            SizedBox(
-              height: 300,
-              child: AcpMessageThread(
-                entries: entries,
-                controller: controller,
-                onLastVisibleEntryChanged: (index, rowId) {
-                  lastVisible = index;
-                  lastRowId = rowId;
-                },
-              ),
-            ),
-          ),
+        final (controller, last) = await _pumpTracked(
+          tester,
+          entries,
+          height: 300,
         );
-        await tester.pumpAndSettle();
 
         await tester.tap(find.byKey(const ValueKey('acp-tool-group-header')));
         await tester.pumpAndSettle();
         controller.jumpTo(controller.position.maxScrollExtent);
         await tester.pumpAndSettle();
-        expect(lastVisible, 19);
-        expect(lastRowId, 't-19');
+        expect(last(), (index: 19, rowId: 't-19'));
 
         await tester.tap(
           find.byKey(const ValueKey('acp-tool-group-show-more')),
@@ -1143,8 +988,7 @@ void registerAcpUnreadWidgetTests() {
         await tester.pumpAndSettle();
         controller.jumpTo(controller.position.maxScrollExtent);
         await tester.pumpAndSettle();
-        expect(lastVisible, 24);
-        expect(lastRowId, 't-24');
+        expect(last(), (index: 24, rowId: 't-24'));
       },
     );
 
@@ -1225,36 +1069,16 @@ void registerAcpUnreadWidgetTests() {
         lifecycle([AppLifecycleState.inactive, AppLifecycleState.resumed]);
         expect(events, ['away', 'back hidden']);
 
-        lifecycle([
-          AppLifecycleState.inactive,
-          AppLifecycleState.hidden,
-          AppLifecycleState.paused,
-        ]);
+        sendToBackground(tester);
         now = now.add(const Duration(minutes: 5));
-        lifecycle([
-          AppLifecycleState.hidden,
-          AppLifecycleState.inactive,
-          AppLifecycleState.resumed,
-        ]);
+        returnToForeground(tester);
         expect(events, ['away', 'back hidden', 'away', 'left hidden']);
       });
     });
 
     testWidgets('the digest steps aside while search is open', (tester) async {
-      final registry = AcpLastSeenRegistry();
-      final builder = d.AcpTimelineBuilder()
-        ..appendLocalUserPrompt(const [AcpTextContent('Go')]);
-      final before = fakeAcpSession(timeline: builder.snapshot());
-      registry.record(fakeAcpKey(), before.timeline);
-      builder.apply(
-        d.AcpContentChunkUpdate(
-          kind: 'agent_message_chunk',
-          content: AcpTextContent(_longReply('Went')),
-        ),
-      );
-      final manager = FakeAcpSessionManager(
-        sessions: [before.copyWith(timeline: builder.snapshot())],
-      );
+      final (registry, after) = _unreadReply();
+      final manager = FakeAcpSessionManager(sessions: [after]);
       await tester.pumpWidget(_chat(manager, registry));
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsOneWidget);
@@ -1313,39 +1137,16 @@ void registerAcpUnreadWidgetTests() {
       var now = DateTime(2026, 10, 9, 12);
       acpChatPresenceClock = () => now;
       addTearDown(() => acpChatPresenceClock = DateTime.now);
-      final source = Object();
-      AcpSessionState session(int replies) => fakeAcpSession(
-        timeline: d.AcpTimeline(
-          source: source,
-          entries: [
-            _message(d.AcpMessageRole.user, 0, 'Go'),
-            for (var i = 1; i <= replies; i++)
-              _message(d.AcpMessageRole.agent, i, _longReply('Reply $i')),
-          ],
-        ),
-      );
-      final manager = FakeAcpSessionManager(sessions: [session(1)]);
+      final manager = FakeAcpSessionManager(sessions: [_chatWithReplies(1)]);
       await tester.pumpWidget(_chat(manager, AcpLastSeenRegistry()));
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsNothing);
 
-      for (final state in [
-        AppLifecycleState.inactive,
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
-      manager.emit(AcpSessionManagerState(sessions: [session(3)]));
+      sendToBackground(tester);
+      manager.emit(AcpSessionManagerState(sessions: [_chatWithReplies(3)]));
       await tester.pump();
       now = now.add(const Duration(minutes: 2));
-      for (final state in [
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      returnToForeground(tester);
       await tester.pumpAndSettle();
       expect(_shownDigest(tester), 'Since you left: 1 reply');
     });
@@ -1356,43 +1157,20 @@ void registerAcpUnreadWidgetTests() {
       var now = DateTime(2026, 10, 15, 12);
       acpChatPresenceClock = () => now;
       addTearDown(() => acpChatPresenceClock = DateTime.now);
-      final source = Object();
-      AcpSessionState session(int replies) => fakeAcpSession(
-        timeline: d.AcpTimeline(
-          source: source,
-          entries: [
-            _message(d.AcpMessageRole.user, 0, 'Go'),
-            for (var i = 1; i <= replies; i++)
-              _message(d.AcpMessageRole.agent, i, _longReply('Reply $i')),
-          ],
-        ),
-      );
-      final manager = FakeAcpSessionManager(sessions: [session(1)]);
+      final manager = FakeAcpSessionManager(sessions: [_chatWithReplies(1)]);
       await tester.pumpWidget(_chat(manager, AcpLastSeenRegistry()));
       await tester.pumpAndSettle();
 
-      for (final state in [
-        AppLifecycleState.inactive,
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      sendToBackground(tester);
       // iOS suspends the app: nothing reaches it while it is hidden.
       now = now.add(const Duration(minutes: 5));
-      for (final state in [
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      returnToForeground(tester);
       await tester.pumpAndSettle();
       expect(find.byType(AcpUnreadDigestBar), findsNothing);
 
       // Buffered output arrives just after the app is shown.
       now = now.add(const Duration(seconds: 1));
-      manager.emit(AcpSessionManagerState(sessions: [session(3)]));
+      manager.emit(AcpSessionManagerState(sessions: [_chatWithReplies(3)]));
       await tester.pumpAndSettle();
       expect(_shownDigest(tester), 'Since you left: 1 reply');
       await tester.tap(find.byKey(const ValueKey('acp-unread-jump')));

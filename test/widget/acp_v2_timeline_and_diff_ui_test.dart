@@ -48,6 +48,11 @@ d.AcpSessionState _sessionState(d.AcpTimeline timeline) {
   );
 }
 
+/// The tool call that is all of [timeline].
+AcpToolCall _singleCall(d.AcpTimeline timeline) =>
+    (mapAcpSessionTimeline(_sessionState(timeline)).single as AcpToolCallEntry)
+        .toolCall;
+
 void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
@@ -93,10 +98,7 @@ void main() {
             }),
           );
 
-        final entries = mapAcpSessionTimeline(
-          _sessionState(builder.snapshot()),
-        );
-        final call = (entries.single as AcpToolCallEntry).toolCall;
+        final call = _singleCall(builder.snapshot());
         expect(call.diffs, hasLength(1));
         final diff = call.diffs.single;
         expect(diff.path, '/workspace/lib/app.dart');
@@ -154,10 +156,7 @@ void main() {
           }),
         );
 
-      final call =
-          (mapAcpSessionTimeline(_sessionState(builder.snapshot())).single
-                  as AcpToolCallEntry)
-              .toolCall;
+      final call = _singleCall(builder.snapshot());
       final diff = call.diffs.single;
       expect(diff.path, '/workspace/lib/new_helper.dart');
       expect(
@@ -228,10 +227,7 @@ void main() {
             }),
           );
 
-        final call =
-            (mapAcpSessionTimeline(_sessionState(builder.snapshot())).single
-                    as AcpToolCallEntry)
-                .toolCall;
+        final call = _singleCall(builder.snapshot());
         expect(call.diffs, hasLength(3));
         expect(call.diffs[0].path, '/repo/a.dart');
         expect(call.diffs[0].isPatchless, isFalse);
@@ -354,10 +350,7 @@ void main() {
             ],
           }),
         );
-      final call =
-          (mapAcpSessionTimeline(_sessionState(builder.snapshot())).single
-                  as AcpToolCallEntry)
-              .toolCall;
+      final call = _singleCall(builder.snapshot());
       final diff = call.diffs.single;
       expect(diff.isPatchless, isFalse);
       expect(diff.changes, isEmpty);
@@ -424,10 +417,7 @@ void main() {
             'capabilities': null,
           }),
         );
-        final updated =
-            (mapAcpSessionTimeline(_sessionState(builder.snapshot())).single
-                    as AcpToolCallEntry)
-                .toolCall;
+        final updated = _singleCall(builder.snapshot());
         expect(updated.canCancel, isFalse);
       },
     );
@@ -466,10 +456,7 @@ void main() {
             }),
           );
 
-        final runningCall =
-            (mapAcpSessionTimeline(_sessionState(builder.snapshot())).single
-                    as AcpToolCallEntry)
-                .toolCall;
+        final runningCall = _singleCall(builder.snapshot());
         // Agent-owned display terminals are not placed in client-only terminalIds.
         expect(runningCall.terminalIds, isEmpty);
         expect(runningCall.canCancel, isTrue);
@@ -514,10 +501,7 @@ void main() {
             }),
           );
 
-        final doneCall =
-            (mapAcpSessionTimeline(_sessionState(builder.snapshot())).single
-                    as AcpToolCallEntry)
-                .toolCall;
+        final doneCall = _singleCall(builder.snapshot());
         expect(doneCall.displayTerminals.single.exited, isTrue);
         expect(doneCall.displayTerminals.single.exitCode, 0);
         expect(doneCall.displayTerminals.single.canCancel, isFalse);
@@ -565,10 +549,7 @@ void main() {
           },
         );
 
-        final call =
-            (mapAcpSessionTimeline(_sessionState(timeline)).single
-                    as AcpToolCallEntry)
-                .toolCall;
+        final call = _singleCall(timeline);
         expect(call.terminalIds, isEmpty);
         expect(call.displayTerminals, hasLength(2));
 

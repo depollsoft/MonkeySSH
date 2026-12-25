@@ -12,7 +12,6 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
@@ -20,58 +19,25 @@ import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
-import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
-import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tap_visible.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/view_size.dart';
+import '../support/agent_chat_app.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
 const _openBadge = ValueKey('acp-session-open-badge');
 
-Widget _chat(FakeAcpSessionManager manager) {
-  final ssh = MockSshService();
-  final sshSession = MockSshSession();
-  when(() => sshSession.connectionId).thenReturn(7);
-  when(() => sshSession.remoteIsWindows).thenReturn(false);
-  when(() => ssh.getSessionsForHost(any())).thenReturn([sshSession]);
-  final launchPreferences = MockHostCliLaunchPreferencesService();
-  when(() => launchPreferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
-  final key = fakeAcpKey();
-  return ProviderScope(
-    overrides: [
-      acpSessionManagerProvider.overrideWithValue(manager),
-      sshServiceProvider.overrideWithValue(ssh),
-      hostAgentFeaturesProvider.overrideWith(
-        (_, _) => Stream.value(const HostAgentFeatures()),
-      ),
-      hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-        launchPreferences,
-      ),
-    ],
-    child: MaterialApp(
-      home: AgentChatScreen(
-        hostId: key.hostId,
-        providerId: key.providerId,
-        bridgeId: key.bridgeId,
-        acpSessionId: key.acpSessionId,
-        attachmentActionsBuilder: (_, _) =>
-            const AcpComposerAttachmentActions(),
-        connectOnMount: false,
-      ),
-    ),
-  );
-}
+Widget _chat(FakeAcpSessionManager manager) =>
+    agentChatApp(manager, connected: true, media: null);
 
 Future<void> _openChatMenu(WidgetTester tester) async {
   await tester.tap(find.byIcon(Icons.more_vert));
@@ -488,6 +454,12 @@ void registerWidgetAcpSessionMetaTests() {
     });
 
     group('settings before the session starts', () {
+      final optionsToggle = find.byKey(
+        const ValueKey('acp-new-session-options-toggle'),
+      );
+      final modelRow = find.widgetWithText(ListTile, 'Model');
+      final startButton = find.widgetWithText(FilledButton, 'Start session');
+
       testWidgets('are picked here and sent with the new session', (
         tester,
       ) async {
@@ -507,32 +479,19 @@ void registerWidgetAcpSessionMetaTests() {
           ),
         ]);
 
-        final toggle = find.byKey(
-          const ValueKey('acp-new-session-options-toggle'),
-        );
-        await tester.ensureVisible(toggle);
-        await tester.tap(toggle);
-        await tester.pumpAndSettle();
-        final model = find.widgetWithText(ListTile, 'Model');
-        await tester.ensureVisible(model);
-        await tester.tap(model);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, optionsToggle);
+        await tapVisible(tester, modelRow);
         await tester.tap(find.text('Opus'));
         await tester.pumpAndSettle();
-        await tester.ensureVisible(find.text('Fast mode'));
-        await tester.tap(find.text('Fast mode'));
-        await tester.pumpAndSettle();
+        await tapVisible(tester, find.text('Fast mode'));
         // Open, the rows show the values; closed, the summary does.
         expect(find.text(' · Opus'), findsNothing);
         expect(find.text('Model'), findsOneWidget);
-        await tester.tap(toggle);
+        await tester.tap(optionsToggle);
         await tester.pumpAndSettle();
         expect(find.text(' · Opus'), findsOneWidget);
 
-        final start = find.widgetWithText(FilledButton, 'Start session');
-        await tester.ensureVisible(start);
-        await tester.tap(start);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, startButton);
 
         final sent = manager.startWorkspaces.single!.initialConfigOptions;
         expect(sent.entries.map((entry) => (entry.key, entry.value)), [
@@ -607,12 +566,7 @@ void registerWidgetAcpSessionMetaTests() {
         // Remembered model is shown immediately in the summary.
         expect(find.text(' · Opus'), findsOneWidget);
 
-        final toggle = find.byKey(
-          const ValueKey('acp-new-session-options-toggle'),
-        );
-        await tester.ensureVisible(toggle);
-        await tester.tap(toggle);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, optionsToggle);
 
         // Remembered model-dependent effort ('max') stays visible while Opus
         // is selected.
@@ -621,19 +575,13 @@ void registerWidgetAcpSessionMetaTests() {
         // Switching model back to the agent default (Sonnet) stops displaying
         // 'max' (which Sonnet does not offer) and emits a reset to 'medium'
         // along with 'model': 'sonnet' in initialConfigOptions.
-        final model = find.widgetWithText(ListTile, 'Model');
-        await tester.ensureVisible(model);
-        await tester.tap(model);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, modelRow);
         await tester.tap(find.text('Sonnet'));
         await tester.pumpAndSettle();
         expect(find.text('max'), findsNothing);
         expect(find.text('Medium'), findsOneWidget);
 
-        final start = find.widgetWithText(FilledButton, 'Start session');
-        await tester.ensureVisible(start);
-        await tester.tap(start);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, startButton);
 
         final sent = manager.startWorkspaces.single!.initialConfigOptions;
         expect(sent, {'model': 'sonnet', 'effort': 'medium'});
@@ -683,12 +631,7 @@ void registerWidgetAcpSessionMetaTests() {
 
         // Model is pre-filled from saved config.
         expect(find.text(' · Opus'), findsOneWidget);
-        final toggle = find.byKey(
-          const ValueKey('acp-new-session-options-toggle'),
-        );
-        await tester.ensureVisible(toggle);
-        await tester.tap(toggle);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, optionsToggle);
         // Permission option keeps host YOLO default rather than saved Ask.
         expect(find.text('YOLO'), findsOneWidget);
         expect(find.text('Ask'), findsNothing);

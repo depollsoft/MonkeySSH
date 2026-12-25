@@ -2,25 +2,17 @@
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
-import 'package:monkeyssh/presentation/shortcuts/app_shortcut_scope.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
@@ -30,12 +22,8 @@ import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import '../helpers/prompt_rail.dart';
 import '../helpers/tooltip_finder.dart';
 import '../helpers/view_size.dart';
+import '../support/agent_chat_app.dart';
 import '../support/fake_acp_session_manager.dart';
-
-class _MockSshService extends Mock implements SshService {}
-
-class _MockLaunchPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 AcpSessionState _session() => fakeAcpSession(
   title: 'Flaky test hunt',
@@ -80,54 +68,6 @@ AcpSessionState _longSession({int messages = 40}) => fakeAcpSession(
   ),
 );
 
-Widget _chat(
-  FakeAcpSessionManager manager, {
-  bool embedded = false,
-  AcpChatActionsController? chatActions,
-  AcpComposerFocusController? composerFocusController,
-  MediaQueryData media = const MediaQueryData(size: Size(390, 800)),
-  bool appShortcuts = false,
-}) {
-  final ssh = _MockSshService();
-  final launchPreferences = _MockLaunchPreferences();
-  when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
-  when(() => launchPreferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
-  final key = fakeAcpKey();
-  return ProviderScope(
-    overrides: [
-      acpSessionManagerProvider.overrideWithValue(manager),
-      sshServiceProvider.overrideWithValue(ssh),
-      hostAgentFeaturesProvider.overrideWith(
-        (_, _) => Stream.value(const HostAgentFeatures()),
-      ),
-      hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-        launchPreferences,
-      ),
-    ],
-    child: MaterialApp(
-      builder: appShortcuts
-          ? (context, child) => AppShortcutsHost(child: child!)
-          : null,
-      home: MediaQuery(
-        data: media,
-        child: AgentChatScreen(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          attachmentActionsBuilder: (_, _) =>
-              const AcpComposerAttachmentActions(),
-          embedded: embedded,
-          connectOnMount: false,
-          chatActions: chatActions,
-          composerFocusController: composerFocusController,
-        ),
-      ),
-    ),
-  );
-}
-
 void registerAgentChatTranscriptToolsTests() {
   group('native chat transcript tools', () {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
@@ -153,7 +93,7 @@ void registerAgentChatTranscriptToolsTests() {
             ];
       final actions = AcpChatActionsController();
       await tester.pumpWidget(
-        _chat(manager, embedded: true, chatActions: actions),
+        agentChatApp(manager, embedded: true, chatActions: actions),
       );
       await tester.pumpAndSettle();
 
@@ -170,7 +110,7 @@ void registerAgentChatTranscriptToolsTests() {
     ) async {
       useViewSize(tester, const Size(390, 800));
       await tester.pumpWidget(
-        _chat(
+        agentChatApp(
           FakeAcpSessionManager(sessions: [_session()]),
           // A phone with its keyboard up.
           media: const MediaQueryData(
@@ -226,7 +166,7 @@ void registerAgentChatTranscriptToolsTests() {
       // Embedded chats have no app bar: the shell opens search.
       final actions = AcpChatActionsController();
       await tester.pumpWidget(
-        _chat(
+        agentChatApp(
           FakeAcpSessionManager(sessions: [_session()]),
           embedded: true,
           chatActions: actions,
@@ -254,7 +194,7 @@ void registerAgentChatTranscriptToolsTests() {
       tester,
     ) async {
       await tester.pumpWidget(
-        _chat(FakeAcpSessionManager(sessions: [_session()])),
+        agentChatApp(FakeAcpSessionManager(sessions: [_session()])),
       );
       await tester.pumpAndSettle();
       Future<void> pressFind() async {
@@ -291,7 +231,7 @@ void registerAgentChatTranscriptToolsTests() {
 
     testWidgets('Ctrl+F opens search from the composer', (tester) async {
       await tester.pumpWidget(
-        _chat(FakeAcpSessionManager(sessions: [_session()])),
+        agentChatApp(FakeAcpSessionManager(sessions: [_session()])),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('acp-composer-field')));
@@ -307,7 +247,7 @@ void registerAgentChatTranscriptToolsTests() {
       'the app find shortcut opens search, as Cmd/Ctrl+F does',
       (tester) async {
         await tester.pumpWidget(
-          _chat(
+          agentChatApp(
             FakeAcpSessionManager(sessions: [_session()]),
             appShortcuts: true,
           ),
@@ -349,7 +289,7 @@ void registerAgentChatTranscriptToolsTests() {
       tester,
     ) async {
       await tester.pumpWidget(
-        _chat(FakeAcpSessionManager(sessions: [_session()])),
+        agentChatApp(FakeAcpSessionManager(sessions: [_session()])),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.byIcon(Icons.more_vert));
@@ -367,7 +307,7 @@ void registerAgentChatTranscriptToolsTests() {
       final actions = AcpChatActionsController();
       final composerFocus = AcpComposerFocusController();
       await tester.pumpWidget(
-        _chat(
+        agentChatApp(
           FakeAcpSessionManager(sessions: [_session()]),
           embedded: true,
           chatActions: actions,
@@ -399,7 +339,7 @@ void registerAgentChatTranscriptToolsTests() {
     ) async {
       useViewSize(tester, const Size(844, 390));
       await tester.pumpWidget(
-        _chat(
+        agentChatApp(
           FakeAcpSessionManager(sessions: [_session()]),
           media: const MediaQueryData(
             size: Size(844, 390),
@@ -444,7 +384,7 @@ void registerAgentChatTranscriptToolsTests() {
     ) async {
       useViewSize(tester, const Size(1024, 1366));
       await tester.pumpWidget(
-        _chat(
+        agentChatApp(
           FakeAcpSessionManager(sessions: [_session()]),
           media: const MediaQueryData(size: Size(1024, 1366)),
         ),
@@ -470,7 +410,7 @@ void registerAgentChatTranscriptToolsTests() {
           final size = Size(width, 800);
           useViewSize(tester, size);
           await tester.pumpWidget(
-            _chat(
+            agentChatApp(
               FakeAcpSessionManager(sessions: [_longSession()]),
               media: MediaQueryData(
                 size: size,
@@ -511,7 +451,7 @@ void registerAgentChatTranscriptToolsTests() {
       const size = Size(2400, 800);
       useViewSize(tester, size);
       await tester.pumpWidget(
-        _chat(
+        agentChatApp(
           FakeAcpSessionManager(sessions: [_longSession()]),
           media: const MediaQueryData(size: size),
         ),
@@ -544,7 +484,7 @@ void registerAgentChatTranscriptToolsTests() {
       const size = Size(2400, 800);
       useViewSize(tester, size);
       await tester.pumpWidget(
-        _chat(
+        agentChatApp(
           FakeAcpSessionManager(sessions: [_longSession(messages: 400)]),
           media: const MediaQueryData(size: size),
         ),
@@ -581,7 +521,7 @@ void registerAgentChatTranscriptToolsTests() {
 
     testWidgets('the prompt rail makes way for search', (tester) async {
       await tester.pumpWidget(
-        _chat(FakeAcpSessionManager(sessions: [_longSession()])),
+        agentChatApp(FakeAcpSessionManager(sessions: [_longSession()])),
       );
       await tester.pumpAndSettle();
       await tester.drag(find.byType(AcpMessageThread), const Offset(0, 300));
@@ -607,7 +547,7 @@ void registerAgentChatTranscriptToolsTests() {
       final manager = FakeAcpSessionManager();
       final actions = AcpChatActionsController();
       await tester.pumpWidget(
-        _chat(manager, embedded: true, chatActions: actions),
+        agentChatApp(manager, embedded: true, chatActions: actions),
       );
       await tester.pump();
       actions.openSearch();
@@ -624,7 +564,7 @@ void registerAgentChatTranscriptToolsTests() {
 
     testWidgets('Android back closes the search bar first', (tester) async {
       await tester.pumpWidget(
-        _chat(FakeAcpSessionManager(sessions: [_session()])),
+        agentChatApp(FakeAcpSessionManager(sessions: [_session()])),
       );
       await tester.pumpAndSettle();
       await tester.tap(findTooltip('Search chat'));
