@@ -1,21 +1,28 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/xterm.dart';
 
+/// Waits for the terminal, or fails at once with the error the screen shows.
 Future<void> pumpUntilConnected(
   WidgetTester tester, {
   required String description,
 }) async {
   await pumpUntil(
     tester,
-    () => find.text('Connecting...').evaluate().isEmpty,
+    () {
+      if (find.byType(BrandErrorState).evaluate().firstOrNull
+          case final error?) {
+        fail('$description: ${(error.widget as BrandErrorState).message}');
+      }
+      return find.byType(MonkeyTerminalView).evaluate().isNotEmpty;
+    },
     description: description,
     timeout: const Duration(seconds: 60),
   );
   expect(find.textContaining('Failed to start shell'), findsNothing);
-  expect(find.textContaining('Connection failed'), findsNothing);
 }
 
 Terminal terminalFromView(WidgetTester tester) =>
