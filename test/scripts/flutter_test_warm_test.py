@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'scripts' / 'flutter_test_warm.py'
 spec = importlib.util.spec_from_file_location('flutter_test_warm', SCRIPT)
@@ -143,6 +144,17 @@ class CompilerTest(unittest.TestCase):
         self.sent()
         self.assertEqual(self.sent()[2], ['package:app/a.dart'])
 
+    def test_a_new_compiler_does_not_replace_a_kernel_still_in_use(self):
+        first = self.sent()[0]
+        self.compiler.runs = 0
+        self.assertNotEqual(self.sent()[0], first)
+        self.assertTrue(first.is_file())
+
+    def test_notices_a_file_deleted_during_the_compile_that_found_it(self):
+        self.sources('package:app/gone.dart')
+        self.sent()
+        self.assertEqual(self.sent()[2], ['package:app/gone.dart'])
+
     def test_does_not_trust_a_compiler_that_lists_no_sources(self):
         self.compiler._read_result = lambda: ([], [], [], (str(self.compiler.output), 0))
         with self.assertRaises(RuntimeError):
@@ -178,16 +190,47 @@ class ArgumentsTest(unittest.TestCase):
             with self.subTest(argv), self.assertRaises(warm.Unsupported):
                 self.parse(*argv)
 
+    def test_annotations_for_the_whole_file_go_to_flutter(self):
+        for text in ("@t.Timeout(Duration(seconds: 1))", "  @Skip('x')", "@ t . Retry(2)"):
+            (self.root / 'test' / 'a_test.dart').write_text(f'{text}\nlibrary;\n')
+            with self.subTest(text), self.assertRaises(warm.Unsupported):
+                self.parse('test/a_test.dart')
+
+    def test_only_accepts_a_configuration_that_names_tags(self):
+        config = self.root / 'dart_test.yaml'
+        for text in ('', '# note\ntags:\n  windows-ci: {}\n', 'tags:\n  slow:'):
+            config.write_text(text)
+            self.parse('test/a_test.dart')
+        for text in ('run_skipped: true\n', 'tags:\n  slow:\n    skip: true\n', 'tags:\n  slow: {skip: true}\n'):
+            config.write_text(text)
+            with self.subTest(text), self.assertRaises(warm.Unsupported):
+                self.parse('test/a_test.dart')
+
+    def test_files_left_when_the_compiler_stops_run_normally(self):
+        (self.root / 'test' / 'b_test.dart').write_text('void main() {}')
+        args = self.parse('test/a_test.dart', 'test/b_test.dart', '--name', '^a b', '--no-pub', '-j2')
+        passed = {'passed': 1, 'skipped': 0, 'failed': 0, 'output': ''}
+        for code, want in ((0, 0), (79, 0), (1, 1)):
+            with mock.patch.object(warm, 'ask', side_effect=[{'kernel': 'x'}, None]), \
+                    mock.patch.object(warm, 'find_flutter_root', return_value=self.root), \
+                    mock.patch.object(warm, 'fingerprint', return_value='f'), \
+                    mock.patch.object(warm, 'run_test', return_value=passed), \
+                    mock.patch.object(warm, 'run_normally', return_value=code) as normal, \
+                    mock.patch('builtins.print'):
+                self.assertEqual(warm.run_warm(self.root, args), want)
+            normal.assert_called_once_with(['--name=^a b', '--no-pub', '--concurrency=2', 'test/b_test.dart'])
+
     def test_fingerprint_follows_packages_and_assets(self):
         (self.root / 'art').mkdir()
         (self.root / 'art' / 'one.png').write_text('1')
         (self.root / 'pubspec.yaml').write_text('flutter:\n  assets:\n    - art/\n')
         seen = {warm.fingerprint(self.root, self.root)}
         self.assertEqual(seen, {warm.fingerprint(self.root, self.root)})
-        for path, text in (('art/one.png', '22'), ('art/two.png', '1'), ('pubspec.lock', 'x')):
+        for path, text in (('art/one.png', '22'), ('art/two.png', '1'), ('pubspec.lock', 'x'),
+                           ('pubspec_overrides.yaml', 'x')):
             (self.root / path).write_text(text)
             seen.add(warm.fingerprint(self.root, self.root))
-        self.assertEqual(len(seen), 4)
+        self.assertEqual(len(seen), 5)
 
     def test_fingerprint_ignores_a_stamp_written_again(self):
         (self.root / 'pubspec.yaml').write_text('')

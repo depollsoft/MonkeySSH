@@ -41,6 +41,7 @@ import tempfile
 import threading
 import time
 from urllib.parse import unquote, urlparse
+import uuid
 
 try:
     import fcntl
@@ -57,7 +58,13 @@ MAX_COMPILER_KB = 3_000_000
 START_WAIT = 90.0
 COMPILE_WAIT = 120.0
 # Annotations for a whole file are read by the `test` package's own loader.
-FILE_ANNOTATION = re.compile(r'^@(TestOn|Timeout|Skip|Tags|Retry|OnPlatform)\b', re.MULTILINE)
+FILE_ANNOTATION = re.compile(
+    r'^\s*@\s*(?:\w+\s*\.\s*)?(TestOn|Timeout|Skip|Tags|Retry|OnPlatform)\b', re.MULTILINE)
+# The only thing in dart_test.yaml that changes nothing: names of tags.
+HARMLESS_CONFIG = re.compile(r'(\s*(#.*)?\n|tags:\s*\n|  [\w-]+:\s*(\{\})?\s*\n)*')
+
+# Matches no file, not even a missing one, so the file counts as changed.
+UNKNOWN = ()
 
 _RESULT = re.compile(r'result ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})')
 
@@ -189,6 +196,8 @@ Future<void> _runSuite() async {
 }
 
 void main() {
+  // This closes when the script ends, however it ends.
+  stdin.listen(null, onDone: () => exit(1));
   final errors = ReceivePort();
   Isolate.current
     ..setErrorsFatal(false)
@@ -236,6 +245,16 @@ def signature(path: str | Path) -> tuple[int, ...] | None:
     return info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino
 
 
+def running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return pid > 0
+
+
 def runtime_dir() -> Path:
     path = Path(tempfile.gettempdir()) / f'monkeyssh-test-{os.getuid()}'
     path.mkdir(mode=0o700, exist_ok=True)
@@ -266,7 +285,8 @@ def fingerprint(root: Path, flutter_root: Path) -> str:
     """Identify everything but Dart sources that a prepared run depends on."""
     cache = flutter_root / 'bin' / 'cache'
     files = [
-        SCRIPT, root / 'pubspec.yaml', root / 'pubspec.lock', root / 'dart_test.yaml',
+        SCRIPT, root / 'pubspec.yaml', root / 'pubspec_overrides.yaml', root / 'pubspec.lock',
+        root / 'dart_test.yaml',
         root / '.dart_tool' / 'package_config.json', *sorted(root.glob('third_party/*/pubspec.yaml')),
         cache / 'flutter_tools.stamp', cache / 'engine.stamp', cache / 'engine-dart-sdk.stamp',
     ]
@@ -336,7 +356,7 @@ class Compiler:
         self.process.stdin.write(text)
         self.process.stdin.flush()
 
-    def compile(self, main: Path) -> tuple[Path | None, str]:
+    def compile(self, main: Path, client: int = 0) -> tuple[Path | None, str]:
         """Return the kernel for an entry point, or None and the errors."""
         # Taken before the compiler reads anything, so that an edit made while
         # it works is seen as a change next time.
@@ -361,7 +381,7 @@ class Compiler:
                 self._send('reject\nreset\n')
                 for source in sources:
                     if self._path(source) is not None:
-                        self.known.setdefault(source, None)
+                        self.known.setdefault(source, UNKNOWN)
             return None, '\n'.join(errors) or 'The compiler stopped.'
         if not self.started and uri not in sources:
             self.close()
@@ -375,9 +395,10 @@ class Compiler:
             path = self._path(source)
             if path is not None and source not in now:
                 seen = signature(path)
-                # Written since the compiler started: it may have read either version.
-                self.known[source] = seen if seen and max(seen[:2]) < began else None
-        kernel = self.output.with_name(f'run-{os.getpid()}-{self.runs}.dill')
+                # Written or deleted since the compiler started: it may have read either version.
+                self.known[source] = seen if seen and max(seen[:2]) < began else UNKNOWN
+        # The client reads it later, maybe after this compiler has been replaced.
+        kernel = self.output.with_name(f'run-{client}-{uuid.uuid4().hex}.dill')
         os.replace(result[0], kernel)
         return kernel, ''
 
@@ -444,9 +465,10 @@ def prepare(root: Path) -> tuple[list[str], list[str], dict[str, str]]:
     """Let Flutter build the assets and show the commands it runs."""
     work = root / WORK_DIR
     work.mkdir(parents=True, exist_ok=True)
-    for pattern in ('compiler-*.dill*', 'run-*.dill'):
+    for pattern in ('compiler-*.dill*', 'run-*.dill', 'run-*.json'):
         for leftover in work.glob(pattern):  # From a process that was killed.
-            leftover.unlink(missing_ok=True)
+            if not running(int(re.split(r'[-.]', leftover.name)[1])):
+                leftover.unlink(missing_ok=True)
     recorded, test = work / 'environment.json', work / 'prepare_test.dart'
     recorded.unlink(missing_ok=True)
     test.write_text(_PRIME_TEST % json.dumps(str(recorded)), encoding='utf-8')
@@ -474,7 +496,7 @@ class Server:
         self.compiler: Compiler | None = None
         self.stopping = False
 
-    def compile(self, test: str) -> dict:
+    def compile(self, test: str, client: int) -> dict:
         path = self.root / test
         main = self.root / WORK_DIR / f'main_{hashlib.sha256(test.encode()).hexdigest()[:12]}.dart'
         source = _BOOTSTRAP.replace('__TEST_URL__', path.as_uri()).replace('__TEST_PATH__', test)
@@ -486,7 +508,7 @@ class Server:
         watchdog = threading.Timer(COMPILE_WAIT, self.compiler.process.kill)
         watchdog.start()
         try:
-            kernel, errors = self.compiler.compile(main)
+            kernel, errors = self.compiler.compile(main, client)
         finally:
             watchdog.cancel()
         if kernel is None:
@@ -494,6 +516,10 @@ class Server:
         if self.compiler.memory_kb() > MAX_COMPILER_KB:
             self.compiler.close()
         return {'kernel': str(kernel), 'command': self.tester_command, 'environment': self.environment}
+
+    def send(self, connection: socket.socket, reply: dict) -> None:
+        connection.settimeout(5)
+        connection.sendall((json.dumps(reply) + '\n').encode())
 
     def handle(self, connection: socket.socket) -> None:
         with connection:
@@ -510,18 +536,24 @@ class Server:
                 else:
                     with self.lock:
                         self.used = time.monotonic()
-                        reply = self.compile(request['test'])
+                        reply = self.compile(request['test'], request['client'])
                         self.used = time.monotonic()
-                connection.settimeout(5)
-                connection.sendall((json.dumps(reply) + '\n').encode())
+                        self.send(connection, reply)
+                    return
+                self.send(connection, reply)
             except Exception as error:  # The client falls back when it gets no answer.
                 print(f'request failed: {error!r}', file=sys.stderr, flush=True)
 
     def serve(self) -> None:
         flutter_root = find_flutter_root()
-        self.compiler_command, self.tester_command, self.environment = prepare(self.root)
-        # After preparing, which may itself have resolved packages.
-        self.fingerprint = fingerprint(self.root, flutter_root)
+        for _ in range(3):
+            self.fingerprint = fingerprint(self.root, flutter_root)
+            self.compiler_command, self.tester_command, self.environment = prepare(self.root)
+            # Something may have been edited meanwhile, or packages resolved.
+            if fingerprint(self.root, flutter_root) == self.fingerprint:
+                break
+        else:
+            raise Unsupported('the package kept changing')
         make_room()
         self.path.unlink(missing_ok=True)
         identity = None
@@ -544,6 +576,8 @@ class Server:
             finally:
                 if (signature(self.path) or (0, 0, 0, 0))[3] == identity:
                     self.path.unlink(missing_ok=True)
+                # Let a compile that somebody waits for finish.
+                self.lock.acquire(timeout=COMPILE_WAIT)
                 if self.compiler is not None:
                     self.compiler.close()
 
@@ -601,6 +635,11 @@ def parse_arguments(argv: list[str], root: Path) -> argparse.Namespace:
     args = parser.parse_intermixed_args(argv)
     if not 0 < len(args.files) <= MAX_FILES:
         raise Unsupported('not a run of a few test files')
+    config = root / 'dart_test.yaml'
+    if config.is_file() and not HARMLESS_CONFIG.fullmatch(config.read_text(encoding='utf-8') + '\n'):
+        raise Unsupported('dart_test.yaml changes how tests run')
+    if 'DART_TEST_CONFIG' in os.environ or (Path.home() / '.dart_test.yaml').exists():
+        raise Unsupported('there is a test configuration for all packages')
     files = []
     for name in args.files:
         path = Path(os.path.realpath(name))
@@ -628,11 +667,12 @@ def run_test(root: Path, reply: dict, args: argparse.Namespace, capture: bool) -
         **os.environ, **reply['environment'], 'WARM_TEST_RESULT': str(result),
         'WARM_TEST_FILTERS': json.dumps({'name': args.name, 'plain-name': args.plain_name}),
     }
-    if 'FLUTTER_TEST' in os.environ:
-        env['FLUTTER_TEST'] = os.environ['FLUTTER_TEST']
+    # As in Flutter, and not what it was when the compiler started.
+    env['FLUTTER_TEST'] = os.environ.get('FLUTTER_TEST', 'true')
+    alive, hold = os.pipe()
     try:
         process = subprocess.Popen(
-            [*reply['command'], str(kernel)], cwd=root, env=env, stdin=subprocess.DEVNULL,
+            [*reply['command'], str(kernel)], cwd=root, env=env, stdin=alive,
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.STDOUT if capture else None)
         try:
@@ -649,6 +689,8 @@ def run_test(root: Path, reply: dict, args: argparse.Namespace, capture: bool) -
             counts['failed'] = 1
         return {**counts, 'output': (output or b'').decode('utf-8', 'replace')}
     finally:
+        os.close(alive)
+        os.close(hold)
         kernel.unlink(missing_ok=True)
         result.unlink(missing_ok=True)
 
@@ -656,17 +698,19 @@ def run_test(root: Path, reply: dict, args: argparse.Namespace, capture: bool) -
 def run_warm(root: Path, args: argparse.Namespace) -> int | None:
     """Run the tests, or return None when no compiler is ready for them."""
     path = socket_path(root)
-    request = {'op': 'compile', 'fingerprint': fingerprint(root, find_flutter_root())}
+    request = {'op': 'compile', 'client': os.getpid(), 'fingerprint': fingerprint(root, find_flutter_root())}
     several = len(args.files) > 1
     totals = {'passed': 0, 'skipped': 0, 'failed': 0}
-    pending = []
+    pending, left = [], []
     with ThreadPoolExecutor(max(1, args.concurrency)) as pool:
         for test in args.files:
             reply = ask(path, {**request, 'test': test}, COMPILE_WAIT + 30)
             if not reply or 'stale' in reply:
                 if not pending and not totals['failed']:
                     return None
-                reply = {'errors': 'The background compiler stopped. Run this again.'}
+                # It stopped for another worktree, or something changed.
+                left = args.files[args.files.index(test):]
+                break
             if 'errors' in reply:
                 print(f"{reply['errors']}\nCompilation failed for {test}", flush=True)
                 totals['failed'] += 1
@@ -682,6 +726,14 @@ def run_warm(root: Path, args: argparse.Namespace) -> int | None:
                 totals[key] += counts[key]
     if several:
         print(f"{totals['passed']} passed, {totals['skipped']} skipped, {totals['failed']} failed")
+    if left:
+        options = [f'{flag}={value}' for flag, values in (
+            ('--name', args.name), ('--plain-name', args.plain_name)) for value in values]
+        code = run_normally([*options, *(['--no-pub'] if args.no_pub else []),
+                             f'--concurrency={args.concurrency}', *left])
+        if code not in (0, 79):
+            return code
+        totals['passed'] += code == 0
     if totals['failed']:
         return 1
     if not totals['passed'] + totals['skipped']:
