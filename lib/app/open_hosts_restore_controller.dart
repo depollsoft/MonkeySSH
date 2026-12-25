@@ -36,7 +36,7 @@ typedef _StoredOpenHost = ({int hostId, String identity});
 class _TrackedConnection {
   _TrackedConnection({required this.forwardingHeld, this.identity});
 
-  String? identity;
+  final String? identity;
   bool forwardingHeld;
 }
 
@@ -302,11 +302,7 @@ class OpenHostsRestoreController {
             _trackedHostOrder.length,
           );
         }
-        if (hostIdentity == null) {
-          _captureConnectionIdentityOnce(hostId, connectionId);
-        } else {
-          _schedulePersist();
-        }
+        _schedulePersist();
         return;
       case ActiveSessionDisconnectedEvent(
         :final hostId,
@@ -356,43 +352,6 @@ class OpenHostsRestoreController {
         }
         return;
     }
-  }
-
-  /// Fallback for test doubles that emit [ActiveSessionConnectedEvent] without
-  /// a precomputed `hostIdentity`: capture the host row once at connect time
-  /// rather than re-reading a later edited row during unrelated writes.
-  void _captureConnectionIdentityOnce(int hostId, int connectionId) {
-    final revision = ++_persistRevision;
-    _writes
-        .run(() async {
-          if (_disposed || _isExplicitExit) return;
-          final connections = _connectedConnectionsByHost[hostId];
-          if (connections != null && connections.containsKey(connectionId)) {
-            final host = await _ref
-                .read(hostRepositoryProvider)
-                .getById(hostId);
-            if (_disposed || _isExplicitExit) return;
-            if (host != null && !isAppReviewDemoHost(host)) {
-              final identity = computeOpenHostRestoreIdentity(host);
-              final current = _connectedConnectionsByHost[hostId];
-              final tracked = current?[connectionId];
-              if (tracked != null) {
-                tracked.identity = identity;
-              } else if (_backgroundLostHostIdentities.containsKey(hostId) &&
-                  _backgroundLostHostIdentities[hostId] == null) {
-                _backgroundLostHostIdentities[hostId] = identity;
-              }
-            }
-          }
-          await _persistHostSnapshot(_currentSnapshot(), revision: revision);
-        })
-        .catchError((Object error) {
-          DiagnosticsLogService.instance.warning(
-            'session.restore',
-            'persist_failed',
-            fields: {'errorType': error.runtimeType},
-          );
-        });
   }
 
   List<_StoredOpenHost> _currentSnapshot() => <_StoredOpenHost>[

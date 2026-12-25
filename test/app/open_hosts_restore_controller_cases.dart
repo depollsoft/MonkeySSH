@@ -64,7 +64,10 @@ class _FailingDeleteSettingsService extends SettingsService {
 }
 
 class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
-  _FakeActiveSessionsNotifier({this.onConnect});
+  _FakeActiveSessionsNotifier({required this.hostIdentities, this.onConnect});
+
+  /// The identity each host connects with unless a test gives another.
+  final Map<int, String> hostIdentities;
 
   final Future<SshConnectionResult> Function(
     int hostId,
@@ -173,7 +176,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
         hostId: hostId,
         connectionId: connectionId,
         isDemo: isDemo,
-        hostIdentity: hostIdentity,
+        hostIdentity: hostIdentity ?? hostIdentities[hostId],
         forwardingHeld: forwardingHeld,
       ),
     );
@@ -245,6 +248,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
             hostId: hostId,
             connectionId: result.connectionId!,
             isDemo: false,
+            hostIdentity: hostIdentities[hostId],
           ),
         );
       }
@@ -261,8 +265,10 @@ void registerOpenHostsRestoreControllerTests() {
     late HostRepository hostRepo;
     late SettingsService settings;
     late _MockMonetizationService monetization;
+    late Map<int, String> hostIdentities;
 
     setUp(() {
+      hostIdentities = {};
       db = AppDatabase.forTesting(NativeDatabase.memory());
       hostRepo = HostRepository(db, SecretEncryptionService.forTesting());
       settings = SettingsService(db);
@@ -291,7 +297,9 @@ void registerOpenHostsRestoreControllerTests() {
           tags: Value(tags),
         ),
       );
-      return (await hostRepo.getById(id))!;
+      final host = (await hostRepo.getById(id))!;
+      hostIdentities[id] = computeOpenHostRestoreIdentity(host);
+      return host;
     }
 
     ({
@@ -323,7 +331,10 @@ void registerOpenHostsRestoreControllerTests() {
             () => auth = _TestAuthStateNotifier(initialAuth),
           ),
           activeSessionsProvider.overrideWith(
-            () => sessions = _FakeActiveSessionsNotifier(onConnect: onConnect),
+            () => sessions = _FakeActiveSessionsNotifier(
+              hostIdentities: hostIdentities,
+              onConnect: onConnect,
+            ),
           ),
         ],
       );
