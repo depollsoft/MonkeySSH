@@ -1101,14 +1101,10 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         sftpDirectory: uploadDirectory,
         windows: session.remoteIsWindows,
       );
-      await remoteFileService.ensureDirectoryExists(
+      await remoteFileService.ensureUploadDirectories(
         sftp,
-        appUploadParentDirectory,
-        mode: uploadTarget.directoryMode,
-      );
-      await remoteFileService.ensureDirectoryExists(
-        sftp,
-        uploadDirectory,
+        parent: appUploadParentDirectory,
+        directory: uploadDirectory,
         mode: uploadTarget.directoryMode,
       );
       return await action(sftp, remoteFileService, uploadTarget);

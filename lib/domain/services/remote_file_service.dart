@@ -678,6 +678,56 @@ class RemoteFileService {
     }
   }
 
+  /// Ensures the upload folder [directory] and its [parent] exist, both with
+  /// [mode] when one is given, before anything is written to them.
+  ///
+  /// Folders that exist are checked in one round trip and restricted in
+  /// another. Anything else takes [ensureDirectoryExists] for each in turn.
+  Future<void> ensureUploadDirectories(
+    SftpClient sftp, {
+    required String parent,
+    required String directory,
+    SftpFileMode? mode,
+  }) async {
+    if (await _canRestrictTogether(sftp, parent, directory, mode)) {
+      if (mode != null) {
+        await Future.wait([
+          sftp.setStat(parent, SftpFileAttrs(mode: mode)),
+          sftp.setStat(directory, SftpFileAttrs(mode: mode)),
+        ]);
+      }
+      return;
+    }
+    await ensureDirectoryExists(sftp, parent, mode: mode);
+    await ensureDirectoryExists(sftp, directory, mode: mode);
+  }
+
+  /// Whether [parent] and [directory] are folders whose checks need no order.
+  ///
+  /// While others can write to [parent] they can swap [directory] between its
+  /// check and its restriction, so [parent] must then be restricted first.
+  Future<bool> _canRestrictTogether(
+    SftpClient sftp,
+    String parent,
+    String directory,
+    SftpFileMode? mode,
+  ) async {
+    try {
+      final [parentStat, directoryStat] = await Future.wait([
+        sftp.stat(parent),
+        sftp.stat(directory),
+      ]);
+      if (!parentStat.isDirectory || !directoryStat.isDirectory) return false;
+      final parentMode = parentStat.mode;
+      return mode == null ||
+          (parentMode != null &&
+              !parentMode.groupWrite &&
+              !parentMode.otherWrite);
+    } on SftpStatusError {
+      return false;
+    }
+  }
+
   /// Downloads a remote file to a local path.
   ///
   /// Progress reports bytes written to disk. The caller owns partial-file
