@@ -2157,6 +2157,7 @@ class SshService {
     String? password,
     int? keyId,
     int? jumpHostId,
+    String? skipJumpHostOnSsids,
     int? fromHostId,
   }) async {
     final effectivePassword = (password == null || password.isEmpty)
@@ -2185,7 +2186,7 @@ class SshService {
         : await _resolveJumpHostChain(
             fromHostId: fromHostId,
             jumpHostId: jumpHostId,
-            skipJumpHostOnSsids: null,
+            skipJumpHostOnSsids: skipJumpHostOnSsids,
             context: _JumpChainContext(
               originHostId: fromHostId ?? jumpHostId,
               loadAutoKeys: loadAutoKeys,

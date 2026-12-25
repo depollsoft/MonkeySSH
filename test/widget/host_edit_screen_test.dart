@@ -124,9 +124,10 @@ MonetizationService _buildProMonetizationService() {
 }
 
 class _FixedWifiNetworkService extends WifiNetworkService {
-  _FixedWifiNetworkService(this.permission, {this.reply});
+  _FixedWifiNetworkService(this.permission, {this.reply, this.ssid});
 
   final WifiPermissionStatus permission;
+  final String? ssid;
 
   /// When set, requestPermission returns this instead of [permission].
   final Future<WifiPermissionStatus>? reply;
@@ -135,7 +136,7 @@ class _FixedWifiNetworkService extends WifiNetworkService {
   Future<WifiPermissionStatus> requestPermission() async => reply ?? permission;
 
   @override
-  Future<String?> getCurrentSsid() async => null;
+  Future<String?> getCurrentSsid() async => ssid;
 }
 
 /// The permissions channel was never registered (a build bug).
@@ -149,6 +150,7 @@ class _CapturingTestConnectionSshService extends SshService {
   _CapturingTestConnectionSshService({
     super.hostRepository,
     super.keyRepository,
+    super.wifiNetworkService,
   });
 
   SshConnectionConfig? capturedConfig;
@@ -194,6 +196,29 @@ class _RecordingAppPermissionService extends AppPermissionService {
     openAppSettingsCalls++;
     return true;
   }
+}
+
+/// Also saves the jump host the edited host goes through.
+class _BastionHostRepository extends FakeHostRepository {
+  _BastionHostRepository({
+    required super.host,
+    required super.database,
+    required super.encryptionService,
+  });
+
+  static final _bastion = _testHost(
+    id: 2,
+    label: 'Bastion',
+    autoConnectRequiresConfirmation: false,
+  );
+
+  @override
+  Future<Host?> getById(int id) async =>
+      id == _bastion.id ? _bastion : super.getById(id);
+
+  @override
+  Stream<List<Host>> watchAll() =>
+      super.watchAll().map((hosts) => [...hosts, _bastion]);
 }
 
 class _RejectingHostRepository extends FakeHostRepository {
@@ -2632,6 +2657,49 @@ void main() {
       expect(config!.password, 'secret');
       expect(config.identityKeys, isNull);
     });
+
+    for (final (ssid, viaJumpHost) in [('Office', false), ('Cafe', true)]) {
+      testWidgets('on Wi-Fi $ssid takes the route a real connection would', (
+        tester,
+      ) async {
+        final fixture = HostEditFixture(
+          host:
+              _testHost(
+                id: 1,
+                label: 'Behind Bastion',
+                autoConnectRequiresConfirmation: false,
+              ).copyWith(
+                jumpHostId: const Value(2),
+                skipJumpHostOnSsids: const Value('Office'),
+              ),
+        );
+        final hosts = _BastionHostRepository(
+          host: fixture.host,
+          database: fixture.database,
+          encryptionService: fixture.encryptionService,
+        );
+        final sshService = _CapturingTestConnectionSshService(
+          hostRepository: hosts,
+          wifiNetworkService: _FixedWifiNetworkService(
+            WifiPermissionStatus.granted,
+            ssid: ssid,
+          ),
+        );
+        await fixture.setSurfaceSize(tester);
+        await fixture.pump(
+          tester,
+          hostRepository: hosts,
+          overrides: [sshServiceProvider.overrideWithValue(sshService)],
+        );
+
+        await tapTestConnection(tester);
+
+        expect(
+          sshService.capturedConfig!.jumpHost,
+          viaJumpHost ? isNotNull : isNull,
+        );
+      });
+    }
 
     testWidgets('uses explicit key instead of Auto keys when selected', (
       tester,

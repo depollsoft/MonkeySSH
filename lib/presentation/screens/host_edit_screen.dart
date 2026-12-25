@@ -2153,6 +2153,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             : _passwordController.text,
         keyId: _selectedKeyId,
         jumpHostId: _selectedJumpHostId,
+        skipJumpHostOnSsids: encodeSkipJumpHostSsids(_skipJumpHostOnSsids),
         fromHostId: widget.hostId,
       );
       if (!mounted) {
