@@ -11070,7 +11070,6 @@ class _SessionController {
       );
       final choice = await chooseAuthentication(
         AcpAuthenticationRequest(
-          hostId: _key.hostId,
           providerId: _key.providerId,
           providerLabel: _providerLabel,
           methods: methods,
@@ -11174,10 +11173,8 @@ class _SessionController {
           AcpAuthBrowserLaunch(
             uri: safeUri,
             launched: result.launched,
-            hasLoopbackTarget: result.hasLoopbackTarget,
             loopbackForwarded: result.loopbackForwarded,
             loopbackBindFailed: result.loopbackBindFailed,
-            usedInAppBrowser: result.usedInAppBrowser,
             userCode: resolvedCode,
             reopen: () async {
               final retry = await browserSession.openUrl(
@@ -13718,8 +13715,6 @@ class _SessionController {
               AcpPromptResult(
                 stopReason: update.stopReason ?? AcpStopReason.endTurn,
                 usage: update.usage,
-                meta: update.meta,
-                extensions: update.extensions,
               ),
             );
       if (matchesPending && !priorTurnSupersededBySteer) {

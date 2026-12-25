@@ -15305,7 +15305,6 @@ void registerTerminalScreenTests({
               ),
             ]
             ..authenticationRequest = AcpAuthenticationRequest(
-              hostId: host.id,
               providerId: key.providerId,
               providerLabel: 'Copilot CLI',
               methods: const [

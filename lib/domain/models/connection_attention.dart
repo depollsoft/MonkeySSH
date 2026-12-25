@@ -239,21 +239,6 @@ AttentionReason _hostReportedReason(MonkeyMuxAcpBridgeMetadata bridge) {
   return AttentionReason.hostRequest;
 }
 
-/// When the oldest decision a tracked [session] waits on was first seen, or
-/// its last activity when no request carries a timestamp.
-DateTime acpSessionWaitingSince(AcpSessionState session) {
-  DateTime? since;
-  for (final requestedAt in [
-    for (final pending in session.pendingPermissions) pending.requestedAt,
-    for (final pending in session.pendingWrites) pending.requestedAt,
-    for (final pending in session.pendingElicitations) pending.requestedAt,
-    for (final pending in session.awaitingElicitations) pending.acceptedAt,
-  ]) {
-    if (since == null || requestedAt.isBefore(since)) since = requestedAt;
-  }
-  return since ?? session.lastActivityAt;
-}
-
 /// Only an explicit block counts as outstanding work in a terminal.
 AttentionReason? terminalProgramWaitingReason(TerminalProgramStatus? status) {
   if (status == null || status.state != TerminalProgramState.blocked) {

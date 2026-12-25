@@ -432,11 +432,8 @@ void registerDomainServicesAcpSessionMetaTests() {
           },
         );
         final manager = build(connector);
-        final picks = acpInitialConfigOptionPicks(
-          _parsedOptions(_listedOptions),
-          // Picked out of order; effort is left at its default.
-          {'fast': true, 'effort': 'medium', 'model': 'opus'},
-        );
+        // In the listed order; effort is left at its default.
+        const picks = <String, Object>{'model': 'opus', 'fast': true};
 
         final key = await start(
           manager,
@@ -480,19 +477,8 @@ void registerDomainServicesAcpSessionMetaTests() {
         );
       });
 
-      test('picks keep only changed values, in the listed order', () {
+      test('are named in the notice when the agent ignores them', () {
         final listed = _parsedOptions(_listedOptions);
-        expect(
-          acpInitialConfigOptionPicks(listed, {
-            'fast': true,
-            'unknown': 'x',
-            'model': 'sonnet',
-            'effort': 'high',
-          }).entries.map((entry) => (entry.key, entry.value)),
-          [('effort', 'high'), ('fast', true)],
-        );
-        // A value of the wrong type is dropped.
-        expect(acpInitialConfigOptionPicks(listed, {'fast': 'yes'}), isEmpty);
         expect(
           acpIgnoredInitialConfigOptions(
             {'model': 'opus', 'effort': 'high', 'gone': 'x'},

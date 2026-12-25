@@ -420,7 +420,7 @@ final class McpUiHostBridge {
         granted = _hostContext.displayMode;
       }
       if (_disposed) return;
-      _hostContext = _hostContext.copyWith(displayMode: granted);
+      _hostContext = _hostContext.withDisplayMode(granted);
       _sendResult(id, <String, Object?>{'mode': granted.wireValue});
     } on McpUiBridgeRpcException catch (error) {
       _sendError(id, error.code, error.message);

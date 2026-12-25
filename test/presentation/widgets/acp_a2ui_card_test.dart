@@ -166,7 +166,6 @@ McpUiAttachment _view({bool linked = false}) => attachmentFromMcpUiToolEvent(
     serverName: 'Build monitor',
     toolName: 'build_report',
     phase: McpUiToolEventPhase.result,
-    timestampMs: 1,
     resourceUri: linked ? 'a2ui://build/report' : null,
     result: linked
         ? const {'structuredContent': _data}

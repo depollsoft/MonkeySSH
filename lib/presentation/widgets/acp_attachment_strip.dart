@@ -235,7 +235,7 @@ class _Thumbnail extends StatelessWidget {
       icon = Icons.image_outlined;
     } else if (attachment.isAudio) {
       icon = Icons.audio_file_outlined;
-    } else if (candidate.sourceKind == AcpAttachmentSourceKind.remoteFile) {
+    } else if (candidate is AcpRemoteFileAttachmentCandidate) {
       icon = Icons.cloud_outlined;
     } else {
       icon = Icons.insert_drive_file_outlined;

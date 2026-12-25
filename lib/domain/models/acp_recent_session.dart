@@ -146,8 +146,6 @@ final class AcpRecentSessionRef {
     String? cwd,
     List<String>? mcpServerIds,
     List<String>? additionalDirectories,
-    DateTime? sessionUpdatedAt,
-    bool clearSessionUpdatedAt = false,
   }) => AcpRecentSessionRef(
     hostId: hostId,
     providerId: providerId,
@@ -159,9 +157,7 @@ final class AcpRecentSessionRef {
     additionalDirectories: additionalDirectories ?? this.additionalDirectories,
     createdAt: createdAt,
     lastActivityAt: lastActivityAt,
-    sessionUpdatedAt: clearSessionUpdatedAt
-        ? null
-        : (sessionUpdatedAt ?? this.sessionUpdatedAt),
+    sessionUpdatedAt: sessionUpdatedAt,
   );
 
   /// Bounds persisted MCP server ids to valid, unique identifiers.

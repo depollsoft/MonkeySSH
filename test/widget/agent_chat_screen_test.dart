@@ -159,7 +159,6 @@ class _RetryProviderSignInManager extends FakeAcpSessionManager {
     if (retriedSetups.length == 1 && chooseAuthentication != null) {
       await chooseAuthentication(
         AcpAuthenticationRequest(
-          hostId: key.hostId,
           providerId: key.providerId,
           providerLabel: 'Copilot CLI',
           methods: const [AcpAuthMethod(id: 'oauth', name: 'Browser login')],
@@ -3554,7 +3553,9 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpWidget(
         _wrap(
           FakeAcpSessionManager(
-            sessions: [session.copyWith(autoApprovePermissions: true)],
+            sessions: [
+              session.copyWith(permissionPolicy: AcpPermissionPolicy.yolo),
+            ],
           ),
           embedded: true,
           theme: theme,
@@ -4167,7 +4168,7 @@ void registerAgentChatScreenTests({required int slice}) {
       ];
       final sessions = [
         fakeAcpSession(configOptions: baseOptions)
-            .copyWith(autoApprovePermissions: true),
+            .copyWith(permissionPolicy: AcpPermissionPolicy.yolo),
         fakeAcpSession(
           configOptions: const [
             ...baseOptions,

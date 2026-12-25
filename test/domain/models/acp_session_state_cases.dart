@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
@@ -111,7 +112,7 @@ void registerDomainModelsAcpSessionStateTests() {
 
       test('copies session-local permission mode', () {
         final ask = base();
-        final yolo = ask.copyWith(autoApprovePermissions: true);
+        final yolo = ask.copyWith(permissionPolicy: AcpPermissionPolicy.yolo);
 
         expect(ask.autoApprovePermissions, isFalse);
         expect(yolo.autoApprovePermissions, isTrue);

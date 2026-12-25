@@ -4777,7 +4777,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               : () => refreshByRestart = true,
         )(
           AcpAuthenticationRequest(
-            hostId: key.hostId,
             providerId: key.providerId,
             providerLabel: session.providerLabel,
             methods: methods,

@@ -477,7 +477,6 @@ void registerWidgetAcpAuthProvidersTests() {
                         return true;
                       },
                       request: AcpAuthenticationRequest(
-                        hostId: 1,
                         providerId: 'builtin:copilot-cli',
                         providerLabel: 'Copilot CLI',
                         methods: const [
@@ -525,7 +524,6 @@ void registerWidgetAcpAuthProvidersTests() {
                     selection = await showAcpAuthMethodSheet(
                       context,
                       request: AcpAuthenticationRequest(
-                        hostId: 1,
                         providerId: 'builtin:claude-code',
                         providerLabel: 'Claude Code',
                         methods: const [

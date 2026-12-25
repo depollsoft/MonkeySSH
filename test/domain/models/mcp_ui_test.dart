@@ -14,8 +14,6 @@ void main() {
       expect(meta, isNotNull);
       expect(meta!.resourceUri, 'ui://weather/card');
       expect(meta.visibility, const ['model', 'app']);
-      expect(meta.isVisibleToModel, isTrue);
-      expect(meta.isVisibleToApp, isTrue);
     });
 
     test(
@@ -27,8 +25,7 @@ void main() {
             'visibility': ['app'],
           },
         });
-        expect(appOnly!.isVisibleToModel, isFalse);
-        expect(appOnly.isVisibleToApp, isTrue);
+        expect(appOnly!.visibility, ['app']);
 
         final modelOnly = McpUiToolMeta.tryFromMeta(const {
           'ui': {
@@ -36,14 +33,12 @@ void main() {
           },
         });
         expect(modelOnly!.resourceUri, isNull);
-        expect(modelOnly.isVisibleToModel, isTrue);
-        expect(modelOnly.isVisibleToApp, isFalse);
+        expect(modelOnly.visibility, ['model']);
 
         final hidden = McpUiToolMeta.tryFromMeta(const {
           'ui': {'visibility': <Object?>[]},
         });
-        expect(hidden!.isVisibleToModel, isFalse);
-        expect(hidden.isVisibleToApp, isFalse);
+        expect(hidden!.visibility, isEmpty);
       },
     );
 
@@ -54,8 +49,7 @@ void main() {
       });
       expect(meta, isNotNull);
       expect(meta!.resourceUri, 'ui://legacy/widget');
-      expect(meta.isVisibleToModel, isFalse);
-      expect(meta.isVisibleToApp, isTrue);
+      expect(meta.visibility, ['app']);
     });
 
     test('returns null when no UI metadata is present', () {
@@ -113,7 +107,6 @@ void main() {
         ),
         safeAreaInsets: const McpUiSafeAreaInsets(top: 44, bottom: 34),
         locale: 'en-US',
-        timeZone: 'America/Los_Angeles',
         deviceCapabilities: const McpUiDeviceCapabilities(touch: true),
         toolInfo: const {'name': 'weather_card'},
       );
@@ -132,7 +125,6 @@ void main() {
         'left': 0.0,
       });
       expect(json['locale'], 'en-US');
-      expect(json['timeZone'], 'America/Los_Angeles');
       expect(json['platform'], 'mobile');
       expect(json['deviceCapabilities'], {'touch': true, 'hover': false});
       expect(json['toolInfo'], {'name': 'weather_card'});

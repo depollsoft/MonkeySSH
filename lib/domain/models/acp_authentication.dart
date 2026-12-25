@@ -59,10 +59,6 @@ bool isUsableAcpAuthMethod(AcpAuthMethod method) {
   return true;
 }
 
-/// Returns the advertised methods MonkeySSH can complete, in agent order.
-List<AcpAuthMethod> usableAcpAuthMethods(Iterable<AcpAuthMethod> methods) =>
-    List<AcpAuthMethod>.unmodifiable(methods.where(isUsableAcpAuthMethod));
-
 /// Whether [method] is an `env_var` authentication method carrying environment
 /// variable setup guidance for the user.
 ///
@@ -94,10 +90,8 @@ final class AcpAuthBrowserLaunch {
   const AcpAuthBrowserLaunch({
     required this.uri,
     required this.launched,
-    required this.hasLoopbackTarget,
     required this.loopbackForwarded,
     required this.loopbackBindFailed,
-    required this.usedInAppBrowser,
     required this.reopen,
     this.userCode,
   });
@@ -108,17 +102,11 @@ final class AcpAuthBrowserLaunch {
   /// Whether the automatic launch attempt succeeded.
   final bool launched;
 
-  /// Whether the URL references a remote loopback OAuth callback port.
-  final bool hasLoopbackTarget;
-
   /// Whether an ephemeral SSH local tunnel is forwarding the callback port.
   final bool loopbackForwarded;
 
   /// Whether binding the local callback port failed.
   final bool loopbackBindFailed;
-
-  /// Whether the URL opened in an in-app browser sheet on mobile.
-  final bool usedInAppBrowser;
 
   /// Optional one-time device confirmation code extracted from the flow.
   final String? userCode;
@@ -164,16 +152,12 @@ typedef AcpAuthenticationChooser = Future<AcpAuthenticationChoice?> Function(
 final class AcpAuthenticationRequest {
   /// Creates an authentication request.
   AcpAuthenticationRequest({
-    required this.hostId,
     required this.providerId,
     required this.providerLabel,
     required List<AcpAuthMethod> methods,
     required this.authenticate,
     this.refreshAuthentication,
   }) : methods = List<AcpAuthMethod>.unmodifiable(methods);
-
-  /// Saved host the agent runs on.
-  final int hostId;
 
   /// Provider whose agent requires sign-in.
   final String providerId;

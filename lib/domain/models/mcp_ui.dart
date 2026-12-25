@@ -143,28 +143,11 @@ final class McpUiToolMeta {
   /// Actors permitted to invoke this tool (`'model'`, `'app'`).
   final List<String> visibility;
 
-  /// Whether the model/LLM may see and invoke this tool.
-  bool get isVisibleToModel => visibility.contains('model');
-
-  /// Whether an MCP App view may invoke this tool via proxied `tools/call`.
-  bool get isVisibleToApp => visibility.contains('app');
-
   /// Encodes this metadata into its SEP-1865 `_meta.ui` JSON shape.
   AcpJsonMap toJson() => <String, Object?>{
     if (resourceUri != null) 'resourceUri': resourceUri,
     'visibility': visibility,
   };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is McpUiToolMeta &&
-          resourceUri == other.resourceUri &&
-          const ListEquality<String>().equals(visibility, other.visibility);
-
-  @override
-  int get hashCode =>
-      Object.hash(resourceUri, const ListEquality<String>().hash(visibility));
 }
 
 /// SEP-1865 Content Security Policy domain allowlists from `_meta.ui.csp`.
@@ -207,21 +190,6 @@ final class McpUiCsp {
 
   /// Origins allowed for `<base href>` (`base-uri`).
   final List<String> baseUriDomains;
-
-  /// Whether all allowlists are empty (strict offline/deny-all default).
-  bool get isEmpty =>
-      connectDomains.isEmpty &&
-      resourceDomains.isEmpty &&
-      frameDomains.isEmpty &&
-      baseUriDomains.isEmpty;
-
-  /// Encodes this CSP configuration to JSON.
-  AcpJsonMap toJson() => <String, Object?>{
-    if (connectDomains.isNotEmpty) 'connectDomains': connectDomains,
-    if (resourceDomains.isNotEmpty) 'resourceDomains': resourceDomains,
-    if (frameDomains.isNotEmpty) 'frameDomains': frameDomains,
-    if (baseUriDomains.isNotEmpty) 'baseUriDomains': baseUriDomains,
-  };
 
   @override
   bool operator ==(Object other) =>
@@ -288,17 +256,6 @@ final class McpUiPermissions {
   /// Whether the app requests clipboard write access.
   final bool clipboardWrite;
 
-  /// Whether no permissions are requested.
-  bool get isEmpty => !camera && !microphone && !geolocation && !clipboardWrite;
-
-  /// Encodes this permission declaration to JSON.
-  AcpJsonMap toJson() => <String, Object?>{
-    if (camera) 'camera': const <String, Object?>{},
-    if (microphone) 'microphone': const <String, Object?>{},
-    if (geolocation) 'geolocation': const <String, Object?>{},
-    if (clipboardWrite) 'clipboardWrite': const <String, Object?>{},
-  };
-
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -363,14 +320,6 @@ final class McpUiResourceMeta {
   /// Optional hint indicating whether the host should frame the view with a
   /// visible border.
   final bool? prefersBorder;
-
-  /// Encodes this metadata into its SEP-1865 `_meta.ui` JSON shape.
-  AcpJsonMap toJson() => <String, Object?>{
-    if (!csp.isEmpty) 'csp': csp.toJson(),
-    if (!permissions.isEmpty) 'permissions': permissions.toJson(),
-    if (domain != null) 'domain': domain,
-    if (prefersBorder != null) 'prefersBorder': prefersBorder,
-  };
 
   @override
   bool operator ==(Object other) =>
@@ -540,7 +489,6 @@ final class McpUiHostContext {
     this.containerDimensions,
     this.safeAreaInsets,
     this.locale,
-    this.timeZone,
     this.platform = 'mobile',
     this.deviceCapabilities,
     AcpJsonMap? toolInfo,
@@ -571,9 +519,6 @@ final class McpUiHostContext {
   /// BCP-47 locale tag, if known.
   final String? locale;
 
-  /// IANA time-zone identifier, if known.
-  final String? timeZone;
-
   /// Host form factor (`'mobile'`, `'desktop'`, or `'web'`).
   final String platform;
 
@@ -583,32 +528,20 @@ final class McpUiHostContext {
   /// Optional tool descriptor associated with this view.
   final AcpJsonMap? toolInfo;
 
-  /// Returns a copy with selected fields replaced.
-  McpUiHostContext copyWith({
-    String? theme,
-    Map<String, String>? styleVariables,
-    McpUiDisplayMode? displayMode,
-    List<McpUiDisplayMode>? availableDisplayModes,
-    McpUiContainerDimensions? containerDimensions,
-    McpUiSafeAreaInsets? safeAreaInsets,
-    String? locale,
-    String? timeZone,
-    String? platform,
-    McpUiDeviceCapabilities? deviceCapabilities,
-    AcpJsonMap? toolInfo,
-  }) => McpUiHostContext(
-    theme: theme ?? this.theme,
-    styleVariables: styleVariables ?? this.styleVariables,
-    displayMode: displayMode ?? this.displayMode,
-    availableDisplayModes: availableDisplayModes ?? this.availableDisplayModes,
-    containerDimensions: containerDimensions ?? this.containerDimensions,
-    safeAreaInsets: safeAreaInsets ?? this.safeAreaInsets,
-    locale: locale ?? this.locale,
-    timeZone: timeZone ?? this.timeZone,
-    platform: platform ?? this.platform,
-    deviceCapabilities: deviceCapabilities ?? this.deviceCapabilities,
-    toolInfo: toolInfo ?? this.toolInfo,
-  );
+  /// Returns a copy that shows in [displayMode].
+  McpUiHostContext withDisplayMode(McpUiDisplayMode displayMode) =>
+      McpUiHostContext(
+        theme: theme,
+        styleVariables: styleVariables,
+        displayMode: displayMode,
+        availableDisplayModes: availableDisplayModes,
+        containerDimensions: containerDimensions,
+        safeAreaInsets: safeAreaInsets,
+        locale: locale,
+        platform: platform,
+        deviceCapabilities: deviceCapabilities,
+        toolInfo: toolInfo,
+      );
 
   /// Encodes this host context into its SEP-1865 JSON representation.
   AcpJsonMap toJson() => <String, Object?>{
@@ -623,7 +556,6 @@ final class McpUiHostContext {
       'containerDimensions': containerDimensions!.toJson(),
     if (safeAreaInsets != null) 'safeAreaInsets': safeAreaInsets!.toJson(),
     if (locale != null && locale!.isNotEmpty) 'locale': locale,
-    if (timeZone != null && timeZone!.isNotEmpty) 'timeZone': timeZone,
     'platform': platform,
     if (deviceCapabilities != null)
       'deviceCapabilities': deviceCapabilities!.toJson(),
@@ -639,7 +571,6 @@ final class McpUiHostContext {
           containerDimensions == other.containerDimensions &&
           safeAreaInsets == other.safeAreaInsets &&
           locale == other.locale &&
-          timeZone == other.timeZone &&
           platform == other.platform &&
           deviceCapabilities == other.deviceCapabilities &&
           const MapEquality<String, String>().equals(
@@ -659,7 +590,6 @@ final class McpUiHostContext {
     containerDimensions,
     safeAreaInsets,
     locale,
-    timeZone,
     platform,
     deviceCapabilities,
     const MapEquality<String, String>().hash(styleVariables),
@@ -975,7 +905,6 @@ final class McpUiToolEvent {
     AcpJsonMap? arguments,
     AcpJsonMap? result,
     this.error,
-    this.timestampMs = 0,
   }) : visibility = List<String>.unmodifiable(visibility),
        arguments = arguments == null
            ? null
@@ -1021,7 +950,6 @@ final class McpUiToolEvent {
       arguments: AcpJson.objectField(json, 'arguments'),
       result: AcpJson.objectField(json, 'result'),
       error: AcpJson.string(json, 'error'),
-      timestampMs: AcpJson.integer(json, 'timestampMs') ?? 0,
     );
   }
 
@@ -1059,58 +987,6 @@ final class McpUiToolEvent {
 
   /// Short safe error string when [phase] is [McpUiToolEventPhase.error].
   final String? error;
-
-  /// Bridge-side Unix timestamp in milliseconds.
-  final int timestampMs;
-
-  /// Encodes this event to JSON.
-  AcpJsonMap toJson() => <String, Object?>{
-    'eventId': eventId,
-    if (sessionId != null) 'sessionId': sessionId,
-    'serverId': serverId,
-    'serverName': serverName,
-    'toolName': toolName,
-    'phase': phase.wireValue,
-    if (resourceUri != null) 'resourceUri': resourceUri,
-    'visibility': visibility,
-    if (arguments != null) 'arguments': arguments,
-    if (result != null) 'result': result,
-    if (error != null) 'error': error,
-    'timestampMs': timestampMs,
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is McpUiToolEvent &&
-          eventId == other.eventId &&
-          sessionId == other.sessionId &&
-          serverId == other.serverId &&
-          serverName == other.serverName &&
-          toolName == other.toolName &&
-          phase == other.phase &&
-          resourceUri == other.resourceUri &&
-          error == other.error &&
-          timestampMs == other.timestampMs &&
-          const ListEquality<String>().equals(visibility, other.visibility) &&
-          const DeepCollectionEquality().equals(arguments, other.arguments) &&
-          const DeepCollectionEquality().equals(result, other.result);
-
-  @override
-  int get hashCode => Object.hash(
-    eventId,
-    sessionId,
-    serverId,
-    serverName,
-    toolName,
-    phase,
-    resourceUri,
-    error,
-    timestampMs,
-    const ListEquality<String>().hash(visibility),
-    const DeepCollectionEquality().hash(arguments),
-    const DeepCollectionEquality().hash(result),
-  );
 }
 
 /// Unified descriptor for an MCP App / MCP UI surface attached to a tool call
@@ -1210,12 +1086,6 @@ final class McpUiAttachment {
 
   /// Whether the view can invoke MCP tools on its originating server.
   bool get canCallTools => serverId != null && serverId!.isNotEmpty;
-
-  /// Whether the tool is visible to the model.
-  bool get isVisibleToModel => visibility.contains('model');
-
-  /// Whether the tool is visible to the app view.
-  bool get isVisibleToApp => visibility.contains('app');
 
   /// Whether this attachment is meant for the user to see.
   bool get isVisibleToUser =>

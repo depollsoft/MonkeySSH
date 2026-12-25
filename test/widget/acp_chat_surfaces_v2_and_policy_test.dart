@@ -848,7 +848,6 @@ void main() {
         final authenticatedIds = <String>[];
         final openedLinks = <Uri>[];
         final request = AcpAuthenticationRequest(
-          hostId: 1,
           providerId: 'custom:openai',
           providerLabel: 'OpenAI Agent',
           methods: const [

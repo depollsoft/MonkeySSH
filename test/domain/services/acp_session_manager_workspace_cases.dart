@@ -443,8 +443,8 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       await _pump();
       final permission = state().pendingPermissions.single;
       expect(permission.sessionId, 'child');
-      expect(state().notice?.title, 'Quota running low');
-      final notice = state().notice!;
+      expect(state().notices.firstOrNull?.title, 'Quota running low');
+      final notice = state().notices.first;
       update(key.acpSessionId, {
         'sessionUpdate': 'notice',
         'severity': 'warning',
@@ -452,9 +452,9 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       });
       await _pump();
       manager.dismissNotice(key, notice);
-      expect(state().notice, isNotNull);
-      manager.dismissNotice(key, state().notice!);
-      expect(state().notice, isNull);
+      expect(state().notices.firstOrNull, isNotNull);
+      manager.dismissNotice(key, state().notices.first);
+      expect(state().notices.firstOrNull, isNull);
       transport.requestPermission(key.acpSessionId, id: 'root-approval');
       update(key.acpSessionId, {
         'sessionUpdate': 'subagent_update',
@@ -696,7 +696,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       expect(state.liveTools['watch']?.status, 'in_progress');
       expect(state.childStates.keys, ['current']);
       expect(state.childStates['current']?.status, 'idle');
-      expect(state.notice?.title, 'Partial history');
+      expect(state.notices.firstOrNull?.title, 'Partial history');
       connector.transports[key.bridgeId]!.sendServerRequest('terminal/create', {
         'sessionId': 'old',
         'command': 'pwd',
@@ -999,16 +999,16 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           'Notice 5',
           'Notice 6',
         ]);
-        expect(state().notice?.title, 'Notice 2');
+        expect(state().notices.firstOrNull?.title, 'Notice 2');
 
-        final first = state().notice!;
+        final first = state().notices.first;
         manager.dismissNotice(key, first);
-        expect(state().notice?.title, 'Notice 3');
+        expect(state().notices.firstOrNull?.title, 'Notice 3');
         expect(state().notices, hasLength(4));
 
         // Dismissing an already-dismissed notice is a no-op.
         manager.dismissNotice(key, first);
-        expect(state().notice?.title, 'Notice 3');
+        expect(state().notices.firstOrNull?.title, 'Notice 3');
       },
     );
 

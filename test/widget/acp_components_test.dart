@@ -1630,7 +1630,6 @@ void main() {}
         final pending = Completer<AcpSessionError?>();
         AcpRequestCancellation? captured;
         final request = AcpAuthenticationRequest(
-          hostId: 1,
           providerId: 'copilot',
           providerLabel: 'Copilot CLI',
           methods: const [
@@ -1685,7 +1684,6 @@ void main() {}
           void Function(AcpAuthBrowserLaunch)? emitBrowser;
           var reopenCount = 0;
           final request = AcpAuthenticationRequest(
-            hostId: 1,
             providerId: 'builtin:grok-build',
             providerLabel: 'Grok',
             methods: const [AcpAuthMethod(id: 'grok.com', name: 'Grok')],
@@ -1723,10 +1721,8 @@ void main() {}
                 'https://accounts.x.ai/oauth2/device?user_code=ABCD-1234',
               ),
               launched: true,
-              hasLoopbackTarget: true,
               loopbackForwarded: true,
               loopbackBindFailed: false,
-              usedInAppBrowser: true,
               userCode: 'ABCD-1234',
               reopen: () async {
                 reopenCount++;
@@ -1760,7 +1756,6 @@ void main() {}
           void Function(AcpAuthBrowserLaunch)? emitBrowser;
           var reopenCount = 0;
           final request = AcpAuthenticationRequest(
-            hostId: 1,
             providerId: 'builtin:grok-build',
             providerLabel: 'Grok',
             methods: const [AcpAuthMethod(id: 'grok.com', name: 'Grok')],
@@ -1790,20 +1785,16 @@ void main() {}
             AcpAuthBrowserLaunch(
               uri: uri,
               launched: true,
-              hasLoopbackTarget: true,
               loopbackForwarded: false,
               loopbackBindFailed: true,
-              usedInAppBrowser: false,
               reopen: () async {
                 reopenCount++;
                 emitBrowser!(
                   AcpAuthBrowserLaunch(
                     uri: uri,
                     launched: true,
-                    hasLoopbackTarget: true,
                     loopbackForwarded: true,
                     loopbackBindFailed: false,
-                    usedInAppBrowser: true,
                     reopen: () async => true,
                   ),
                 );

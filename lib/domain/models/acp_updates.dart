@@ -2320,7 +2320,6 @@ final class AcpPermissionRequest implements AcpExtensible {
     required this.sessionId,
     required this.toolCall,
     this.options = const <AcpPermissionOption>[],
-    this.isV2 = false,
     this.title,
     this.description,
     this.subject,
@@ -2369,7 +2368,6 @@ final class AcpPermissionRequest implements AcpExtensible {
         sessionId: sessionId,
         toolCall: toolCall,
         options: options,
-        isV2: true,
         title: title,
         description: description,
         subject: subject,
@@ -2407,9 +2405,6 @@ final class AcpPermissionRequest implements AcpExtensible {
 
   /// Choices offered to the user.
   final List<AcpPermissionOption> options;
-
-  /// Whether this request used the ACP v2 `title`/`subject` shape.
-  final bool isV2;
 
   /// Prompt-only title on ACP v2 permission requests.
   final String? title;

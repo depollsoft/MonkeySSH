@@ -291,7 +291,6 @@ void main() {
           locations: [AcpToolLocation(path: '/workspace/c.dart')],
         ),
       );
-      expect(tracker.trackedSessionCount, 2);
       // s1 stayed hot, s2 was evicted -> fail-closed.
       expect(tracker.lookup('s1', 'c1')?.pathsUnknown, isFalse);
       expect(tracker.lookup('s2', 'c2')?.pathsUnknown, isTrue);

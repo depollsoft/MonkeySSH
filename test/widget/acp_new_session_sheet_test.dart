@@ -957,7 +957,6 @@ void main() {
 
     AcpAuthenticationRequest requestFor(List<AcpAuthMethod> methods) =>
         AcpAuthenticationRequest(
-          hostId: 1,
           providerId: AcpBuiltinProviderIds.copilotCli,
           providerLabel: 'Copilot CLI',
           methods: methods,
@@ -1422,7 +1421,6 @@ void main() {
         when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
         final manager = _PromptRecordingManager()
           ..authenticationRequest = AcpAuthenticationRequest(
-            hostId: 1,
             providerId: AcpBuiltinProviderIds.grokBuild,
             providerLabel: 'Grok',
             methods: const [AcpAuthMethod(id: 'grok.com', name: 'Grok')],
