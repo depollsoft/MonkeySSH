@@ -24,7 +24,6 @@ void registerMonkeyTerminalViewResizeTests() {
       FocusNode? focusNode,
       bool readOnly = true,
       bool resizeTerminalToViewport = true,
-      bool notifyPixelSizeChanges = true,
     }) => MaterialApp(
       home: MediaQuery(
         data: MediaQueryData(
@@ -42,7 +41,6 @@ void registerMonkeyTerminalViewResizeTests() {
               hardwareKeyboardOnly: true,
               readOnly: readOnly,
               resizeTerminalToViewport: resizeTerminalToViewport,
-              notifyPixelSizeChanges: notifyPixelSizeChanges,
             ),
           ),
         ),
@@ -96,7 +94,6 @@ void registerMonkeyTerminalViewResizeTests() {
             terminalKey: terminalKey,
             size: const Size(320, 240),
             resizeTerminalToViewport: false,
-            notifyPixelSizeChanges: false,
           ),
         );
         // Keep the remote-owned 160x48 grid mismatched from this local viewport.
@@ -118,7 +115,6 @@ void registerMonkeyTerminalViewResizeTests() {
             terminalKey: terminalKey,
             size: Size(320, nextHeight),
             resizeTerminalToViewport: false,
-            notifyPixelSizeChanges: false,
           ),
         );
         expect(resizeEvents, isEmpty);

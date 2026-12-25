@@ -223,10 +223,7 @@ void main() {
           _wrapApp(
             actions: actions,
             child: SingleChildScrollView(
-              child: AcpMcpAppCard(
-                attachment: attachment,
-                toolStatus: ui.AcpToolStatus.completed,
-              ),
+              child: AcpMcpAppCard(attachment: attachment),
             ),
           ),
         );
@@ -234,7 +231,6 @@ void main() {
         expect(find.text('MCP App'), findsOneWidget);
         expect(find.text('Metrics Viewer'), findsOneWidget);
         expect(find.text('Telemetry · show_metrics'), findsOneWidget);
-        expect(find.text('Completed'), findsOneWidget);
         expect(find.text('Open'), findsOneWidget);
         expect(find.text('Show inline'), findsOneWidget);
         // Collapsed by default: WebView is NOT mounted.

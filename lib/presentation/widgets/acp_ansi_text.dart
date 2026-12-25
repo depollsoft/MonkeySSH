@@ -278,20 +278,16 @@ final class _AnsiCell {
 
 /// Parses raw terminal output into styled [TextSpan]s while replaying
 /// carriage returns, backspaces, horizontal cursor moves, erase-in-line, and
-/// ANSI SGR color/style escapes.
-///
-/// The resulting visible text matches `acpPlainTerminalText(raw)` (trimmed on
-/// the right when [trimTrailing] is true).
+/// ANSI SGR color/style escapes. The visible text is trimmed on the right.
 List<TextSpan> acpStyledTerminalSpans(
   String raw, {
   required TextStyle baseStyle,
   required AcpAnsiPalette palette,
-  bool trimTrailing = true,
 }) {
   if (raw.isEmpty) return const <TextSpan>[];
   // Fast path: plain text with no escape sequences or line-overwrite controls.
   if (!raw.contains('\x1B') && !raw.contains('\r') && !raw.contains('\x08')) {
-    final text = trimTrailing ? raw.trimRight() : raw;
+    final text = raw.trimRight();
     if (text.isEmpty) return const <TextSpan>[];
     return <TextSpan>[TextSpan(text: text, style: baseStyle)];
   }
@@ -370,10 +366,8 @@ List<TextSpan> acpStyledTerminalSpans(
   }
   lines.add(trimLineRight(line));
 
-  if (trimTrailing) {
-    while (lines.isNotEmpty && lines.last.isEmpty) {
-      lines.removeLast();
-    }
+  while (lines.isNotEmpty && lines.last.isEmpty) {
+    lines.removeLast();
   }
   if (lines.isEmpty) return const <TextSpan>[];
 

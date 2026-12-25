@@ -118,7 +118,7 @@ void main() {
 
       // First cancellation is rejected by the server -> returns false and
       // retains the forward in the client registry so it can be retried.
-      final rejectedFuture = forward.cancel(
+      final rejectedFuture = forward.cancelBounded(
         timeout: const Duration(seconds: 2),
       );
       await Future<void>.delayed(Duration.zero);
@@ -128,7 +128,7 @@ void main() {
       // Retry cancellation -> server accepts -> returns true and removes from
       // registry; a subsequent cancel is idempotent (returns true without
       // sending another global request).
-      final acceptedFuture = forward.cancel(
+      final acceptedFuture = forward.cancelBounded(
         timeout: const Duration(seconds: 2),
       );
       await Future<void>.delayed(Duration.zero);
@@ -137,7 +137,7 @@ void main() {
       );
       expect(await acceptedFuture, isTrue);
       final chunksBeforeRepeat = socket.sentChunks.length;
-      expect(await forward.cancel(), isTrue);
+      expect(await forward.cancelBounded(), isTrue);
       expect(socket.sentChunks.length, chunksBeforeRepeat);
     });
 
@@ -157,7 +157,7 @@ void main() {
           hooks.transport.onMessage!(_tcpipForwardSuccessPayload(8022));
           final forward = (await forwardFuture)!;
 
-          final cancelFuture = forward.cancel(
+          final cancelFuture = forward.cancelBounded(
             timeout: const Duration(seconds: 2),
           );
           await Future<void>.delayed(Duration.zero);
@@ -195,7 +195,7 @@ void main() {
           final forward = (await forwardFuture)!;
 
           await expectLater(
-            forward.cancel(timeout: const Duration(milliseconds: 20)),
+            forward.cancelBounded(timeout: const Duration(milliseconds: 20)),
             throwsA(isA<TimeoutException>()),
           );
 

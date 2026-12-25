@@ -97,15 +97,7 @@ class _TerminalPinchZoomGestureHandlerState
       return;
     }
 
-    final initialDistance = _initialDistance;
-    final currentDistance = _currentTrackedDistance;
-    if (initialDistance == null ||
-        initialDistance == 0 ||
-        currentDistance == null) {
-      return;
-    }
-
-    widget.onPinchUpdate?.call(currentDistance / initialDistance);
+    widget.onPinchUpdate?.call(_currentTrackedDistance! / _initialDistance!);
   }
 
   void _handlePointerFinished(PointerEvent event) {

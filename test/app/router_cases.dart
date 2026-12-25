@@ -153,7 +153,6 @@ void registerRouterTests() {
     group('redirectForAuthState - deep-link paths', () {
       const deepLinkPaths = [
         '/sftp/5',
-        '/hosts',
         '/hosts/add',
         '/hosts/edit/3',
         '/keys',

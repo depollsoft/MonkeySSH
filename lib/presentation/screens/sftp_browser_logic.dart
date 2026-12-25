@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
@@ -23,7 +22,8 @@ const maxRemoteVideoPreviewBytes = 100 * 1024 * 1024;
 
 const _sftpHighlightedFileScrollPadding = 16.0;
 
-const _sftpOperationTimeout = Duration(seconds: 10);
+/// Longest an SFTP operation, or one page of a directory listing, may take.
+const sftpOperationTimeout = Duration(seconds: 10);
 
 const _maxSftpEditableMiB = 10;
 
@@ -38,23 +38,13 @@ const maxSftpWholeTextBytes = 1024 * 1024;
 /// forever.
 Future<T> withSftpOperationTimeout<T>(
   Future<T> operation, {
-  Duration timeout = _sftpOperationTimeout,
+  Duration timeout = sftpOperationTimeout,
 }) => operation.timeout(
   timeout,
   onTimeout: () {
     throw TimeoutException('SFTP operation timed out', timeout);
   },
 );
-
-/// Lists [remotePath] using a per-page progress timeout so large directories
-/// over high-RTT links keep making progress instead of hitting a single total
-/// deadline, while genuinely stalled channels still time out, drop the stalled
-/// waiter, and close their remote directory handle.
-Future<List<SftpName>> listSftpDirectoryWithProgressTimeout(
-  SftpClient sftp,
-  String remotePath, {
-  Duration timeout = _sftpOperationTimeout,
-}) => SftpClient.listdirWithPageTimeout(sftp, remotePath, pageTimeout: timeout);
 
 /// User-facing timeout message for SFTP operations.
 String sftpTimeoutMessage(String action) =>
@@ -76,9 +66,6 @@ Future<int?> selectedUploadSizeBytes(List<PlatformFile> files) async {
   }
   return total;
 }
-
-/// Returns the parent directory for a remote SFTP path.
-String parentRemotePath(String remotePath) => parentSftpPath(remotePath);
 
 /// A single clickable segment in the SFTP breadcrumb row.
 typedef SftpBreadcrumbItem = ({String path, String label});
@@ -152,9 +139,7 @@ resolveRequestedSftpNavigationTarget(
   String normalizedPath, {
   required bool isDirectory,
 }) => (
-  directoryPath: isDirectory
-      ? normalizedPath
-      : parentRemotePath(normalizedPath),
+  directoryPath: isDirectory ? normalizedPath : parentSftpPath(normalizedPath),
   highlightedFileName: isDirectory ? null : path.posix.basename(normalizedPath),
 );
 
@@ -524,59 +509,30 @@ String? describeSftpEditorCapabilities(String filename) {
 
 const _sftpLanguageDisplayNames = <String, String>{
   'bash': 'Shell',
-  'c': 'C',
-  'clojure': 'Clojure',
   'cmake': 'CMake',
   'cpp': 'C++',
   'csharp': 'C#',
   'css': 'CSS',
-  'dart': 'Dart',
-  'diff': 'Diff',
-  'dockerfile': 'Dockerfile',
   'dos': 'Batch',
-  'elixir': 'Elixir',
-  'erlang': 'Erlang',
   'fsharp': 'F#',
-  'go': 'Go',
   'graphql': 'GraphQL',
-  'groovy': 'Groovy',
-  'haskell': 'Haskell',
   'hcl': 'HCL',
   'ini': 'INI / TOML',
-  'java': 'Java',
   'javascript': 'JavaScript',
   'json': 'JSON',
-  'julia': 'Julia',
-  'kotlin': 'Kotlin',
   'latex': 'LaTeX',
-  'less': 'Less',
-  'lua': 'Lua',
-  'makefile': 'Makefile',
-  'markdown': 'Markdown',
   'nginx': 'Config',
-  'nim': 'Nim',
   'objectivec': 'Objective-C',
   'ocaml': 'OCaml',
-  'perl': 'Perl',
   'php': 'PHP',
   'powershell': 'PowerShell',
-  'properties': 'Properties',
-  'protobuf': 'Protobuf',
-  'python': 'Python',
-  'r': 'R',
-  'ruby': 'Ruby',
-  'rust': 'Rust',
-  'scala': 'Scala',
   'scss': 'SCSS',
   'sql': 'SQL',
-  'swift': 'Swift',
-  'tcl': 'Tcl',
   'typescript': 'TypeScript',
   'vbnet': 'VB.NET',
   'x86asm': 'Assembly',
   'xml': 'HTML / XML',
   'yaml': 'YAML',
-  'zig': 'Zig',
 };
 
 /// Formats the snackbar message shown after copying a remote path.

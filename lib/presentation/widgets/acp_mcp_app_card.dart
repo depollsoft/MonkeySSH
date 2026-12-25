@@ -8,14 +8,12 @@ import '../../domain/models/mcp_ui.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/mcp_ui_host_bridge.dart';
 import '../../domain/services/port_forward_browser_service.dart';
-import '../models/acp_timeline.dart';
 import 'acp_a2ui_card.dart';
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_surface.dart';
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
-import 'acp_tool_call.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 
 /// Minimum height (in logical pixels) for an inline-expanded [AcpMcpAppSurface].
@@ -40,7 +38,6 @@ class AcpMcpAppCard extends StatefulWidget {
   /// Creates an MCP App card.
   const AcpMcpAppCard({
     required this.attachment,
-    this.toolStatus,
     this.actions,
     this.toolTitle,
     super.key,
@@ -48,10 +45,6 @@ class AcpMcpAppCard extends StatefulWidget {
 
   /// Attachment descriptor rendered by this card.
   final McpUiAttachment attachment;
-
-  /// Optional status of the owning tool call, when not already shown by an
-  /// enclosing [AcpToolCallView].
-  final AcpToolStatus? toolStatus;
 
   /// Optional explicit action overrides; falls back to [AcpMcpAppActions.maybeOf].
   final AcpMcpAppActionsData? actions;
@@ -109,12 +102,6 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
             _loadedPayload == null)) {
       _loadedPayload = widget.attachment.inlineResource;
     }
-  }
-
-  @override
-  void dispose() {
-    _fullscreenAttachmentNotifier = null;
-    super.dispose();
   }
 
   AcpMcpAppActionsData? get _actions =>
@@ -258,36 +245,6 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     );
   }
 
-  String? _statusLabel() {
-    if (widget.toolStatus case final status?) {
-      return status.label;
-    }
-    if (widget.attachment.isCancelled) {
-      return 'Cancelled';
-    }
-    return null;
-  }
-
-  IconData _statusIcon() {
-    if (widget.attachment.isCancelled) {
-      return Icons.cancel_outlined;
-    }
-    return switch (widget.toolStatus) {
-      AcpToolStatus.pending => Icons.schedule,
-      AcpToolStatus.running => Icons.sync,
-      AcpToolStatus.paused => Icons.pause_circle_outline,
-      AcpToolStatus.completed => Icons.check_circle_outline,
-      AcpToolStatus.failed => Icons.error_outline,
-      AcpToolStatus.cancelled => Icons.cancel_outlined,
-      null => Icons.info_outline,
-    };
-  }
-
-  bool get _isErrorStatus =>
-      widget.attachment.isCancelled ||
-      widget.toolStatus == AcpToolStatus.failed ||
-      widget.toolStatus == AcpToolStatus.cancelled;
-
   ButtonStyle _compactPrimaryStyle(ColorScheme scheme) =>
       FilledButton.styleFrom(
         backgroundColor: scheme.primary,
@@ -331,7 +288,6 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
       );
     }
     final badgeLabel = attachment.isLegacyUiResource ? 'MCP UI' : 'MCP App';
-    final statusLabel = _statusLabel();
     final webViewSupported = _webViewSupported;
     final showInlineSurface =
         webViewSupported && _inlineExpanded && !_isExternalUrlOnly;
@@ -377,7 +333,6 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
                     attachment: attachment,
                     provenance: provenance,
                     badgeLabel: badgeLabel,
-                    statusLabel: statusLabel,
                     webViewSupported: webViewSupported,
                     legibleAccent: legibleAccent,
                     iconAccent: iconAccent,
@@ -395,7 +350,6 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
     required McpUiAttachment attachment,
     required String provenance,
     required String badgeLabel,
-    required String? statusLabel,
     required bool webViewSupported,
     required Color legibleAccent,
     required Color iconAccent,
@@ -468,14 +422,12 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
                             ),
                           ),
                         ),
-                        if (statusLabel != null) ...[
+                        if (attachment.isCancelled) ...[
                           const SizedBox(width: 8),
                           _InlineStatus(
-                            icon: _statusIcon(),
-                            label: statusLabel,
-                            color: _isErrorStatus
-                                ? scheme.error
-                                : scheme.onSurfaceVariant,
+                            icon: Icons.cancel_outlined,
+                            label: 'Cancelled',
+                            color: scheme.error,
                           ),
                         ],
                       ],
@@ -537,15 +489,6 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
                   icon: const Icon(Icons.open_in_new_rounded, size: 15),
                   label: const Text('Open link'),
                 ),
-                if (_canInspectSource)
-                  OutlinedButton.icon(
-                    style: _compactSecondaryStyle(scheme),
-                    onPressed: _fetchingSource
-                        ? null
-                        : () => unawaited(_inspectSource()),
-                    icon: const Icon(Icons.code_rounded, size: 15),
-                    label: const Text('Inspect source'),
-                  ),
               ] else if (webViewSupported) ...[
                 FilledButton.icon(
                   style: _compactPrimaryStyle(scheme),
@@ -559,33 +502,26 @@ class _AcpMcpAppCardState extends State<AcpMcpAppCard> {
                   icon: const Icon(Icons.expand_more_rounded, size: 17),
                   label: const Text('Show inline'),
                 ),
-              ] else ...[
-                if (_externalUrl case final url?)
-                  FilledButton.icon(
-                    style: _compactPrimaryStyle(scheme),
-                    onPressed: () => unawaited(_openExternalUrl(url)),
-                    icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                    label: const Text('Open link'),
-                  ),
-                if (_canInspectSource)
-                  OutlinedButton.icon(
-                    style: _compactSecondaryStyle(scheme),
-                    onPressed: _fetchingSource
-                        ? null
-                        : () => unawaited(_inspectSource()),
-                    icon: _fetchingSource
-                        ? SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: legibleAccent,
-                            ),
-                          )
-                        : const Icon(Icons.code_rounded, size: 15),
-                    label: const Text('Inspect source'),
-                  ),
               ],
+              if ((_isExternalUrlOnly || !webViewSupported) &&
+                  _canInspectSource)
+                OutlinedButton.icon(
+                  style: _compactSecondaryStyle(scheme),
+                  onPressed: _fetchingSource
+                      ? null
+                      : () => unawaited(_inspectSource()),
+                  icon: _fetchingSource
+                      ? SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: legibleAccent,
+                          ),
+                        )
+                      : const Icon(Icons.code_rounded, size: 15),
+                  label: const Text('Inspect source'),
+                ),
             ],
           ),
         ],

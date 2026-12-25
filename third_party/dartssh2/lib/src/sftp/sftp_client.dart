@@ -38,10 +38,6 @@ const _kMaxPacketLength = 256 * 1024;
 class SftpClient {
   static final _liveStates = Expando<TerminalState>('SftpClient.terminalState');
 
-  /// Returns whether [client] is a real [SftpClient] backed by an [SSHChannel]
-  /// (as opposed to a mock/fake test implementation).
-  static bool isRealClient(SftpClient client) => _liveStates[client] != null;
-
   /// Lists [path] with a per-request [pageTimeout] so large directories over
   /// high-RTT links keep making progress while stalled requests cancel their
   /// reply waiter and close any opened directory handle promptly.
@@ -50,7 +46,8 @@ class SftpClient {
     String path, {
     required Duration pageTimeout,
   }) {
-    if (!isRealClient(client)) {
+    // Fakes that implement SftpClient have no state.
+    if (_liveStates[client] == null) {
       return client.listdir(path).timeout(
             pageTimeout,
             onTimeout: () =>
@@ -59,11 +56,6 @@ class SftpClient {
     }
     return client._listdirWithPageTimeout(path, pageTimeout: pageTimeout);
   }
-
-  /// Returns whether [client] is a real [SftpClient] whose underlying channel
-  /// or session has terminated. Returns `false` for mock/fake implementations.
-  static bool isClientClosed(SftpClient client) =>
-      _liveStates[client]?.isTerminated ?? false;
 
   final SSHChannel _channel;
 
@@ -700,5 +692,6 @@ class SftpClient {
 /// `implements SftpClient` mocks/fakes.
 extension SftpClientLifecycle on SftpClient {
   /// Whether this SFTP client's channel or session has terminated.
-  bool get isClosed => SftpClient.isClientClosed(this);
+  /// Always `false` for mocks and fakes.
+  bool get isClosed => SftpClient._liveStates[this]?.isTerminated ?? false;
 }

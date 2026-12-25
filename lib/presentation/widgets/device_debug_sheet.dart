@@ -65,12 +65,7 @@ class _DeviceDebugSheetState extends State<_DeviceDebugSheet>
     }
   }
 
-  void _handleControllerChanged() {
-    if (!mounted) {
-      return;
-    }
-    setState(() {});
-  }
+  void _handleControllerChanged() => setState(() {});
 
   @override
   Widget build(BuildContext context) {

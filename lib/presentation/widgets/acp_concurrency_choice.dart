@@ -52,7 +52,6 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
     register: registerShareRoute,
     cancellation: cancellation,
     builder: (context) => _ConcurrencyChoiceSheet(
-      feature: decision.requiredFeature,
       blocking: blocking,
       blockingCount: decision.blockingSessionKeys.length,
       allowStopAndContinue: allowStopAndContinue,
@@ -113,13 +112,11 @@ Future<T?> resolveAcpConcurrencyBlock<T>(
 
 class _ConcurrencyChoiceSheet extends StatelessWidget {
   const _ConcurrencyChoiceSheet({
-    required this.feature,
     required this.blocking,
     required this.blockingCount,
     required this.allowStopAndContinue,
   });
 
-  final MonetizationFeature feature;
   final List<AcpSessionState> blocking;
   final int blockingCount;
   final bool allowStopAndContinue;

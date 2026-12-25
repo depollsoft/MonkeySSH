@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_logic.dart';
 
@@ -15,19 +16,10 @@ class _MockXFile extends Mock implements XFile {}
 /// Registers tests from sftp_browser_logic_test.dart.
 void registerPresentationScreensSftpBrowserLogicTests() {
   group('sftp_browser_logic', () {
-    test('parentRemotePath resolves POSIX parents', () {
-      expect(parentRemotePath('/tmp/monkeyssh'), '/tmp');
-      expect(parentRemotePath('/tmp'), '/');
-      expect(parentRemotePath('/'), '/');
-    });
-
-    test('parentRemotePath resolves Windows drive parents', () {
-      expect(parentRemotePath('C:/Users/demo'), 'C:/Users');
-      expect(parentRemotePath('C:/Users'), 'C:/');
-      expect(parentRemotePath('C:/'), 'C:/');
-      expect(parentRemotePath('/C:/Users/demo'), '/C:/Users');
-      expect(parentRemotePath('/C:/Users'), '/C:/');
-      expect(parentRemotePath('/C:/'), '/C:/');
+    test('parentSftpPath resolves POSIX parents', () {
+      expect(parentSftpPath('/tmp/monkeyssh'), '/tmp');
+      expect(parentSftpPath('/tmp'), '/');
+      expect(parentSftpPath('/'), '/');
     });
 
     test('breadcrumbs preserve Windows drive roots', () {

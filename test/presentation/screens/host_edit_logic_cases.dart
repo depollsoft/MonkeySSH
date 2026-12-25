@@ -48,11 +48,7 @@ void registerPresentationScreensHostEditLogicTests() {
         flags: '-L work',
         disableStatusBar: true,
       );
-      for (final mode in [
-        HostStartupMode.tmux,
-        HostStartupMode.monkeyMux,
-        HostStartupMode.muxAuto,
-      ]) {
+      for (final mode in [HostStartupMode.tmux, HostStartupMode.monkeyMux]) {
         final toAgent = carryWindowConfigAcrossModeChange(
           from: mode,
           to: HostStartupMode.agent,

@@ -101,7 +101,6 @@ class MuxBadgeController extends ChangeNotifier {
   bool _muxSessionEnding = false;
   int _windowReloadGeneration = 0;
   List<TmuxWindowSnapshotEvent>? _snapshotsDuringReload;
-  int _windowEventGeneration = 0;
   int _tmuxQueryGeneration = 0;
   int _retryAttempt = 0;
 
@@ -177,7 +176,6 @@ class MuxBadgeController extends ChangeNotifier {
     if (!_isCurrentTmuxQuery(queryGeneration)) {
       return;
     }
-    final generation = ++_windowEventGeneration;
     _windowChangeSubscription = mux
         .watchWindowChanges(
           session,
@@ -190,7 +188,6 @@ class MuxBadgeController extends ChangeNotifier {
             session,
             sessionName,
             event,
-            generation,
             muxBackend,
             queryGeneration,
           );
@@ -207,12 +204,9 @@ class MuxBadgeController extends ChangeNotifier {
     SshSession session,
     String sessionName,
     TmuxWindowChangeEvent event,
-    int generation,
     RemoteMuxBackend muxBackend,
     int queryGeneration,
   ) {
-    if (!mounted || !_isCurrentTmuxQuery(queryGeneration)) return;
-    if (generation != _windowEventGeneration) return;
     if (event is TmuxWindowReloadEvent) {
       _refreshTmuxWindows(
         session,

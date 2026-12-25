@@ -149,8 +149,6 @@ class AcpDiffView extends StatefulWidget {
     this.semanticsLabel,
     this.bodyOnly = false,
     this.embedded = false,
-    this.showHeader = true,
-    this.showStats = true,
     this.onTapPath,
   });
 
@@ -179,12 +177,6 @@ class AcpDiffView extends StatefulWidget {
   /// Whether this diff sits inside an enclosing card surface, omitting the
   /// outer card border to prevent nested cards.
   final bool embedded;
-
-  /// Whether to render the path header bar above the diff lines.
-  final bool showHeader;
-
-  /// Whether to show `+N -M` line change statistics in the header bar.
-  final bool showStats;
 
   /// Optional callback when the diff's file path header is tapped.
   final ValueChanged<String>? onTapPath;
@@ -380,8 +372,7 @@ class _AcpDiffViewState extends State<AcpDiffView> {
               child: rawHeaderText,
             ),
           );
-    final showStats =
-        widget.showStats && (_addedLines > 0 || _removedLines > 0);
+    final showStats = _addedLines > 0 || _removedLines > 0;
     final showMoveStrip =
         !isPatchless &&
         singleChange != null &&
@@ -396,45 +387,43 @@ class _AcpDiffViewState extends State<AcpDiffView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (widget.showHeader) ...[
-          Container(
-            width: double.infinity,
-            color: headerBg,
-            padding: EdgeInsets.symmetric(
-              horizontal: widget.embedded ? 10 : FluttyTheme.spacingSm,
-              vertical: headerTrailing == null ? 6 : 0,
-            ),
-            child: Row(
-              children: [
-                if (singleChange != null &&
-                    singleChange.operation.isNotEmpty) ...[
-                  _DiffOperationBadge(
-                    operation: singleChange.operation,
-                    surface: headerBg,
-                    additionColor: additionColor,
-                    deletionColor: deletionColor,
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                Expanded(child: headerText),
-                if (showSingleFileTypeInHeader) ...[
-                  const SizedBox(width: 6),
-                  AcpToolMetaPill(label: singleChange.fileType!),
-                ],
-                if (showStats) ...[
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  AcpDiffStatBadge(
-                    addedLines: _addedLines,
-                    removedLines: _removedLines,
-                    surface: headerBg,
-                  ),
-                ],
-                ?headerTrailing,
-              ],
-            ),
+        Container(
+          width: double.infinity,
+          color: headerBg,
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.embedded ? 10 : FluttyTheme.spacingSm,
+            vertical: headerTrailing == null ? 6 : 0,
           ),
-          Divider(height: 1, color: surfaces.divider),
-        ],
+          child: Row(
+            children: [
+              if (singleChange != null &&
+                  singleChange.operation.isNotEmpty) ...[
+                _DiffOperationBadge(
+                  operation: singleChange.operation,
+                  surface: headerBg,
+                  additionColor: additionColor,
+                  deletionColor: deletionColor,
+                ),
+                const SizedBox(width: 6),
+              ],
+              Expanded(child: headerText),
+              if (showSingleFileTypeInHeader) ...[
+                const SizedBox(width: 6),
+                AcpToolMetaPill(label: singleChange.fileType!),
+              ],
+              if (showStats) ...[
+                const SizedBox(width: FluttyTheme.spacingSm),
+                AcpDiffStatBadge(
+                  addedLines: _addedLines,
+                  removedLines: _removedLines,
+                  surface: headerBg,
+                ),
+              ],
+              ?headerTrailing,
+            ],
+          ),
+        ),
+        Divider(height: 1, color: surfaces.divider),
         if (showMoveStrip) ...[
           ColoredBox(
             color: surfaces.subHeader,

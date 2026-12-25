@@ -374,7 +374,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       _lastHoveredTerminalPathOffset = offset;
       _lastHoveredTerminalPath = detectedPath;
     }
-    if (detectedPath == null || !_shouldShowTerminalPathBadge(detectedPath)) {
+    if (detectedPath == null) {
       _clearHoveredTerminalPathUnderline();
       return;
     }
@@ -795,9 +795,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     _syncInlineUnderlinesNotifier();
   }
 
-  bool _shouldShowTerminalPathBadge(String path) =>
-      _pathVerifier.isInteractiveTerminalFilePath(path);
-
   void _queueVisibleTerminalPathUnderlineRefresh() {
     if (!_isMobilePlatform ||
         _isTerminalPathUnderlineRefreshQueued ||
@@ -909,9 +906,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
           snapshotAnalysis: snapshotAnalysis,
         );
         for (final segment in segments) {
-          if (!_shouldShowTerminalPathBadge(segment.path)) {
-            continue;
-          }
           final underline = _buildTerminalPathInlineUnderline(
             row: snapshotRow,
             startColumn: segment.startColumn,
@@ -1278,12 +1272,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     final browserPort = tunnel.browserPort;
     if (!tunnel.isLocal ||
         !isPortForwardBrowserHost(tunnel.localHost) ||
-        tunnel.localPort < 1 ||
-        tunnel.localPort > 65535 ||
         browserHost == null ||
-        browserPort == null ||
-        browserPort < 1 ||
-        browserPort > 65535) {
+        browserPort == null) {
       return null;
     }
 

@@ -28,6 +28,7 @@ import 'package:xterm/src/core/semantic_prompt.dart';
 import 'package:xterm/src/core/state.dart';
 import 'package:xterm/src/core/tabs.dart';
 import 'package:xterm/src/utils/circular_buffer.dart';
+import 'package:xterm/src/utils/zlib_inflate.dart';
 
 typedef _GraphicsPreinflation = ({Uint8List? payload, int micros});
 typedef _GraphicsImageNumberReservation = ({
@@ -47,7 +48,7 @@ typedef _GraphicsDeletePosition = ({
 const _syncGraphicsInflateThresholdBytes = 64 * 1024;
 
 Uint8List? _inflateZlibInIsolate(({Uint8List data, int maxBytes}) args) =>
-    inflateZlibData(args.data, maxBytes: args.maxBytes);
+    inflateZlibPlatform(args.data, maxBytes: args.maxBytes);
 
 // MonkeySSH-private DEC mode used to make MonkeyMux redraws paint atomically.
 const _monkeyMuxSynchronizedOutputMode = 9002;
@@ -2268,7 +2269,8 @@ class Terminal
       final observer = terminalGraphicsDecodeObserver;
       final stopwatch = observer == null ? null : (Stopwatch()..start());
       preinflation = (
-        payload: inflateZlibData(data, maxBytes: _graphicsInflateLimit(args)),
+        payload:
+            inflateZlibPlatform(data, maxBytes: _graphicsInflateLimit(args)),
         micros: stopwatch?.elapsedMicroseconds ?? 0,
       );
     }
@@ -2480,7 +2482,7 @@ class Terminal
     if (compressed) {
       final inflateStopwatch = observer == null ? null : (Stopwatch()..start());
       final inflated =
-          inflateZlibData(data, maxBytes: _graphicsInflateLimit(args));
+          inflateZlibPlatform(data, maxBytes: _graphicsInflateLimit(args));
       inflateMicros = inflateStopwatch?.elapsedMicroseconds ?? 0;
       if (inflated == null) {
         observer?.call(
@@ -2946,7 +2948,7 @@ class Terminal
     final maxBytes = _graphicsInflateLimit(args);
     if (maxBytes <= _syncGraphicsInflateThresholdBytes) {
       final inflateStopwatch = observer == null ? null : (Stopwatch()..start());
-      final inflated = inflateZlibData(data, maxBytes: maxBytes);
+      final inflated = inflateZlibPlatform(data, maxBytes: maxBytes);
       return finishInflated(
         inflated,
         inflateStopwatch?.elapsedMicroseconds ?? 0,
@@ -3462,7 +3464,7 @@ class Terminal
     var payload = data;
     if (args['o'] == 'z') {
       final inflated =
-          inflateZlibData(data, maxBytes: _graphicsInflateLimit(args));
+          inflateZlibPlatform(data, maxBytes: _graphicsInflateLimit(args));
       if (inflated == null) {
         return 'EINVAL: invalid compressed data';
       }
@@ -3664,7 +3666,7 @@ class Terminal
     var payload = data;
     if (!payloadIsInflated && args['o'] == 'z') {
       final inflated =
-          inflateZlibData(data, maxBytes: _graphicsInflateLimit(args));
+          inflateZlibPlatform(data, maxBytes: _graphicsInflateLimit(args));
       if (inflated == null) {
         return null;
       }

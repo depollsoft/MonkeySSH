@@ -550,7 +550,6 @@ void registerTerminalScreenSelectionTests() {
           expect(request.pickerType, FileType.media);
           expect(request.itemLabelSingular, 'image or video');
           expect(request.itemLabelPlural, 'images or videos');
-          expect(request.allowMultiple, isTrue);
           expect(request.failureContext, 'Media picker upload');
         },
       );
@@ -562,7 +561,6 @@ void registerTerminalScreenSelectionTests() {
         expect(request.pickerType, FileType.any);
         expect(request.itemLabelSingular, 'file');
         expect(request.itemLabelPlural, 'files');
-        expect(request.allowMultiple, isTrue);
         expect(request.failureContext, 'File picker upload');
       });
     });

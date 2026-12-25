@@ -80,9 +80,9 @@ const Duration kAcpToolAutoExpandDelay = Duration(milliseconds: 400);
 /// code, match count, line range, batch progress, or elapsed timer), and a
 /// status indicator conveyed with both icon/shape and label (never colour
 /// alone). Standalone active calls expand automatically once live output,
-/// terminals, diffs, or structured items persist past [autoExpandDelay], stay
-/// expanded on failure, and honor manual user toggles across streaming
-/// updates.
+/// terminals, diffs, or structured items persist past
+/// [kAcpToolAutoExpandDelay], stay expanded on failure, and honor manual user
+/// toggles across streaming updates.
 class AcpToolCallView extends StatefulWidget {
   /// Creates a tool call view.
   const AcpToolCallView({
@@ -91,7 +91,6 @@ class AcpToolCallView extends StatefulWidget {
     this.initiallyExpanded = false,
     this.grouped = false,
     this.autoExpandWhenActive = true,
-    this.autoExpandDelay = kAcpToolAutoExpandDelay,
     this.now,
     this.revealToken,
     this.onOpenLocation,
@@ -112,9 +111,6 @@ class AcpToolCallView extends StatefulWidget {
 
   /// Whether active calls auto-expand when output, terminals, or diffs arrive.
   final bool autoExpandWhenActive;
-
-  /// Minimum active age before an active call with live content auto-expands.
-  final Duration autoExpandDelay;
 
   /// Optional clock override for deterministic dwell-delay tests.
   final DateTime Function()? now;
@@ -221,8 +217,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     AcpToolCall call, {
     required bool isInitialMount,
   }) {
-    final delay = widget.autoExpandDelay;
-    if (delay <= Duration.zero) return Duration.zero;
+    const delay = kAcpToolAutoExpandDelay;
     final startedAt = call.startedAt;
     if (startedAt == null) {
       return isInitialMount ? Duration.zero : delay;
@@ -318,9 +313,6 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
             widget.initiallyExpanded ||
             widget.revealToken != null;
       } else {
-        if (oldWidget.autoExpandDelay != widget.autoExpandDelay) {
-          _cancelAutoExpandTimer();
-        }
         _syncAutoExpandTimer(isInitialMount: false);
       }
     } else {
@@ -977,9 +969,9 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
               ],
             ),
           ),
-        AcpToolExpandTransition(
+        AcpToolExpandTransition.builder(
           expanded: expanded && hasBodyDetails,
-          child: Column(
+          childBuilder: (context) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [

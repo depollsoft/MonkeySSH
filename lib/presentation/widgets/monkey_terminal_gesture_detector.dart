@@ -1,6 +1,5 @@
 // Adapted from package:xterm 4.0.0 gesture detector internals used by
-// TerminalView. Keep this aligned with the pinned xterm dependency when
-// upgrading.
+// TerminalView.
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
@@ -21,7 +20,6 @@ class MonkeyTerminalGestureDetector extends StatefulWidget {
     this.onTertiaryTapUp,
     this.onLongPressStart,
     this.onLongPressMoveUpdate,
-    this.onLongPressUp,
     this.onDragStart,
     this.onDragUpdate,
     this.onTouchScrollDown,
@@ -60,8 +58,6 @@ class MonkeyTerminalGestureDetector extends StatefulWidget {
   final GestureLongPressStartCallback? onLongPressStart;
 
   final GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate;
-
-  final GestureLongPressUpCallback? onLongPressUp;
 
   final GestureDragStartCallback? onDragStart;
 
@@ -175,22 +171,17 @@ class _MonkeyTerminalGestureDetectorState
         );
 
     if (widget.onLongPressStart != null ||
-        widget.onLongPressMoveUpdate != null ||
-        widget.onLongPressUp != null) {
+        widget.onLongPressMoveUpdate != null) {
       gestures[LongPressGestureRecognizer] =
           GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
             () => LongPressGestureRecognizer(
               debugOwner: this,
-              supportedDevices: {
-                PointerDeviceKind.touch,
-                // PointerDeviceKind.mouse, // for debugging purposes only
-              },
+              supportedDevices: {PointerDeviceKind.touch},
             ),
             (LongPressGestureRecognizer instance) {
               instance
                 ..onLongPressStart = widget.onLongPressStart
-                ..onLongPressMoveUpdate = widget.onLongPressMoveUpdate
-                ..onLongPressUp = widget.onLongPressUp;
+                ..onLongPressMoveUpdate = widget.onLongPressMoveUpdate;
             },
           );
     }

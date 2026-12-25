@@ -15,7 +15,6 @@ import 'package:flutter/foundation.dart'
         ValueListenable,
         defaultTargetPlatform,
         kIsWeb,
-        listEquals,
         mapEquals,
         visibleForTesting;
 import 'package:flutter/gestures.dart';
@@ -32,9 +31,7 @@ import 'package:xterm/src/core/buffer/cell_offset.dart';
 import 'package:xterm/src/core/buffer/cell_flags.dart';
 import 'package:xterm/src/core/buffer/line.dart';
 import 'package:xterm/src/core/buffer/range.dart';
-import 'package:xterm/src/core/buffer/range_block.dart';
 import 'package:xterm/src/core/buffer/range_line.dart';
-import 'package:xterm/src/core/buffer/segment.dart';
 import 'package:xterm/src/core/cell.dart';
 import 'package:xterm/src/core/graphics_manager.dart';
 import 'package:xterm/src/core/input/handler.dart';
@@ -148,10 +145,7 @@ Color resolveMonkeyTerminalFaintForegroundColor({
     }
   }
 
-  final readableFaint = blendWithAlpha(high);
-  return contrastRatio(readableFaint, background) >= minimumContrast
-      ? readableFaint
-      : foreground;
+  return blendWithAlpha(high);
 }
 
 /// Resolves a readable glyph color for text covered by a focused block cursor.
@@ -317,14 +311,7 @@ Color resolveMonkeyTerminalReadableForegroundColor({
       }
     }
 
-    final readableForeground = Color.lerp(
-      foreground,
-      terminalForeground,
-      high,
-    )!;
-    return contrastRatio(readableForeground, background) >= minimumContrast
-        ? readableForeground
-        : terminalForeground;
+    return Color.lerp(foreground, terminalForeground, high)!;
   }
 
   final candidates = <Color>[
@@ -440,9 +427,6 @@ double resolveTerminalHorizontalFillScale({
     return 1;
   }
   final contentWidth = cellWidth * columns;
-  if (contentWidth <= 0) {
-    return 1;
-  }
   return (viewportWidth / contentWidth).clamp(1.0, 1.03);
 }
 
@@ -497,20 +481,15 @@ class MonkeyTerminalView extends StatefulWidget {
     this.controller,
     this.theme = TerminalThemes.defaultTheme,
     this.textStyle = const TerminalStyle(),
-    this.textScaler,
     this.padding,
     this.scrollController,
     this.autoResize = true,
     this.resizeTerminalToViewport = true,
-    this.notifyPixelSizeChanges = true,
     this.focusNode,
     this.cursorFocusNode,
     this.autofocus = false,
     this.onTapDown,
-    this.onDoubleTapDown,
     this.suppressLongPressDragSelection = false,
-    this.onSecondaryTapDown,
-    this.onSecondaryTapUp,
     this.resolveLinkTap,
     this.onLinkTapDown,
     this.onLinkTap,
@@ -532,13 +511,10 @@ class MonkeyTerminalView extends StatefulWidget {
     this.onPasteText,
     this.onUserInput,
     this.onPromptCursorMove,
-    List<TerminalTextUnderline> inlineUnderlines =
-        const <TerminalTextUnderline>[],
     this.inlineUnderlinesListenable,
     this.searchHits,
     this.bottomScrollClearance = 0,
-  }) : _liveOutputAutoScroll = liveOutputAutoScroll,
-       _inlineUnderlines = inlineUnderlines;
+  }) : _liveOutputAutoScroll = liveOutputAutoScroll;
 
   /// The underlying terminal that this widget renders.
   final Terminal terminal;
@@ -550,8 +526,6 @@ class MonkeyTerminalView extends StatefulWidget {
 
   /// The style to use for painting characters.
   final TerminalStyle textStyle;
-
-  final TextScaler? textScaler;
 
   /// Padding around the inner [Scrollable] widget.
   final EdgeInsets? padding;
@@ -567,13 +541,10 @@ class MonkeyTerminalView extends StatefulWidget {
   ///
   /// Disable this when a shared remote PTY owns the grid size. Viewport changes
   /// are still reported through [Terminal.onResize], while this widget clips the
-  /// remote grid to its local bounds.
+  /// remote grid to its local bounds. A change that leaves the cell grid as it
+  /// is, such as a sub-cell keyboard change, is not, since it would make a
+  /// remote TUI redraw.
   final bool resizeTerminalToViewport;
-
-  /// Whether a viewport pixel-size change that leaves the cell grid unchanged
-  /// should emit [Terminal.onResize]. Shared-grid multiplexers can disable this
-  /// to avoid making a remote TUI redraw for a sub-cell keyboard/layout change.
-  final bool notifyPixelSizeChanges;
 
   /// An optional focus node to use as the focus node for this widget.
   final FocusNode? focusNode;
@@ -591,20 +562,10 @@ class MonkeyTerminalView extends StatefulWidget {
   /// Callback for when the user taps down on the terminal.
   final void Function(TapDownDetails, CellOffset)? onTapDown;
 
-  /// Callback for when the user double taps on the terminal.
-  final void Function(TapDownDetails, CellOffset)? onDoubleTapDown;
-
   /// When true, the terminal's built-in drag-to-extend selection on touch
   /// long-press is suppressed. The initial word selection on long-press start
   /// still occurs, but subsequent move updates do not extend the selection.
   final bool suppressLongPressDragSelection;
-
-  /// Function called when the user taps on the terminal with a secondary
-  /// button.
-  final void Function(TapDownDetails, CellOffset)? onSecondaryTapDown;
-
-  /// Function called when the user stops holding down a secondary button.
-  final void Function(TapUpDetails, CellOffset)? onSecondaryTapUp;
 
   /// Resolves a tappable link for the tapped terminal cell, if any.
   final String? Function(CellOffset offset)? resolveLinkTap;
@@ -696,11 +657,9 @@ class MonkeyTerminalView extends StatefulWidget {
 
   /// Cell ranges that should be painted with inline text underlines.
   ///
-  /// When [inlineUnderlinesListenable] is provided, returns its current value
-  /// so callers inspecting this property always see the active underlines.
+  /// The current value of [inlineUnderlinesListenable].
   List<TerminalTextUnderline> get inlineUnderlines =>
-      inlineUnderlinesListenable?.value ?? _inlineUnderlines;
-  final List<TerminalTextUnderline> _inlineUnderlines;
+      inlineUnderlinesListenable?.value ?? const [];
 
   /// Optional listenable source of inline underlines. When provided, updates
   /// trigger a render-object repaint directly without rebuilding the widget
@@ -1325,14 +1284,12 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
           alignToTrailingEdges: shouldAlignTerminalToTrailingEdges(mediaQuery),
           autoResize: widget.autoResize,
           resizeTerminalToViewport: widget.resizeTerminalToViewport,
-          notifyPixelSizeChanges: widget.notifyPixelSizeChanges,
           resizeBottomInset: mediaQuery.viewInsets.bottom,
           liveOutputAutoScroll: widget._liveOutputAutoScroll,
           liveOutputAutoScrollListenable: widget.liveOutputAutoScrollListenable,
           textStyle: widget.textStyle,
-          textScaler: widget.textScaler ?? MediaQuery.textScalerOf(context),
+          textScaler: MediaQuery.textScalerOf(context),
           theme: widget.theme,
-          inlineUnderlines: widget._inlineUnderlines,
           inlineUnderlinesListenable: widget.inlineUnderlinesListenable,
           searchHits: widget.searchHits,
           bottomScrollClearance: widget.bottomScrollClearance,
@@ -1416,14 +1373,7 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
       terminalController: _controller,
       onSingleTapUp: _onSingleTapUp,
       onTapDown: _onTapDown,
-      onDoubleTapDown: widget.onDoubleTapDown != null ? _onDoubleTapDown : null,
       suppressLongPressDragSelection: widget.suppressLongPressDragSelection,
-      onSecondaryTapDown: widget.onSecondaryTapDown != null
-          ? _onSecondaryTapDown
-          : null,
-      onSecondaryTapUp: widget.onSecondaryTapUp != null
-          ? _onSecondaryTapUp
-          : null,
       resolveLinkTap: widget.resolveLinkTap == null ? null : _resolveLinkTap,
       onLinkTapDown: widget.onLinkTapDown == null ? null : _onLinkTapDown,
       onLinkTap: widget.onLinkTap,
@@ -1479,10 +1429,6 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
 
   void requestKeyboard() {
     _customTextEditKey.currentState?.requestKeyboard();
-  }
-
-  void closeKeyboard() {
-    _customTextEditKey.currentState?.closeKeyboard();
   }
 
   bool get shouldSendTerminalTapPointerInput =>
@@ -1597,25 +1543,10 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
     }
   }
 
-  void _onDoubleTapDown(TapDownDetails details) {
-    final offset = renderTerminal.getCellOffset(details.localPosition);
-    widget.onDoubleTapDown?.call(details, offset);
-  }
-
   void _onLinkTapDown(TapDownDetails details) {
     _stopTouchScrollInertia();
     final offset = renderTerminal.getCellOffset(details.localPosition);
     widget.onLinkTapDown?.call(details, offset);
-  }
-
-  void _onSecondaryTapDown(TapDownDetails details) {
-    final offset = renderTerminal.getCellOffset(details.localPosition);
-    widget.onSecondaryTapDown?.call(details, offset);
-  }
-
-  void _onSecondaryTapUp(TapUpDetails details) {
-    final offset = renderTerminal.getCellOffset(details.localPosition);
-    widget.onSecondaryTapUp?.call(details, offset);
   }
 
   void _cancelDirectTouchScrollDrag() {
@@ -1933,10 +1864,6 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
     );
   }
 
-  bool get hasInputConnection {
-    return _customTextEditKey.currentState?.hasInputConnection == true;
-  }
-
   void _onInsert(String text) {
     final onInsertText = widget.onInsertText;
     if (onInsertText == null) {
@@ -2138,14 +2065,12 @@ class _TerminalView extends LeafRenderObjectWidget {
     required this.alignToTrailingEdges,
     required this.autoResize,
     required this.resizeTerminalToViewport,
-    required this.notifyPixelSizeChanges,
     required this.resizeBottomInset,
     required this.liveOutputAutoScroll,
     this.liveOutputAutoScrollListenable,
     required this.textStyle,
     required this.textScaler,
     required this.theme,
-    required this.inlineUnderlines,
     required this.focusNode,
     this.inlineUnderlinesListenable,
     this.searchHits,
@@ -2167,8 +2092,6 @@ class _TerminalView extends LeafRenderObjectWidget {
 
   final bool resizeTerminalToViewport;
 
-  final bool notifyPixelSizeChanges;
-
   final double resizeBottomInset;
 
   final bool liveOutputAutoScroll;
@@ -2180,8 +2103,6 @@ class _TerminalView extends LeafRenderObjectWidget {
   final TextScaler textScaler;
 
   final TerminalTheme theme;
-
-  final List<TerminalTextUnderline> inlineUnderlines;
 
   final ValueListenable<List<TerminalTextUnderline>>?
   inlineUnderlinesListenable;
@@ -2207,14 +2128,12 @@ class _TerminalView extends LeafRenderObjectWidget {
       alignToTrailingEdges: alignToTrailingEdges,
       autoResize: autoResize,
       resizeTerminalToViewport: resizeTerminalToViewport,
-      notifyPixelSizeChanges: notifyPixelSizeChanges,
       resizeBottomInset: resizeBottomInset,
       liveOutputAutoScroll: liveOutputAutoScroll,
       liveOutputAutoScrollListenable: liveOutputAutoScrollListenable,
       textStyle: textStyle,
       textScaler: textScaler,
       theme: theme,
-      inlineUnderlines: inlineUnderlines,
       inlineUnderlinesListenable: inlineUnderlinesListenable,
       searchHits: searchHits,
       bottomScrollClearance: bottomScrollClearance,
@@ -2237,14 +2156,12 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..alignToTrailingEdges = alignToTrailingEdges
       ..autoResize = autoResize
       ..resizeTerminalToViewport = resizeTerminalToViewport
-      ..notifyPixelSizeChanges = notifyPixelSizeChanges
       ..resizeBottomInset = resizeBottomInset
       ..liveOutputAutoScroll = liveOutputAutoScroll
       ..liveOutputAutoScrollListenable = liveOutputAutoScrollListenable
       ..textStyle = textStyle
       ..textScaler = textScaler
       ..theme = theme
-      ..inlineUnderlines = inlineUnderlines
       ..inlineUnderlinesListenable = inlineUnderlinesListenable
       ..searchHits = searchHits
       ..bottomScrollClearance = bottomScrollClearance
@@ -2276,7 +2193,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
   // `_paragraphCache` so the two key spaces can never collide.
   final _runParagraphCache = ParagraphCache(4096);
   static const _maxCachedRunLength = 64;
-  final _inlineUnderlineParagraphCache = ParagraphCache(1024);
   final _cursorCellData = CellData.empty();
   // Scratch cell and code-unit buffer for the per-row passes. They never nest,
   // so one of each is enough.
@@ -2349,11 +2265,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
       }
     }
   }
-
-  /// Number of pictures currently awaiting deferred disposal.
-  @visibleForTesting
-  static int get pendingDeferredPictureDisposalCount =>
-      _pendingPictureDisposals.length + _deferredPictureDisposals.length;
 
   // OpenType features that turn adjacent glyphs into a single ligature or a
   // context-dependent alternate. A batched run concatenates several cells into
@@ -2442,7 +2353,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
   void _clearCaches() {
     _cacheGeneration++;
     _paragraphCache.clear();
-    _inlineUnderlineParagraphCache.clear();
     _runParagraphCache.clear();
     _runTextStyleCache.clear();
     if (_foregroundPictureCache.isNotEmpty) {
@@ -3009,9 +2919,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
     required bool strikethrough,
     required Color? decorationColor,
   }) {
-    if (charCodes.isEmpty) {
-      return;
-    }
     final text = String.fromCharCodes(charCodes);
     // Long single-frame runs (e.g. unique 80-200 char log lines) rarely repeat
     // verbatim; recording them into the per-line Picture and immediately
@@ -3178,45 +3085,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
     canvas.drawRect(offset & size, paint);
   }
 
-  void paintCellInlineUnderline(
-    Canvas canvas,
-    Offset offset,
-    CellData cellData,
-  ) {
-    final charCode = cellData.content & CellContent.codepointMask;
-    if (charCode == 0) {
-      return;
-    }
-
-    final cacheKey = (cellData.paintKey, textScaler);
-    var paragraph = _inlineUnderlineParagraphCache.getLayoutFromCache(cacheKey);
-
-    if (paragraph == null) {
-      final cellFlags = cellData.flags;
-      final style = textStyle
-          .toTextStyle(
-            color: Colors.transparent,
-            bold: cellFlags & CellFlags.bold != 0,
-            italic: cellFlags & CellFlags.italic != 0,
-            underline: true,
-          )
-          .copyWith(
-            decorationColor: resolveMonkeyTerminalCellForegroundColor(cellData),
-          );
-
-      final char = _cellGlyphText(charCode == 0x20 ? 0xA0 : charCode, cellData);
-
-      paragraph = _inlineUnderlineParagraphCache.performAndCacheLayout(
-        char,
-        style,
-        textScaler,
-        cacheKey,
-      );
-    }
-
-    canvas.drawParagraph(paragraph, offset);
-  }
-
   @override
   void paintCellForeground(Canvas canvas, Offset offset, CellData cellData) {
     final charCode = cellData.content & CellContent.codepointMask;
@@ -3276,9 +3144,8 @@ class MonkeyTerminalPainter extends TerminalPainter {
         color: color,
         bold: cellFlags & CellFlags.bold != 0,
         italic: cellFlags & CellFlags.italic != 0,
-        // The underline is drawn manually below so wavy/dotted/dashed/double
-        // styles render and connect across cells; Flutter's per-glyph
-        // decoration cannot.
+        // Another pass draws the underline, so wavy/dotted/dashed/double styles
+        // connect across cells; Flutter's per-glyph decoration cannot.
         overline: overline,
         strikethrough: strikethrough,
         decorationColor: cellData.underlineColor != 0
@@ -3589,14 +3456,12 @@ class MonkeyRenderTerminal extends RenderBox
     required bool alignToTrailingEdges,
     required bool autoResize,
     required bool resizeTerminalToViewport,
-    required bool notifyPixelSizeChanges,
     required double resizeBottomInset,
     required bool liveOutputAutoScroll,
     ValueListenable<bool>? liveOutputAutoScrollListenable,
     required TerminalStyle textStyle,
     required TextScaler textScaler,
     required TerminalTheme theme,
-    required List<TerminalTextUnderline> inlineUnderlines,
     required FocusNode focusNode,
     ValueListenable<List<TerminalTextUnderline>>? inlineUnderlinesListenable,
     TerminalSearchHitSource? searchHits,
@@ -3611,11 +3476,9 @@ class MonkeyRenderTerminal extends RenderBox
        _alignToTrailingEdges = alignToTrailingEdges,
        _autoResize = autoResize,
        _resizeTerminalToViewport = resizeTerminalToViewport,
-       _notifyPixelSizeChanges = notifyPixelSizeChanges,
        _resizeBottomInset = resizeBottomInset,
        _liveOutputAutoScroll = liveOutputAutoScroll,
        _liveOutputAutoScrollListenable = liveOutputAutoScrollListenable,
-       _inlineUnderlines = inlineUnderlines,
        _inlineUnderlinesListenable = inlineUnderlinesListenable,
        _searchHits = searchHits,
        _bottomScrollClearance = bottomScrollClearance,
@@ -3695,13 +3558,6 @@ class MonkeyRenderTerminal extends RenderBox
     markNeedsLayout();
   }
 
-  bool _notifyPixelSizeChanges;
-  set notifyPixelSizeChanges(bool value) {
-    if (value == _notifyPixelSizeChanges) return;
-    _notifyPixelSizeChanges = value;
-    markNeedsLayout();
-  }
-
   double _resizeBottomInset;
   set resizeBottomInset(double value) {
     final nextInset = math.max(0.0, value);
@@ -3778,16 +3634,6 @@ class MonkeyRenderTerminal extends RenderBox
     markNeedsPaint();
   }
 
-  List<TerminalTextUnderline> _inlineUnderlines;
-  set inlineUnderlines(List<TerminalTextUnderline> value) {
-    if (listEquals(value, _inlineUnderlines)) return;
-    _inlineUnderlines = value;
-    if (_inlineUnderlinesListenable == null) {
-      _rebuildInlineUnderlinesByRow();
-      markNeedsPaint();
-    }
-  }
-
   ValueListenable<List<TerminalTextUnderline>>? _inlineUnderlinesListenable;
   set inlineUnderlinesListenable(
     ValueListenable<List<TerminalTextUnderline>>? value,
@@ -3813,7 +3659,7 @@ class MonkeyRenderTerminal extends RenderBox
   }
 
   void _rebuildInlineUnderlinesByRow() {
-    final underlines = _inlineUnderlinesListenable?.value ?? _inlineUnderlines;
+    final underlines = _inlineUnderlinesListenable?.value ?? const [];
     if (underlines.isEmpty) {
       _inlineUnderlinesByRow = const <int, List<TerminalTextUnderline>>{};
       return;
@@ -4338,7 +4184,7 @@ class MonkeyRenderTerminal extends RenderBox
     final nextEnd = _clampSelectionOffset(end);
     _selectionStartOffset = nextStart;
     _selectionEndOffset = nextEnd;
-    _syncControllerSelectionFromSelectableOffsets();
+    _syncControllerSelectionFromSelectableOffsets(nextStart, nextEnd);
     markNeedsPaint();
     _updateSelectionGeometry(forceNotify: true);
   }
@@ -4359,13 +4205,7 @@ class MonkeyRenderTerminal extends RenderBox
     _updateSelectionGeometry(forceNotify: true);
   }
 
-  void _syncControllerSelectionFromSelectableOffsets() {
-    final start = _selectionStartOffset;
-    final end = _selectionEndOffset;
-    if (start == null || end == null || _terminalSelectionContentLength <= 0) {
-      return;
-    }
-
+  void _syncControllerSelectionFromSelectableOffsets(int start, int end) {
     final selection = _controller.selection;
     final isControllerSelectionCurrent =
         selection != null &&
@@ -4420,13 +4260,8 @@ class MonkeyRenderTerminal extends RenderBox
     );
   }
 
-  Offset _localPositionForTextOffset(int textOffset) {
-    final cellOffset = _cellForTextOffset(textOffset);
-    return getOffset(cellOffset);
-  }
-
   Offset _selectionPointForTextOffset(int textOffset) =>
-      _localPositionForTextOffset(textOffset) +
+      getOffset(_cellForTextOffset(textOffset)) +
       Offset(0, _painter.cellSize.height);
 
   List<Rect> _selectionRectsForOffsets(int start, int end) {
@@ -4920,21 +4755,18 @@ class MonkeyRenderTerminal extends RenderBox
     _immediateResizeRequested = false;
 
     if (!_resizeTerminalToViewport) {
-      final hadViewportSize = hasCachedViewportSize;
       _viewportSize = viewportSize;
       _viewportPixelSize = pixelSize;
       // The host owns the shared grid. Passive layout reports the initial or a
       // genuinely changed local viewport, but does not repeatedly reassert a
-      // persistent host mismatch or a suppressed pixel-only change. Explicit
+      // persistent host mismatch or a pixel-only change. Explicit
       // refresh/reconciliation still uses notifyIfUnchanged.
-      if (!hadViewportSize ||
-          viewportSizeChanged ||
-          (_notifyPixelSizeChanges && pixelSizeChanged) ||
-          notifyIfUnchanged) {
+      if (!hasCachedViewportSize || viewportSizeChanged || notifyIfUnchanged) {
         _notifyTerminalResizeIfNeeded(
           viewportSize: viewportSize,
           pixelSize: pixelSize,
-          immediate: !hadViewportSize || notifyIfUnchanged || immediateResize,
+          immediate:
+              !hasCachedViewportSize || notifyIfUnchanged || immediateResize,
         );
       }
       return;
@@ -4953,10 +4785,7 @@ class MonkeyRenderTerminal extends RenderBox
     _viewportSize = viewportSize;
     _viewportPixelSize = pixelSize;
 
-    if ((hasCachedViewportSize &&
-            _notifyPixelSizeChanges &&
-            pixelSizeChanged) ||
-        notifyIfUnchanged) {
+    if ((hasCachedViewportSize && pixelSizeChanged) || notifyIfUnchanged) {
       _notifyTerminalResizeIfNeeded(
         viewportSize: viewportSize,
         pixelSize: pixelSize,
@@ -6001,14 +5830,9 @@ class MonkeyRenderTerminal extends RenderBox
     int firstLine,
     int lastLine,
   ) {
-    final lineCount = _terminal.buffer.lines.length;
-    if (lineCount == 0) {
-      return;
-    }
-    final clampedLastLine = math.min(lastLine, lineCount - 1);
     final normalized = selection.normalized;
     final startRow = math.max(normalized.begin.y, firstLine);
-    final endRow = math.min(normalized.end.y, clampedLastLine);
+    final endRow = math.min(normalized.end.y, lastLine);
     if (startRow > endRow) {
       return;
     }
@@ -6021,31 +5845,6 @@ class MonkeyRenderTerminal extends RenderBox
         final end = row == normalized.end.y ? normalized.end.x : viewWidth;
         _paintSelectionRowSpan(canvas, row, start, end, color);
       }
-      return;
-    }
-    if (normalized is BufferRangeBlock) {
-      final start = math.min(normalized.begin.x, normalized.end.x);
-      final end = math.max(normalized.begin.x, normalized.end.x);
-      for (var row = startRow; row <= endRow; row++) {
-        _paintSelectionRowSpan(canvas, row, start, end, color);
-      }
-      return;
-    }
-
-    for (final segment in selection.toSegments()) {
-      if (segment.line >= lineCount) {
-        break;
-      }
-
-      if (segment.line < firstLine) {
-        continue;
-      }
-
-      if (segment.line > clampedLastLine) {
-        break;
-      }
-
-      _paintSegment(canvas, segment, color);
     }
   }
 
@@ -6065,11 +5864,5 @@ class MonkeyRenderTerminal extends RenderBox
     );
 
     _painter.paintHighlight(canvas, startOffset, end - start, color);
-  }
-
-  void _paintSegment(Canvas canvas, BufferSegment segment, Color color) {
-    final start = segment.start ?? 0;
-    final end = segment.end ?? _terminal.viewWidth;
-    _paintSelectionRowSpan(canvas, segment.line, start, end, color);
   }
 }

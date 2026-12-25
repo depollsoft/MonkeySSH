@@ -234,7 +234,6 @@ class SSHAgentChannel {
   int _end = 0;
   bool _processing = false;
   bool _closed = false;
-  bool _slotReleased = false;
 
   int get _bufferedBytes => _end - _start;
 
@@ -245,8 +244,6 @@ class SSHAgentChannel {
 
   /// The client dropped the channel, so another may take its place.
   void _releaseSlot() {
-    if (_slotReleased) return;
-    _slotReleased = true;
     _openChannels[_handler] = (_openChannels[_handler] ?? 1) - 1;
   }
 

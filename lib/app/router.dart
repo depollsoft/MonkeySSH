@@ -18,7 +18,6 @@ import '../presentation/screens/app_review_demo_screen.dart';
 import '../presentation/screens/auth_setup_screen.dart';
 import '../presentation/screens/home_screen.dart';
 import '../presentation/screens/host_edit_screen.dart';
-import '../presentation/screens/hosts_screen.dart';
 import '../presentation/screens/key_add_screen.dart';
 import '../presentation/screens/keys_screen.dart';
 import '../presentation/screens/lock_screen.dart';
@@ -102,11 +101,6 @@ final routerProvider = Provider<GoRouter>((ref) {
           state: state,
           hostId: int.tryParse(state.pathParameters['hostId'] ?? ''),
         ),
-      ),
-      GoRoute(
-        path: '/hosts',
-        name: Routes.hosts,
-        builder: (context, state) => const HostsScreen(),
       ),
       GoRoute(
         path: '/hosts/add',

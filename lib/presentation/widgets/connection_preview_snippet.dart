@@ -359,7 +359,6 @@ class ConnectionPreviewSnippet extends StatelessWidget {
                     previewSnapshot: previewSnapshot,
                     terminalTheme: terminalTheme,
                     color: previewTextColor,
-                    maxLines: _previewMaxLines,
                   )
                 : _NativeAcpConnectionPreview(
                     snapshot: nativeAcpPreviewSnapshot!,
@@ -643,7 +642,6 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
                         previewSnapshot: entry.previewSnapshot,
                         terminalTheme: entry.terminalTheme,
                         color: textColor,
-                        maxLines: _previewMaxLines,
                       )
                     : _NativeAcpConnectionPreview(
                         snapshot: entry.nativeAcpPreviewSnapshot!,
@@ -923,14 +921,12 @@ _StackCardLayout _measureStackPreviewCard({
     );
     final fontSize = _fitPreviewFontSize(
       text: entry.body,
-      maxLines: _previewMaxLines,
       constraints: BoxConstraints(maxHeight: previewTextMaxHeight),
     );
     previewHeight =
         _previewTextHeight(
           text: entry.body,
           wrapWidth: entry.isStatus ? previewTextMaxWidth : null,
-          maxLines: _previewMaxLines,
           style: baseStyle.copyWith(fontSize: fontSize),
           textDirection: textDirection,
           textScaler: textScaler,
@@ -968,7 +964,6 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
     required this.previewSnapshot,
     required this.terminalTheme,
     required this.color,
-    required this.maxLines,
     this.styledMeasurement,
     this.isStatus = false,
   });
@@ -979,7 +974,6 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
   final TerminalPreviewSnapshot? previewSnapshot;
   final TerminalThemeData? terminalTheme;
   final Color color;
-  final int maxLines;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -997,7 +991,6 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
               ),
           preview: styledPreview,
           terminalTheme: resolvedTerminalTheme,
-          maxLines: maxLines,
           maxWidth: constraints.maxWidth,
           maxHeight: constraints.maxHeight,
         );
@@ -1010,7 +1003,6 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
       );
       final fontSize = _fitPreviewFontSize(
         text: text,
-        maxLines: maxLines,
         constraints: constraints,
       );
 
@@ -1028,7 +1020,7 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
         if (lineHeight > 0) {
           final count = (constraints.maxHeight / lineHeight).floor().clamp(
             1,
-            maxLines,
+            _previewMaxLines,
           );
           final lines = text.split('\n');
           if (lines.length > count) {
@@ -1038,7 +1030,7 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
       }
       return Text(
         visible,
-        maxLines: maxLines,
+        maxLines: _previewMaxLines,
         overflow: isStatus ? TextOverflow.ellipsis : TextOverflow.clip,
         softWrap: isStatus,
         style: textStyle,
@@ -1052,7 +1044,6 @@ class _StyledTerminalPreviewText extends StatefulWidget {
     required this.preview,
     required this.measurement,
     required this.terminalTheme,
-    required this.maxLines,
     required this.maxWidth,
     required this.maxHeight,
   });
@@ -1060,7 +1051,6 @@ class _StyledTerminalPreviewText extends StatefulWidget {
   final TerminalPreviewSnapshot preview;
   final _StyledPreviewMeasurement measurement;
   final TerminalThemeData terminalTheme;
-  final int maxLines;
   final double maxWidth;
   final double maxHeight;
 
@@ -1139,7 +1129,7 @@ class _StyledTerminalPreviewTextState
     final textScaler = MediaQuery.textScalerOf(context);
     final lineCount = math.max(
       1,
-      math.min(widget.preview.lines.length, widget.maxLines),
+      math.min(widget.preview.lines.length, _previewMaxLines),
     );
     final painter = _resolvePainter(textScaler);
     final naturalHeight = widget.measurement.cellSize.height * lineCount;
@@ -1149,7 +1139,6 @@ class _StyledTerminalPreviewTextState
     final paint = CustomPaint(
       painter: _TerminalPreviewPainter(
         preview: widget.preview,
-        maxLines: widget.maxLines,
         painter: painter,
         painterGeneration: _painterGeneration,
       ),
@@ -1268,13 +1257,11 @@ int _styledContentColumns(TerminalPreviewSnapshot snapshot) {
 class _TerminalPreviewPainter extends CustomPainter {
   const _TerminalPreviewPainter({
     required this.preview,
-    required this.maxLines,
     required this.painter,
     required this.painterGeneration,
   });
 
   final TerminalPreviewSnapshot preview;
-  final int maxLines;
   final MonkeyTerminalPainter painter;
   final int painterGeneration;
 
@@ -1284,7 +1271,7 @@ class _TerminalPreviewPainter extends CustomPainter {
     final cellWidth = painter.cellSize.width;
     final lineHeight = painter.cellSize.height;
     final availableRows = math.max(1, size.height ~/ lineHeight);
-    final totalRows = math.min(preview.lines.length, maxLines);
+    final totalRows = math.min(preview.lines.length, _previewMaxLines);
     final lineCount = math.min(totalRows, availableRows);
     // Show the most recent rows when the snapshot exceeds the available height.
     final startRow = math.max(0, totalRows - lineCount);
@@ -1355,13 +1342,6 @@ class _TerminalPreviewPainter extends CustomPainter {
     required int startRow,
     required bool belowText,
   }) {
-    if (preview.images.isEmpty ||
-        !cellWidth.isFinite ||
-        !lineHeight.isFinite ||
-        cellWidth <= 0 ||
-        lineHeight <= 0) {
-      return;
-    }
     final paint = Paint()..filterQuality = FilterQuality.medium;
     for (final image in preview.images) {
       if (belowText ? image.z >= 0 : image.z < 0) {
@@ -1386,12 +1366,8 @@ class _TerminalPreviewPainter extends CustomPainter {
       }
       final x = image.col * cellWidth + xOffset;
       final y = (image.row - startRow) * lineHeight + yOffset;
-      if (!dstWidth.isFinite ||
-          !dstHeight.isFinite ||
-          dstWidth <= 0 ||
+      if (dstWidth <= 0 ||
           dstHeight <= 0 ||
-          !x.isFinite ||
-          !y.isFinite ||
           y >= size.height ||
           y + dstHeight <= 0 ||
           x >= size.width ||
@@ -1414,16 +1390,14 @@ class _TerminalPreviewPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _TerminalPreviewPainter oldDelegate) =>
       oldDelegate.preview != preview ||
-      oldDelegate.maxLines != maxLines ||
       oldDelegate.painterGeneration != painterGeneration;
 }
 
 double _fitPreviewFontSize({
   required String text,
-  required int maxLines,
   required BoxConstraints constraints,
 }) {
-  final lines = text.split('\n').take(maxLines).toList(growable: false);
+  final lines = text.split('\n').take(_previewMaxLines).toList(growable: false);
   final visibleLineCount = math.max(lines.length, 1);
   var maxFontSize = _previewMaxFontSize;
   if (constraints.maxHeight.isFinite && constraints.maxHeight > 0) {
@@ -1439,13 +1413,15 @@ double _fitPreviewFontSize({
 double _previewTextHeight({
   required String text,
   required double? wrapWidth,
-  required int maxLines,
   required TextStyle style,
   required TextDirection textDirection,
   required TextScaler textScaler,
 }) {
   if (wrapWidth == null) {
-    final lineCount = math.max(text.split('\n').take(maxLines).length, 1);
+    final lineCount = math.max(
+      text.split('\n').take(_previewMaxLines).length,
+      1,
+    );
     return _singleLineTextHeight(
           style: style,
           textDirection: textDirection,
@@ -1457,7 +1433,7 @@ double _previewTextHeight({
     text: TextSpan(text: text, style: style),
     textDirection: textDirection,
     textScaler: textScaler,
-    maxLines: maxLines,
+    maxLines: _previewMaxLines,
   )..layout(maxWidth: wrapWidth);
   // Include the 1px card border above and below the wrapped message.
   final height = painter.height + 2;

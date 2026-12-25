@@ -99,19 +99,6 @@ void registerWidgetAiSessionPickerTests() {
 
         expect(entry.statusLabel, 'Recent sessions available');
         expect(entry.compactStatusLabel, 'ready');
-        expect(entry.resolvedTool, AgentLaunchTool.codex);
-      });
-
-      test('resolves explicit tool ahead of toolName label', () {
-        const entry = AiSessionProviderEntry(
-          toolName: 'Custom label',
-          tool: AgentLaunchTool.cursorAgent,
-          hasSessions: false,
-          wasAttempted: false,
-          hasFailure: false,
-          isLoading: false,
-        );
-        expect(entry.resolvedTool, AgentLaunchTool.cursorAgent);
       });
     });
 
@@ -136,7 +123,6 @@ void registerWidgetAiSessionPickerTests() {
         await tester.pump();
         expect(find.text('Cursor Agent'), findsOneWidget);
         expect(seen.last.tool, AgentLaunchTool.cursorAgent);
-        expect(seen.last.resolvedTool, AgentLaunchTool.cursorAgent);
       });
       testWidgets('live updates provider rows in place', (tester) async {
         final controller = StreamController<DiscoveredSessionsResult>();
@@ -150,7 +136,7 @@ void registerWidgetAiSessionPickerTests() {
         await tester.pumpWidget(
           _wrap(
             AiSessionProviderList(
-              orderedTools: const ['Claude Code', 'Codex'],
+              tools: const [AgentLaunchTool.claudeCode, AgentLaunchTool.codex],
               loadSessions: (_) {
                 loadCount += 1;
                 return controller.stream;
@@ -205,7 +191,7 @@ void registerWidgetAiSessionPickerTests() {
           }
         });
 
-        var orderedTools = const ['Claude Code', 'Codex'];
+        var tools = const [AgentLaunchTool.claudeCode, AgentLaunchTool.codex];
 
         await tester.pumpWidget(
           _wrap(
@@ -215,13 +201,16 @@ void registerWidgetAiSessionPickerTests() {
                   TextButton(
                     onPressed: () {
                       setState(() {
-                        orderedTools = const ['Codex', 'Claude Code'];
+                        tools = const [
+                          AgentLaunchTool.codex,
+                          AgentLaunchTool.claudeCode,
+                        ];
                       });
                     },
                     child: const Text('Reorder'),
                   ),
                   AiSessionProviderList(
-                    orderedTools: orderedTools,
+                    tools: tools,
                     loadSessions: (_) => controller.stream,
                     itemBuilder: (context, provider) => Text(
                       provider.toolName,
@@ -268,7 +257,7 @@ void registerWidgetAiSessionPickerTests() {
         await tester.pumpWidget(
           _wrap(
             AiSessionProviderList(
-              orderedTools: const ['Claude Code', 'Codex'],
+              tools: const [AgentLaunchTool.claudeCode, AgentLaunchTool.codex],
               loadSessions: (_) => controller.stream,
               itemBuilder: (context, provider) {
                 buildCounts.update(
@@ -441,7 +430,6 @@ void registerWidgetAiSessionPickerTests() {
         ValueChanged<ToolSessionInfo>? onSessionLongPress,
         String? longPressHint,
         String? currentSessionId,
-        String? title,
       }) async {
         ToolSessionInfo? picked;
         await tester.pumpWidget(
@@ -457,7 +445,6 @@ void registerWidgetAiSessionPickerTests() {
                     onSessionLongPress: onSessionLongPress,
                     longPressHint: longPressHint,
                     currentSessionId: currentSessionId,
-                    title: title,
                   );
                 },
                 child: const Text('Open'),
@@ -561,11 +548,8 @@ void registerWidgetAiSessionPickerTests() {
               Stream<DiscoveredSessionsResult>.value(result([selectedSession])),
           onSessionLongPress: (session) => held = session,
           longPressHint: 'Hold a session to choose a mode.',
-          title: 'Pick up where you left off',
         );
 
-        expect(find.text('Pick up where you left off'), findsOneWidget);
-        expect(find.text('Resume Codex session'), findsNothing);
         expect(find.text('Hold a session to choose a mode.'), findsOneWidget);
 
         await tester.longPress(find.text('Choose a native window'));

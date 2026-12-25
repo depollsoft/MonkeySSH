@@ -8,6 +8,7 @@ import 'package:archive/archive.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xterm/src/core/kitty_graphics_validation.dart';
+import 'package:xterm/src/utils/zlib_inflate.dart';
 import 'package:xterm/xterm.dart';
 
 Future<Uint8List> _png(int width, int height, {Color? color}) async {
@@ -1127,9 +1128,15 @@ void main() {
         const ZLibEncoder().encode(Uint8List(8 << 20)),
       );
       expect(bomb.length, lessThan(16 * 1024));
-      expect(inflateZlibData(bomb, maxBytes: 4), isNull);
-
-      expect(inflateZlibData(bomb)!.length, 8 << 20);
+      expect(inflateZlibPlatform(bomb, maxBytes: 4), isNull);
+      expect(
+        inflateZlibPlatform(
+          bomb,
+          maxBytes: maxTerminalGraphicsPayloadBytes,
+        )!
+            .length,
+        8 << 20,
+      );
 
       final responses = <String>[];
       final terminal = _terminal(responses: responses);

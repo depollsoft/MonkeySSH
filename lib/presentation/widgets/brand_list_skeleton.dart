@@ -11,24 +11,17 @@ import '../../app/theme.dart';
 /// stall `pumpAndSettle` in tests or burn frames behind a brief async wait.
 class BrandListSkeleton extends StatelessWidget {
   /// Creates a [BrandListSkeleton].
-  const BrandListSkeleton({
-    this.rowCount = 6,
-    this.padding = const EdgeInsets.symmetric(
-      horizontal: FluttyTheme.spacingMd,
-      vertical: FluttyTheme.spacingSm,
-    ),
-    super.key,
-  });
+  const BrandListSkeleton({this.rowCount = 6, super.key});
 
   /// Number of placeholder rows to render.
   final int rowCount;
 
-  /// Padding around the list of placeholder rows.
-  final EdgeInsetsGeometry padding;
-
   @override
   Widget build(BuildContext context) => ListView.builder(
-    padding: padding,
+    padding: const EdgeInsets.symmetric(
+      horizontal: FluttyTheme.spacingMd,
+      vertical: FluttyTheme.spacingSm,
+    ),
     physics: const NeverScrollableScrollPhysics(),
     itemCount: rowCount,
     itemBuilder: (context, i) => Padding(

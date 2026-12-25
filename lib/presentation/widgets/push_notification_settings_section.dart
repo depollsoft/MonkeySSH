@@ -565,12 +565,8 @@ class _DeliveryStatus extends StatelessWidget {
     final failure = state.failure;
     final (icon, title) = switch (failure) {
       PushSetupFailure.permissionDenied => (
-        defaultTargetPlatform == TargetPlatform.iOS
-            ? Icons.notifications_off_outlined
-            : Icons.error_outline,
-        defaultTargetPlatform == TargetPlatform.iOS
-            ? 'Blocked by iOS'
-            : 'Notifications blocked',
+        Icons.notifications_off_outlined,
+        'Blocked by iOS',
       ),
       _ when failure != null => (
         Icons.error_outline,

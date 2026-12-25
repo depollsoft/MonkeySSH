@@ -285,9 +285,6 @@ class _RemoteMarkdownViewerScreenState
 
   Future<void> _showContents() async {
     final headings = _documentController.headings;
-    if (headings.isEmpty) {
-      return;
-    }
     final current = _documentController.currentHeadingIndex();
     final index = await showModalBottomSheet<int>(
       context: context,

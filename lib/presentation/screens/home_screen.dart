@@ -836,7 +836,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     return Scaffold(
       body: Row(
         children: [
-          // Sidebar navigation
           Container(
             width: 230,
             decoration: BoxDecoration(
@@ -860,7 +859,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                       children: [
                         Column(
                           children: [
-                            // App header
                             Padding(
                               padding: const EdgeInsets.fromLTRB(
                                 16,
@@ -920,7 +918,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                             ),
                             const SizedBox(height: 8),
 
-                            // Settings at bottom
                             _NavItem(
                               icon: const Icon(Icons.settings_outlined),
                               label: 'Settings',
@@ -968,10 +965,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       const _TelemetryOptInPromptCard(),
       Expanded(
         child: switch (index ?? _selectedIndex) {
-          0 => HostsPanel(
-            showsAddButton: showsAddButtons,
-            onShowConnections: showsQueue ? switchToConnectionsTab : null,
-          ),
           // Arrows, Return and Esc drive the list from a hardware keyboard.
           1 => const KeyboardListNavigation(
             autofocus: true,
@@ -982,7 +975,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             key: _snippetsPanelKey,
             showsAddButton: showsAddButtons,
           ),
-          _ => HostsPanel(showsAddButton: showsAddButtons),
+          _ => HostsPanel(
+            showsAddButton: showsAddButtons,
+            onShowConnections: showsQueue ? switchToConnectionsTab : null,
+          ),
         },
       ),
     ],
@@ -2648,7 +2644,7 @@ class _KeysPanel extends ConsumerWidget {
           onRetry: () => ref.invalidate(allKeysProvider),
         ),
         data: (keys) {
-          if (keys.isEmpty) return _buildEmptyState(context);
+          if (keys.isEmpty) return buildKeysEmptyState(context);
           final filtered = query.isEmpty
               ? keys
               : keys
@@ -2660,27 +2656,17 @@ class _KeysPanel extends ConsumerWidget {
                     .toList(growable: false);
           return filtered.isEmpty
               ? const LibraryNoResults('keys')
-              : _buildKeysList(context, ref, filtered);
+              : ListView.builder(
+                  key: const PageStorageKey('home-keys'),
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  itemCount: filtered.length,
+                  itemBuilder: (context, index) =>
+                      SavedKeyRow(sshKey: filtered[index]),
+                );
         },
       ),
     );
   }
-
-  Widget _buildEmptyState(BuildContext context) => buildKeysEmptyState(context);
-
-  Widget _buildKeysList(
-    BuildContext context,
-    WidgetRef ref,
-    List<SshKey> keys,
-  ) => ListView.builder(
-    key: const PageStorageKey('home-keys'),
-    padding: const EdgeInsets.symmetric(vertical: 4),
-    itemCount: keys.length,
-    itemBuilder: (context, index) {
-      final key = keys[index];
-      return SavedKeyRow(sshKey: key);
-    },
-  );
 }
 
 enum _KeyAction { export, delete }
@@ -2709,7 +2695,6 @@ class SavedKeyRow extends ConsumerWidget {
           ),
           const SizedBox(width: 12),
 
-          // Key info
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -3257,7 +3242,6 @@ class _SnippetRow extends ConsumerWidget {
           unawaited(_showContextMenu(context, ref, details.globalPosition)),
       child: Row(
         children: [
-          // Snippet info
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -3471,20 +3455,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   @override
   void didUpdateWidget(covariant _TmuxConnectionBadge oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final connectionChanged = oldWidget.connectionId != widget.connectionId;
     final preferredSessionChanged =
         oldWidget.preferredSessionName != widget.preferredSessionName;
     final muxBackendChanged =
         oldWidget.configuredMuxBackend != widget.configuredMuxBackend;
     final tmuxExtraFlagsChanged =
         oldWidget.tmuxExtraFlags != widget.tmuxExtraFlags;
-    if (connectionChanged ||
-        preferredSessionChanged ||
-        muxBackendChanged ||
-        tmuxExtraFlagsChanged) {
+    if (preferredSessionChanged || muxBackendChanged || tmuxExtraFlagsChanged) {
       _badge.invalidateQuery();
       setState(() {
-        if (connectionChanged || tmuxExtraFlagsChanged) {
+        if (tmuxExtraFlagsChanged) {
           _installedToolsListenable?.removeListener(
             _handleInstalledToolsUpdated,
           );
@@ -3493,15 +3473,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           _detectingInstalledTools = false;
           _installedToolsFailed = false;
           _installedToolsGeneration++;
-        }
-        if (tmuxExtraFlagsChanged) {
           _showSessions = false;
           _hasInitializedSessionProviders = false;
         }
       });
-      if (connectionChanged && _showSessions) {
-        _loadInstalledTools();
-      }
       _syncConnectionSessionTitle(null);
       _needsTmuxQuery = true;
     }
@@ -3978,7 +3953,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             ),
           ),
 
-          // Expanded window list.
           if (_expanded) ...[
             const SizedBox(height: 4),
             WindowTitleViewer(
@@ -4013,7 +3987,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
             const SizedBox(height: 4),
             if (hasAgentSessionAccess) ...[
-              // Recent AI Sessions subsection.
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () {
@@ -4314,9 +4287,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           _badge.sessionName!,
           window.index,
           windowId: window.id,
-          extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
-              ? widget.tmuxExtraFlags
-              : null,
+          extraFlags: widget.tmuxExtraFlags,
         );
       } on Object catch (error) {
         // The session ended with its last window and closed the control
@@ -4345,9 +4316,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                   for (final other in await mux.listWindows(
                     session,
                     _badge.sessionName!,
-                    extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
-                        ? widget.tmuxExtraFlags
-                        : null,
+                    extraFlags: widget.tmuxExtraFlags,
                   ))
                     other.currentPath,
                 ],
@@ -4385,7 +4354,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   }
 
   void _switchAndOpenWindow(TmuxWindow window) {
-    // Switch tmux to the target window before opening the terminal.
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
@@ -4416,9 +4384,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             _badge.sessionName!,
             window.index,
             windowId: window.id,
-            extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
-                ? widget.tmuxExtraFlags
-                : null,
+            extraFlags: widget.tmuxExtraFlags,
           ),
         );
       }
@@ -4509,9 +4475,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         command: command,
         name: info.toolName,
         workingDirectory: info.workingDirectory,
-        extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
-            ? widget.tmuxExtraFlags
-            : null,
+        extraFlags: widget.tmuxExtraFlags,
       );
       if (!mounted) return;
       handedOffToTerminal = true;
@@ -4537,7 +4501,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final scopeWorkingDirectory = _resolveRecentSessionScopeWorkingDirectory(
       session,
     );
-    final tool = provider.resolvedTool;
+    final tool = provider.tool;
     final providerId = tool == null
         ? null
         : builtinNativeAcpProvidersByTool()[tool];
@@ -4668,7 +4632,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       child: Row(
         children: [
           AgentToolIcon(
-            tool: provider.resolvedTool,
+            tool: provider.tool,
             toolName: provider.toolName,
             size: 14,
             color: provider.hasFailure

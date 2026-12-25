@@ -19,7 +19,6 @@ extension _TerminalScreenTheme on _TerminalScreenState {
           fields: {
             'reason': reason,
             'connectionId': _connectionId,
-            'allowRemoteRefresh': true,
             'forceRemoteRefresh': forceRemoteRefresh,
           },
         );
@@ -36,7 +35,6 @@ extension _TerminalScreenTheme on _TerminalScreenState {
           fields: {
             'reason': reason,
             'connectionId': targetSession.connectionId,
-            'allowRemoteRefresh': true,
             'forceRemoteRefresh': forceRemoteRefresh,
             'hasSessionTerminal': targetSession.terminal != null,
           },
@@ -60,7 +58,6 @@ extension _TerminalScreenTheme on _TerminalScreenState {
         fields: {
           'reason': reason,
           'connectionId': targetSession.connectionId,
-          'allowRemoteRefresh': true,
           'forceRemoteRefresh': forceRemoteRefresh,
           'hasPreviousTheme': previousTheme != null,
           'didThemeChange': didThemeChange,
@@ -89,7 +86,6 @@ extension _TerminalScreenTheme on _TerminalScreenState {
         // otherwise leave the agent painted in the previous theme.
         forceForegroundRedraw: didThemeChange || forceRemoteRefresh,
       );
-      return;
     }
   }
 
@@ -602,8 +598,7 @@ extension _TerminalScreenTheme on _TerminalScreenState {
       reason: request.sendOuterFocusReport
           ? request.reason
           : pendingRequest.reason,
-      sendOuterFocusReport:
-          request.sendOuterFocusReport || preservePendingOuterFocus,
+      sendOuterFocusReport: true,
     );
   }
 
@@ -634,14 +629,6 @@ extension _TerminalScreenTheme on _TerminalScreenState {
   Future<void> _runTmuxTerminalThemeRefresh(
     _TmuxTerminalThemeRefreshRequest request,
   ) async {
-    if (!_isCurrentTerminalThemeRefresh(
-      theme: request.theme,
-      session: request.session,
-      refreshGeneration: request.refreshGeneration,
-    )) {
-      return;
-    }
-
     var outerRefreshReason = request.reason;
     var tmuxCommandDeferred = false;
     try {
@@ -856,14 +843,11 @@ extension _TerminalScreenTheme on _TerminalScreenState {
     required TerminalThemeData theme,
     required SshSession session,
     required int refreshGeneration,
-  }) {
-    final activeTheme = session.terminalTheme;
-    return mounted &&
-        refreshGeneration == _terminalThemeRefreshGeneration &&
-        session.terminal == _terminal &&
-        activeTheme != null &&
-        activeTheme == theme;
-  }
+  }) =>
+      mounted &&
+      refreshGeneration == _terminalThemeRefreshGeneration &&
+      session.terminal == _terminal &&
+      session.terminalTheme == theme;
 
   bool _sameTerminalThemeSettings(
     TerminalThemeSettings? previous,

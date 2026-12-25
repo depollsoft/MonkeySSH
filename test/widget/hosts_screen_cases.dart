@@ -17,7 +17,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/socks_browser_store_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
-import 'package:monkeyssh/presentation/screens/hosts_screen.dart';
+import 'package:monkeyssh/presentation/screens/home_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
 
 import '../helpers/mocks.dart';
@@ -132,7 +132,9 @@ Widget _buildHostsScreen({required AppDatabase db, required List overrides}) =>
         ),
         ...overrides,
       ],
-      child: const MaterialApp(home: HostsScreen()),
+      child: const MaterialApp(
+        home: Scaffold(body: SafeArea(bottom: false, child: HostsPanel())),
+      ),
     );
 
 /// Registers tests from hosts_screen_test.dart.

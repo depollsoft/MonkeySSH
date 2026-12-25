@@ -81,9 +81,7 @@ class _CursorBlockState extends State<CursorBlock> {
     final fontSize =
         widget.size ?? DefaultTextStyle.of(context).style.fontSize ?? 14;
     // A geometric block (not a glyph) so its size and baseline are predictable
-    // regardless of the ambient font. Rendered inside a WidgetSpan with
-    // PlaceholderAlignment.baseline so its bottom sits on the text baseline,
-    // filling upward like a real terminal cursor.
+    // regardless of the ambient font.
     return ExcludeSemantics(
       child: _CursorBox(
         width: fontSize * 0.5,
@@ -97,7 +95,7 @@ class _CursorBlockState extends State<CursorBlock> {
 }
 
 /// Renders the cursor block as a leaf render object so it can report a baseline
-/// (its bottom edge) and a dry baseline. This lets it live in a [WidgetSpan]
+/// and a dry baseline. This lets it live in a [WidgetSpan]
 /// with [PlaceholderAlignment.baseline] inside intrinsic-height layouts (such
 /// as `SliverFillRemaining`) without crashing — which a plain [Container]
 /// (a `RenderDecoratedBox`, which has no dry baseline) cannot do.

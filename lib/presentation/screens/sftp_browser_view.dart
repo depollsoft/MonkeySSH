@@ -9,12 +9,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/services/settings_service.dart';
 
-/// Settings key holding each host's SFTP sort and hidden-file choices.
-const sftpBrowserViewsSettingKey = SettingKeys.sftpBrowserViews;
-
-/// Settings key holding each host's SFTP filter and the folder it belongs to.
-const sftpBrowserFiltersSettingKey = SettingKeys.sftpBrowserFilters;
-
 /// A filter typed into the browser for one directory.
 typedef SftpBrowserFilter = ({String directory, String query});
 
@@ -305,7 +299,7 @@ abstract interface class SftpBrowserViewStore {
 }
 
 /// [SftpBrowserViewStore] kept in the app settings table under
-/// [sftpBrowserViewsSettingKey], one entry per host.
+/// [SettingKeys.sftpBrowserViews], one entry per host.
 class SettingsSftpBrowserViewStore implements SftpBrowserViewStore {
   /// Creates a store backed by [settings].
   const SettingsSftpBrowserViewStore(this._settings);
@@ -314,14 +308,14 @@ class SettingsSftpBrowserViewStore implements SftpBrowserViewStore {
 
   @override
   Future<SftpBrowserViewSettings> load(int hostId) async {
-    final saved = await _settings.getJson(sftpBrowserViewsSettingKey);
+    final saved = await _settings.getJson(SettingKeys.sftpBrowserViews);
     return SftpBrowserViewSettings.fromJson(saved?[hostId.toString()]);
   }
 
   /// Defaults remove the host's entry rather than storing it.
   @override
   Future<void> save(int hostId, SftpBrowserViewSettings settings) =>
-      _settings.updateJson(sftpBrowserViewsSettingKey, (current) {
+      _settings.updateJson(SettingKeys.sftpBrowserViews, (current) {
         final views = current ?? <String, dynamic>{};
         if (settings.isDefault) {
           views.remove(hostId.toString());
@@ -333,7 +327,7 @@ class SettingsSftpBrowserViewStore implements SftpBrowserViewStore {
 
   @override
   Future<SftpBrowserFilter?> loadFilter(int hostId) async {
-    final saved = await _settings.getJson(sftpBrowserFiltersSettingKey);
+    final saved = await _settings.getJson(SettingKeys.sftpBrowserFilters);
     final entry = saved?[hostId.toString()];
     if (entry is! Map) return null;
     final directory = entry['directory'];
@@ -346,7 +340,7 @@ class SettingsSftpBrowserViewStore implements SftpBrowserViewStore {
 
   @override
   Future<void> saveFilter(int hostId, SftpBrowserFilter? filter) =>
-      _settings.updateJson(sftpBrowserFiltersSettingKey, (current) {
+      _settings.updateJson(SettingKeys.sftpBrowserFilters, (current) {
         final filters = current ?? <String, dynamic>{};
         if (filter == null) {
           filters.remove(hostId.toString());

@@ -123,24 +123,21 @@ class AgentPresetWorkspaceFields extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 8),
-        KeyedSubtree(
-          key: const Key('host-agent-worktree-switch-location'),
-          child: SwitchListTile(
-            key: const Key('host-agent-worktree-switch'),
-            value: state.worktreeEnabled,
-            contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.account_tree_outlined),
-            title: const Text('Start in a new git worktree'),
-            subtitle: const Text(
-              'Each new agent session starts on its own branch, in its own folder.',
-            ),
-            onChanged: enabled
-                ? (value) {
-                    state.worktreeEnabled = value;
-                    onChanged();
-                  }
-                : null,
+        SwitchListTile(
+          key: const Key('host-agent-worktree-switch'),
+          value: state.worktreeEnabled,
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.account_tree_outlined),
+          title: const Text('Start in a new git worktree'),
+          subtitle: const Text(
+            'Each new agent session starts on its own branch, in its own folder.',
           ),
+          onChanged: enabled
+              ? (value) {
+                  state.worktreeEnabled = value;
+                  onChanged();
+                }
+              : null,
         ),
         if (state.worktreeEnabled) ...[
           const SizedBox(height: 8),

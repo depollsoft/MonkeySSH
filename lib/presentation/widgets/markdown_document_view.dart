@@ -23,6 +23,9 @@ import 'svg_text_scale_normalizer.dart';
 /// 65 to 75 character measure DESIGN.md sets for body text.
 const markdownDocumentMaxColumnWidth = 640.0;
 
+/// Padding around the reading column, inside the safe area.
+const _documentPadding = EdgeInsets.fromLTRB(16, 8, 16, 32);
+
 /// Loads the bytes of an image a document references, or null when the
 /// image is unavailable.
 typedef MarkdownDocumentImageLoader = Future<Uint8List?> Function(
@@ -120,7 +123,6 @@ class MarkdownDocumentView extends StatefulWidget {
     this.header,
     this.onRefresh,
     this.imageGeneration = 0,
-    this.padding = const EdgeInsets.fromLTRB(16, 8, 16, 32),
     super.key,
   });
 
@@ -157,9 +159,6 @@ class MarkdownDocumentView extends StatefulWidget {
   /// Changing this reloads every image, such as after a refresh when the
   /// files behind unchanged image links may have changed.
   final int imageGeneration;
-
-  /// Padding around the reading column, inside the safe area.
-  final EdgeInsets padding;
 
   @override
   State<MarkdownDocumentView> createState() => _MarkdownDocumentViewState();
@@ -553,7 +552,6 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
           blockSpacing: styleSheet.blockSpacing ?? 12,
         ),
         'section': container,
-        'div': container,
       },
     );
 
@@ -561,7 +559,7 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
     final content = LayoutBuilder(
       builder: (context, constraints) {
         final horizontal = math.max(
-          widget.padding.horizontal / 2,
+          _documentPadding.horizontal / 2,
           (constraints.maxWidth - markdownDocumentMaxColumnWidth) / 2,
         );
         final columnWidth = math.max<double>(
@@ -573,9 +571,9 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
           physics: const AlwaysScrollableScrollPhysics(),
           padding: EdgeInsets.fromLTRB(
             horizontal,
-            widget.padding.top,
+            _documentPadding.top,
             horizontal,
-            widget.padding.bottom + mediaPadding.bottom,
+            _documentPadding.bottom + mediaPadding.bottom,
           ),
           child: _MarkdownColumnWidth(
             width: columnWidth,

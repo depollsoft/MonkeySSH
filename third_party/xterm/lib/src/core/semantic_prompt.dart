@@ -186,7 +186,6 @@ void applySemanticPromptOsc(Buffer buffer, String code, List<String> args) {
     }
     return;
   }
-  if (code != '133') return;
   final options = args.sublist(1);
   switch (args.first) {
     case 'A':

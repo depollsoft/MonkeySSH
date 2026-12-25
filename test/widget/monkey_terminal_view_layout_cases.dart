@@ -285,7 +285,6 @@ void registerMonkeyTerminalViewLayoutTests() {
                   hardwareKeyboardOnly: true,
                   readOnly: true,
                   resizeTerminalToViewport: resizeTerminalToViewport,
-                  notifyPixelSizeChanges: resizeTerminalToViewport,
                 ),
               ),
             ),

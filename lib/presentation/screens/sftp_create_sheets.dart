@@ -62,15 +62,15 @@ Future<SftpAddAction?> showSftpAddActionSheet(
 /// [directoryPath].
 ///
 /// [existingEntries] enables instant collision detection and lets the user
-/// jump straight into an existing file if they typed its name. [onVerify],
-/// when provided, runs asynchronously on submit before closing the sheet and
-/// returns an inline error message to block creation, or `null` to proceed.
+/// jump straight into an existing file if they typed its name. [onVerify] runs
+/// asynchronously on submit before closing the sheet and returns an inline
+/// error message to block creation, or `null` to proceed.
 Future<SftpCreateFileResult?> showSftpCreateFileSheet(
   BuildContext context, {
   required String directoryPath,
   required List<SftpName> existingEntries,
   required bool showHidden,
-  Future<String?> Function(String fileName)? onVerify,
+  required Future<String?> Function(String fileName) onVerify,
 }) => showModalBottomSheet<SftpCreateFileResult>(
   context: context,
   showDragHandle: true,
@@ -282,13 +282,13 @@ class _SftpCreateFileSheet extends StatefulWidget {
     required this.directoryPath,
     required this.existingEntries,
     required this.showHidden,
-    this.onVerify,
+    required this.onVerify,
   });
 
   final String directoryPath;
   final List<SftpName> existingEntries;
   final bool showHidden;
-  final Future<String?> Function(String fileName)? onVerify;
+  final Future<String?> Function(String fileName) onVerify;
 
   @override
   State<_SftpCreateFileSheet> createState() => _SftpCreateFileSheetState();
@@ -338,25 +338,19 @@ class _SftpCreateFileSheetState extends State<_SftpCreateFileSheet> {
       return;
     }
     final route = ModalRoute.of(context);
-    final verify = widget.onVerify;
-    if (verify != null) {
-      setState(() {
-        _verifying = true;
-        _verifyError = null;
-      });
-      final error = await verify(trimmed);
-      if (!mounted || !(route?.isCurrent ?? false)) {
-        return;
-      }
-      if (error != null) {
-        setState(() {
-          _verifying = false;
-          _verifyError = error;
-        });
-        return;
-      }
-    }
+    setState(() {
+      _verifying = true;
+      _verifyError = null;
+    });
+    final error = await widget.onVerify(trimmed);
     if (!mounted || !(route?.isCurrent ?? false)) {
+      return;
+    }
+    if (error != null) {
+      setState(() {
+        _verifying = false;
+        _verifyError = error;
+      });
       return;
     }
     Navigator.of(context).pop(SftpCreateFileConfirmed(trimmed));
@@ -842,10 +836,11 @@ Widget sftpCreateFileSheetPreview() => MaterialApp(
         borderRadius: const BorderRadius.vertical(
           top: Radius.circular(FluttyTheme.radiusLg),
         ),
-        child: const _SftpCreateFileSheet(
+        child: _SftpCreateFileSheet(
           directoryPath: '/home/demo/project',
-          existingEntries: [],
+          existingEntries: const [],
           showHidden: true,
+          onVerify: (_) async => null,
         ),
       ),
     ),

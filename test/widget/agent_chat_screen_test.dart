@@ -7562,10 +7562,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
 
     expect(find.text('report.txt'), findsOneWidget);
-    expect(
-      tester.widget<AcpComposer>(find.byType(AcpComposer)).useBottomSafeArea,
-      isFalse,
-    );
   });
 
   testWidgets('waiting for input takes priority over native working state', (

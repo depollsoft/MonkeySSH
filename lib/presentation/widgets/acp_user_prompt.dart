@@ -743,12 +743,6 @@ class _CompactResourceChip extends StatelessWidget {
 }
 
 /// Renders a user prompt, preserving the order of its content parts.
-///
-/// Text parts render as selectable Markdown (collapsing large pasted/long text
-/// parts behind an expandable preview when [onTogglePartExpanded] is
-/// supplied), image parts render inline via [AcpInlineImage], audio parts
-/// render as an [AcpAudioPlayer], and file/resource parts render as
-/// [AcpResourceChip]s — the prompt is never flattened to a single string.
 class AcpUserPromptView extends StatelessWidget {
   /// Creates a user prompt view.
   const AcpUserPromptView({
@@ -761,12 +755,6 @@ class AcpUserPromptView extends StatelessWidget {
     this.onCopyText,
     this.onTapLink,
     this.onCopyCode,
-    this.onSteer,
-    this.steerEnabled = true,
-    this.steering = false,
-    this.onEdit,
-    this.onCancel,
-    this.editing = false,
     this.parts,
     this.segmentIndex,
     this.segmentCount,
@@ -805,27 +793,6 @@ class AcpUserPromptView extends StatelessWidget {
 
   /// Called after copying a code block from the prompt.
   final ValueChanged<String>? onCopyCode;
-
-  /// Offers this prompt to the running turn. Null when the agent cannot
-  /// steer, which leaves the header without a Steer button.
-  final ValueChanged<String>? onSteer;
-
-  /// Whether Steer can be used right now. It is disabled rather than removed
-  /// while it is not, such as while another prompt is steering, so the header
-  /// keeps its layout.
-  final bool steerEnabled;
-
-  /// Whether the steering request is awaiting acknowledgement.
-  final bool steering;
-
-  /// Opens this queued prompt in the composer to replace it in-place.
-  final ValueChanged<String>? onEdit;
-
-  /// Cancels and removes this queued prompt before it is sent.
-  final ValueChanged<String>? onCancel;
-
-  /// Whether this queued prompt is currently open for editing in the composer.
-  final bool editing;
 
   /// Ordered content rendered by this virtual segment.
   final List<AcpPromptPart>? parts;
@@ -876,13 +843,6 @@ class AcpUserPromptView extends StatelessWidget {
   /// Inset of the card's content from its border.
   static const double _inset = 14;
 
-  /// Height of the queued status row: the Steer button's touch target, which
-  /// meets Android's 48 dp minimum as well as iOS's 44 pt.
-  static const double _headerHeight = kMinInteractiveDimension;
-
-  /// Padding between the Steer button's label and the edge of its target.
-  static const double _steerLabelInset = 10;
-
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -897,170 +857,25 @@ class AcpUserPromptView extends StatelessWidget {
         ? _inset
         : 0.0;
     const radius = Radius.circular(FluttyTheme.radiusMd);
-    final showStatus = entry.queued && isFirstSegment;
-    final topInset = showStatus
-        ? 0.0
-        : isFirstSegment
+    final topInset = isFirstSegment
         ? _inset
         : continuesPreviousText
         ? 0.0
         : FluttyTheme.spacingSm;
-    // Steering keeps the action slot's size, hidden, so the header occupies
-    // the same space whether or not it wrapped at a narrow width or large text.
-    final hasSteerSlot =
-        showStatus && onSteer != null && entry.localMessageId != null;
-    final hasEditSlot =
-        showStatus && onEdit != null && entry.localMessageId != null;
-    final hasCancelSlot =
-        showStatus && onCancel != null && entry.localMessageId != null;
-    final hasActionSlot = hasSteerSlot || hasEditSlot || hasCancelSlot;
-    final hasTrailingIcon = hasEditSlot || hasCancelSlot;
     final isSegmented = index != null && count != null && count > 1;
     final segmentDescription = isSegmented
         ? ', part ${index + 1} of $count'
         : '';
 
-    Widget buildBadge({required bool steering, required bool editing}) {
-      final accent = editing
-          ? legibleColor(scheme.primary, background: scheme.surfaceContainerLow)
-          : scheme.onSurfaceVariant;
-      return DecoratedBox(
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: FluttyTheme.spacingSm,
-            vertical: FluttyTheme.spacingXs,
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                steering
-                    ? Icons.turn_right_rounded
-                    : editing
-                    ? Icons.edit_outlined
-                    : Icons.schedule,
-                size: 13,
-                color: accent,
-              ),
-              const SizedBox(width: FluttyTheme.spacingXs),
-              Flexible(
-                child: Text(
-                  steering
-                      ? 'steering…'
-                      : editing
-                      ? 'editing'
-                      : 'queued',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AcpChatTypography.monoStyleOf(context).copyWith(
-                    color: accent,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    final badge = buildBadge(steering: steering, editing: editing);
-    final steerButton = hasSteerSlot
-        ? TextButton.icon(
-            onPressed: steering || !steerEnabled || editing
-                ? null
-                : () => onSteer!(entry.localMessageId!),
-            style: TextButton.styleFrom(
-              minimumSize: const Size.square(_headerHeight),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              padding: const EdgeInsets.symmetric(horizontal: _steerLabelInset),
-              foregroundColor: legibleColor(
-                scheme.primary,
-                background: scheme.surfaceContainerHighest,
-              ),
-            ),
-            icon: const Icon(Icons.turn_right_rounded, size: 18),
-            label: const Text('Steer now'),
-          )
-        : null;
-    final actionControls = !hasActionSlot
-        ? null
-        : (!hasTrailingIcon && steerButton != null)
-        ? steerButton
-        : Wrap(
-            alignment: WrapAlignment.end,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              ?steerButton,
-              if (hasEditSlot)
-                IconButton(
-                  key: const ValueKey('acp-queued-edit'),
-                  tooltip: 'Edit queued message',
-                  onPressed: steering || editing
-                      ? null
-                      : () => onEdit!(entry.localMessageId!),
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints.tightFor(
-                    width: 44,
-                    height: _headerHeight,
-                  ),
-                  style: IconButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(44, _headerHeight),
-                  ),
-                  iconSize: 18,
-                  color: scheme.onSurfaceVariant,
-                  icon: const Icon(Icons.edit_outlined),
-                ),
-              if (hasCancelSlot)
-                IconButton(
-                  key: const ValueKey('acp-queued-cancel'),
-                  tooltip: 'Cancel queued message',
-                  onPressed: steering
-                      ? null
-                      : () => onCancel!(entry.localMessageId!),
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints.tightFor(
-                    width: 44,
-                    height: _headerHeight,
-                  ),
-                  style: IconButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(44, _headerHeight),
-                  ),
-                  iconSize: 18,
-                  color: scheme.onSurfaceVariant,
-                  icon: const Icon(Icons.close_rounded),
-                ),
-            ],
-          );
-
     return Semantics(
       container: true,
-      label: showStatus
-          ? 'Your message, ${steering
-                ? 'steering'
-                : editing
-                ? 'editing'
-                : 'queued'}$segmentDescription'
-          : 'Your message$segmentDescription',
+      label: 'Your message$segmentDescription',
       child: DecoratedBox(
         decoration: ShapeDecoration(
-          color: entry.queued
-              ? scheme.surfaceContainerHighest
-              : scheme.primaryContainer,
+          color: scheme.primaryContainer,
           shape: AcpUserPromptBubbleShape(
             radius: radius,
-            side: BorderSide(
-              color: editing && entry.queued
-                  ? scheme.primary
-                  : (entry.queued ? scheme.outline : scheme.primaryContainer),
-            ),
+            side: BorderSide(color: scheme.primaryContainer),
             paintTop: isFirstSegment,
             paintBottom: isLastSegment,
           ),
@@ -1071,64 +886,6 @@ class AcpUserPromptView extends StatelessWidget {
               : CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (showStatus)
-              Padding(
-                // The action buttons' touch targets are the header: the card
-                // adds no padding around them, and their visual edges line up
-                // with the card inset.
-                padding: EdgeInsetsDirectional.only(
-                  start: _inset,
-                  end: hasTrailingIcon
-                      ? 2
-                      : hasSteerSlot
-                      ? _inset - _steerLabelInset
-                      : _inset,
-                ),
-                child: actionControls != null
-                    ? OverflowBar(
-                        alignment: MainAxisAlignment.spaceBetween,
-                        spacing: FluttyTheme.spacingSm,
-                        overflowAlignment: OverflowBarAlignment.end,
-                        children: [
-                          // Room for the wider `steering…` label too, so a
-                          // header that just fits on one row still fits once
-                          // steering starts.
-                          Stack(
-                            alignment: AlignmentDirectional.centerStart,
-                            children: [
-                              Visibility(
-                                visible: false,
-                                maintainSize: true,
-                                maintainAnimation: true,
-                                maintainState: true,
-                                child: buildBadge(
-                                  steering: true,
-                                  editing: false,
-                                ),
-                              ),
-                              badge,
-                            ],
-                          ),
-                          Visibility(
-                            visible: !steering,
-                            maintainSize: true,
-                            maintainAnimation: true,
-                            maintainState: true,
-                            child: actionControls,
-                          ),
-                        ],
-                      )
-                    : ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minHeight: _headerHeight,
-                        ),
-                        child: Align(
-                          alignment: AlignmentDirectional.centerStart,
-                          heightFactor: 1,
-                          child: badge,
-                        ),
-                      ),
-              ),
             Padding(
               padding: EdgeInsets.fromLTRB(
                 _inset,
@@ -1141,7 +898,7 @@ class AcpUserPromptView extends StatelessWidget {
                 actions: trailingActions,
                 // Keeps the bubble's bottom inset and the corner inside it.
                 reserveTapArea: true,
-                shrinkWrap: !isSegmented && !entry.queued,
+                shrinkWrap: !isSegmented,
                 child: AcpUserPromptParts(
                   entry: entry,
                   parts: parts,

@@ -39,7 +39,6 @@ class TelemetryRouteObserver extends NavigatorObserver {
 String? _featureForRouteName(String? routeName) => switch (routeName) {
   Routes.home => 'home',
   Routes.authSetup || Routes.lock => 'auth',
-  Routes.hosts => 'hosts',
   Routes.hostAdd || Routes.hostEdit => 'host_editor',
   Routes.keys => 'keys',
   Routes.keyAdd => 'key_editor',

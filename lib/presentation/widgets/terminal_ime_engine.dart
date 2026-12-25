@@ -404,7 +404,6 @@ class TerminalImeEngine {
           deleteResetBaselineCursorOffset: pendingClear.baselineCursorOffset,
           deleteResetDeletedSuffixText: pendingClear.deletedSuffixText,
         );
-        _sawImeComposition = false;
       },
     );
   }
@@ -492,7 +491,6 @@ class TerminalImeEngine {
     _pendingPerformedEnterNeedsNewline = true;
     _hardwareEnterAt = now();
     _trimLeadingSuggestionSpaceAfterDelete = true;
-    _sawImeComposition = false;
   }
 
   /// [_lastSentText] without the characters that key-event Backspaces have
@@ -692,7 +690,7 @@ class TerminalImeEngine {
       return;
     }
 
-    final maxOffset = _textLengthInGraphemes(_lastSentText);
+    final maxOffset = _lastSentText.characters.length;
     switch (key) {
       case TerminalKey.arrowLeft:
         _lastSentCursorOffset = _clampTextOffset(
@@ -749,7 +747,6 @@ class TerminalImeEngine {
           ? _pendingEnterActionSuppressions
           : 0,
     );
-    _sawImeComposition = false;
     _hasPendingPromptOutputImeReset = false;
     if (deleteResetBaselineText != null &&
         deleteResetBaselineCursorOffset != null) {
@@ -760,7 +757,6 @@ class TerminalImeEngine {
       _clearPendingDeleteResetBaseline();
     }
     _trimLeadingSuggestionSpaceAfterDelete = true;
-    _trimLeadingSwipeSpaceAfterBufferClear = false;
     _allowSplitLeadingTokenNormalization = armSplitLeadingTokenNormalization;
     _modifierChordResetTime = armModifierChordWindow ? now() : null;
   }
@@ -788,8 +784,9 @@ class TerminalImeEngine {
             // The field holds our normalized Return preview, possibly with
             // fresh text after it, not a new prefix to protect.
             (_shellCompletionHasComposingEnterPreview &&
-                _leadingEnterSequenceLength(
+                _newlineSequenceLengthAt(
                       _extractRawInputText(_currentEditingState.text),
+                      0,
                     ) >
                     0)) &&
         _shellCompletionObsoleteTexts.isNotEmpty &&
@@ -882,9 +879,6 @@ class TerminalImeEngine {
     return _rejectShellCompletionEcho();
   }
 
-  int _leadingEnterSequenceLength(String text) =>
-      _newlineSequenceLengthAt(text, 0);
-
   void _captureShellCompletionEnterFollowUp(
     TextEditingValue value,
     String enterSuffix,
@@ -932,7 +926,7 @@ class TerminalImeEngine {
       // still follow this tail.
       _pendingPerformedEnterText = null;
       _pendingPerformedEnterNeedsNewline = false;
-      final trailingNewlineLength = _leadingEnterSequenceLength(trailingText);
+      final trailingNewlineLength = _newlineSequenceLengthAt(trailingText, 0);
       if (trailingNewlineLength > 0) {
         // Further Returns are the user's own. Send them with the tail instead
         // of letting fresh-input normalization drop them as swipe artifacts.
@@ -1061,7 +1055,7 @@ class TerminalImeEngine {
     // the short window expires. A bare newline is Return, not fresh typing;
     // retaining the guard also lets an action commit a normalized preview.
     final rawText = _extractRawInputText(value.text);
-    final normalizedNewlineLength = _leadingEnterSequenceLength(rawText);
+    final normalizedNewlineLength = _newlineSequenceLengthAt(rawText, 0);
     if (_shellCompletionHasComposingEnterPreview &&
         normalizedNewlineLength > 0) {
       // An owning action commits our normalized preview, not the native
@@ -1105,7 +1099,7 @@ class TerminalImeEngine {
         final enterSuffix = suffix.startsWith(' ')
             ? suffix.substring(1)
             : suffix;
-        final newlineLength = _leadingEnterSequenceLength(enterSuffix);
+        final newlineLength = _newlineSequenceLengthAt(enterSuffix, 0);
         if (newlineLength > 0) {
           return _normalizeShellCompletionReturn(
             value,
@@ -1175,22 +1169,18 @@ class TerminalImeEngine {
         // Keep these explicit because terminal IME behavior is central here.
         // ignore: avoid_redundant_argument_values
         inputType: TextInputType.text,
-        // ignore: avoid_redundant_argument_values
         autocorrect: false,
-        // ignore: avoid_redundant_argument_values
         inputAction: TextInputAction.newline,
         keyboardAppearance: options.keyboardAppearance,
         // Enable suggestions so the IME offers dictation and adds spaces
         // between swiped words. Autocorrect remains disabled above so command
         // tokens like "ls" are not rewritten when accepting a space.
-        // ignore: avoid_redundant_argument_values
         enableSuggestions: !options.sensitiveInput,
         obscureText: options.sensitiveInput,
         smartDashesType: SmartDashesType.disabled,
         smartQuotesType: SmartQuotesType.disabled,
         // Let the keyboard behave like a normal text field; voice input can
         // depend on this on third-party IMEs.
-        // ignore: avoid_redundant_argument_values
         enableIMEPersonalizedLearning: !options.sensitiveInput,
       );
   void resetConnectionEditingState() {
@@ -1346,7 +1336,7 @@ class TerminalImeEngine {
     final preserveCompletionReturn =
         _shellCompletionEnterFollowUp != null &&
         _shellCompletionObsoleteTexts.isNotEmpty &&
-        _leadingEnterSequenceLength(extractedText) > 0;
+        _newlineSequenceLengthAt(extractedText, 0) > 0;
     final sanitizedText = preserveCompletionReturn
         ? extractedText
         : extractedText.replaceFirst(_leadingSwipeNewlineArtifactPattern, '');
@@ -1983,11 +1973,10 @@ class TerminalImeEngine {
         currentGraphemes.length > 1 &&
         _isWhitespaceGrapheme(currentGraphemes.first) &&
         !_isWhitespaceGrapheme(currentGraphemes[1]);
-    final hasTrailingReplacementSeparator =
-        currentGraphemes.isNotEmpty &&
-        _isWhitespaceGrapheme(currentGraphemes.last);
-    if (currentGraphemes.isEmpty ||
-        (!hasLeadingReplacementSeparator && !hasTrailingReplacementSeparator)) {
+    final hasTrailingReplacementSeparator = _isWhitespaceGrapheme(
+      currentGraphemes.last,
+    );
+    if (!hasLeadingReplacementSeparator && !hasTrailingReplacementSeparator) {
       return null;
     }
     var mergedCurrentText = currentText;
@@ -2166,7 +2155,7 @@ class TerminalImeEngine {
 
     final currentGraphemes = currentText.characters.toList(growable: false);
     final currentTextLength = currentGraphemes.length;
-    final previousTextLength = _textLengthInGraphemes(_lastSentText);
+    final previousTextLength = _lastSentText.characters.length;
     if (_lastSentCursorOffset != previousTextLength ||
         cursorOffsetHint == null ||
         cursorOffsetHint != currentTextLength) {
@@ -2194,9 +2183,6 @@ class TerminalImeEngine {
         !_isWhitespaceGrapheme(tokenInfo.trailingGraphemes[nextTokenEnd])) {
       nextTokenEnd++;
     }
-    if (nextTokenEnd == separatorLength) {
-      return null;
-    }
 
     final mergedLeadingToken =
         tokenInfo.firstTokenGraphemes.join() +
@@ -2211,26 +2197,17 @@ class TerminalImeEngine {
     }
 
     _allowSplitLeadingTokenNormalization = false;
-    final separatorStart = tokenInfo.firstTokenEnd;
-    final separatorEnd = separatorStart + separatorLength;
     final leadingPrefix = currentGraphemes
         .sublist(0, tokenInfo.firstTokenStart)
         .join();
-    final normalizedCursorOffset = cursorOffsetHint <= separatorStart
-        ? cursorOffsetHint
-        : cursorOffsetHint <= separatorEnd
-        ? separatorStart
-        : cursorOffsetHint - separatorLength;
     return (
       currentText:
           leadingPrefix +
           tokenInfo.firstTokenGraphemes.join() +
           tokenInfo.trailingGraphemes.sublist(separatorLength).join(),
-      cursorOffset: normalizedCursorOffset,
+      cursorOffset: cursorOffsetHint - separatorLength,
     );
   }
-
-  int _textLengthInGraphemes(String text) => text.characters.length;
 
   bool _clearImeForPendingTouchCursorMove(
     TextEditingValue value,
@@ -2251,7 +2228,6 @@ class TerminalImeEngine {
 
     _notifyUserInput();
     _moveTerminalCursorTo(targetCursorOffset);
-    _clearImeAfterNextTouchCursorMove = false;
     clearImeBufferForFreshInput();
     return true;
   }
@@ -2268,7 +2244,6 @@ class TerminalImeEngine {
 
     _notifyUserInput();
     terminal.keyInput(TerminalKey.backspace);
-    _clearImeAfterNextTouchCursorMove = false;
     clearImeBufferForFreshInput();
     return true;
   }
@@ -2308,7 +2283,7 @@ class TerminalImeEngine {
   }
 
   void _moveTerminalCursorTo(int targetOffset) {
-    final maxOffset = _textLengthInGraphemes(_lastSentText);
+    final maxOffset = _lastSentText.characters.length;
     final clampedTargetOffset = _clampTextOffset(targetOffset, maxOffset);
     final currentOffset = _lastSentCursorOffset;
     final isCurrentOffsetValid =
@@ -2462,8 +2437,6 @@ class TerminalImeEngine {
     final normalizedText = text == '\n' ? '\r' : text;
     return applyModifiers(normalizedText);
   }
-
-  String _lastGrapheme(String text) => text.characters.last;
 
   int _deltaCursorScore(
     ({int deletedCount, String appendedText, int deleteCursorOffset}) delta,
@@ -2699,13 +2672,10 @@ class TerminalImeEngine {
     );
   }
 
-  String _iosBackspaceRunwayPayload(int length) =>
-      String.fromCharCodes(List<int>.filled(length, 0x200B));
-
   TextEditingValue _editingStateForIosBackspaceRunway() {
     final text =
         '$_deleteDetectionMarker'
-        '${_iosBackspaceRunwayPayload(terminalIosBackspaceRepeatRunwayLength)}';
+        '${'\u200B' * terminalIosBackspaceRepeatRunwayLength}';
     return TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
@@ -2713,11 +2683,6 @@ class TerminalImeEngine {
   }
 
   void _syncEditingStateWithIosBackspaceRunway() {
-    if (!_shouldDeferTrailingBackspaceImeClear) {
-      _syncEditingStateWithUserText('');
-      return;
-    }
-
     _iosBackspaceRunwayLength = terminalIosBackspaceRepeatRunwayLength;
     _currentEditingState = _editingStateForIosBackspaceRunway();
     if (effects.canSyncEditingState?.call() ?? true) {
@@ -3010,8 +2975,6 @@ class TerminalImeEngine {
     return true;
   }
 
-  // -- Editing updates --
-
   bool _capturePendingComposingEnterFollowUp(TextEditingValue value) {
     final pendingText = _pendingComposingEnterText;
     if (pendingText == null) {
@@ -3232,11 +3195,9 @@ class TerminalImeEngine {
         value,
         pendingTouchCursorCurrentText,
       )) {
-        _sawImeComposition = false;
         return;
       }
 
-      // Handle composing (IME input in progress).
       if (!value.composing.isCollapsed) {
         cancelDeferredTrailingBackspaceImeClear();
         _preserveIosBackspaceRunwayForComposing(value);
@@ -3258,7 +3219,7 @@ class TerminalImeEngine {
       // process the text normally and restore the markers during the sync below.
       if (_editingPrefixLength(value.text) < initEditingState.text.length &&
           _extractRawInputText(value.text).isEmpty) {
-        final deletedCount = _textLengthInGraphemes(_lastSentText);
+        final deletedCount = _lastSentText.characters.length;
         final clearedBufferedInput = deletedCount > 0;
         if (_pendingAndroidHardwareBackspaces > 0) {
           _pendingAndroidHardwareBackspaces--;
@@ -3273,7 +3234,6 @@ class TerminalImeEngine {
             terminal.keyInput(TerminalKey.backspace);
           }
         }
-        _sawImeComposition = false;
         _resetCommittedInputState(
           armIosBackspaceRunway: _shouldDeferTrailingBackspaceImeClear,
         );
@@ -3324,7 +3284,6 @@ class TerminalImeEngine {
       }
       if (normalizedPendingEnter.currentText == null) {
         _resetCommittedInputState();
-        _sawImeComposition = false;
         return;
       }
 
@@ -3380,7 +3339,6 @@ class TerminalImeEngine {
         _clearImeAfterNextTouchCursorMove = false;
         if (shouldClearAfterCollapsedCursorMove) {
           clearImeBufferForFreshInput();
-          _sawImeComposition = false;
           return;
         }
         cancelDeferredTrailingBackspaceImeClear();
@@ -3443,17 +3401,15 @@ class TerminalImeEngine {
         cancelDeferredTrailingBackspaceImeClear();
         _notifyUserInput();
         terminal.textInput(
-          _applyTerminalTextInputModifiers(_lastGrapheme(delta.appendedText)),
+          _applyTerminalTextInputModifiers(delta.appendedText.characters.last),
         );
         clearImeBufferForFreshInput(
           armModifierChordWindow: true,
           armSplitLeadingTokenNormalization: true,
         );
-        _sawImeComposition = false;
         return;
       }
       if (_sendSingleBackspaceForPendingTouchDeletion(delta: delta)) {
-        _sawImeComposition = false;
         return;
       }
       _clearImeAfterNextTouchCursorMove = false;
@@ -3626,14 +3582,10 @@ class TerminalImeEngine {
           delta.appendedText.characters.length == 1;
 
       if (wasChordFollowUp) {
-        // The character is the follow-up of a two-part chord, so it should not
-        // remain in the IME suggestion context.
         clearImeBufferForFreshInput(armSplitLeadingTokenNormalization: true);
-        _sawImeComposition = false;
         return;
       }
 
-      // Any non-chord input clears the chord follow-up window.
       _modifierChordResetTime = null;
 
       if (wasTrailingPureDeletion) {
@@ -3790,7 +3742,6 @@ class TerminalImeEngine {
     _hardwareEnterAt = null;
     _resetCommittedInputState(clearPendingPerformedEnterText: false);
     _trimLeadingSuggestionSpaceAfterDelete = true;
-    _sawImeComposition = false;
   }
 
   void _clearPendingComposingEnterAction({int? revision}) {

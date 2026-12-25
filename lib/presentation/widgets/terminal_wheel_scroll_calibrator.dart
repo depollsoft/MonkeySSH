@@ -51,9 +51,8 @@ bool _isMeaningfulLine(String line) => line.trim().isNotEmpty;
 int? resolveTerminalWheelRowsPerEvent({
   required List<String> before,
   required List<String> after,
-  int maximumRows = _maximumMeasuredWheelRows,
 }) {
-  if (before.length < 2 || after.length != before.length || maximumRows < 1) {
+  if (before.length < 2 || after.length != before.length) {
     return null;
   }
 
@@ -69,7 +68,7 @@ int? resolveTerminalWheelRowsPerEvent({
   var bestRows = 0;
   var bestScore = 0;
   var tied = false;
-  final maxShift = math.min(maximumRows, before.length - 1);
+  final maxShift = math.min(_maximumMeasuredWheelRows, before.length - 1);
   for (var shift = -maxShift; shift <= maxShift; shift++) {
     if (shift == 0) {
       continue;
@@ -160,7 +159,7 @@ class TerminalWheelScrollCalibrator {
     }
     _isCalibrated = false;
     _retryMeasurementOnNextGesture = true;
-    _cancelPending(notify: false);
+    _cancelPending();
   }
 
   /// Starts measuring one wheel report. Returns true when the caller should
@@ -201,7 +200,7 @@ class TerminalWheelScrollCalibrator {
       return;
     }
     if (wasWaiting) {
-      _cancelPending(notify: false);
+      _cancelPending();
     }
     _retryMeasurementOnNextGesture = true;
     _startQuarantine();
@@ -229,12 +228,12 @@ class TerminalWheelScrollCalibrator {
   void cancelPending() {
     _isCalibrated = true;
     _retryMeasurementOnNextGesture = false;
-    _cancelPending(notify: false);
+    _cancelPending();
   }
 
   void dispose() {
     _endQuarantine();
-    _cancelPending(notify: false);
+    _cancelPending();
   }
 
   bool _canMeasure(List<String> lines) =>
@@ -242,9 +241,6 @@ class TerminalWheelScrollCalibrator {
 
   void _finishObservedResponse() {
     _settleTimer = null;
-    if (!waitingForResponse || _latestAfter == null) {
-      return;
-    }
     final measuredRows = resolveTerminalWheelRowsPerEvent(
       before: _before!,
       after: _latestAfter!,
@@ -256,9 +252,6 @@ class TerminalWheelScrollCalibrator {
   }
 
   void _finishAtDeadline() {
-    if (!waitingForResponse) {
-      return;
-    }
     final latestAfter = _latestAfter;
     final measuredRows = latestAfter == null
         ? null
@@ -280,7 +273,7 @@ class TerminalWheelScrollCalibrator {
     _isCalibrated = true;
     _retryMeasurementOnNextGesture = rowsPerEvent == null;
     final onSettled = _onSettled;
-    _cancelPending(notify: false);
+    _cancelPending();
     onSettled?.call(previousRows, _rowsPerEvent);
   }
 
@@ -300,18 +293,14 @@ class TerminalWheelScrollCalibrator {
     _isQuarantined = false;
   }
 
-  void _cancelPending({required bool notify}) {
+  void _cancelPending() {
     _settleTimer?.cancel();
     _timeoutTimer?.cancel();
     _settleTimer = null;
     _timeoutTimer = null;
     _before = null;
     _latestAfter = null;
-    final onSettled = _onSettled;
     _onSettled = null;
     _onAborted = null;
-    if (notify) {
-      onSettled?.call(_rowsPerEvent, _rowsPerEvent);
-    }
   }
 }

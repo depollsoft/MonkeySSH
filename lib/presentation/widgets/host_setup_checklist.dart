@@ -139,15 +139,6 @@ class _HostSetupChecklistSheetState
   }
 
   @override
-  void didUpdateWidget(HostSetupChecklistSheet oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.hostId != oldWidget.hostId ||
-        widget.forAgentChat != oldWidget.forAgentChat) {
-      _error = null;
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
@@ -393,7 +384,7 @@ class _HostSetupChecklistSheetState
   Future<void> _run(Host host, HostSetupStep step) async {
     final initialId = ref.read(hostConnectedConnectionIdProvider(host.id));
     void fail(String message, [int? sourceId]) {
-      if (!mounted || widget.hostId != host.id) return;
+      if (!mounted) return;
       // The SSH helper can select a different connection while resolving the
       // host. Keep the attempted channel separate from the one on screen.
       final visibleOn = ref.read(hostConnectedConnectionIdProvider(host.id));

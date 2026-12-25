@@ -31,8 +31,6 @@ class AcpDebouncedLiveToolTicker extends StatefulWidget {
     this.holdWhenIdle = true,
     this.showTopDivider = false,
     this.padding = EdgeInsets.zero,
-    this.appearDelay = kAcpLiveToolTickerAppearDelay,
-    this.hideDelay = kAcpLiveToolTickerHideDelay,
     this.now,
     super.key,
   });
@@ -50,9 +48,9 @@ class AcpDebouncedLiveToolTicker extends StatefulWidget {
   /// tool group is expanded).
   final bool visible;
 
-  /// Whether a visible ticker should wait [hideDelay] after [active] becomes
-  /// `null`. Set to `false` once the owning agent or turn is idle so the
-  /// ticker clears immediately.
+  /// Whether a visible ticker should wait [kAcpLiveToolTickerHideDelay] after
+  /// [active] becomes `null`. Set to `false` once the owning agent or turn is
+  /// idle so the ticker clears immediately.
   final bool holdWhenIdle;
 
   /// Whether to render a hairline divider above the ticker.
@@ -60,12 +58,6 @@ class AcpDebouncedLiveToolTicker extends StatefulWidget {
 
   /// Padding applied around the inner [AcpLiveToolTicker].
   final EdgeInsetsGeometry padding;
-
-  /// Dwell duration before showing the ticker for newly active tools.
-  final Duration appearDelay;
-
-  /// Grace duration before hiding a visible ticker after activity ends.
-  final Duration hideDelay;
 
   /// Optional clock override for deterministic tests.
   final DateTime Function()? now;
@@ -105,8 +97,7 @@ class _AcpDebouncedLiveToolTickerState
     AcpToolCall active, {
     required bool isInitialMount,
   }) {
-    final delay = widget.appearDelay;
-    if (delay <= Duration.zero) return Duration.zero;
+    const delay = kAcpLiveToolTickerAppearDelay;
     final startedAt = active.startedAt;
     if (startedAt == null) {
       return isInitialMount ? Duration.zero : delay;
@@ -133,12 +124,7 @@ class _AcpDebouncedLiveToolTickerState
 
   void _armHideTimer() {
     if (_hideTimer != null) return;
-    final delay = widget.hideDelay;
-    if (delay <= Duration.zero) {
-      _shown = false;
-      return;
-    }
-    _hideTimer = Timer(delay, () {
+    _hideTimer = Timer(kAcpLiveToolTickerHideDelay, () {
       _hideTimer = null;
       if (!mounted || !_shown || (widget.visible && widget.active != null)) {
         return;
@@ -180,9 +166,7 @@ class _AcpDebouncedLiveToolTickerState
       final activeChanged =
           oldWidget.active?.id != active.id ||
           oldWidget.active?.startedAt != active.startedAt;
-      if (_appearTimer != null &&
-          !activeChanged &&
-          oldWidget.appearDelay == widget.appearDelay) {
+      if (_appearTimer != null && !activeChanged) {
         return;
       }
       final remaining = _remainingAppearDelay(active, isInitialMount: false);

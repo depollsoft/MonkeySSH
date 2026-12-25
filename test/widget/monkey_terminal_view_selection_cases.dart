@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -71,6 +72,33 @@ void registerMonkeyTerminalViewSelectionTests() {
         render.getSelectedContent()?.plainText,
         '\$ git status\n  on branch main\n',
       );
+    });
+
+    testWidgets('double tap selects a word without system selection', (
+      tester,
+    ) async {
+      final terminal = Terminal()
+        ..resize(40, 3)
+        ..write('git status --short');
+      final controller = TerminalController();
+      addTearDown(controller.dispose);
+      final render = await pumpTerminal(
+        tester,
+        terminal,
+        controller,
+        useSystemSelection: false,
+      );
+      final status = render.localToGlobal(
+        render.getOffset(const CellOffset(6, 0)) +
+            render.cellSize.center(Offset.zero),
+      );
+
+      await tester.tapAt(status);
+      await tester.pump(kDoubleTapMinTime);
+      await tester.tapAt(status);
+      await tester.pumpAndSettle();
+
+      expect(terminal.buffer.getText(controller.selection), 'status');
     });
 
     for (final useSystemSelection in [true, false]) {

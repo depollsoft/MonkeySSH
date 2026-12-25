@@ -185,9 +185,7 @@ class FastAesGcm {
   }
 
   /// Derives the 12-byte RFC 5647 nonce into [_nonceBuf] without allocating.
-  Uint8List prepareNonce(int sequence) => _prepareNonce(sequence);
-
-  Uint8List _prepareNonce(int sequence) {
+  Uint8List prepareNonce(int sequence) {
     for (var i = 0; i < 12; i++) {
       _nonceBuf[i] = _baseIv[i];
     }
@@ -212,8 +210,7 @@ class FastAesGcm {
     required Uint8List output,
     required int outputOffset,
   }) {
-    final nonce = _prepareNonce(sequence);
-    _initCounterAndJ0(nonce);
+    _initCounterAndJ0(prepareNonce(sequence));
 
     // Reset GHASH and process AAD.
     _s0 = 0;
@@ -302,7 +299,6 @@ class FastAesGcm {
       }
       _ghashBlock(_partialBlock, 0);
     }
-    _c3 = c3;
 
     _ghashLengths(aadLength, plaintextLength);
     _writeTag(output, outputOffset + plaintextLength);
@@ -326,8 +322,7 @@ class FastAesGcm {
     }
 
     final ctLength = ciphertextAndTagLength - tagSize;
-    final nonce = _prepareNonce(sequence);
-    _initCounterAndJ0(nonce);
+    _initCounterAndJ0(prepareNonce(sequence));
 
     // Authenticate BEFORE decrypting: compute GHASH(AAD, ciphertext) and
     // verify the tag in constant time.
@@ -417,7 +412,6 @@ class FastAesGcm {
         plaintext[fullEnd + i] = ciphertextAndTag[src + i] ^ _partialBlock[i];
       }
     }
-    _c3 = c3;
 
     return plaintext;
   }

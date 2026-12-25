@@ -1204,19 +1204,6 @@ void main() {}
         expect(find.text('Image too large to display'), findsOneWidget);
       });
 
-      testWidgets('rejects a non-positive decode hint', (tester) async {
-        await tester.pumpWidget(
-          wrap(
-            AcpInlineImage(
-              image: AcpImageContent(bytes: _pngBytes, decodeWidth: -1),
-            ),
-          ),
-        );
-        await settleImage(tester);
-        expect(find.byType(Image), findsNothing);
-        expect(find.text('Image failed to load'), findsOneWidget);
-      });
-
       testWidgets('bounds both decode dimensions for a tall image', (
         tester,
       ) async {
@@ -1272,9 +1259,7 @@ void main() {}
         expect(find.text('Image too large to display'), findsOneWidget);
       });
 
-      testWidgets('applies a bounded default decode dimension without hints', (
-        tester,
-      ) async {
+      testWidgets('applies a bounded default decode dimension', (tester) async {
         // A 512x512 source is bounded by the default budget without upscaling.
         await tester.pumpWidget(
           wrap(
@@ -1289,14 +1274,12 @@ void main() {}
         expect(resize.height, kAcpDefaultImageDecodeDimension ~/ 2);
       });
 
-      testWidgets('caps an oversized decode hint', (tester) async {
+      testWidgets('caps an oversized decode budget', (tester) async {
         await tester.pumpWidget(
           wrap(
             AcpInlineImage(
-              image: AcpImageContent(
-                bytes: buildPng(8000, 8000),
-                decodeWidth: 999999,
-              ),
+              image: AcpImageContent(bytes: buildPng(8000, 8000)),
+              defaultDecodeDimension: 999999,
             ),
           ),
         );

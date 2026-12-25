@@ -604,7 +604,7 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
   Widget _buildEnterButton() => _ToolbarButton(
     icon: Icons.keyboard_return_rounded,
     label: '',
-    onTap: _sendEnter,
+    onTap: _dispatcher.sendEnter,
     tooltip: 'Enter',
   );
 
@@ -615,7 +615,7 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
         _MenuKey.escape,
         icon: Icons.cancel_outlined,
         label: 'Esc',
-        onTap: _sendEscape,
+        onTap: _dispatcher.sendEscape,
         tooltip: 'Escape',
         menuName: 'function keys',
       ),
@@ -624,7 +624,7 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
         icon: Icons.keyboard_tab_rounded,
         mirrorIcon: _controller.isShiftActive,
         label: 'Tab',
-        onTap: _sendTab,
+        onTap: _dispatcher.sendTab,
         tooltip: 'Tab',
         menuName: 'Shift+Tab',
       ),
@@ -666,7 +666,7 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
         _menuKeyButton(
           menuKey,
           label: label,
-          onTap: () => _sendText(label),
+          onTap: () => _dispatcher.sendText(label),
           tooltip: tooltip,
           menuName: 'more symbols',
         ),
@@ -758,9 +758,9 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
         icon: icon,
         label: label,
         tooltip: tooltip,
-        onTap: () => _sendNavigationKey(key, sequence),
-        onLongPressStart: () => _sendNavigationKey(key, sequence),
-        onLongPressRepeat: () => _sendNavigationKey(
+        onTap: () => _dispatcher.sendNavigationKey(key, sequence),
+        onLongPressStart: () => _dispatcher.sendNavigationKey(key, sequence),
+        onLongPressRepeat: () => _dispatcher.sendNavigationKey(
           key,
           sequence,
           withHaptic: false,
@@ -1216,7 +1216,7 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
         _KeyMenuItem(
           symbol: symbol,
           semanticsLabel: name,
-          onSelected: () => _sendText(symbol),
+          onSelected: () => _dispatcher.sendText(symbol),
         ),
     ],
     gridColumns: 1,
@@ -1532,22 +1532,6 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
     _controller.consumeOneShot();
     _refocusTerminal();
   }
-
-  void _sendEscape() => _dispatcher.sendEscape();
-  void _sendTab() => _dispatcher.sendTab();
-  void _sendEnter() => _dispatcher.sendEnter();
-  void _sendText(String text) => _dispatcher.sendText(text);
-  void _sendNavigationKey(
-    TerminalKey key,
-    String legacySequence, {
-    bool withHaptic = true,
-    bool consumeOneShot = true,
-  }) => _dispatcher.sendNavigationKey(
-    key,
-    legacySequence,
-    withHaptic: withHaptic,
-    consumeOneShot: consumeOneShot,
-  );
 }
 
 /// Sends toolbar input and consumes modifiers in the same order as the widget.
@@ -1609,7 +1593,7 @@ class TerminalToolbarDispatcher {
     if (_trySendToSink(TerminalKey.escape)) {
       return;
     }
-    if (_shouldUseKittyKeyboardEncoding()) {
+    if (terminalUsesKittyKeyEncoding(terminal)) {
       terminal.keyInput(TerminalKey.escape);
     } else {
       terminal.textInput('\x1b');
@@ -1630,7 +1614,7 @@ class TerminalToolbarDispatcher {
     if (_trySendToSink(TerminalKey.tab)) {
       return;
     }
-    if (_shouldUseKittyKeyboardEncoding()) {
+    if (terminalUsesKittyKeyEncoding(terminal)) {
       terminal.keyInput(
         TerminalKey.tab,
         shift: controller.isShiftActive,
@@ -1702,7 +1686,7 @@ class TerminalToolbarDispatcher {
   /// sinks cannot carry a control chord.
   void sendCtrlShortcut(KeyboardToolbarCtrlShortcut shortcut) {
     lightImpact();
-    if (_shouldUseKittyKeyboardEncoding()) {
+    if (terminalUsesKittyKeyEncoding(terminal)) {
       terminal.keyInput(shortcut.key, ctrl: true);
     } else {
       terminal.textInput(
@@ -1734,7 +1718,7 @@ class TerminalToolbarDispatcher {
   /// consumed but not added. Always writes to [terminal].
   void sendBackTab() {
     lightImpact();
-    if (_shouldUseKittyKeyboardEncoding()) {
+    if (terminalUsesKittyKeyEncoding(terminal)) {
       terminal.keyInput(TerminalKey.tab, shift: true);
     } else {
       terminal.textInput(resolveTerminalTabInput(shiftActive: true));
@@ -1756,7 +1740,7 @@ class TerminalToolbarDispatcher {
     if (_trySendToSink(key, consumeOneShot: consumeOneShot)) {
       return;
     }
-    if (_shouldUseKittyKeyboardEncoding()) {
+    if (terminalUsesKittyKeyEncoding(terminal)) {
       final handled = terminal.keyInput(
         key,
         shift: controller.isShiftActive,
@@ -1786,9 +1770,6 @@ class TerminalToolbarDispatcher {
       _consumeOneShot();
     }
   }
-
-  bool _shouldUseKittyKeyboardEncoding() =>
-      terminalUsesKittyKeyEncoding(terminal);
 
   String _getModifierPrefix() {
     var mod = 1;
@@ -2648,12 +2629,12 @@ class _ToolbarButton extends StatefulWidget {
   const _ToolbarButton({
     required this.label,
     required this.onTap,
+    required this.tooltip,
     this.icon,
     this.mirrorIcon = false,
     this.onLongPressStart,
     this.onLongPressRepeat,
     this.menuGesture,
-    this.tooltip,
     this.semanticsHint,
     this.customSemanticsActions,
     super.key,
@@ -2673,7 +2654,7 @@ class _ToolbarButton extends StatefulWidget {
   /// Opens a menu on press-and-hold or an upward swipe, and shows the menu
   /// indicator in the key's corner.
   final DragMenuGesture? menuGesture;
-  final String? tooltip;
+  final String tooltip;
   final String? semanticsHint;
   final Map<CustomSemanticsAction, VoidCallback>? customSemanticsActions;
 
@@ -2705,12 +2686,7 @@ class _ToolbarButtonState extends State<_ToolbarButton> {
 
     _repeatTimer?.cancel();
     _setPressed(true);
-    _repeatTimer = Timer.periodic(_repeatInterval, (_) {
-      if (!mounted) {
-        return;
-      }
-      repeatAction();
-    });
+    _repeatTimer = Timer.periodic(_repeatInterval, (_) => repeatAction());
   }
 
   void _stopRepeat() {
@@ -2778,9 +2754,7 @@ class _ToolbarButtonState extends State<_ToolbarButton> {
       onLongPressStart: widget.hasLongPressHandler
           ? (_) {
               widget.onLongPressStart?.call();
-              if (widget.onLongPressRepeat != null) {
-                _startRepeat();
-              }
+              _startRepeat();
             }
           : null,
       onLongPressEnd: widget.hasLongPressHandler ? (_) => _stopRepeat() : null,
@@ -2806,16 +2780,12 @@ class _ToolbarButtonState extends State<_ToolbarButton> {
       button = DragMenuGestureDetector(gesture: menuGesture, child: button);
     }
 
-    if (widget.tooltip case final tooltip?) {
-      button = Tooltip(message: tooltip, child: button);
-    }
-
     return Semantics(
       button: true,
-      label: widget.tooltip ?? widget.label,
+      label: widget.tooltip,
       hint: widget.semanticsHint,
       customSemanticsActions: widget.customSemanticsActions,
-      child: button,
+      child: Tooltip(message: widget.tooltip, child: button),
     );
   }
 }
@@ -2826,8 +2796,8 @@ class _ModifierButton extends StatefulWidget {
     required this.state,
     required this.onTap,
     required this.onDoubleTap,
-    this.icon,
-    this.tooltip,
+    required this.icon,
+    required this.tooltip,
     this.menuGesture,
     this.semanticsHint,
     this.customSemanticsActions,
@@ -2835,11 +2805,11 @@ class _ModifierButton extends StatefulWidget {
   });
 
   final String label;
-  final IconData? icon;
+  final IconData icon;
   final bool? state; // null = off, false = one-shot, true = locked
   final VoidCallback onTap;
   final VoidCallback onDoubleTap;
-  final String? tooltip;
+  final String tooltip;
 
   /// Opens a menu on press-and-hold or an upward swipe, and shows the menu
   /// indicator in the key's corner.
@@ -2910,10 +2880,8 @@ class _ModifierButtonState extends State<_ModifierButton> {
           label: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (widget.icon != null) ...[
-                Icon(widget.icon, size: 14, color: textColor),
-                const SizedBox(width: 3),
-              ],
+              Icon(widget.icon, size: 14, color: textColor),
+              const SizedBox(width: 3),
               Text(
                 widget.label,
                 style: TextStyle(
@@ -2942,13 +2910,9 @@ class _ModifierButtonState extends State<_ModifierButton> {
       );
     }
 
-    if (widget.tooltip case final tooltip?) {
-      button = Tooltip(message: tooltip, child: button);
-    }
-
     return Semantics(
       button: true,
-      label: widget.tooltip ?? widget.label,
+      label: widget.tooltip,
       hint: widget.semanticsHint,
       customSemanticsActions: widget.customSemanticsActions,
       toggled: widget.state != null,
@@ -2957,7 +2921,7 @@ class _ModifierButtonState extends State<_ModifierButton> {
         false => 'one-shot',
         true => 'locked',
       },
-      child: button,
+      child: Tooltip(message: widget.tooltip, child: button),
     );
   }
 }

@@ -421,10 +421,6 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                         child: _PlanOfferCard(
                           offer: offer,
                           isCurrentPlan: state.isActiveOffer(offer),
-                          isBestValue:
-                              annualSavingsPercent != null &&
-                              offer.billingPeriod ==
-                                  MonetizationBillingPeriod.annual,
                           savingsPercent:
                               offer.billingPeriod ==
                                   MonetizationBillingPeriod.annual
@@ -618,7 +614,6 @@ class _PlanOfferCard extends StatelessWidget {
   const _PlanOfferCard({
     required this.offer,
     required this.isCurrentPlan,
-    required this.isBestValue,
     required this.savingsPercent,
     required this.hasAnyActiveSubscription,
     required this.isBusy,
@@ -629,13 +624,14 @@ class _PlanOfferCard extends StatelessWidget {
 
   final MonetizationOffer offer;
   final bool isCurrentPlan;
-  final bool isBestValue;
   final int? savingsPercent;
   final bool hasAnyActiveSubscription;
   final bool isBusy;
   final bool canManageSubscription;
   final VoidCallback onSelect;
   final VoidCallback onManage;
+
+  bool get isBestValue => savingsPercent != null;
 
   @override
   Widget build(BuildContext context) {
@@ -706,9 +702,7 @@ class _PlanOfferCard extends StatelessWidget {
                       children: [
                         if (isBestValue)
                           _PlanPill(
-                            label: savingsPercent == null
-                                ? 'Best value'
-                                : 'Best value - Save $savingsPercent%',
+                            label: 'Best value - Save $savingsPercent%',
                             backgroundColor: colorScheme.secondaryContainer,
                             foregroundColor: colorScheme.onSecondaryContainer,
                           ),
