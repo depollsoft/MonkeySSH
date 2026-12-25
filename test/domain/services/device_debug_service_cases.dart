@@ -127,7 +127,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
             .thenAnswer((invocation) async {
               final command = invocation.positionalArguments.single as String;
               executedCommands.add(command);
-              return _adbExec(
+              return execOutput(
                 command.contains('command -v adb')
                     ? 'MOTD greeting noise\n/opt/homebrew/bin/adb\n'
                     : 'Android Debug Bridge version 1.0.41',

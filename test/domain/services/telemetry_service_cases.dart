@@ -256,12 +256,7 @@ void registerDomainServicesTelemetryServiceTests() {
 
       test('default rate limit is shared across service instances', () async {
         for (var i = 0; i < 5; i++) {
-          final telemetry = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            crashReporter: reporter,
-          );
+          final telemetry = _telemetryService(crashReporter: reporter);
           await telemetry.recordError(
             const _CustomTelemetryException(),
             StackTrace.empty,
@@ -293,12 +288,7 @@ void registerDomainServicesTelemetryServiceTests() {
 
       test('metadata failure does not prevent submitting the report', () async {
         final failingReporter = _FailingMetadataCrashReporter();
-        final telemetry = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          crashReporter: failingReporter,
-        );
+        final telemetry = _telemetryService(crashReporter: failingReporter);
         await telemetry.recordError(
           StateError('bug'),
           StackTrace.empty,
@@ -311,13 +301,7 @@ void registerDomainServicesTelemetryServiceTests() {
         'opt-out during metadata cancels current and queued reports',
         () async {
           final delayed = _DelayedMetadataCrashReporter();
-          final telemetry = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: FakeTelemetryAnalyticsClient(),
-            crashReporter: delayed,
-          );
+          final telemetry = _telemetryService(crashReporter: delayed);
           final first = telemetry.recordError(
             StateError('bug'),
             StackTrace.empty,
@@ -341,12 +325,9 @@ void registerDomainServicesTelemetryServiceTests() {
     group('TelemetryService', () {
       test('does not send analytics until collection is enabled', () async {
         final analytics = FakeTelemetryAnalyticsClient();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
+        final service = _telemetryService(
           collectionEnabled: false,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: analytics,
-          crashReporter: FakeTelemetryCrashReporter(),
+          analytics: analytics,
         );
 
         await service.logFeatureOpened(feature: 'terminal');
@@ -361,11 +342,8 @@ void registerDomainServicesTelemetryServiceTests() {
       test('disabling collection clears analytics data', () async {
         final analytics = FakeTelemetryAnalyticsClient();
         final crashReporter = FakeTelemetryCrashReporter();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: analytics,
+        final service = _telemetryService(
+          analytics: analytics,
           crashReporter: crashReporter,
         );
 
@@ -382,11 +360,9 @@ void registerDomainServicesTelemetryServiceTests() {
         () async {
           final analytics = FakeTelemetryAnalyticsClient();
           final crashReporter = FakeTelemetryCrashReporter();
-          final service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
+          final service = _telemetryService(
             collectionEnabled: false,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: analytics,
+            analytics: analytics,
             crashReporter: crashReporter,
           );
 
@@ -402,11 +378,9 @@ void registerDomainServicesTelemetryServiceTests() {
       test('overlapping consent updates leave both SDKs opted out', () async {
         final analytics = _DelayedAnalyticsClient();
         final crashReporter = FakeTelemetryCrashReporter();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
+        final service = _telemetryService(
           collectionEnabled: false,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: analytics,
+          analytics: analytics,
           crashReporter: crashReporter,
         );
 
@@ -430,11 +404,8 @@ void registerDomainServicesTelemetryServiceTests() {
 
       test('swallows SDK failures while updating collection state', () async {
         final crashReporter = FakeTelemetryCrashReporter();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: _ThrowingAnalyticsClient(),
+        final service = _telemetryService(
+          analytics: _ThrowingAnalyticsClient(),
           crashReporter: crashReporter,
         );
 
@@ -446,12 +417,8 @@ void registerDomainServicesTelemetryServiceTests() {
       });
 
       test('swallows SDK failures while logging analytics events', () async {
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: _ThrowingAnalyticsClient(),
-          crashReporter: FakeTelemetryCrashReporter(),
+        final service = _telemetryService(
+          analytics: _ThrowingAnalyticsClient(),
         );
 
         await service.logFeatureOpened(feature: 'terminal');
@@ -459,13 +426,7 @@ void registerDomainServicesTelemetryServiceTests() {
 
       test('sanitizes and allowlists event parameter values', () async {
         final analytics = FakeTelemetryAnalyticsClient();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: analytics,
-          crashReporter: FakeTelemetryCrashReporter(),
-        );
+        final service = _telemetryService(analytics: analytics);
 
         await service.logFeatureOpened(feature: 'terminal');
         await service.logFeatureOpened(feature: 'Host: /secret.example.com');
@@ -513,13 +474,7 @@ void registerDomainServicesTelemetryServiceTests() {
         'every paywall feature and the invalid-name failure are allowlisted',
         () async {
           final analytics = FakeTelemetryAnalyticsClient();
-          final service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: analytics,
-            crashReporter: FakeTelemetryCrashReporter(),
-          );
+          final service = _telemetryService(analytics: analytics);
 
           for (final feature in MonetizationFeature.values) {
             await service.logPaywallShown(
@@ -551,13 +506,7 @@ void registerDomainServicesTelemetryServiceTests() {
 
       test('logs connection funnel with coarse buckets', () async {
         final analytics = FakeTelemetryAnalyticsClient();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: analytics,
-          crashReporter: FakeTelemetryCrashReporter(),
-        );
+        final service = _telemetryService(analytics: analytics);
 
         await service.logConnectionAttempted(
           authMethod: 'key',
@@ -589,13 +538,7 @@ void registerDomainServicesTelemetryServiceTests() {
         'logs transfer and interaction events without raw content',
         () async {
           final analytics = FakeTelemetryAnalyticsClient();
-          final service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: analytics,
-            crashReporter: FakeTelemetryCrashReporter(),
-          );
+          final service = _telemetryService(analytics: analytics);
 
           await service.logSftpTransferCompleted(
             direction: 'upload',
@@ -625,13 +568,7 @@ void registerDomainServicesTelemetryServiceTests() {
         'logs mux agent and monetization events with allowlisted values',
         () async {
           final analytics = FakeTelemetryAnalyticsClient();
-          final service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: analytics,
-            crashReporter: FakeTelemetryCrashReporter(),
-          );
+          final service = _telemetryService(analytics: analytics);
 
           await service.logMuxNavigatorOpened(backend: 'tmux', windowCount: 21);
           await service.logAgentSessionsDetected(
@@ -664,13 +601,7 @@ void registerDomainServicesTelemetryServiceTests() {
         'records sanitized crash errors when collection is enabled',
         () async {
           final crashReporter = FakeTelemetryCrashReporter();
-          final service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: FakeTelemetryAnalyticsClient(),
-            crashReporter: crashReporter,
-          );
+          final service = _telemetryService(crashReporter: crashReporter);
 
           await service.recordError(
             ArgumentError('host secret.example.com'),
@@ -691,13 +622,7 @@ void registerDomainServicesTelemetryServiceTests() {
         'preserves sanitized custom error type names for crash grouping',
         () async {
           final crashReporter = FakeTelemetryCrashReporter();
-          final service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: FakeTelemetryAnalyticsClient(),
-            crashReporter: crashReporter,
-          );
+          final service = _telemetryService(crashReporter: crashReporter);
 
           await service.recordError(
             const _CustomTelemetryException(),
@@ -714,10 +639,8 @@ void registerDomainServicesTelemetryServiceTests() {
 
       test('does not record crashes when unavailable', () async {
         final crashReporter = FakeTelemetryCrashReporter();
-        final service = TelemetryService(
+        final service = _telemetryService(
           status: TelemetryServiceStatus.disabledByBuild,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
           crashReporter: crashReporter,
         );
 
@@ -734,13 +657,7 @@ void registerDomainServicesTelemetryServiceTests() {
 
         setUp(() {
           analytics = FakeTelemetryAnalyticsClient();
-          service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: analytics,
-            crashReporter: FakeTelemetryCrashReporter(),
-          );
+          service = _telemetryService(analytics: analytics);
         });
 
         test('allowlists provider category and reconnect flags', () async {
@@ -862,20 +779,12 @@ void registerDomainServicesTelemetryServiceTests() {
       test('a stale initialization read cannot undo opt-out', () async {
         final db = openTestDatabase();
         final settings = _DelayedTelemetryReadSettingsService(db);
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: FakeTelemetryAnalyticsClient(),
-          crashReporter: FakeTelemetryCrashReporter(),
+        final service = _telemetryService();
+        final container = _createTelemetryContainer(
+          db: db,
+          telemetryService: service,
+          settings: settings,
         );
-        final container = ProviderContainer(
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settings),
-            telemetryServiceProvider.overrideWithValue(service),
-          ],
-        );
-        addTearDown(container.dispose);
         final notifier = container.read(
           telemetryCollectionNotifierProvider.notifier,
         );
@@ -900,22 +809,11 @@ void registerDomainServicesTelemetryServiceTests() {
           await SettingsService(db)
               .setBool(SettingKeys.telemetryCollection, value: true);
           final analytics = FakeTelemetryAnalyticsClient();
-          final service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
-            collectionEnabled: true,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: analytics,
-            crashReporter: FakeTelemetryCrashReporter(),
-          );
-          final container = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              telemetryServiceProvider.overrideWithValue(service),
-            ],
-          );
-          addTearDown(container.dispose);
-
-          container.read(telemetryCollectionNotifierProvider.notifier);
+          final service = _telemetryService(analytics: analytics);
+          final container = _createTelemetryContainer(
+            db: db,
+            telemetryService: service,
+          )..read(telemetryCollectionNotifierProvider.notifier);
           await Future<void>.delayed(Duration.zero);
           await Future<void>.delayed(Duration.zero);
 
@@ -933,20 +831,16 @@ void registerDomainServicesTelemetryServiceTests() {
             final settings = _DelayedTelemetryWriteSettingsService(db);
             final analytics = FakeTelemetryAnalyticsClient();
             final crashReporter = FakeTelemetryCrashReporter();
-            final service = TelemetryService(
-              status: TelemetryServiceStatus.ready,
+            final service = _telemetryService(
               collectionEnabled: initiallyEnabled,
-              diagnosticsLogger: const NoopDiagnosticsLogger(),
-              analyticsClient: analytics,
+              analytics: analytics,
               crashReporter: crashReporter,
             );
-            final container = ProviderContainer(
-              overrides: [
-                settingsServiceProvider.overrideWithValue(settings),
-                telemetryServiceProvider.overrideWithValue(service),
-              ],
+            final container = _createTelemetryContainer(
+              db: db,
+              telemetryService: service,
+              settings: settings,
             );
-            addTearDown(container.dispose);
             final notifier = container.read(
               telemetryCollectionNotifierProvider.notifier,
             );
@@ -993,18 +887,15 @@ void registerDomainServicesTelemetryServiceTests() {
           final db = openTestDatabase();
           final analytics = _DelayedAnalyticsClient();
           final crashReporter = FakeTelemetryCrashReporter();
-          final service = TelemetryService(
-            status: TelemetryServiceStatus.ready,
+          final service = _telemetryService(
             collectionEnabled: false,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-            analyticsClient: analytics,
+            analytics: analytics,
             crashReporter: crashReporter,
           );
           final container = _createTelemetryContainer(
             db: db,
             telemetryService: service,
           );
-          addTearDown(container.dispose);
           final notifier = container.read(
             telemetryCollectionNotifierProvider.notifier,
           );
@@ -1047,20 +938,15 @@ void registerDomainServicesTelemetryServiceTests() {
         );
         final analytics = FakeTelemetryAnalyticsClient();
         final crashReporter = FakeTelemetryCrashReporter();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: analytics,
+        final service = _telemetryService(
+          analytics: analytics,
           crashReporter: crashReporter,
         );
-        final container = ProviderContainer(
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settings),
-            telemetryServiceProvider.overrideWithValue(service),
-          ],
+        final container = _createTelemetryContainer(
+          db: db,
+          telemetryService: service,
+          settings: settings,
         );
-        addTearDown(container.dispose);
         final notifier = container.read(
           telemetryCollectionNotifierProvider.notifier,
         );
@@ -1093,20 +979,15 @@ void registerDomainServicesTelemetryServiceTests() {
         );
         final analytics = FakeTelemetryAnalyticsClient();
         final crashReporter = FakeTelemetryCrashReporter();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: analytics,
+        final service = _telemetryService(
+          analytics: analytics,
           crashReporter: crashReporter,
         );
-        final container = ProviderContainer(
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settings),
-            telemetryServiceProvider.overrideWithValue(service),
-          ],
+        final container = _createTelemetryContainer(
+          db: db,
+          telemetryService: service,
+          settings: settings,
         );
-        addTearDown(container.dispose);
         final notifier = container.read(
           telemetryCollectionNotifierProvider.notifier,
         );
@@ -1130,8 +1011,7 @@ void registerDomainServicesTelemetryServiceTests() {
       });
 
       test('persists overlapping choices in request order', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final settings = _DelayedTelemetryWriteSettingsService(db);
         final service = TelemetryService(
           status: TelemetryServiceStatus.disabledByBuild,
@@ -1177,13 +1057,11 @@ void registerDomainServicesTelemetryServiceTests() {
             collectionEnabled: true,
             diagnosticsLogger: const NoopDiagnosticsLogger(),
           );
-          final container = ProviderContainer(
-            overrides: [
-              settingsServiceProvider.overrideWithValue(settings),
-              telemetryServiceProvider.overrideWithValue(service),
-            ],
+          final container = _createTelemetryContainer(
+            db: db,
+            telemetryService: service,
+            settings: settings,
           );
-          addTearDown(container.dispose);
           final notifier = container.read(
             telemetryCollectionNotifierProvider.notifier,
           );
@@ -1230,7 +1108,6 @@ void registerDomainServicesTelemetryServiceTests() {
       test('records launch count for delayed prompt eligibility', () async {
         final db = openTestDatabase();
         final container = _createTelemetryContainer(db: db);
-        addTearDown(container.dispose);
 
         final notifier = container.read(
           telemetryOptInPromptNotifierProvider.notifier,
@@ -1262,7 +1139,6 @@ void registerDomainServicesTelemetryServiceTests() {
             diagnosticsLogger: logger,
           ),
         );
-        addTearDown(container.dispose);
         final notifier = container.read(
           telemetryOptInPromptNotifierProvider.notifier,
         );
@@ -1298,7 +1174,6 @@ void registerDomainServicesTelemetryServiceTests() {
             crashReporter: crashReporter,
           ),
         );
-        addTearDown(container.dispose);
 
         await container
             .read(telemetryOptInPromptNotifierProvider.notifier)
@@ -1321,7 +1196,6 @@ void registerDomainServicesTelemetryServiceTests() {
       test('dismiss resolves prompt without enabling collection', () async {
         final db = openTestDatabase();
         final container = _createTelemetryContainer(db: db);
-        addTearDown(container.dispose);
 
         await container
             .read(telemetryOptInPromptNotifierProvider.notifier)
@@ -1348,18 +1222,38 @@ void registerDomainServicesTelemetryServiceTests() {
 ProviderContainer _createTelemetryContainer({
   required AppDatabase db,
   TelemetryService? telemetryService,
-}) => ProviderContainer(
-  overrides: [
-    databaseProvider.overrideWithValue(db),
-    telemetryServiceProvider.overrideWithValue(
-      telemetryService ??
-          TelemetryService(
-            status: TelemetryServiceStatus.disabledByBuild,
-            collectionEnabled: false,
-            diagnosticsLogger: const NoopDiagnosticsLogger(),
-          ),
-    ),
-  ],
+  SettingsService? settings,
+}) {
+  final container = ProviderContainer(
+    overrides: [
+      databaseProvider.overrideWithValue(db),
+      if (settings != null) settingsServiceProvider.overrideWithValue(settings),
+      telemetryServiceProvider.overrideWithValue(
+        telemetryService ??
+            TelemetryService(
+              status: TelemetryServiceStatus.disabledByBuild,
+              collectionEnabled: false,
+              diagnosticsLogger: const NoopDiagnosticsLogger(),
+            ),
+      ),
+    ],
+  );
+  addTearDown(container.dispose);
+  return container;
+}
+
+/// A service that is ready, enabled and reports to fakes.
+TelemetryService _telemetryService({
+  TelemetryServiceStatus status = TelemetryServiceStatus.ready,
+  bool collectionEnabled = true,
+  TelemetryAnalyticsClient? analytics,
+  TelemetryCrashReporter? crashReporter,
+}) => TelemetryService(
+  status: status,
+  collectionEnabled: collectionEnabled,
+  diagnosticsLogger: const NoopDiagnosticsLogger(),
+  analyticsClient: analytics ?? FakeTelemetryAnalyticsClient(),
+  crashReporter: crashReporter ?? FakeTelemetryCrashReporter(),
 );
 
 class _CustomTelemetryException implements Exception {

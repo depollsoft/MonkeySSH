@@ -20,8 +20,43 @@ import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 import '../../helpers/host_script_shell.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/test_directory.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
+
+/// A session in a MonkeyMux [workspace] with an agent tool cache of its own.
+({SshSession session, _MockMonkeyMuxService monkeyMux, TmuxService service})
+_monkeyMuxHost(
+  int connectionId, {
+  String workspace = 'work',
+  bool windows = false,
+}) {
+  final client = MockSshClient();
+  if (windows) {
+    when(() => client.remoteVersion)
+        .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+  }
+  final session = testSshSession(client, connectionId: connectionId)
+    ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+    ..remoteMuxSessionName = workspace;
+  final monkeyMux = _MockMonkeyMuxService();
+  final service = TmuxService(monkeyMux: monkeyMux);
+  addTearDown(() => service.clearCache(connectionId));
+  return (session: session, monkeyMux: monkeyMux, service: service);
+}
+
+/// Starts a stub for the client commands [session] sends to its workspace.
+When<Future<TerminalClientCommandResult>> _whenClientCommand(
+  MonkeyMuxService monkeyMux,
+  SshSession session,
+) => when(
+  () => monkeyMux.runClientCommand(
+    session,
+    session.remoteMuxSessionName!,
+    any(),
+    priority: any(named: 'priority'),
+  ),
+);
 
 /// Registers tests from tmux_service_agent_detection_test.dart.
 void registerDomainServicesTmuxServiceAgentDetectionTests() {
@@ -1004,34 +1039,13 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       });
 
       test('uses MonkeyMux control channel on Windows without opening an SSH exec channel', () async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        final session =
-            SshSession(
-                connectionId: 881,
-                hostId: 1,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'win.example.com',
-                  port: 22,
-                  username: 'dev',
-                ),
-              )
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'main';
-        final monkeyMux = _MockMonkeyMuxService();
-        final service = TmuxService(monkeyMux: monkeyMux);
-        addTearDown(() => service.clearCache(881));
+        final (:session, :monkeyMux, :service) = _monkeyMuxHost(
+          881,
+          workspace: 'main',
+          windows: true,
+        );
 
-        when(
-          () => monkeyMux.runClientCommand(
-            session,
-            'main',
-            any(),
-            priority: any(named: 'priority'),
-          ),
-        ).thenAnswer(
+        _whenClientCommand(monkeyMux, session).thenAnswer(
           (_) async => const TerminalClientCommandResult(
             output:
                 'C:\\Users\\dev\\.local\\bin\\claude.exe\n'
@@ -1043,7 +1057,9 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
         final tools = await service.detectInstalledAgentTools(session);
 
         expect(tools, {AgentLaunchTool.claudeCode, AgentLaunchTool.codex});
-        verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+        verifyNever(
+          () => session.client.execute(any(), pty: any(named: 'pty')),
+        );
         verify(
           () => monkeyMux.runClientCommand(
             session,
@@ -1056,32 +1072,9 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       test(
         'wraps POSIX detection command with login profile over MonkeyMux',
         () async {
-          final client = MockSshClient();
-          final session =
-              SshSession(
-                  connectionId: 882,
-                  hostId: 2,
-                  client: client,
-                  config: const SshConnectionConfig(
-                    hostname: 'unix.example.com',
-                    port: 22,
-                    username: 'dev',
-                  ),
-                )
-                ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-                ..remoteMuxSessionName = 'work';
-          final monkeyMux = _MockMonkeyMuxService();
-          final service = TmuxService(monkeyMux: monkeyMux);
-          addTearDown(() => service.clearCache(882));
+          final (:session, :monkeyMux, :service) = _monkeyMuxHost(882);
 
-          when(
-            () => monkeyMux.runClientCommand(
-              session,
-              'work',
-              any(),
-              priority: any(named: 'priority'),
-            ),
-          ).thenAnswer(
+          _whenClientCommand(monkeyMux, session).thenAnswer(
             (_) async => const TerminalClientCommandResult(
               output: '/home/dev/.local/bin/claude\n',
               exitCode: 0,
@@ -1091,7 +1084,9 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
           final tools = await service.detectInstalledAgentTools(session);
 
           expect(tools, {AgentLaunchTool.claudeCode});
-          verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+          verifyNever(
+            () => session.client.execute(any(), pty: any(named: 'pty')),
+          );
           verify(
             () => monkeyMux.runClientCommand(
               session,
@@ -1109,34 +1104,13 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       );
 
       test('detectInstalledAgentTools caches secondary executables for resolveAgentToolExecutable', () async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        final session =
-            SshSession(
-                connectionId: 883,
-                hostId: 3,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'win.example.com',
-                  port: 22,
-                  username: 'dev',
-                ),
-              )
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'main';
-        final monkeyMux = _MockMonkeyMuxService();
-        final service = TmuxService(monkeyMux: monkeyMux);
-        addTearDown(() => service.clearCache(883));
+        final (:session, :monkeyMux, :service) = _monkeyMuxHost(
+          883,
+          workspace: 'main',
+          windows: true,
+        );
 
-        when(
-          () => monkeyMux.runClientCommand(
-            session,
-            'main',
-            any(),
-            priority: any(named: 'priority'),
-          ),
-        ).thenAnswer(
+        _whenClientCommand(monkeyMux, session).thenAnswer(
           (_) async => const TerminalClientCommandResult(
             output:
                 'C:/tools/opencode2.exe\n'
@@ -1187,32 +1161,9 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       });
 
       test('resolveAgentToolExecutable warms batched cache once on cold cache and reuses it across tools', () async {
-        final client = MockSshClient();
-        final session =
-            SshSession(
-                connectionId: 884,
-                hostId: 4,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'unix.example.com',
-                  port: 22,
-                  username: 'dev',
-                ),
-              )
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'work';
-        final monkeyMux = _MockMonkeyMuxService();
-        final service = TmuxService(monkeyMux: monkeyMux);
-        addTearDown(() => service.clearCache(884));
+        final (:session, :monkeyMux, :service) = _monkeyMuxHost(884);
 
-        when(
-          () => monkeyMux.runClientCommand(
-            session,
-            'work',
-            any(),
-            priority: any(named: 'priority'),
-          ),
-        ).thenAnswer(
+        _whenClientCommand(monkeyMux, session).thenAnswer(
           (_) async => const TerminalClientCommandResult(
             output:
                 '/usr/local/bin/github-copilot\n'
@@ -1260,23 +1211,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       });
 
       test('resolveAgentToolExecutable joins an in-flight detectInstalledAgentTools probe and skips single-candidate tools', () async {
-        final client = MockSshClient();
-        final session =
-            SshSession(
-                connectionId: 885,
-                hostId: 5,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'unix.example.com',
-                  port: 22,
-                  username: 'dev',
-                ),
-              )
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'work';
-        final monkeyMux = _MockMonkeyMuxService();
-        final service = TmuxService(monkeyMux: monkeyMux);
-        addTearDown(() => service.clearCache(885));
+        final (:session, :monkeyMux, :service) = _monkeyMuxHost(885);
 
         // Tools with a single candidate never trigger a remote probe.
         expect(
@@ -1293,13 +1228,9 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
         );
 
         final probeCompleter = Completer<TerminalClientCommandResult>();
-        when(
-          () => monkeyMux.runClientCommand(
-            session,
-            'work',
-            any(),
-            priority: any(named: 'priority'),
-          ),
+        _whenClientCommand(
+          monkeyMux,
+          session,
         ).thenAnswer((_) => probeCompleter.future);
 
         final detectFuture = service.detectInstalledAgentTools(session);
@@ -1337,32 +1268,9 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       });
 
       test('throws instead of caching empty when MonkeyMux probe exits non-zero with no output', () async {
-        final client = MockSshClient();
-        final session =
-            SshSession(
-                connectionId: 886,
-                hostId: 6,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'dash.example.com',
-                  port: 22,
-                  username: 'dev',
-                ),
-              )
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'work';
-        final monkeyMux = _MockMonkeyMuxService();
-        final service = TmuxService(monkeyMux: monkeyMux);
-        addTearDown(() => service.clearCache(886));
+        final (:session, :monkeyMux, :service) = _monkeyMuxHost(886);
 
-        when(
-          () => monkeyMux.runClientCommand(
-            session,
-            'work',
-            any(),
-            priority: any(named: 'priority'),
-          ),
-        ).thenAnswer(
+        _whenClientCommand(monkeyMux, session).thenAnswer(
           (_) async =>
               const TerminalClientCommandResult(output: '', exitCode: 2),
         );
@@ -1389,23 +1297,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       });
 
       test('refreshInstalledAgentTools preserves cache during probe/failure and notifies listenable on change', () async {
-        final client = MockSshClient();
-        final session =
-            SshSession(
-                connectionId: 887,
-                hostId: 7,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'unix.example.com',
-                  port: 22,
-                  username: 'dev',
-                ),
-              )
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = 'work';
-        final monkeyMux = _MockMonkeyMuxService();
-        final service = TmuxService(monkeyMux: monkeyMux);
-        addTearDown(() => service.clearCache(887));
+        final (:session, :monkeyMux, :service) = _monkeyMuxHost(887);
 
         final observed = <Set<AgentLaunchTool>?>[];
         final listenable = service.installedAgentToolsListenable(887)!;
@@ -1415,14 +1307,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
 
         var callCount = 0;
         final refreshCompleter = Completer<TerminalClientCommandResult>();
-        when(
-          () => monkeyMux.runClientCommand(
-            session,
-            'work',
-            any(),
-            priority: any(named: 'priority'),
-          ),
-        ).thenAnswer((_) {
+        _whenClientCommand(monkeyMux, session).thenAnswer((_) {
           callCount++;
           if (callCount == 1) {
             return Future.value(

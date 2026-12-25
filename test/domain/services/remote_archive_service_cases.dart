@@ -290,11 +290,6 @@ List<String> _shellWords(String command) {
   return words;
 }
 
-class _MockSshClient extends Mock implements SSHClient {
-  @override
-  Future<void> close() async {}
-}
-
 /// An exec channel whose stdout the test feeds and whose stdin it reads.
 ({
   MockSessionWithChannel exec,
@@ -420,7 +415,7 @@ void registerDomainServicesRemoteArchiveServiceTests() {
       tearDown(resetQueuedSshExecsForTesting);
 
       test('the login shell only ever sees the fixed command line', () async {
-        final client = _MockSshClient();
+        final client = ClosableMockSshClient();
         final channel = _execChannel();
         final commandLines = <String>[];
         when(() => client.execute(any(), pty: any(named: 'pty')))

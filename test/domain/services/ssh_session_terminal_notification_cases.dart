@@ -8,17 +8,10 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/terminal_graphics.dart';
+import '../../helpers/test_fixtures.dart';
 
-SshSession _session() => SshSession(
-  connectionId: 1,
-  hostId: 1,
-  client: MockSshClient(),
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'demo',
-  ),
-);
+SshSession _session() => testSshSession(MockSshClient());
 
 const _inlinePngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUB'
@@ -37,13 +30,7 @@ void registerDomainServicesSshSessionTerminalNotificationTests() {
         'doNotMoveCursor=1:$_inlinePngBase64',
       ]);
 
-      for (
-        var attempt = 0;
-        attempt < 20 && !terminal.graphics.hasPlacements;
-        attempt += 1
-      ) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
+      await waitForPlacement(terminal);
       expect(terminal.graphics.placements, hasLength(1));
       expect(terminal.graphics.placements.single.cols, 2);
     });

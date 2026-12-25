@@ -12,7 +12,8 @@ import 'package:dartssh2/src/message/msg_kex.dart';
 import 'package:dartssh2/src/message/msg_kex_ecdh.dart';
 import 'package:dartssh2/src/sftp/sftp_packet.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
-import 'package:dartssh2/src/ssh_client.dart' show clientTestHooks;
+import 'package:dartssh2/src/ssh_client.dart'
+    show SSHClientTestHooks, clientTestHooks;
 import 'package:dartssh2/src/ssh_keepalive.dart';
 import 'package:dartssh2/src/ssh_kex_utils.dart';
 import 'package:dartssh2/src/ssh_message.dart';
@@ -26,6 +27,48 @@ import 'package:dartssh2/src/utils/windows_aes_gcm.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pointycastle/export.dart';
+
+/// A client that is signed in over a plaintext transport, without a server.
+Future<({_SilentSshSocket socket, SSHClient client, SSHClientTestHooks hooks})>
+_authenticatedClient({
+  String remoteVersion = 'SSH-2.0-OpenSSH_9.5',
+  bool pipelineChannelRequests = false,
+}) async {
+  final socket = _SilentSshSocket();
+  final client = SSHClient(
+    socket,
+    username: 'tester',
+    keepAliveInterval: null,
+    disableHostkeyVerification: true,
+    pipelineChannelRequests: pipelineChannelRequests,
+  );
+  client.authenticated.ignore();
+  client.done.ignore();
+  addTearDown(() => SSHClient.destroySocket(client));
+  final hooks = clientTestHooks(client);
+  transportTestHooks(hooks.transport)
+    ..remoteVersion = remoteVersion
+    ..kexInProgress = false;
+  hooks.handleTransportReady();
+  hooks.transport.onMessage!(Uint8List.fromList([52])); // USERAUTH_SUCCESS
+  await client.authenticated;
+  return (socket: socket, client: client, hooks: hooks);
+}
+
+/// An SSH_MSG_IGNORE packet with a payload of 32 KiB.
+Uint8List _largeIgnoreFrame() {
+  const ignoreDataLen = 32763;
+  const payloadLen = 5 + ignoreDataLen; // 32768
+  const paddingLen = 11; // 4 + 1 + 32768 + 11 = 32784 (multiple of 8)
+  const packetLen = 1 + payloadLen + paddingLen;
+  final frame = Uint8List(4 + packetLen);
+  ByteData.sublistView(frame)
+    ..setUint32(0, packetLen)
+    ..setUint32(6, ignoreDataLen);
+  frame[4] = paddingLen;
+  frame[5] = 2; // SSH_MSG_IGNORE
+  return frame;
+}
 
 class _SilentSshSocket implements SSHSocket {
   _SilentSshSocket() {
@@ -683,24 +726,7 @@ void registerDomainServicesSshTransportPerfTests() {
       test(
         'a failed channel open write reports only to the SFTP caller',
         () async {
-          final socket = _SilentSshSocket();
-          final client = SSHClient(
-            socket,
-            username: 'tester',
-            keepAliveInterval: null,
-            disableHostkeyVerification: true,
-          );
-          client.done.ignore();
-          addTearDown(() => SSHClient.destroySocket(client));
-          final hooks = clientTestHooks(client);
-          transportTestHooks(hooks.transport)
-            ..remoteVersion = 'SSH-2.0-OpenSSH_9.5'
-            ..kexInProgress = false;
-          hooks.handleTransportReady();
-          hooks.transport.onMessage!(
-            Uint8List.fromList([52]),
-          ); // USERAUTH_SUCCESS
-          await client.authenticated;
+          final (:socket, :client, :hooks) = await _authenticatedClient();
 
           // The socket can reject a write before the transport sees it close.
           await socket.sink.close();
@@ -932,24 +958,10 @@ void registerDomainServicesSshTransportPerfTests() {
         test(
           'a revoked share sends no exec on a late SSH channel (pipeline=$pipeline, signIn=$signIn)',
           () async {
-            final socket = _SilentSshSocket();
-            final client = SSHClient(
-              socket,
-              username: 'tester',
-              keepAliveInterval: null,
-              disableHostkeyVerification: true,
+            final (:socket, :client, :hooks) = await _authenticatedClient(
+              remoteVersion: 'SSH-2.0-OpenSSH_9.9',
               pipelineChannelRequests: pipeline,
             );
-            client.authenticated.ignore();
-            client.done.ignore();
-            addTearDown(() => SSHClient.destroySocket(client));
-            final hooks = clientTestHooks(client);
-            transportTestHooks(hooks.transport)
-              ..remoteVersion = 'SSH-2.0-OpenSSH_9.9'
-              ..kexInProgress = false;
-            hooks.handleTransportReady();
-            hooks.transport.onMessage!(Uint8List.fromList([52]));
-            await client.authenticated;
             var cancelled = false;
             final rejected = expectLater(
               client.execute(
@@ -1012,17 +1024,7 @@ void registerDomainServicesSshTransportPerfTests() {
         addTearDown(() => SSHClient.destroySocket(client));
 
         final tHooks = transportTestHooks(clientTestHooks(client).transport);
-        // Build a 32 KiB SSH_MSG_IGNORE packet (payload = 32768 bytes, padding = 7).
-        const ignoreDataLen = 32763;
-        const payloadLen = 5 + ignoreDataLen; // 32768
-        const paddingLen = 11; // 4 + 1 + 32768 + 11 = 32784 (multiple of 8)
-        const packetLen = 1 + payloadLen + paddingLen;
-        final frame = Uint8List(4 + packetLen);
-        ByteData.sublistView(frame)
-          ..setUint32(0, packetLen)
-          ..setUint32(6, ignoreDataLen);
-        frame[4] = paddingLen;
-        frame[5] = 2; // SSH_MSG_IGNORE
+        final frame = _largeIgnoreFrame();
 
         // Queue 6 packets (~192 KiB > 128 KiB drain budget).
         for (var i = 0; i < 6; i++) {
@@ -1055,16 +1057,7 @@ void registerDomainServicesSshTransportPerfTests() {
         addTearDown(() => SSHClient.destroySocket(client));
 
         final tHooks = transportTestHooks(clientTestHooks(client).transport);
-        const ignoreDataLen = 32763;
-        const payloadLen = 5 + ignoreDataLen;
-        const paddingLen = 11;
-        const packetLen = 1 + payloadLen + paddingLen;
-        final frame = Uint8List(4 + packetLen);
-        ByteData.sublistView(frame)
-          ..setUint32(0, packetLen)
-          ..setUint32(6, ignoreDataLen);
-        frame[4] = paddingLen;
-        frame[5] = 2; // SSH_MSG_IGNORE
+        final frame = _largeIgnoreFrame();
 
         // Complete the version banner first (so _processVersionExchange sees
         // a normal-sized banner), then deliver 6 packets (~192 KiB > 128 KiB
@@ -1090,26 +1083,9 @@ void registerDomainServicesSshTransportPerfTests() {
       test(
         'SSHClient sends CHANNEL_CLOSE when a session setup request is refused',
         () async {
-          final socket = _SilentSshSocket();
-          final client = SSHClient(
-            socket,
-            username: 'tester',
-            keepAliveInterval: null,
-            disableHostkeyVerification: true,
+          final (:socket, :client, :hooks) = await _authenticatedClient(
+            remoteVersion: 'SSH-2.0-OpenSSH_for_Windows_9.5',
           );
-          client.authenticated.ignore();
-          client.done.ignore();
-          addTearDown(() => SSHClient.destroySocket(client));
-
-          final hooks = clientTestHooks(client);
-          transportTestHooks(hooks.transport)
-            ..remoteVersion = 'SSH-2.0-OpenSSH_for_Windows_9.5'
-            ..kexInProgress = false;
-          hooks.handleTransportReady();
-          hooks.transport.onMessage!(
-            Uint8List.fromList([52]),
-          ); // USERAUTH_SUCCESS
-          await client.authenticated;
 
           final shellFuture = SSHClient.withoutChannelRequestPipelining(
             client,

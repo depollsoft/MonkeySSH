@@ -22,6 +22,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/test_fixtures.dart';
 
 const _ed25519 =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyzmuYFVXnOvGclmhCuS6X1QWypbVXqzlWgC5mOZJyp';
@@ -95,25 +96,12 @@ Future<_ShellResult> _runInstall(
   return _ShellResult(result.stdout, home);
 }
 
-Host _savedHost({String username = 'secret-user'}) => Host(
+Host _savedHost({String username = 'secret-user'}) => testHost(
   id: 3,
   label: 'target',
   hostname: 'secret-host.example.com',
   port: 2222,
   username: username,
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 /// Registers tests from authorized_key_install_service_test.dart.

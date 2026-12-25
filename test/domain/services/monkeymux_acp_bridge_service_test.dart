@@ -2025,7 +2025,7 @@ void main() {
     final session = _sshSession(client)
       ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
       ..remoteMuxSessionName = 'work';
-    final mux = _MockMonkeyMuxService();
+    final mux = MockMonkeyMuxService();
     when(
       () => mux.startAcpBridge(
         session,
@@ -2041,13 +2041,7 @@ void main() {
       const MonkeyMuxInstallException(monkeyMuxCursorKeychainLockedMessage),
     );
     final service = MonkeyMuxAcpBridgeService(
-      installer: _FakeInstaller(
-        const MonkeyMuxInstallation(
-          executablePath: '/home/demo/.monkeyssh/monkeymux',
-          platform: 'darwin-arm64',
-          version: 'test',
-        ),
-      ),
+      installer: FakeMonkeyMuxInstaller(),
       monkeyMuxService: mux,
     );
 

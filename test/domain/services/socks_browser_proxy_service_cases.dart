@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
 
+import '../../helpers/fake_server_socket.dart';
+
 const _channel = MethodChannel(SocksBrowserProxyService.channelName);
 const _sinkPort = 9;
 // Saved forward ids of two SOCKS rules.
@@ -406,11 +408,11 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
     group('iOS sink', () {
       test('a lost sink is replaced and the proxy moved off it', () async {
         handle((_) async => null);
-        final sinks = <_FakeSink>[];
+        final sinks = <FakeServerSocket>[];
         final proxy = SocksBrowserProxyService(
           platform: TargetPlatform.iOS,
           bindSink: () async {
-            final sink = _FakeSink(50000 + sinks.length);
+            final sink = FakeServerSocket(50000 + sinks.length);
             sinks.add(sink);
             return sink;
           },
@@ -439,11 +441,11 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
             }
             return null;
           });
-          final sinks = <_FakeSink>[];
+          final sinks = <FakeServerSocket>[];
           final proxy = SocksBrowserProxyService(
             platform: TargetPlatform.iOS,
             bindSink: () async {
-              final sink = _FakeSink(50020 + sinks.length);
+              final sink = FakeServerSocket(50020 + sinks.length);
               sinks.add(sink);
               return sink;
             },
@@ -475,7 +477,7 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
             if (attempts == 1) {
               throw const SocketException('too many open files');
             }
-            return _FakeSink(50010);
+            return FakeServerSocket(50010);
           },
         );
 
@@ -487,36 +489,4 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
       });
     });
   });
-}
-
-/// A sink listener whose accept stream the test can fail, like iOS
-/// reclaiming it.
-class _FakeSink extends Stream<Socket> implements ServerSocket {
-  _FakeSink(this.port);
-
-  // Ended by the test, or left open when the test finishes.
-  // ignore: close_sinks
-  final connections = StreamController<Socket>();
-
-  @override
-  final int port;
-
-  @override
-  InternetAddress get address => InternetAddress.loopbackIPv4;
-
-  @override
-  StreamSubscription<Socket> listen(
-    void Function(Socket event)? onData, {
-    Function? onError,
-    void Function()? onDone,
-    bool? cancelOnError,
-  }) => connections.stream.listen(
-    onData,
-    onError: onError,
-    onDone: onDone,
-    cancelOnError: cancelOnError,
-  );
-
-  @override
-  Future<ServerSocket> close() async => this;
 }

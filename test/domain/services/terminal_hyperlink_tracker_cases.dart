@@ -192,18 +192,14 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
       test(
         'prunes detached hyperlinks while processing later OSC 8 output',
         () {
-          terminal = Terminal(maxLines: 200);
-          tracker = TerminalHyperlinkTracker()..attach(terminal);
-          terminal
-            ..onPrivateOSC = tracker.handlePrivateOsc
-            ..write(
-              [
-                '\u001b]8;;https://example.com/one\u0007',
-                'one',
-                '\u001b]8;;\u0007\n',
-                for (var i = 0; i < 220; i++) 'filler $i\n',
-              ].join(),
-            );
+          terminal.write(
+            [
+              '\u001b]8;;https://example.com/one\u0007',
+              'one',
+              '\u001b]8;;\u0007\n',
+              for (var i = 0; i < 220; i++) 'filler $i\n',
+            ].join(),
+          );
 
           expect(tracker.trackedHyperlinkCount, 1);
 

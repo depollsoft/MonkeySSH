@@ -711,7 +711,7 @@ class _PortWatcher {
   _PortWatcher([SshSession? session])
     : session =
           session ??
-          _testSession(
+          testSshSession(
             MockSshClient(),
             connectionId: 7,
             hostname: 'dev.example.com',
@@ -761,7 +761,7 @@ class _StartupThenLoginShell {
   final startup = _RemoteChannel();
   final login = _RemoteChannel();
   final _loginOpen = Completer<SSHSession>();
-  late final session = _testSession(client, hostId: 2, hostname: 'example.com');
+  late final session = testSshSession(client, hostId: 2);
 
   Future<SSHSession> openStartup() => session.getShell(
     pty: _pty,
@@ -1398,19 +1398,6 @@ String _structurallyValidInvalidEncryptedSecret() {
   return 'ENCv1:${base64Url.encode(utf8.encode(jsonEncode(envelope)))}';
 }
 
-SshSession _testSession(
-  SSHClient client, {
-  int connectionId = 1,
-  int hostId = 42,
-  String hostname = 'host.example.com',
-  String username = 'tester',
-}) => SshSession(
-  connectionId: connectionId,
-  hostId: hostId,
-  client: client,
-  config: SshConnectionConfig(hostname: hostname, port: 22, username: username),
-);
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   registerFallbackValue(const SSHPtyConfig());
@@ -1541,7 +1528,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('builds a valid persistent POSIX watcher command', () async {
-      final session = _testSession(
+      final session = testSshSession(
         MockSshClient(),
         connectionId: 7,
         hostname: 'dev.example.com',
@@ -1565,7 +1552,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final client = MockSshClient();
       when(() => client.remoteVersion)
           .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-      final session = _testSession(
+      final session = testSshSession(
         client,
         connectionId: 7,
         hostname: 'dev.example.com',
@@ -1605,7 +1592,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         client: MockSshClient(),
         config: config,
       );
-      final differentHost = _testSession(
+      final differentHost = testSshSession(
         MockSshClient(),
         hostId: 43,
         hostname: 'other.example.com',
@@ -1625,7 +1612,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           );
           when(() => client.execute(any(), pty: any(named: 'pty')))
               .thenThrow(Exception('watcher unavailable'));
-          final session = _testSession(client)
+          final session = testSshSession(client)
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'work';
           final mux = MockMonkeyMuxService();
@@ -1686,14 +1673,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('rejects listener scans that end without a completion marker', () {
       final client = MockSshClient();
-      final execSession = MockSessionWithChannel();
-      _stubSessionStreams(
-        execSession,
-        stdout: 'LISTEN 0 4096 127.0.0.1:3000 0.0.0.0:*\n',
+      final execSession = execOutput(
+        'LISTEN 0 4096 127.0.0.1:3000 0.0.0.0:*\n',
       );
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => execSession);
-      final session = _testSession(
+      final session = testSshSession(
         client,
         hostId: 7,
         hostname: 'dev.example.com',
@@ -1710,7 +1695,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final execSession = execOutput('__monkeyssh_port_discovery_done__\n');
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => execSession);
-      final session = _testSession(
+      final session = testSshSession(
         client,
         connectionId: 7,
         hostname: 'dev.example.com',
@@ -1744,7 +1729,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'keeps mux process roots while automatic forwarding is disabled',
       () async {
-        final session = _testSession(
+        final session = testSshSession(
           MockSshClient(),
           connectionId: 7,
           hostname: 'dev.example.com',
@@ -1868,7 +1853,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('binds detected ports under the host proxy domain', () async {
-      final session = _testSession(
+      final session = testSshSession(
         MockSshClient(),
         hostId: 7,
         hostname: 'dev.example.com',
@@ -1905,7 +1890,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'keeps an automatic tunnel when a saved replacement cannot bind',
       () async {
-        final session = _testSession(
+        final session = testSshSession(
           MockSshClient(),
           hostId: 7,
           hostname: 'dev.example.com',
@@ -2076,7 +2061,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final opening = Completer<SSHSession>();
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) => opening.future);
-      final session = _testSession(client);
+      final session = testSshSession(client);
 
       final started = session.startAutomaticPortForwardWatcher(generation: 0);
       await tester.pump(const Duration(seconds: 11));
@@ -2150,7 +2135,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       var watcherCount = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => channels[watcherCount++].exec);
-      final session = _testSession(
+      final session = testSshSession(
         client,
         connectionId: 7,
         hostname: 'dev.example.com',
@@ -2270,11 +2255,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
   });
 
   test('session keeps MonkeyMux host resize gating for terminal lifetime', () {
-    final session = _testSession(
-      MockSshClient(),
-      hostId: 1,
-      hostname: 'example.com',
-    );
+    final session = testSshSession(MockSshClient());
     final terminal = session.getOrCreateTerminal()
       ..resize(80, 24)
       ..write('\x1b[?8;30;100t');
@@ -3174,11 +3155,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     tearDown(resetQueuedSshExecsForTesting);
 
     test('notifies preview listeners when the terminal theme changes', () {
-      final session = _testSession(
-        MockSshClient(),
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(MockSshClient(), hostId: 2);
       var notificationCount = 0;
 
       session
@@ -3194,7 +3171,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('forwards execute requests with an optional PTY config', () async {
       final client = MockSshClient();
       final execSession = MockSessionWithChannel();
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final session = testSshSession(client, hostId: 2);
 
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => execSession);
@@ -3216,7 +3193,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('opens interactive shells with a truecolor login bootstrap', () async {
       final client = MockSshClient();
       final shell = MockSessionWithChannel();
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final session = testSshSession(client, hostId: 2);
       const pty = SSHPtyConfig(width: 120, height: 30);
 
       when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -3238,7 +3215,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('opens commands without an outer PTY when requested', () async {
       final client = MockSshClient();
       final shell = MockSessionWithChannel();
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final session = testSshSession(client, hostId: 2);
       const pty = SSHPtyConfig(width: 120, height: 30);
 
       when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -3271,11 +3248,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final shell = MockSessionWithChannel();
         final stdoutController = StreamController<Uint8List>();
         final writes = <String>[];
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
+        final session = testSshSession(client, hostId: 2);
         const pty = SSHPtyConfig(
           width: 48,
           height: 36,
@@ -3325,11 +3298,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final client = MockSshClient();
         final shell = MockSessionWithChannel();
         final shellDone = Completer<void>();
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
+        final session = testSshSession(client, hostId: 2);
 
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async => shell);
@@ -3376,11 +3345,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         when(() => shell.stdout).thenAnswer((_) => const Stream.empty());
         when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
         when(() => shell.done).thenAnswer((_) => Completer<void>().future);
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
+        final session = testSshSession(client, hostId: 2);
 
         final terminal = session.getOrCreateTerminal();
         expect(terminal.kittyGraphicsEnabled, isFalse);
@@ -3400,7 +3365,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     // its images through a replay of the window it shows (a reopen) and
     // drops them, before the replay's own, for another window.
     test('MonkeyMux replay tags keep or drop the shown images', () async {
-      final session = _testSession(MockSshClient());
+      final session = testSshSession(MockSshClient());
       final terminal = session.getOrCreateTerminal()..resize(20, 6);
       int anchors() => [
         for (var row = 0; row < terminal.mainBuffer.lines.length; row++)
@@ -3430,7 +3395,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     // window starts without them, since one without shell integration, or
     // with no exit status yet, sends nothing that would replace them.
     test('MonkeyMux replay tags of another window drop its shell status', () {
-      final session = _testSession(MockSshClient());
+      final session = testSshSession(MockSshClient());
       final terminal = session.getOrCreateTerminal()..resize(20, 6);
       String tag(String window) =>
           '\x1b]$monkeyMuxReplayWindowOsc;window=srv:$window\x1b\\';
@@ -3614,11 +3579,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       () async {
         final client = MockSshClient();
         final shell = MockSessionWithChannel();
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
+        final session = testSshSession(client, hostId: 2);
         const pty = SSHPtyConfig(width: 120, height: 30);
 
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -3643,7 +3604,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('requests terminal capability env on Windows remotes', () async {
       final client = MockSshClient();
       final shell = execOutput('');
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final session = testSshSession(client, hostId: 2);
       const pty = SSHPtyConfig(width: 120, height: 30);
       final terminalCapabilityEnvironment = {
         'COLORTERM': 'truecolor',
@@ -3683,7 +3644,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     Future<(SshSession, String)> openWindowsShell(String shellName) async {
       final client = MockSshClient();
       final shell = execOutput('');
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final session = testSshSession(client, hostId: 2);
       addTearDown(() => session.closeShell(waitForStreams: false));
       when(() => client.remoteVersion)
           .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
@@ -3746,12 +3707,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('retries transient SFTP channel open failures', () async {
       final client = MockSshClient();
       final sftp = MockSftpClient();
-      final session = _testSession(
-        client,
-        connectionId: 11,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 11, hostId: 2);
       var openAttempts = 0;
 
       when(client.sftp).thenAnswer((_) {
@@ -3771,12 +3727,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('discarding SFTP consumes close errors after disconnect', () async {
       final client = MockSshClient();
       final sftp = MockSftpClient();
-      final session = _testSession(
-        client,
-        connectionId: 11,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 11, hostId: 2);
 
       when(client.sftp).thenAnswer((_) async => sftp);
       when(sftp.close).thenAnswer(
@@ -3792,12 +3743,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('does not retry non-transient SFTP channel open failures', () async {
       final client = MockSshClient();
-      final session = _testSession(
-        client,
-        connectionId: 11,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 11, hostId: 2);
       var openAttempts = 0;
 
       when(client.sftp).thenAnswer((_) {
@@ -3813,12 +3759,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('runs queued exec work against the session connection', () async {
       final client = MockSshClient();
-      final session = _testSession(
-        client,
-        connectionId: 9,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 9, hostId: 2);
       final completers = List.generate(3, (_) => Completer<int>());
       final started = <int>[];
       final futures = [
@@ -3951,12 +3892,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final stderr = StreamController<Uint8List>();
       final done = Completer<void>();
       final shellWrites = <List<int>>[];
-      final session = _testSession(
-        client,
-        connectionId: 91,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 91, hostId: 2);
 
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => shell);
@@ -6876,7 +6812,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           () async {
             final client = MockSshClient();
             final forward = _SingleCloseForwardChannel();
-            final session = _testSession(client);
+            final session = testSshSession(client);
             final channelBytes = <int>[];
             final channelDone = Completer<void>();
             final channelSubscription = forward._sinkController.stream.listen(
@@ -6990,7 +6926,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('stopping a reverse tunnel ends its accepted connections', () async {
       final client = MockSshClient();
       final forward = _SingleCloseForwardChannel();
-      final session = _testSession(client);
+      final session = testSshSession(client);
       final remoteForward = _MockRemoteForward();
       final connections = StreamController<SSHForwardChannel>();
       final targetServer = await ServerSocket.bind(
@@ -7187,7 +7123,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
             uploaded.complete();
           });
         }
-        final session = _testSession(client);
+        final session = testSshSession(client);
         when(() => client.forwardLocal('remote.example.com', 80))
             .thenAnswer((_) {
               requested.complete();
@@ -7696,16 +7632,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final client = MockSshClient();
       final error = SSHStateError('Unexpected state');
       when(client.close).thenAnswer((_) => Future<void>.error(error));
-      final session = SshSession(
-        connectionId: 1,
-        hostId: 42,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'host',
-          port: 22,
-          username: 'tester',
-        ),
-      );
+      final session = testSshSession(client, hostId: 42);
       await expectLater(session.close(), throwsA(same(error)));
     });
 
@@ -7742,45 +7669,14 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('connectToHost uses Auto keys when host has no password', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
+      await saved.addKey('Auto Key 1');
+      await saved.addKey('Auto Key 2');
+      final hostId = await saved.addHost('auto');
 
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key 1',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 AAAA...',
-          privateKey: 'key-material-1',
-        ),
-      );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key 2',
-          keyType: 'rsa',
-          publicKey: 'ssh-rsa BBBB...',
-          privateKey: 'key-material-2',
-        ),
-      );
-      final hostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Auto Host',
-              hostname: '10.0.0.10',
-              username: 'admin',
-            ),
-          );
+      await saved.service.connectToHost(hostId);
 
-      await service.connectToHost(hostId);
-
-      final config = service.capturedConfig;
+      final config = saved.service.capturedConfig;
       expect(config, isNotNull);
       expect(config!.privateKey, isNull);
       expect(config.identityKeys, hasLength(2));
@@ -7967,28 +7863,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('buildTestConnectionConfig uses Auto keys capped at 5 when no key or password is set', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = SshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
-
+      final saved = _SavedHosts();
       for (var i = 0; i < 7; i++) {
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Auto Key $i',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 KEY$i',
-            privateKey: 'key-material-$i',
-          ),
-        );
+        await saved.addKey('Auto Key $i');
       }
 
-      final config = await service.buildTestConnectionConfig(
+      final config = await saved.service.buildTestConnectionConfig(
         hostname: '10.0.0.40',
         port: 22,
         username: 'admin',
@@ -8009,26 +7889,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'buildTestConnectionConfig skips Auto keys when a password is set',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final encryptionService = SecretEncryptionService.forTesting();
-        final hostRepo = HostRepository(db, encryptionService);
-        final keyRepo = KeyRepository(db, encryptionService);
-        final service = SshService(
-          hostRepository: hostRepo,
-          keyRepository: keyRepo,
-        );
+        final saved = _SavedHosts();
+        await saved.addKey('Unused Auto Key');
 
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Unused Auto Key',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 UNUSED',
-            privateKey: 'unused-key-material',
-          ),
-        );
-
-        final config = await service.buildTestConnectionConfig(
+        final config = await saved.service.buildTestConnectionConfig(
           hostname: '10.0.0.41',
           port: 22,
           username: 'admin',
@@ -8064,38 +7928,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('buildTestConnectionConfig falls back to Auto keys when selected key is missing', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = _CountingKeyRepository(
-        db,
-        encryptionService,
-        returnNullOnGetById: true,
-      );
-      final service = SshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
+      saved.keys.returnNullOnGetById = true;
+      final selectedKeyId = await saved.addKey('Missing Key');
+      await saved.addKey('Auto Key');
 
-      final selectedKeyId = await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Missing Key',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 MISSING',
-          privateKey: 'missing-key-material',
-        ),
-      );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key',
-          keyType: 'rsa',
-          publicKey: 'ssh-rsa AUTO',
-          privateKey: 'auto-key-material',
-        ),
-      );
-
-      final config = await service.buildTestConnectionConfig(
+      final config = await saved.service.buildTestConnectionConfig(
         hostname: '10.0.0.43',
         port: 22,
         username: 'root',
@@ -10617,13 +10455,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
   group('connection cancellation', () {
     test('cancels a stalled socket connection without waiting', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final socketRequested = Completer<void>();
       final stalledSocket = Completer<SSHSocket>();
       addTearDown(() {
         if (!stalledSocket.isCompleted) {
-          stalledSocket.complete(_FakeHostKeySocket(_ed25519HostKeyBlob([9])));
+          stalledSocket.complete(_FakeHostKeySocket(ed25519HostKeyBlob([9])));
         }
       });
       var clientFactoryCalls = 0;
@@ -10842,16 +10679,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       when(client.close).thenAnswer((_) async {});
       when(oldClient.close).thenAnswer((_) async {});
       when(replacement.close).thenAnswer((_) async {});
-      session = SshSession(
-        connectionId: 91,
-        hostId: 2,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'tester',
-        ),
-      );
+      session = testSshSession(client, connectionId: 91, hostId: 2);
     });
 
     tearDown(() => session.close());

@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/terminal_iterm2_image.dart';
 import 'package:xterm/xterm.dart';
 
+import '../../helpers/terminal_graphics.dart';
+
 // 1x1 transparent PNG.
 const _pngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUB'
@@ -27,13 +29,7 @@ void registerDomainServicesTerminalIterm2ImageTests() {
         isTrue,
       );
 
-      for (
-        var attempt = 0;
-        attempt < 20 && !terminal.graphics.hasPlacements;
-        attempt += 1
-      ) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
+      await waitForPlacement(terminal);
       expect(terminal.graphics.placements, hasLength(1));
       final placement = terminal.graphics.placements.single;
       expect(placement.cols, 8);
@@ -56,13 +52,7 @@ void registerDomainServicesTerminalIterm2ImageTests() {
           'preserveAspectRatio=0:$_pngBase64',
         ]);
 
-        for (
-          var attempt = 0;
-          attempt < 20 && !terminal.graphics.hasPlacements;
-          attempt += 1
-        ) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
+        await waitForPlacement(terminal);
         final placement = terminal.graphics.placements.single;
         expect(placement.cols, 8);
         expect(placement.rows, 3);
@@ -81,13 +71,7 @@ void registerDomainServicesTerminalIterm2ImageTests() {
         cellPixelHeight: 16,
       );
 
-      for (
-        var attempt = 0;
-        attempt < 20 && !terminal.graphics.hasPlacements;
-        attempt += 1
-      ) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
+      await waitForPlacement(terminal);
       expect(terminal.graphics.placements.single.cols, 3);
     });
 
@@ -154,13 +138,7 @@ void registerDomainServicesTerminalIterm2ImageTests() {
       expect(terminal.graphics.hasPlacements, isFalse);
 
       terminal.graphicsCommandEnd();
-      for (
-        var attempt = 0;
-        attempt < 20 && !terminal.graphics.hasPlacements;
-        attempt += 1
-      ) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
+      await waitForPlacement(terminal);
       expect(terminal.graphics.placements, hasLength(1));
     });
 

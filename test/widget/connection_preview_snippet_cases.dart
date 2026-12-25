@@ -1,7 +1,5 @@
 // ignore_for_file: public_member_api_docs
 
-import 'dart:ui' as ui;
-
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -15,6 +13,8 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_osc_color_overrides.dart';
 import 'package:monkeyssh/presentation/widgets/connection_preview_snippet.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
+
+import '../helpers/terminal_graphics.dart';
 
 /// Registers tests from connection_preview_snippet_test.dart.
 void registerWidgetConnectionPreviewSnippetTests() {
@@ -1255,11 +1255,11 @@ void registerWidgetConnectionPreviewSnippetTests() {
         final terminal = Terminal(maxLines: 100)..resize(40, 12);
         terminal.graphics.storeImageWithId(
           9,
-          _solidImage(const Color(0xFFFF0000), 32, 32),
+          solidImage(const Color(0xFFFF0000), 32, 32),
         );
         terminal
           ..write('agent output\r\n')
-          ..write(_placeholderGrid(9, cols: 8, rows: 4));
+          ..write(placeholderGrid(9, cols: 8, rows: 4));
         snapshot = SshSession.buildTerminalPreviewSnapshot(terminal)!;
       });
       expect(snapshot.images, isNotEmpty);
@@ -1324,60 +1324,3 @@ List<BoxDecoration> _boxDecorationsWithColor(
     .whereType<BoxDecoration>()
     .where((decoration) => decoration.color == color)
     .toList(growable: false);
-
-/// Kitty row/column placeholder diacritics (row/column order).
-const _kittyDiacritics = <int>[
-  0x0305,
-  0x030D,
-  0x030E,
-  0x0310,
-  0x0312,
-  0x033D,
-  0x033E,
-  0x033F,
-  0x0346,
-  0x034A,
-  0x034B,
-  0x034C,
-  0x0350,
-  0x0351,
-  0x0352,
-  0x0357,
-  0x035B,
-  0x0363,
-  0x0364,
-  0x0365,
-  0x0366,
-  0x0367,
-  0x0368,
-  0x0369,
-];
-
-ui.Image _solidImage(Color color, int width, int height) {
-  final recorder = ui.PictureRecorder();
-  ui.Canvas(recorder).drawRect(
-    Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-    Paint()..color = color,
-  );
-  return recorder.endRecording().toImageSync(width, height);
-}
-
-String _placeholderGrid(int imageId, {required int cols, required int rows}) {
-  final placeholder = String.fromCharCode(kittyGraphicsPlaceholderCodePoint);
-  final r = (imageId >> 16) & 0xFF;
-  final g = (imageId >> 8) & 0xFF;
-  final b = imageId & 0xFF;
-  final buffer = StringBuffer();
-  for (var row = 0; row < rows; row++) {
-    buffer.write('\x1b[38;2;$r;$g;${b}m');
-    for (var col = 0; col < cols; col++) {
-      buffer
-        ..write(placeholder)
-        ..writeCharCode(_kittyDiacritics[row])
-        ..writeCharCode(_kittyDiacritics[col]);
-    }
-    buffer.write('\x1b[39m');
-    if (row < rows - 1) buffer.write('\r\n');
-  }
-  return buffer.toString();
-}
