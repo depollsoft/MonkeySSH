@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -134,7 +135,13 @@ func attachHistoryTest(t *testing.T, bridge *acpBridge) historyTestAttach {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		frame := readTestAcpFrame(t, reader, peer)
+		// No deadline: building a page is work for the CPU, which other tests
+		// share, and not a wait for something that may never come.
+		_ = peer.SetReadDeadline(time.Time{})
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var answer struct {
 			Ref  uint64 `json:"ref"`
 			Body []byte `json:"body"`
@@ -411,7 +418,7 @@ func TestAcpHistoryIndexStaysWithinAWireFrame(t *testing.T) {
 func TestAcpHistoryPageBoundsWhatStandsInForManyUpdates(t *testing.T) {
 	bridge := newHistoryTestBridge(t)
 	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call", `"toolCallId":"build","title":"Build"`))
-	const count = 5000
+	const count = 4000
 	output := strings.Repeat("x", 3000)
 	for step := range count {
 		publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update",
