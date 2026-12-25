@@ -715,9 +715,10 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       );
     });
 
-    for (final (name, method, params) in [
+    for (final (name, shown, method, params) in [
       (
         'prompt of the host',
+        ['agent: Newer one', 'user: Carry on'],
         kAcpHostPromptMethod,
         const <String, Object?>{
           'sessionId': 'session-1',
@@ -728,6 +729,7 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       ),
       (
         'MCP app',
+        ['agent: Newer one'],
         kMcpUiToolEventMethod,
         const <String, Object?>{
           'eventId': 'event-1',
@@ -759,7 +761,7 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
         expect(await open(), isA<AcpSessionLaunchStarted>());
         await listening.cancel();
         expect([for (final a in host.attachments) a.resumedFrom], [3, 0]);
-        expect(conversation(), ['agent: Newer one']);
+        expect(conversation(), shown);
         expect(copies, {1});
       });
     }
