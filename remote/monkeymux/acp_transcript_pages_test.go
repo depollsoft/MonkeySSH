@@ -462,6 +462,183 @@ func TestAcpHistoryRefusesPositionsOfAReplacedConversation(t *testing.T) {
 	assertHistorySaid(t, said, want[:len(said)])
 }
 
+// publishHistoryCursors announces a cursor before the prompt of each turn.
+func publishHistoryCursors(t *testing.T, bridge *acpBridge, first, count int) {
+	t.Helper()
+	for turn := first; turn < first+count; turn++ {
+		publishTranscriptTest(t, bridge, rewindTestCursor(fmt.Sprintf("c%d", turn),
+			fmt.Sprintf(`{"type":"user_message","messageId":"u%d","position":"before"}`, turn)))
+	}
+}
+
+// historyTestCursors returns the cursors frames announce, and the rest.
+func historyTestCursors(t *testing.T, frames []json.RawMessage) (cursors []string, rest []json.RawMessage) {
+	t.Helper()
+	for _, frame := range frames {
+		var notification struct {
+			Params struct {
+				Update struct {
+					Cursor string `json:"cursorId"`
+				} `json:"update"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(frame, &notification); err != nil {
+			t.Fatal(err)
+		}
+		if id := notification.Params.Update.Cursor; id != "" {
+			cursors = append(cursors, id)
+		} else {
+			rest = append(rest, frame)
+		}
+	}
+	return cursors, rest
+}
+
+func TestAcpHistoryPagesBringTheCursorsOfTheirMessages(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 60, 100*1024)
+	publishHistoryCursors(t, bridge, 0, 60)
+	attach := attachHistoryTest(t, bridge)
+	inTail, tail := historyTestCursors(t, attach.frames)
+	first := historyTestSaid(t, tail)[0]
+	if len(inTail) == 0 || len(inTail) > 20 || "prompt "+inTail[0][1:] != first {
+		t.Fatalf("the attach starts with %q and has cursors %q", first, inTail)
+	}
+	index := attach.anchorAt(t, acpHistoryAnchor{Prompt: first})
+	cursors := inTail
+	for before := index.AnchorStart; ; {
+		page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &before})
+		inPage, rest := historyTestCursors(t, page.Frames)
+		if said := historyTestSaid(t, rest)[0]; "prompt "+inPage[0][1:] != said {
+			t.Fatalf("the page starts with %q and has cursors %q", said, inPage)
+		}
+		cursors = append(inPage, cursors...)
+		before = page.From
+		if page.First {
+			break
+		}
+	}
+	for turn, cursor := range cursors {
+		if cursor != fmt.Sprintf("c%d", turn) {
+			t.Fatalf("cursor %d is %s", turn, cursor)
+		}
+	}
+	if len(cursors) != 60 {
+		t.Errorf("%d cursors", len(cursors))
+	}
+}
+
+func TestAcpHistoryPositionsBeforeARewindHold(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 40, 100*1024)
+	publishHistoryCursors(t, bridge, 0, 40)
+	attach := attachHistoryTest(t, bridge)
+	before := attach.request(acpHistoryRequest{Op: "index"})
+	keptSince := func(epoch uint64) *uint64 {
+		t.Helper()
+		return attachHistoryTest(t, bridge).request(acpHistoryRequest{Op: "index", Since: &epoch}).Kept
+	}
+	if kept := keptSince(before.Epoch); kept == nil || *kept != bridge.transcript.serial {
+		t.Fatalf("kept = %v with nothing removed", kept)
+	}
+	if kept := keptSince(before.Epoch + 1); kept != nil {
+		t.Fatalf("kept %d since an epoch that is not here yet", *kept)
+	}
+
+	publishTranscriptTest(t, bridge, rewindTestRewound("c20"))
+	publishHistoryTurns(t, bridge, 50, 3, 10)
+	if kept := keptSince(before.Epoch); kept == nil || *kept != before.Prompts[20].Start {
+		t.Fatalf("kept = %v, want %d", kept, before.Prompts[20].Start)
+	}
+	// The earliest of several counts, and only those since.
+	between := bridge.transcript.epoch
+	publishHistoryCursors(t, bridge, 51, 1)
+	publishTranscriptTest(t, bridge, rewindTestRewound("c51"))
+	if kept := keptSince(before.Epoch); kept == nil || *kept != before.Prompts[20].Start {
+		t.Fatalf("kept = %v after a later rewind, want %d", kept, before.Prompts[20].Start)
+	}
+	publishTranscriptTest(t, bridge, rewindTestRewound("c10"))
+	last := bridge.transcript.epoch
+	publishHistoryCursors(t, bridge, 5, 1)
+	publishTranscriptTest(t, bridge, rewindTestMessage("agent_message_chunk", "late", "late"))
+	for _, since := range []uint64{before.Epoch, between} {
+		if kept := keptSince(since); kept == nil || *kept != before.Prompts[10].Start {
+			t.Fatalf("kept = %v, want %d", kept, before.Prompts[10].Start)
+		}
+	}
+	if kept := keptSince(last); kept == nil || *kept != bridge.transcript.serial {
+		t.Fatalf("kept = %v since the last rewind", kept)
+	}
+	// What another chat on the bridge does is no matter here.
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"other","method":"session/load","params":{"sessionId":"other"}}`)
+	publishTranscriptTest(t, bridge, sessionChunk("other", "hello"))
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"other","result":{}}`)
+	if bridge.transcript.epoch == last {
+		t.Fatal("the other chat was not loaded")
+	}
+	if kept := keptSince(last); kept == nil || *kept != bridge.transcript.serial {
+		t.Fatalf("kept = %v since another chat was loaded", kept)
+	}
+
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":"root"}}`)
+	publishHistoryTurns(t, bridge, 0, 5, 10)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
+	if kept := keptSince(last); kept == nil || *kept != 0 {
+		t.Fatalf("kept = %v of a replaced conversation", kept)
+	}
+	for range acpTranscriptEpochsMax {
+		bridge.mu.Lock()
+		bridge.beginEpochLocked(acpTranscriptEpoch{sessionID: "other"})
+		bridge.mu.Unlock()
+	}
+	if kept := keptSince(last); kept != nil {
+		t.Fatalf("kept %d since an epoch long gone", *kept)
+	}
+}
+
+func TestAcpHistoryPageEndsWhereARewindTookPlace(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	want := publishHistoryTurns(t, bridge, 0, 60, 100*1024)
+	publishHistoryCursors(t, bridge, 0, 60)
+	attach := attachHistoryTest(t, bridge)
+	rewound := func(cursor string) acpHistoryReply {
+		t.Helper()
+		// The view need not know the epoch.
+		return attachHistoryTest(t, bridge).request(acpHistoryRequest{Op: "page", Rewound: cursor})
+	}
+	if page := attach.request(acpHistoryRequest{Op: "page", Rewound: "c20"}); !page.Stale {
+		t.Fatal("got a page for a rewind that has not happened")
+	}
+	publishTranscriptTest(t, bridge, rewindTestRewound("c20"))
+	publishHistoryTurns(t, bridge, 70, 2, 10)
+	// It goes on with a tool call from before.
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update", `"toolCallId":"t19","status":"failed"`))
+
+	page := rewound("c20")
+	cursors, frames := historyTestCursors(t, page.Frames)
+	said := historyTestSaid(t, frames)
+	assertHistorySaid(t, said, want[20*4-len(said):20*4])
+	if page.Epoch != bridge.transcript.epoch || page.First || len(said) < 4 {
+		t.Errorf("epoch = %d, first = %v, %d messages", page.Epoch, page.First, len(said))
+	}
+	if cursors[len(cursors)-1] != "c19" {
+		t.Errorf("cursors = %q", cursors)
+	}
+
+	// A rewind to the start leaves nothing.
+	publishTranscriptTest(t, bridge, rewindTestRewound("c0"))
+	if page := rewound("c0"); page.Stale || !page.First || len(page.Frames) != 0 {
+		t.Errorf("stale = %v, first = %v, %d frames", page.Stale, page.First, len(page.Frames))
+	}
+
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":"root"}}`)
+	publishHistoryTurns(t, bridge, 0, 5, 10)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
+	if page := rewound("c0"); !page.Stale {
+		t.Error("got a page of a replaced conversation")
+	}
+}
+
 func TestAcpHistoryFailedLoadKeepsTheEarlierConversation(t *testing.T) {
 	bridge := newHistoryTestBridge(t)
 	publishHistoryTurns(t, bridge, 0, 100, 100*1024)
