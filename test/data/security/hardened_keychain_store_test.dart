@@ -9,27 +9,44 @@ import 'package:monkeyssh/data/security/hardened_keychain_store.dart';
 
 class _MockSecureStorage extends Mock implements FlutterSecureStorage {}
 
+const _loginKeychain = MacOsOptions(usesDataProtectionKeychain: false);
+
+final _missingEntitlement = PlatformException(
+  code: 'Unexpected security result code',
+  message: "Code: -34018, Message: A required entitlement isn't present",
+  details: -34018,
+);
+
 void main() {
   group('HardenedKeychainStore on macOS', () {
+    late _MockSecureStorage storage;
+
+    setUp(() {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      storage = _MockSecureStorage();
+    });
+
+    When<Future<String?>> whenRead(String key, MacOsOptions options) =>
+        when(() => storage.read(key: key, mOptions: options));
+
+    When<Future<void>> whenWrite(
+      String key,
+      String value,
+      MacOsOptions options,
+    ) => when(() => storage.write(key: key, value: value, mOptions: options));
+
     test(
       'uses default data-protection keychain options when available',
       () async {
-        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-        addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
-        final storage = _MockSecureStorage();
-        when(
-          () => storage.read(
-            key: 'test_key',
-            mOptions: MacOsOptions.defaultOptions,
-          ),
+        whenRead(
+          'test_key',
+          MacOsOptions.defaultOptions,
         ).thenAnswer((_) async => 'secret-value');
-        when(
-          () => storage.write(
-            key: 'test_key',
-            value: 'new-value',
-            mOptions: MacOsOptions.defaultOptions,
-          ),
+        whenWrite(
+          'test_key',
+          'new-value',
+          MacOsOptions.defaultOptions,
         ).thenAnswer((_) async {});
 
         final store = HardenedKeychainStore(storage);
@@ -49,49 +66,23 @@ void main() {
     test(
       'falls back to login keychain on errSecMissingEntitlement (-34018)',
       () async {
-        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-        addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
-        final storage = _MockSecureStorage();
-        when(
-          () => storage.read(
-            key: 'test_key',
-            mOptions: MacOsOptions.defaultOptions,
-          ),
-        ).thenThrow(
-          PlatformException(
-            code: 'Unexpected security result code',
-            message:
-                "Code: -34018, Message: A required entitlement isn't present",
-            details: -34018,
-          ),
-        );
-        when(
-          () => storage.read(
-            key: 'test_key',
-            mOptions: const MacOsOptions(usesDataProtectionKeychain: false),
-          ),
+        whenRead(
+          'test_key',
+          MacOsOptions.defaultOptions,
+        ).thenThrow(_missingEntitlement);
+        whenRead(
+          'test_key',
+          _loginKeychain,
         ).thenAnswer((_) async => 'secret-value');
-
-        when(
-          () => storage.write(
-            key: 'test_key',
-            value: 'new-value',
-            mOptions: MacOsOptions.defaultOptions,
-          ),
-        ).thenThrow(
-          PlatformException(
-            code: 'Unexpected security result code',
-            message: 'Code: -34018',
-            details: -34018,
-          ),
-        );
-        when(
-          () => storage.write(
-            key: 'test_key',
-            value: 'new-value',
-            mOptions: const MacOsOptions(usesDataProtectionKeychain: false),
-          ),
+        whenWrite(
+          'test_key',
+          'new-value',
+          MacOsOptions.defaultOptions,
+        ).thenThrow(_missingEntitlement);
+        whenWrite(
+          'test_key',
+          'new-value',
+          _loginKeychain,
         ).thenAnswer((_) async {});
 
         final store = HardenedKeychainStore(storage);
@@ -102,35 +93,25 @@ void main() {
           () => storage.write(
             key: 'test_key',
             value: 'new-value',
-            mOptions: const MacOsOptions(usesDataProtectionKeychain: false),
+            mOptions: _loginKeychain,
           ),
         ).called(1);
       },
     );
 
     test('migrates secret from login keychain when data-protection lookup returns null', () async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
-      final storage = _MockSecureStorage();
-      when(
-        () => storage.read(
-          key: 'master_key',
-          mOptions: MacOsOptions.defaultOptions,
-        ),
+      whenRead(
+        'master_key',
+        MacOsOptions.defaultOptions,
       ).thenAnswer((_) async => null);
-      when(
-        () => storage.read(
-          key: 'master_key',
-          mOptions: const MacOsOptions(usesDataProtectionKeychain: false),
-        ),
+      whenRead(
+        'master_key',
+        _loginKeychain,
       ).thenAnswer((_) async => 'legacy-login-secret');
-      when(
-        () => storage.write(
-          key: 'master_key',
-          value: 'legacy-login-secret',
-          mOptions: MacOsOptions.defaultOptions,
-        ),
+      whenWrite(
+        'master_key',
+        'legacy-login-secret',
+        MacOsOptions.defaultOptions,
       ).thenAnswer((_) async {});
 
       final store = HardenedKeychainStore(storage);
@@ -148,35 +129,19 @@ void main() {
     test(
       'returns login keychain secret if migration write throws -34018',
       () async {
-        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-        addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
-        final storage = _MockSecureStorage();
-        when(
-          () => storage.read(
-            key: 'master_key',
-            mOptions: MacOsOptions.defaultOptions,
-          ),
+        whenRead(
+          'master_key',
+          MacOsOptions.defaultOptions,
         ).thenAnswer((_) async => null);
-        when(
-          () => storage.read(
-            key: 'master_key',
-            mOptions: const MacOsOptions(usesDataProtectionKeychain: false),
-          ),
+        whenRead(
+          'master_key',
+          _loginKeychain,
         ).thenAnswer((_) async => 'legacy-login-secret');
-        when(
-          () => storage.write(
-            key: 'master_key',
-            value: 'legacy-login-secret',
-            mOptions: MacOsOptions.defaultOptions,
-          ),
-        ).thenThrow(
-          PlatformException(
-            code: 'Unexpected security result code',
-            message: 'Code: -34018',
-            details: -34018,
-          ),
-        );
+        whenWrite(
+          'master_key',
+          'legacy-login-secret',
+          MacOsOptions.defaultOptions,
+        ).thenThrow(_missingEntitlement);
 
         final store = HardenedKeychainStore(storage);
         expect(await store.read('master_key'), 'legacy-login-secret');

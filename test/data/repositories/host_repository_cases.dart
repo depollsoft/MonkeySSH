@@ -472,9 +472,8 @@ void registerHostRepositoryTests() {
       test(
         'legacy password migration does not overwrite newer writes',
         () async {
-          final encryptionService = PausingSecretEncryptionService(
-            pausePlaintext: 'legacy-secret',
-          );
+          final encryptionService = PausingSecretEncryptionService()
+            ..pauseEncrypt = true;
           repository = HostRepository(db, encryptionService);
           final id = await db
               .into(db.hosts)
@@ -488,13 +487,13 @@ void registerHostRepositoryTests() {
               );
 
           final pendingRead = repository.getById(id);
-          await encryptionService.paused;
+          await encryptionService.started.future;
           final newerEncryptedPassword = await encryptionService
               .encryptNullable('newer-secret');
           await (db.update(db.hosts)..where((h) => h.id.equals(id))).write(
             HostsCompanion(password: Value(newerEncryptedPassword)),
           );
-          encryptionService.resume();
+          encryptionService.resume.complete();
 
           final host = await pendingRead;
           expect(host!.password, 'legacy-secret');

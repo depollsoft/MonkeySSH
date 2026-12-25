@@ -329,9 +329,8 @@ void registerSshKeyRepositoryTests() {
       );
 
       test('legacy key migration does not overwrite newer writes', () async {
-        final encryptionService = PausingSecretEncryptionService(
-          pausePlaintext: 'legacy-open-ssh-material...',
-        );
+        final encryptionService = PausingSecretEncryptionService()
+          ..pauseEncrypt = true;
         repository = KeyRepository(db, encryptionService);
         final id = await db
             .into(db.sshKeys)
@@ -345,13 +344,13 @@ void registerSshKeyRepositoryTests() {
             );
 
         final pendingRead = repository.getById(id);
-        await encryptionService.paused;
+        await encryptionService.started.future;
         final newerEncryptedPrivateKey = await encryptionService
             .encryptNullable('newer-open-ssh-material...');
         await (db.update(db.sshKeys)..where((k) => k.id.equals(id))).write(
           SshKeysCompanion(privateKey: Value(newerEncryptedPrivateKey!)),
         );
-        encryptionService.resume();
+        encryptionService.resume.complete();
 
         final key = await pendingRead;
         expect(key!.privateKey, 'legacy-open-ssh-material...');
