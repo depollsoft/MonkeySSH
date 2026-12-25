@@ -66,6 +66,7 @@ import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/user_engagement.dart';
 import '../controllers/acp_chat_actions_controller.dart';
+import '../controllers/acp_chat_history.dart';
 import '../controllers/acp_composer_controller.dart';
 import '../controllers/acp_composer_draft_persistence.dart';
 import '../controllers/acp_inline_terminal_controller.dart';
@@ -436,8 +437,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   late bool _autoScroll;
   late bool _awayFromLatest;
-  late bool _targetAtTop = widget.initialScrollState?.targetAtTop ?? false;
-  late AcpThreadScrollAnchor? _scrollAnchor = widget.initialScrollState?.anchor;
+  late AcpChatScrollState? _retainedScroll = widget.initialScrollState;
+  late bool _targetAtTop = _retainedScroll?.targetAtTop ?? false;
+  late AcpThreadScrollAnchor? _scrollAnchor = _retainedScroll?.anchor;
   late Set<String> _expandedActivities = Set<String>.unmodifiable(
     widget.initialScrollState?.expandedActivities ?? const <String>{},
   );
@@ -474,9 +476,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   final _inlineTerminalToolbar = KeyboardToolbarController();
   AcpInlineTerminalSession? _focusedInlineTerminal;
   List<ui.AcpTimelineEntry>? _lastBaseEntries;
-  List<ui.AcpTimelineEntry>? _mergedBaseEntries;
-  List<AcpInlineTerminalSession>? _mergedInlineTerminals;
-  List<ui.AcpTimelineEntry>? _mergedEntries;
+  final _liveWithTerminals = _EntriesWithTerminals();
+  final _historyWithTerminals = _EntriesWithTerminals();
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
   late AcpRequestFocus? _initialRequest = widget.initialRequest;
@@ -512,7 +513,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Object? _reviewingUsage;
   bool _usageTickerEnabled = true;
 
+  /// The rows of the thread, and those of the live timeline. They differ
+  /// while the thread shows earlier history.
   List<ui.AcpTimelineEntry>? _lastEntries;
+  List<ui.AcpTimelineEntry>? _lastLiveEntries;
+  late final AcpChatHistories _histories;
+  late AcpChatHistory _history;
   domain.AcpTimeline? _forkPointsTimeline;
   Map<String, List<AcpForkPoint>> _forkPoints = const {};
   domain.AcpTimeline? _rewindCursorsTimeline;
@@ -559,11 +565,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _returnedPrompts =
         ref.read(acpSessionManagerProvider).returnedPromptsRevision
           ..addListener(_takeReturnedPromptsLater);
-    final retainedScroll = widget.initialScrollState;
-    _autoScroll = retainedScroll?.autoScroll ?? true;
+    _autoScroll = _retainedScroll?.autoScroll ?? true;
+    _histories = ref.read(acpChatHistoriesProvider);
+    _attachHistory();
+    if (!_hasRetainedPlace()) {
+      _retainedScroll = null;
+      _scrollAnchor = null;
+      _targetAtTop = false;
+      _autoScroll = true;
+      _history.showLatest();
+    }
     _awayFromLatest = !_autoScroll;
     _scroll = ScrollController(
-      initialScrollOffset: retainedScroll?.offset ?? 0,
+      initialScrollOffset: _retainedScroll?.offset ?? 0,
     );
     final manager = ref.read(acpSessionManagerProvider)
       ..markSessionViewed(_key);
@@ -857,6 +871,42 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (!restored) manager.restoreReturnedPrompts(key, returned);
   }
 
+  /// Whether the row at which the chat was left is loaded. Of a chat that was
+  /// left long ago only the newest messages are.
+  bool _hasRetainedPlace() {
+    final place = _retainedScroll;
+    final anchor = place?.anchor;
+    final session = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(_key.value);
+    if (place == null || place.autoScroll) return true;
+    if (anchor == null || session == null) return true;
+    final rows = _historyWithTerminals.of(
+      _history.view(session).entries,
+      _inlineTerminals.sessionsFor(_key),
+    );
+    return rows.isEmpty || rows.any((row) => row.id == anchor.entryId);
+  }
+
+  /// Shows the whole conversation of [_key], where the chat was left before.
+  void _attachHistory() {
+    _history = _histories.of(_key);
+    if (_autoScroll) _history.showLatest();
+    _history.addListener(_onHistoryChanged);
+  }
+
+  void _onHistoryChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// Lets go of the history. Its place is kept if the reader is not at the
+  /// newest messages.
+  void _detachHistory() {
+    _history.removeListener(_onHistoryChanged);
+    if (_autoScroll) _histories.release(_key);
+  }
+
   /// Shows [next] in this view from now on, carrying the draft over.
   void _moveTo(AcpSessionKey next, AcpSessionState? session) {
     // Messages handed back under the old key, and not yet in the composer,
@@ -873,7 +923,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       _loadingSwitchAgents = null;
       _switchAgents = const [];
     }
+    _detachHistory();
     _key = next;
+    _attachHistory();
     _syncProviderChatAdapter();
     _stickyPromptVisible = false;
     _unreadDividerPosition = null;
@@ -1136,7 +1188,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   );
 
   void _onInlineTerminalsChanged() {
-    if (mounted) setState(() => _mergedInlineTerminals = null);
+    if (!mounted) return;
+    setState(() {
+      _liveWithTerminals.clear();
+      _historyWithTerminals.clear();
+    });
   }
 
   void _onSearchChanged() {
@@ -1183,6 +1239,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   @override
   void dispose() {
     _leaveSharedChat?.call();
+    _detachHistory();
     _openChats.remove(_key, _isOnScreen);
     _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
@@ -1267,10 +1324,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       start: starter,
     );
     if (mounted) {
-      setState(() {
-        _autoScroll = true;
-        _awayFromLatest = false;
-      });
+      _handleJumpToLatest();
       _scheduleAutoScroll();
     }
     return true;
@@ -1323,22 +1377,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     } else {
       _focusedInlineTerminal?.terminal.paste(text);
     }
-  }
-
-  List<ui.AcpTimelineEntry> _mergeEntriesWithInlineTerminals(
-    List<ui.AcpTimelineEntry> baseEntries,
-    List<AcpInlineTerminalSession> inlineTerminals,
-  ) {
-    if (identical(baseEntries, _mergedBaseEntries) &&
-        listEquals(inlineTerminals, _mergedInlineTerminals) &&
-        _mergedEntries != null) {
-      return _mergedEntries!;
-    }
-    final merged = mergeAcpInlineTerminals(baseEntries, inlineTerminals);
-    _mergedBaseEntries = baseEntries;
-    _mergedInlineTerminals = inlineTerminals;
-    _mergedEntries = merged;
-    return merged;
   }
 
   void _queuePreviewPublish(
@@ -1715,10 +1753,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   bool _handleTranscriptScroll(ScrollNotification notification) {
-    final followTail = _transcriptScroll.followTailAfter(notification);
+    var followTail = _transcriptScroll.followTailAfter(notification);
     if (followTail != null) {
+      // The end of a part of the conversation is not its newest message.
+      if (_history.isDetached) followTail = false;
       setState(() {
-        _autoScroll = followTail;
+        _autoScroll = followTail!;
         _awayFromLatest = !followTail;
       });
       if (!_transcriptScroll.isUserScrolling) _publishScrollState();
@@ -1732,7 +1772,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _initialScrollScheduled = false;
       if (!mounted || _initialScrollSettled || !_scroll.hasClients) return;
-      final retained = widget.initialScrollState;
+      final retained = _retainedScroll;
       if (!_autoScroll ||
           _transcriptScroll.isUserScrolling ||
           (retained != null && !retained.autoScroll)) {
@@ -1781,10 +1821,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     });
   }
 
-  void _handleJumpToLatest() => setState(() {
-    _autoScroll = true;
-    _awayFromLatest = false;
-  });
+  void _handleJumpToLatest() {
+    _history.showLatest();
+    setState(() {
+      _autoScroll = true;
+      _awayFromLatest = false;
+    });
+  }
 
   AcpComposerAttachmentActions _attachmentActions(AcpSessionState session) {
     final connectionId = _currentConnectionId();
@@ -2332,9 +2375,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         .state
         .byKeyValue(_key.value);
     if (session == null) return;
+    final shown = _history.view(session);
     final agent = acpSessionSubagents(
-      session,
-      _timelineMapperCache.map(session),
+      shown.session,
+      shown.entries,
     ).where((agent) => agent.launchToolCallId == link.groupId).firstOrNull;
     if (agent == null) return;
     _openSubagent(
@@ -2851,16 +2895,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       _ => session,
     };
     final inlineTerminals = _inlineTerminals.sessionsFor(_key);
-    final entries = _lastEntries = _mergeEntriesWithInlineTerminals(
+    final liveEntries = _lastLiveEntries = _liveWithTerminals.of(
       baseEntries,
       inlineTerminals,
     );
+    final history = _history.view(session);
+    final entries = _lastEntries = identical(history.entries, baseEntries)
+        ? liveEntries
+        : history.hasLater
+        ? history.entries
+        : _historyWithTerminals.of(history.entries, inlineTerminals);
     _search.updateEntries(entries);
-    final unread = _unread.evaluate(session, entries);
+    final unread = _unread.evaluate(session, liveEntries);
     final activity = acpSessionActivityDisplay(session);
-    _queuePreviewPublish(session, entries, activity);
+    _queuePreviewPublish(session, liveEntries, activity);
     final toolTitles = _toolTitles(session);
-    final prompts = _prompts(session, toolTitles, entries);
+    final prompts = _prompts(session, toolTitles, liveEntries);
     final isMobile =
         Theme.of(context).platform == TargetPlatform.iOS ||
         Theme.of(context).platform == TargetPlatform.android;
@@ -3143,7 +3193,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     constraints.maxHeight >= 220))
                               _buildOngoingActivity(
                                 session,
-                                entries,
+                                liveEntries,
                                 constraints.maxHeight * .24,
                                 gutter: gutter,
                               )
@@ -3325,6 +3375,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     session,
                                     entries,
                                     unread,
+                                    history: history,
                                     showsStartingEmptyView:
                                         showsStartingEmptyView,
                                     measure: measure,
@@ -3638,6 +3689,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
     AcpUnreadState? unread, {
+    required AcpChatHistoryView history,
     required bool showsStartingEmptyView,
     required double measure,
     required double gutter,
@@ -3694,7 +3746,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 controller: _scroll,
                 maxContentWidth: measure,
                 bottomOverlayInset: bottomInset,
-                earlierMessages: _earlierMessages(session),
+                earlierMessages: history.needsAgent
+                    ? _earlierMessages(session)
+                    : null,
+                history: _threadHistory(session, history),
                 followTail: _autoScroll,
                 // Search steers the scroll position while it is open.
                 showsPromptRail: !_search.isOpen,
@@ -3735,13 +3790,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 initialExpandedActivities: _expandedActivities,
                 onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
                 onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
-                unreadDivider: unread?.dividerEntryIndex == null
-                    ? null
-                    : AcpThreadUnreadDivider(
-                        entryIndex: unread!.dividerEntryIndex!,
-                        earlierHistoryUnavailable:
-                            unread.earlierHistoryUnavailable,
-                      ),
+                unreadDivider: _unreadDivider(unread, entries),
                 unreadJumpSerial: _unread.jumpSerial,
                 onUnreadDividerPositionChanged:
                     _handleUnreadDividerPositionChanged,
@@ -3827,6 +3876,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
   }
 
+  /// Whether the live timeline has the subagent, and not only what the thread
+  /// shows of the earlier history.
+  bool _isLiveSubagent(String launchId) {
+    final session = _lastSession;
+    return session == null ||
+        identical(_lastEntries, _lastLiveEntries) ||
+        acpSessionSubagents(
+          session,
+          _lastLiveEntries ?? const [],
+        ).any((agent) => agent.launchToolCallId == launchId);
+  }
+
   void _openSubagent(
     ui.AcpSubagentTranscriptEntry agent, {
     AcpThreadSearchFocus? focus,
@@ -3878,6 +3939,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         fallbackAgentLabel: selected.agentLabel,
         fallbackAgentProviderId: selected.agentProviderId,
         fallbackModelLabel: selected.modelLabel,
+        earlierAgent: _isLiveSubagent(selectedId) ? null : selected,
         initiallyFollowTail: windowFocus == null,
         buildThread: (conversation, followTail, setFollowing) => _withChatZoom(
           AcpTerminalOutputScope(
@@ -3915,6 +3977,44 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           .whenComplete(() => _subagentRoutes.remove(route)),
     );
   }
+
+  /// The divider above the first of the shown [entries] that is unread. It
+  /// was found among the live ones.
+  AcpThreadUnreadDivider? _unreadDivider(
+    AcpUnreadState? unread,
+    List<ui.AcpTimelineEntry> entries,
+  ) {
+    final liveIndex = unread?.dividerEntryIndex;
+    if (unread == null || liveIndex == null) return null;
+    var index = liveIndex;
+    if (!identical(entries, _lastLiveEntries)) {
+      final id = _lastLiveEntries?.elementAtOrNull(liveIndex)?.id;
+      index = entries.indexWhere((entry) => entry.id == id);
+      if (index < 0) return null;
+    }
+    return AcpThreadUnreadDivider(
+      entryIndex: index,
+      earlierHistoryUnavailable: unread.earlierHistoryUnavailable,
+    );
+  }
+
+  /// The conversation around the rows of the thread, if the host can send it.
+  AcpThreadHistory? _threadHistory(
+    AcpSessionState session,
+    AcpChatHistoryView view,
+  ) => !view.canLoad && !view.hasEarlier && !view.hasLater
+      ? null
+      : AcpThreadHistory(
+          earlierPrompts: view.earlierPrompts,
+          laterPrompts: view.laterPrompts,
+          hasEarlier: view.hasEarlier,
+          hasLater: view.hasLater,
+          waitsForConnection:
+              !session.attached || session.status != AcpConnectionStatus.ready,
+          opened: view.opened,
+          onOpenPrompt: _history.open,
+          onVisibleRows: _history.show,
+        );
 
   AcpThreadEarlierMessages? _earlierMessages(AcpSessionState session) =>
       session.earlierMessages == AcpEarlierMessages.none
@@ -4002,9 +4102,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             Widget buildContent() {
               if (!mounted) return const SizedBox.shrink();
               final entries =
-                  identical(session, _lastSession) && _lastEntries != null
-                  ? _lastEntries!
-                  : _mergeEntriesWithInlineTerminals(
+                  identical(session, _lastSession) && _lastLiveEntries != null
+                  ? _lastLiveEntries!
+                  : _liveWithTerminals.of(
                       _timelineMapperCache.map(session),
                       _inlineTerminals.sessionsFor(_key),
                     );
@@ -4205,7 +4305,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// describes it when its entry is no longer loaded.
   void _openLinkedSession(String child) {
     if (!mounted) return;
-    final target = acpSubagentEntryTarget(_lastEntries ?? const [], child);
+    final target = acpSubagentEntryTarget(_lastLiveEntries ?? const [], child);
     if (target != null) return _selectActivity(target);
     final session = ref
         .read(acpSessionManagerProvider)
@@ -4264,6 +4364,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (!mounted) return;
     switch (target) {
       case AcpActivityEntryTarget(:final index, :final id):
+        if (_history.isDetached) {
+          // What the agent does now is among the newest messages.
+          _history.showLatest();
+          _lastEntries = _lastLiveEntries;
+        }
         final resolvedIndex = _resolveActivityEntryIndex(index, id);
         final entry = _lastEntries?.elementAtOrNull(resolvedIndex);
         if (entry is ui.AcpSubagentTranscriptEntry) {
@@ -6914,6 +7019,30 @@ class _SessionStatusBanner extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Places the terminals run in a chat among its entries, and keeps the result
+/// while neither changes.
+class _EntriesWithTerminals {
+  List<ui.AcpTimelineEntry>? _entries;
+  List<AcpInlineTerminalSession>? _terminals;
+  List<ui.AcpTimelineEntry>? _merged;
+
+  List<ui.AcpTimelineEntry> of(
+    List<ui.AcpTimelineEntry> entries,
+    List<AcpInlineTerminalSession> terminals,
+  ) {
+    if (_merged case final merged?
+        when identical(entries, _entries) &&
+            listEquals(terminals, _terminals)) {
+      return merged;
+    }
+    _entries = entries;
+    _terminals = terminals;
+    return _merged = mergeAcpInlineTerminals(entries, terminals);
+  }
+
+  void clear() => _merged = null;
 }
 
 String _disconnectRecoveryMessage(

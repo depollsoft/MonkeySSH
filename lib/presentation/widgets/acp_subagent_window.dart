@@ -27,6 +27,7 @@ class AcpSubagentWindow extends ConsumerStatefulWidget {
     this.fallbackAgentLabel,
     this.fallbackAgentProviderId,
     this.fallbackModelLabel,
+    this.earlierAgent,
     super.key,
   });
 
@@ -47,6 +48,10 @@ class AcpSubagentWindow extends ConsumerStatefulWidget {
 
   /// Fallback model label if history is trimmed while the window is open.
   final String? fallbackModelLabel;
+
+  /// The subagent as the chat's earlier history has it, for one that is not in
+  /// the part of the conversation that is kept up to date.
+  final AcpSubagentTranscriptEntry? earlierAgent;
 
   /// Whether to open at the latest output.
   final bool initiallyFollowTail;
@@ -79,12 +84,13 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
         (state) => state.asData?.value.byKeyValue(widget.sessionKey.value),
       ),
     );
-    final agent = session == null
-        ? null
-        : acpSessionSubagents(
-            session,
-            _mapper.map(session),
-          ).where((a) => a.launchToolCallId == widget.launchId).firstOrNull;
+    final agent =
+        widget.earlierAgent ??
+        (session == null
+            ? null
+            : acpSessionSubagents(session, _mapper.map(session))
+                  .where((a) => a.launchToolCallId == widget.launchId)
+                  .firstOrNull);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final appBarSurface =

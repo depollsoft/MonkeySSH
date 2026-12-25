@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/mcp_ui.dart';
+import '../../domain/services/acp_history_pages.dart' show AcpHistoryPrompt;
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_entry_actions.dart';
@@ -215,13 +216,15 @@ const double _unreadDividerWideWidth = 840;
 /// Entries are numbered from the first one, so after a load of the whole
 /// conversation the same message has another ID. It reads the same as before.
 /// Of several that do, it is the one as far from the end as it was. One that
-/// reads differently, such as the first of a part, is taken to be there too.
+/// reads differently, such as the first of a part, is taken to be there too,
+/// unless it has to have the [sameContent].
 @visibleForTesting
 String? acpEntryIdAfterLoad(
   List<AcpTimelineEntry> before,
   List<AcpTimelineEntry> now,
-  String id,
-) {
+  String id, {
+  bool sameContent = false,
+}) {
   // What follows the conversation, and comes and goes with the chat's state.
   int conversationLength(List<AcpTimelineEntry> entries) =>
       entries.lastIndexWhere(
@@ -274,6 +277,7 @@ String? acpEntryIdAfterLoad(
       found = i;
     }
   }
+  if (found == null && sameContent) return null;
   found ??= aligned;
   return found < 0 || found >= length ? null : now[found].id;
 }
@@ -297,6 +301,56 @@ final class AcpThreadEarlierMessages {
 
   /// Asks for the messages. Null while that is not possible.
   final VoidCallback? onLoad;
+}
+
+/// The conversation around a thread's entries, which its owner loads as the
+/// reader comes near it.
+@immutable
+final class AcpThreadHistory {
+  /// Creates the surroundings of a thread's entries.
+  const AcpThreadHistory({
+    required this.onOpenPrompt,
+    required this.onVisibleRows,
+    this.earlierPrompts = const [],
+    this.laterPrompts = const [],
+    this.hasEarlier = false,
+    this.hasLater = false,
+    this.waitsForConnection = false,
+    this.opened,
+  });
+
+  /// The prompts before the first entry, oldest first.
+  final List<AcpHistoryPrompt> earlierPrompts;
+
+  /// The prompts after the last entry, oldest first.
+  final List<AcpHistoryPrompt> laterPrompts;
+
+  /// Whether the conversation goes on before the first entry.
+  final bool hasEarlier;
+
+  /// Whether the conversation goes on after the last entry.
+  final bool hasLater;
+
+  /// Whether what is missing can only be loaded once the chat is connected.
+  final bool waitsForConnection;
+
+  /// The prompt that [onOpenPrompt] brought last. The thread goes there when
+  /// the serial changes.
+  final ({String entryId, int serial})? opened;
+
+  /// Loads the entries at a prompt that is not among the thread's. Completes
+  /// when they are here, or cannot be loaded.
+  final Future<void> Function(AcpHistoryPrompt prompt) onOpenPrompt;
+
+  /// Reports the first and last entry on screen, and whether the reader is
+  /// near the thread's first or last entry.
+  final void Function({
+    required String firstRow,
+    required String lastRow,
+    required bool nearStart,
+    required bool nearEnd,
+  })
+  onVisibleRows;
 }
 
 /// Where the "unread since you left" divider sits in a thread.
@@ -367,6 +421,7 @@ class AcpMessageThread extends StatefulWidget {
     this.onJumpToLatest,
     this.searchFocus,
     this.earlierMessages,
+    this.history,
     this.unreadDivider,
     this.unreadJumpSerial = 0,
     this.onUnreadDividerPositionChanged,
@@ -410,6 +465,10 @@ class AcpMessageThread extends StatefulWidget {
   /// The messages from before [entries] that can be loaded, if there are any.
   /// A shrink-wrapped thread does not show them.
   final AcpThreadEarlierMessages? earlierMessages;
+
+  /// The conversation around [entries], where its owner can load any part of
+  /// it. A shrink-wrapped thread does not use it.
+  final AcpThreadHistory? history;
 
   /// Optional live indicator shown inline with a final usage entry, or below
   /// the last history entry, above any queued prompts.
@@ -612,6 +671,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   // The entry the prompt rail jumped to, marked as the one being read until
   // the reader scrolls. Its id survives older entries being trimmed.
   String? _heldPromptStop;
+
+  // Where the prompt starts that the rail was asked for and that is not
+  // loaded yet. It is marked meanwhile.
+  int? _openingPrompt;
+  int? _handledOpenedSerial;
   bool _stickyUpdateScheduled = false;
   bool _tailAnchorScheduled = false;
   bool _userOwnsScrollPosition = false;
@@ -747,6 +811,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   @override
   void initState() {
     super.initState();
+    // Where the reader left the chat is restored, not the prompt opened there.
+    _handledOpenedSerial = widget.history?.opened?.serial;
     _settledBottomInset = widget.bottomOverlayInset;
     if (_hasEditingQueuedPrompt()) {
       _queuedStackExpanded = true;
@@ -949,10 +1015,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// a load of the earlier messages has ended, and may have replaced them all.
   bool _syncThreadChildren({bool loadedAnew = false}) {
     final nextSplit = widget.unreadDivider?.entryIndex;
+    final opened = widget.history?.opened;
+    final opensPrompt = opened != null && opened.serial != _handledOpenedSerial;
     final entriesChanged =
         !identical(_threadEntries, widget.entries) ||
         _splitBeforeEntryIndex != nextSplit;
-    if (!entriesChanged) return false;
+    if (!entriesChanged && !opensPrompt) return false;
     final previousEntries = _threadEntries;
     final previousSplit = _splitBeforeEntryIndex;
     var previousAnchor = _scrollAnchor;
@@ -1016,6 +1084,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       return true;
     }
 
+    if (opensPrompt) {
+      _handledOpenedSerial = opened.serial;
+      if (_goToOpenedPrompt(opened.entryId)) previousAnchor = _scrollAnchor;
+    } else if (previousAnchor != null &&
+        previousEntries != null &&
+        widget.history != null &&
+        !widget.followTail &&
+        !widget.entries.any((entry) => entry.id == previousAnchor!.entryId)) {
+      previousAnchor = _anchorAtReader(previousEntries) ?? previousAnchor;
+    }
+
     if (previousAnchor != null) {
       final anchorId = previousAnchor.entryId;
       final retainedEntry = widget.entries.indexWhere(
@@ -1072,6 +1151,95 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
 
     _initializeAnchor(nextSplit);
     return true;
+  }
+
+  /// Puts the prompt that was opened at the top of the viewport.
+  bool _goToOpenedPrompt(String entryId) {
+    _openingPrompt = null;
+    if (!widget.entries.any((entry) => entry.id == entryId)) return false;
+    // Takes over from a jump still seeking its prompt.
+    _searchRevealGeneration++;
+    _searchRevealSeeking = false;
+    _awaitingInitialTailJump = false;
+    _userOwnsScrollPosition = true;
+    _heldPromptStop = entryId;
+    _setTargetAtViewportTop(true);
+    // No row has this key where the first of the prompt's is meant.
+    _scrollAnchor = AcpThreadScrollAnchor(entryId: entryId, childKey: '');
+    if (_controller.hasClients) {
+      final position = _controller.position;
+      if (position.hasPixels) position.correctBy(-position.pixels);
+    }
+    return true;
+  }
+
+  /// Makes the topmost row on screen that is among the entries the thread's
+  /// anchor, when the one before is not, and keeps it where it is.
+  AcpThreadScrollAnchor? _anchorAtReader(List<AcpTimelineEntry> previous) {
+    if (!_controller.hasClients || !_controller.position.hasPixels) return null;
+    final position = _controller.position;
+    for (final (row, box) in _rowsOnScreen()) {
+      final id = acpEntryIdAfterLoad(
+        previous,
+        widget.entries,
+        row.entry.id,
+        sameContent: true,
+      );
+      if (id == null) continue;
+      final viewport = RenderAbstractViewport.maybeOf(box);
+      if (viewport == null) return null;
+      // The anchor is laid out at offset zero.
+      final top = viewport.getOffsetToReveal(box, 0).offset - position.pixels;
+      position.correctBy(-top - position.pixels);
+      return AcpThreadScrollAnchor(
+        entryId: id,
+        childKey: row.keyValue.replaceFirst(row.entry.id, id),
+      );
+    }
+    return null;
+  }
+
+  /// The rows on screen from the top down, as they were last laid out.
+  Iterable<(AcpThreadChild, RenderBox)> _rowsOnScreen() sync* {
+    final earlier = _earlierSliverKey.currentContext?.findRenderObject();
+    if (earlier is RenderSliverMultiBoxAdaptor &&
+        (earlier.geometry?.paintExtent ?? 0) > 0.5) {
+      final bottom = earlier.constraints.scrollOffset;
+      final top = bottom + earlier.constraints.remainingPaintExtent;
+      for (
+        var child = earlier.lastChild;
+        child != null;
+        child = earlier.childBefore(child)
+      ) {
+        final index = earlier.indexOf(child);
+        final offset = earlier.childScrollOffset(child) ?? 0;
+        if (offset < top - 0.5 &&
+            offset + child.size.height > bottom + 0.5 &&
+            index < _earlierChildren.length) {
+          yield (_earlierChildren[index], child);
+        }
+      }
+    }
+    final forward = _forwardSliverKey.currentContext?.findRenderObject();
+    if (forward is! RenderSliverMultiBoxAdaptor ||
+        (forward.geometry?.paintExtent ?? 0) <= 0.5) {
+      return;
+    }
+    final top = forward.constraints.scrollOffset;
+    final bottom = top + forward.constraints.remainingPaintExtent;
+    for (
+      var child = forward.firstChild;
+      child != null;
+      child = forward.childAfter(child)
+    ) {
+      final index = forward.indexOf(child);
+      final offset = forward.childScrollOffset(child) ?? 0;
+      if (offset < bottom - 0.5 &&
+          offset + child.size.height > top + 0.5 &&
+          index < _forwardChildren.length) {
+        yield (_forwardChildren[index], child);
+      }
+    }
   }
 
   void _initializeAnchor(int? nextSplit) {
@@ -1591,6 +1759,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     widget.onScrollAnchorChanged?.call(next);
   }
 
+  /// What stands below the last entry.
+  Widget? get _footer =>
+      !widget.shrinkWrap && (widget.history?.hasLater ?? false)
+      ? _LoadingMessagesRow(
+          widget.history!.waitsForConnection
+              ? 'Later messages load once connected'
+              : 'Loading later messages',
+        )
+      : widget.footer;
+
   bool get _hasEarlierChildren =>
       _earlierChildren.isNotEmpty || _earlierNextEntryIndex > 0;
 
@@ -1790,6 +1968,38 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       ),
     );
     _reportLastVisibleEntry();
+    _reportVisibleRows();
+  }
+
+  /// Rows between the reader and an end of the thread from which on more is
+  /// asked for. A fling crosses tens of rows in the time that takes.
+  static const _rowsAhead = 80;
+
+  void _reportVisibleRows() {
+    final history = widget.history;
+    if (history == null ||
+        widget.shrinkWrap ||
+        _awaitingInitialTailJump ||
+        !(history.hasEarlier || history.hasLater)) {
+      return;
+    }
+    AcpThreadChild? first;
+    AcpThreadChild? last;
+    for (final (row, _) in _rowsOnScreen()) {
+      first ??= row;
+      last = row;
+    }
+    if (first == null || last == null) return;
+    final position = _controller.position;
+    final near = position.viewportDimension * 4;
+    history.onVisibleRows(
+      firstRow: first.entry.id,
+      lastRow: last.lastEntry.id,
+      nearStart: first.entryIndex < _rowsAhead || position.extentBefore < near,
+      nearEnd:
+          widget.entries.length - last.lastEntryIndex <= _rowsAhead ||
+          position.extentAfter < near,
+    );
   }
 
   void _reportStickyPromptVisibility(bool visible) {
@@ -1998,30 +2208,76 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// The entries the prompt rail stops at: the start of the chat, then every
   /// sent prompt.
   List<int> _findPromptStops() => [
-    if (widget.entries.isNotEmpty && !_isSentPrompt(widget.entries.first)) 0,
+    if (widget.entries.isNotEmpty &&
+        !_isSentPrompt(widget.entries.first) &&
+        !(widget.history?.hasEarlier ?? false))
+      0,
     for (final (index, entry) in widget.entries.indexed)
       if (_isSentPrompt(entry)) index,
   ];
 
-  /// The stop in [_promptStops] being read, the last one at or above the top
-  /// of the viewport, or the one past them at the newest end of the chat.
+  List<AcpHistoryPrompt> get _earlierPrompts =>
+      widget.history?.earlierPrompts ?? const [];
+
+  List<AcpHistoryPrompt> get _laterPrompts =>
+      widget.history?.laterPrompts ?? const [];
+
+  /// How many prompts the rail stops at: those among the entries and those of
+  /// the conversation before and after them.
+  int get _promptStopCount =>
+      _earlierPrompts.length + _promptStops.length + _laterPrompts.length;
+
+  /// The stop being read, the last one at or above the top of the viewport, or
+  /// the one past them at the newest end of the chat.
   int _currentPromptStop() {
+    final before = _earlierPrompts.length;
+    if (_openingPrompt case final start?) {
+      final earlier = _earlierPrompts.indexWhere((it) => it.start == start);
+      if (earlier >= 0) return earlier;
+      final later = _laterPrompts.indexWhere((it) => it.start == start);
+      if (later >= 0) return before + _promptStops.length + later;
+    }
     if (_heldPromptStop case final held?) {
       final stop = _promptStops.indexWhere(
         (entry) => widget.entries[entry].id == held,
       );
-      if (stop >= 0) return stop;
+      if (stop >= 0) return before + stop;
     }
-    if (_atEnd) return _promptStops.length;
+    if (_atEnd && !(widget.history?.hasLater ?? false)) return _promptStopCount;
     final at = _stickyPromptIndex ?? _firstVisibleEntryIndex ?? 0;
-    return math.max(0, _promptStops.lastIndexWhere((entry) => entry <= at));
+    // Entries above the first prompt answer the one before them.
+    return math.max(
+      0,
+      before + _promptStops.lastIndexWhere((entry) => entry <= at),
+    );
   }
 
-  String _promptStopLabel(int stop) =>
-      switch (widget.entries.elementAtOrNull(_promptStops[stop])) {
-        final AcpUserPromptEntry prompt => acpUserPromptSummary(prompt),
-        _ => 'Start of chat',
-      };
+  /// The prompt at [stop] if it is not among the entries.
+  AcpHistoryPrompt? _unloadedPromptAt(int stop) {
+    final before = _earlierPrompts.length;
+    return stop < before
+        ? _earlierPrompts.elementAtOrNull(stop)
+        : _laterPrompts.elementAtOrNull(
+            math.max(0, stop - before - _promptStops.length),
+          );
+  }
+
+  bool _isLoadedStop(int stop) {
+    final loaded = stop - _earlierPrompts.length;
+    return loaded >= 0 && loaded < _promptStops.length;
+  }
+
+  String _promptStopLabel(int stop) {
+    if (!_isLoadedStop(stop)) {
+      final text = _unloadedPromptAt(stop)?.text ?? '';
+      return text.isEmpty ? 'Your message' : text;
+    }
+    final entry = _promptStops[stop - _earlierPrompts.length];
+    return switch (widget.entries.elementAtOrNull(entry)) {
+      final AcpUserPromptEntry prompt => acpUserPromptSummary(prompt),
+      _ => 'Start of chat',
+    };
+  }
 
   void _selectPromptStop(int stop) {
     if (!_controller.hasClients) return;
@@ -2029,15 +2285,38 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     // the jump and pass for the reader stopping short of the latest.
     final position = _controller.position;
     if (position.isScrollingNotifier.value) position.jumpTo(position.pixels);
-    if (stop >= _promptStops.length) {
+    if (stop >= _promptStopCount) {
       _scrollToLatest();
       return;
     }
-    final entryIndex = _promptStops[stop];
-    if (entryIndex == 0) {
+    if (!_isLoadedStop(stop)) {
+      if (_unloadedPromptAt(stop) case final prompt?) {
+        unawaited(_openPrompt(prompt));
+      }
+      return;
+    }
+    final entryIndex = _promptStops[stop - _earlierPrompts.length];
+    if (entryIndex == 0 && !(widget.history?.hasEarlier ?? false)) {
       _scrollToTop();
     } else {
       _navigateToPrompt(entryIndex);
+    }
+  }
+
+  /// Goes to a prompt that has to be loaded first.
+  Future<void> _openPrompt(AcpHistoryPrompt prompt) async {
+    final history = widget.history;
+    if (history == null) return;
+    _showPromptNavigation();
+    // Takes over from a jump still seeking its prompt.
+    _searchRevealGeneration++;
+    _searchRevealSeeking = false;
+    _userOwnsScrollPosition = true;
+    widget.onStickyPromptTap?.call();
+    setState(() => _openingPrompt = prompt.start);
+    await history.onOpenPrompt(prompt);
+    if (mounted && _openingPrompt == prompt.start) {
+      setState(() => _openingPrompt = null);
     }
   }
 
@@ -2047,9 +2326,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     // Takes over from a jump still seeking its prompt.
     _searchRevealGeneration++;
     _searchRevealSeeking = false;
-    setState(() => _heldPromptStop = null);
+    setState(() {
+      _heldPromptStop = null;
+      _openingPrompt = null;
+    });
     widget.onJumpToLatest?.call();
     _setTargetAtViewportTop(false);
+    // The owner shows the newest messages in place of these.
+    if (widget.history?.hasLater ?? false) return;
     final destination = _controller.position.maxScrollExtent;
     if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
       _controller.jumpTo(destination);
@@ -2166,10 +2450,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _searchRevealGeneration++;
       _searchRevealSeeking = false;
       _userOwnsScrollPosition = true;
-      if (_awaitingInitialTailJump || _heldPromptStop != null) {
+      if (_awaitingInitialTailJump ||
+          _heldPromptStop != null ||
+          _openingPrompt != null) {
         setState(() {
           _awaitingInitialTailJump = false;
           _heldPromptStop = null;
+          _openingPrompt = null;
         });
       }
       _setTargetAtViewportTop(false);
@@ -2959,7 +3246,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       return Padding(
         key: const ValueKey('acp-message-thread-footer'),
         padding: const EdgeInsets.only(top: FluttyTheme.spacingSm),
-        child: Align(alignment: Alignment.centerLeft, child: widget.footer),
+        child: Align(alignment: Alignment.centerLeft, child: _footer),
       );
     }
     return _buildThreadRow(context, _forwardChildren[forwardIndex]);
@@ -3215,7 +3502,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         usageTrailing:
             threadChild.entryIndex == _firstQueuedEntryIndex - 1 &&
                 _historyBeforeQueueEndsWithUsage
-            ? widget.footer
+            ? _footer
             : null,
         corner: corner,
       );
@@ -3325,7 +3612,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         threadChild.entryIndex == divider.entryIndex &&
         threadChild.isFirstChildOfEntry;
     final showQueuedFooter =
-        widget.footer != null &&
+        _footer != null &&
         threadChild.entryIndex == _firstQueuedEntryIndex &&
         threadChild.isFirstChildOfEntry &&
         !_historyBeforeQueueEndsWithUsage;
@@ -3336,7 +3623,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         if (showQueuedFooter)
           Padding(
             padding: const EdgeInsets.only(bottom: FluttyTheme.spacingSm),
-            child: Align(alignment: Alignment.centerLeft, child: widget.footer),
+            child: Align(alignment: Alignment.centerLeft, child: _footer),
           ),
         if (here)
           _UnreadDivider(
@@ -3368,8 +3655,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _promptStops = _findPromptStops();
     final hasEarlierSliver = !widget.shrinkWrap && _hasEarlierChildren;
     final earlierMessages = widget.shrinkWrap ? null : widget.earlierMessages;
+    final history = widget.shrinkWrap ? null : widget.history;
+    final startRow = earlierMessages != null
+        ? _EarlierMessagesRow(earlierMessages)
+        : history != null && history.hasEarlier
+        ? _LoadingMessagesRow(
+            history.waitsForConnection
+                ? 'Earlier messages load once connected'
+                : 'Loading earlier messages',
+          )
+        : null;
     final hasFooterRow =
-        widget.footer != null &&
+        _footer != null &&
         _firstQueuedEntryIndex == widget.entries.length &&
         !_historyBeforeQueueEndsWithUsage;
     final forwardChildCount = _forwardChildren.length + (hasFooterRow ? 1 : 0);
@@ -3382,8 +3679,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     bool railProminent(bool overContent) =>
         _promptNavigationVisible || (overContent && widget.awayFromLatest);
     final currentStop = _currentPromptStop();
+    final stopCount = _promptStopCount;
     String? stopLabel(int stop) =>
-        stop < 0 || stop >= _promptStops.length ? null : _promptStopLabel(stop);
+        stop < 0 || stop >= stopCount ? null : _promptStopLabel(stop);
+    Object stopId(int stop) => _isLoadedStop(stop)
+        ? widget.entries[_promptStops[stop - _earlierPrompts.length]].id
+        : _unloadedPromptAt(stop)!.start;
     Widget promptRail({
       bool overContent = false,
       double? dotInset,
@@ -3392,21 +3693,23 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       (
         railProminent(overContent),
         currentStop,
-        _promptStops.length,
+        stopCount,
         // What a screen reader is told, which a message still arriving changes.
         stopLabel(currentStop - 1),
         stopLabel(currentStop),
         stopLabel(currentStop + 1),
-        // Trimmed history can put other messages at the same stops.
-        widget.entries[_promptStops.first].id,
-        widget.entries[_promptStops.last].id,
+        // Trimmed history can put other messages at the same stops, and
+        // loaded history does the same without moving any.
+        stopId(0),
+        stopId(stopCount - 1),
+        _earlierPrompts.length,
         overContent,
         dotInset,
         labelOnRight,
       ),
       () => AcpPromptRail(
         prominent: railProminent(overContent),
-        count: _promptStops.length,
+        count: stopCount,
         current: currentStop,
         labelAt: _promptStopLabel,
         onSelected: _selectPromptStop,
@@ -3474,7 +3777,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           ),
                     semanticChildCount: semanticChildCount,
                     slivers: [
-                      if (earlierMessages != null)
+                      if (startRow != null)
                         SliverPadding(
                           padding: EdgeInsets.fromLTRB(
                             resolvedPadding.left + gutter,
@@ -3482,9 +3785,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                             resolvedPadding.right + gutter,
                             0,
                           ),
-                          sliver: SliverToBoxAdapter(
-                            child: _EarlierMessagesRow(earlierMessages),
-                          ),
+                          sliver: SliverToBoxAdapter(child: startRow),
                         ),
                       if (hasEarlierSliver)
                         SliverPadding(
@@ -3578,9 +3879,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                     ? null
                     : VerticalBarRailSpaceScope.maybeOf(context);
                 final hasRail =
-                    widget.showsPromptRail &&
-                    _scrolls &&
-                    _promptStops.isNotEmpty;
+                    widget.showsPromptRail && _scrolls && stopCount > 0;
                 final railInVerticalBar =
                     gutterBand != null &&
                     gutterBand.width >= verticalBarItemExtent &&
@@ -3625,7 +3924,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                         child: Center(
                           child: SizedBox(
                             height: AcpPromptRail.heightFor(
-                              _promptStops.length,
+                              stopCount,
                               height - _stickyPromptHeight - 8,
                             ),
                             child: railInMargin
@@ -3667,7 +3966,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     Rect band,
     Widget Function({bool labelOnRight}) rail,
   ) {
-    final height = AcpPromptRail.heightFor(_promptStops.length, band.height);
+    final height = AcpPromptRail.heightFor(_promptStopCount, band.height);
     return VerticalBarRailPortal(
       rail: (context) => Positioned(
         left: band.center.dx - verticalBarItemExtent / 2,
@@ -3909,7 +4208,6 @@ class _EarlierMessagesRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     if (!earlier.loading) {
       return Center(
         child: TextButton.icon(
@@ -3920,27 +4218,40 @@ class _EarlierMessagesRow extends StatelessWidget {
         ),
       );
     }
-    // No spinner: a load can take minutes, and this is mostly out of sight.
     return Semantics(
       key: const ValueKey('acp-loading-earlier-messages'),
       liveRegion: true,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 48),
-        child: Center(
-          child: Text(
-            earlier.waitsForAgent
-                ? 'Earlier messages load once the agent is done'
-                : 'Loading earlier messages. New prompts wait until then.',
-            textAlign: TextAlign.center,
-            style: FluttyTheme.monoStyle.copyWith(
-              fontSize: 12,
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-        ),
+      child: _LoadingMessagesRow(
+        earlier.waitsForAgent
+            ? 'Earlier messages load once the agent is done'
+            : 'Loading earlier messages. New prompts wait until then.',
       ),
     );
   }
+}
+
+/// Says at an end of a thread that the conversation goes on there.
+///
+/// No spinner: a load can take minutes, and this is mostly out of sight.
+class _LoadingMessagesRow extends StatelessWidget {
+  const _LoadingMessagesRow(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => ConstrainedBox(
+    constraints: const BoxConstraints(minHeight: 48),
+    child: Center(
+      child: Text(
+        text,
+        textAlign: TextAlign.center,
+        style: FluttyTheme.monoStyle.copyWith(
+          fontSize: 12,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
+    ),
+  );
 }
 
 /// A labelled rule marking where unread history starts.

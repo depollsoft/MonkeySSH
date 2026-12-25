@@ -1,0 +1,384 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
+import 'package:monkeyssh/presentation/controllers/acp_chat_history.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
+import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
+
+import '../helpers/prompt_rail.dart';
+import '../support/fake_history_host.dart';
+
+/// A chat of a conversation that the host keeps, as the chat screen builds it.
+class _Chat extends StatefulWidget {
+  const _Chat({required this.history, required this.live, super.key});
+
+  final AcpChatHistory history;
+  final domain.AcpTimelineBuilder live;
+
+  @override
+  State<_Chat> createState() => _ChatState();
+}
+
+class _ChatState extends State<_Chat> {
+  final scroll = ScrollController();
+  final _tracker = AcpTranscriptScrollTracker();
+  late AcpSessionState session = FakeHistoryHost.session(
+    widget.live.snapshot(),
+  );
+  bool follow = true;
+  late AcpChatHistoryView shown;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.history.addListener(_changed);
+  }
+
+  @override
+  void dispose() {
+    widget.history.removeListener(_changed);
+    scroll.dispose();
+    super.dispose();
+  }
+
+  void _changed() => setState(() {});
+
+  void update() =>
+      setState(() => session = FakeHistoryHost.session(widget.live.snapshot()));
+
+  @override
+  Widget build(BuildContext context) {
+    final view = shown = widget.history.view(session);
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        final following = _tracker.followTailAfter(notification);
+        if (following != null) {
+          setState(() => follow = following && !widget.history.isDetached);
+        }
+        return false;
+      },
+      child: AcpMessageThread(
+        controller: scroll,
+        entries: view.entries,
+        followTail: follow,
+        awayFromLatest: !follow,
+        onStickyPromptTap: () => setState(() => follow = false),
+        onJumpToLatest: () {
+          widget.history.showLatest();
+          setState(() => follow = true);
+        },
+        history: AcpThreadHistory(
+          earlierPrompts: view.earlierPrompts,
+          laterPrompts: view.laterPrompts,
+          hasEarlier: view.hasEarlier,
+          hasLater: view.hasLater,
+          opened: view.opened,
+          onOpenPrompt: widget.history.open,
+          onVisibleRows: widget.history.show,
+        ),
+      ),
+    );
+  }
+}
+
+void main() {
+  late FakeHistoryHost host;
+  late AcpChatHistory history;
+  late domain.AcpTimelineBuilder live;
+  final chat = GlobalKey<_ChatState>();
+
+  Future<void> pumpChat(
+    WidgetTester tester, {
+    int turns = 60,
+    int liveTurns = 6,
+    int liveMaxEntries = 2000,
+    int maxEntries = 3000,
+  }) async {
+    host = FakeHistoryHost(turns: turns);
+    live = host.live(turns: liveTurns, maxEntries: liveMaxEntries);
+    history = AcpChatHistory(
+      request: host.request,
+      available: () => true,
+      maxEntries: maxEntries,
+    );
+    addTearDown(history.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: FluttyTheme.dark,
+        // Stretching at the ends moves rows without scrolling.
+        scrollBehavior: const MaterialScrollBehavior().copyWith(
+          overscroll: false,
+        ),
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(400, 600),
+            disableAnimations: true,
+          ),
+          child: Scaffold(
+            body: SizedBox(
+              width: 400,
+              height: 500,
+              child: _Chat(key: chat, history: history, live: live),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  ScrollPosition position() => chat.currentState!.scroll.position;
+
+  /// The rows laid out, from the top down, and where each one is.
+  Map<String, Rect> rows(WidgetTester tester) => {
+    for (final row in chat.currentState!.shown.entries)
+      if (find.byKey(ValueKey(row.id)).evaluate().isNotEmpty)
+        switch (row) {
+          AcpUserPromptEntry(:final parts) =>
+            (parts.single as AcpTextPart).text,
+          AcpAssistantMessageEntry(:final markdown) => markdown,
+          AcpToolCallEntry(:final toolCall) => toolCall.title,
+          _ => row.id,
+        }: tester.getRect(
+          find.byKey(ValueKey(row.id)),
+        ),
+  };
+
+  double topOf(WidgetTester tester, String text) => rows(tester)[text]!.top;
+
+  /// The rows on screen, from the top down.
+  List<String> onScreen(WidgetTester tester) {
+    final viewport = tester.getRect(find.byType(CustomScrollView));
+    return [
+      for (final MapEntry(key: text, value: rect) in rows(tester).entries)
+        if (rect.bottom > viewport.top + 1 && rect.top < viewport.bottom - 1)
+          text,
+    ];
+  }
+
+  /// Lets go of the rail at [stop].
+  void selectStop(WidgetTester tester, int stop) =>
+      tester.widget<AcpPromptRail>(find.byType(AcpPromptRail)).onSelected(stop);
+
+  /// Drags the thread by [by], and checks that what the reader sees moves
+  /// with the finger and then stays, whatever is loaded meanwhile.
+  Future<void> scrollBy(WidgetTester tester, double by) async {
+    final before = rows(tester);
+    final from = position().pixels;
+    await tester.drag(find.byType(CustomScrollView), Offset(0, by));
+    await tester.pump();
+    final dragged = rows(tester);
+    final row = onScreen(tester).firstWhere(before.containsKey);
+    // How far the first and last message are is an estimate until they are
+    // laid out, so a drag onto them can stop a few pixels off.
+    final reachedEnd =
+        position().extentBefore < 20 || position().extentAfter < 20;
+    if (!reachedEnd) {
+      expect(
+        dragged[row]!.top - before[row]!.top,
+        moreOrLessEquals(by, epsilon: 1),
+        reason: 'from $from',
+      );
+    }
+    await tester.pumpAndSettle();
+    if (!reachedEnd) {
+      expect(
+        topOf(tester, row),
+        moreOrLessEquals(dragged[row]!.top, epsilon: 1),
+      );
+    }
+    expect(find.textContaining('Loading'), findsNothing);
+  }
+
+  testWidgets('the rail has every prompt of the conversation', (tester) async {
+    await pumpChat(tester);
+    expect(onScreen(tester).last, 'Answer 59');
+    expect(promptRailStops(tester), (count: 60, current: 60));
+  });
+
+  testWidgets('loads no more than the reader may soon come to', (tester) async {
+    await pumpChat(tester, turns: 200);
+    // Those on screen, 80 ahead, and what is left of the last page.
+    expect(chat.currentState!.shown.entries.length, inInclusiveRange(80, 110));
+    selectStop(tester, 90);
+    await tester.pumpAndSettle();
+    expect(chat.currentState!.shown.entries.length, inInclusiveRange(160, 210));
+    final requests = host.requests.length;
+    FakeHistoryHost.apply(live, host.addTurn());
+    chat.currentState!.update();
+    await tester.pumpAndSettle();
+    // Only the list of prompts, which has a new one.
+    expect(host.requests.skip(requests).map((it) => it['op']), ['index']);
+  });
+
+  testWidgets('scrolling back reaches the first message without a stop', (
+    tester,
+  ) async {
+    await pumpChat(tester);
+    for (var drags = 0; position().extentBefore > 1; drags++) {
+      expect(drags, lessThan(40));
+      await scrollBy(tester, 400);
+      expect(promptRailStops(tester).count, 60);
+    }
+    expect(onScreen(tester).first, 'Prompt 0');
+    expect(promptRailStops(tester), (count: 60, current: 0));
+    expect(chat.currentState!.shown.entries, hasLength(180));
+  });
+
+  testWidgets('a dot goes to a prompt that is not loaded', (tester) async {
+    await pumpChat(tester);
+    selectStop(tester, 9);
+    await tester.pump();
+    expect(promptRailStops(tester), (count: 60, current: 9));
+    await tester.pumpAndSettle();
+    expect(history.isDetached, isTrue);
+    expect(onScreen(tester).first, 'Prompt 9');
+    expect(topOf(tester, 'Prompt 9'), moreOrLessEquals(0, epsilon: 1));
+    expect(promptRailStops(tester), (count: 60, current: 9));
+
+    // What is around it was loaded as well.
+    await scrollBy(tester, 200);
+    expect(onScreen(tester), containsAll(['Answer 8', 'Prompt 9']));
+
+    // Another one, which is by now.
+    selectStop(tester, 12);
+    await tester.pumpAndSettle();
+    expect(onScreen(tester).first, 'Prompt 12');
+    expect(promptRailStops(tester), (count: 60, current: 12));
+
+    // And one back near the end.
+    selectStop(tester, 50);
+    await tester.pumpAndSettle();
+    expect(onScreen(tester).first, 'Prompt 50');
+    expect(promptRailStops(tester), (count: 60, current: 50));
+  });
+
+  testWidgets('marks the dot chosen until its message is here', (tester) async {
+    await pumpChat(tester);
+    host.gate = Completer<void>();
+    selectStop(tester, 9);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(promptRailStops(tester), (count: 60, current: 9));
+    expect(onScreen(tester).last, 'Answer 59');
+    host.gate!.complete();
+    await tester.pumpAndSettle();
+    expect(onScreen(tester).first, 'Prompt 9');
+
+    // One the reader scrolls away from meanwhile is let go.
+    host.gate = Completer<void>();
+    selectStop(tester, 50);
+    await tester.pump();
+    expect(promptRailStops(tester).current, 50);
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -200));
+    await tester.pump();
+    expect(promptRailStops(tester).current, lessThan(12));
+    host.gate!.complete();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('scrolling on from there reaches the newest message', (
+    tester,
+  ) async {
+    await pumpChat(tester);
+    selectStop(tester, 3);
+    await tester.pumpAndSettle();
+    expect(history.isDetached, isTrue);
+    for (var drags = 0; position().extentAfter > 1; drags++) {
+      expect(drags, lessThan(40));
+      await scrollBy(tester, -400);
+      expect(promptRailStops(tester).count, 60);
+    }
+    expect(onScreen(tester).last, 'Answer 59');
+    expect(history.isDetached, isFalse);
+    expect(chat.currentState!.follow, isTrue);
+    expect(promptRailStops(tester), (count: 60, current: 60));
+  });
+
+  testWidgets('the end of the rail goes back to the newest message', (
+    tester,
+  ) async {
+    await pumpChat(tester);
+    selectStop(tester, 3);
+    await tester.pumpAndSettle();
+    expect(history.isDetached, isTrue);
+    FakeHistoryHost.apply(live, host.addTurn());
+    chat.currentState!.update();
+    await tester.pumpAndSettle();
+    expect(onScreen(tester).first, 'Prompt 3');
+    expect(promptRailStops(tester), (count: 61, current: 3));
+
+    await tester.tapAt(latestLine(tester));
+    await tester.pumpAndSettle();
+    expect(onScreen(tester).last, 'Answer 60');
+    expect(promptRailStops(tester), (count: 61, current: 61));
+    expect(position().extentAfter, 0);
+  });
+
+  testWidgets('the start of the rail is the first message', (tester) async {
+    await pumpChat(tester);
+    selectStop(tester, 0);
+    await tester.pumpAndSettle();
+    expect(onScreen(tester).first, 'Prompt 0');
+    expect(promptRailStops(tester), (count: 60, current: 0));
+    expect(position().extentBefore, 0);
+  });
+
+  testWidgets('the reader keeps their place while the agent works', (
+    tester,
+  ) async {
+    // The live timeline is full, so each turn drops one the reader may be at.
+    await pumpChat(tester, liveMaxEntries: 18);
+    for (var i = 0; i < 3; i++) {
+      await scrollBy(tester, 220);
+    }
+    final readers = onScreen(tester).first;
+    final top = topOf(tester, readers);
+    for (var turn = 0; turn < 10; turn++) {
+      FakeHistoryHost.apply(live, host.addTurn());
+      chat.currentState!.update();
+      await tester.pumpAndSettle();
+      expect(topOf(tester, readers), moreOrLessEquals(top, epsilon: 1));
+      expect(promptRailStops(tester).count, 61 + turn);
+    }
+  });
+
+  testWidgets('a long way back loses no place as the far end goes', (
+    tester,
+  ) async {
+    await pumpChat(tester, turns: 150, maxEntries: 200);
+    var detached = false;
+    while (position().extentBefore > 1) {
+      await scrollBy(tester, 450);
+      detached |= history.isDetached;
+      expect(chat.currentState!.shown.entries.length, lessThan(330));
+      expect(promptRailStops(tester).count, 150);
+    }
+    expect(detached, isTrue);
+    expect(onScreen(tester).first, 'Prompt 0');
+    while (position().extentAfter > 1) {
+      await scrollBy(tester, -450);
+      expect(promptRailStops(tester).count, 150);
+    }
+    expect(onScreen(tester).last, 'Answer 149');
+    expect(history.isDetached, isFalse);
+  });
+
+  testWidgets('says why nothing comes', (tester) async {
+    await pumpChat(tester);
+    host.gate = Completer<void>();
+    for (var i = 0; i < 40 && position().extentBefore > 1; i++) {
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, 450));
+      await tester.pump();
+    }
+    expect(find.text('Loading earlier messages'), findsOneWidget);
+    host.gate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Loading earlier messages'), findsNothing);
+  });
+}
