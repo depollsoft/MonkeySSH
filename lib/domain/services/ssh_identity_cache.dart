@@ -4,6 +4,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'auth_service.dart';
 import 'openssh_key_generator.dart';
 
 /// Parses SSH keys for connections and keeps the ones that have a passphrase.
@@ -34,6 +35,15 @@ class SshIdentityCache {
   // Holds the futures, so connections that start together share one parse.
   final _entries = <(String, String?), Future<List<SSHKeyPair>>>{};
 
+  bool _locked = false;
+
+  /// Follows the app lock. Locking forgets every key, and connections
+  /// that start or continue while the app is locked parse without keeping.
+  void setLocked({required bool locked}) {
+    _locked = locked;
+    if (locked) clear();
+  }
+
   /// Number of keys kept.
   @visibleForTesting
   int get debugLength => _entries.length;
@@ -63,7 +73,7 @@ class SshIdentityCache {
       for (final (index, key) in uncached.indexed) {
         final identities = parsed.then((results) => results[index]);
         loaded[key] = identities;
-        if (key.$2?.isEmpty ?? true) continue;
+        if (_locked || (key.$2?.isEmpty ?? true)) continue;
         _entries[key] = identities;
         identities.then<void>(
           (_) {},
@@ -81,6 +91,12 @@ class SshIdentityCache {
 }
 
 /// Provider for the app's [SshIdentityCache].
-final sshIdentityCacheProvider = Provider<SshIdentityCache>(
-  (ref) => SshIdentityCache(),
-);
+final sshIdentityCacheProvider = Provider<SshIdentityCache>((ref) {
+  final cache = SshIdentityCache();
+  ref.listen<AuthState>(
+    authStateProvider,
+    (_, next) => cache.setLocked(locked: next == AuthState.locked),
+    fireImmediately: true,
+  );
+  return cache;
+});

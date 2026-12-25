@@ -695,6 +695,10 @@ class SecureTransferService {
           }
         }
       });
+      if (mode == MigrationImportMode.replace) {
+        // The old keys were deleted without going through the repository.
+        _keyRepository.clearDecryptionCache();
+      }
       await _notifyHostsChanged();
       _diagnosticsLogger.info(
         'secure_transfer',

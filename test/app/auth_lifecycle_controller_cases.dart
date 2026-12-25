@@ -164,6 +164,15 @@ void registerAuthLifecycleControllerTests() {
         expect(hostRepository.debugDecryptionCacheSize, 0);
         expect(keyRepository.debugDecryptionCacheSize, 0);
         expect(identityCache.debugLength, 0);
+
+        // A connection that was still resolving a jump host goes on while the
+        // app is locked, and must not leave its key behind.
+        await identityCache.load([('key-secret', 'passphrase-secret')]);
+        expect(identityCache.debugLength, 0);
+
+        await container.read(authStateProvider.notifier).unlockWithPin('1234');
+        await identityCache.load([('key-secret', 'passphrase-secret')]);
+        expect(identityCache.debugLength, 1);
       });
     });
   });

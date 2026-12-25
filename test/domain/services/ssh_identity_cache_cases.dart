@@ -34,11 +34,16 @@ void registerSshIdentityCacheTests() {
     const protected = (sshEd25519EncryptedPrivateKey, sshKeyFixturePassphrase);
     const wrong = (sshEd25519EncryptedPrivateKey, 'incorrect');
     const plain = (sshEd25519PrivateKey, null);
+    const unsupported = (
+      '-----BEGIN DSA PRIVATE KEY-----\nAAAA\n-----END DSA PRIVATE KEY-----\n',
+      null,
+    );
 
     test('returns the same identities as parsing without a cache', () async {
       const keys = [
         wrong,
         ('invalid PEM', null),
+        unsupported,
         protected,
         (sshRsaPrivateKey, ''),
         plain,
@@ -49,7 +54,7 @@ void registerSshIdentityCacheTests() {
           [for (final pair in pairs) pair.toPublicKey().encode()],
       ];
       final expected = encoded(await parseOpenSshPrivateKeys(keys));
-      expect(expected.map((pairs) => pairs.length), [0, 0, 1, 1, 1, 1]);
+      expect(expected.map((pairs) => pairs.length), [0, 0, 0, 1, 1, 1, 1]);
 
       for (var attempt = 0; attempt < 2; attempt++) {
         expect(encoded(await cache.load(keys)), expected);
