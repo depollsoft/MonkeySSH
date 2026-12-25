@@ -172,10 +172,12 @@ class StoreAssetsTest(unittest.TestCase):
                 self.assertNotIn('Extracted ', result.stdout)
 
     def publish(self, generate, platform, *, missing_screenshots=False,
-                release_asset='store-assets.tar.gz', case_id='default'):
+                release_asset='store-assets.tar.gz', gh_error='',
+                restore_exit=0, case_id='default'):
         events = self.root / f'publish-events-{case_id}'
         events.write_text('')
         env = dict(os.environ, TEST_EVENTS=str(events), TEST_RELEASE_ASSET=release_asset,
+                   TEST_GH_ERROR=gh_error, TEST_RESTORE_EXIT=str(restore_exit),
                    TEST_MISSING='true' if missing_screenshots else 'false')
         result = subprocess.run(
             ['bash', '-c', '''
@@ -185,9 +187,12 @@ repo_slug() { echo offline/fixture; }
 require_command() { :; }
 gh() {
   echo "gh $*" >> "$TEST_EVENTS"
-  case "$*" in *'--json assets'*) echo "$TEST_RELEASE_ASSET" ;; esac
+  case "$*" in *'--json assets'*)
+    [ -z "$TEST_GH_ERROR" ] || { echo "$TEST_GH_ERROR" >&2; return 1; }
+    echo "$TEST_RELEASE_ASSET" ;;
+  esac
 }
-cmd_download() { echo restore >> "$TEST_EVENTS"; }
+cmd_download() { echo restore >> "$TEST_EVENTS"; return "$TEST_RESTORE_EXIT"; }
 python3() { echo "python $*" >> "$TEST_EVENTS"; }
 validation_python() { echo python3; }
 video_globs() { :; }
@@ -245,11 +250,20 @@ cmd_publish "$@"
                     expected,
                 )
 
-    def test_partial_publish_continues_when_the_release_lost_its_archive(self):
-        result, events = self.publish('screenshots', 'ios', release_asset='gallery.png')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn('restore', events)
-        self.assertIn('python scripts/generate_store_screenshots.py ios', events)
+    def test_partial_publish_continues_without_an_archive_in_the_release(self):
+        for missing in ({'release_asset': 'gallery.png'}, {'gh_error': 'release not found'}):
+            with self.subTest(**missing):
+                result, events = self.publish('screenshots', 'ios', **missing)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn('restore', events)
+                self.assertIn('python scripts/generate_store_screenshots.py ios', events)
+
+    def test_partial_publish_stops_when_the_current_media_cannot_be_restored(self):
+        for failure in ({'gh_error': 'HTTP 502'}, {'restore_exit': 1}):
+            with self.subTest(**failure):
+                result, events = self.publish('screenshots', 'ios', **failure)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn('python scripts/generate_store_screenshots.py ios', events)
 
     def run_in(self, workdir, *command):
         # Sourcing cds to the real repository; run from a fixture tree so
