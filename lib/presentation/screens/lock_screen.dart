@@ -54,7 +54,6 @@ class _LockScreenState extends ConsumerState<LockScreen> {
         _authMethodLoadFailed = false;
       });
 
-      // Auto-trigger biometric if available
       if (method == AuthMethod.biometric || method == AuthMethod.both) {
         unawaited(_authenticateWithBiometrics());
       }
@@ -158,7 +157,6 @@ class _LockScreenState extends ConsumerState<LockScreen> {
     };
 
     final brand = <Widget>[
-      // Logo/icon
       ClipRRect(
         borderRadius: BorderRadius.circular(24),
         child: Image.asset(
@@ -206,7 +204,6 @@ class _LockScreenState extends ConsumerState<LockScreen> {
         const SizedBox(height: 24),
       ],
 
-      // PIN input
       if (!isInitializing &&
           !showAuthMethodError &&
           (_authMethod == AuthMethod.pin ||
@@ -261,7 +258,6 @@ class _LockScreenState extends ConsumerState<LockScreen> {
         ),
       ],
 
-      // Biometric button
       if (!isInitializing &&
           !showAuthMethodError &&
           (_authMethod == AuthMethod.biometric ||

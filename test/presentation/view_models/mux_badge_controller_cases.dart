@@ -326,7 +326,6 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       bool isConnectionStarting = false,
       String? connectionAttemptMessage,
       bool isPinnedToHomeScreen = false,
-      bool hasHostThemeAccess = false,
     }) => HostRowData(
       connectionIds: connectionIds ?? <int>[],
       isConnected: isConnected,
@@ -334,20 +333,11 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       connectionAttemptMessage: connectionAttemptMessage,
       previewEntries: const [],
       isPinnedToHomeScreen: isPinnedToHomeScreen,
-      hasHostThemeAccess: hasHostThemeAccess,
     );
 
     test('equal when distinct instances have identical field values', () {
-      final a = makeRowData(
-        connectionIds: <int>[1, 2],
-        isConnected: true,
-        hasHostThemeAccess: true,
-      );
-      final b = makeRowData(
-        connectionIds: <int>[1, 2],
-        isConnected: true,
-        hasHostThemeAccess: true,
-      );
+      final a = makeRowData(connectionIds: <int>[1, 2], isConnected: true);
+      final b = makeRowData(connectionIds: <int>[1, 2], isConnected: true);
 
       expect(identical(a, b), isFalse);
       expect(a, equals(b));
@@ -410,20 +400,6 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
               isConnectionStarting: true,
               connectionAttemptMessage: 'Connecting…',
               isPinnedToHomeScreen: true,
-            ),
-          ),
-        ),
-      );
-      expect(
-        baseline,
-        isNot(
-          equals(
-            makeRowData(
-              connectionIds: <int>[1],
-              isConnected: true,
-              isConnectionStarting: true,
-              connectionAttemptMessage: 'Connecting…',
-              hasHostThemeAccess: true,
             ),
           ),
         ),

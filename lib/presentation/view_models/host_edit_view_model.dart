@@ -25,9 +25,6 @@ enum HostStartupMode {
   /// Do nothing after the SSH connection opens.
   none,
 
-  /// Legacy automatic remote-window backend selection.
-  muxAuto,
-
   /// Open or attach to a MonkeyMux workspace after connecting.
   monkeyMux,
 
@@ -49,7 +46,6 @@ extension HostStartupModePresentation on HostStartupMode {
   /// Human-readable label used in the startup mode dropdown.
   String get label => switch (this) {
     HostStartupMode.none => 'Do nothing',
-    HostStartupMode.muxAuto => 'Automatic windows',
     HostStartupMode.monkeyMux => 'MonkeyMux',
     HostStartupMode.tmux => 'tmux',
     HostStartupMode.agent => 'Launch coding agent',
@@ -59,15 +55,12 @@ extension HostStartupModePresentation on HostStartupMode {
 
   /// Whether this mode opens a persistent remote window session.
   bool get usesRemoteMultiplexer => switch (this) {
-    HostStartupMode.muxAuto ||
-    HostStartupMode.monkeyMux ||
-    HostStartupMode.tmux => true,
+    HostStartupMode.monkeyMux || HostStartupMode.tmux => true,
     _ => false,
   };
 
   /// Backend value persisted for remote-window startup modes.
   RemoteMuxBackend? get remoteMuxBackend => switch (this) {
-    HostStartupMode.muxAuto => RemoteMuxBackend.auto,
     HostStartupMode.monkeyMux => RemoteMuxBackend.monkeyMux,
     HostStartupMode.tmux => RemoteMuxBackend.tmux,
     _ => null,
@@ -164,7 +157,6 @@ HostSessionKind hostSessionKindForStartup({
   required RemoteMuxBackend agentMuxBackend,
   required String agentSessionName,
 }) => switch (mode) {
-  HostStartupMode.muxAuto ||
   HostStartupMode.monkeyMux => HostSessionKind.monkeyMux,
   HostStartupMode.tmux => HostSessionKind.tmux,
   HostStartupMode.agent when agentSessionName.trim().isNotEmpty =>
@@ -411,7 +403,6 @@ class HostEditViewModel extends Notifier<HostEditState> {
     switch (draft.selectedStartupMode) {
       case HostStartupMode.none:
         return null;
-      case HostStartupMode.muxAuto:
       case HostStartupMode.monkeyMux:
       case HostStartupMode.tmux:
         if (draft.tmuxSession.trim().isEmpty) {

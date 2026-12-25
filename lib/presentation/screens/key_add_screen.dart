@@ -52,11 +52,7 @@ class _KeyAddScreenState extends ConsumerState<KeyAddScreen>
     super.initState();
     _tabController = TabController(
       length: 2,
-      initialIndex: widget.initialTabIndex < 0
-          ? 0
-          : widget.initialTabIndex > 1
-          ? 1
-          : widget.initialTabIndex,
+      initialIndex: widget.initialTabIndex,
       vsync: this,
     );
   }
@@ -122,11 +118,7 @@ class _KeyAddScreenState extends ConsumerState<KeyAddScreen>
   }
 
   void _closeWithoutUnsavedPrompt(SnackBar snackBar) {
-    setState(() {
-      _isLeavingWithoutPrompt = true;
-      _generateHasUnsavedChanges = false;
-      _importHasUnsavedChanges = false;
-    });
+    setState(() => _isLeavingWithoutPrompt = true);
     schedulePopWithSnackBar(context, snackBar);
   }
 }
@@ -229,7 +221,6 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
         ],
         const SizedBox(height: 24),
 
-        // RSA bits (only shown for RSA)
         if (_keyType == 'rsa') ...[
           Text('RSA Key Size', style: Theme.of(context).textTheme.titleSmall),
           const SizedBox(height: 8),
@@ -247,7 +238,6 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
           const SizedBox(height: 16),
         ],
 
-        // Passphrase (optional)
         TextFormField(
           controller: _passphraseController,
           decoration: InputDecoration(
@@ -443,7 +433,6 @@ class _ImportKeyTabState extends ConsumerState<_ImportKeyTab> {
         ),
         const SizedBox(height: 16),
 
-        // Name
         TextFormField(
           controller: _nameController,
           decoration: const InputDecoration(
@@ -456,7 +445,6 @@ class _ImportKeyTabState extends ConsumerState<_ImportKeyTab> {
         ),
         const SizedBox(height: 16),
 
-        // Private key content
         TextFormField(
           controller: _privateKeyController,
           decoration: const InputDecoration(
@@ -470,7 +458,6 @@ class _ImportKeyTabState extends ConsumerState<_ImportKeyTab> {
         ),
         const SizedBox(height: 16),
 
-        // Passphrase (if encrypted)
         TextFormField(
           controller: _passphraseController,
           decoration: InputDecoration(

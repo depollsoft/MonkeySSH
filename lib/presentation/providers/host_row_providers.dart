@@ -39,7 +39,6 @@ final class HostRowData {
     required this.isConnectionStarting,
     required this.previewEntries,
     required this.isPinnedToHomeScreen,
-    required this.hasHostThemeAccess,
     this.connectionAttemptMessage,
   });
 
@@ -63,9 +62,6 @@ final class HostRowData {
   /// Whether this host is pinned to the OS home screen (iOS/macOS shortcuts).
   final bool isPinnedToHomeScreen;
 
-  /// Whether the current plan allows per-host terminal theme overrides.
-  final bool hasHostThemeAccess;
-
   /// Convenience: number of active connections.
   int get connectionCount => connectionIds.length;
 
@@ -78,8 +74,7 @@ final class HostRowData {
         other.isConnectionStarting == isConnectionStarting &&
         other.connectionAttemptMessage == connectionAttemptMessage &&
         listEquals(other.previewEntries, previewEntries) &&
-        other.isPinnedToHomeScreen == isPinnedToHomeScreen &&
-        other.hasHostThemeAccess == hasHostThemeAccess;
+        other.isPinnedToHomeScreen == isPinnedToHomeScreen;
   }
 
   @override
@@ -90,7 +85,6 @@ final class HostRowData {
     connectionAttemptMessage,
     Object.hashAll(previewEntries),
     isPinnedToHomeScreen,
-    hasHostThemeAccess,
   );
 }
 
@@ -294,14 +288,6 @@ final hostRowDataProvider = Provider.autoDispose
         }),
       );
 
-      // Monetization: whether per-host theme overrides are unlocked.
-      final monetizationState =
-          ref.watch(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
-      final hasHostThemeAccess = monetizationState.allowsFeature(
-        MonetizationFeature.hostSpecificThemes,
-      );
-
       // Home-screen pin state for this specific host.
       final pinnedIds =
           ref.watch(pinnedHomeScreenShortcutHostIdsProvider).asData?.value ??
@@ -329,7 +315,6 @@ final hostRowDataProvider = Provider.autoDispose
         connectionAttemptMessage: status.message,
         previewEntries: previewEntries,
         isPinnedToHomeScreen: isPinnedToHomeScreen,
-        hasHostThemeAccess: hasHostThemeAccess,
       );
     });
 

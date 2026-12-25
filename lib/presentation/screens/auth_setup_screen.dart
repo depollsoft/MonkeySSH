@@ -40,9 +40,6 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
     setState(() {
       _biometricAvailability = availability;
       _isCheckingBiometric = false;
-      if (!availability.canAuthenticateWithBiometrics) {
-        _enableBiometric = false;
-      }
     });
   }
 
@@ -58,9 +55,6 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
   String get _biometricSetupGuidance {
     if (_isCheckingBiometric) {
       return 'Checking biometric availability…';
-    }
-    if (!_biometricSupported) {
-      return 'Biometric hardware not supported on this device';
     }
     if (_biometricAvailable) {
       return 'Use fingerprint or face recognition';
@@ -172,26 +166,15 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
                       : 0,
                   maxWidth: 420,
                 ),
-                child: _buildStep(theme, colorScheme),
+                child: _step == 0
+                    ? _buildChooseStep(theme, colorScheme)
+                    : _buildPinStep(theme, colorScheme, confirming: _step == 2),
               ),
             ),
           ),
         ),
       ),
     );
-  }
-
-  Widget _buildStep(ThemeData theme, ColorScheme colorScheme) {
-    switch (_step) {
-      case 0:
-        return _buildChooseStep(theme, colorScheme);
-      case 1:
-        return _buildPinStep(theme, colorScheme, confirming: false);
-      case 2:
-        return _buildPinStep(theme, colorScheme, confirming: true);
-      default:
-        return const SizedBox.shrink();
-    }
   }
 
   Widget _buildChooseStep(ThemeData theme, ColorScheme colorScheme) => Column(

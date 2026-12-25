@@ -144,7 +144,6 @@ void registerPresentationViewModelsHostEditViewModelTests() {
           agentSessionName: session,
         );
         expect(kind(HostStartupMode.monkeyMux), HostSessionKind.monkeyMux);
-        expect(kind(HostStartupMode.muxAuto), HostSessionKind.monkeyMux);
         expect(kind(HostStartupMode.tmux), HostSessionKind.tmux);
         expect(kind(HostStartupMode.none), HostSessionKind.shell);
         expect(kind(HostStartupMode.snippet), HostSessionKind.shell);
@@ -625,10 +624,6 @@ void registerPresentationViewModelsHostEditViewModelTests() {
         });
 
         test('maps remote window startup modes to mux backends', () {
-          expect(
-            HostStartupMode.muxAuto.remoteMuxBackend,
-            RemoteMuxBackend.auto,
-          );
           expect(
             HostStartupMode.monkeyMux.remoteMuxBackend,
             RemoteMuxBackend.monkeyMux,
