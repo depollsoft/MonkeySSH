@@ -38,7 +38,6 @@ import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -52,7 +51,6 @@ import 'package:monkeyssh/domain/services/acp_side_chat.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -442,11 +440,7 @@ Future<void> _pumpWithSftpRoute(
   await tester.pumpAndSettle();
 }
 
-class _StubHostRepository extends Fake implements HostRepository {
-  @override
-  Stream<HostAgentFeatures> watchAgentFeatures(int hostId) =>
-      Stream.value(const HostAgentFeatures());
-}
+class _StubHostRepository extends Fake implements HostRepository {}
 
 class _FixedHandoffAgents implements AcpHandoffAgents {
   const _FixedHandoffAgents(this.agents);
@@ -552,9 +546,6 @@ List<Override> _handoffOverrides(
   );
   return [
     settingsServiceProvider.overrideWithValue(resolvedSettings),
-    hostAgentFeaturesProvider.overrideWith(
-      (_, _) => Stream.value(HostAgentFeatures(agentHandoff: handoffEnabled)),
-    ),
     acpHandoffServiceProvider.overrideWithValue(service),
   ];
 }

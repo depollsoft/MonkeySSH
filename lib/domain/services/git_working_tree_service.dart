@@ -926,8 +926,6 @@ GitFileDiff parseGitUnifiedDiff(String text, {required bool truncated}) {
       GitDiffHunk(
         header: current,
         lines: body,
-        oldStart: int.tryParse(match?.group(1) ?? ''),
-        oldCount: _hunkCount(match?.group(2)),
         newStart: int.tryParse(match?.group(3) ?? ''),
         newCount: _hunkCount(match?.group(4)),
       ),

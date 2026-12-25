@@ -521,7 +521,7 @@ void registerOpenHostsRestoreControllerTests() {
         await settings.setJson(SettingKeys.openHostsRestore, {
           'v': 1,
           'hosts': [
-            {'id': hostA.id, 'identity': openHostRestoreIdentity(hostA)},
+            {'id': hostA.id, 'identity': computeOpenHostRestoreIdentity(hostA)},
           ],
         });
 
@@ -553,7 +553,7 @@ void registerOpenHostsRestoreControllerTests() {
       await settings.setJson(SettingKeys.openHostsRestore, {
         'v': 1,
         'hosts': [
-          {'id': hostA.id, 'identity': openHostRestoreIdentity(hostA)},
+          {'id': hostA.id, 'identity': computeOpenHostRestoreIdentity(hostA)},
         ],
       });
 
@@ -589,10 +589,13 @@ void registerOpenHostsRestoreControllerTests() {
       await settings.setJson(SettingKeys.openHostsRestore, {
         'v': 1,
         'hosts': [
-          {'id': edited.id, 'identity': openHostRestoreIdentity(edited)},
-          {'id': deleted.id, 'identity': openHostRestoreIdentity(deleted)},
-          {'id': demo.id, 'identity': openHostRestoreIdentity(demo)},
-          {'id': valid.id, 'identity': openHostRestoreIdentity(valid)},
+          {'id': edited.id, 'identity': computeOpenHostRestoreIdentity(edited)},
+          {
+            'id': deleted.id,
+            'identity': computeOpenHostRestoreIdentity(deleted),
+          },
+          {'id': demo.id, 'identity': computeOpenHostRestoreIdentity(demo)},
+          {'id': valid.id, 'identity': computeOpenHostRestoreIdentity(valid)},
         ],
       });
 
@@ -623,7 +626,7 @@ void registerOpenHostsRestoreControllerTests() {
         await settings.setJson(SettingKeys.openHostsRestore, {
           'v': 1,
           'hosts': [
-            {'id': hostA.id, 'identity': openHostRestoreIdentity(hostA)},
+            {'id': hostA.id, 'identity': computeOpenHostRestoreIdentity(hostA)},
           ],
         });
 
@@ -662,7 +665,7 @@ void registerOpenHostsRestoreControllerTests() {
       await settings.setJson(SettingKeys.openHostsRestore, {
         'v': 1,
         'hosts': [
-          {'id': hostA.id, 'identity': openHostRestoreIdentity(hostA)},
+          {'id': hostA.id, 'identity': computeOpenHostRestoreIdentity(hostA)},
         ],
       });
 
@@ -706,7 +709,7 @@ void registerOpenHostsRestoreControllerTests() {
 
       run.sessions.simulateConnect(
         hostA.id,
-        hostIdentity: openHostRestoreIdentity(hostA),
+        hostIdentity: computeOpenHostRestoreIdentity(hostA),
       );
       await run.controller.flushForTesting();
 
@@ -716,7 +719,7 @@ void registerOpenHostsRestoreControllerTests() {
       await hostRepo.update(hostA.copyWith(hostname: 'edited-a.local'));
       run.sessions.simulateConnect(
         hostB.id,
-        hostIdentity: openHostRestoreIdentity(hostB),
+        hostIdentity: computeOpenHostRestoreIdentity(hostB),
       );
       await run.controller.flushForTesting();
 
@@ -735,7 +738,7 @@ void registerOpenHostsRestoreControllerTests() {
         'v': 1,
         'hosts': [
           for (final host in hosts)
-            {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+            {'id': host.id, 'identity': computeOpenHostRestoreIdentity(host)},
         ],
       });
 
@@ -773,7 +776,10 @@ void registerOpenHostsRestoreControllerTests() {
         final token = run.sessions.connectCalls[i].cancellationToken!;
         expect(token.isAutoRestore, isTrue);
         expect(token.allowInteractivePrompts, isFalse);
-        expect(token.expectedHostIdentity, openHostRestoreIdentity(hosts[i]));
+        expect(
+          token.expectedHostIdentity,
+          computeOpenHostRestoreIdentity(hosts[i]),
+        );
       }
     });
 
@@ -787,7 +793,7 @@ void registerOpenHostsRestoreControllerTests() {
 
         final aId = run.sessions.simulateConnect(
           hostA.id,
-          hostIdentity: openHostRestoreIdentity(hostA),
+          hostIdentity: computeOpenHostRestoreIdentity(hostA),
         );
         await run.controller.flushForTesting();
 
@@ -821,7 +827,7 @@ void registerOpenHostsRestoreControllerTests() {
           'v': 1,
           'hosts': [
             for (final host in hosts)
-              {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+              {'id': host.id, 'identity': computeOpenHostRestoreIdentity(host)},
           ],
         });
 
@@ -861,7 +867,7 @@ void registerOpenHostsRestoreControllerTests() {
         'v': 1,
         'hosts': [
           for (final host in hosts)
-            {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+            {'id': host.id, 'identity': computeOpenHostRestoreIdentity(host)},
         ],
       });
 
@@ -901,7 +907,7 @@ void registerOpenHostsRestoreControllerTests() {
 
       final cId = run.sessions.simulateConnect(
         hostA.id,
-        hostIdentity: openHostRestoreIdentity(hostA),
+        hostIdentity: computeOpenHostRestoreIdentity(hostA),
         forwardingHeld: true,
       );
       await run.controller.flushForTesting();
@@ -928,7 +934,7 @@ void registerOpenHostsRestoreControllerTests() {
 
         run.sessions.simulateConnect(
           hostA.id,
-          hostIdentity: openHostRestoreIdentity(hostA),
+          hostIdentity: computeOpenHostRestoreIdentity(hostA),
         );
         await run.controller.flushForTesting();
 
@@ -953,7 +959,7 @@ void registerOpenHostsRestoreControllerTests() {
         'v': 1,
         'hosts': [
           for (final host in hosts)
-            {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+            {'id': host.id, 'identity': computeOpenHostRestoreIdentity(host)},
         ],
       });
 
@@ -980,7 +986,7 @@ void registerOpenHostsRestoreControllerTests() {
       run.sessions.simulateManualAttemptStarted(hosts[4].id);
       final manualId = run.sessions.simulateConnect(
         hosts[4].id,
-        hostIdentity: openHostRestoreIdentity(hosts[4]),
+        hostIdentity: computeOpenHostRestoreIdentity(hosts[4]),
       );
       run.sessions.simulateDisconnect(hosts[4].id, manualId, explicit: true);
 
@@ -1001,13 +1007,13 @@ void registerOpenHostsRestoreControllerTests() {
       addTearDown(run.container.dispose);
       await run.controller.flushForTesting();
 
-      final oldIdentity = openHostRestoreIdentity(hostA);
+      final oldIdentity = computeOpenHostRestoreIdentity(hostA);
       run.sessions.simulateConnect(hostA.id, hostIdentity: oldIdentity);
       await run.controller.flushForTesting();
 
       final editedHost = hostA.copyWith(hostname: 'new-a.local');
       await hostRepo.update(editedHost);
-      final newIdentity = openHostRestoreIdentity(editedHost);
+      final newIdentity = computeOpenHostRestoreIdentity(editedHost);
       final newerId = run.sessions.simulateConnect(
         hostA.id,
         hostIdentity: newIdentity,
@@ -1029,7 +1035,7 @@ void registerOpenHostsRestoreControllerTests() {
         await settings.setJson(SettingKeys.openHostsRestore, {
           'v': 1,
           'hosts': [
-            {'id': hostA.id, 'identity': openHostRestoreIdentity(hostA)},
+            {'id': hostA.id, 'identity': computeOpenHostRestoreIdentity(hostA)},
           ],
         });
 

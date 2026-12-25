@@ -235,7 +235,7 @@ class _BackgroundLifecycleBridgeState
       );
     }
     _runLifecycleSync(
-      _refreshMonetizationOnStartup,
+      () => ref.read(monetizationServiceProvider).initialize(),
       errorContext: 'while refreshing subscription state during app startup',
       defer: true,
     );
@@ -245,7 +245,9 @@ class _BackgroundLifecycleBridgeState
       defer: true,
     );
     _runLifecycleSync(
-      _recordTelemetryPromptAppLaunch,
+      () => ref
+          .read(telemetryOptInPromptNotifierProvider.notifier)
+          .recordAppLaunch(),
       errorContext: 'while recording telemetry prompt launch state',
       defer: true,
     );
@@ -328,13 +330,13 @@ class _BackgroundLifecycleBridgeState
   void _startTmuxAlertNotificationRouting() {
     final notificationService = ref.read(localNotificationServiceProvider);
     _tmuxAlertTapSubscription = notificationService.tmuxAlertTaps.listen(
-      _handleTmuxAlertNotification,
+      _tmuxAlertNavigation.add,
     );
     _terminalNotificationTapSubscription = notificationService
         .terminalNotificationTaps
         .listen(_handleTerminalNotification);
     _acpNotificationTapSubscription = notificationService.acpNotificationTaps
-        .listen(_handleAcpNotification);
+        .listen(_acpNavigation.add);
     _authStateSubscription = ref.listenManual<AuthState>(authStateProvider, (
       previous,
       next,
@@ -352,7 +354,7 @@ class _BackgroundLifecycleBridgeState
     await notificationService.initialize();
     final launchAlert = await notificationService.consumeLaunchTmuxAlert();
     if (launchAlert != null) {
-      _handleTmuxAlertNotification(launchAlert);
+      _tmuxAlertNavigation.add(launchAlert);
     }
     final launchTerminalNotification = await notificationService
         .consumeLaunchTerminalNotification();
@@ -362,16 +364,12 @@ class _BackgroundLifecycleBridgeState
     final launchAcpNotification = await notificationService
         .consumeLaunchAcpNotification();
     if (launchAcpNotification != null) {
-      _handleAcpNotification(launchAcpNotification);
+      _acpNavigation.add(launchAcpNotification);
     }
   }
 
   bool _canOpenTmuxAlertNotification(AuthState authState) =>
       authState != AuthState.unknown && authState != AuthState.locked;
-
-  void _handleTmuxAlertNotification(TmuxAlertNotificationPayload payload) {
-    _tmuxAlertNavigation.add(payload);
-  }
 
   void _handleTerminalNotification(TerminalNotificationPayload payload) {
     try {
@@ -385,10 +383,6 @@ class _BackgroundLifecycleBridgeState
     if (payload.focusOnActivation) {
       _terminalNavigation.add(payload);
     }
-  }
-
-  void _handleAcpNotification(AcpNotificationPayload payload) {
-    _acpNavigation.add(payload);
   }
 
   void _listenForHomeScreenShortcutChanges() {
@@ -426,16 +420,6 @@ class _BackgroundLifecycleBridgeState
   Future<void> _syncBackgroundState() async {
     await BackgroundSshService.setForegroundState(isForeground: false);
     await ref.read(acpLifecycleServiceProvider).handleBackground();
-  }
-
-  Future<void> _refreshMonetizationOnStartup() async {
-    await ref.read(monetizationServiceProvider).initialize();
-  }
-
-  Future<void> _recordTelemetryPromptAppLaunch() async {
-    await ref
-        .read(telemetryOptInPromptNotifierProvider.notifier)
-        .recordAppLaunch();
   }
 
   Future<void> _recordAppStartedTelemetry() async {

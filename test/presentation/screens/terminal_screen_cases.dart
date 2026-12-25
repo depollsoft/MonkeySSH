@@ -2177,8 +2177,6 @@ void registerTerminalScreenTests({
       when(() => hostRepository.getById(host.id)).thenAnswer((_) async => host);
       when(() => hostRepository.getAgentFeatures(any()))
           .thenAnswer((_) async => const HostAgentFeatures());
-      when(() => hostRepository.watchAgentFeatures(any()))
-          .thenAnswer((_) => Stream.value(const HostAgentFeatures()));
       when(() => hostRepository.watchAllAgentFeatures())
           .thenAnswer((_) => Stream.value(const <int, HostAgentFeatures>{}));
       _stubTrueColorLoginShell(sshClient, shellChannel);
@@ -19738,12 +19736,6 @@ void registerTerminalScreenTests({
                             (_) async =>
                                 const HostAgentFeatures(agentHandoff: true),
                           );
-                      when(() => hostRepository.watchAgentFeatures(host.id))
-                          .thenAnswer(
-                            (_) => Stream.value(
-                              const HostAgentFeatures(agentHandoff: true),
-                            ),
-                          );
                       await tester.drag(
                         find.byKey(
                           boundWindow
@@ -20117,12 +20109,6 @@ void registerTerminalScreenTests({
                             .thenAnswer(
                               (_) async =>
                                   const HostAgentFeatures(agentHandoff: true),
-                            );
-                        when(() => hostRepository.watchAgentFeatures(host.id))
-                            .thenAnswer(
-                              (_) => Stream.value(
-                                const HostAgentFeatures(agentHandoff: true),
-                              ),
                             );
                         for (final key in [
                           LogicalKeyboardKey.controlLeft,

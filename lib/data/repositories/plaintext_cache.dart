@@ -43,8 +43,6 @@ class PlaintextCache {
   /// Concurrent reads of the same ciphertext in the current generation share a
   /// single in-flight decryption.
   Future<String?> decrypt(String ciphertext, int generation) {
-    final hit = lookup(ciphertext);
-    if (hit != null) return Future<String?>.value(hit);
     if (generation != _generation) {
       return _encryption.decryptNullable(ciphertext);
     }

@@ -218,8 +218,6 @@ class GitDiffHunk {
   GitDiffHunk({
     required this.header,
     required List<String> lines,
-    this.oldStart,
-    this.oldCount,
     this.newStart,
     this.newCount,
   }) : lines = List<String>.unmodifiable(lines);
@@ -230,20 +228,11 @@ class GitDiffHunk {
   /// Body lines after [header], each starting with ` `, `+`, `-` or `\`.
   final List<String> lines;
 
-  /// First line of the hunk in the old file.
-  final int? oldStart;
-
-  /// Number of old-file lines the hunk covers.
-  final int? oldCount;
-
   /// First line of the hunk in the new file.
   final int? newStart;
 
   /// Number of new-file lines the hunk covers.
   final int? newCount;
-
-  /// The hunk as unified diff text, header included.
-  String get text => [header, ...lines].join('\n');
 
   /// Body lines as unified diff text, header excluded.
   String get body => lines.join('\n');

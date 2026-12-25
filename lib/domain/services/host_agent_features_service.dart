@@ -28,13 +28,6 @@ final hostAgentFeaturesReaderProvider =
       };
     });
 
-/// Watches a single host's agent feature flags without decrypting secrets.
-final hostAgentFeaturesProvider = StreamProvider.autoDispose
-    .family<HostAgentFeatures, int>((ref, hostId) {
-      final repository = ref.watch(hostRepositoryProvider);
-      return repository.watchAgentFeatures(hostId);
-    });
-
 /// Watches all saved hosts' agent feature flags keyed by host ID.
 final allHostAgentFeaturesProvider =
     StreamProvider<Map<int, HostAgentFeatures>>(

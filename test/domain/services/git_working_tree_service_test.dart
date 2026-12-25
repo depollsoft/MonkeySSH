@@ -427,12 +427,8 @@ void main() {
       final first = diff.hunks.first;
       expect(first.header, '@@ -1,3 +1,4 @@ void main()');
       expect(first.lines, [' a', '-b', '+B', ' c', '+d']);
-      expect(
-        (first.oldStart, first.oldCount, first.newStart, first.newCount),
-        (1, 3, 1, 4),
-      );
+      expect((first.newStart, first.newCount), (1, 4));
       final second = diff.hunks.last;
-      expect((second.oldStart, second.oldCount), (20, 1));
       expect((second.newStart, second.newCount), (21, 2));
       expect(gitUnchangedLinesBetween(null, first), 0);
       expect(gitUnchangedLinesBetween(first, second), 16);

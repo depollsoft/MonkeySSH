@@ -253,8 +253,9 @@ class AppLinkHandler {
     final muxSessionName = preset.usesMuxSession
         ? preset.tmuxSessionName!.trim()
         : null;
-    final yoloSwitches = presetYoloSwitches(
-      preset,
+    final yoloSwitches = agentLaunchYoloSwitches(
+      preset.tool,
+      additionalArguments: preset.additionalArguments,
       startInYoloMode: startInYoloMode,
     );
     final confirmed = await _effects.confirmPresetLaunch(
@@ -310,19 +311,6 @@ class AppLinkHandler {
     return AppLinkOutcome.hostFormOpened;
   }
 }
-
-/// What puts [preset]'s command in YOLO mode, as that command spells it:
-/// the tool's own YOLO switches when the host prefers YOLO, plus permissive
-/// switches its extra arguments still carry after YOLO mode strips the
-/// conflicting ones.
-List<String> presetYoloSwitches(
-  AgentLaunchPreset preset, {
-  required bool startInYoloMode,
-}) => agentLaunchYoloSwitches(
-  preset.tool,
-  additionalArguments: preset.additionalArguments,
-  startInYoloMode: startInYoloMode,
-);
 
 /// Builds the terminal route for an open-host link.
 String buildAppLinkTerminalLocation({

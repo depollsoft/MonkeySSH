@@ -31,21 +31,6 @@ abstract final class AppLinkQueryKeys {
   static const id = 'id';
 }
 
-/// What a link asks MonkeySSH to do.
-enum AppLinkAction {
-  /// Open a saved host, optionally focusing one remote window.
-  open,
-
-  /// Open a native agent chat.
-  chat,
-
-  /// Review, then launch, a host's agent launch preset.
-  preset,
-
-  /// Open or add a host named by a standard `ssh://` URL.
-  ssh,
-}
-
 /// Why a link was refused. Names are safe to log; they carry no link content.
 enum AppLinkRejection {
   /// The link is longer than [maxAppLinkLength].
@@ -101,7 +86,7 @@ final class OpenHostAppLink extends AppLink {
   final int? windowIndex;
 
   @override
-  String get diagnosticsAction => AppLinkAction.open.name;
+  String get diagnosticsAction => 'open';
 
   @override
   bool operator ==(Object other) =>
@@ -125,7 +110,7 @@ final class OpenChatAppLink extends AppLink {
   final String sessionId;
 
   @override
-  String get diagnosticsAction => AppLinkAction.chat.name;
+  String get diagnosticsAction => 'chat';
 
   @override
   bool operator ==(Object other) =>
@@ -149,7 +134,7 @@ final class LaunchPresetAppLink extends AppLink {
   final int presetId;
 
   @override
-  String get diagnosticsAction => AppLinkAction.preset.name;
+  String get diagnosticsAction => 'preset';
 
   @override
   bool operator ==(Object other) =>
@@ -186,7 +171,7 @@ final class SshHostAppLink extends AppLink {
   ).toString();
 
   @override
-  String get diagnosticsAction => AppLinkAction.ssh.name;
+  String get diagnosticsAction => 'ssh';
 
   @override
   bool operator ==(Object other) =>

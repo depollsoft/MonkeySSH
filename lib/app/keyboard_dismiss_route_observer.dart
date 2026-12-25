@@ -19,9 +19,6 @@ import 'package:flutter/widgets.dart';
 /// intentionally show the keyboard (an autofocused field, the terminal) are
 /// never disturbed.
 class KeyboardDismissRouteObserver extends NavigatorObserver {
-  /// Creates a [KeyboardDismissRouteObserver].
-  KeyboardDismissRouteObserver();
-
   @override
   void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
     super.didPush(route, previousRoute);
@@ -52,9 +49,7 @@ class KeyboardDismissRouteObserver extends NavigatorObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final primaryFocus = FocusManager.instance.primaryFocus;
       final hasEditableFocus =
-          primaryFocus != null &&
-          primaryFocus is! FocusScopeNode &&
-          primaryFocus.hasPrimaryFocus;
+          primaryFocus != null && primaryFocus is! FocusScopeNode;
       if (hasEditableFocus) {
         return;
       }
