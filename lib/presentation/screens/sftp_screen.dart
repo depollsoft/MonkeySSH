@@ -608,7 +608,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final initialDirectory = withSftpOperationTimeout(
         remoteFileService.resolveInitialDirectory(sftp),
       );
-      final earlyStat = _statPendingAbsolutePath(sftp);
+      final earlyStat = initial ? _statPendingAbsolutePath(sftp) : null;
       final initialPath = await initialDirectory;
       if (!mounted) {
         return;
@@ -652,8 +652,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   /// Looks up the pending path without waiting for the home directory, which
   /// only `~` needs.
   ///
-  /// Call this after asking for the home directory: servers answer in order,
-  /// so a path on a hung mount must not hold that answer back.
+  /// Call this after asking for the home directory. OpenSSH up to 10.6 sends
+  /// that answer before it starts on the path, but later versions may hold it
+  /// until the path is looked up, so a hung mount can fail the connection.
+  /// Retry therefore asks one at a time, which names the path that hangs.
   _EarlyStat? _statPendingAbsolutePath(SftpClient sftp) {
     final path = normalizeSftpAbsolutePath(_pendingInitialPath);
     if (path == null || path == '/') {

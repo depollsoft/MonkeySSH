@@ -707,7 +707,7 @@ void main() {
             .thenAnswer((_) async => _directoryAttrs());
         await _openFilesAt(tester, sftp, ValueNotifier(path));
 
-        // Home first: a path on a hung mount must not hold up its answer.
+        // Home first: most servers then answer it even if the path hangs.
         verifyInOrder([() => sftp.absolute('.'), () => sftp.stat(normalized)]);
         verifyNever(() => sftp.listdir(any()));
 
@@ -814,6 +814,37 @@ void main() {
       await tester.pump(const Duration(seconds: 4));
       expect(results, isEmpty);
       await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+
+      expect(results, ['Timed out opening "/repo" in SFTP']);
+      await finish(tester);
+    });
+
+    testWidgets('Retry names a hung path that also held up home', (
+      tester,
+    ) async {
+      // Newer OpenSSH servers send no answer until both requests are done.
+      when(() => sftp.stat('/repo'))
+          .thenAnswer((_) => Completer<SftpFileAttrs>().future);
+      when(sftp.close).thenAnswer((_) async {});
+      final results = await _openFilesAt(tester, sftp, ValueNotifier('/repo'));
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Timed out opening the SFTP browser'),
+        findsOneWidget,
+      );
+      verify(sftp.close).called(1);
+      verify(() => sftp.stat('/repo')).called(1);
+
+      home = Completer<String>();
+      when(() => sftp.absolute('.')).thenAnswer((_) => home.future);
+      await tester.tap(find.text('Retry'));
+      await tester.pump();
+      verifyNever(() => sftp.stat(any()));
+      home.complete('/home/demo');
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
 
       expect(results, ['Timed out opening "/repo" in SFTP']);
