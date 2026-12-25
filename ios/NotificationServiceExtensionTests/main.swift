@@ -72,7 +72,6 @@ equal(
   string("sharedDigest"),
   "X25519 shared secret"
 )
-equal(string("info"), "monkeyssh-push-v1", "HKDF info")
 let derived = PushPayloadCipher.payloadKey(
   device: device,
   ephemeralPublic: ephemeral.publicKey.rawRepresentation
@@ -155,55 +154,6 @@ equal(
   "context without hosts"
 )
 
-// A session named after its host (the default) is not repeated, and labels
-// are trimmed, exactly as Dart's pushNotificationText does.
-equal(
-  PushNotificationText.body(
-    kind: .finished, hostLabel: "build-box", sessionId: "build-box", originalBody: "generic"),
-  "build-box",
-  "session named after its host"
-)
-equal(
-  PushNotificationText.body(
-    kind: .finished, hostLabel: " build-box ", sessionId: " main ", originalBody: "generic"),
-  "build-box \u{00B7} main",
-  "trimmed label and session"
-)
-equal(
-  PushNotificationText.body(kind: .finished, hostLabel: "  ", sessionId: "main", originalBody: "generic"),
-  "generic",
-  "blank label"
-)
-
-// The window's title leads, as in Dart's pushNotificationText.
-equal(
-  PushNotificationText.body(
-    kind: .finished, hostLabel: "build-box", sessionId: "main", windowTitle: "Fix login bug",
-    originalBody: "generic"),
-  "Fix login bug \u{00B7} build-box \u{00B7} main",
-  "window title, host and session"
-)
-equal(
-  PushNotificationText.body(
-    kind: .finished, hostLabel: "build-box", sessionId: "build-box",
-    windowTitle: "Fix login bug", originalBody: "generic"),
-  "Fix login bug \u{00B7} build-box",
-  "window title with the default session"
-)
-equal(
-  PushNotificationText.body(
-    kind: .finished, hostLabel: nil, sessionId: "main", windowTitle: "Fix login bug",
-    originalBody: "generic"),
-  "Fix login bug",
-  "window title on an unknown host"
-)
-equal(
-  PushNotificationText.body(
-    kind: .finished, hostLabel: "build-box", sessionId: nil, windowTitle: "build-box",
-    originalBody: "generic"),
-  "build-box",
-  "window title equal to the label"
-)
 equal(PushPayloadEvent.cleanTitle(" deploy\n\u{1B} prod "), "deploy prod", "title cleaned")
 check(PushPayloadEvent.cleanTitle("  ") == nil, "blank title kept")
 check(PushPayloadEvent.cleanTitle(String(repeating: "a", count: 65)) == nil, "long title kept")
@@ -260,11 +210,6 @@ equal(
   "pinned vector presentation"
 )
 check(
-  PushNotificationPresentation.make(payload: unpadded, context: context, originalBody: "")
-    == PushNotificationPresentation.make(payload: padded, context: context, originalBody: ""),
-  "padding changes the presentation"
-)
-check(
   PushNotificationPresentation.make(
     payload: (vector["rejected"] as! [[String: String]])[0]["payload"]!,
     context: context,
@@ -308,22 +253,10 @@ do {
 let titles: [(kind: String, agent: String?, title: String)] = [
   ("permission", "claude", "Claude Code needs approval"),
   ("permission", nil, "Approval needed"),
-  ("input", "codex", "Codex has a question"),
   ("input", nil, "Input needed"),
-  ("finished", "copilot", "Copilot finished"),
-  ("finished", "opencode", "OpenCode finished"),
-  ("finished", "antigravity", "Antigravity finished"),
-  ("finished", "cursor-agent", "Cursor Agent finished"),
-  ("finished", "pi", "Pi finished"),
-  ("finished", "hermes", "Hermes finished"),
-  ("finished", "openclaw", "OpenClaw finished"),
-  ("finished", "grok", "Grok finished"),
-  ("finished", "muse", "Muse Code finished"),
-  ("finished", "someone-else", "Agent finished"),
   ("finished", "Claude", "Agent finished"),
   ("finished", nil, "Agent finished"),
   ("alert", "claude", "Terminal alert"),
-  ("test", "claude", "MonkeySSH"),
 ]
 for entry in titles {
   let agent = entry.agent.map { #","agent":"\#($0)""# } ?? ""

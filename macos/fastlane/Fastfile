@@ -151,7 +151,6 @@ platform :mac do
     )
 
     profile_name = ENV["sigh_#{app_id}_appstore_macos_profile-name"] ||
-                   ENV["sigh_#{app_id}_appstore_macos_profile_name"] ||
                    "match AppStore #{app_id} macos"
 
     update_code_signing_settings(
@@ -312,9 +311,6 @@ platform :mac do
   private_lane :metadata_directory_for do |options|
     scheme = options[:scheme]
     flavor = scheme == 'Private' ? 'private' : 'production'
-    macos_dir = File.expand_path("metadata-#{flavor}", __dir__)
-    next macos_dir if File.directory?(macos_dir)
-
     ios_dir = File.expand_path("../../ios/fastlane/metadata-#{flavor}", __dir__)
     File.directory?(ios_dir) ? ios_dir : nil
   end

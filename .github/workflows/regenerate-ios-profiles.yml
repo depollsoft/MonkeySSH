@@ -4,7 +4,7 @@ name: Regenerate iOS Provisioning Profiles
 # Developer (e.g. enabling "Access WiFi Information"). It force-regenerates
 # the provisioning profiles via fastlane match so that the new entitlements
 # are baked into the profile stored in the match git repo. Subsequent
-# normal builds will then pick up the refreshed profile via setup_signing.
+# normal builds will then pick up the refreshed profile via build_and_sign.
 
 on:
   workflow_dispatch:

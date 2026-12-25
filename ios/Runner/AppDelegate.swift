@@ -5,9 +5,6 @@ import UserNotifications
 
 @main
 @MainActor
-// AppDelegate owns the existing iOS channel/document bridge surface until the
-// legacy bridge is split by domain.
-// swiftlint:disable:next type_body_length
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let channelName = "xyz.depollsoft.monkeyssh/ssh_service"
   private let transferChannelName = "xyz.depollsoft.monkeyssh/transfer"
@@ -20,19 +17,11 @@ import UserNotifications
   private let deliveredPushChannelName =
     "xyz.depollsoft.monkeyssh/delivered_push_notifications"
   private let maxTransferPayloadBytes = 10 * 1024 * 1024
-  private var backgroundSshChannel: FlutterMethodChannel?
   private var incomingShares: IncomingShareChannel?
   private var transferChannel: FlutterMethodChannel?
-  private var appleDatabaseChannel: FlutterMethodChannel?
   private var keyboardVisibilityChannel: FlutterMethodChannel?
-  private var socksBrowserProxyChannel: SocksBrowserProxyChannel?
-  private var pushNotificationContextChannel: FlutterMethodChannel?
   private var pairingPrivacyChannel: FlutterMethodChannel?
-  private var appPrivacyChannel: FlutterMethodChannel?
-  private var appSwitcherPrivacyCoverEnabled = false
   private var appSwitcherCoverViews: [ObjectIdentifier: UIView] = [:]
-  private var clipboardChannel: FlutterMethodChannel?
-  private var deliveredPushChannel: FlutterMethodChannel?
   /// Serial, so a delete and a later write reach the keychain in call order.
   private let pushNotificationContextQueue = DispatchQueue(
     label: "xyz.depollsoft.monkeyssh.push-notification-context",
@@ -78,8 +67,7 @@ import UserNotifications
   // the completion handler. These overrides make each handler run exactly
   // once with a fixed policy.
   //
-  // Foreground policy: nothing is presented while the app is open, which is
-  // how iOS behaved before the app had a notification delegate. Plugins
+  // Foreground policy: nothing is presented while the app is open. Plugins
   // still see the notification (firebase_messaging forwards it to Dart's
   // onMessage, which decides whether to show an in-app message).
   override func userNotificationCenter(
@@ -219,7 +207,7 @@ import UserNotifications
     setupClipboardChannel(with: registrar)
     setupPairingPrivacy(with: registrar)
     setupAppPrivacyChannel(with: registrar)
-    socksBrowserProxyChannel = SocksBrowserProxyChannel.register(with: registrar)
+    SocksBrowserProxyChannel.register(with: registrar)
     setupPushNotificationContextChannel(with: registrar)
     setupDeliveredPushChannel(with: registrar)
     registrar.addSceneDelegate(self)
@@ -260,7 +248,6 @@ import UserNotifications
         result(FlutterMethodNotImplemented)
       }
     }
-    clipboardChannel = channel
   }
 
   // Shares the push device key and host labels with the notification service
@@ -324,7 +311,6 @@ import UserNotifications
         }
       }
     }
-    pushNotificationContextChannel = channel
   }
 
   // Lists and removes the pushes in Notification Center, so the app can take
@@ -393,7 +379,6 @@ import UserNotifications
         result(FlutterMethodNotImplemented)
       }
     }
-    deliveredPushChannel = channel
   }
 
   @objc private func keyboardWillShow(_ notification: Notification) {
@@ -414,11 +399,11 @@ import UserNotifications
   }
 
   private func setupBackgroundSshChannel(with registrar: FlutterPluginRegistrar) {
-    backgroundSshChannel = FlutterMethodChannel(
+    let channel = FlutterMethodChannel(
       name: channelName,
       binaryMessenger: registrar.messenger()
     )
-    backgroundSshChannel?.setMethodCallHandler(handleBackgroundSshMethodCall)
+    channel.setMethodCallHandler(handleBackgroundSshMethodCall)
     NSLog("Configured SSH background method channel.")
   }
 
@@ -449,7 +434,6 @@ import UserNotifications
       name: appleDatabaseChannelName,
       binaryMessenger: registrar.messenger()
     )
-    appleDatabaseChannel = channel
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else {
         result(nil)
@@ -821,7 +805,6 @@ extension AppDelegate {
       name: "xyz.depollsoft.monkeyssh/app_privacy",
       binaryMessenger: registrar.messenger()
     )
-    appPrivacyChannel = channel
     channel.setMethodCallHandler { [weak self] call, result in
       guard call.method == "setAppSwitcherCoverEnabled", let self else {
         result(FlutterMethodNotImplemented)
@@ -833,7 +816,6 @@ extension AppDelegate {
   }
 
   private func updateAppSwitcherPrivacyCover(enabled: Bool) {
-    appSwitcherPrivacyCoverEnabled = enabled
     let center = NotificationCenter.default
     center.removeObserver(self, name: UIScene.willDeactivateNotification, object: nil)
     center.removeObserver(self, name: UIScene.didEnterBackgroundNotification, object: nil)
@@ -879,12 +861,7 @@ extension AppDelegate {
   }
 
   @objc private func appPrivacySceneWillDeactivate(_ notification: Notification) {
-    guard
-      appSwitcherPrivacyCoverEnabled,
-      let windowScene = notification.object as? UIWindowScene
-    else {
-      return
-    }
+    guard let windowScene = notification.object as? UIWindowScene else { return }
     showAppSwitcherCover(in: windowScene)
   }
 
