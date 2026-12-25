@@ -11,82 +11,96 @@ import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/presentation/screens/upgrade_screen.dart';
 // ignore: depend_on_referenced_packages
-import 'package:url_launcher_platform_interface/link.dart';
-// ignore: depend_on_referenced_packages
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/recording_url_launcher.dart';
+import '../helpers/test_fixtures.dart';
 
-class _FakeUrlLauncher extends UrlLauncherPlatform {
-  Future<bool> Function() launchResult = () async => true;
-  final launchedUrls = <String>[];
-  int canLaunchCalls = 0;
+MonetizationOffer _monthlyOffer({
+  String productId = 'monkeyssh_pro_monthly',
+  double price = 5,
+  String? trialLabel,
+}) => MonetizationOffer(
+  id: 'monthly',
+  productId: productId,
+  billingPeriod: MonetizationBillingPeriod.monthly,
+  planLabel: 'Monthly',
+  priceLabel: '\$${price.toStringAsFixed(2)}',
+  displayPriceLabel: '\$${price.toStringAsFixed(2)} / month',
+  rawPrice: price,
+  currencyCode: 'USD',
+  currencySymbol: r'$',
+  introductoryOfferLabel: trialLabel,
+);
 
-  @override
-  LinkDelegate? get linkDelegate => null;
+MonetizationOffer _annualOffer({
+  String productId = 'monkeyssh_pro_annual',
+  double price = 50,
+  String? trialLabel,
+}) => MonetizationOffer(
+  id: 'annual',
+  productId: productId,
+  billingPeriod: MonetizationBillingPeriod.annual,
+  planLabel: 'Annual',
+  priceLabel: '\$${price.toStringAsFixed(2)}',
+  displayPriceLabel: '\$${price.toStringAsFixed(2)} / year',
+  rawPrice: price,
+  currencyCode: 'USD',
+  currencySymbol: r'$',
+  introductoryOfferLabel: trialLabel,
+);
 
-  @override
-  Future<bool> canLaunch(String url) async {
-    canLaunchCalls++;
-    return false;
+/// Both plans under one product id, told apart by their offer ids.
+List<MonetizationOffer> _sharedProductOffers({String? trialLabel}) => [
+  _monthlyOffer(
+    productId: 'monkeyssh_pro',
+    price: 4.99,
+    trialLabel: trialLabel,
+  ),
+  _annualOffer(
+    productId: 'monkeyssh_pro',
+    price: 49.99,
+    trialLabel: trialLabel,
+  ),
+];
+
+Future<MockMonetizationService> _pumpUpgrade(
+  WidgetTester tester,
+  MonetizationState state, {
+  UpgradeScreen screen = const UpgradeScreen(),
+  ThemeData? darkTheme,
+}) async {
+  final service = createMockMonetizationService(state: state);
+  // Loaded plans need no refresh, so an unstubbed call fails the test.
+  if (state.offers.isEmpty) {
+    when(service.refreshCatalog).thenAnswer((_) async {});
   }
-
-  @override
-  Future<bool> launchUrl(String url, LaunchOptions options) {
-    expect(options.mode, PreferredLaunchMode.externalApplication);
-    launchedUrls.add(url);
-    return launchResult();
-  }
-}
-
-Future<MonetizationActionResult> _cancelledPurchaseResult(Invocation _) =>
-    Future.value(
-      const MonetizationActionResult.cancelled('Purchase cancelled.'),
-    );
-
-Future<MonetizationActionResult> _restoredPurchaseResult(Invocation _) =>
-    Future.value(const MonetizationActionResult.success('Restored purchases.'));
-
-void _stubRestorePurchases(MockMonetizationService service) {
-  // ignore: unnecessary_lambdas
-  when(() => service.restorePurchases()).thenAnswer(_restoredPurchaseResult);
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        monetizationServiceProvider.overrideWithValue(service),
+        monetizationStateProvider.overrideWith((ref) => Stream.value(state)),
+      ],
+      child: MaterialApp(
+        darkTheme: darkTheme,
+        themeMode: darkTheme == null ? ThemeMode.light : ThemeMode.dark,
+        home: screen,
+      ),
+    ),
+  );
+  await tester.pump();
+  return service;
 }
 
 void main() {
   group('external links', () {
-    late _FakeUrlLauncher launcher;
+    late RecordingUrlLauncher launcher;
 
-    setUp(() {
-      final previousLauncher = UrlLauncherPlatform.instance;
-      launcher = _FakeUrlLauncher();
-      UrlLauncherPlatform.instance = launcher;
-      addTearDown(() {
-        UrlLauncherPlatform.instance = previousLauncher;
-      });
-    });
+    setUp(() => launcher = installRecordingUrlLauncher());
 
     Future<void> showUpgrade(WidgetTester tester) async {
-      final service = MockMonetizationService();
-      const state = MonetizationState(
-        billingAvailability: MonetizationBillingAvailability.available,
-        entitlements: MonetizationEntitlements.free(),
-        offers: [],
-        debugUnlockAvailable: false,
-        debugUnlocked: false,
-      );
-      when(() => service.currentState).thenReturn(state);
-      when(service.refreshCatalog).thenAnswer((_) async {});
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            monetizationServiceProvider.overrideWithValue(service),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(state),
-            ),
-          ],
-          child: const MaterialApp(home: UpgradeScreen()),
-        ),
-      );
+      await _pumpUpgrade(tester, freeMonetizationState);
       await tester.pumpAndSettle();
     }
 
@@ -125,7 +139,8 @@ void main() {
             await tester.tap(find.text(link.button));
             await tester.pumpAndSettle();
 
-            expect(launcher.launchedUrls, hasLength(1));
+            expect(launcher.opened, hasLength(1));
+            expect(launcher.mode, PreferredLaunchMode.externalApplication);
             expect(launcher.canLaunchCalls, 0);
             expect(find.text('Could not open ${link.label}.'), findsOneWidget);
             expect(tester.takeException(), isNull);
@@ -149,7 +164,8 @@ void main() {
         launch.completeError(PlatformException(code: 'ACTIVITY_NOT_FOUND'));
         await tester.pump();
 
-        expect(launcher.launchedUrls, hasLength(1));
+        expect(launcher.opened, hasLength(1));
+        expect(launcher.mode, PreferredLaunchMode.externalApplication);
         expect(tester.takeException(), isNull);
       }, variant: TargetPlatformVariant.only(link.platform));
     }
@@ -192,9 +208,10 @@ void main() {
         await tester.tap(find.text('Manage subscription'));
         await tester.pumpAndSettle();
 
-        expect(launcher.launchedUrls, [
+        expect(launcher.opened, [
           'https://play.google.com/store/account/subscriptions',
         ]);
+        expect(launcher.mode, PreferredLaunchMode.externalApplication);
         expect(launcher.canLaunchCalls, 0);
         expect(find.byType(SnackBar), findsNothing);
       },
@@ -205,35 +222,16 @@ void main() {
   testWidgets('feature-triggered paywall leads with the blocked action', (
     tester,
   ) async {
-    final service = MockMonetizationService();
-    const state = MonetizationState(
-      billingAvailability: MonetizationBillingAvailability.available,
-      entitlements: MonetizationEntitlements.free(),
-      offers: [],
-      debugUnlockAvailable: false,
-      debugUnlocked: false,
-    );
-
-    when(() => service.currentState).thenReturn(state);
-    when(service.refreshCatalog).thenAnswer((_) async {});
-    _stubRestorePurchases(service);
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          monetizationServiceProvider.overrideWithValue(service),
-          monetizationStateProvider.overrideWith((ref) => Stream.value(state)),
-        ],
-        child: const MaterialApp(
-          home: UpgradeScreen(
-            feature: MonetizationFeature.autoConnectAutomation,
-            blockedAction: 'Run this auto-connect workflow',
-            blockedOutcome:
-                'Unlock Pro to run saved commands or snippets automatically.',
-          ),
-        ),
+    await _pumpUpgrade(
+      tester,
+      freeMonetizationState,
+      screen: const UpgradeScreen(
+        feature: MonetizationFeature.autoConnectAutomation,
+        blockedAction: 'Run this auto-connect workflow',
+        blockedOutcome:
+            'Unlock Pro to run saved commands or snippets automatically.',
       ),
     );
-    await tester.pump();
 
     expect(find.text('Run this auto-connect workflow'), findsOneWidget);
     expect(
@@ -249,42 +247,10 @@ void main() {
   testWidgets('shows subscription legal details and policy links', (
     tester,
   ) async {
-    final service = MockMonetizationService();
-    const state = MonetizationState(
-      billingAvailability: MonetizationBillingAvailability.available,
-      entitlements: MonetizationEntitlements.free(),
-      offers: [
-        MonetizationOffer(
-          id: 'monthly',
-          productId: 'monkeyssh_pro_monthly',
-          billingPeriod: MonetizationBillingPeriod.monthly,
-          planLabel: 'Monthly',
-          priceLabel: r'$5.00',
-          displayPriceLabel: r'$5.00 / month',
-          rawPrice: 5,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-        ),
-      ],
-      debugUnlockAvailable: false,
-      debugUnlocked: false,
+    await _pumpUpgrade(
+      tester,
+      freeMonetizationState.copyWith(offers: [_monthlyOffer()]),
     );
-
-    when(() => service.currentState).thenReturn(state);
-    when(() => service.purchaseOffer(any()))
-        .thenAnswer(_cancelledPurchaseResult);
-    _stubRestorePurchases(service);
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          monetizationServiceProvider.overrideWithValue(service),
-          monetizationStateProvider.overrideWith((ref) => Stream.value(state)),
-        ],
-        child: const MaterialApp(home: UpgradeScreen()),
-      ),
-    );
-    await tester.pump();
 
     expect(find.text('subscription details'), findsOneWidget);
     expect(find.textContaining('auto-renewable'), findsOneWidget);
@@ -300,62 +266,16 @@ void main() {
   });
 
   testWidgets('plan cards stay legible in dark mode', (tester) async {
-    final service = MockMonetizationService();
-    const state = MonetizationState(
-      billingAvailability: MonetizationBillingAvailability.available,
-      entitlements: MonetizationEntitlements.pro(),
-      offers: [
-        MonetizationOffer(
-          id: 'monthly',
-          productId: 'monkeyssh_pro_monthly',
-          billingPeriod: MonetizationBillingPeriod.monthly,
-          planLabel: 'Monthly',
-          priceLabel: r'$5.00',
-          displayPriceLabel: r'$5.00 / month',
-          rawPrice: 5,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-        ),
-        MonetizationOffer(
-          id: 'annual',
-          productId: 'monkeyssh_pro_annual',
-          billingPeriod: MonetizationBillingPeriod.annual,
-          planLabel: 'Annual',
-          priceLabel: r'$50.00',
-          displayPriceLabel: r'$50.00 / year',
-          rawPrice: 50,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-        ),
-      ],
-      debugUnlockAvailable: false,
-      debugUnlocked: false,
-      activeProductId: 'monkeyssh_pro_monthly',
-      activeOfferId: 'monthly',
-    );
-
-    when(() => service.currentState).thenReturn(state);
-    when(() => service.purchaseOffer(any()))
-        .thenAnswer(_cancelledPurchaseResult);
-    _stubRestorePurchases(service);
-
     final darkTheme = ThemeData.dark(useMaterial3: true);
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          monetizationServiceProvider.overrideWithValue(service),
-          monetizationStateProvider.overrideWith((ref) => Stream.value(state)),
-        ],
-        child: MaterialApp(
-          theme: ThemeData.light(useMaterial3: true),
-          darkTheme: darkTheme,
-          themeMode: ThemeMode.dark,
-          home: const UpgradeScreen(),
-        ),
+    await _pumpUpgrade(
+      tester,
+      proMonetizationState.copyWith(
+        offers: [_monthlyOffer(), _annualOffer()],
+        activeProductId: 'monkeyssh_pro_monthly',
+        activeOfferId: 'monthly',
       ),
+      darkTheme: darkTheme,
     );
-    await tester.pump();
     final annualSavingsFinder = find.text(
       'Annual is the best value - save about 17% compared with paying monthly.',
     );
@@ -419,54 +339,14 @@ void main() {
   testWidgets('shows switch action for a different plan when subscribed', (
     tester,
   ) async {
-    final service = MockMonetizationService();
-    const state = MonetizationState(
-      billingAvailability: MonetizationBillingAvailability.available,
-      entitlements: MonetizationEntitlements.pro(),
-      offers: [
-        MonetizationOffer(
-          id: 'monthly',
-          productId: 'monkeyssh_pro',
-          billingPeriod: MonetizationBillingPeriod.monthly,
-          planLabel: 'Monthly',
-          priceLabel: r'$4.99',
-          displayPriceLabel: r'$4.99 / month',
-          rawPrice: 4.99,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-        ),
-        MonetizationOffer(
-          id: 'annual',
-          productId: 'monkeyssh_pro',
-          billingPeriod: MonetizationBillingPeriod.annual,
-          planLabel: 'Annual',
-          priceLabel: r'$49.99',
-          displayPriceLabel: r'$49.99 / year',
-          rawPrice: 49.99,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-        ),
-      ],
-      debugUnlockAvailable: false,
-      debugUnlocked: false,
-      activeProductId: 'monkeyssh_pro',
-      activeOfferId: 'monthly',
-    );
-
-    when(() => service.currentState).thenReturn(state);
-    when(() => service.purchaseOffer(any()))
-        .thenAnswer(_cancelledPurchaseResult);
-    _stubRestorePurchases(service);
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          monetizationServiceProvider.overrideWithValue(service),
-          monetizationStateProvider.overrideWith((ref) => Stream.value(state)),
-        ],
-        child: const MaterialApp(home: UpgradeScreen()),
+    await _pumpUpgrade(
+      tester,
+      proMonetizationState.copyWith(
+        offers: _sharedProductOffers(),
+        activeProductId: 'monkeyssh_pro',
+        activeOfferId: 'monthly',
       ),
     );
-    await tester.pump();
     await tester.scrollUntilVisible(find.text('Manage current plan'), 300);
     await tester.pumpAndSettle();
 
@@ -475,53 +355,10 @@ void main() {
   });
 
   testWidgets('highlights annual savings and best value copy', (tester) async {
-    final service = MockMonetizationService();
-    const state = MonetizationState(
-      billingAvailability: MonetizationBillingAvailability.available,
-      entitlements: MonetizationEntitlements.free(),
-      offers: [
-        MonetizationOffer(
-          id: 'monthly',
-          productId: 'monkeyssh_pro',
-          billingPeriod: MonetizationBillingPeriod.monthly,
-          planLabel: 'Monthly',
-          priceLabel: r'$4.99',
-          displayPriceLabel: r'$4.99 / month',
-          rawPrice: 4.99,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-        ),
-        MonetizationOffer(
-          id: 'annual',
-          productId: 'monkeyssh_pro',
-          billingPeriod: MonetizationBillingPeriod.annual,
-          planLabel: 'Annual',
-          priceLabel: r'$49.99',
-          displayPriceLabel: r'$49.99 / year',
-          rawPrice: 49.99,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-        ),
-      ],
-      debugUnlockAvailable: false,
-      debugUnlocked: false,
+    await _pumpUpgrade(
+      tester,
+      freeMonetizationState.copyWith(offers: _sharedProductOffers()),
     );
-
-    when(() => service.currentState).thenReturn(state);
-    when(() => service.purchaseOffer(any()))
-        .thenAnswer(_cancelledPurchaseResult);
-    _stubRestorePurchases(service);
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          monetizationServiceProvider.overrideWithValue(service),
-          monetizationStateProvider.overrideWith((ref) => Stream.value(state)),
-        ],
-        child: const MaterialApp(home: UpgradeScreen()),
-      ),
-    );
-    await tester.pump();
     final annualSavingsFinder = find.text(
       'Annual is the best value - save about 17% compared with paying monthly.',
     );
@@ -549,56 +386,13 @@ void main() {
   testWidgets('shared trial copy mentions monthly and annual plans', (
     tester,
   ) async {
-    final service = MockMonetizationService();
     const trialLabel = '2 weeks free trial for eligible new customers';
-    const state = MonetizationState(
-      billingAvailability: MonetizationBillingAvailability.available,
-      entitlements: MonetizationEntitlements.free(),
-      offers: [
-        MonetizationOffer(
-          id: 'monthly',
-          productId: 'monkeyssh_pro',
-          billingPeriod: MonetizationBillingPeriod.monthly,
-          planLabel: 'Monthly',
-          priceLabel: r'$4.99',
-          displayPriceLabel: r'$4.99 / month',
-          rawPrice: 4.99,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-          introductoryOfferLabel: trialLabel,
-        ),
-        MonetizationOffer(
-          id: 'annual',
-          productId: 'monkeyssh_pro',
-          billingPeriod: MonetizationBillingPeriod.annual,
-          planLabel: 'Annual',
-          priceLabel: r'$49.99',
-          displayPriceLabel: r'$49.99 / year',
-          rawPrice: 49.99,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-          introductoryOfferLabel: trialLabel,
-        ),
-      ],
-      debugUnlockAvailable: false,
-      debugUnlocked: false,
-    );
-
-    when(() => service.currentState).thenReturn(state);
-    when(() => service.purchaseOffer(any()))
-        .thenAnswer(_cancelledPurchaseResult);
-    _stubRestorePurchases(service);
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          monetizationServiceProvider.overrideWithValue(service),
-          monetizationStateProvider.overrideWith((ref) => Stream.value(state)),
-        ],
-        child: const MaterialApp(home: UpgradeScreen()),
+    await _pumpUpgrade(
+      tester,
+      freeMonetizationState.copyWith(
+        offers: _sharedProductOffers(trialLabel: trialLabel),
       ),
     );
-    await tester.pump();
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('shared-intro-offer-label')),
       300,
@@ -618,43 +412,13 @@ void main() {
   testWidgets('shows inline store progress while processing loaded plans', (
     tester,
   ) async {
-    final service = MockMonetizationService();
-    const state = MonetizationState(
-      billingAvailability: MonetizationBillingAvailability.available,
-      entitlements: MonetizationEntitlements.free(),
-      offers: [
-        MonetizationOffer(
-          id: 'monthly',
-          productId: 'monkeyssh_pro',
-          billingPeriod: MonetizationBillingPeriod.monthly,
-          planLabel: 'Monthly',
-          priceLabel: r'$4.99',
-          displayPriceLabel: r'$4.99 / month',
-          rawPrice: 4.99,
-          currencyCode: 'USD',
-          currencySymbol: r'$',
-        ),
-      ],
-      debugUnlockAvailable: false,
-      debugUnlocked: false,
-      isLoading: true,
-    );
-
-    when(() => service.currentState).thenReturn(state);
-    when(() => service.purchaseOffer(any()))
-        .thenAnswer(_cancelledPurchaseResult);
-    _stubRestorePurchases(service);
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          monetizationServiceProvider.overrideWithValue(service),
-          monetizationStateProvider.overrideWith((ref) => Stream.value(state)),
-        ],
-        child: const MaterialApp(home: UpgradeScreen()),
+    await _pumpUpgrade(
+      tester,
+      freeMonetizationState.copyWith(
+        offers: [_monthlyOffer(productId: 'monkeyssh_pro', price: 4.99)],
+        isLoading: true,
       ),
     );
-    await tester.pump();
 
     expect(find.byKey(const ValueKey('store-progress-banner')), findsOneWidget);
     expect(find.textContaining('Processing your request with'), findsOneWidget);
@@ -672,44 +436,13 @@ void main() {
       testWidgets(
         'purchase result with disposed=$disposeBeforeCompletion: ${result.message}',
         (tester) async {
-          final service = MockMonetizationService();
           final purchase = Completer<MonetizationActionResult>();
-          const state = MonetizationState(
-            billingAvailability: MonetizationBillingAvailability.available,
-            entitlements: MonetizationEntitlements.free(),
-            offers: [
-              MonetizationOffer(
-                id: 'monthly',
-                productId: 'monkeyssh_pro_monthly',
-                billingPeriod: MonetizationBillingPeriod.monthly,
-                planLabel: 'Monthly',
-                priceLabel: r'$5.00',
-                displayPriceLabel: r'$5.00 / month',
-                rawPrice: 5,
-                currencyCode: 'USD',
-                currencySymbol: r'$',
-              ),
-            ],
-            debugUnlockAvailable: false,
-            debugUnlocked: false,
+          final service = await _pumpUpgrade(
+            tester,
+            freeMonetizationState.copyWith(offers: [_monthlyOffer()]),
           );
-          when(() => service.currentState).thenReturn(state);
           when(() => service.purchaseOffer('monthly'))
               .thenAnswer((_) => purchase.future);
-          _stubRestorePurchases(service);
-
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                monetizationServiceProvider.overrideWithValue(service),
-                monetizationStateProvider.overrideWith(
-                  (ref) => Stream.value(state),
-                ),
-              ],
-              child: const MaterialApp(home: UpgradeScreen()),
-            ),
-          );
-          await tester.pump();
           await tester.scrollUntilVisible(find.text('Subscribe monthly'), 300);
           await tester.tap(find.text('Subscribe monthly'));
           await tester.pump();
@@ -732,43 +465,12 @@ void main() {
   testWidgets(
     'shows lifetime ownership info and hides recurring plan actions',
     (tester) async {
-      final service = MockMonetizationService();
-      final state = MonetizationState(
-        billingAvailability: MonetizationBillingAvailability.available,
-        entitlements: const MonetizationEntitlements.pro(),
-        offers: const [
-          MonetizationOffer(
-            id: 'monthly',
-            productId: 'monkeyssh_pro_monthly',
-            billingPeriod: MonetizationBillingPeriod.monthly,
-            planLabel: 'Monthly',
-            priceLabel: r'$5.00',
-            displayPriceLabel: r'$5.00 / month',
-            rawPrice: 5,
-            currencyCode: 'USD',
-            currencySymbol: r'$',
-          ),
-        ],
-        debugUnlockAvailable: false,
-        debugUnlocked: false,
-        activeProductId: MonetizationProductIds.iosProLifetimeProd,
-        entitlementUpdatedAt: DateTime(2026, 4, 10),
-      );
-
-      when(() => service.currentState).thenReturn(state);
-      when(() => service.purchaseOffer(any()))
-          .thenAnswer(_cancelledPurchaseResult);
-      _stubRestorePurchases(service);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            monetizationServiceProvider.overrideWithValue(service),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(state),
-            ),
-          ],
-          child: const MaterialApp(home: UpgradeScreen()),
+      final service = await _pumpUpgrade(
+        tester,
+        proMonetizationState.copyWith(
+          offers: [_monthlyOffer()],
+          activeProductId: MonetizationProductIds.iosProLifetimeProd,
+          entitlementUpdatedAt: DateTime(2026, 4, 10),
         ),
       );
       await tester.pumpAndSettle();
@@ -805,27 +507,10 @@ void main() {
     testWidgets(
       'refreshes catalog on mount when empty and renders Retry button',
       (tester) async {
-        final service = MockMonetizationService();
-        const state = MonetizationState(
-          billingAvailability: MonetizationBillingAvailability.available,
-          entitlements: MonetizationEntitlements.free(),
-          offers: [],
-          debugUnlockAvailable: false,
-          debugUnlocked: false,
-          lastError: 'Could not reach the store.',
-        );
-        when(() => service.currentState).thenReturn(state);
-        when(service.refreshCatalog).thenAnswer((_) async {});
-
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              monetizationServiceProvider.overrideWithValue(service),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(state),
-              ),
-            ],
-            child: const MaterialApp(home: UpgradeScreen()),
+        final service = await _pumpUpgrade(
+          tester,
+          freeMonetizationState.copyWith(
+            lastError: 'Could not reach the store.',
           ),
         );
         await tester.pumpAndSettle();
@@ -846,39 +531,13 @@ void main() {
     testWidgets('hides Retry button when billing is unsupported or loading', (
       tester,
     ) async {
-      for (final state in const [
-        MonetizationState(
+      for (final state in [
+        freeMonetizationState.copyWith(
           billingAvailability: MonetizationBillingAvailability.unsupported,
-          entitlements: MonetizationEntitlements.free(),
-          offers: [],
-          debugUnlockAvailable: false,
-          debugUnlocked: false,
         ),
-        MonetizationState(
-          billingAvailability: MonetizationBillingAvailability.available,
-          entitlements: MonetizationEntitlements.free(),
-          offers: [],
-          debugUnlockAvailable: false,
-          debugUnlocked: false,
-          isLoading: true,
-        ),
+        freeMonetizationState.copyWith(isLoading: true),
       ]) {
-        final service = MockMonetizationService();
-        when(() => service.currentState).thenReturn(state);
-        when(service.refreshCatalog).thenAnswer((_) async {});
-
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              monetizationServiceProvider.overrideWithValue(service),
-              monetizationStateProvider.overrideWith(
-                (ref) => Stream.value(state),
-              ),
-            ],
-            child: const MaterialApp(home: UpgradeScreen()),
-          ),
-        );
-        await tester.pump();
+        await _pumpUpgrade(tester, state);
         await tester.fling(find.byType(ListView), const Offset(0, -1000), 1000);
         await tester.pump();
 

@@ -34,13 +34,13 @@ import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
-import 'package:url_launcher_platform_interface/link.dart';
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/platform_fakes.dart';
 import '../../helpers/preview_webview.dart';
+import '../../helpers/recording_url_launcher.dart';
 import '../../helpers/test_directory.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
@@ -52,21 +52,6 @@ final _onePixelPngBytes = base64Decode(
 );
 
 Future<void> _completeSftpClose(Invocation _) async {}
-
-class _LinkLauncher extends UrlLauncherPlatform {
-  final opened = <String>[];
-  PreferredLaunchMode? mode;
-
-  @override
-  LinkDelegate? get linkDelegate => null;
-
-  @override
-  Future<bool> launchUrl(String url, LaunchOptions options) async {
-    mode = options.mode;
-    opened.add(url);
-    return true;
-  }
-}
 
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
@@ -3170,10 +3155,7 @@ void main() {
     testWidgets(
       'requested HTML paths show source and external links require a choice',
       (tester) async {
-        final previous = UrlLauncherPlatform.instance;
-        final launcher = _LinkLauncher();
-        UrlLauncherPlatform.instance = launcher;
-        addTearDown(() => UrlLauncherPlatform.instance = previous);
+        final launcher = installRecordingUrlLauncher();
         final platform = PreviewWebView();
         await platform.run(() async {
           await _pumpMarkdownBrowser(
