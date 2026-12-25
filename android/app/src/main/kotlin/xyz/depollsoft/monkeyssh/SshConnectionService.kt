@@ -55,7 +55,6 @@ class SshConnectionService : Service() {
         private const val ACTION_SYNC = "xyz.depollsoft.monkeyssh.action.SYNC"
         private const val ACTION_RESHOW_NOTIFICATION =
             "xyz.depollsoft.monkeyssh.action.RESHOW_NOTIFICATION"
-        private const val ACTION_STOP = "xyz.depollsoft.monkeyssh.action.STOP"
         private const val ACTION_CHECK_CONNECTIONS =
             "xyz.depollsoft.monkeyssh.action.CHECK_CONNECTIONS"
 
@@ -83,22 +82,14 @@ class SshConnectionService : Service() {
         private val notificationExecutor = Executors.newSingleThreadExecutor()
         private var isActivityVisible = false
 
-        private fun onMain(action: () -> Unit) {
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                action()
-            } else {
-                mainHandler.post { action() }
-            }
-        }
-
-        fun setActivityVisible(visible: Boolean) = onMain {
+        fun setActivityVisible(visible: Boolean) {
             isActivityVisible = visible
         }
 
         fun updateStatus(
             context: Context,
             status: ConnectionStatus,
-        ) = onMain {
+        ) {
             latestStatus = status
             syncServiceState(context)
         }
@@ -106,18 +97,16 @@ class SshConnectionService : Service() {
         fun setForegroundState(
             context: Context,
             isForeground: Boolean,
-        ) = onMain {
+        ) {
             isAppForeground = isForeground
             syncServiceState(context)
         }
 
-        fun refresh(context: Context) = onMain {
+        fun refresh(context: Context) {
             syncServiceState(context)
         }
 
-        fun hasActiveConnections(): Boolean = (latestStatus?.connectionCount ?: 0) > 0
-
-        fun stop(context: Context) = onMain {
+        fun stop(context: Context) {
             latestStatus = null
             stopServiceUnlessStarting(context)
         }
@@ -271,9 +260,6 @@ class SshConnectionService : Service() {
         Companion.instance = this
         lastPresentedStatus = null
         Companion.startRequested = false
-        if (intent?.action == ACTION_STOP) {
-            Companion.latestStatus = null
-        }
         if (intent?.action == ACTION_RESHOW_NOTIFICATION) {
             Log.d(TAG, "Re-showing SSH foreground notification after dismissal")
         }
@@ -294,11 +280,6 @@ class SshConnectionService : Service() {
         if (Companion.instance === this) Companion.instance = null
         hidePresentation()
         super.onDestroy()
-    }
-
-    override fun onTimeout(startId: Int) {
-        Log.w(TAG, "SSH foreground service timed out; stopping foreground service")
-        stopAfterForegroundServiceTimeout()
     }
 
     override fun onTimeout(

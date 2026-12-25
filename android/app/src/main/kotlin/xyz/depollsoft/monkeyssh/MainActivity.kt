@@ -85,20 +85,6 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun shouldDestroyEngineWithHost(): Boolean = false
 
-    override fun getInitialRoute(): String? {
-        if (isTransferIntent(intent)) {
-            return "/"
-        }
-        return super.getInitialRoute()
-    }
-
-    override fun shouldHandleDeeplinking(): Boolean {
-        if (isTransferIntent(intent)) {
-            return false
-        }
-        return super.shouldHandleDeeplinking()
-    }
-
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         pairingPrivacyChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

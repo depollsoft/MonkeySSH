@@ -20,9 +20,6 @@ private val TRAILING_DOTS_AND_SPACES = Regex("[. ]+$")
 internal const val DEFAULT_SAF_MIME_TYPE = "application/octet-stream"
 private const val COPY_BUFFER_SIZE_BYTES = 64 * 1024
 
-/**
- * Outcome of exporting a single file into a SAF folder.
- */
 internal data class SafFileExportOutcome(
     val saved: Boolean,
     val errorCode: String? = null,
@@ -35,9 +32,6 @@ internal data class SafFileExportOutcome(
         }
 }
 
-/**
- * Sanitizes a display name for a single file entry inside a SAF folder.
- */
 internal fun sanitizeSafFileName(requestedName: String): String {
     var name = requestedName.replace(UNSAFE_LOCAL_NAME_CHARS, "_")
     name = name.replace(TRAILING_DOTS_AND_SPACES, "")

@@ -114,11 +114,6 @@ platform :android do
     [tmpdir, true]
   end
 
-  private_lane :firebase_release_notes do
-    notes = ENV['FLUTTY_DISTRIBUTION_RELEASE_NOTES'].to_s.strip
-    notes.empty? ? PreviewReleaseNotes.current(max_length: 16_000) : notes
-  end
-
   desc 'Upload flavor APK to Firebase App Distribution'
   lane :firebase do |options|
     package = options[:package_name] || 'xyz.depollsoft.monkeyssh.private'
@@ -155,7 +150,7 @@ platform :android do
       android_artifact_type: 'APK',
       android_artifact_path: ENV['APK_PATH'] || "../build/app/outputs/flutter-apk/app-#{flavor}-release.apk",
       groups: groups,
-      release_notes: firebase_release_notes,
+      release_notes: PreviewReleaseNotes.current(max_length: 16_000),
     )
   end
 
@@ -174,16 +169,7 @@ platform :android do
       else
         UI.user_error!("Unsupported package_name '#{package}'. Expected one of: #{allowed_packages}")
       end
-    meta_path =
-      if skip_meta
-        nil
-      else
-        METADATA_DIRS[package] || UI.user_error!(
-          "Metadata sync requires a supported package_name. Expected one of: #{allowed_packages}",
-        )
-      end
-    upload_metadata_path = nil
-    remove_metadata_path = false
+    meta_path = skip_meta ? nil : METADATA_DIRS[package]
     upload_metadata_path, remove_metadata_path = prepared_metadata_path(
       base_metadata_path: meta_path,
       version_code: version_code,
@@ -212,7 +198,7 @@ platform :android do
     FileUtils.rm_rf(upload_metadata_path) if remove_metadata_path
   end
 
-  desc 'Upload flavor APK/AAB to Play Store Internal App Sharing'
+  desc 'Upload flavor AAB to Play Store Internal App Sharing'
   lane :internal_app_sharing do |options|
     package = options[:package_name] || 'xyz.depollsoft.monkeyssh.private'
     allowed_packages = METADATA_DIRS.keys.sort.join(', ')
@@ -220,23 +206,15 @@ platform :android do
       UI.user_error!("Unsupported package_name '#{package}'. Expected one of: #{allowed_packages}")
     end
 
-    apk_path = options[:apk_path] || options[:apk]
-    aab_path = options[:aab_path] || options[:aab]
+    aab_path = options[:aab_path].to_s
+    UI.user_error!('Provide aab_path for Internal App Sharing upload') if aab_path.empty?
     output_file = ENV['INTERNAL_APP_SHARING_URL_FILE']
-    upload_options = {
+
+    urls = upload_to_play_store_internal_app_sharing(
       package_name: package,
       json_key_data: ENV['PLAY_STORE_SERVICE_ACCOUNT_JSON'],
-    }
-
-    if apk_path.to_s.empty? && aab_path.to_s.empty?
-      UI.user_error!('Provide apk_path/apk or aab_path/aab for Internal App Sharing upload')
-    elsif apk_path.to_s.empty?
-      upload_options[:aab] = aab_path
-    else
-      upload_options[:apk] = apk_path
-    end
-
-    urls = upload_to_play_store_internal_app_sharing(upload_options)
+      aab: aab_path,
+    )
     url = Array(urls).first.to_s
     UI.user_error!('Internal App Sharing upload did not return a download URL') if url.empty?
 
