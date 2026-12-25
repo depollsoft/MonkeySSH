@@ -24,8 +24,15 @@ packaging process:
 
 The exact packaging toolchain is declared by the `toolchain` directive in
 `remote/monkeymux/go.mod`. Builds disable VCS stamping, strip local paths, and
-use that pinned Go standard library for timestamp-free gzip output so the same
-source and toolchain produce the same payloads on every supported build host.
+record no timestamps, so the same source and toolchain produce the same
+executables, and the same SHA-256 digests, on every supported build host.
+
+The helpers for each CPU share most of their code, so they are packed one after
+another into one xz archive per CPU (`assets/monkeymux/bin/helpers-<cpu>.xz`).
+The manifest records the offset, size and SHA-256 of each helper. The app
+unpacks an archive only when it installs a helper. Archive bytes can differ
+between liblzma versions. Nothing depends on them, because every check covers
+the unpacked helper.
 
 ## CI and releases
 

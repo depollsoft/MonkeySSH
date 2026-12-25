@@ -447,8 +447,8 @@ class DeploymentContractsTest(unittest.TestCase):
 
             git('init', '-q')
             (root / 'scripts').mkdir()
-            for name in ('build_monkeymux_assets.sh', 'deterministic_gzip.go',
-                         'verify_monkeymux_assets.py', 'sign_monkeymux_assets.py'):
+            for name in ('build_monkeymux_assets.sh', 'verify_monkeymux_assets.py',
+                         'sign_monkeymux_assets.py'):
                 shutil.copyfile(ROOT / 'scripts' / name, root / 'scripts' / name)
             (root / 'remote/monkeymux').mkdir(parents=True)
             for name in ('go.mod', 'go.sum', 'monkeymux-version.sh'):

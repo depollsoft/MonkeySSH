@@ -1,46 +1,148 @@
 #!/usr/bin/env python3
-"""Verify every generated payload against its manifest before reusing it."""
+"""Pack the MonkeyMux helpers, and verify a payload before it is reused.
 
+The three helpers for one CPU share most of their code, so each CPU has one
+solid xz archive. An archive decompresses to its helpers one after another, and
+the manifest records the offset, size and SHA-256 of each.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import sys
+import tempfile
 
 
-PLATFORMS = {
-    f'{system}-{arch}'
-    for system in ('darwin', 'linux', 'windows')
-    for arch in ('amd64', 'arm64')
-}
+ARCHES = ('amd64', 'arm64')
+# The app decodes from the start of an archive to the end of the helper it
+# needs, so the most common hosts come first.
+SYSTEMS = ('linux', 'darwin', 'windows')
+PLATFORMS = {f'{system}-{arch}' for system in SYSTEMS for arch in ARCHES}
+ENCODING = 'xz'
+# The dictionary has to reach back over a whole helper to find the same code in
+# the previous one. The app needs this much memory while it unpacks.
+FILTERS = [{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME, 'dict_size': 32 << 20}]
 
 
-def verify(asset_dir, version):
-    manifest = json.loads((asset_dir / 'manifest.json').read_text())
-    if manifest['version'] != version:
-        raise ValueError('manifest version does not match source')
+def _asset(entry):
+    platform = entry['platform']
+    if entry['encoding'] == 'gzip':
+        return f'assets/monkeymux/bin/{platform}/monkeymux.gz'
+    if entry['encoding'] == ENCODING:
+        return f"assets/monkeymux/bin/helpers-{platform.split('-')[1]}.xz"
+    raise ValueError('unknown payload encoding')
+
+
+def _check(entry, data):
+    if len(data) != entry['size'] or hashlib.sha256(data).hexdigest() != entry['sha256']:
+        raise ValueError(f"{entry['platform']} payload does not match manifest")
+    return data
+
+
+def _unpack_archive(path, entries):
+    """Return the checked helpers that fill the archive at ``path``."""
+    end = 0
+    for entry in entries:
+        if entry['offset'] != end or entry['size'] <= 0:
+            raise ValueError('helpers do not fill their archive')
+        end += entry['size']
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    try:
+        # One byte more than expected is enough to notice extra data.
+        data = decoder.decompress(path.read_bytes(), max_length=end + 1)
+    except lzma.LZMAError as error:
+        raise ValueError(f'damaged archive: {error}') from error
+    if len(data) != end or not decoder.eof or decoder.unused_data:
+        raise ValueError('archive does not match manifest')
+    return {e['platform']: _check(e, data[e['offset']:e['offset'] + e['size']]) for e in entries}
+
+
+def read_helpers(asset_dir, manifest):
+    """Return ``{platform: executable}``, checked against the manifest.
+
+    Also reads the layout with one gzip file per helper: the Windows signing
+    workflow runs main's scripts on assets built from other commits.
+    """
     entries = manifest['entries']
     if len(entries) != len(PLATFORMS) or {e['platform'] for e in entries} != PLATFORMS:
         raise ValueError('manifest must contain exactly the six supported platforms')
+    if any(entry['asset'] != _asset(entry) for entry in entries):
+        raise ValueError('invalid payload path')
+    helpers = {}
+    archives = {}
     for entry in entries:
-        relative = f"bin/{entry['platform']}/monkeymux.gz"
-        if entry['asset'] != f'assets/monkeymux/{relative}' or entry['encoding'] != 'gzip':
-            raise ValueError('invalid payload path or encoding')
-        digest = hashlib.sha256()
-        size = 0
-        with gzip.open(asset_dir / relative, 'rb') as payload:
-            while chunk := payload.read(1024 * 1024):
-                size += len(chunk)
-                if size > entry['size']:
-                    raise ValueError('payload exceeds manifest size')
-                digest.update(chunk)
-        if size != entry['size'] or digest.hexdigest() != entry['sha256']:
-            raise ValueError('payload does not match manifest')
+        path = asset_dir / Path(entry['asset']).relative_to('assets/monkeymux')
+        if entry['encoding'] == ENCODING:
+            archives.setdefault(path, []).append(entry)
+        else:
+            with gzip.open(path, 'rb') as payload:
+                helpers[entry['platform']] = _check(entry, payload.read(entry['size'] + 1))
+    for path, members in archives.items():
+        helpers.update(_unpack_archive(path, sorted(members, key=lambda e: e['offset'])))
+    return helpers
+
+
+def write_helpers(asset_dir, version, helpers, entries=()):
+    """Pack all six ``helpers`` and publish the archives and their manifest.
+
+    Other fields in the manifest ``entries`` being replaced are kept. Nothing
+    in ``asset_dir`` changes until both archives are complete.
+    """
+    if set(helpers) != PLATFORMS:
+        raise ValueError('expected exactly the six supported platforms')
+    previous = {entry['platform']: entry for entry in entries}
+    packed_entries = []
+    solid = {}
+    for arch in ARCHES:
+        solid[arch] = b''
+        for system in SYSTEMS:
+            platform = f'{system}-{arch}'
+            data = helpers[platform]
+            entry = {**previous.get(platform, {}), 'platform': platform, 'encoding': ENCODING}
+            entry.update(asset=_asset(entry), offset=len(solid[arch]), size=len(data),
+                         sha256=hashlib.sha256(data).hexdigest())
+            packed_entries.append(entry)
+            solid[arch] += data
+    # liblzma releases the GIL, so two threads pack at the same time.
+    with ThreadPoolExecutor(len(ARCHES)) as pool:
+        packed = dict(zip(ARCHES, pool.map(
+            lambda arch: lzma.compress(solid[arch], check=lzma.CHECK_CRC32, filters=FILTERS), ARCHES)))
+    (asset_dir / 'bin').mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=asset_dir.parent) as staging:
+        pending = []
+        for arch in ARCHES:
+            name = f'helpers-{arch}.xz'
+            (Path(staging) / name).write_bytes(packed[arch])
+            pending.append((Path(staging) / name, asset_dir / 'bin' / name))
+        for staged, target in pending:
+            staged.replace(target)
+    (asset_dir / 'manifest.json').write_text(
+        json.dumps({'version': version, 'entries': packed_entries}, indent=2) + '\n')
+
+
+def verify(asset_dir, version):
+    """Check every helper, and return the manifest and the helpers."""
+    manifest = json.loads((asset_dir / 'manifest.json').read_text())
+    if manifest['version'] != version:
+        raise ValueError('manifest version does not match source')
+    return manifest, read_helpers(asset_dir, manifest)
+
+
+def pack(raw_dir, asset_dir, version):
+    """Pack ``<raw_dir>/<platform>/monkeymux`` for all six platforms."""
+    write_helpers(asset_dir, version,
+                  {p: (raw_dir / p / 'monkeymux').read_bytes() for p in PLATFORMS})
 
 
 if __name__ == '__main__':
+    if sys.argv[1] == 'pack':
+        pack(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+        sys.exit()
     try:
         verify(Path(sys.argv[1]), sys.argv[2])
-    except (OSError, EOFError, ValueError, KeyError, TypeError) as error:
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError) as error:
         print(f'MonkeyMux assets need rebuilding: {error}', file=sys.stderr)
         sys.exit(1)

@@ -81,6 +81,6 @@ app.*.map.json
 /build/store-assets/
 android/fastlane/metadata-*/android/*/images/*Screenshots/
 
-# Local Go build of the MonkeyMux server (distributed via assets/monkeymux/bin/*.gz)
+# Local Go build of the MonkeyMux server (distributed via assets/monkeymux/bin/*.xz)
 /remote/monkeymux/monkeymux
 /remote/monkeymux/monkeymux.exe

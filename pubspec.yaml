@@ -45,6 +45,7 @@ dependencies:
   local_auth: ^3.0.2
 
   # File handling
+  archive: ^4.7.1
   file_picker: ^13.6.3
   image_picker: ^1.2.3
   image_picker_android: ^0.8.13+23
@@ -162,12 +163,8 @@ flutter:
     - assets/icons/monkeyssh_icon.png
     - assets/icons/monkeyssh_icon_monochrome.png
     - assets/monkeymux/manifest.json
-    - assets/monkeymux/bin/darwin-amd64/
-    - assets/monkeymux/bin/darwin-arm64/
-    - assets/monkeymux/bin/linux-amd64/
-    - assets/monkeymux/bin/linux-arm64/
-    - assets/monkeymux/bin/windows-amd64/
-    - assets/monkeymux/bin/windows-arm64/
+    - assets/monkeymux/bin/helpers-amd64.xz
+    - assets/monkeymux/bin/helpers-arm64.xz
     - remote/monkeymux/conpty/LICENSE.microsoft-terminal
     - assets/version_codenames.json
     - assets/fonts/OFL-Inter.txt
