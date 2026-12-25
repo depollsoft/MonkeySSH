@@ -160,7 +160,6 @@ class AcpAudioPlayer extends StatefulWidget {
     this.playbackSupported,
     this.onOpenExternally,
     this.onSave,
-    this.maxWidth = 360,
   });
 
   /// The clip to play.
@@ -180,9 +179,6 @@ class AcpAudioPlayer extends StatefulWidget {
 
   /// Saves the clip; defaults to [saveAcpAudioClip].
   final AcpAudioExportAction? onSave;
-
-  /// Maximum rendered width.
-  final double maxWidth;
 
   @override
   State<AcpAudioPlayer> createState() => _AcpAudioPlayerState();
@@ -559,7 +555,7 @@ class _AcpAudioPlayerState extends State<AcpAudioPlayer> {
       label: details.isEmpty ? _title : '$_title, $details',
       value: semanticsValue,
       child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: widget.maxWidth),
+        constraints: const BoxConstraints(maxWidth: 360),
         child: DecoratedBox(
           key: const ValueKey('acp-audio-player'),
           decoration: BoxDecoration(

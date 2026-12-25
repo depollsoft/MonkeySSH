@@ -548,8 +548,6 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
     );
   }
 
-  // Pages ------------------------------------------------------------------
-
   Widget _scrollPage(List<Widget> children) => SingleChildScrollView(
     primary: false,
     padding: const EdgeInsets.fromLTRB(
@@ -697,8 +695,6 @@ class _AcpElicitationFormSheetState extends State<AcpElicitationFormSheet> {
       ),
     ]);
   }
-
-  // Answer controls --------------------------------------------------------
 
   List<Widget> _answer(
     AcpElicitationQuestion question,

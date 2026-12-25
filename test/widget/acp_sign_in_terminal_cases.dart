@@ -218,12 +218,12 @@ void registerWidgetAcpSignInTerminalTests() {
     });
 
     test('opens only http(s) addresses with a host', () {
-      expect(acpSignInWebLink('https://example.com/device'), isNotNull);
-      expect(acpSignInWebLink('HTTP://example.com'), isNotNull);
-      expect(acpSignInWebLink('custom:https://example.com'), isNull);
-      expect(acpSignInWebLink('javascript:alert(1)//https://x'), isNull);
-      expect(acpSignInWebLink('https:///no-host'), isNull);
-      expect(acpSignInWebLink('file:///etc/passwd'), isNull);
+      expect(parseSafeAcpAuthUri('https://example.com/device'), isNotNull);
+      expect(parseSafeAcpAuthUri('HTTP://example.com'), isNotNull);
+      expect(parseSafeAcpAuthUri('custom:https://example.com'), isNull);
+      expect(parseSafeAcpAuthUri('javascript:alert(1)//https://x'), isNull);
+      expect(parseSafeAcpAuthUri('https:///no-host'), isNull);
+      expect(parseSafeAcpAuthUri('file:///etc/passwd'), isNull);
     });
 
     testWidgets('a hyperlink to another scheme is not offered', (tester) async {

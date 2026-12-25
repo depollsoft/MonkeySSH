@@ -3253,7 +3253,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                                 ),
                                         onSteerFallbackToQueue:
                                             _notifySteerFallbackIfQueued,
-                                        useBottomSafeArea: false,
                                       ),
                                     ),
                                   ),
@@ -6153,7 +6152,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       context: context,
       toolName: toolName,
       tool: tool,
-      title: 'Resume $toolName session',
       currentSessionId: _key.acpSessionId,
       supportsArchive: pickerConfig.supportsArchive,
       querySessionStatus: pickerConfig.querySessionStatus,

@@ -34,27 +34,24 @@ enum AcpNewSessionOptionsStatus {
 class AcpNewSessionOptionsController extends ChangeNotifier {
   /// Creates a controller that reads the options through [load].
   ///
-  /// [load] answers `null` when no running agent can be asked. When
-  /// [loadSaved] is provided, remembered picks for the host and provider are
+  /// [load] answers `null` when no running agent can be asked. [loadSaved]
+  /// reads the remembered picks for the host and provider, which are
   /// pre-selected for options that still offer them.
   AcpNewSessionOptionsController(
     this._load, {
-    Future<Map<String, Object>> Function()? loadSaved,
-    Future<Set<String>> Function()? loadSavedPermissionOptionIds,
-    Future<bool> Function()? skipSavedPermissions,
-  }) : _loadSaved = loadSaved,
-       _loadSavedPermissionOptionIds = loadSavedPermissionOptionIds,
-       _skipSavedPermissions = skipSavedPermissions;
+    required this._loadSaved,
+    required this._loadSavedPermissionOptionIds,
+    required this._skipSavedPermissions,
+  });
 
   final Future<AcpSessionOptions?> Function() _load;
-  final Future<Map<String, Object>> Function()? _loadSaved;
-  final Future<Set<String>> Function()? _loadSavedPermissionOptionIds;
-  final Future<bool> Function()? _skipSavedPermissions;
+  final Future<Map<String, Object>> Function() _loadSaved;
+  final Future<Set<String>> Function() _loadSavedPermissionOptionIds;
+  final Future<bool> Function() _skipSavedPermissions;
   var _status = AcpNewSessionOptionsStatus.loading;
   var _listed = const <AcpSessionConfigOption>[];
   final _savedPicks = <String, Object>{};
   final _userPicks = <String, Object>{};
-  var _started = false;
   var _disposed = false;
 
   /// Where the read stands.
@@ -113,21 +110,8 @@ class AcpNewSessionOptionsController extends ChangeNotifier {
     };
   }
 
-  /// Every explicit pick made in this sheet (including values matching the
-  /// agent's default, so reverting a remembered option updates storage).
-  Map<String, Object> get userPicks =>
-      Map<String, Object>.unmodifiable(_userPicks);
-
-  /// Option ids in the order the agent listed them.
-  List<String> get listedOptionOrder =>
-      List<String>.unmodifiable([for (final option in _listed) option.id]);
-
-  /// Asks the agent, the first time only.
-  void start() {
-    if (_started) return;
-    _started = true;
-    unawaited(_read());
-  }
+  /// Asks the agent. Call it once.
+  void start() => unawaited(_read());
 
   Future<void> _read() async {
     AcpSessionOptions? options;
@@ -140,25 +124,18 @@ class AcpNewSessionOptionsController extends ChangeNotifier {
     }
     if (_disposed) return;
     _listed = options?.configOptions ?? const <AcpSessionConfigOption>[];
-    if (status == AcpNewSessionOptionsStatus.loaded &&
-        _listed.isNotEmpty &&
-        _loadSaved != null) {
+    if (status == AcpNewSessionOptionsStatus.loaded && _listed.isNotEmpty) {
       var saved = const <String, Object>{};
       var savedPermissionIds = const <String>{};
       var skipPermissions = false;
       try {
         saved = await _loadSaved();
-        if (_loadSavedPermissionOptionIds != null) {
-          savedPermissionIds = await _loadSavedPermissionOptionIds();
-        }
-        if (_skipSavedPermissions != null) {
-          skipPermissions = await _skipSavedPermissions();
-        }
+        savedPermissionIds = await _loadSavedPermissionOptionIds();
+        skipPermissions = await _skipSavedPermissions();
       } on Object {
         saved = const <String, Object>{};
       }
       if (_disposed) return;
-      _savedPicks.clear();
       bool isPermission(AcpSessionConfigOption option) =>
           savedPermissionIds.contains(option.id) ||
           isAcpPermissionConfigOption(option);

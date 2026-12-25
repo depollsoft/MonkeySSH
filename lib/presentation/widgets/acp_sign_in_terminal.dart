@@ -221,11 +221,6 @@ Future<bool> showAcpSignInTerminal(
   return !revoked && signedIn == true;
 }
 
-/// Parses [link] as an http(s) address with a host, the only kind the
-/// sign-in terminal opens, or returns `null`.
-@visibleForTesting
-Uri? acpSignInWebLink(String link) => parseSafeAcpAuthUri(link);
-
 /// Extracts and strips nonce-authenticated browser-open OSC frames emitted by
 /// the sign-in terminal's `$BROWSER`/`open`/`xdg-open` shim across arbitrary
 /// chunk boundaries.
@@ -785,7 +780,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       // A hyperlink target is agent-controlled; only a whole web address
       // counts, not one embedded in another scheme.
       final target = match.group(1);
-      if (target != null && acpSignInWebLink(target) != null) found = target;
+      if (target != null && parseSafeAcpAuthUri(target) != null) found = target;
     }
     final plain = scan.replaceAll(_escapeSequencePattern, '');
     for (final match in _urlPattern.allMatches(plain)) {
@@ -1236,7 +1231,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
         : <CellOffset>[offset];
     for (final candidateOffset in candidateOffsets) {
       final tracked = _hyperlinkTracker.resolveLinkAt(candidateOffset);
-      if (tracked != null && acpSignInWebLink(tracked) != null) {
+      if (tracked != null && parseSafeAcpAuthUri(tracked) != null) {
         return tracked;
       }
 
@@ -1261,7 +1256,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       );
       if (detected != null) {
         final uriText = detected.uri.toString();
-        if (acpSignInWebLink(uriText) != null) return uriText;
+        if (parseSafeAcpAuthUri(uriText) != null) return uriText;
       }
     }
 
@@ -1269,7 +1264,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       final rowLink = _hyperlinkTracker.resolveLinkOnRow(
         offset.y.clamp(0, _terminal.buffer.height - 1),
       );
-      if (rowLink != null && acpSignInWebLink(rowLink) != null) {
+      if (rowLink != null && parseSafeAcpAuthUri(rowLink) != null) {
         return rowLink;
       }
     }
@@ -1372,7 +1367,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _openLink(String link) {
-    final uri = acpSignInWebLink(link);
+    final uri = parseSafeAcpAuthUri(link);
     if (uri == null) return;
     _openBrowserUri(uri);
   }

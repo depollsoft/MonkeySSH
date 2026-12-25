@@ -170,7 +170,6 @@ Future<bool> runAcpTerminalSignIn(
   List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
-  bool? snippetKeyTokensReady,
   ShareRouteRegistration? registerShareRoute,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
@@ -249,14 +248,12 @@ Future<bool> runAcpTerminalSignIn(
           ref.read(snippetRepositoryProvider.exists)
       ? ref.read(snippetRepositoryProvider)
       : null;
-  var resolvedSnippetKeyTokensReady = snippetKeyTokensReady ?? false;
-  if (snippetKeyTokensReady == null &&
-      snippets.isNotEmpty &&
-      snippetRepo != null) {
+  var snippetKeyTokensReady = false;
+  if (snippets.isNotEmpty && snippetRepo != null) {
     try {
-      resolvedSnippetKeyTokensReady = await snippetRepo.keyTokensReady();
+      snippetKeyTokensReady = await snippetRepo.keyTokensReady();
     } on Object {
-      resolvedSnippetKeyTokensReady = false;
+      snippetKeyTokensReady = false;
     }
     if (!context.mounted) return false;
   }
@@ -273,7 +270,7 @@ Future<bool> runAcpTerminalSignIn(
     tapToShowKeyboard: prefs.tapToShowKeyboard,
     snippets: snippets,
     snippetFolders: snippetFolders,
-    snippetKeyTokensReady: resolvedSnippetKeyTokensReady,
+    snippetKeyTokensReady: snippetKeyTokensReady,
     onLoadSnippets: snippetRepo != null
         ? () => _loadSignInTerminalSnippets(snippetRepo)
         : null,
@@ -462,7 +459,6 @@ Future<bool?> runAcpProviderTerminalSignIn(
   List<KeyboardToolbarSnippet> snippets = const <KeyboardToolbarSnippet>[],
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
-  bool? snippetKeyTokensReady,
   ShareRouteRegistration? registerShareRoute,
 }) async {
   final activeSession =
@@ -508,7 +504,6 @@ Future<bool?> runAcpProviderTerminalSignIn(
     tapToShowKeyboard: tapToShowKeyboard,
     snippets: snippets,
     snippetFolders: snippetFolders,
-    snippetKeyTokensReady: snippetKeyTokensReady,
   );
 }
 

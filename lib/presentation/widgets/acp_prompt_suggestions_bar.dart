@@ -35,11 +35,10 @@ List<AcpComposerSuggestion> acpComposerSuggestions(
   required int maxAttachments,
   int? maxFileBytes,
   int? maxTotalBytes,
-  int limit = kAcpMaxOfferedPromptSuggestions,
 }) {
   final result = <AcpComposerSuggestion>[];
   for (final suggestion in suggestions) {
-    if (result.length >= limit) break;
+    if (result.length >= kAcpMaxOfferedPromptSuggestions) break;
     final text = suggestion.text.trim();
     if (text.isEmpty) continue;
     final attachments = <AcpAttachmentCandidate>[];
@@ -103,36 +102,14 @@ AcpAttachmentCandidate? _remoteFileCandidate(AcpResourceLinkContent link) {
 
 /// Puts [suggestion] in an empty composer for editing; never sends it.
 ///
-/// All or nothing: when the composer refuses any of its files, the composer
-/// is left empty again, so a partial prompt missing a referenced file can't
-/// be sent. Returns false when the composer cannot take it right now.
+/// Returns false when the composer cannot take it right now.
 bool acpFillComposerWithSuggestion(
   AcpComposerController composer,
   AcpComposerSuggestion suggestion,
 ) {
   if (!composer.isEditable || composer.hasContent) return false;
-  final limits = composer.limits;
-  final knownBytes = suggestion.attachments.fold<int>(
-    0,
-    (total, file) => total + (file.sizeBytes ?? 0),
-  );
-  if (suggestion.attachments.length > limits.maxCount ||
-      knownBytes > limits.maxTotalBytes ||
-      suggestion.attachments.any(
-        (file) => (file.sizeBytes ?? 0) > limits.maxFileBytes,
-      )) {
-    return false;
-  }
   composer.setText(suggestion.text);
-  for (final attachment in suggestion.attachments) {
-    if (!composer.addAttachment(attachment)) {
-      for (final added in composer.attachments.toList()) {
-        composer.removeAttachment(added.id);
-      }
-      composer.setText('');
-      return false;
-    }
-  }
+  suggestion.attachments.forEach(composer.addAttachment);
   return true;
 }
 

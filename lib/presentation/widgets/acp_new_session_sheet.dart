@@ -64,9 +64,6 @@ import 'acp_session_workspace_section.dart';
 import 'agent_tool_icon.dart';
 import 'premium_access.dart';
 
-export '../../domain/models/acp_provider.dart'
-    show acpProviderIdForAgentLaunchTool;
-
 /// Opens the staged new-session sheet, returning the launched session key when
 /// a session starts (so the caller can open its chat), or `null` otherwise.
 Future<AcpNativeLaunch?> showAcpNewSessionSheet(

@@ -436,12 +436,8 @@ resolveAcpRemoteProviderLaunch({
       ? 'Native chat talks to ${provider.label} through its ACP adapter, '
             'which is not installed on this host.'
       : unavailableReason ??
-            (provider.isDeprecated
-                ? provider.deprecationNotice ??
-                      '${provider.label} is deprecated and not installed on '
-                          'this host.'
-                : 'Native chat needs $subject, which is not installed on this '
-                      'host.');
+            'Native chat needs $subject, which is not installed on this '
+                'host.';
   if (unavailableReason == null && provider.isDeprecated) {
     unavailableReason =
         provider.deprecationNotice ??

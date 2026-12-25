@@ -18,11 +18,11 @@ import 'scroll_anchoring_sliver_list.dart';
 /// when deciding whether to inline an image or fall back to a resource link.
 const int kAcpMaxInlineImageBytes = kAcpAttachmentImageDisplayMaxBytes;
 
-/// Default decode dimension (in pixels) applied to the longer image edge when
-/// no explicit decode hint is present, to bound decode memory.
+/// Default decode dimension (in pixels) applied to the longer image edge, to
+/// bound decode memory.
 const int kAcpDefaultImageDecodeDimension = 1080;
 
-/// Upper bound applied to the longer target edge, so no decode hint (or
+/// Upper bound applied to the longer target edge, so no decode budget (or
 /// intrinsic size) can exceed it.
 const int kAcpMaxImageDecodeDimension = 4096;
 
@@ -261,9 +261,9 @@ class AcpImageActions extends InheritedWidget {
 /// inspected (via [ui.ImageDescriptor]) before decoding so that *both* target
 /// dimensions are bounded — the longer edge to [kAcpMaxImageDecodeDimension]
 /// and the total decoded pixels to [kAcpMaxImageDecodePixels] — while
-/// preserving aspect ratio. Non-positive decode hints and decompression-bomb
-/// dimensions surface as accessible error placeholders. Stale asynchronous
-/// completions can never overwrite a newer image (generation guarded).
+/// preserving aspect ratio. Decompression-bomb dimensions surface as
+/// accessible error placeholders. Stale asynchronous completions can never
+/// overwrite a newer image (generation guarded).
 class AcpInlineImage extends StatefulWidget {
   /// Creates an inline image.
   const AcpInlineImage({
@@ -297,7 +297,7 @@ class AcpInlineImage extends StatefulWidget {
   /// Maximum accepted decoded byte length; larger payloads are rejected.
   final int maxBytes;
 
-  /// Longer-edge decode budget applied when [AcpImageContent] carries no hint.
+  /// Longer-edge decode budget.
   final int defaultDecodeDimension;
 
   /// Whether to draw the rounded inline-card border around the image.
@@ -369,18 +369,10 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     final image = widget.image;
     _fallback = null;
 
-    // Validate decode hints synchronously: hints must be positive.
-    final hintW = image.decodeWidth;
-    final hintH = image.decodeHeight;
-    if ((hintW != null && hintW <= 0) || (hintH != null && hintH <= 0)) {
-      _set(_ImageState.error);
-      return;
-    }
-
     final remembered = _acpInlineImageSizes.read(image);
     _expectedSize = remembered == null
         ? null
-        : _targetDimensions(remembered.$1, remembered.$2, image);
+        : _targetDimensions(remembered.$1, remembered.$2);
     final bytes = image.sourceKind == AcpImageSourceKind.bytes
         ? image.bytes
         : null;
@@ -406,7 +398,6 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
         final (width, height) = _targetDimensions(
           cached.intrinsicWidth,
           cached.intrinsicHeight,
-          image,
         );
         _set(
           _ImageState.ready,
@@ -459,8 +450,6 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       uri: uri,
       mimeType: image.mimeType,
       label: image.label,
-      decodeWidth: image.decodeWidth,
-      decodeHeight: image.decodeHeight,
     );
     final bytes = fallback.sourceKind == AcpImageSourceKind.dataUri
         ? await _decodeDataUriBytes(uri, generation)
@@ -545,7 +534,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     int generation,
     String? cacheKey,
   ) async {
-    final target = await _computeDecodeTarget(bytes, image);
+    final target = await _computeDecodeTarget(bytes);
     if (!_isCurrent(generation)) {
       return;
     }
@@ -587,7 +576,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       int intrinsicHeight,
     })
   >
-  _computeDecodeTarget(Uint8List bytes, AcpImageContent image) async {
+  _computeDecodeTarget(Uint8List bytes) async {
     ui.ImmutableBuffer? buffer;
     ui.ImageDescriptor? descriptor;
     try {
@@ -616,7 +605,6 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       final (width, height) = _targetDimensions(
         intrinsicWidth,
         intrinsicHeight,
-        image,
       );
       return (
         outcome: _DecodeOutcome.ok,
@@ -640,26 +628,14 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   }
 
   /// Computes bounded decode dimensions that preserve the intrinsic aspect
-  /// ratio. The longer edge is capped to the hint-or-default budget (never
+  /// ratio. The longer edge is capped to the widget's budget (never
   /// exceeding [kAcpMaxImageDecodeDimension]) and the total is further scaled
   /// so it never exceeds [kAcpMaxImageDecodePixels].
-  (int, int) _targetDimensions(
-    int intrinsicWidth,
-    int intrinsicHeight,
-    AcpImageContent image,
-  ) {
-    final hintW = image.decodeWidth;
-    final hintH = image.decodeHeight;
-    var budget = (hintW == null && hintH == null)
-        ? widget.defaultDecodeDimension
-        : math.max(hintW ?? 0, hintH ?? 0);
-    budget = math.min(budget, kAcpMaxImageDecodeDimension);
-    if (budget <= 0) {
-      budget = math.min(
-        widget.defaultDecodeDimension,
-        kAcpMaxImageDecodeDimension,
-      );
-    }
+  (int, int) _targetDimensions(int intrinsicWidth, int intrinsicHeight) {
+    final budget = math.min(
+      widget.defaultDecodeDimension,
+      kAcpMaxImageDecodeDimension,
+    );
 
     final longerEdge = math.max(intrinsicWidth, intrinsicHeight);
     var scale = longerEdge > budget ? budget / longerEdge : 1.0;

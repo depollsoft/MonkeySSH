@@ -65,10 +65,7 @@ void registerPresentationWidgetsAcpSwitcherEntriesTests() {
               cwd: '/home/demo/proj',
             ),
           );
-          final subtitle = acpSwitcherEntrySubtitle(
-            recent,
-            now: DateTime(2026, 1, 1, 12),
-          );
+          final subtitle = acpSwitcherEntrySubtitle(recent);
           expect(subtitle, startsWith('Copilot CLI · '));
           expect(subtitle, isNot(startsWith(' · ')));
         },

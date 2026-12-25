@@ -449,7 +449,6 @@ class AcpAnswerTextField extends StatefulWidget {
     this.inputFormatters,
     this.suffixIcon,
     this.prefixIcon,
-    this.autofocus = false,
     this.enabled = true,
     this.focusNode,
     super.key,
@@ -487,9 +486,6 @@ class AcpAnswerTextField extends StatefulWidget {
 
   /// Leading icon.
   final Widget? prefixIcon;
-
-  /// Whether to focus as soon as it appears.
-  final bool autofocus;
 
   /// Whether the box accepts input.
   final bool enabled;
@@ -539,7 +535,6 @@ class _AcpAnswerTextFieldState extends State<AcpAnswerTextField> {
       controller: widget.controller,
       focusNode: _focus,
       enabled: widget.enabled,
-      autofocus: widget.autofocus,
       keyboardType: multiline ? TextInputType.multiline : widget.keyboardType,
       textInputAction: multiline
           ? TextInputAction.newline

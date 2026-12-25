@@ -696,8 +696,6 @@ class AcpImageContent extends Equatable {
     this.dataUri,
     this.mimeType,
     this.label,
-    this.decodeWidth,
-    this.decodeHeight,
   }) : _bytes = bytes == null ? null : Uint8List.fromList(bytes),
        assert(
          bytes != null || dataUri != null || uri != null,
@@ -726,12 +724,6 @@ class AcpImageContent extends Equatable {
   /// An accessible label describing the image, used for semantics.
   final String? label;
 
-  /// Optional decode-width hint (in pixels) to bound memory usage.
-  final int? decodeWidth;
-
-  /// Optional decode-height hint (in pixels) to bound memory usage.
-  final int? decodeHeight;
-
   /// Classifies how this image must be resolved for display.
   AcpImageSourceKind get sourceKind {
     if (_bytes != null) {
@@ -748,15 +740,7 @@ class AcpImageContent extends Equatable {
   }
 
   @override
-  List<Object?> get props => [
-    _bytes,
-    dataUri,
-    uri,
-    mimeType,
-    label,
-    decodeWidth,
-    decodeHeight,
-  ];
+  List<Object?> get props => [_bytes, dataUri, uri, mimeType, label];
 }
 
 /// An inline ACP audio clip.

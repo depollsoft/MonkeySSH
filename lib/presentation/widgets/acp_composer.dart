@@ -302,7 +302,6 @@ class AcpComposer extends StatefulWidget {
     this.attachmentActions = const AcpComposerAttachmentActions(),
     this.focusController,
     this.controls,
-    this.useBottomSafeArea = true,
     this.collapsesWhenUnfocused,
     this.enterSends = false,
     this.onSteerQueuedPrompt,
@@ -329,9 +328,6 @@ class AcpComposer extends StatefulWidget {
 
   /// Compact model, effort, mode, and permission controls shown in the toolbar.
   final Widget? controls;
-
-  /// Whether the composer should reserve the device bottom safe area.
-  final bool useBottomSafeArea;
 
   /// Whether the composer folds to one row while it does not have focus.
   ///
@@ -728,8 +724,7 @@ class _AcpComposerState extends State<AcpComposer>
   ) {
     if (next.length <= previous.length) return null;
     var prefix = 0;
-    final prefixLimit = previous.length.clamp(0, next.length);
-    while (prefix < prefixLimit && previous[prefix] == next[prefix]) {
+    while (prefix < previous.length && previous[prefix] == next[prefix]) {
       prefix++;
     }
     var suffix = 0;
@@ -796,17 +791,10 @@ class _AcpComposerState extends State<AcpComposer>
   }
 
   void _clampHighlight() {
-    final count = _controller.slashCommands.length;
-    if (count == 0) {
-      _highlightedSlash = 0;
-      return;
-    }
-    if (_highlightedSlash >= count) {
-      _highlightedSlash = count - 1;
-    }
-    if (_highlightedSlash < 0) {
-      _highlightedSlash = 0;
-    }
+    _highlightedSlash = _highlightedSlash.clamp(
+      0,
+      math.max(0, _controller.slashCommands.length - 1),
+    );
   }
 
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
@@ -1268,7 +1256,7 @@ class _AcpComposerState extends State<AcpComposer>
           includeSemantics: false,
           child: SafeArea(
             top: false,
-            bottom: widget.useBottomSafeArea,
+            bottom: false,
             child: Padding(
               // The transcript's side padding, so the composer's edges, its
               // add button and its send button line up with the cards above.
@@ -1664,50 +1652,6 @@ const _composerControlVisualDimension = 38.0;
 const _composerToolbarInset = 4.0;
 
 enum _AcpAddAction { photos, files, audio, remoteFiles, sideChat }
-
-class _ComposerToolbarButton extends StatelessWidget {
-  const _ComposerToolbarButton({
-    required this.tooltip,
-    required this.icon,
-    required this.onPressed,
-    this.foregroundColor,
-  });
-
-  final String tooltip;
-  final IconData icon;
-  final VoidCallback? onPressed;
-  final Color? foregroundColor;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return SizedBox.square(
-      dimension: AcpComposer.actionSize,
-      child: Center(
-        child: IconButton(
-          tooltip: tooltip,
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints.tightFor(
-            width: _composerControlVisualDimension,
-            height: _composerControlVisualDimension,
-          ),
-          style: IconButton.styleFrom(
-            minimumSize: const Size.square(_composerControlVisualDimension),
-            maximumSize: const Size.square(_composerControlVisualDimension),
-            backgroundColor: scheme.surfaceContainerHighest,
-            foregroundColor: foregroundColor ?? scheme.onSurfaceVariant,
-            disabledBackgroundColor: scheme.surfaceContainerHighest.withAlpha(
-              90,
-            ),
-            disabledForegroundColor: scheme.onSurfaceVariant.withAlpha(90),
-          ),
-          onPressed: onPressed,
-          icon: Icon(icon, size: 20),
-        ),
-      ),
-    );
-  }
-}
 
 class _AddButton extends StatefulWidget {
   const _AddButton({
@@ -2945,16 +2889,11 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
         : stopping
         ? 'Stop active turn'
         : (queueing || widget.queuesUntilReady ? 'Queue message' : 'Send');
-    final backgroundColor = widget.editingQueued
-        ? scheme.primary
-        : widget.shellMode
-        ? scheme.tertiary
-        : (stopping ? scheme.surfaceContainerHighest : scheme.primary);
-    final foregroundColor = widget.editingQueued
-        ? scheme.onPrimary
-        : widget.shellMode
-        ? scheme.onTertiary
-        : (stopping ? scheme.error : scheme.onPrimary);
+    final (backgroundColor, foregroundColor) = widget.shellMode
+        ? (scheme.tertiary, scheme.onTertiary)
+        : stopping
+        ? (scheme.surfaceContainerHighest, scheme.error)
+        : (scheme.primary, scheme.onPrimary);
     final icon = widget.sideChat && !stopping
         ? Icons.forum_outlined
         : widget.editingQueued
@@ -3279,12 +3218,34 @@ class _StopTurnButton extends StatelessWidget {
   final VoidCallback onPressed;
 
   @override
-  Widget build(BuildContext context) => _ComposerToolbarButton(
-    tooltip: 'Stop active turn',
-    icon: Icons.stop_rounded,
-    foregroundColor: Theme.of(context).colorScheme.error,
-    onPressed: onPressed,
-  );
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox.square(
+      dimension: AcpComposer.actionSize,
+      child: Center(
+        child: IconButton(
+          tooltip: 'Stop active turn',
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints.tightFor(
+            width: _composerControlVisualDimension,
+            height: _composerControlVisualDimension,
+          ),
+          style: IconButton.styleFrom(
+            minimumSize: const Size.square(_composerControlVisualDimension),
+            maximumSize: const Size.square(_composerControlVisualDimension),
+            backgroundColor: scheme.surfaceContainerHighest,
+            foregroundColor: scheme.error,
+            disabledBackgroundColor: scheme.surfaceContainerHighest.withAlpha(
+              90,
+            ),
+            disabledForegroundColor: scheme.onSurfaceVariant.withAlpha(90),
+          ),
+          onPressed: onPressed,
+          icon: const Icon(Icons.stop_rounded, size: 20),
+        ),
+      ),
+    );
+  }
 }
 
 class _ErrorBanner extends StatelessWidget {

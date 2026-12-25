@@ -157,12 +157,7 @@ class AcpSessionWorkspaceController extends ChangeNotifier {
   /// Loads (or reloads) the configured servers. Until the user changes the
   /// selection, it tracks the servers marked "use by default".
   Future<void> refresh() async {
-    List<AcpMcpServerConfig> servers;
-    try {
-      servers = await loadServers();
-    } on Object {
-      servers = const <AcpMcpServerConfig>[];
-    }
+    final servers = await loadServers();
     if (_disposed) return;
     _servers = servers;
     final known = {for (final server in servers) server.id};
@@ -285,7 +280,6 @@ class AcpSessionWorkspaceSection extends StatelessWidget {
   /// Creates the section.
   const AcpSessionWorkspaceSection({
     required this.controller,
-    this.loadInstructions,
     this.loadInstructionsEntry,
     this.supportsSystemPromptOverride = false,
     this.enabled = true,
@@ -294,11 +288,6 @@ class AcpSessionWorkspaceSection extends StatelessWidget {
 
   /// Selection state.
   final AcpSessionWorkspaceController controller;
-
-  /// Reads the saved instructions text for the currently selected host and
-  /// folder. Prefer [loadInstructionsEntry] when available so the saved system
-  /// prompt mode is restored alongside the text.
-  final Future<String?> Function()? loadInstructions;
 
   /// Reads the saved instructions entry (text and system-prompt mode) for the
   /// currently selected host and folder.
@@ -426,7 +415,6 @@ class AcpSessionWorkspaceSection extends StatelessWidget {
             key: ObjectKey(controller.instructions),
             controller: controller,
             enabled: enabled,
-            load: loadInstructions,
             loadEntry: loadInstructionsEntry,
           ),
           if (supportsSystemPromptOverride &&
@@ -495,13 +483,11 @@ class _InstructionsField extends StatefulWidget {
   const _InstructionsField({
     required this.controller,
     required this.enabled,
-    required this.load,
     required this.loadEntry,
     super.key,
   });
   final AcpSessionWorkspaceController controller;
   final bool enabled;
-  final Future<String?> Function()? load;
   final Future<AcpWorkspaceInstructions?> Function()? loadEntry;
   @override
   State<_InstructionsField> createState() => _InstructionsFieldState();
@@ -518,12 +504,7 @@ class _InstructionsFieldState extends State<_InstructionsField> {
     final controller = widget.controller;
     final generation = controller._instructionsRevision;
     try {
-      final saved = widget.loadEntry != null
-          ? await widget.loadEntry!()
-          : switch (await widget.load?.call()) {
-              final text? => AcpWorkspaceInstructions(text: text),
-              null => null,
-            };
+      final saved = await widget.loadEntry?.call();
       if (mounted && generation == controller._instructionsRevision) {
         if (saved == null) {
           controller.clearLoadedInstructions();
@@ -545,38 +526,35 @@ class _InstructionsFieldState extends State<_InstructionsField> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final hasLoader = widget.loadEntry != null || widget.load != null;
-    return TextField(
-      key: const ValueKey('acp-workspace-instructions'),
-      controller: widget.controller.instructions,
-      onChanged: (_) {
-        widget.controller._markInstructionsEdited();
-        setState(() => _error = null);
-      },
-      enabled: widget.enabled,
-      minLines: 1,
-      maxLines: 5,
-      maxLength: kAcpWorkspaceInstructionsMaxLength,
-      decoration: InputDecoration(
-        hintText: 'Optional instructions for this host and folder',
-        helperText: _error ?? 'Saved on this device for this host and folder.',
-        helperMaxLines: 2,
-        suffixIcon: IconButton(
-          tooltip: 'Load saved instructions',
-          icon: const Icon(Icons.description_outlined),
-          onPressed:
-              !widget.enabled ||
-                  _loading ||
-                  widget.controller._instructionsEdited ||
-                  !hasLoader
-              ? null
-              : _read,
-        ),
-        counterText: '',
+  Widget build(BuildContext context) => TextField(
+    key: const ValueKey('acp-workspace-instructions'),
+    controller: widget.controller.instructions,
+    onChanged: (_) {
+      widget.controller._markInstructionsEdited();
+      setState(() => _error = null);
+    },
+    enabled: widget.enabled,
+    minLines: 1,
+    maxLines: 5,
+    maxLength: kAcpWorkspaceInstructionsMaxLength,
+    decoration: InputDecoration(
+      hintText: 'Optional instructions for this host and folder',
+      helperText: _error ?? 'Saved on this device for this host and folder.',
+      helperMaxLines: 2,
+      suffixIcon: IconButton(
+        tooltip: 'Load saved instructions',
+        icon: const Icon(Icons.description_outlined),
+        onPressed:
+            !widget.enabled ||
+                _loading ||
+                widget.controller._instructionsEdited ||
+                widget.loadEntry == null
+            ? null
+            : _read,
       ),
-    );
-  }
+      counterText: '',
+    ),
+  );
 }
 
 /// A quiet header action: the sheet's one teal signal stays on its primary
