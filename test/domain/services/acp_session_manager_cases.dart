@@ -44,6 +44,7 @@ import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart'
 import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 
 import '../../helpers/acp_background_probe.dart';
+import '../../helpers/acp_test_fakes.dart';
 
 /// In-memory ACP agent that responds to a real [AcpClient] over NDJSON bytes
 /// and can push server-initiated notifications and permission requests.
@@ -691,39 +692,6 @@ class _FakeAcpServer implements AcpTransport {
   }
 }
 
-/// Records every telemetry call for assertions without needing Firebase.
-class _RecordingTelemetrySink implements AcpTelemetrySink {
-  final events = <String>[];
-
-  @override
-  void featureOpened() => events.add('featureOpened');
-
-  @override
-  void sessionOpened({
-    required String providerCategory,
-    required bool isReconnect,
-  }) => events.add('sessionOpened:$providerCategory:$isReconnect');
-
-  @override
-  void sessionEnded({required String reason}) =>
-      events.add('sessionEnded:$reason');
-
-  @override
-  void reconnectOutcome({required bool succeeded, String? failureCategory}) =>
-      events.add('reconnectOutcome:$succeeded:${failureCategory ?? ''}');
-
-  @override
-  void attachmentSent({required String category, required int count}) =>
-      events.add('attachmentSent:$category:$count');
-
-  @override
-  void permissionOutcome({required String outcome}) =>
-      events.add('permissionOutcome:$outcome');
-
-  @override
-  void failure({required String category}) => events.add('failure:$category');
-}
-
 /// Minimal in-memory filesystem used to test capability-service wiring.
 class _FakeCapabilityFileSystem implements AcpRemoteFileSystem {
   Future<void> Function()? beforeRead;
@@ -1003,6 +971,24 @@ class _FakeConnector
   StreamController<MonkeyMuxAcpBridgeException> errorsFor(String bridgeId) =>
       transportErrorControllers[bridgeId]!;
 
+  /// Reports [status] on the connection to [bridgeId].
+  void pushState(String bridgeId, MonkeyMuxAcpTransportStatus status) =>
+      statesFor(bridgeId).add(
+        MonkeyMuxAcpTransportState(
+          status: status,
+          bridgeId: bridgeId,
+          lastDeliveredSequence: 0,
+        ),
+      );
+
+  /// Reports that the bridge no longer has all the output this device missed.
+  void pushOverflow(String bridgeId) => errorsFor(bridgeId).add(
+    const MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+      'overflow',
+    ),
+  );
+
   @override
   AcpBridgeSession connect({
     required int hostId,
@@ -1165,6 +1151,32 @@ void registerDomainServicesAcpSessionManagerTests() {
       return (result as AcpSessionLaunchStarted).key;
     }
 
+    const start = startAcpTestSession;
+
+    Future<AcpSessionLaunchResult> reconnect(
+      AcpSessionManager target,
+      AcpSessionKey key, {
+      bool background = false,
+      bool Function()? stillWanted,
+    }) => target.reconnectSession(
+      hostId: key.hostId,
+      providerId: key.providerId,
+      bridgeId: key.bridgeId,
+      acpSessionId: key.acpSessionId,
+      cwd: '/repo',
+      selectOnSuccess: !background,
+      stillWanted: stillWanted,
+    );
+
+    // A gate that is opened when the test ends, if it is still closed.
+    Completer<void> heldGate() {
+      final gate = Completer<void>();
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+      });
+      return gate;
+    }
+
     test(
       'restarts the agent on a fresh bridge after a terminal sign-in',
       () async {
@@ -1231,13 +1243,14 @@ void registerDomainServicesAcpSessionManagerTests() {
       late AcpSessionManager gatedManager;
       late List<AcpSessionKey> published;
 
-      void build({bool failNewSession = false}) {
+      void build({bool failNewSession = false, bool failFirstOnly = false}) {
+        var servers = 0;
         newSessionGates = <String, Completer<void>>{};
         gatedConnector = _FakeConnector(
           serverFactory: (_, bridgeId) => _FakeAcpServer(
             newResponseGate:
                 (newSessionGates[bridgeId] = Completer<void>()).future,
-            failNewSession: failNewSession,
+            failNewSession: failNewSession || failFirstOnly && servers++ == 0,
           ),
         );
         gatedManager = buildManagerWith(gatedConnector);
@@ -1353,17 +1366,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('hands a queued prompt back to the chat when setup fails, and '
           'retries without sending it', () async {
-        var servers = 0;
-        newSessionGates = <String, Completer<void>>{};
-        gatedConnector = _FakeConnector(
-          serverFactory: (_, bridgeId) => _FakeAcpServer(
-            newResponseGate:
-                (newSessionGates[bridgeId] = Completer<void>()).future,
-            failNewSession: servers++ == 0,
-          ),
-        );
-        gatedManager = buildManagerWith(gatedConnector);
-        published = <AcpSessionKey>[];
+        build(failFirstOnly: true);
         final launching = await launchUntilPublished();
         final provisional = published.single;
         final returned = expectLater(
@@ -1535,13 +1538,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.detached,
         );
 
-        final reopened = await gatedManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final reopened = await reconnect(gatedManager, key);
         expect(reopened, isA<AcpSessionLaunchStarted>());
         expect((await prompt).stopReason, AcpStopReason.endTurn);
         // Sent once, by the reattached connection.
@@ -1693,17 +1690,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('a retry with no chat open carries what was handed back to the '
           'new start', () async {
-        var servers = 0;
-        newSessionGates = <String, Completer<void>>{};
-        gatedConnector = _FakeConnector(
-          serverFactory: (_, bridgeId) => _FakeAcpServer(
-            newResponseGate:
-                (newSessionGates[bridgeId] = Completer<void>()).future,
-            failNewSession: servers++ == 0,
-          ),
-        );
-        gatedManager = buildManagerWith(gatedConnector);
-        published = <AcpSessionKey>[];
+        build(failFirstOnly: true);
         final rekeys = <AcpSessionRekey>[];
         final subscription = gatedManager.sessionRekeys.listen(rekeys.add);
         addTearDown(subscription.cancel);
@@ -1835,13 +1822,6 @@ void registerDomainServicesAcpSessionManagerTests() {
       });
 
       group('no slow session work holds up another window', () {
-        Future<AcpSessionKey> started(AcpSessionManager target) async =>
-            ((await target.startNewSession(
-              hostId: 1,
-              providerId: AcpBuiltinProviderIds.copilotCli,
-              cwd: '/repo',
-            )) as AcpSessionLaunchStarted).key;
-
         test('a stored session loading on a new bridge', () async {
           isPro = true;
           final loadGate = Completer<void>();
@@ -1864,7 +1844,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             ),
           );
 
-          await started(target).timeout(const Duration(seconds: 2));
+          await start(target).timeout(const Duration(seconds: 2));
 
           loadGate.complete();
           expect(await resuming, isA<AcpSessionLaunchStarted>());
@@ -1882,23 +1862,17 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           final target = buildManagerWith(slow);
           addTearDown(() => loadGate.isCompleted ? null : loadGate.complete());
-          final detached = await started(target);
+          final detached = await start(target);
           await target.detachSession(detached);
           slowLoads = true;
-          final reattaching = target.reconnectSession(
-            hostId: 1,
-            providerId: detached.providerId,
-            bridgeId: detached.bridgeId,
-            acpSessionId: detached.acpSessionId,
-            cwd: '/repo',
-          );
+          final reattaching = reconnect(target, detached);
           await waitFor(
             () => slow.servers[detached.bridgeId]!.methods.contains(
               'session/load',
             ),
           );
 
-          await started(target).timeout(const Duration(seconds: 2));
+          await start(target).timeout(const Duration(seconds: 2));
 
           loadGate.complete();
           expect(await reattaching, isA<AcpSessionLaunchStarted>());
@@ -1912,7 +1886,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           addTearDown(
             () => startGate.isCompleted ? null : startGate.complete(),
           );
-          final detached = await started(target);
+          final detached = await start(target);
           await target.detachSession(detached);
           slow.startGate = startGate.future;
           final starting = target.startNewSession(
@@ -1922,15 +1896,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           await _pump();
 
-          final reattached = await target
-              .reconnectSession(
-                hostId: 1,
-                providerId: detached.providerId,
-                bridgeId: detached.bridgeId,
-                acpSessionId: detached.acpSessionId,
-                cwd: '/repo',
-              )
-              .timeout(const Duration(seconds: 2));
+          final reattached = await reconnect(
+            target,
+            detached,
+          ).timeout(const Duration(seconds: 2));
           expect(reattached, isA<AcpSessionLaunchStarted>());
 
           startGate.complete();
@@ -1974,9 +1943,9 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
         });
 
-        test('a bridge snapshot taken before a stop is not trusted', () async {
+        Future<void> reopensDuringStop({required bool knowsBridge}) async {
           final target = buildManagerWith(connector);
-          final detached = await started(target);
+          final detached = await start(target);
           await target.detachSession(detached);
           final snapshot = (await connector.listBridges(1))
               .firstWhere((bridge) => bridge.id == detached.bridgeId);
@@ -1992,14 +1961,20 @@ void registerDomainServicesAcpSessionManagerTests() {
             bridgeId: detached.bridgeId,
             acpSessionId: detached.acpSessionId,
             cwd: '/repo',
-            knownRemoteBridge: snapshot,
+            knownRemoteBridge: knowsBridge ? snapshot : null,
           );
           stopGate.complete();
           await stopping;
 
+          // The stopped bridge is not reused: a fresh one resumes it.
           final reopened =
               ((await reconnecting) as AcpSessionLaunchStarted).key;
           expect(reopened.bridgeId, isNot(detached.bridgeId));
+          expect(reopened.acpSessionId, detached.acpSessionId);
+        }
+
+        test('a bridge snapshot taken before a stop is not trusted', () async {
+          await reopensDuringStop(knowsBridge: true);
         });
 
         test('a failed reopen hands its prompt back and clears once the '
@@ -2013,7 +1988,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             },
           );
           final first = buildManagerWith(shared);
-          final key = await started(first);
+          final key = await start(first);
           // Another app run, which finds the bridge still running.
           final target = buildManagerWith(shared);
           rejectNext = true;
@@ -2036,13 +2011,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(target.setupFailure(key)!.returnedPromptCount, 1);
           expect(target.takeReturnedPrompts(key), hasLength(1));
 
-          final reopened = await target.reconnectSession(
-            hostId: 1,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final reopened = await reconnect(target, key);
           expect(reopened, isA<AcpSessionLaunchStarted>());
           expect(target.setupFailure(key), isNull);
           await _pump();
@@ -2058,7 +2027,7 @@ void registerDomainServicesAcpSessionManagerTests() {
               return _FakeAcpServer(rejectInitialize: reject);
             },
           );
-          final key = await started(buildManagerWith(shared));
+          final key = await start(buildManagerWith(shared));
           final target = buildManagerWith(shared);
           rejectNext = true;
           late Future<void> notSent;
@@ -2086,30 +2055,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         test('a reconnect queued behind a stop of its bridge looks the '
             'bridge up again', () async {
-          final target = buildManagerWith(connector);
-          final detached = await started(target);
-          await target.detachSession(detached);
-          final stopGate = Completer<void>();
-          connector.stopGate = stopGate.future;
-          addTearDown(() => stopGate.isCompleted ? null : stopGate.complete());
-
-          final stopping = target.stopSession(detached);
-          await _pump();
-          final reconnecting = target.reconnectSession(
-            hostId: 1,
-            providerId: detached.providerId,
-            bridgeId: detached.bridgeId,
-            acpSessionId: detached.acpSessionId,
-            cwd: '/repo',
-          );
-          stopGate.complete();
-          await stopping;
-
-          // The stopped bridge is not reused: a fresh one resumes it.
-          final reopened =
-              ((await reconnecting) as AcpSessionLaunchStarted).key;
-          expect(reopened.bridgeId, isNot(detached.bridgeId));
-          expect(reopened.acpSessionId, detached.acpSessionId);
+          await reopensDuringStop(knowsBridge: false);
         });
       });
 
@@ -4441,23 +4387,29 @@ void registerDomainServicesAcpSessionManagerTests() {
     });
 
     group('capability wiring', () {
-      test('routes fs/read_text_file through the resolved binding instead of '
-          'leaving it unanswered', () async {
-        final fileSystem = _FakeCapabilityFileSystem()
-          ..files['/repo/a.txt'] = Uint8List.fromList(utf8.encode('hello'));
-        final capableConnector = _FakeConnector(
+      Future<(_FakeConnector, AcpSessionManager, AcpSessionKey)> startCapable(
+        _FakeCapabilityFileSystem fileSystem, {
+        bool sharesAttach = false,
+        bool autoApprove = false,
+      }) async {
+        final connector = _FakeConnector(
           capabilityBinding: AcpHostCapabilityBinding(
             fileSystem: fileSystem,
             terminalExecutor: _FakeCapabilityTerminalExecutor(),
           ),
+        )..sharesAttach = sharesAttach;
+        final manager = buildManagerWith(connector);
+        final key = await start(manager, autoApprove: autoApprove);
+        return (connector, manager, key);
+      }
+
+      test('routes fs/read_text_file through the resolved binding instead of '
+          'leaving it unanswered', () async {
+        final fileSystem = _FakeCapabilityFileSystem()
+          ..files['/repo/a.txt'] = Uint8List.fromList(utf8.encode('hello'));
+        final (capableConnector, capableManager, key) = await startCapable(
+          fileSystem,
         );
-        final capableManager = buildManagerWith(capableConnector);
-        final result = await capableManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (result as AcpSessionLaunchStarted).key;
         final server = capableConnector.servers[key.bridgeId]!;
 
         final requestId = server.pushServerRequest('fs/read_text_file', {
@@ -4490,19 +4442,9 @@ void registerDomainServicesAcpSessionManagerTests() {
       test('queues a pending write, surfaces it on session state, and '
           'approveWrite completes it', () async {
         final fileSystem = _FakeCapabilityFileSystem();
-        final capableConnector = _FakeConnector(
-          capabilityBinding: AcpHostCapabilityBinding(
-            fileSystem: fileSystem,
-            terminalExecutor: _FakeCapabilityTerminalExecutor(),
-          ),
+        final (capableConnector, capableManager, key) = await startCapable(
+          fileSystem,
         );
-        final capableManager = buildManagerWith(capableConnector);
-        final result = await capableManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (result as AcpSessionLaunchStarted).key;
         final server = capableConnector.servers[key.bridgeId]!;
 
         final requestId = server.pushServerRequest('fs/write_text_file', {
@@ -4534,20 +4476,11 @@ void registerDomainServicesAcpSessionManagerTests() {
       test('asks about a chat only another device has open, whatever this '
           'device auto-approves', () async {
         final fileSystem = _FakeCapabilityFileSystem();
-        final sharedConnector = _FakeConnector(
-          capabilityBinding: AcpHostCapabilityBinding(
-            fileSystem: fileSystem,
-            terminalExecutor: _FakeCapabilityTerminalExecutor(),
-          ),
-        )..sharesAttach = true;
-        final sharedManager = buildManagerWith(sharedConnector);
-        final result = await sharedManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-          autoApprovePermissions: true,
+        final (sharedConnector, sharedManager, key) = await startCapable(
+          fileSystem,
+          sharesAttach: true,
+          autoApprove: true,
         );
-        final key = (result as AcpSessionLaunchStarted).key;
         final server = sharedConnector.servers[key.bridgeId]!;
 
         // Another device forked this chat and has the fork set to ask. The
@@ -4588,20 +4521,11 @@ void registerDomainServicesAcpSessionManagerTests() {
         isPro = true;
         for (final shares in [true, false]) {
           final fileSystem = _FakeCapabilityFileSystem();
-          final custom = _FakeConnector(
-            capabilityBinding: AcpHostCapabilityBinding(
-              fileSystem: fileSystem,
-              terminalExecutor: _FakeCapabilityTerminalExecutor(),
-            ),
-          )..sharesAttach = shares;
-          final target = buildManagerWith(custom);
-          final started = await target.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-            autoApprovePermissions: true,
+          final (custom, target, key) = await startCapable(
+            fileSystem,
+            sharesAttach: shares,
+            autoApprove: true,
           );
-          final key = (started as AcpSessionLaunchStarted).key;
           final fork = await target.forkSession(key);
           final forkKey = (fork as AcpSessionLaunchStarted).key;
           final server = custom.servers[key.bridgeId]!;
@@ -4634,13 +4558,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           if (!shares) continue;
 
           // Both wait for the chat to be opened again, here or elsewhere.
-          final reattached = await target.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final reattached = await reconnect(target, key);
           expect(reattached, isA<AcpSessionLaunchStarted>());
           await _pump();
           final state = target.state.byKeyValue(key.value)!;
@@ -4695,19 +4613,9 @@ void registerDomainServicesAcpSessionManagerTests() {
         'rejectWrite declines without writing and clears the pending state',
         () async {
           final fileSystem = _FakeCapabilityFileSystem();
-          final capableConnector = _FakeConnector(
-            capabilityBinding: AcpHostCapabilityBinding(
-              fileSystem: fileSystem,
-              terminalExecutor: _FakeCapabilityTerminalExecutor(),
-            ),
+          final (capableConnector, capableManager, key) = await startCapable(
+            fileSystem,
           );
-          final capableManager = buildManagerWith(capableConnector);
-          final result = await capableManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (result as AcpSessionLaunchStarted).key;
 
           capableConnector.servers[key.bridgeId]!.pushServerRequest(
             'fs/write_text_file',
@@ -4766,20 +4674,9 @@ void registerDomainServicesAcpSessionManagerTests() {
             },
           );
           final replayManager = buildManagerWith(replayConnector);
-          final started = await replayManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final key = await start(replayManager);
           await replayManager.detachSession(key);
-          final result = await replayManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final result = await reconnect(replayManager, key);
           expect(result, isA<AcpSessionLaunchStarted>());
           await _pump();
 
@@ -4827,13 +4724,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           hasLength(1),
         );
 
-        final reconnectResult = await manager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final reconnectResult = await reconnect(manager, key);
         expect(reconnectResult, isA<AcpSessionLaunchStarted>());
         await _pump();
 
@@ -4852,19 +4743,9 @@ void registerDomainServicesAcpSessionManagerTests() {
       test('detach then reconnect keeps a pending write visible without '
           'requiring the agent to replay it', () async {
         final fileSystem = _FakeCapabilityFileSystem();
-        final capableConnector = _FakeConnector(
-          capabilityBinding: AcpHostCapabilityBinding(
-            fileSystem: fileSystem,
-            terminalExecutor: _FakeCapabilityTerminalExecutor(),
-          ),
+        final (capableConnector, capableManager, key) = await startCapable(
+          fileSystem,
         );
-        final capableManager = buildManagerWith(capableConnector);
-        final result = await capableManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (result as AcpSessionLaunchStarted).key;
         capableConnector.servers[key.bridgeId]!.pushServerRequest(
           'fs/write_text_file',
           {
@@ -4880,13 +4761,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
 
         await capableManager.detachSession(key);
-        await capableManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        await reconnect(capableManager, key);
         await _pump();
 
         final pendingWrites = capableManager.state
@@ -4959,15 +4834,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           permissionIdOnLoad: permissionIdOnLoad,
         ),
       );
-
-      Future<AcpSessionKey> start(AcpSessionManager target) async {
-        final result = await target.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        return (result as AcpSessionLaunchStarted).key;
-      }
 
       test('loads the stored session on the same bridge and replaces the '
           'current one', () async {
@@ -5095,13 +4961,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
         final target = buildManagerWith(custom);
         // The bridge starts in auto-approve; the user then switches to ask.
-        final started = await target.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-          autoApprovePermissions: true,
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(target, autoApprove: true);
         await target.setAutoApprovePermissions(key, enabled: false);
         final server = custom.servers[key.bridgeId]!;
 
@@ -5132,13 +4992,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         final gate = Completer<void>();
         final custom = resumeConnector(loadResponseGate: gate.future);
         final target = buildManagerWith(custom);
-        final started = await target.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-          autoApprovePermissions: true,
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(target, autoApprove: true);
         final server = custom.servers[key.bridgeId]!;
 
         final resuming = target.resumeSessionInPlace(
@@ -5358,21 +5212,37 @@ void registerDomainServicesAcpSessionManagerTests() {
     });
 
     group('prompt lifecycle', () {
+      // Starts a chat with the agent that [server] plays.
+      Future<(AcpSessionManager, AcpSessionKey)> startOn(
+        _FakeAcpServer server, {
+        String providerId = AcpBuiltinProviderIds.claudeAgent,
+      }) async {
+        final local = buildManagerWith(
+          _FakeConnector(serverFactory: (_, _) => server),
+        );
+        return (local, await start(local, providerId: providerId));
+      }
+
+      List<Map<String, Object?>> options(String model) => [
+        {
+          'type': 'select',
+          'id': 'model',
+          'name': 'Model',
+          'category': 'model',
+          'currentValue': model,
+          'options': [
+            {'value': 'haiku', 'name': 'Haiku'},
+            {'value': 'sonnet', 'name': 'Sonnet'},
+            {'value': 'opus', 'name': 'Opus'},
+            {'value': 'claude-opus-4-6', 'name': 'Claude Opus 4.6'},
+            {'value': 'claude-sonnet-4-6', 'name': 'Claude Sonnet 4.6'},
+            {'value': 'claude-haiku-4-5', 'name': 'Claude Haiku 4.5'},
+          ],
+        },
+      ];
+
       test('a model chosen while a turn runs stays chosen until the agent '
           'applies it', () async {
-        List<Map<String, Object?>> options(String model) => [
-          {
-            'type': 'select',
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'currentValue': model,
-            'options': [
-              {'value': 'haiku', 'name': 'Haiku'},
-              {'value': 'sonnet', 'name': 'Sonnet'},
-            ],
-          },
-        ];
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!
           ..holdPrompts = true
@@ -5465,20 +5335,6 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('a model another device chose while a turn runs replaces the one '
           'chosen here', () async {
-        List<Map<String, Object?>> options(String model) => [
-          {
-            'type': 'select',
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'currentValue': model,
-            'options': [
-              {'value': 'haiku', 'name': 'Haiku'},
-              {'value': 'sonnet', 'name': 'Sonnet'},
-              {'value': 'opus', 'name': 'Opus'},
-            ],
-          },
-        ];
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!
           ..holdPrompts = true
@@ -5605,25 +5461,25 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('activeModel stays locked to the in-use turn model and logs '
           'transitions when the next turn starts', () async {
-        List<Map<String, Object?>> options(String model) => [
-          {
-            'type': 'select',
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'currentValue': model,
-            'options': [
-              {'value': 'claude-opus-4-6', 'name': 'Claude Opus 4.6'},
-              {'value': 'claude-sonnet-4-6', 'name': 'Claude Sonnet 4.6'},
-              {'value': 'claude-haiku-4-5', 'name': 'Claude Haiku 4.5'},
-            ],
-          },
-        ];
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!
           ..holdPrompts = true
           ..configOptionsAnswer = options('claude-opus-4-6');
         AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+
+        void expectStillOnSonnet() {
+          expect(
+            current().activeModel,
+            const AcpActiveModel(
+              id: 'claude-sonnet-4-6',
+              label: 'Claude Sonnet 4.6',
+            ),
+          );
+          expect(
+            current().timeline.entries.whereType<AcpModelChangeEntry>(),
+            isEmpty,
+          );
+        }
 
         // Initial session setup with no turns yet.
         server.pushUpdate(key.acpSessionId, {
@@ -5649,17 +5505,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         // Turn 1 starts on Sonnet.
         final turn1 = manager.prompt(key, const [AcpTextContent('Turn one')]);
         await _pump();
-        expect(
-          current().activeModel,
-          const AcpActiveModel(
-            id: 'claude-sonnet-4-6',
-            label: 'Claude Sonnet 4.6',
-          ),
-        );
-        expect(
-          current().timeline.entries.whereType<AcpModelChangeEntry>(),
-          isEmpty,
-        );
+        expectStillOnSonnet();
 
         // Mid-turn deferred selection (agent answers old model) does not
         // change activeModel or emit a log line.
@@ -5670,17 +5516,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           value: 'claude-opus-4-6',
         );
         expect(current().deferredConfigOptionIds, {'model'});
-        expect(
-          current().activeModel,
-          const AcpActiveModel(
-            id: 'claude-sonnet-4-6',
-            label: 'Claude Sonnet 4.6',
-          ),
-        );
-        expect(
-          current().timeline.entries.whereType<AcpModelChangeEntry>(),
-          isEmpty,
-        );
+        expectStillOnSonnet();
 
         // Mid-turn non-deferred selection (agent immediately reports the new
         // model) also keeps activeModel on the in-progress turn's model.
@@ -5691,32 +5527,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           value: 'claude-haiku-4-5',
         );
         expect(current().deferredConfigOptionIds, isEmpty);
-        expect(
-          current().activeModel,
-          const AcpActiveModel(
-            id: 'claude-sonnet-4-6',
-            label: 'Claude Sonnet 4.6',
-          ),
-        );
-        expect(
-          current().timeline.entries.whereType<AcpModelChangeEntry>(),
-          isEmpty,
-        );
+        expectStillOnSonnet();
 
         // Completing Turn 1 keeps activeModel on Sonnet until Turn 2 runs.
         server.completeNextPrompt();
         await turn1;
-        expect(
-          current().activeModel,
-          const AcpActiveModel(
-            id: 'claude-sonnet-4-6',
-            label: 'Claude Sonnet 4.6',
-          ),
-        );
-        expect(
-          current().timeline.entries.whereType<AcpModelChangeEntry>(),
-          isEmpty,
-        );
+        expectStillOnSonnet();
 
         // Switching again while idle still does not change activeModel or log.
         server.configOptionsAnswer = options('claude-opus-4-6');
@@ -5725,17 +5541,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           configId: 'model',
           value: 'claude-opus-4-6',
         );
-        expect(
-          current().activeModel,
-          const AcpActiveModel(
-            id: 'claude-sonnet-4-6',
-            label: 'Claude Sonnet 4.6',
-          ),
-        );
-        expect(
-          current().timeline.entries.whereType<AcpModelChangeEntry>(),
-          isEmpty,
-        );
+        expectStillOnSonnet();
 
         // Turn 2 starts on Opus: logs a single Sonnet -> Opus entry right
         // before Turn 2's user prompt, and switches activeModel to Opus.
@@ -5790,19 +5596,6 @@ void registerDomainServicesAcpSessionManagerTests() {
       test(
         'queued prompt logs mid-turn model change when it dispatches',
         () async {
-          List<Map<String, Object?>> options(String model) => [
-            {
-              'type': 'select',
-              'id': 'model',
-              'name': 'Model',
-              'category': 'model',
-              'currentValue': model,
-              'options': [
-                {'value': 'haiku', 'name': 'Haiku'},
-                {'value': 'sonnet', 'name': 'Sonnet'},
-              ],
-            },
-          ];
           final key = await startCopilot();
           final server = connector.servers[key.bridgeId]!
             ..holdPrompts = true
@@ -5870,19 +5663,6 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('pre-admission prompt failure rolls back model change entry and '
           'activeModel', () async {
-        List<Map<String, Object?>> options(String model) => [
-          {
-            'type': 'select',
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'currentValue': model,
-            'options': [
-              {'value': 'haiku', 'name': 'Haiku'},
-              {'value': 'sonnet', 'name': 'Sonnet'},
-            ],
-          },
-        ];
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!
           ..configOptionsAnswer = options('haiku');
@@ -5921,19 +5701,6 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('first-prompt pre-admission rejection on Copilot v1 leaves '
           'activeModel unset so switching models logs no transition', () async {
-        List<Map<String, Object?>> options(String model) => [
-          {
-            'type': 'select',
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'currentValue': model,
-            'options': [
-              {'value': 'haiku', 'name': 'Haiku'},
-              {'value': 'sonnet', 'name': 'Sonnet'},
-            ],
-          },
-        ];
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!
           ..configOptionsAnswer = options('haiku')
@@ -5973,19 +5740,6 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('withdrawn peer prompt and refused queued bridge turn roll back '
           'model change entry and activeModel', () async {
-        List<Map<String, Object?>> options(String model) => [
-          {
-            'type': 'select',
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'currentValue': model,
-            'options': [
-              {'value': 'haiku', 'name': 'Haiku'},
-              {'value': 'sonnet', 'name': 'Sonnet'},
-            ],
-          },
-        ];
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!
           ..configOptionsAnswer = options('haiku');
@@ -6075,19 +5829,6 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('crossed remote prompt that outlasts local turn inserts model '
           'change entry before the crossed prompt', () async {
-        List<Map<String, Object?>> options(String model) => [
-          {
-            'type': 'select',
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'currentValue': model,
-            'options': [
-              {'value': 'haiku', 'name': 'Haiku'},
-              {'value': 'sonnet', 'name': 'Sonnet'},
-            ],
-          },
-        ];
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!
           ..holdPrompts = true
@@ -6161,20 +5902,6 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('reconnecting after detach re-establishes activeModel baseline from '
           'remote history without treating picker picks as changes', () async {
-        List<Map<String, Object?>> options(String model) => [
-          {
-            'type': 'select',
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'currentValue': model,
-            'options': [
-              {'value': 'haiku', 'name': 'Haiku'},
-              {'value': 'sonnet', 'name': 'Sonnet'},
-              {'value': 'opus', 'name': 'Opus'},
-            ],
-          },
-        ];
         var nextServer = 0;
         final reconnectConnector = _FakeConnector(
           serverFactory: (_, _) {
@@ -6202,12 +5929,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           },
         );
         final localManager = buildManagerWith(reconnectConnector);
-        final started = await localManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(localManager);
         final firstServer = reconnectConnector.servers[key.bridgeId]!
           ..configOptionsAnswer = options('haiku');
         AcpSessionState current() => localManager.state.byKeyValue(key.value)!;
@@ -6226,13 +5948,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         // Detach, then reconnect after another device completed work on Sonnet.
         await localManager.detachSession(key);
         reconnectConnector.availableBridges.add(key.bridgeId);
-        await localManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        await reconnect(localManager, key);
         await _pump();
         expect(
           current().activeModel,
@@ -6294,12 +6010,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           final target = buildManagerWith(
             _FakeConnector(serverFactory: (_, _) => server),
           );
-          final started = await target.startNewSession(
-            hostId: 1,
+          final key = await start(
+            target,
             providerId: AcpBuiltinProviderIds.codex,
-            cwd: '/repo',
           );
-          final key = (started as AcpSessionLaunchStarted).key;
           Future<AcpResetTarget?> send() async {
             await expectLater(
               target.prompt(key, const [AcpTextContent('hello')]),
@@ -6329,12 +6043,10 @@ void registerDomainServicesAcpSessionManagerTests() {
       );
 
       test('a bridge-queued usage refusal keeps the failed model scope through rollback', () async {
-        final started = await manager.startNewSession(
-          hostId: 1,
+        final key = await start(
+          manager,
           providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/repo',
         );
-        final key = (started as AcpSessionLaunchStarted).key;
         final server = connector.servers[key.bridgeId]!;
         AcpSessionState current() => manager.state.byKeyValue(key.value)!;
         server.pushUpdate(key.acpSessionId, {
@@ -6381,12 +6093,7 @@ void registerDomainServicesAcpSessionManagerTests() {
               _FakeAcpServer(promptErrorMessage: 'Session limit reached'),
         );
         final transientManager = buildManagerWith(transientConnector);
-        final started = await transientManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(transientManager);
         final server = transientConnector.servers[key.bridgeId]!;
 
         await expectLater(
@@ -6571,15 +6278,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           () async {
             final server = _FakeAcpServer(supportsSteering: true)
               ..holdPrompts = true;
-            final local = buildManagerWith(
-              _FakeConnector(serverFactory: (_, _) => server),
-            );
-            final launch = await local.startNewSession(
-              hostId: 1,
+            final (local, key) = await startOn(
+              server,
               providerId: AcpBuiltinProviderIds.codex,
-              cwd: '/repo',
             );
-            final key = (launch as AcpSessionLaunchStarted).key;
             final active = local.prompt(key, const [AcpTextContent('active')]);
             final earlier = local.prompt(key, const [
               AcpTextContent('earlier'),
@@ -6640,15 +6342,10 @@ void registerDomainServicesAcpSessionManagerTests() {
       test('steerQueuedPrompt leaves a draft queued when the active turn has moved on', () async {
         final server = _FakeAcpServer(supportsSteering: true)
           ..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final launch = await local.startNewSession(
-          hostId: 1,
+        final (local, key) = await startOn(
+          server,
           providerId: AcpBuiltinProviderIds.codex,
-          cwd: '/repo',
         );
-        final key = (launch as AcpSessionLaunchStarted).key;
         final active = local.prompt(key, const [AcpTextContent('turn A')]);
         final next = local.prompt(key, const [AcpTextContent('turn B')]);
         await _pump();
@@ -6695,15 +6392,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         () async {
           final server = _FakeAcpServer(supportsSteering: true)
             ..holdPrompts = true;
-          final local = buildManagerWith(
-            _FakeConnector(serverFactory: (_, _) => server),
-          );
-          final launch = await local.startNewSession(
-            hostId: 1,
+          final (local, key) = await startOn(
+            server,
             providerId: AcpBuiltinProviderIds.codex,
-            cwd: '/repo',
           );
-          final key = (launch as AcpSessionLaunchStarted).key;
           final active = expectLater(
             local.prompt(key, const [AcpTextContent('active')]),
             throwsA(isA<AcpRemoteException>()),
@@ -6749,12 +6441,10 @@ void registerDomainServicesAcpSessionManagerTests() {
             serverFactory: (_, _) => _FakeAcpServer(supportsSteering: true),
           );
           final local = buildManagerWith(custom);
-          final launch = await local.startNewSession(
-            hostId: 1,
+          final key = await start(
+            local,
             providerId: AcpBuiltinProviderIds.codex,
-            cwd: '/repo',
           );
-          final key = (launch as AcpSessionLaunchStarted).key;
           final server = custom.servers[key.bridgeId]!..holdPrompts = true;
           // An earlier frame can still own the serialized transport writer.
           if (!written) server.promptWriteGate = Completer<void>();
@@ -6795,15 +6485,7 @@ void registerDomainServicesAcpSessionManagerTests() {
                   ),
                 );
           } else if (event == 'connection loss') {
-            custom
-                .statesFor(key.bridgeId)
-                .add(
-                  MonkeyMuxAcpTransportState(
-                    status: MonkeyMuxAcpTransportStatus.closed,
-                    bridgeId: key.bridgeId,
-                    lastDeliveredSequence: 0,
-                  ),
-                );
+            custom.pushState(key.bridgeId, MonkeyMuxAcpTransportStatus.closed);
           } else {
             await local.releaseSessionsForClosingMuxWindow(
               hostId: 1,
@@ -6856,15 +6538,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           () async {
             final server = _FakeAcpServer(supportsSteering: true)
               ..holdPrompts = true;
-            final local = buildManagerWith(
-              _FakeConnector(serverFactory: (_, _) => server),
-            );
-            final launch = await local.startNewSession(
-              hostId: 1,
+            final (local, key) = await startOn(
+              server,
               providerId: AcpBuiltinProviderIds.codex,
-              cwd: '/repo',
             );
-            final key = (launch as AcpSessionLaunchStarted).key;
             final first = local.prompt(key, const [AcpTextContent('active')]);
             final second = local.prompt(key, const [AcpTextContent('wait')]);
             const selected = [
@@ -7014,15 +6691,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 says which usage limit ended a turn', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
         void stop(String resetsAt) => server.pushV2State(
           key.acpSessionId,
           'idle',
@@ -7061,15 +6730,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 agents without _meta.steering steer via concurrent session/prompt', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
         expect(
           local.state
               .byKeyValue(key.value)!
@@ -7139,24 +6800,11 @@ void registerDomainServicesAcpSessionManagerTests() {
         await _pump();
         final timeline = local.state.byKeyValue(key.value)!.timeline;
         expect(timeline.queuedPrompts, isEmpty);
-        expect(
-          timeline.entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => (
-                  entry.role,
-                  entry.content.isEmpty
-                      ? ''
-                      : (entry.content.single as AcpTextContent).text,
-                ),
-              )
-              .toList(),
-          [
-            (AcpMessageRole.user, 'active'),
-            (AcpMessageRole.user, 'change course (edited)'),
-            (AcpMessageRole.agent, 'pivoting now'),
-          ],
-        );
+        expect(_messages(local.state.byKeyValue(key.value)!), [
+          (AcpMessageRole.user, 'active'),
+          (AcpMessageRole.user, 'change course (edited)'),
+          (AcpMessageRole.agent, 'pivoting now'),
+        ]);
 
         server.pushV2State(key.acpSessionId, 'idle', stopReason: 'end_turn');
         expect((await active).stopReason, AcpStopReason.endTurn);
@@ -7169,15 +6817,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 steer adopts Turn 2 when Turn 1 goes idle right before the steer ack', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('turn 1')]);
         await _pump();
@@ -7237,15 +6877,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 steer echoed before Turn 1 idle settles with Turn 1 when ack arrives after idle', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('turn 1')]);
         await _pump();
@@ -7313,15 +6945,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 steer ack arriving in the same chunk before Turn 1 idle settles with Turn 1', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('turn 1')]);
         await _pump();
@@ -7376,15 +7000,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 identical steer preserves partial prior echo progress and settles with Turn 1', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         // Turn 1 starts echoing "hello world" before its prompt ACK arrives.
         final first = local.prompt(key, const [AcpTextContent('hello world')]);
@@ -7452,21 +7068,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(server.promptInputs.last, [
           const AcpTextContent('after turn 1').toJson(),
         ]);
-        final messages = local.state
-            .byKeyValue(key.value)!
-            .timeline
-            .entries
-            .whereType<AcpMessageEntry>()
-            .map(
-              (entry) => (
-                entry.role,
-                entry.content
-                    .whereType<AcpTextContent>()
-                    .map((b) => b.text)
-                    .join(),
-              ),
-            )
-            .toList();
+        final messages = _messages(local.state.byKeyValue(key.value)!);
         expect(messages, [
           (AcpMessageRole.user, 'hello world'),
           (AcpMessageRole.user, 'hello world'),
@@ -7486,15 +7088,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 identical steer preserves unlabelled partial prior echo progress', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('hello world')]);
         await _pump();
@@ -7554,15 +7148,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 identical steer distinguishes different remote messageId from incomplete prior echo', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('hello world')]);
         await _pump();
@@ -7624,21 +7210,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(server.promptInputs.last, [
           const AcpTextContent('after interleaved').toJson(),
         ]);
-        final messages = local.state
-            .byKeyValue(key.value)!
-            .timeline
-            .entries
-            .whereType<AcpMessageEntry>()
-            .map(
-              (entry) => (
-                entry.role,
-                entry.content
-                    .whereType<AcpTextContent>()
-                    .map((b) => b.text)
-                    .join(),
-              ),
-            )
-            .toList();
+        final messages = _messages(local.state.byKeyValue(key.value)!);
         expect(messages, [
           (AcpMessageRole.user, 'hello world'),
           (AcpMessageRole.user, 'hello world'),
@@ -7654,15 +7226,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 single-chunk Turn 1 ACK, idle, Turn 2 running, and steer ACK keeps Turn 1 and Turn 2 outcomes separate', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('turn 1')]);
         String? steerId;
@@ -7757,15 +7321,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 identical steer disambiguates post-steer partial prior chunk from full steer echo and pre-ACK edit', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('hello world')]);
         String? steerId;
@@ -7821,21 +7377,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect((await steered).stopReason, AcpStopReason.endTurn);
         await _pump();
 
-        final messages = local.state
-            .byKeyValue(key.value)!
-            .timeline
-            .entries
-            .whereType<AcpMessageEntry>()
-            .map(
-              (entry) => (
-                entry.role,
-                entry.content
-                    .whereType<AcpTextContent>()
-                    .map((b) => b.text)
-                    .join(),
-              ),
-            )
-            .toList();
+        final messages = _messages(local.state.byKeyValue(key.value)!);
         expect(messages, [
           (AcpMessageRole.user, 'hello world'),
           (AcpMessageRole.user, 'edited steer'),
@@ -7845,15 +7387,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 chunked steer echo promotes prompt above reply and avoids duplicates on pre-ACK upsert and ACK', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('first')]);
         await _pump();
@@ -7911,18 +7445,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         final timeline = local.state.byKeyValue(key.value)!.timeline;
         expect(timeline.queuedPrompts, isEmpty);
-        final messages = timeline.entries
-            .whereType<AcpMessageEntry>()
-            .map(
-              (entry) => (
-                entry.role,
-                entry.content
-                    .whereType<AcpTextContent>()
-                    .map((b) => b.text)
-                    .join(),
-              ),
-            )
-            .toList();
+        final messages = _messages(local.state.byKeyValue(key.value)!);
         expect(messages, [
           (AcpMessageRole.user, 'first'),
           (AcpMessageRole.agent, 'working'),
@@ -7933,15 +7456,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 identical steer reconciles reversed-ID partial echo on Turn 1 ACK without stalling queue', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('hello world')]);
         String? steerId;
@@ -7993,15 +7508,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 identical steer repairs reversed pre-ACK full echoes and edits in timeline on ACK', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('same text')]);
         String? steerId;
@@ -8045,21 +7552,8 @@ void registerDomainServicesAcpSessionManagerTests() {
         server.ackNextV2Prompt(messageId: 'srv-1');
         await _pump();
 
-        List<(AcpMessageRole, String)> userMessages() => local.state
-            .byKeyValue(key.value)!
-            .timeline
-            .entries
-            .whereType<AcpMessageEntry>()
-            .map(
-              (entry) => (
-                entry.role,
-                entry.content
-                    .whereType<AcpTextContent>()
-                    .map((b) => b.text)
-                    .join(),
-              ),
-            )
-            .toList();
+        List<(AcpMessageRole, String)> userMessages() =>
+            _messages(local.state.byKeyValue(key.value)!);
 
         expect(userMessages(), [
           (AcpMessageRole.user, 'same text'),
@@ -8090,15 +7584,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 identical steer ignores subagent tool updates so original echo is not mistaken for steer', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('same text')]);
         String? steerId;
@@ -8166,15 +7652,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 Turn 1 idle before own ACK with steer ACK arriving first preserves Turn 1 completion and tracks Turn 2', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('turn 1')]);
         String? steerId;
@@ -8245,15 +7723,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 Turn 1 idle before own ACK with Turn 2 finishing before Turn 1 ACK preserves both outcomes', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('turn 1')]);
         String? steerId;
@@ -8329,15 +7799,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 adopts steer turn when Turn 1 rejects before steer ACK and running in the same chunk', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         final first = local.prompt(key, const [AcpTextContent('turn 1')]);
         String? steerId;
@@ -8408,12 +7870,10 @@ void registerDomainServicesAcpSessionManagerTests() {
               _FakeAcpServer(protocolV2: true)..holdPrompts = true,
         );
         final local = buildManagerWith(localConnector);
-        final started = await local.startNewSession(
-          hostId: 1,
+        final key = await start(
+          local,
           providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
         );
-        final key = (started as AcpSessionLaunchStarted).key;
         final initialServer = localConnector.servers[key.bridgeId]!;
 
         // Start Turn 1, detach while it runs, and reattach with the bridge
@@ -8433,13 +7893,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         await local.detachSession(key);
         await turn1Error;
 
-        final reattached = await local.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/workspace/app',
-        );
+        final reattached = await reconnect(local, key);
         expect(reattached, isA<AcpSessionLaunchStarted>());
         final attachedServer = localConnector.servers[key.bridgeId]!;
         expect(
@@ -8512,15 +7966,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('ACP v2 repeated steer adoptions hand off cleanly across consecutive turns', () async {
         final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final (local, key) = await startOn(server);
 
         var active = local.prompt(key, const [AcpTextContent('turn 0')]);
         await _pump();
@@ -8570,15 +8016,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         'ACP v2 steer cancelled before insertion completes as cancelled',
         () async {
           final server = _FakeAcpServer(protocolV2: true)..holdPrompts = true;
-          final local = buildManagerWith(
-            _FakeConnector(serverFactory: (_, _) => server),
-          );
-          final started = await local.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.claudeAgent,
-            cwd: '/workspace/app',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final (local, key) = await startOn(server);
 
           final active = local.prompt(key, const [AcpTextContent('active')]);
           await _pump();
@@ -8708,28 +8146,19 @@ void registerDomainServicesAcpSessionManagerTests() {
         await second;
         await _pump();
 
-        final userTexts = manager.state
-            .byKeyValue(key.value)!
-            .timeline
-            .entries
-            .whereType<AcpMessageEntry>()
-            .where((e) => e.role == AcpMessageRole.user)
-            .map((e) => (e.content.single as AcpTextContent).text)
-            .toList();
+        final userTexts = _messageTexts(
+          manager.state.byKeyValue(key.value)!,
+          AcpMessageRole.user,
+        );
         expect(userTexts, ['first', 'steer now', 'steer again', 'second']);
       });
 
       test('Antigravity steers via concurrent session/prompt, declines during pending permission, and rolls back rejected steer', () async {
         final server = _FakeAcpServer()..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
+        final (local, key) = await startOn(
+          server,
           providerId: AcpBuiltinProviderIds.antigravity,
-          cwd: '/workspace/app',
         );
-        final key = (started as AcpSessionLaunchStarted).key;
 
         final first = local.prompt(key, const [AcpTextContent('first')]);
         await _pump();
@@ -8796,14 +8225,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         final midState = local.state.byKeyValue(key.value)!;
         expect(midState.promptStatus, AcpPromptStatus.streaming);
         expect(midState.error, isNull);
-        expect(
-          midState.timeline.entries
-              .whereType<AcpMessageEntry>()
-              .where((e) => e.role == AcpMessageRole.user)
-              .map((e) => (e.content.single as AcpTextContent).text)
-              .toList(),
-          ['first'],
-        );
+        expect(_messageTexts(midState, AcpMessageRole.user), ['first']);
 
         // An ambiguous/executed -32603 after output preserves the steered user
         // message and surfaces AcpPromptFailedMidTurnException while keeping
@@ -8841,14 +8263,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpPromptStatus.streaming,
         );
         expect(
-          local.state
-              .byKeyValue(key.value)!
-              .timeline
-              .entries
-              .whereType<AcpMessageEntry>()
-              .where((e) => e.role == AcpMessageRole.user)
-              .map((e) => (e.content.single as AcpTextContent).text)
-              .toList(),
+          _messageTexts(
+            local.state.byKeyValue(key.value)!,
+            AcpMessageRole.user,
+          ),
           ['first', 'may have run'],
         );
 
@@ -8870,15 +8288,10 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('concurrent steer -32603 rejection before output in one read rolls back without failing original turn', () async {
         final server = _FakeAcpServer()..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
+        final (local, key) = await startOn(
+          server,
           providerId: AcpBuiltinProviderIds.antigravity,
-          cwd: '/workspace/app',
         );
-        final key = (started as AcpSessionLaunchStarted).key;
         final first = local.prompt(key, const [AcpTextContent('first')]);
         await _pump();
         final firstId = server.takeNextHeldPromptId();
@@ -8932,20 +8345,9 @@ void registerDomainServicesAcpSessionManagerTests() {
         final midState = local.state.byKeyValue(key.value)!;
         expect(midState.promptStatus, AcpPromptStatus.streaming);
         expect(midState.error, isNull);
+        expect(_messageTexts(midState, AcpMessageRole.user), ['first']);
         expect(
-          midState.timeline.entries
-              .whereType<AcpMessageEntry>()
-              .where((e) => e.role == AcpMessageRole.user)
-              .map((e) => (e.content.single as AcpTextContent).text)
-              .toList(),
-          ['first'],
-        );
-        expect(
-          midState.timeline.entries
-              .whereType<AcpMessageEntry>()
-              .where((e) => e.role == AcpMessageRole.agent)
-              .map((e) => (e.content.single as AcpTextContent).text)
-              .join(),
+          _messageTexts(midState, AcpMessageRole.agent),
           contains('original output after error'),
         );
 
@@ -8972,12 +8374,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           serverFactory: (_, _) => nextServer,
         );
         final local = buildManagerWith(localConnector);
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(local);
 
         final first = local.prompt(key, const [AcpTextContent('first')]);
         await _pump();
@@ -9047,13 +8444,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         await detachedErr;
 
         nextServer = reattachedServer;
-        final reattached = await local.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/workspace/app',
-        );
+        final reattached = await reconnect(local, key);
         expect(reattached, isA<AcpSessionLaunchStarted>());
         expect(
           local.state.byKeyValue(key.value)!.promptStatus,
@@ -9162,12 +8553,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           ..promptDeliveryByRequestId = (_, requestId) =>
               deliveries[requestId] ?? AcpInputDelivery.notSent;
         final local = buildManagerWith(localConnector);
-        final started = await local.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/workspace/app',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(local);
 
         final first = local.prompt(key, const [AcpTextContent('delivered p1')]);
         await _pump();
@@ -9226,28 +8612,19 @@ void registerDomainServicesAcpSessionManagerTests() {
         await Future.wait([firstErr, steerErr]);
         await _pump();
 
-        final userTexts = local.state
-            .byKeyValue(key.value)!
-            .timeline
-            .entries
-            .whereType<AcpMessageEntry>()
-            .where((e) => e.role == AcpMessageRole.user)
-            .map((e) => (e.content.single as AcpTextContent).text)
-            .toList();
+        final userTexts = _messageTexts(
+          local.state.byKeyValue(key.value)!,
+          AcpMessageRole.user,
+        );
         expect(userTexts, ['delivered p1']);
       });
 
       test('non-native v1 agents interrupt the active turn and promote the steered prompt', () async {
         final server = _FakeAcpServer()..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
+        final (local, key) = await startOn(
+          server,
           providerId: AcpBuiltinProviderIds.pi,
-          cwd: '/workspace/app',
         );
-        final key = (started as AcpSessionLaunchStarted).key;
 
         final first = local.prompt(key, const [AcpTextContent('first')]);
         await _pump();
@@ -9301,15 +8678,10 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('interrupt-and-steer returns declined and keeps queue order when cancel fails', () async {
         final server = _FakeAcpServer(failCancel: true)..holdPrompts = true;
-        final local = buildManagerWith(
-          _FakeConnector(serverFactory: (_, _) => server),
-        );
-        final started = await local.startNewSession(
-          hostId: 1,
+        final (local, key) = await startOn(
+          server,
           providerId: AcpBuiltinProviderIds.pi,
-          cwd: '/workspace/app',
         );
-        final key = (started as AcpSessionLaunchStarted).key;
 
         final first = local.prompt(key, const [AcpTextContent('first')]);
         await _pump();
@@ -9358,15 +8730,10 @@ void registerDomainServicesAcpSessionManagerTests() {
               steeringReason: reason,
               steeringErrorCode: errorCode,
             )..holdPrompts = true;
-            final local = buildManagerWith(
-              _FakeConnector(serverFactory: (_, _) => server),
-            );
-            final started = await local.startNewSession(
-              hostId: 1,
+            final (local, key) = await startOn(
+              server,
               providerId: AcpBuiltinProviderIds.codex,
-              cwd: '/workspace/app',
             );
-            final key = (started as AcpSessionLaunchStarted).key;
 
             final first = local.prompt(key, const [AcpTextContent('first')]);
             await _pump();
@@ -9533,15 +8900,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         () async {
           final server = _FakeAcpServer(supportsSteering: true)
             ..holdPrompts = true;
-          final local = buildManagerWith(
-            _FakeConnector(serverFactory: (_, _) => server),
-          );
-          final started = await local.startNewSession(
-            hostId: 1,
+          final (local, key) = await startOn(
+            server,
             providerId: AcpBuiltinProviderIds.codex,
-            cwd: '/workspace/app',
           );
-          final key = (started as AcpSessionLaunchStarted).key;
 
           final first = local.prompt(key, const [AcpTextContent('active')]);
           await _pump();
@@ -9613,18 +8975,9 @@ void registerDomainServicesAcpSessionManagerTests() {
           });
           await _pump();
 
-          final transcript = manager.state
-              .byKeyValue(key.value)!
-              .timeline
-              .entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => entry.content
-                    .whereType<AcpTextContent>()
-                    .map((block) => block.text)
-                    .join(),
-              )
-              .toList();
+          final transcript = _messageTexts(
+            manager.state.byKeyValue(key.value)!,
+          );
           expect(transcript, [
             'first',
             List.generate(20, (index) => 'a$index ').join(),
@@ -9670,27 +9023,14 @@ void registerDomainServicesAcpSessionManagerTests() {
           _FakeConnector connector,
           AcpSessionKey key,
           MonkeyMuxAcpTransportStatus status,
-        ) => connector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: status,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
+        ) => connector.pushState(key.bridgeId, status);
 
         Future<(AcpSessionManager, _FakeConnector, AcpSessionKey)> start({
           Duration catchUpStep = const Duration(seconds: 2),
         }) async {
           final connector = _FakeConnector();
           final manager = buildManagerWith(connector, catchUpStep: catchUpStep);
-          final started = await manager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final key = await startAcpTestSession(manager);
           connector.servers[key.bridgeId]!.pushUpdate(key.acpSessionId, {
             'sessionUpdate': 'tool_call',
             'toolCallId': 'before',
@@ -9738,18 +9078,12 @@ void registerDomainServicesAcpSessionManagerTests() {
               transport(connector, key, MonkeyMuxAcpTransportStatus.connected);
               await replay(server, key);
             };
-          final reconnect = manager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final reconnecting = reconnect(manager, key);
           await _waitUntil(() => counts.last == missed + 1);
           expect(counts, [1, missed + 1]);
           expect(setup.isCompleted, isFalse);
           setup.complete();
-          expect(await reconnect, isA<AcpSessionLaunchStarted>());
+          expect(await reconnecting, isA<AcpSessionLaunchStarted>());
           expect(counts, [1, missed + 1]);
         });
 
@@ -9837,15 +9171,10 @@ void registerDomainServicesAcpSessionManagerTests() {
       test('automatic SSH recovery dispatches a prompt accepted while reconnecting', () async {
         final key = await startCopilot();
         final server = connector.servers[key.bridgeId]!..holdPrompts = true;
-        connector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: MonkeyMuxAcpTransportStatus.reconnecting,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
+        connector.pushState(
+          key.bridgeId,
+          MonkeyMuxAcpTransportStatus.reconnecting,
+        );
         await _pump();
         final prompt = manager.prompt(key, const [
           AcpTextContent('During recovery'),
@@ -9853,15 +9182,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         await _pump();
         expect(server.heldPromptCount, 0);
         for (var event = 0; event < 2; event++) {
-          connector
-              .statesFor(key.bridgeId)
-              .add(
-                MonkeyMuxAcpTransportState(
-                  status: MonkeyMuxAcpTransportStatus.connected,
-                  bridgeId: key.bridgeId,
-                  lastDeliveredSequence: 0,
-                ),
-              );
+          connector.pushState(
+            key.bridgeId,
+            MonkeyMuxAcpTransportStatus.connected,
+          );
         }
         await _pump();
         expect(
@@ -9880,15 +9204,10 @@ void registerDomainServicesAcpSessionManagerTests() {
       test('retryReconnect nudges a reconnecting transport and self-heals when '
           'already connected', () async {
         final key = await startCopilot();
-        connector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: MonkeyMuxAcpTransportStatus.reconnecting,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
+        connector.pushState(
+          key.bridgeId,
+          MonkeyMuxAcpTransportStatus.reconnecting,
+        );
         await _pump();
         expect(
           manager.state.byKeyValue(key.value)!.status,
@@ -9930,21 +9249,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           ),
         );
         final gatedManager = buildManagerWith(gatedConnector);
-        final started = await gatedManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(gatedManager);
         await gatedManager.detachSession(key);
 
-        final reconnecting = gatedManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final reconnecting = reconnect(gatedManager, key);
         for (
           var turn = 0;
           turn < 100 &&
@@ -9970,15 +9278,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           gatedManager.state.byKeyValue(key.value)!.restoringSession,
           isTrue,
         );
-        gatedConnector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: MonkeyMuxAcpTransportStatus.reconnecting,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
+        gatedConnector.pushState(
+          key.bridgeId,
+          MonkeyMuxAcpTransportStatus.reconnecting,
+        );
         await _pump();
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
@@ -9988,15 +9291,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           gatedManager.state.byKeyValue(key.value)!.restoringSession,
           isTrue,
         );
-        gatedConnector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: MonkeyMuxAcpTransportStatus.connected,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
+        gatedConnector.pushState(
+          key.bridgeId,
+          MonkeyMuxAcpTransportStatus.connected,
+        );
         await _pump();
 
         expect(
@@ -10025,21 +9323,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           ),
         );
         final gatedManager = buildManagerWith(gatedConnector);
-        final started = await gatedManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(gatedManager);
         await gatedManager.detachSession(key);
 
-        final reconnecting = gatedManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final reconnecting = reconnect(gatedManager, key);
         for (
           var turn = 0;
           turn < 100 &&
@@ -10051,15 +9338,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         }
 
         // Transport drops during load and stays down as load finishes.
-        gatedConnector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: MonkeyMuxAcpTransportStatus.reconnecting,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
+        gatedConnector.pushState(
+          key.bridgeId,
+          MonkeyMuxAcpTransportStatus.reconnecting,
+        );
         await _pump();
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
@@ -10089,15 +9371,10 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         // Once the transport recovers, status becomes ready and the queued
         // prompt dispatches exactly once.
-        gatedConnector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: MonkeyMuxAcpTransportStatus.connected,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
+        gatedConnector.pushState(
+          key.bridgeId,
+          MonkeyMuxAcpTransportStatus.connected,
+        );
         await _pump();
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
@@ -10242,14 +9519,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(secondTransport.closed, isFalse);
         expect(manager.liveSessionKeyValues, {first.value, second.value});
 
-        final reopened = await manager.reconnectSession(
-          hostId: first.hostId,
-          providerId: first.providerId,
-          bridgeId: first.bridgeId,
-          acpSessionId: first.acpSessionId,
-          cwd: '/repo',
-          selectOnSuccess: false,
-        );
+        final reopened = await reconnect(manager, first, background: true);
 
         expect(reopened, isA<AcpSessionLaunchStarted>());
         expect(manager.state.selectedKey, second.value);
@@ -10269,12 +9539,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           await manager.dispose();
 
           final restored = buildManagerWith(connector);
-          final secondResult = await restored.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final second = (secondResult as AcpSessionLaunchStarted).key;
+          final second = await start(restored);
           final bridge = (await restored.listRemoteBridges(1))
               .where((candidate) => candidate.id == first.bridgeId)
               .single;
@@ -10308,29 +9573,8 @@ void registerDomainServicesAcpSessionManagerTests() {
           acpBackgroundReconnectCancelled,
         );
 
-        Future<AcpSessionKey> start(AcpSessionManager target) async {
-          final result = await target.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          return (result as AcpSessionLaunchStarted).key;
-        }
-
-        Future<AcpSessionLaunchResult> reconnect(
-          AcpSessionManager target,
-          AcpSessionKey key, {
-          bool background = false,
-          bool Function()? stillWanted,
-        }) => target.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-          selectOnSuccess: !background,
-          stillWanted: stillWanted,
-        );
+        Future<bool> recorded(AcpSessionKey key) async =>
+            (await recentSessions.list()).any((recent) => recent.key == key);
 
         Future<(AcpSessionManager, _FakeConnector, AcpSessionKey)>
         restoredWithHeldLoad(Completer<void> loadGate) async {
@@ -10364,14 +9608,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           // loads the history again.
           custom.skippedHistoricalReplay = true;
           return (target, custom, first);
-        }
-
-        Completer<void> heldGate() {
-          final gate = Completer<void>();
-          addTearDown(() {
-            if (!gate.isCompleted) gate.complete();
-          });
-          return gate;
         }
 
         test('locking while replacing an exited recovery from Recents prevents attach', () async {
@@ -10725,7 +9961,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           final second = await start(original);
           await original.dispose();
 
-          final telemetry = _RecordingTelemetrySink();
+          final telemetry = RecordingAcpTelemetrySink();
           final restored = buildManagerWith(custom, telemetry: telemetry);
           final background = reconnect(restored, first, background: true);
           await _pump();
@@ -11532,9 +10768,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           // Opened on an earlier run; forgotten since.
           await recentSessions.remove(first);
-          Future<bool> recorded() async => (await recentSessions.list()).any(
-            (recent) => recent.key == first,
-          );
 
           expect(
             await reconnect(restored, first, background: true),
@@ -11542,10 +10775,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           // Title updates from the replayed history do not record it either.
           await Future<void>.delayed(const Duration(milliseconds: 600));
-          expect(await recorded(), isFalse);
+          expect(await recorded(first), isFalse);
 
           await restored.selectSession(first);
-          expect(await recorded(), isTrue);
+          expect(await recorded(first), isTrue);
         });
 
         test('a background reattach leaves recents alone until the session is '
@@ -11558,9 +10791,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           // Let recents writes from the earlier activity land first.
           await Future<void>.delayed(const Duration(milliseconds: 600));
           await recentSessions.remove(first);
-          Future<bool> recorded() async => (await recentSessions.list()).any(
-            (recent) => recent.key == first,
-          );
 
           expect(
             await reconnect(target, first, background: true),
@@ -11568,11 +10798,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           // Title updates from the reloaded history do not record it.
           await Future<void>.delayed(const Duration(milliseconds: 600));
-          expect(await recorded(), isFalse);
+          expect(await recorded(first), isFalse);
 
           target.adoptBackgroundReconnect(first);
           await _pump();
-          expect(await recorded(), isTrue);
+          expect(await recorded(first), isTrue);
         });
 
         test('a failed first background attach shows its error in a chat that '
@@ -11646,18 +10876,15 @@ void registerDomainServicesAcpSessionManagerTests() {
           final loadGate = heldGate();
           final (restored, _, first) = await restoredWithHeldLoad(loadGate);
           await recentSessions.remove(first);
-          Future<bool> recorded() async => (await recentSessions.list()).any(
-            (recent) => recent.key == first,
-          );
 
           final background = reconnect(restored, first, background: true);
           await _pump();
           restored.adoptBackgroundReconnect(first);
           await _pump();
-          expect(await recorded(), isFalse);
+          expect(await recorded(first), isFalse);
           loadGate.complete();
           expect(await background, isA<AcpSessionLaunchStarted>());
-          expect(await recorded(), isTrue);
+          expect(await recorded(first), isTrue);
         });
 
         test('nothing stays attached in the background behind the app '
@@ -11867,15 +11094,10 @@ void registerDomainServicesAcpSessionManagerTests() {
             manager.state.byKeyValue(first.value)!.pendingWrites,
             hasLength(1),
           );
-          connector
-              .statesFor(first.bridgeId)
-              .add(
-                MonkeyMuxAcpTransportState(
-                  status: MonkeyMuxAcpTransportStatus.providerExited,
-                  bridgeId: first.bridgeId,
-                  lastDeliveredSequence: 0,
-                ),
-              );
+          connector.pushState(
+            first.bridgeId,
+            MonkeyMuxAcpTransportStatus.providerExited,
+          );
           await _pump();
           expect(
             manager.state.byKeyValue(first.value)!.status,
@@ -11943,13 +11165,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       test('idle reconnect refreshes session setup safely', () async {
         final key = await startCopilot();
         await manager.detachSession(key);
-        final result = await manager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(manager, key);
         expect(result, isA<AcpSessionLaunchStarted>());
         final state = manager.state.byKeyValue(key.value)!;
         expect(state.status, AcpConnectionStatus.ready);
@@ -12006,13 +11222,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         await manager.detachSession(key);
         connector.skippedHistoricalReplay = true;
 
-        final result = await manager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(manager, key);
 
         expect(result, isA<AcpSessionLaunchStarted>());
         final attachedServer = connector.servers[key.bridgeId]!;
@@ -12118,25 +11328,14 @@ void registerDomainServicesAcpSessionManagerTests() {
           ),
         );
         final firstManager = buildManagerWith(liveConnector);
-        final started = await firstManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(firstManager);
         await firstManager.detachSession(key);
         rejectLoad = true;
         liveConnector.skippedHistoricalReplay = true;
 
         // A fresh manager has no in-memory timeline from the prior app process.
         final reconnectedManager = buildManagerWith(liveConnector);
-        final result = await reconnectedManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(reconnectedManager, key);
 
         expect(result, isA<AcpSessionLaunchStarted>());
         final attachedServer = liveConnector.servers[key.bridgeId]!;
@@ -12153,13 +11352,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         await reconnectedManager.detachSession(key);
         rejectLoad = false;
-        final refreshed = await reconnectedManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final refreshed = await reconnect(reconnectedManager, key);
         expect(refreshed, isA<AcpSessionLaunchStarted>());
         expect(reconnectedManager.state.byKeyValue(key.value)!.warning, isNull);
       });
@@ -12173,24 +11366,13 @@ void registerDomainServicesAcpSessionManagerTests() {
           ),
         );
         final firstManager = buildManagerWith(liveConnector);
-        final started = await firstManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(firstManager);
         await firstManager.detachSession(key);
         reconnecting = true;
         liveConnector.skippedHistoricalReplay = true;
 
         final reconnectedManager = buildManagerWith(liveConnector);
-        final result = await reconnectedManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(reconnectedManager, key);
 
         expect(result, isA<AcpSessionLaunchStarted>());
         final state = reconnectedManager.state.byKeyValue(key.value)!;
@@ -12209,12 +11391,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             ),
           );
           final firstManager = buildManagerWith(liveConnector);
-          final started = await firstManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final key = await start(firstManager);
           await firstManager.detachSession(key);
           rejectLoad = true;
           liveConnector.skippedHistoricalReplay = true;
@@ -12270,13 +11447,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
         expect(detachedPromptError, isNotNull);
 
-        final result = await manager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(manager, key);
         expect(result, isA<AcpSessionLaunchStarted>());
         final attachedServer = connector.servers[key.bridgeId]!;
         expect(attachedServer.methods, isNot(contains('initialize')));
@@ -12377,13 +11548,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           final restoredManager = buildManagerWith(connector);
           final recents = await restoredManager.loadRecentSessions();
           expect(recents.map((recent) => recent.key), contains(key));
-          final result = await restoredManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final result = await reconnect(restoredManager, key);
 
           expect(result, isA<AcpSessionLaunchStarted>());
           final attachedServer = connector.servers[key.bridgeId]!;
@@ -12429,13 +11594,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         connector.openSessionsToldAfter.clear();
 
         final restoredManager = buildManagerWith(connector);
-        final result = await restoredManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(restoredManager, key);
 
         expect(result, isA<AcpSessionLaunchStarted>());
         // Nothing it sent the agent names the chat.
@@ -12527,13 +11686,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           ..bridgeRunningSession = (sessionId) =>
               sessionId == key.acpSessionId ? theirs : null;
 
-        final result = await manager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(manager, key);
 
         expect(result, isA<AcpSessionLaunchStarted>());
         final joined = (result as AcpSessionLaunchStarted).key;
@@ -12560,25 +11713,14 @@ void registerDomainServicesAcpSessionManagerTests() {
           ),
         );
         final customManager = buildManagerWith(custom);
-        final started = await customManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
+        final key = await start(customManager);
         await customManager.detachSession(key);
         custom
           ..availableBridges.remove(key.bridgeId)
           ..availableBridges.add(theirs)
           ..bridgeRunningSession = (_) => theirs;
 
-        final result = await customManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(customManager, key);
 
         expect(result, isA<AcpSessionLaunchFailed>());
         // The other device is still using it.
@@ -12679,14 +11821,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         'surfaces a non-fatal warning without failing the session',
         () async {
           final key = await startCopilot();
-          connector
-              .errorsFor(key.bridgeId)
-              .add(
-                const MonkeyMuxAcpBridgeException(
-                  MonkeyMuxAcpBridgeErrorKind.replayOverflow,
-                  'overflow',
-                ),
-              );
+          connector.pushOverflow(key.bridgeId);
           await _pump();
           final state = manager.state.byKeyValue(key.value)!;
           // Surfaced as a distinct warning, not a fatal error.
@@ -12703,24 +11838,9 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('is preserved separately from a later fatal transport failure', () async {
         final key = await startCopilot();
-        connector
-            .errorsFor(key.bridgeId)
-            .add(
-              const MonkeyMuxAcpBridgeException(
-                MonkeyMuxAcpBridgeErrorKind.replayOverflow,
-                'overflow',
-              ),
-            );
+        connector.pushOverflow(key.bridgeId);
         await _pump();
-        connector
-            .statesFor(key.bridgeId)
-            .add(
-              MonkeyMuxAcpTransportState(
-                status: MonkeyMuxAcpTransportStatus.failed,
-                bridgeId: key.bridgeId,
-                lastDeliveredSequence: 0,
-              ),
-            );
+        connector.pushState(key.bridgeId, MonkeyMuxAcpTransportStatus.failed);
         await _pump();
         final state = manager.state.byKeyValue(key.value)!;
         // The fatal failure is recorded in `error`; the replay-overflow warning
@@ -12961,12 +12081,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             promptRequiresAuthentication: true,
           );
           final authManager = buildManagerWith(custom);
-          final started = await authManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final key = await start(authManager);
           final server = custom.servers[key.bridgeId]!;
 
           expect(await authManager.logout(key), isNull);
@@ -13023,12 +12138,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             () async {
               final custom = authConnector(authenticated: true);
               final authManager = buildManagerWith(custom);
-              final started = await authManager.startNewSession(
-                hostId: 1,
-                providerId: AcpBuiltinProviderIds.copilotCli,
-                cwd: '/repo',
-              );
-              final key = (started as AcpSessionLaunchStarted).key;
+              final key = await start(authManager);
               final server = custom.servers[key.bridgeId]!..holdPrompts = true;
               final first = authManager.prompt(key, const [
                 AcpTextContent('first'),
@@ -13050,15 +12160,7 @@ void registerDomainServicesAcpSessionManagerTests() {
                   MonkeyMuxAcpTransportStatus.reconnecting,
                   MonkeyMuxAcpTransportStatus.connected,
                 ]) {
-                  custom
-                      .statesFor(key.bridgeId)
-                      .add(
-                        MonkeyMuxAcpTransportState(
-                          status: status,
-                          bridgeId: key.bridgeId,
-                          lastDeliveredSequence: 0,
-                        ),
-                      );
+                  custom.pushState(key.bridgeId, status);
                   await _pump();
                   expect(server.heldPromptCount, 0);
                 }
@@ -13106,12 +12208,7 @@ void registerDomainServicesAcpSessionManagerTests() {
               ),
             );
             final authManager = buildManagerWith(custom);
-            final started = await authManager.startNewSession(
-              hostId: 1,
-              providerId: AcpBuiltinProviderIds.copilotCli,
-              cwd: '/repo',
-            );
-            final key = (started as AcpSessionLaunchStarted).key;
+            final key = await start(authManager);
             await authManager.detachSession(key);
 
             final result = await authManager.reconnectSession(
@@ -13143,20 +12240,9 @@ void registerDomainServicesAcpSessionManagerTests() {
         test('logout still works after a soft reattach', () async {
           final custom = authConnector(authenticated: true);
           final authManager = buildManagerWith(custom);
-          final started = await authManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final key = await start(authManager);
           await authManager.detachSession(key);
-          final reconnected = await authManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final reconnected = await reconnect(authManager, key);
           expect(reconnected, isA<AcpSessionLaunchStarted>());
           expect(await authManager.logout(key), isNull);
         });
@@ -13178,13 +12264,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           await Future<void>.delayed(Duration.zero);
 
           await manager.detachSession(key);
-          final result = await manager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final result = await reconnect(manager, key);
 
           expect(result, isA<AcpSessionLaunchStarted>());
           expect(connector.connectionAcknowledgements[key.bridgeId], [0, 128]);
@@ -13216,20 +12296,9 @@ void registerDomainServicesAcpSessionManagerTests() {
                 _FakeAcpServer(supportsResume: false, supportsLoad: false),
           );
           final plainManager = managerFor(plainConnector);
-          final started = await plainManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final key = await start(plainManager);
           await plainManager.detachSession(key);
-          final result = await plainManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final result = await reconnect(plainManager, key);
           expect(result, isA<AcpSessionLaunchStarted>());
           final server = plainConnector.servers[key.bridgeId]!;
           expect(server.methods, isNot(contains('session/resume')));
@@ -13251,46 +12320,19 @@ void registerDomainServicesAcpSessionManagerTests() {
       });
 
       Future<AcpSessionLaunchResult> reattach(AcpSessionKey key) =>
-          manager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          reconnect(manager, key);
 
       Future<void> drop(AcpSessionKey key) =>
           manager.detachSession(key, reason: AcpDetachReason.connectionLost);
 
-      void reportOverflow(AcpSessionKey key) => connector
-          .errorsFor(key.bridgeId)
-          .add(
-            const MonkeyMuxAcpBridgeException(
-              MonkeyMuxAcpBridgeErrorKind.replayOverflow,
-              'overflow',
-            ),
-          );
+      void reportOverflow(AcpSessionKey key) =>
+          connector.pushOverflow(key.bridgeId);
 
       void transportIs(AcpSessionKey key, MonkeyMuxAcpTransportStatus status) =>
-          connector
-              .statesFor(key.bridgeId)
-              .add(
-                MonkeyMuxAcpTransportState(
-                  status: status,
-                  bridgeId: key.bridgeId,
-                  lastDeliveredSequence: 0,
-                ),
-              );
+          connector.pushState(key.bridgeId, status);
 
-      List<String> transcript(AcpSessionKey key) => [
-        for (final entry
-            in manager.state
-                .byKeyValue(key.value)!
-                .timeline
-                .entries
-                .whereType<AcpMessageEntry>())
-          entry.content.whereType<AcpTextContent>().map((b) => b.text).join(),
-      ];
+      List<String> transcript(AcpSessionKey key) =>
+          _messageTexts(manager.state.byKeyValue(key.value)!);
 
       // Answers each connection in turn; the last one serves the rest.
       void serve(List<_FakeAcpServer> servers) {
@@ -13929,10 +12971,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       });
 
       test('loads again when the connection dropped during a load', () async {
-        final gate = Completer<void>();
-        addTearDown(() {
-          if (!gate.isCompleted) gate.complete();
-        });
+        final gate = heldGate();
         serve([
           _FakeAcpServer(),
           _FakeAcpServer(
@@ -14105,26 +13144,15 @@ void registerDomainServicesAcpSessionManagerTests() {
                 _FakeAcpServer(rejectResume: rejectReconnectResume),
           );
           final flakyManager = buildManagerWith(flakyConnector);
-          final started = await flakyManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final key = await start(flakyManager);
           rejectReconnectResume = true;
 
-          Future<AcpSessionLaunchResult> reconnect() async {
+          Future<AcpSessionLaunchResult> reattach() async {
             await flakyManager.detachSession(key);
-            return flakyManager.reconnectSession(
-              hostId: key.hostId,
-              providerId: key.providerId,
-              bridgeId: key.bridgeId,
-              acpSessionId: key.acpSessionId,
-              cwd: '/repo',
-            );
+            return reconnect(flakyManager, key);
           }
 
-          final first = await reconnect();
+          final first = await reattach();
           expect(first, isA<AcpSessionLaunchFailed>());
           expect(
             (first as AcpSessionLaunchFailed).error.kind,
@@ -14135,13 +13163,13 @@ void registerDomainServicesAcpSessionManagerTests() {
             AcpConnectionStatus.failed,
           );
 
-          final second = await reconnect();
+          final second = await reattach();
           expect(second, isA<AcpSessionLaunchFailed>());
 
           // Leases stayed balanced across repeated failures: once the agent
           // recovers, a fresh reconnect succeeds and the session is live again.
           rejectReconnectResume = false;
-          final third = await reconnect();
+          final third = await reattach();
           expect(third, isA<AcpSessionLaunchStarted>());
           final state = flakyManager.state.byKeyValue(key.value)!;
           expect(state.status, AcpConnectionStatus.ready);
@@ -14165,7 +13193,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             );
             custom.availableBridges.add('live-pi');
             final restored = buildManagerWith(custom);
-            final reconnect = restored.reconnectSession(
+            final reconnecting = restored.reconnectSession(
               hostId: 1,
               providerId: AcpBuiltinProviderIds.pi,
               bridgeId: 'live-pi',
@@ -14185,21 +13213,13 @@ void registerDomainServicesAcpSessionManagerTests() {
                 MonkeyMuxAcpTransportStatus.reconnecting,
                 MonkeyMuxAcpTransportStatus.connected,
               ]) {
-                custom
-                    .statesFor('live-pi')
-                    .add(
-                      MonkeyMuxAcpTransportState(
-                        status: status,
-                        bridgeId: 'live-pi',
-                        lastDeliveredSequence: 0,
-                      ),
-                    );
+                custom.pushState('live-pi', status);
                 await _pump();
               }
               expect(server.heldPromptCount, 0);
             }
             loadGate.complete();
-            expect(await reconnect, isA<AcpSessionLaunchStarted>());
+            expect(await reconnecting, isA<AcpSessionLaunchStarted>());
             await _pump();
             expect(server.heldPromptCount, 1);
             server.completeNextPrompt();
@@ -14208,17 +13228,10 @@ void registerDomainServicesAcpSessionManagerTests() {
               server.methods.where((method) => method == 'session/prompt'),
               hasLength(1),
             );
-            expect(
-              restored.state.sessions.single.timeline.entries
-                  .whereType<AcpMessageEntry>()
-                  .map(
-                    (entry) => entry.content
-                        .whereType<AcpTextContent>()
-                        .map((c) => c.text)
-                        .join(),
-                  ),
-              ['Old reply', 'While opening'],
-            );
+            expect(_messageTexts(restored.state.sessions.single), [
+              'Old reply',
+              'While opening',
+            ]);
           },
         );
       }
@@ -14250,12 +13263,10 @@ void registerDomainServicesAcpSessionManagerTests() {
               ),
             );
             final restored = buildManagerWith(custom);
-            final started = await restored.startNewSession(
-              hostId: 1,
+            final key = await start(
+              restored,
               providerId: AcpBuiltinProviderIds.pi,
-              cwd: '/repo',
             );
-            final key = (started as AcpSessionLaunchStarted).key;
             custom.servers[key.bridgeId]!.pushServerRequest(
               'session/request_permission',
               {
@@ -14283,13 +13294,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             await _pump();
             await restored.detachSession(key);
             expect(
-              await restored.reconnectSession(
-                hostId: key.hostId,
-                providerId: key.providerId,
-                bridgeId: key.bridgeId,
-                acpSessionId: key.acpSessionId,
-                cwd: '/repo',
-              ),
+              await reconnect(restored, key),
               isA<AcpSessionLaunchStarted>(),
             );
             expect(
@@ -14352,12 +13357,10 @@ void registerDomainServicesAcpSessionManagerTests() {
             ),
           );
           final replayManager = buildManagerWith(replayConnector);
-          final started = await replayManager.startNewSession(
-            hostId: 1,
+          final key = await start(
+            replayManager,
             providerId: AcpBuiltinProviderIds.pi,
-            cwd: '/repo',
           );
-          final key = (started as AcpSessionLaunchStarted).key;
           await replayManager.detachSession(key);
           replayConnector.waitForReplay = (server) async {
             await handshake.future;
@@ -14365,34 +13368,18 @@ void registerDomainServicesAcpSessionManagerTests() {
               server.pushUpdate(key.acpSessionId, update);
             }
           };
-          final reconnect = replayManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final reconnecting = reconnect(replayManager, key);
           await _pump();
           final server = replayConnector.servers[key.bridgeId]!;
           expect(server.methods, isNot(contains('initialize')));
           expect(server.methods, isNot(contains('session/load')));
           handshake.complete();
-          expect(await reconnect, isA<AcpSessionLaunchStarted>());
+          expect(await reconnecting, isA<AcpSessionLaunchStarted>());
           expect(server.methods, contains('session/load'));
-          expect(
-            replayManager.state
-                .byKeyValue(key.value)!
-                .timeline
-                .entries
-                .whereType<AcpMessageEntry>()
-                .map(
-                  (entry) => entry.content
-                      .whereType<AcpTextContent>()
-                      .map((content) => content.text)
-                      .join(),
-                ),
-            ['Old prompt', 'Completed while detached'],
-          );
+          expect(_messageTexts(replayManager.state.byKeyValue(key.value)!), [
+            'Old prompt',
+            'Completed while detached',
+          ]);
         },
       );
 
@@ -14408,20 +13395,12 @@ void registerDomainServicesAcpSessionManagerTests() {
             )..holdPrompts = true,
           );
           final replayManager = buildManagerWith(replayConnector);
-          final started = await replayManager.startNewSession(
-            hostId: 1,
+          final key = await start(
+            replayManager,
             providerId: AcpBuiltinProviderIds.pi,
-            cwd: '/repo',
           );
-          final key = (started as AcpSessionLaunchStarted).key;
           await replayManager.detachSession(key);
-          final reconnect = replayManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final reconnecting = reconnect(replayManager, key);
           await _pump();
           final server = replayConnector.servers[key.bridgeId]!;
           expect(server.methods, contains('session/load'));
@@ -14431,25 +13410,15 @@ void registerDomainServicesAcpSessionManagerTests() {
           await _pump();
           expect(server.methods, isNot(contains('session/prompt')));
           loadGate.complete();
-          expect(await reconnect, isA<AcpSessionLaunchStarted>());
+          expect(await reconnecting, isA<AcpSessionLaunchStarted>());
           await _pump();
           expect(server.heldPromptCount, 1);
           server.completeNextPrompt();
           await prompt;
-          expect(
-            replayManager.state
-                .byKeyValue(key.value)!
-                .timeline
-                .entries
-                .whereType<AcpMessageEntry>()
-                .map(
-                  (entry) => entry.content
-                      .whereType<AcpTextContent>()
-                      .map((content) => content.text)
-                      .join(),
-                ),
-            ['Old reply', 'Mid-load prompt'],
-          );
+          expect(_messageTexts(replayManager.state.byKeyValue(key.value)!), [
+            'Old reply',
+            'Mid-load prompt',
+          ]);
         },
       );
 
@@ -14461,12 +13430,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           )..holdPrompts = true,
         );
         final replayManager = buildManagerWith(replayConnector);
-        final started = await replayManager.startNewSession(
-          hostId: 1,
+        final key = await start(
+          replayManager,
           providerId: AcpBuiltinProviderIds.pi,
-          cwd: '/repo',
         );
-        final key = (started as AcpSessionLaunchStarted).key;
         await replayManager.detachSession(key);
         final prompt = replayManager.prompt(key, const [
           AcpTextContent('Sent while detached'),
@@ -14482,13 +13449,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           isNot(contains('session/prompt')),
         );
 
-        final result = await replayManager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-        );
+        final result = await reconnect(replayManager, key);
         expect(result, isA<AcpSessionLaunchStarted>());
         await _pump();
         final server = replayConnector.servers[key.bridgeId]!;
@@ -14515,20 +13476,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           ..completeNextPrompt();
         await prompt;
         await _pump();
-        expect(
-          replayManager.state
-              .byKeyValue(key.value)!
-              .timeline
-              .entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => entry.content
-                    .whereType<AcpTextContent>()
-                    .map((content) => content.text)
-                    .join(),
-              ),
-          ['Previous reply', 'Sent while detached', 'New reply'],
-        );
+        expect(_messageTexts(replayManager.state.byKeyValue(key.value)!), [
+          'Previous reply',
+          'Sent while detached',
+          'New reply',
+        ]);
       });
 
       for (final activeTurn in [false, true]) {
@@ -14647,12 +13599,10 @@ void registerDomainServicesAcpSessionManagerTests() {
             ),
           );
           final replayManager = buildManagerWith(replayConnector);
-          final started = await replayManager.startNewSession(
-            hostId: 1,
+          final key = await start(
+            replayManager,
             providerId: AcpBuiltinProviderIds.pi,
-            cwd: '/repo',
           );
-          final key = (started as AcpSessionLaunchStarted).key;
           for (final update in history) {
             replayConnector.servers[key.bridgeId]!.pushUpdate(
               key.acpSessionId,
@@ -14677,13 +13627,7 @@ void registerDomainServicesAcpSessionManagerTests() {
                       .join(),
               ]);
             });
-            final result = await replayManager.reconnectSession(
-              hostId: key.hostId,
-              providerId: key.providerId,
-              bridgeId: key.bridgeId,
-              acpSessionId: key.acpSessionId,
-              cwd: '/repo',
-            );
+            final result = await reconnect(replayManager, key);
             await _pump();
             await subscription.cancel();
             expect(
@@ -14770,22 +13714,11 @@ void registerDomainServicesAcpSessionManagerTests() {
             ),
           );
           final replayManager = buildManagerWith(replayConnector);
-          final started = await replayManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
+          final key = await start(replayManager);
           await replayManager.detachSession(key);
           replayConnector.availableBridges.remove(key.bridgeId);
 
-          final result = await replayManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final result = await reconnect(replayManager, key);
           final reloadedKey = (result as AcpSessionLaunchStarted).key;
           await _pump();
           final timeline = replayManager.state
@@ -14815,12 +13748,7 @@ void registerDomainServicesAcpSessionManagerTests() {
               _FakeAcpServer(rejectInitialize: bridgeId == 'failing-bridge'),
         );
         final selectionManager = buildManagerWith(selectionConnector);
-        final started = await selectionManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final selectedKey = (started as AcpSessionLaunchStarted).key;
+        final selectedKey = await start(selectionManager);
         expect(selectionManager.state.selectedKey, selectedKey.value);
         selectionConnector.availableBridges.add('failing-bridge');
 
@@ -14850,18 +13778,8 @@ void registerDomainServicesAcpSessionManagerTests() {
           ),
         );
         final replayManager = buildManagerWith(replayConnector);
-        final started = await replayManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (started as AcpSessionLaunchStarted).key;
-        final sibling = await replayManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final siblingKey = (sibling as AcpSessionLaunchStarted).key;
+        final key = await start(replayManager);
+        final siblingKey = await start(replayManager);
         await replayManager.detachSession(key);
         replayConnector.availableBridges.remove(key.bridgeId);
 
@@ -14888,18 +13806,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         addTearDown(statesSubscription.cancel);
 
         var reconnectCompleted = false;
-        final reconnect = replayManager
-            .reconnectSession(
-              hostId: key.hostId,
-              providerId: key.providerId,
-              bridgeId: key.bridgeId,
-              acpSessionId: key.acpSessionId,
-              cwd: '/repo',
-            )
-            .then((value) {
-              reconnectCompleted = true;
-              return value;
-            });
+        final reconnecting = reconnect(replayManager, key).then((value) {
+          reconnectCompleted = true;
+          return value;
+        });
 
         AcpSessionState? provisional;
         for (var turn = 0; turn < 100 && provisional == null; turn++) {
@@ -14930,7 +13840,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(publishedReplayTextLengths, isEmpty);
 
         loadGate.complete();
-        final result = await reconnect;
+        final result = await reconnecting;
         expect(result, isA<AcpSessionLaunchStarted>());
         final reloadedKey = (result as AcpSessionLaunchStarted).key;
         expect(
@@ -14982,23 +13892,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           ),
         );
         final permManager = buildManagerWith(permConnector);
-        final started = await permManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        var key = (started as AcpSessionLaunchStarted).key;
+        var key = await start(permManager);
 
         Future<void> reloadExpiredBridge() async {
           await permManager.detachSession(key);
           permConnector.availableBridges.remove(key.bridgeId);
-          final result = await permManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
+          final result = await reconnect(permManager, key);
           key = (result as AcpSessionLaunchStarted).key;
           await _pump();
         }
@@ -15058,18 +13957,13 @@ void registerDomainServicesAcpSessionManagerTests() {
 
     group('telemetry allowlist', () {
       test('reports open, permission, attachment, and stop events', () async {
-        final telemetry = _RecordingTelemetrySink();
+        final telemetry = RecordingAcpTelemetrySink();
         final telemetryConnector = _FakeConnector();
         final telemetryManager = buildManagerWith(
           telemetryConnector,
           telemetry: telemetry,
         );
-        final result = await telemetryManager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        );
-        final key = (result as AcpSessionLaunchStarted).key;
+        final key = await start(telemetryManager);
         expect(
           telemetry.events,
           contains('sessionOpened:${AcpBuiltinProviderIds.copilotCli}:false'),
@@ -15107,7 +14001,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       });
 
       test('reports a failure category without any session content', () async {
-        final telemetry = _RecordingTelemetrySink();
+        final telemetry = RecordingAcpTelemetrySink();
         final failConnector = _FakeConnector(
           serverFactory: (_, _) => _FakeAcpServer(failNewSession: true),
         );
@@ -15432,6 +14326,21 @@ void registerDomainServicesAcpSessionManagerTests() {
     });
   });
 }
+
+/// Who said what in [state], in order.
+List<(AcpMessageRole, String)> _messages(AcpSessionState state) => [
+  for (final entry in state.timeline.entries.whereType<AcpMessageEntry>())
+    (
+      entry.role,
+      entry.content.cast<AcpTextContent>().map((block) => block.text).join(),
+    ),
+];
+
+/// The text of each message in [state], or only of those [role] said.
+List<String> _messageTexts(AcpSessionState state, [AcpMessageRole? role]) => [
+  for (final (who, text) in _messages(state))
+    if (role == null || who == role) text,
+];
 
 Future<void> _pump() async {
   for (var i = 0; i < 4; i++) {

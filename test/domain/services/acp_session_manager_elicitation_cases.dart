@@ -134,14 +134,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       await database.close();
     });
 
-    Future<AcpSessionKey> start() async {
-      final result = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/repo',
-      );
-      return (result as AcpSessionLaunchStarted).key;
-    }
+    Future<AcpSessionKey> start() => startAcpTestSession(manager);
 
     AcpSessionState stateOf(AcpSessionKey key) =>
         manager.state.byKeyValue(key.value)!;

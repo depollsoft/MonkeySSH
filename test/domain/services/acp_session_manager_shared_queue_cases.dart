@@ -127,13 +127,9 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
     Future<AcpSessionKey> start({
       String providerId = AcpBuiltinProviderIds.copilotCli,
     }) async {
-      final result = await manager.startNewSession(
-        hostId: 1,
-        providerId: providerId,
-        cwd: '/repo',
-      );
+      final key = await startAcpTestSession(manager, providerId: providerId);
       await _pump();
-      return (result as AcpSessionLaunchStarted).key;
+      return key;
     }
 
     FakeAcpTransport wireOf(AcpSessionKey key) =>
@@ -247,6 +243,34 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
             lastDeliveredSequence: 0,
           ),
         );
+
+    /// The connection drops and comes back.
+    Future<void> reconnect(AcpSessionKey key) async {
+      transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
+      await _pump();
+      transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+      await _pump();
+    }
+
+    void losesHistory() => connector.errorControllers.last.add(
+      const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+        'overflow',
+      ),
+    );
+
+    /// Queues `two` behind this device's turn, which ends. The bridge then
+    /// sends the queued prompt.
+    Future<_Waiting> bridgeTakesTurn(AcpSessionKey key) async {
+      final waiting = await queueBehindTurn(key);
+      wireOf(key).reply(promptIds.single, const {'stopReason': 'end_turn'});
+      await waiting.first;
+      turnsInFlight = 1;
+      bridgeSends(key, waiting.id, 'two');
+      queueIs(key, const []);
+      await _pump();
+      return waiting;
+    }
 
     test('a prompt sent to an idle chat goes from this device, and one that '
         'has to wait goes to the bridge, which sends it', () async {
@@ -362,19 +386,8 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
     test('history the bridge no longer had is loaded after a turn the bridge '
         'started', () async {
       final key = await start();
-      final waiting = await queueBehindTurn(key);
-      wireOf(key).reply(promptIds.single, const {'stopReason': 'end_turn'});
-      await waiting.first;
-      turnsInFlight = 1;
-      bridgeSends(key, waiting.id, 'two');
-      queueIs(key, const []);
-      await _pump();
-      connector.errorControllers.last.add(
-        const MonkeyMuxAcpBridgeException(
-          MonkeyMuxAcpBridgeErrorKind.replayOverflow,
-          'overflow',
-        ),
-      );
+      final waiting = await bridgeTakesTurn(key);
+      losesHistory();
       await _pump();
       expect(wireOf(key).methods, isNot(contains('session/load')));
 
@@ -393,13 +406,6 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       );
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
-
-    void losesHistory() => connector.errorControllers.last.add(
-      const MonkeyMuxAcpBridgeException(
-        MonkeyMuxAcpBridgeErrorKind.replayOverflow,
-        'overflow',
-      ),
-    );
 
     Iterable<String> loadsAndPrompts(AcpSessionKey key) => wireOf(key).methods
         .where(
@@ -470,13 +476,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
     test("a steer that still runs keeps the chat busy after the bridge's "
         'turn is reported', () async {
       final key = await start();
-      final waiting = await queueBehindTurn(key);
-      wireOf(key).reply(promptIds.single, const {'stopReason': 'end_turn'});
-      await waiting.first;
-      turnsInFlight = 1;
-      bridgeSends(key, waiting.id, 'two');
-      queueIs(key, const []);
-      await _pump();
+      final waiting = await bridgeTakesTurn(key);
 
       turnDone(
         key,
@@ -497,13 +497,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
         'failed after starting stays', () async {
       final key = await start();
       final wire = wireOf(key);
-      final waiting = await queueBehindTurn(key);
-      wire.reply(promptIds.single, const {'stopReason': 'end_turn'});
-      await waiting.first;
-      turnsInFlight = 1;
-      bridgeSends(key, waiting.id, 'two');
-      queueIs(key, const []);
-      await _pump();
+      final waiting = await bridgeTakesTurn(key);
       expect(sentTexts(key), ['one', 'two']);
 
       turnDone(key, waiting.id, error: const {'code': -32000, 'message': 'no'});
@@ -554,12 +548,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
     test("a turn of the bridge's that was cancelled ends as cancelled, not "
         'as a failure', () async {
       final key = await start();
-      final waiting = await queueBehindTurn(key);
-      wireOf(key).reply(promptIds.single, const {'stopReason': 'end_turn'});
-      await waiting.first;
-      turnsInFlight = 1;
-      bridgeSends(key, waiting.id, 'two');
-      await _pump();
+      final waiting = await bridgeTakesTurn(key);
 
       turnDone(
         key,
@@ -800,10 +789,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
           if (confirmed) {
             // Theme restoration can still be pending when the bridge is ready.
             expect(stateOf(key).status, AcpConnectionStatus.ready);
-            transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
-            await _pump();
-            transportIs(key, MonkeyMuxAcpTransportStatus.connected);
-            await _pump();
+            await reconnect(key);
             expect(ops(key), [add]);
             await finish!(committed: committed);
             await _pump();
@@ -823,22 +809,15 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       answer(key, ops(key).last);
       await _pump();
       final before = ops(key).length;
-      Future<void> reconnect() async {
-        transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
-        await _pump();
-        transportIs(key, MonkeyMuxAcpTransportStatus.connected);
-        await _pump();
-      }
-
       // The bridge drops the hold of a device that stayed away, and says
       // nothing of it.
-      await reconnect();
+      await reconnect(key);
       final again = ops(key).sublist(before);
       expect([for (final op in again) op['op']], ['hold']);
       expect(again.single['id'], waiting.id);
 
       // Unanswered, it is written again as it was, and not a second one.
-      await reconnect();
+      await reconnect(key);
       expect(ops(key).sublist(before), [again.single, again.single]);
 
       // A prompt that is no longer open is not held.
@@ -847,7 +826,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       answer(key, ops(key).last);
       await _pump();
       final closed = ops(key).length;
-      await reconnect();
+      await reconnect(key);
       expect(ops(key), hasLength(closed));
       waiting.first.ignore();
       waiting.second.ignore();
@@ -1076,10 +1055,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       await _pump();
       final add = ops(key).single;
 
-      transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
-      await _pump();
-      transportIs(key, MonkeyMuxAcpTransportStatus.connected);
-      await _pump();
+      await reconnect(key);
       // The same change, which the bridge takes twice without harm.
       expect(ops(key), [add, add]);
 
@@ -1093,10 +1069,7 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       expect(sentTexts(key), ['one', 'two']);
 
       // An answered change is not written a third time.
-      transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
-      await _pump();
-      transportIs(key, MonkeyMuxAcpTransportStatus.connected);
-      await _pump();
+      await reconnect(key);
       expect(ops(key), hasLength(2));
       first.ignore();
       second.ignore();

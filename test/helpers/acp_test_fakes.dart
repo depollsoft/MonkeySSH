@@ -1,13 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_telemetry.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 
@@ -562,4 +568,103 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
     int hostId,
   ) async => capabilityBinding;
+}
+
+/// Starts a session on host 1 and returns its key.
+Future<AcpSessionKey> startAcpTestSession(
+  AcpSessionManager manager, {
+  String providerId = AcpBuiltinProviderIds.copilotCli,
+  bool autoApprove = false,
+  AcpSessionWorkspaceOptions? workspace,
+}) async {
+  final result = await manager.startNewSession(
+    hostId: 1,
+    providerId: providerId,
+    cwd: '/repo',
+    autoApprovePermissions: autoApprove,
+    workspace: workspace,
+  );
+  return (result as AcpSessionLaunchStarted).key;
+}
+
+/// Records every telemetry call for assertions without needing Firebase.
+class RecordingAcpTelemetrySink implements AcpTelemetrySink {
+  /// The calls in order, each with its arguments.
+  final events = <String>[];
+
+  @override
+  void featureOpened() => events.add('featureOpened');
+
+  @override
+  void sessionOpened({
+    required String providerCategory,
+    required bool isReconnect,
+  }) => events.add('sessionOpened:$providerCategory:$isReconnect');
+
+  @override
+  void sessionEnded({required String reason}) =>
+      events.add('sessionEnded:$reason');
+
+  @override
+  void reconnectOutcome({required bool succeeded, String? failureCategory}) =>
+      events.add('reconnectOutcome:$succeeded:${failureCategory ?? ''}');
+
+  @override
+  void attachmentSent({required String category, required int count}) =>
+      events.add('attachmentSent:$category:$count');
+
+  @override
+  void permissionOutcome({required String outcome}) =>
+      events.add('permissionOutcome:$outcome');
+
+  @override
+  void failure({required String category}) => events.add('failure:$category');
+}
+
+/// In-memory [AcpRemoteFileSystem] whose writes go nowhere.
+class MemoryAcpFileSystem implements AcpRemoteFileSystem {
+  /// File contents by path.
+  final files = <String, String>{};
+
+  /// Paths that cannot be resolved.
+  final missing = <String>{};
+
+  @override
+  Future<String> canonicalizeExistingPath(String path) async {
+    if (missing.contains(path)) throw const AcpClientCapabilityException('x');
+    return path;
+  }
+
+  @override
+  Future<String> canonicalizeWritePath(String path) async => path;
+
+  @override
+  Future<Uint8List> read(String path, {required int maxBytes}) async {
+    final content = files[path];
+    if (content == null) {
+      throw const AcpClientCapabilityException('Missing file');
+    }
+    return Uint8List.fromList(utf8.encode(content));
+  }
+
+  @override
+  Future<void> write(String path, Uint8List bytes) async {}
+}
+
+/// [AcpTerminalExecutor] that records a command and refuses to run it.
+class NoAcpTerminals implements AcpTerminalExecutor {
+  /// The last command asked for.
+  String? lastCommand;
+
+  @override
+  Future<AcpTerminalProcess> start(String command) {
+    lastCommand = command;
+    throw UnimplementedError();
+  }
+}
+
+/// A history load that has nothing left to do.
+class FinishedAcpHistoryLoad implements AcpHistoryLoad {
+  @override
+  Future<void> finish() async {}
 }

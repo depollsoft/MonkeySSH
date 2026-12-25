@@ -13,7 +13,6 @@ import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/acp_telemetry.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -76,36 +75,6 @@ class _Lookup implements AcpCustomProviderLookup {
       definitions[id];
 }
 
-class _RecordingTelemetry implements AcpTelemetrySink {
-  final List<String> openedCategories = [];
-
-  @override
-  void sessionOpened({
-    required String providerCategory,
-    required bool isReconnect,
-  }) {
-    openedCategories.add(providerCategory);
-  }
-
-  @override
-  void featureOpened() {}
-
-  @override
-  void sessionEnded({required String reason}) {}
-
-  @override
-  void reconnectOutcome({required bool succeeded, String? failureCategory}) {}
-
-  @override
-  void attachmentSent({required String category, required int count}) {}
-
-  @override
-  void permissionOutcome({required String outcome}) {}
-
-  @override
-  void failure({required String category}) {}
-}
-
 AcpCustomProviderDefinition _goose({
   AcpCustomProviderCwdPolicy cwdPolicy =
       AcpCustomProviderCwdPolicy.chosenDirectory,
@@ -125,7 +94,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
     late AppDatabase database;
     late _Connector connector;
     late _Lookup lookup;
-    late _RecordingTelemetry telemetry;
+    late RecordingAcpTelemetrySink telemetry;
     late AcpSessionManager manager;
 
     setUp(() {
@@ -134,7 +103,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
       database = AppDatabase.forTesting(NativeDatabase.memory());
       connector = _Connector();
       lookup = _Lookup();
-      telemetry = _RecordingTelemetry();
+      telemetry = RecordingAcpTelemetrySink();
       manager = AcpSessionManager(
         connector: connector,
         recentSessions: AcpRecentSessionsService(SettingsService(database)),
@@ -179,7 +148,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
       expect(session.providerLabel, 'Goose');
       // Notifications and telemetry never see the user-chosen label or id.
       expect(acpSafeAgentDisplayLabel(session), acpGenericAgentLabel);
-      expect(telemetry.openedCategories, ['goose']);
+      expect(telemetry.events, ['featureOpened', 'sessionOpened:goose:false']);
     });
 
     test(

@@ -52,6 +52,13 @@ void _state(FakeAcpTransport agent, String state) =>
       'update': {'sessionUpdate': 'state_update', 'state': state},
     });
 
+void _initializeV2(FakeAcpTransport transport, Object id) =>
+    transport.reply(id, {
+      'protocolVersion': 2,
+      'info': {'name': 'agent', 'version': '2'},
+      'capabilities': <String, Object?>{},
+    });
+
 AcpSideChat _chat(FakeAcpTransport transport, {AcpSessionState? source}) =>
     AcpSideChat(
       currentSource: () => source ?? fakeAcpSession(),
@@ -265,11 +272,7 @@ void main() {
         sessionIdPrefix: 'side-',
         onRequest: (transport, id, method, params) {
           if (method == 'initialize') {
-            transport.reply(id, {
-              'protocolVersion': 2,
-              'info': {'name': 'agent', 'version': '2'},
-              'capabilities': <String, Object?>{},
-            });
+            _initializeV2(transport, id);
             return true;
           }
           if (method == 'session/prompt') {
@@ -319,11 +322,7 @@ void main() {
       sessionIdPrefix: 'side-',
       onRequest: (transport, id, method, params) {
         if (method == 'initialize') {
-          transport.reply(id, {
-            'protocolVersion': 2,
-            'info': {'name': 'agent', 'version': '2'},
-            'capabilities': <String, Object?>{},
-          });
+          _initializeV2(transport, id);
           return true;
         }
         if (method == 'session/prompt') {
@@ -352,10 +351,7 @@ void main() {
         },
       });
     }
-    agent.notify('session/update', {
-      'sessionId': 'side-1',
-      'update': {'sessionUpdate': 'state_update', 'state': 'idle'},
-    });
+    _state(agent, 'idle');
     await response;
     expect(answers, ['Part', 'Final']);
   });

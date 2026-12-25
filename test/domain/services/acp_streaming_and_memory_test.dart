@@ -347,7 +347,7 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 180));
     expect(emissions, 2);
 
-    final streamedText = manager.state
+    String agentText() => manager.state
         .byKeyValue(key.value)!
         .timeline
         .entries
@@ -358,8 +358,8 @@ void main() {
         .whereType<AcpTextContent>()
         .map((c) => c.text)
         .join();
-    expect(streamedText, contains('t0 '));
-    expect(streamedText, contains('t14 '));
+    expect(agentText(), contains('t0 '));
+    expect(agentText(), contains('t14 '));
 
     // Rapid trailing chunk followed immediately by turn completion flushes
     // without waiting for the coalesce timer.
@@ -370,18 +370,7 @@ void main() {
     transport.completePendingPrompt();
     await promptFuture;
 
-    final finalText = manager.state
-        .byKeyValue(key.value)!
-        .timeline
-        .entries
-        .whereType<AcpMessageEntry>()
-        .where((e) => e.role == AcpMessageRole.agent)
-        .single
-        .content
-        .whereType<AcpTextContent>()
-        .map((c) => c.text)
-        .join();
-    expect(finalText, endsWith('final-token'));
+    expect(agentText(), endsWith('final-token'));
   });
 
   test(
@@ -429,6 +418,32 @@ void main() {
     },
   );
 
+  // Runs one turn in a new session, which leaves ~2000 bytes in its timeline.
+  // Two such sessions exceed a detached budget of 3000 bytes.
+  Future<AcpSessionState> runTurn(
+    AcpSessionManager manager,
+    String label, {
+    int? deliveredSequence,
+  }) async {
+    final launch = await manager.startNewSession(
+      hostId: 1,
+      providerId: AcpBuiltinProviderIds.claudeAgent,
+      cwd: '/repo/$label',
+    );
+    final key = (launch as AcpSessionLaunchStarted).key;
+    if (deliveredSequence != null) {
+      connector.deliveredSequences[key.bridgeId] = deliveredSequence;
+    }
+    final transport = connector.transports[key.bridgeId]!;
+    final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
+    await pumpEventQueue();
+    transport.emitAgentChunk(key.acpSessionId, label * 2000);
+    await pumpEventQueue();
+    transport.completePendingPrompt();
+    await prompt;
+    return manager.state.byKeyValue(key.value)!;
+  }
+
   test('enforces global detached timeline memory budget by trimming oldest viewed detached sessions while preserving metadata', () async {
     var now = DateTime.utc(2026, 12, 23, 12);
     final manager = AcpSessionManager(
@@ -442,24 +457,9 @@ void main() {
     );
     addTearDown(manager.dispose);
 
-    Future<AcpSessionState> createWithPayload(String label) async {
+    Future<AcpSessionState> createWithPayload(String label) {
       now = now.add(const Duration(minutes: 1));
-      final launch = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo/$label',
-      );
-      final key = (launch as AcpSessionLaunchStarted).key;
-      final transport = connector.transports[key.bridgeId]!;
-      final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
-      await pumpEventQueue();
-      // ~2000 bytes of timeline content per session (so two detached sessions
-      // exceed the 3000-byte global detached budget).
-      transport.emitAgentChunk(key.acpSessionId, label * 2000);
-      await pumpEventQueue();
-      transport.completePendingPrompt();
-      await prompt;
-      return manager.state.byKeyValue(key.value)!;
+      return runTurn(manager, label);
     }
 
     final sessionA = await createWithPayload('a');
@@ -507,23 +507,9 @@ void main() {
     );
     addTearDown(manager.dispose);
 
-    Future<AcpSessionState> createWithPayload(String label) async {
+    Future<AcpSessionState> createWithPayload(String label) {
       now = now.add(const Duration(minutes: 1));
-      final launch = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo/$label',
-      );
-      final key = (launch as AcpSessionLaunchStarted).key;
-      connector.deliveredSequences[key.bridgeId] = 42;
-      final transport = connector.transports[key.bridgeId]!;
-      final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
-      await pumpEventQueue();
-      transport.emitAgentChunk(key.acpSessionId, label * 2000);
-      await pumpEventQueue();
-      transport.completePendingPrompt();
-      await prompt;
-      return manager.state.byKeyValue(key.value)!;
+      return runTurn(manager, label, deliveredSequence: 42);
     }
 
     final sessionA = await createWithPayload('a');
@@ -597,23 +583,9 @@ void main() {
     );
     addTearDown(manager.dispose);
 
-    Future<AcpSessionState> createWithPayload(String label) async {
+    Future<AcpSessionState> createWithPayload(String label) {
       now = now.add(const Duration(minutes: 1));
-      final launch = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo/$label',
-      );
-      final key = (launch as AcpSessionLaunchStarted).key;
-      connector.deliveredSequences[key.bridgeId] = 17;
-      final transport = connector.transports[key.bridgeId]!;
-      final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
-      await pumpEventQueue();
-      transport.emitAgentChunk(key.acpSessionId, label * 2000);
-      await pumpEventQueue();
-      transport.completePendingPrompt();
-      await prompt;
-      return manager.state.byKeyValue(key.value)!;
+      return runTurn(manager, label, deliveredSequence: 17);
     }
 
     final sessionA = await createWithPayload('a');
@@ -781,22 +753,9 @@ void main() {
     );
     addTearDown(manager.dispose);
 
-    Future<AcpSessionState> createWithPayload(String label) async {
+    Future<AcpSessionState> createWithPayload(String label) {
       now = now.add(const Duration(minutes: 1));
-      final launch = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo/$label',
-      );
-      final key = (launch as AcpSessionLaunchStarted).key;
-      final transport = connector.transports[key.bridgeId]!;
-      final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
-      await pumpEventQueue();
-      transport.emitAgentChunk(key.acpSessionId, label * 2000);
-      await pumpEventQueue();
-      transport.completePendingPrompt();
-      await prompt;
-      return manager.state.byKeyValue(key.value)!;
+      return runTurn(manager, label);
     }
 
     final sessionA = await createWithPayload('a');

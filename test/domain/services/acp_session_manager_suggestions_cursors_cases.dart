@@ -15,13 +15,11 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
-import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 
@@ -198,11 +196,7 @@ class _Agent implements AcpDecodedTransport {
           session,
           _cursor(
             'before:u$n',
-            anchor: {
-              'type': 'user_message',
-              'messageId': 'u$n',
-              'position': 'before',
-            },
+            anchor: _anchor('user_message', 'u$n', 'before'),
             capabilities: {
               'fork': <String, Object?>{},
               if (n > 1) 'rewind': <String, Object?>{},
@@ -261,13 +255,11 @@ class _Agent implements AcpDecodedTransport {
   }
 }
 
-class _Connector implements AcpBridgeConnector {
+class _Connector extends FakeAcpBridgeConnector {
   _Connector(this.newAgent);
 
   final _Agent Function() newAgent;
   final agents = <String, _Agent>{};
-  final bridges = <String>{};
-  var _bridgeCount = 0;
 
   /// Turns the bridges report running, as for a reattach mid-turn.
   int inFlightTurns = 0;
@@ -281,67 +273,13 @@ class _Connector implements AcpBridgeConnector {
   /// What the bridges send with the attach.
   void Function(_Agent agent)? replay;
 
-  /// Reads history loads apart from the connection when set.
-  AcpHistoryLoadStarter? beginHistoryLoad;
-
-  MonkeyMuxAcpBridgeMetadata _metadata(String bridgeId) =>
-      MonkeyMuxAcpBridgeMetadata(
-        id: bridgeId,
+  @override
+  MonkeyMuxAcpBridgeMetadata Function(String bridgeId) get metadataBuilder =>
+      (bridgeId) => fakeAcpBridgeMetadata(
+        bridgeId,
         provider: 'Claude Code',
-        commandHash: 'hash',
-        state: MonkeyMuxAcpProviderState.running,
-        clientCount: 0,
-        pendingRequestCount: 0,
         inFlightTurnCount: inFlightTurns,
-        lastActivity: DateTime(2026),
-        startedAt: DateTime(2026),
-        nextSequence: 1,
       );
-
-  @override
-  Future<MonkeyMuxAcpBridgeStartResult> startBridge({
-    required int hostId,
-    required String providerId,
-    required String providerLabel,
-    required List<String> launchArgv,
-    required String cwd,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    String? resumeSessionId,
-    bool Function()? cancelled,
-  }) async {
-    final bridgeId = 'bridge-${++_bridgeCount}';
-    bridges.add(bridgeId);
-    return MonkeyMuxAcpBridgeStartResult(bridgeId: bridgeId);
-  }
-
-  @override
-  Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
-    int hostId, {
-    MonkeyMuxInstallConfirmation? confirmInstall,
-  }) async => [for (final id in bridges) _metadata(id)];
-
-  @override
-  Future<String> resolveWorkingDirectory(
-    int hostId,
-    String cwd, {
-    bool trustAbsolute = false,
-  }) async => cwd.startsWith('/') ? cwd : '/home/test/$cwd';
-
-  @override
-  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
-    int hostId,
-    String bridgeId,
-  ) async => _metadata(bridgeId);
-
-  @override
-  Future<void> stopBridge(
-    int hostId,
-    String bridgeId, {
-    bool waitForExit = false,
-    bool Function()? cancelled,
-  }) async {
-    bridges.remove(bridgeId);
-  }
 
   @override
   AcpBridgeSession connect({
@@ -378,16 +316,6 @@ class _Connector implements AcpBridgeConnector {
       },
     );
   }
-
-  @override
-  Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
-    int hostId,
-  ) async => null;
-}
-
-class _HistoryLoad implements AcpHistoryLoad {
-  @override
-  Future<void> finish() async {}
 }
 
 Future<void> _pump() => pumpAcpEventLoop();
@@ -413,6 +341,12 @@ Map<String, Object?> _cursor(
   'cursorId': id,
   'anchor': ?anchor,
   if (capabilities is! _Omitted) 'capabilities': capabilities,
+};
+
+Map<String, Object?> _anchor(String type, String id, String position) => {
+  'type': type,
+  'messageId': id,
+  'position': position,
 };
 
 final class _Omitted {
@@ -454,14 +388,38 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
 
     tearDown(() => database.close());
 
-    Future<AcpSessionKey> start() async {
-      final result = await manager.startNewSession(
+    Future<AcpSessionKey> start() => startAcpTestSession(
+      manager,
+      providerId: AcpBuiltinProviderIds.claudeAgent,
+    );
+
+    Future<AcpSessionKey> attach(
+      AcpSessionManager manager,
+      String bridgeId,
+      String sessionId,
+    ) async {
+      final result = await manager.reconnectSession(
         hostId: 1,
         providerId: AcpBuiltinProviderIds.claudeAgent,
+        bridgeId: bridgeId,
+        acpSessionId: sessionId,
         cwd: '/repo',
       );
       return (result as AcpSessionLaunchStarted).key;
     }
+
+    Map<String?, DateTime?> startedTimes(
+      AcpSessionManager manager,
+      AcpSessionKey key,
+    ) => {
+      for (final entry
+          in manager.state
+              .byKeyValue(key.value)!
+              .timeline
+              .entries
+              .whereType<AcpMessageEntry>())
+        entry.messageId: entry.startedAt,
+    };
 
     test('advertises prompt suggestions and cursors', () async {
       final key = await start();
@@ -538,16 +496,9 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
               _suggestions(['Stale prediction']),
             ],
           ),
-        )..bridges.add('replay-bridge');
+        )..availableBridges.add('replay-bridge');
         final replayManager = build(replaying);
-        final launched = await replayManager.reconnectSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          bridgeId: 'replay-bridge',
-          acpSessionId: 'stored',
-          cwd: '/repo',
-        );
-        final key = (launched as AcpSessionLaunchStarted).key;
+        final key = await attach(replayManager, 'replay-bridge', 'stored');
         await _pump();
         expect(
           replayManager.state.byKeyValue(key.value)!.promptSuggestions,
@@ -568,16 +519,9 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
               _suggestions(['Fresh prediction']),
             ],
           ),
-        )..bridges.add('live-bridge');
+        )..availableBridges.add('live-bridge');
         final liveManager = build(live);
-        final launched = await liveManager.reconnectSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          bridgeId: 'live-bridge',
-          acpSessionId: 'stored',
-          cwd: '/repo',
-        );
-        final key = (launched as AcpSessionLaunchStarted).key;
+        final key = await attach(liveManager, 'live-bridge', 'stored');
         await _pump();
         expect(
           [
@@ -617,11 +561,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         key.acpSessionId,
         _cursor(
           'c1',
-          anchor: {
-            'type': 'user_message',
-            'messageId': 'm1',
-            'position': 'before',
-          },
+          anchor: _anchor('user_message', 'm1', 'before'),
           capabilities: _fork,
         ),
       );
@@ -631,14 +571,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       // Omitted capabilities keep the stored value; a new anchor is ignored.
       agent.push(
         key.acpSessionId,
-        _cursor(
-          'c1',
-          anchor: {
-            'type': 'agent_message',
-            'messageId': 'm9',
-            'position': 'after',
-          },
-        ),
+        _cursor('c1', anchor: _anchor('agent_message', 'm9', 'after')),
       );
       await _pump();
       expect(canFork(), isTrue);
@@ -678,11 +611,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           'child-1',
           _cursor(
             'c2',
-            anchor: {
-              'type': 'user_message',
-              'messageId': 'm2',
-              'position': 'before',
-            },
+            anchor: _anchor('user_message', 'm2', 'before'),
             capabilities: _fork,
           ),
         );
@@ -700,11 +629,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           key.acpSessionId,
           _cursor(
             'c1',
-            anchor: {
-              'type': 'agent_message',
-              'messageId': 'm1',
-              'position': 'after',
-            },
+            anchor: _anchor('agent_message', 'm1', 'after'),
             capabilities: _fork,
           ),
         );
@@ -725,14 +650,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       final agent = connector.agents[key.bridgeId]!
         ..push(
           key.acpSessionId,
-          _cursor(
-            'c1',
-            anchor: {
-              'type': 'agent_message',
-              'messageId': 'm1',
-              'position': 'after',
-            },
-          ),
+          _cursor('c1', anchor: _anchor('agent_message', 'm1', 'after')),
         );
       await _pump();
 
@@ -755,11 +673,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           key.acpSessionId,
           _cursor(
             'c1',
-            anchor: {
-              'type': 'agent_message',
-              'messageId': 'm1',
-              'position': 'after',
-            },
+            anchor: _anchor('agent_message', 'm1', 'after'),
             capabilities: _fork,
           ),
         );
@@ -793,12 +707,10 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       setUp(() async {
         final speaking = _Connector(() => _Agent(v2: true));
         v2 = build(speaking);
-        final launched = await v2.startNewSession(
-          hostId: 1,
+        key = await startAcpTestSession(
+          v2,
           providerId: AcpBuiltinProviderIds.claudeAgent,
-          cwd: '/repo',
         );
-        key = (launched as AcpSessionLaunchStarted).key;
         agent = speaking.agents[key.bridgeId]!;
         await send('first');
         await send('second');
@@ -1030,7 +942,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           };
           final agent = _Agent(replayOnLoad: [answer('m1')]);
           final joining = _Connector(() => agent)
-            ..bridges.add('bridge')
+            ..availableBridges.add('bridge')
             ..inFlightTurns = 1;
           AcpTimelineBuilder? history;
           joining.beginHistoryLoad =
@@ -1049,17 +961,10 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
                   onTimeline(read, 2);
                   agent.loadGate!.complete();
                 });
-                return _HistoryLoad();
+                return FinishedAcpHistoryLoad();
               };
           final manager = build(joining);
-          final launched = await manager.reconnectSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.claudeAgent,
-            bridgeId: 'bridge',
-            acpSessionId: 'stored',
-            cwd: '/repo',
-          );
-          final key = (launched as AcpSessionLaunchStarted).key;
+          final key = await attach(manager, 'bridge', 'stored');
           bool shown() {
             final state = manager.state.byKeyValue(key.value)!;
             return state.childStates.containsKey('gone') ||
@@ -1077,11 +982,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
               'stored',
               _cursor(
                 'c1',
-                anchor: {
-                  'type': 'agent_message',
-                  'messageId': 'm2',
-                  'position': 'before',
-                },
+                anchor: _anchor('agent_message', 'm2', 'before'),
                 capabilities: {'rewind': <String, Object?>{}},
               ),
             )
@@ -1133,15 +1034,10 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
 
     test('a chat opened since shows no subagent a rewind removed', () async {
       final agent = _Agent();
-      final manager = build(_Connector(() => agent)..bridges.add('bridge'));
-      final launched = await manager.reconnectSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        bridgeId: 'bridge',
-        acpSessionId: 'stored',
-        cwd: '/repo',
+      final manager = build(
+        _Connector(() => agent)..availableBridges.add('bridge'),
       );
-      final key = (launched as AcpSessionLaunchStarted).key;
+      final key = await attach(manager, 'bridge', 'stored');
       for (final (child, removed) in [('gone', true), ('new', false)]) {
         agent
           ..push('stored', {
@@ -1187,16 +1083,9 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
             },
           ],
         ),
-      )..bridges.add('replay-bridge');
+      )..availableBridges.add('replay-bridge');
       final timed = build(replaying, clock: () => time);
-      final launched = await timed.reconnectSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        bridgeId: 'replay-bridge',
-        acpSessionId: 'stored',
-        cwd: '/repo',
-      );
-      final key = (launched as AcpSessionLaunchStarted).key;
+      final key = await attach(timed, 'replay-bridge', 'stored');
       replaying.agents['replay-bridge']!.push(key.acpSessionId, {
         'sessionUpdate': 'agent_message_chunk',
         'messageId': 'new',
@@ -1204,16 +1093,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       });
       await _pump();
 
-      final messages = {
-        for (final entry
-            in timed.state
-                .byKeyValue(key.value)!
-                .timeline
-                .entries
-                .whereType<AcpMessageEntry>())
-          entry.messageId: entry.startedAt,
-      };
-      expect(messages, {'old': null, 'new': time});
+      expect(startedTimes(timed, key), {'old': null, 'new': time});
     });
 
     test('times live output that arrives while reattaching mid-turn', () async {
@@ -1233,17 +1113,10 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
                 ],
               ),
             )
-            ..bridges.add('busy-bridge')
+            ..availableBridges.add('busy-bridge')
             ..inFlightTurns = 1;
       final timed = build(reattaching, clock: () => time);
-      final launched = await timed.reconnectSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        bridgeId: 'busy-bridge',
-        acpSessionId: 'running',
-        cwd: '/repo',
-      );
-      final key = (launched as AcpSessionLaunchStarted).key;
+      final key = await attach(timed, 'busy-bridge', 'running');
       await _pump();
       final message = timed.state
           .byKeyValue(key.value)!
@@ -1258,7 +1131,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
     test('joining a workspace chat before Codex echoes its initial prompt '
         'shows the prompt once', () async {
       connector
-        ..bridges.add('busy-bridge')
+        ..availableBridges.add('busy-bridge')
         ..inFlightTurns = 1;
       final launched = await manager.reconnectSession(
         hostId: 1,
@@ -1318,7 +1191,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         List<Map<String, Object?>> live,
       ) async {
         connector
-          ..bridges.add('busy-bridge')
+          ..availableBridges.add('busy-bridge')
           ..inFlightTurns = 1
           ..replayedBytes = 3 * 1024 * 1024
           ..agentHasOpen = true
@@ -1389,12 +1262,10 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
     test('leaves a bridge-replayed message untimed', () async {
       final time = DateTime(2026, 11, 29, 21, 42);
       final timed = build(connector, clock: () => time);
-      final result = await timed.startNewSession(
-        hostId: 1,
+      final key = await startAcpTestSession(
+        timed,
         providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo',
       );
-      final key = (result as AcpSessionLaunchStarted).key;
       connector.agents[key.bridgeId]!
         ..push(key.acpSessionId, {
           'sessionUpdate': 'agent_message_chunk',
@@ -1407,16 +1278,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           'content': {'type': 'text', 'text': 'Live reply'},
         });
       await _pump();
-      final messages = {
-        for (final entry
-            in timed.state
-                .byKeyValue(key.value)!
-                .timeline
-                .entries
-                .whereType<AcpMessageEntry>())
-          entry.messageId: entry.startedAt,
-      };
-      expect(messages, {'replayed': null, 'live': time});
+      expect(startedTimes(timed, key), {'replayed': null, 'live': time});
     });
   });
 }

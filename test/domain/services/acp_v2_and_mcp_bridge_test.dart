@@ -47,6 +47,34 @@ final class _MockAcpTransport implements AcpTransport {
   }
 }
 
+/// A transport to an agent that speaks ACP v2 and leaves every request after
+/// `initialize` to [answer].
+_MockAcpTransport _v2Transport(
+  FutureOr<Map<String, Object?>?> Function(
+    Object id,
+    Map<String, Object?> message,
+  )
+  answer, {
+  String version = '2.0.0',
+}) => _MockAcpTransport()
+  ..onWrite = (msg) {
+    final id = msg['id'];
+    if (id == null) return null;
+    if (msg['method'] != 'initialize') return answer(id, msg);
+    return {
+      'jsonrpc': '2.0',
+      'id': id,
+      'result': {
+        'protocolVersion': 2,
+        'info': {'name': 'agent', 'version': version},
+        'capabilities': {'session': <String, Object?>{}},
+      },
+    };
+  };
+
+Matcher _throwsOuterRpc(int code) =>
+    throwsA(isA<AcpMcpOuterRpcException>().having((e) => e.code, 'code', code));
+
 void main() {
   group('ACP v2 dual-stack negotiation and wire translations', () {
     test('negotiates v2 via info map and translates v2 wire methods', () async {
@@ -246,23 +274,14 @@ void main() {
     });
 
     test('accepts alpha.3 empty prompt ack in v2', () async {
-      final transport = _MockAcpTransport()
-        ..onWrite = (msg) {
-          final id = msg['id'];
-          if (id == null) return null;
-          if (msg['method'] == 'initialize') {
-            return {
-              'jsonrpc': '2.0',
-              'id': id,
-              'result': {
-                'protocolVersion': 2,
-                'info': {'name': 'alpha-v2', 'version': '2.0.0-alpha.3'},
-                'capabilities': {'session': <String, Object?>{}},
-              },
-            };
-          }
-          return {'jsonrpc': '2.0', 'id': id, 'result': <String, Object?>{}};
-        };
+      final transport = _v2Transport(
+        version: '2.0.0-alpha.3',
+        (id, msg) => {
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': <String, Object?>{},
+        },
+      );
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       addTearDown(client.close);
       await client.initialize();
@@ -277,30 +296,16 @@ void main() {
     test(
       'completes v2 session/prompt synchronously when stopReason is returned',
       () async {
-        final transport = _MockAcpTransport()
-          ..onWrite = (msg) {
-            final id = msg['id'];
-            if (id == null) return null;
-            if (msg['method'] == 'initialize') {
-              return {
-                'jsonrpc': '2.0',
-                'id': id,
-                'result': {
-                  'protocolVersion': 2,
-                  'info': {'name': 'sync-v2', 'version': '2.0.0'},
-                  'capabilities': {'session': <String, Object?>{}},
-                },
-              };
-            }
-            if (msg['method'] == 'session/prompt') {
-              return {
-                'jsonrpc': '2.0',
-                'id': id,
-                'result': {'stopReason': 'end_turn', 'messageId': 'msg-sync'},
-              };
-            }
-            return {'jsonrpc': '2.0', 'id': id, 'result': <String, Object?>{}};
-          };
+        final transport = _v2Transport((id, msg) {
+          if (msg['method'] == 'session/prompt') {
+            return {
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': {'stopReason': 'end_turn', 'messageId': 'msg-sync'},
+            };
+          }
+          return {'jsonrpc': '2.0', 'id': id, 'result': <String, Object?>{}};
+        });
         final client = AcpClient(AcpJsonRpcConnection(transport: transport));
         addTearDown(client.close);
         await client.initialize();
@@ -343,25 +348,11 @@ void main() {
       );
 
       final pendingResponses = <Object, Completer<Map<String, Object?>>>{};
-      final transport = _MockAcpTransport()
-        ..onWrite = (msg) {
-          final id = msg['id'];
-          if (id == null) return null;
-          if (msg['method'] == 'initialize') {
-            return {
-              'jsonrpc': '2.0',
-              'id': id,
-              'result': {
-                'protocolVersion': 2,
-                'info': {'name': 'v2-replay', 'version': '2.0.0'},
-                'capabilities': {'session': <String, Object?>{}},
-              },
-            };
-          }
-          final completer = Completer<Map<String, Object?>>();
-          pendingResponses[id] = completer;
-          return completer.future;
-        };
+      final transport = _v2Transport((id, msg) {
+        final completer = Completer<Map<String, Object?>>();
+        pendingResponses[id] = completer;
+        return completer.future;
+      });
       final connection = AcpJsonRpcConnection(transport: transport);
       final client = AcpClient(connection);
       addTearDown(client.close);
@@ -676,13 +667,7 @@ void main() {
           'toolCallId': 'call-only',
           'method': 'tools/list',
         }),
-        throwsA(
-          isA<AcpMcpOuterRpcException>().having(
-            (e) => e.code,
-            'code',
-            kAcpMcpInvalidParamsErrorCode,
-          ),
-        ),
+        _throwsOuterRpc(kAcpMcpInvalidParamsErrorCode),
       );
 
       // Unknown serverId rejected with -33001.
@@ -692,13 +677,7 @@ void main() {
           'requestId': 'req-4',
           'method': 'tools/list',
         }),
-        throwsA(
-          isA<AcpMcpOuterRpcException>().having(
-            (e) => e.code,
-            'code',
-            kAcpMcpServerUnavailableErrorCode,
-          ),
-        ),
+        _throwsOuterRpc(kAcpMcpServerUnavailableErrorCode),
       );
 
       // Duplicate active (serverId, requestId) rejected with -32602.
@@ -713,13 +692,7 @@ void main() {
           'requestId': 'req-dup',
           'method': 'tools/slow',
         }),
-        throwsA(
-          isA<AcpMcpOuterRpcException>().having(
-            (e) => e.code,
-            'code',
-            kAcpMcpInvalidParamsErrorCode,
-          ),
-        ),
+        _throwsOuterRpc(kAcpMcpInvalidParamsErrorCode),
       );
       holdCompleter.complete();
       expect(await slowFuture, {'result': null});
@@ -808,9 +781,7 @@ void main() {
           'connectionId': 'conn-1',
           'method': 'tools/fail',
         }),
-        throwsA(
-          isA<AcpMcpOuterRpcException>().having((e) => e.code, 'code', -32603),
-        ),
+        _throwsOuterRpc(-32603),
       );
 
       // Inbound notification routed by connectionId.
@@ -833,13 +804,7 @@ void main() {
           'connectionId': 'conn-1',
           'method': 'tools/list',
         }),
-        throwsA(
-          isA<AcpMcpOuterRpcException>().having(
-            (e) => e.code,
-            'code',
-            kAcpMcpInvalidParamsErrorCode,
-          ),
-        ),
+        _throwsOuterRpc(kAcpMcpInvalidParamsErrorCode),
       );
     });
 
@@ -1047,13 +1012,7 @@ void main() {
       bridge.unregisterServer('srv-unreg');
       await expectLater(
         inFlight,
-        throwsA(
-          isA<AcpMcpOuterRpcException>().having(
-            (e) => e.code,
-            'code',
-            kAcpMcpServerUnavailableErrorCode,
-          ),
-        ),
+        _throwsOuterRpc(kAcpMcpServerUnavailableErrorCode),
       );
       expect(cancelled, isTrue);
       await emitter?.call('notifications/late');
@@ -1113,13 +1072,7 @@ void main() {
           'connectionId': 'conn-1',
           'method': 'tools/list',
         }),
-        throwsA(
-          isA<AcpMcpOuterRpcException>().having(
-            (e) => e.code,
-            'code',
-            kAcpMcpInvalidParamsErrorCode,
-          ),
-        ),
+        _throwsOuterRpc(kAcpMcpInvalidParamsErrorCode),
       );
       await bridge.handleNotification(kAcpMcpMessageMethod, {
         'connectionId': 'conn-1',
@@ -1129,13 +1082,7 @@ void main() {
         bridge.handleRequest(kAcpMcpDisconnectMethod, {
           'connectionId': 'conn-1',
         }),
-        throwsA(
-          isA<AcpMcpOuterRpcException>().having(
-            (e) => e.code,
-            'code',
-            kAcpMcpInvalidParamsErrorCode,
-          ),
-        ),
+        _throwsOuterRpc(kAcpMcpInvalidParamsErrorCode),
       );
       expect(events, ['h1:connect:conn-1', 'h1:disconnect:conn-1']);
 
