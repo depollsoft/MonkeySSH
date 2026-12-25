@@ -525,10 +525,12 @@ class EscapeParser {
   }
 
   late final _csiHandlers = FastLookupTable<_CsiHandler>({
-    // 'a'.codeUnitAt(0): _csiHandleCursorHorizontalRelative,
+    '`'.codeUnitAt(0): _csiHandleCursorHorizontalAbsolute,
+    'a'.codeUnitAt(0): _csiHandleCursorForward,
     'b'.codeUnitAt(0): _csiHandleRepeatPreviousCharacter,
     'c'.codeUnitAt(0): _csiHandleSendDeviceAttributes,
     'd'.codeUnitAt(0): _csiHandleLinePositionAbsolute,
+    'e'.codeUnitAt(0): _csiHandleCursorDown,
     'f'.codeUnitAt(0): _csiHandleCursorPosition,
     'g'.codeUnitAt(0): _csiHandelClearTabStop,
     'h'.codeUnitAt(0): _csiHandleMode,
@@ -562,17 +564,6 @@ class EscapeParser {
     'Z'.codeUnitAt(0): _csiHandleCursorBackwardTab,
     '@'.codeUnitAt(0): _csiHandleInsertBlankCharacters,
   });
-
-  /// `ESC [ Ps a` Cursor Horizontal Position Relative (HPR)
-  ///
-  /// https://terminalguide.namepad.de/seq/csi_sa/
-  // void _csiHandleCursorHorizontalRelative() {
-  //   if (_csi.params.isEmpty) {
-  //     handler.cursorHorizontal(1);
-  //   } else {
-  //     handler.cursorHorizontal(_csi.params[0]);
-  //   }
-  // }
 
   /// `ESC [ s` Save Cursor (SCOSC). Without left and right margins xterm
   /// runs DECSC here, so SCOSC and DECSC share one saved cursor.
@@ -1142,14 +1133,16 @@ class EscapeParser {
     handler.moveCursorY(-_countParam());
   }
 
-  /// `ESC [ Ps B` Cursor Down (CUD)
+  /// `ESC [ Ps B` Cursor Down (CUD) and `ESC [ Ps e` Line Position Relative
+  /// (VPR)
   ///
   /// https://terminalguide.namepad.de/seq/csi_cb/
   void _csiHandleCursorDown() {
     handler.moveCursorY(_countParam());
   }
 
-  /// `ESC [ Ps C` Cursor Right (CUF)
+  /// `ESC [ Ps C` Cursor Right (CUF) and `ESC [ Ps a` Character Position
+  /// Relative (HPR)
   ///
   /// Cursor Right (CUF)
   void _csiHandleCursorForward() {
@@ -1177,6 +1170,8 @@ class EscapeParser {
     handler.cursorPrecedingLine(_countParam());
   }
 
+  /// `ESC [ Ps G` Cursor Character Absolute (CHA) and ``ESC [ Ps ` ``
+  /// Character Position Absolute (HPA)
   void _csiHandleCursorHorizontalAbsolute() {
     handler.setCursorX(_countParam() - 1);
   }
