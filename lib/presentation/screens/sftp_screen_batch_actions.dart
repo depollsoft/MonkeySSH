@@ -4,6 +4,10 @@ const _batchSelectionConstraints = RemoteFilePickerConstraints(
   allowMultiple: true,
 );
 
+/// Bytes that downloads of one batch may have on the way together: what a
+/// single large download already requests ahead (128 reads of 64 KiB).
+const _batchDownloadBytesInFlight = 8 * 1024 * 1024;
+
 /// View settings, filtering, selection-mode batch actions and archive
 /// extraction for the SFTP browser.
 extension _SftpScreenBatchActions on _SftpScreenState {
@@ -327,7 +331,17 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         items: files,
         nameOf: (file) => file.displayName,
         progress: progress,
-        run: (file, _) => sftp.remove(file.remotePath),
+        maxConcurrent: sftpBatchMaxConcurrentFiles,
+        run: (file, _) async {
+          try {
+            await sftp.remove(file.remotePath);
+          } on Object catch (error) {
+            // Cancel cannot take back a removal already sent, so one that
+            // failed did not end as cancelled.
+            if (!progress.cancelRequested) rethrow;
+            throw SftpBatchItemFailure(describeSftpBatchError(error));
+          }
+        },
       );
     } finally {
       _endBatch(progress);
@@ -398,12 +412,18 @@ extension _SftpScreenBatchActions on _SftpScreenState {
     _reportBatch(report, title: 'Move results', pastVerb: 'Moved');
   }
 
-  Future<bool> _remoteEntryExists(SftpClient sftp, String remotePath) async {
+  Future<bool> _remoteEntryExists(SftpClient sftp, String remotePath) async =>
+      await _remoteEntryAttrs(sftp, remotePath) != null;
+
+  /// Attributes of the entry at [remotePath] itself, or null without one.
+  Future<SftpFileAttrs?> _remoteEntryAttrs(
+    SftpClient sftp,
+    String remotePath,
+  ) async {
     try {
-      await sftp.stat(remotePath, followLink: false);
-      return true;
+      return await sftp.stat(remotePath, followLink: false);
     } on SftpStatusError catch (error) {
-      if (error.code == SftpStatusCode.noSuchFile) return false;
+      if (error.code == SftpStatusCode.noSuchFile) return null;
       rethrow;
     }
   }
@@ -469,6 +489,9 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         items: files,
         nameOf: resultNameOf,
         progress: downloadProgress,
+        maxConcurrent: sftpBatchMaxConcurrentFiles,
+        maxBytesInFlight: _batchDownloadBytesInFlight,
+        sizeOf: (file) => file.sizeBytes,
         run: (file, index) async {
           downloadProgress.start(
             index,
@@ -478,9 +501,10 @@ extension _SftpScreenBatchActions on _SftpScreenState {
           // Unique, platform-safe names in one folder: same-named files
           // from two remote folders stay apart (the iOS share sheet and
           // destination folders identify files by base name), and names
-          // holding `\\` or `:` cannot point outside it.
+          // holding `\\` or `:` cannot point outside it. The name is taken
+          // at once, as other files download at the same time.
           final local = File(
-            freeLocalExportPath(stagingFolder.path, file.displayName),
+            reserveLocalExportPath(stagingFolder.path, file.displayName),
           );
           final cancelToken = RemoteFileDownloadCancelToken();
           final removeCancel = downloadProgress.onCancel(cancelToken.cancel);
@@ -489,9 +513,16 @@ extension _SftpScreenBatchActions on _SftpScreenState {
               sftp: sftp,
               remotePath: file.remotePath,
               localPath: local.path,
-              onProgress: downloadProgress.updateBytes,
+              onProgress: (bytes) => downloadProgress.updateBytes(index, bytes),
               cancelToken: cancelToken,
             );
+          } on Object {
+            try {
+              await local.delete();
+            } on FileSystemException {
+              // The staging folder is removed as a whole later.
+            }
+            rethrow;
           } finally {
             removeCancel();
           }
@@ -502,6 +533,8 @@ extension _SftpScreenBatchActions on _SftpScreenState {
           ));
         },
       );
+      // Files finish in any order; the results and the export use this one.
+      downloaded.sort((a, b) => a.index.compareTo(b.index));
       if (report.firstError case final error?) {
         unawaited(
           telemetryService.logSftpTransferFailed(

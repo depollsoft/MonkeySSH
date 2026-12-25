@@ -1591,7 +1591,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       RemoteFileSelection(
         remotePath: joinRemotePath(_currentPath, file.filename),
         displayName: file.filename,
-        sizeBytes: file.attr.size,
+        // A link reports the length of its own path, not of the file.
+        sizeBytes: file.attr.isSymbolicLink ? null : file.attr.size,
         mimeType: inferRemoteFileMimeType(file.filename),
       );
 
@@ -3183,7 +3184,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final startedAt = DateTime.now();
-    final sizeBytes = await selectedUploadSizeBytes(selectedFiles);
+    final targets = sftpUploadTargetKeys([
+      for (final file in selectedFiles) file.name,
+    ]);
+    int? sizeBytes = 0;
+    final uploads = <({PlatformFile file, int? size, String target})>[];
+    for (final (index, file) in selectedFiles.indexed) {
+      // Progress and telemetry do without a size that cannot be read.
+      final size = await selectedUploadSizeBytes([file]);
+      sizeBytes = size == null || sizeBytes == null ? null : sizeBytes + size;
+      uploads.add((file: file, size: size, target: targets[index]));
+    }
     if (!mounted || _sftp == null) {
       return;
     }
@@ -3200,30 +3211,43 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       total: selectedFiles.length,
     );
     _beginBatch(progress);
+    // Whether each target existed when its upload was first tried.
+    final targetExisted = <int, bool>{};
     final SftpBatchReport report;
     try {
       // A failure stops the batch: the rest usually fail the same way, and a
       // dropped connection would otherwise report every file separately.
-      report = await runSftpBatch<PlatformFile>(
-        items: selectedFiles,
-        nameOf: (file) => file.name,
+      report = await runSftpBatch(
+        items: uploads,
+        nameOf: (upload) => upload.file.name,
         progress: progress,
         stopOnFailure: true,
         stoppedDetail: 'Not uploaded',
-        run: (file, index) async {
-          int? totalBytes;
-          try {
-            totalBytes = await file.length();
-          } on Exception {
-            // Progress falls back to counting files.
-          }
-          progress.start(index, file.name, totalBytes: totalBytes);
+        maxConcurrent: sftpBatchMaxConcurrentFiles,
+        maxBytesInFlight: RemoteFileService.maxInFlightUploadBytes,
+        sizeOf: (upload) => upload.size,
+        targetOf: (upload) => upload.target,
+        run: (upload, index) async {
+          final (:file, size: totalBytes, target: _) = upload;
           final remotePath = joinRemotePath(destinationDirectory, file.name);
-          final existed = await _remoteEntryExists(sftp, remotePath);
+          final entry = await _remoteEntryAttrs(sftp, remotePath);
+          final existed = entry != null;
+          final existedBefore = targetExisted[index];
+          targetExisted[index] = existed;
+          if (existedBefore == null) {
+            // A link can lead to a file that another upload is writing.
+            if (entry != null && entry.isSymbolicLink && uploads.length > 1) {
+              throw const SftpBatchRunAloneException();
+            }
+          } else if (existedBefore != existed) {
+            // The first try or another program changed what is there, so
+            // this is no longer the upload that was asked for.
+            throw const SftpBatchItemFailure('The server refused it');
+          }
           progress.throwIfCancelled();
           // Once a replacement starts, finish publishing it before stopping
           // the batch. The service owns the staged file and its cleanup.
-          if (existed) progress.finishCurrentItem();
+          if (existed) progress.finishAfterCancel(index);
           try {
             await remoteFileService.uploadStream(
               sftp: sftp,
@@ -3236,7 +3260,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                     (totalBytes == null || uploadedBytes < totalBytes)) {
                   progress.throwIfCancelled();
                 }
-                progress.updateBytes(uploadedBytes);
+                progress.updateBytes(index, uploadedBytes);
               },
             );
           } on Object catch (error) {

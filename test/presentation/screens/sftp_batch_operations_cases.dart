@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/rendering.dart';
@@ -7,6 +8,50 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/screens/sftp_batch_operations.dart';
 import 'package:path/path.dart' as path;
+
+/// How [report] looks to the user, one entry per file.
+List<(String, SftpBatchOutcome, String?)> _shown(SftpBatchReport report) => [
+  for (final result in report.results)
+    (result.name, result.outcome, result.detail),
+];
+
+/// Starts a batch of [count] files that each end when their gate completes.
+({
+  Future<SftpBatchReport> report,
+  SftpBatchProgress progress,
+  List<int> started,
+  List<Completer<void>> gates,
+})
+_gatedBatch(
+  int count, {
+  bool stopOnFailure = false,
+  int maxConcurrent = 4,
+  int? Function(int item)? sizeOf,
+  int maxBytesInFlight = 0,
+  Object Function(int item)? targetOf,
+}) {
+  final progress = SftpBatchProgress(verb: 'Uploading', total: count);
+  final started = <int>[];
+  final gates = [for (var i = 0; i < count; i++) Completer<void>()];
+  final report = runSftpBatch<int>(
+    items: [for (var i = 0; i < count; i++) i],
+    nameOf: (item) => 'f$item',
+    progress: progress,
+    stopOnFailure: stopOnFailure,
+    maxConcurrent: maxConcurrent,
+    sizeOf: sizeOf,
+    maxBytesInFlight: maxBytesInFlight,
+    targetOf: targetOf,
+    run: (item, _) {
+      started.add(item);
+      return gates[item].future;
+    },
+  );
+  return (report: report, progress: progress, started: started, gates: gates);
+}
+
+// ignore: only_throw_errors, dartssh2 models protocol errors this way.
+Never _refuse() => throw SftpStatusError(SftpStatusCode.failure, 'Failure');
 
 /// Registers tests from sftp_batch_operations_test.dart.
 void registerPresentationScreensSftpBatchOperationsTests() {
@@ -152,10 +197,318 @@ void registerPresentationScreensSftpBatchOperationsTests() {
       });
     });
 
+    group('runSftpBatch with several files at once', () {
+      test('reports the same as one at a time, on random batches', () async {
+        for (var seed = 0; seed < 200; seed++) {
+          final random = Random(seed);
+          final count = random.nextInt(50);
+          final kinds = [for (var i = 0; i < count; i++) random.nextInt(8)];
+          final waits = [for (var i = 0; i < count; i++) random.nextInt(5)];
+          final sizes = [
+            for (var i = 0; i < count; i++)
+              if (random.nextInt(9) == 0) null else random.nextInt(400),
+          ];
+          final targets = [for (var i = 0; i < count; i++) random.nextInt(20)];
+          final cancelAt = seed % 3 == 0 ? random.nextInt(count + 1) : -1;
+          final stopOnFailure = seed.isOdd;
+          Future<(SftpBatchReport, Set<int>)> go(int maxConcurrent) async {
+            final progress = SftpBatchProgress(verb: 'x', total: count);
+            var fraction = 0.0;
+            var ended = 0;
+            progress.addListener(() {
+              expect(progress.fraction, greaterThanOrEqualTo(fraction));
+              expect(progress.endedCount, greaterThanOrEqualTo(ended));
+              fraction = progress.fraction;
+              ended = progress.endedCount;
+            });
+            final completed = <int>{};
+            final running = <int>{};
+            final report = await runSftpBatch<int>(
+              items: [for (var i = 0; i < count; i++) i],
+              nameOf: (item) => '$item',
+              progress: progress,
+              stopOnFailure: stopOnFailure,
+              maxConcurrent: maxConcurrent,
+              maxBytesInFlight: 1000,
+              sizeOf: (item) => sizes[item],
+              targetOf: (item) => targets[item],
+              run: (item, _) async {
+                expect(progress.cancelRequested, isFalse);
+                running.add(item);
+                expect(running.length, lessThanOrEqualTo(maxConcurrent));
+                if (running.length > 1) {
+                  expect(
+                    running.fold(0, (sum, i) => sum + (sizes[i] ?? 1000)),
+                    lessThanOrEqualTo(1000),
+                  );
+                }
+                expect(
+                  running.map((i) => targets[i]).toSet().length,
+                  running.length,
+                );
+                for (var step = 0; step < waits[item]; step++) {
+                  await Future<void>.value();
+                  progress.updateBytes(item, step * 100);
+                }
+                running.remove(item);
+                if (item == cancelAt) progress.cancel();
+                if (kinds[item] == 0) throw SftpBatchItemFailure('no $item');
+                if (kinds[item] == 1) throw const SftpBatchItemSkipped('skip');
+                if (kinds[item] == 2) _refuse();
+                completed.add(item);
+              },
+            );
+            // Nothing outlives the batch.
+            expect(running, isEmpty);
+            if (report.allDone) expect(progress.fraction, 1);
+            return (report, completed);
+          }
+
+          final (one, _) = await go(1);
+          final (several, completed) = await go(16);
+          expect(
+            [for (final result in several.results) result.name],
+            [for (var i = 0; i < count; i++) '$i'],
+          );
+          // Exactly the files that completed are called done.
+          expect(
+            {
+              for (final (index, result) in several.results.indexed)
+                if (result.outcome == SftpBatchOutcome.done) index,
+            },
+            completed,
+            reason: 'seed $seed',
+          );
+          if (cancelAt < 0) {
+            expect(several.firstError == null, one.firstError == null);
+            if (!stopOnFailure) {
+              expect(_shown(several), _shown(one), reason: 'seed $seed');
+            }
+          }
+        }
+      });
+
+      test('Cancel starts nothing more and keeps files that finish', () async {
+        final batch = _gatedBatch(10);
+        expect(batch.started, [0, 1, 2, 3]);
+        batch.gates[1].complete();
+        await pumpEventQueue();
+        expect(batch.started, [0, 1, 2, 3, 4]);
+
+        batch.progress.cancel();
+        batch.gates[0].complete();
+        batch.gates[2].completeError(const SftpBatchCancelledException());
+        batch.gates[3].completeError(const SftpBatchItemFailure('broke'));
+        batch.gates[4].complete();
+        final report = await batch.report;
+
+        expect(batch.started, [0, 1, 2, 3, 4]);
+        expect(report.cancelled, isTrue);
+        expect(_shown(report), [
+          ('f0', SftpBatchOutcome.done, null),
+          ('f1', SftpBatchOutcome.done, null),
+          ('f2', SftpBatchOutcome.skipped, 'Cancelled'),
+          ('f3', SftpBatchOutcome.failed, 'broke'),
+          ('f4', SftpBatchOutcome.done, null),
+          for (var i = 5; i < 10; i++)
+            ('f$i', SftpBatchOutcome.skipped, 'Cancelled'),
+        ]);
+      });
+
+      test(
+        'the first file runs alone when a failure stops the batch',
+        () async {
+          final batch = _gatedBatch(6, stopOnFailure: true);
+          expect(batch.started, [0]);
+          batch.gates[0].completeError(TimeoutException('slow'));
+          expect(_shown(await batch.report), [
+            ('f0', SftpBatchOutcome.failed, 'Timed out'),
+            for (var i = 1; i < 6; i++)
+              ('f$i', SftpBatchOutcome.skipped, 'Not attempted'),
+          ]);
+        },
+      );
+
+      test('a failure lets started files end and starts no others', () async {
+        final batch = _gatedBatch(8, stopOnFailure: true);
+        batch.gates[0].complete();
+        await pumpEventQueue();
+        expect(batch.started, [0, 1, 2, 3, 4]);
+        batch.gates[2].completeError(TimeoutException('slow'));
+        await pumpEventQueue();
+        batch.gates[1].complete();
+        batch.gates[3].complete();
+        batch.gates[4].complete();
+        final report = await batch.report;
+        expect(batch.started, [0, 1, 2, 3, 4]);
+        expect(report.cancelled, isFalse);
+        expect(_shown(report), [
+          ('f0', SftpBatchOutcome.done, null),
+          ('f1', SftpBatchOutcome.done, null),
+          ('f2', SftpBatchOutcome.failed, 'Timed out'),
+          ('f3', SftpBatchOutcome.done, null),
+          ('f4', SftpBatchOutcome.done, null),
+          for (var i = 5; i < 8; i++)
+            ('f$i', SftpBatchOutcome.skipped, 'Not attempted'),
+        ]);
+      });
+
+      test('large files and files of unknown size run alone', () async {
+        final sizes = [10, 100, null, 40, 60, 1];
+        final batch = _gatedBatch(
+          6,
+          maxBytesInFlight: 100,
+          sizeOf: (item) => sizes[item],
+        );
+        expect(batch.started, [0]);
+        for (final (item, startedThen) in [
+          (0, [0, 1]),
+          (1, [0, 1, 2]),
+          (2, [0, 1, 2, 3, 4]),
+        ]) {
+          batch.gates[item].complete();
+          await pumpEventQueue();
+          expect(batch.started, startedThen);
+        }
+        batch.gates[3].complete();
+        await pumpEventQueue();
+        batch.gates[4].complete();
+        batch.gates[5].complete();
+        expect((await batch.report).allDone, isTrue);
+      });
+
+      test('files with one target run in order', () async {
+        final batch = _gatedBatch(3, targetOf: (item) => item == 2 ? 'b' : 'a');
+        expect(batch.started, [0]);
+        batch.gates[0].complete();
+        await pumpEventQueue();
+        expect(batch.started, [0, 1, 2]);
+        batch.gates[1].complete();
+        batch.gates[2].complete();
+        expect((await batch.report).allDone, isTrue);
+      });
+
+      test('a server with few file handles slows the batch down instead of '
+          'failing it', () async {
+        var open = 0;
+        var refusals = 0;
+        var peakAfterRefusals = 0;
+        final progress = SftpBatchProgress(verb: 'Downloading', total: 60);
+        final report = await runSftpBatch<int>(
+          items: [for (var i = 0; i < 60; i++) i],
+          nameOf: (item) => '$item',
+          progress: progress,
+          stopOnFailure: true,
+          maxConcurrent: 16,
+          run: (item, _) async {
+            await Future<void>.value();
+            if (open == 3) {
+              refusals++;
+              _refuse();
+            }
+            open++;
+            if (item > 40) peakAfterRefusals = max(peakAfterRefusals, open);
+            await pumpEventQueue(times: 3);
+            open--;
+          },
+        );
+        expect(report.allDone, isTrue, reason: '${report.firstError}');
+        expect(refusals, lessThan(25));
+        expect(peakAfterRefusals, 2);
+      });
+
+      test(
+        'a file the server refuses for good fails after one more try',
+        () async {
+          final tries = <int>[];
+          final report = await runSftpBatch<int>(
+            items: [0, 1, 2, 3],
+            nameOf: (item) => '$item',
+            progress: SftpBatchProgress(verb: 'Deleting', total: 4),
+            maxConcurrent: 4,
+            run: (item, _) async {
+              tries.add(item);
+              await Future<void>.value();
+              if (item == 1) _refuse();
+            },
+          );
+          expect(tries, [0, 1, 2, 3, 1]);
+          expect(_shown(report), [
+            ('0', SftpBatchOutcome.done, null),
+            ('1', SftpBatchOutcome.failed, 'The server refused it'),
+            ('2', SftpBatchOutcome.done, null),
+            ('3', SftpBatchOutcome.done, null),
+          ]);
+        },
+      );
+
+      test('a file can ask to run alone', () async {
+        var running = 0;
+        var asked = false;
+        final report = await runSftpBatch<int>(
+          items: [0, 1, 2, 3, 4],
+          nameOf: (item) => '$item',
+          progress: SftpBatchProgress(verb: 'Uploading', total: 5),
+          maxConcurrent: 2,
+          run: (item, _) async {
+            if (item == 1 && !asked) {
+              asked = true;
+              throw const SftpBatchRunAloneException();
+            }
+            running++;
+            if (item == 1) expect(running, 1);
+            await pumpEventQueue(times: 2);
+            if (item == 1) expect(running, 1);
+            running--;
+          },
+        );
+        expect(report.allDone, isTrue);
+      });
+    });
+
+    test('upload targets that may be one file on a host share a key', () {
+      expect(
+        sftpUploadTargetKeys(['Notes.TXT', 'notes.txt', 'notes.txt.', 'b']),
+        ['notes.txt', 'notes.txt', 'notes.txt', 'b'],
+      );
+      final [composed, decomposed, plain] = sftpUploadTargetKeys([
+        'caf\u00e9.txt',
+        'cafe\u0301.txt',
+        'cafe.txt',
+      ]);
+      expect(composed, decomposed);
+      expect(composed, isNot(plain));
+      expect(
+        sftpUploadTargetKeys(['\u5199\u771f.jpg', '\u65c5\u884c.jpg']).toSet(),
+        hasLength(2),
+      );
+    });
+
+    test('progress with several files never goes backwards', () {
+      final progress = SftpBatchProgress(verb: 'Uploading', total: 4)
+        ..start(0, 'a', totalBytes: 100)
+        ..start(1, 'b', totalBytes: 100)
+        ..updateBytes(1, 100);
+      expect(progress.currentName, 'a');
+      expect(progress.endedCount, 0);
+      expect(progress.fraction, closeTo(0.25, 0.001));
+      progress.end(1, again: true);
+      expect(progress.fraction, closeTo(0.25, 0.001));
+      progress
+        ..updateBytes(0, 100)
+        ..end(0);
+      expect(progress.endedCount, 1);
+      progress.start(1, 'b', totalBytes: 100);
+      expect(progress.currentName, 'b');
+      expect(progress.fraction, closeTo(0.25, 0.001));
+    });
+
     test('progress counts bytes of the current item', () {
       final progress = SftpBatchProgress(verb: 'Uploading', total: 2)
+        ..start(0, 'a')
+        ..end(0)
         ..start(1, 'b', totalBytes: 100)
-        ..updateBytes(50);
+        ..updateBytes(1, 50);
       expect(progress.fraction, closeTo(0.75, 0.001));
 
       var cancelled = 0;
@@ -215,6 +568,8 @@ void registerPresentationScreensSftpBatchOperationsTests() {
       tester,
     ) async {
       final progress = SftpBatchProgress(verb: 'Uploading', total: 3)
+        ..start(0, 'first.txt')
+        ..end(0)
         ..start(1, 'second.txt');
       addTearDown(progress.dispose);
       await tester.pumpWidget(
@@ -248,7 +603,7 @@ void registerPresentationScreensSftpBatchOperationsTests() {
     ) async {
       final progress = SftpBatchProgress(verb: 'Uploading', total: 2)
         ..start(0, 'notes.txt')
-        ..finishCurrentItem()
+        ..finishAfterCancel(0)
         ..cancel();
       addTearDown(progress.dispose);
       await tester.pumpWidget(
@@ -260,9 +615,39 @@ void registerPresentationScreensSftpBatchOperationsTests() {
       );
       expect(find.text('cancelling after this file'), findsOneWidget);
 
-      progress.start(1, 'next.txt');
+      progress
+        ..end(0)
+        ..start(1, 'next.txt');
       await tester.pump();
       expect(find.text('cancelling'), findsOneWidget);
+    });
+
+    testWidgets('Cancel names how many files it waits for', (tester) async {
+      final progress = SftpBatchProgress(verb: 'Uploading', total: 9)
+        ..start(0, 'new.txt')
+        ..start(1, 'notes.txt')
+        ..start(2, 'plan.txt')
+        ..finishAfterCancel(1)
+        ..finishAfterCancel(2);
+      addTearDown(progress.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            bottomNavigationBar: SftpBatchProgressBar(progress: progress),
+          ),
+        ),
+      );
+      expect(find.text('uploading 1 of 9'), findsOneWidget);
+      expect(find.text('new.txt'), findsOneWidget);
+
+      progress.cancel();
+      await tester.pump();
+      expect(find.text('cancelling after 2 files'), findsOneWidget);
+      expect(find.text('notes.txt'), findsOneWidget);
+      progress.end(1);
+      await tester.pump();
+      expect(find.text('cancelling after this file'), findsOneWidget);
+      expect(find.text('plan.txt'), findsOneWidget);
     });
 
     test('file name lists stop after a few names', () {

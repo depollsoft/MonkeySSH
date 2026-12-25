@@ -830,7 +830,8 @@ void main() {
       files: {'$_home/README.md': 1, '$_home/docs/README.md': 2},
       directories: {'$_home/docs'},
     );
-    final transfers = _TransferService();
+    // Holds the first download until the second one picked its name.
+    final transfers = _TransferService()..downloadGate = Completer<void>();
     await _pumpBrowser(
       tester,
       _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
@@ -845,6 +846,7 @@ void main() {
     await tester.runAsync(() async {
       await tester.tap(_barAction('Download'));
       for (var i = 0; i < 200 && shared.isEmpty; i++) {
+        if (i == 20) transfers.downloadGate!.complete();
         await tester.pump();
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
@@ -1270,7 +1272,10 @@ void main() {
 
     expect(find.text('Delete results'), findsOneWidget);
     expect(find.text('Failed: Permission denied'), findsOneWidget);
-    expect(find.text('Skipped: Cancelled'), findsOneWidget);
+    // Both removals were sent before Cancel, so they are not called skipped.
+    expect(find.bySemanticsLabel('b.txt, Done'), findsOne);
+    expect(find.bySemanticsLabel('c.txt, Done'), findsOne);
+    expect(find.text('Skipped: Cancelled'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

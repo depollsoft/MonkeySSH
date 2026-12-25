@@ -2006,9 +2006,10 @@ void main() {
                 bytes: Uint8List.fromList([2]),
               ),
               if (hasEarlierSuccess)
+                // Too large to start while the second file uploads.
                 AppPlatformFile(
                   name: 'third.txt',
-                  bytes: Uint8List.fromList([3]),
+                  bytes: Uint8List(RemoteFileService.maxInFlightUploadBytes),
                 ),
             ];
           final previous = FilePickerPlatform.instance;
@@ -2277,9 +2278,10 @@ void main() {
                 bytes: Uint8List.fromList([2]),
               ),
             if (failRead)
+              // Too large to start while the second file uploads.
               AppPlatformFile(
                 name: 'third.txt',
-                bytes: Uint8List.fromList([3]),
+                bytes: Uint8List(RemoteFileService.maxInFlightUploadBytes),
               ),
           ];
           when(sshClient.sftp).thenAnswer((_) async => sftp);
