@@ -401,3 +401,46 @@ func TestAcpSpillFilesEndWithTheBridge(t *testing.T) {
 		t.Fatalf("%d bytes, %d files", bridge.transcript.bytes, len(bridge.transcript.spills))
 	}
 }
+
+// A message is never split between pages, so one with many large pictures
+// loses some of them instead of the connection.
+func TestAcpHistoryPageStaysWithinAWireFrame(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 1, 0)
+	picture := strings.Repeat("x", 900*1024)
+	for range 14 {
+		publishTranscriptTest(t, bridge, historyTestUpdate("root", "agent_message_chunk",
+			fmt.Sprintf(`"messageId":"pictures","content":{"type":"image","mimeType":"image/png","data":%q}`, picture)))
+	}
+	publishHistoryTurns(t, bridge, 1, 1, 0)
+
+	attach := attachHistoryTest(t, bridge)
+	epoch := attach.request(acpHistoryRequest{Op: "index", SessionID: "root"}).Epoch
+	said, from, pictures := []string{}, uint64(0), 0
+	for {
+		page := attach.request(acpHistoryRequest{Op: "page", SessionID: "root", Epoch: epoch, From: from})
+		if page.To <= page.From {
+			break
+		}
+		from = page.To
+		size := 0
+		for _, frame := range page.Frames {
+			size += len(frame)
+			if bytes.Contains(frame, []byte(picture)) {
+				pictures++
+			}
+		}
+		if size > acpMaxFrameBytes/2 {
+			t.Fatalf("page holds %d bytes", size)
+		}
+		said = append(said, historyTestSaid(t, page.Frames)...)
+	}
+	if pictures < 10 || pictures >= 14 {
+		t.Errorf("%d of 14 pictures arrived", pictures)
+	}
+	for _, want := range []string{"answer 0", "prompt 1", "answer 1"} {
+		if !slices.Contains(said, want) {
+			t.Errorf("%q is missing from %q", want, said)
+		}
+	}
+}

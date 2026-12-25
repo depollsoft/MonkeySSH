@@ -26,9 +26,12 @@ const (
 	// compressed, to a fifth or less of this.
 	acpHistoryPageBytes   = 768 * 1024
 	acpHistoryPageEntries = 400
-	acpHistoryPromptRunes = 160
-	acpHistoryPromptsMax  = 5000
-	acpHistoryAnchorsMax  = 64
+	// acpHistoryPageMaxBytes keeps a page that is a single huge message within
+	// one wire frame. The pictures in it hardly compress.
+	acpHistoryPageMaxBytes = acpMaxFrameBytes / 2
+	acpHistoryPromptRunes  = 160
+	acpHistoryPromptsMax   = 5000
+	acpHistoryAnchorsMax   = 64
 )
 
 type acpHistoryRequest struct {
@@ -506,11 +509,16 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 	b.mu.Unlock()
 
 	reply.Frames = make([]json.RawMessage, 0, len(frames))
+	size := 0
 	for _, frame := range frames {
 		if frame.spilled.file != nil {
+			if size+frame.spilled.length > acpHistoryPageMaxBytes {
+				continue
+			}
 			frame.data, _ = frame.spilled.read()
 		}
-		if frame.data != nil {
+		if frame.data != nil && size+len(frame.data) <= acpHistoryPageMaxBytes {
+			size += len(frame.data)
 			reply.Frames = append(reply.Frames, frame.data)
 		}
 	}
