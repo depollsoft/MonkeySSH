@@ -44,6 +44,9 @@ def _check(entry, data):
 
 def _unpack_archive(path, entries):
     """Return the checked helpers that fill the archive at ``path``."""
+    # The offsets alone cannot show that two helpers have swapped names.
+    if tuple(entry['platform'].split('-')[0] for entry in entries) != SYSTEMS:
+        raise ValueError('helpers are not in their archive order')
     end = 0
     for entry in entries:
         if entry['offset'] != end or entry['size'] <= 0:
@@ -142,7 +145,10 @@ if __name__ == '__main__':
         pack(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
         sys.exit()
     try:
-        verify(Path(sys.argv[1]), sys.argv[2])
+        checked, _ = verify(Path(sys.argv[1]), sys.argv[2])
+        # Signing still reads the older layout, but the app bundles only this one.
+        if any(entry['encoding'] != ENCODING for entry in checked['entries']):
+            raise ValueError('payload has an older layout')
     except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError) as error:
         print(f'MonkeyMux assets need rebuilding: {error}', file=sys.stderr)
         sys.exit(1)

@@ -147,9 +147,23 @@ class MonkeyMuxCacheTest(unittest.TestCase):
                             'sha256': hashlib.sha256(data).hexdigest()})
         (old / 'manifest.json').write_text(json.dumps({'version': '1.2.3', 'entries': entries}))
         self.assertEqual(verify(old, '1.2.3')[1], self.helpers)
+        # Signing reads it, but a build must not reuse it: the app would not
+        # find the archives it bundles.
+        script = Path(__file__).resolve().parents[2] / 'scripts/verify_monkeymux_assets.py'
+        for assets, code in [(old, 1), (self.assets, 0)]:
+            result = subprocess.run([sys.executable, script, assets, '1.2.3'], capture_output=True)
+            self.assertEqual(result.returncode, code)
         payload.write_bytes(gzip.compress(b'other'))
         with self.assertRaises(ValueError):
             verify(old, '1.2.3')
+
+    def test_helpers_that_swapped_names_are_rejected(self):
+        entries = {e['platform']: e for e in self.manifest['entries']}
+        entries['linux-amd64']['platform'] = 'darwin-amd64'
+        entries['darwin-amd64']['platform'] = 'linux-amd64'
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, 'order'):
+            verify(self.assets, '1.2.3')
 
     def test_damaged_archives_are_rejected(self):
         archive = self.assets / 'bin/helpers-amd64.xz'
