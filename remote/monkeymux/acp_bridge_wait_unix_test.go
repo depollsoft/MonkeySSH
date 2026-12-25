@@ -4,6 +4,7 @@ package main
 
 import (
 	"io"
+	"net"
 	"testing"
 	"time"
 )
@@ -76,24 +77,30 @@ func TestAcpWaitReturnsWhenTheChatIsStopped(t *testing.T) {
 func TestAcpStatusHoldEndsWithoutAnEndedChat(t *testing.T) {
 	bridge, stop := startTestAcpBridge(t, "sleep 60")
 	defer stop()
-	conn, err := dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	started := time.Now()
-	bridge.waitEnded(conn, 20*time.Millisecond)
-	if time.Since(started) > 5*time.Second {
-		t.Fatal("the hold did not end by itself")
-	}
-	hungUp := make(chan struct{})
-	go func() {
-		defer close(hungUp)
-		bridge.waitEnded(conn, time.Hour)
-	}()
-	_ = conn.Close()
-	select {
-	case <-hungUp:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the hold outlived its connection")
+	for name, hold := range map[string]time.Duration{"hold ends": 20 * time.Millisecond, "helper hangs up": time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			// A pipe has no deadline of its own that could end the hold.
+			helper, server := net.Pipe()
+			defer helper.Close()
+			defer server.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				bridge.waitEnded(server, hold)
+			}()
+			if hold == time.Hour {
+				select {
+				case <-done:
+					t.Fatal("the hold ended while the helper was connected")
+				case <-time.After(50 * time.Millisecond):
+				}
+				_ = helper.Close()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the hold did not end")
+			}
+		})
 	}
 }
