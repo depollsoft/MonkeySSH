@@ -169,8 +169,6 @@ if [ -z "$version_output" ]; then
 fi;
 ''';
 
-final String _defaultPathExport = remoteFastPathPrefix;
-
 /// Startup files whose PATH the host scripts take, in login order. The
 /// last is the interactive file of the user's shell, if bash or zsh.
 const _profileFiles = [
@@ -201,8 +199,10 @@ String _profileSourcing([int index = 0]) {
       'else $rest; fi';
 }
 
-final String _profilePrefix = [
-  _defaultPathExport,
+/// The login PATH setup for host scripts that must find tools installed
+/// through profile files (Homebrew, `~/.local/bin`, nix).
+final String remoteProfilePathPrefix = [
+  remoteFastPathPrefix,
   r'__fl_rc=; case "${SHELL##*/}" in zsh) __fl_rc="$HOME/.zshrc";; ',
   r'bash) __fl_rc="$HOME/.bashrc";; esac; ',
   // The result starts from the current PATH, so it already holds every
@@ -214,12 +214,8 @@ final String _profilePrefix = [
   remoteFallbackPathPrefix,
 ].join();
 
-/// The login PATH setup above, for other host scripts that must find tools
-/// installed through profile files (Homebrew, `~/.local/bin`, nix).
-final String remoteProfilePathPrefix = _profilePrefix;
-
 /// The user's own login PATH: the profile files read from the exec channel's
-/// PATH, without the tool directories [_defaultPathExport] adds, then
+/// PATH, without the tool directories [remoteFastPathPrefix] adds, then
 /// Homebrew and the system directories at the end. An installer that picks
 /// the first suitable bin directory on PATH then picks one the user's shell
 /// searches.
@@ -247,100 +243,8 @@ const _sourceMarker = '__monkeyssh_agent_source__=';
 const _latestMarker = '__monkeyssh_agent_latest__=';
 const _installedMarker = '__monkeyssh_agent_installed__=';
 
-AgentRuntimeDefinition _cliRuntime(
-  AgentLaunchTool tool, {
-  List<String>? executableNames,
-  AgentPackageRegistry? registry,
-  String? packageName,
-  List<String> packageExtras = const [],
-  String? homebrewFormula,
-  String? posixInstallerUrl,
-  String? windowsInstallerUrl,
-  Map<String, String> installerEnvironment = const {},
-  bool installerPicksBinFromPath = false,
-  List<String> selfUpdateArguments = const [],
-  int? backgroundUpdateExitCode,
-  Map<String, String> versionEnvironment = const {},
-  Map<String, String> updateEnvironment = const {},
-  Map<String, String> syncUpdateEnvironment = const {},
-  String? posixVersionFallback,
-  String? repairScript,
-  ({String url, String pattern})? officialVersionLookup,
-  String? windowsOfficialVersionUrl,
-  bool latestVersionUrlPlatformSuffix = false,
-  String? installerUpgradeBelowVersion,
-  ({String belowVersion, String message})? legacyInstallation,
-  ({String marker, String source})? installerLayout,
-  ({String lastVersion, String installMethod})? retiredRegistry,
-  Set<String> selfManagedInstallMethods = const <String>{},
-  String? deprecationMessage,
-  List<String> rejectedResolvedPathSubstrings = const <String>[],
-  RegExp? rejectedVersionOutputPattern,
-}) {
-  final identity = agentDescriptorFor(tool).identity;
-  return AgentRuntimeDefinition(
-    id: 'cli:${identity.usageId}',
-    label: identity.label,
-    kind: AgentRuntimeKind.cli,
-    tool: tool,
-    executableNames: executableNames ?? identity.candidateCommandNames,
-    registry: registry,
-    packageName: packageName,
-    packageExtras: packageExtras,
-    homebrewFormula: homebrewFormula,
-    posixInstallerUrl: posixInstallerUrl,
-    windowsInstallerUrl: windowsInstallerUrl,
-    installerEnvironment: installerEnvironment,
-    installerPicksBinFromPath: installerPicksBinFromPath,
-    selfUpdateArguments: selfUpdateArguments,
-    backgroundUpdateExitCode: backgroundUpdateExitCode,
-    versionEnvironment: versionEnvironment,
-    updateEnvironment: updateEnvironment,
-    syncUpdateEnvironment: syncUpdateEnvironment,
-    posixVersionFallback: posixVersionFallback,
-    repairScript: repairScript,
-    officialVersionLookup: officialVersionLookup,
-    windowsOfficialVersionUrl: windowsOfficialVersionUrl,
-    latestVersionUrlPlatformSuffix: latestVersionUrlPlatformSuffix,
-    installerUpgradeBelowVersion: installerUpgradeBelowVersion,
-    legacyInstallation: legacyInstallation,
-    installerLayout: installerLayout,
-    retiredRegistry: retiredRegistry,
-    selfManagedInstallMethods: selfManagedInstallMethods,
-    deprecated: identity.isDeprecated,
-    deprecationMessage: deprecationMessage ?? identity.deprecationNotice,
-    rejectedResolvedPathSubstrings: rejectedResolvedPathSubstrings,
-    rejectedVersionOutputPattern: rejectedVersionOutputPattern,
-  );
-}
-
-AgentRuntimeDefinition _sharedAcpRuntime(AgentLaunchTool tool) {
-  final identity = agentDescriptorFor(tool).identity;
-  final cli = _cliRuntimeByTool[tool]!;
-  return AgentRuntimeDefinition(
-    id: 'acp:${identity.usageId}',
-    label: '${identity.label} ACP',
-    kind: AgentRuntimeKind.acpAdapter,
-    tool: tool,
-    executableNames: cli.executableNames,
-    registry: cli.registry,
-    packageName: cli.packageName,
-    packageExtras: cli.packageExtras,
-    homebrewFormula: cli.homebrewFormula,
-    posixInstallerUrl: cli.posixInstallerUrl,
-    windowsInstallerUrl: cli.windowsInstallerUrl,
-    installerEnvironment: cli.installerEnvironment,
-    sharesCliInstallation: true,
-    deprecated: cli.deprecated,
-    deprecationMessage: cli.deprecationMessage,
-    rejectedResolvedPathSubstrings: cli.rejectedResolvedPathSubstrings,
-    rejectedVersionOutputPattern: cli.rejectedVersionOutputPattern,
-  );
-}
-
 AgentRuntimeDefinition _standaloneAcpRuntime(
   AgentLaunchTool tool, {
-  required AgentPackageRegistry registry,
   required String packageName,
 }) {
   final identity = agentDescriptorFor(tool).identity;
@@ -350,7 +254,7 @@ AgentRuntimeDefinition _standaloneAcpRuntime(
     kind: AgentRuntimeKind.acpAdapter,
     tool: tool,
     executableNames: identity.acpCandidateExecutableNames,
-    registry: registry,
+    registry: AgentPackageRegistry.npm,
     packageName: packageName,
   );
 }
@@ -358,25 +262,25 @@ AgentRuntimeDefinition _standaloneAcpRuntime(
 /// Supported remote coding-agent CLIs.
 final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
     List<AgentRuntimeDefinition>.unmodifiable([
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.claudeCode,
         registry: AgentPackageRegistry.npm,
         packageName: '@anthropic-ai/claude-code',
         selfUpdateArguments: const ['update'],
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.copilotCli,
         registry: AgentPackageRegistry.npm,
         packageName: '@github/copilot',
         selfUpdateArguments: const ['update'],
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.codex,
         registry: AgentPackageRegistry.npm,
         packageName: '@openai/codex',
         selfUpdateArguments: const ['update'],
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.openCode,
         registry: AgentPackageRegistry.npm,
         packageName: '@opencode/cli',
@@ -385,7 +289,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         repairScript: _openCodeRepairScript,
         legacyInstallation: _openCodeLegacyInstallation,
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.antigravity,
         posixInstallerUrl: 'https://antigravity.google/cli',
         windowsInstallerUrl: 'https://antigravity.google/cli/install.ps1',
@@ -396,7 +300,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         ),
         latestVersionUrlPlatformSuffix: true,
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.cursorAgent,
         executableNames: agentDescriptorFor(AgentLaunchTool.cursorAgent)
             .identity
@@ -406,7 +310,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         rejectedResolvedPathSubstrings: _grokUnifiedBinaryPathSubstrings,
         rejectedVersionOutputPattern: _grokUnifiedVersionOutputPattern,
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.pi,
         // npm installations are still detected and updated in place. New
         // installations use the pi.dev installer, which pins every dependency
@@ -433,7 +337,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
           source: 'Pi installer',
         ),
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.hermes,
         // pipx installations are still detected. New installations use the
         // official installer: a git checkout that `hermes update` keeps
@@ -455,7 +359,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         // A git checkout updates itself, whatever formula Homebrew also lists.
         selfManagedInstallMethods: const {'git'},
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.openclaw,
         // npm installations are still detected and repaired. New installations
         // use the official installer, which also brings in a Node.js new enough
@@ -474,7 +378,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         // helper exits 75: accepted and still running.
         backgroundUpdateExitCode: 75,
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.grokBuild,
         posixInstallerUrl: 'https://x.ai/cli/unified/install.sh',
         windowsInstallerUrl: 'https://x.ai/cli/unified/install.ps1',
@@ -487,7 +391,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         // later updates run `grok update` natively.
         installerUpgradeBelowVersion: '2.0.0',
       ),
-      _cliRuntime(
+      AgentRuntimeDefinition.cli(
         AgentLaunchTool.museCode,
         posixInstallerUrl: 'https://dev.meta.ai/install.sh',
         windowsInstallerUrl: 'https://dev.meta.ai/install.ps1',
@@ -513,45 +417,23 @@ final Map<AgentLaunchTool, AgentRuntimeDefinition> _cliRuntimeByTool =
         ?definition.tool: definition,
     });
 
-/// Supported built-in ACP adapters.
-final List<AgentRuntimeDefinition> agentAcpRuntimeDefinitions =
+/// ACP adapters that require an installation separate from their agent CLI.
+final agentStandaloneAcpRuntimeDefinitions =
     List<AgentRuntimeDefinition>.unmodifiable([
-      _sharedAcpRuntime(AgentLaunchTool.copilotCli),
       _standaloneAcpRuntime(
         AgentLaunchTool.claudeCode,
-        registry: AgentPackageRegistry.npm,
         packageName: '@agentclientprotocol/claude-agent-acp',
       ),
       _standaloneAcpRuntime(
         AgentLaunchTool.codex,
-        registry: AgentPackageRegistry.npm,
         packageName: '@agentclientprotocol/codex-acp',
       ),
-      _sharedAcpRuntime(AgentLaunchTool.openCode),
-      _sharedAcpRuntime(AgentLaunchTool.cursorAgent),
-      _sharedAcpRuntime(AgentLaunchTool.antigravity),
-      _standaloneAcpRuntime(
-        AgentLaunchTool.pi,
-        registry: AgentPackageRegistry.npm,
-        packageName: 'pi-acp',
-      ),
-      _sharedAcpRuntime(AgentLaunchTool.hermes),
-      _sharedAcpRuntime(AgentLaunchTool.openclaw),
-      _sharedAcpRuntime(AgentLaunchTool.grokBuild),
+      _standaloneAcpRuntime(AgentLaunchTool.pi, packageName: 'pi-acp'),
       _standaloneAcpRuntime(
         AgentLaunchTool.museCode,
-        registry: AgentPackageRegistry.npm,
         packageName: '@bex-co/muse-code-acp',
       ),
     ]);
-
-/// ACP adapters that require an installation separate from their agent CLI.
-final agentStandaloneAcpRuntimeDefinitions =
-    List<AgentRuntimeDefinition>.unmodifiable(
-      agentAcpRuntimeDefinitions.where(
-        (definition) => !definition.sharesCliInstallation,
-      ),
-    );
 
 /// All runtimes that need a distinct management row.
 final agentRuntimeDefinitions = List<AgentRuntimeDefinition>.unmodifiable([
@@ -571,11 +453,8 @@ AgentRuntimeDefinition? agentAcpRuntimeDefinitionForProviderId(
 ) {
   final tool = agentToolForBuiltinAcpProviderId(providerId);
   if (tool == null) return null;
-  for (final definition in agentAcpRuntimeDefinitions) {
-    if (definition.tool != tool) continue;
-    return definition.sharesCliInstallation
-        ? _cliRuntimeByTool[tool]
-        : definition;
+  for (final definition in agentStandaloneAcpRuntimeDefinitions) {
+    if (definition.tool == tool) return definition;
   }
   return _cliRuntimeByTool[tool];
 }
@@ -655,7 +534,7 @@ String? buildAgentInstallCommand(
         plainTextOutput: true,
       );
     }
-    return '${_profilePrefix}node -e ${shellEscapePosix(repairScript)} '
+    return '${remoteProfilePathPrefix}node -e ${shellEscapePosix(repairScript)} '
         '${shellEscapePosix(executablePath)}';
   }
   final installerUrl = windows
@@ -694,7 +573,7 @@ String? buildAgentInstallCommand(
         plainTextOutput: true,
       );
     }
-    return '$_profilePrefix${_posixEnvironment(definition.syncUpdateEnvironment)}'
+    return '$remoteProfilePathPrefix${_posixEnvironment(definition.syncUpdateEnvironment)}'
         '${shellEscapePosix(executablePath)} --version';
   }
   // Homebrew owns the files of a copy it installed, and some updaters refuse
@@ -715,17 +594,14 @@ String? buildAgentInstallCommand(
         plainTextOutput: true,
       );
     }
-    final environment = definition.updateEnvironment.isEmpty
-        ? ''
-        : 'env ${_posixEnvironment(definition.updateEnvironment)}';
-    return '$_profilePrefix$environment${shellEscapePosix(executablePath)} '
+    return '$remoteProfilePathPrefix${shellEscapePosix(executablePath)} '
         '${definition.selfUpdateArguments.map(shellEscapePosix).join(' ')}';
   }
   if (update && detectionSource == 'PATH') return null;
   if (update && homebrewCopy) {
     return windows
         ? null
-        : '$_profilePrefix brew upgrade ${shellEscapePosix(formula)}';
+        : '$remoteProfilePathPrefix brew upgrade ${shellEscapePosix(formula)}';
   }
   // A repair finishes the package that is there; it never switches an
   // installation to the official installer.
@@ -797,14 +673,14 @@ String? buildAgentInstallCommand(
   return switch (definition.registry) {
     AgentPackageRegistry.npm =>
       repair
-          ? '$_profilePrefix npm uninstall -g ${shellEscapePosix(package)} && $npmInstall'
-          : '$_profilePrefix $npmInstall',
+          ? '$remoteProfilePathPrefix npm uninstall -g ${shellEscapePosix(package)} && $npmInstall'
+          : '$remoteProfilePathPrefix $npmInstall',
     AgentPackageRegistry.pipx =>
       repair
-          ? '$_profilePrefix ${pipxRepairsFromSpec ? 'pipx install --force ${shellEscapePosix(spec)}' : 'pipx reinstall ${shellEscapePosix(package)}'} || python3 -m pip install --user --upgrade --force-reinstall ${shellEscapePosix(spec)}'
+          ? '$remoteProfilePathPrefix ${pipxRepairsFromSpec ? 'pipx install --force ${shellEscapePosix(spec)}' : 'pipx reinstall ${shellEscapePosix(package)}'} || python3 -m pip install --user --upgrade --force-reinstall ${shellEscapePosix(spec)}'
           : update
-          ? '$_profilePrefix pipx upgrade ${shellEscapePosix(package)} || python3 -m pip install --user --upgrade ${shellEscapePosix(spec)}'
-          : '$_profilePrefix pipx install ${shellEscapePosix(spec)} || python3 -m pip install --user ${shellEscapePosix(spec)}',
+          ? '$remoteProfilePathPrefix pipx upgrade ${shellEscapePosix(package)} || python3 -m pip install --user --upgrade ${shellEscapePosix(spec)}'
+          : '$remoteProfilePathPrefix pipx install ${shellEscapePosix(spec)} || python3 -m pip install --user ${shellEscapePosix(spec)}',
     null => null,
   };
 }
@@ -820,7 +696,7 @@ class AgentProbeTimeouts {
     this.metadataProbePerBatch = const Duration(seconds: 10),
     this.usageProbe = const Duration(seconds: 14),
     this.usageReset = const Duration(seconds: 32),
-    this.install = const Duration(seconds: 18),
+    this.usageRead = const Duration(seconds: 18),
     this.defaultRun = const Duration(seconds: 15),
   });
 
@@ -846,8 +722,8 @@ class AgentProbeTimeouts {
   /// Covers preflight and claim (Codex 12 + 12s, Claude 8 + 18s) and startup.
   final Duration usageReset;
 
-  /// Timeout for an install-related probe.
-  final Duration install;
+  /// Timeout for one command that reads usage.
+  final Duration usageRead;
 
   /// Default command and exec-channel opening timeout.
   final Duration defaultRun;
@@ -1257,8 +1133,8 @@ class AgentManagementService {
   }
 
   String? _cachedResolvedPath(SshSession session) {
-    // Only cache PATH on POSIX: `_profilePrefix` extracts only PATH from a
-    // subshell, whereas Windows PowerShell profiles can set other `$env:*`
+    // Only cache PATH on POSIX: `remoteProfilePathPrefix` extracts only PATH
+    // from a subshell, whereas Windows PowerShell profiles can set other `$env:*`
     // variables (such as `NPM_CONFIG_REGISTRY` or `CLAUDE_CONFIG_DIR`).
     if (session.remoteIsWindows) return null;
     final cached = _resolvedPathCache[session];
@@ -2320,7 +2196,7 @@ class AgentManagementService {
       cache[tool] = runtime;
     }
     if (!runtimeCurrent()) return null;
-    final usage = await _readUsageWhenCurrent(
+    final usage = await readUsage(
       session,
       [runtime.runtime],
       shouldContinue: runtimeCurrent,
@@ -2450,20 +2326,6 @@ class AgentManagementService {
   /// When [onUpdate] is provided, cached results and streaming SSH responses
   /// are delivered per agent as each provider finishes.
   Future<Map<String, AgentUsage>> readUsage(
-    SshSession session,
-    List<AgentRuntimeInfo> runtimes, {
-    bool forceRefresh = false,
-    bool Function()? shouldContinue,
-    void Function(Map<String, AgentUsage>)? onUpdate,
-  }) => _readUsageWhenCurrent(
-    session,
-    runtimes,
-    forceRefresh: forceRefresh,
-    shouldContinue: shouldContinue,
-    onUpdate: onUpdate,
-  );
-
-  Future<Map<String, AgentUsage>> _readUsageWhenCurrent(
     SshSession session,
     List<AgentRuntimeInfo> runtimes, {
     bool forceRefresh = false,
@@ -2612,23 +2474,6 @@ class AgentManagementService {
     return (source: source, sha256Hex: sha256Hex);
   }
 
-  String _buildCachedPosixUsageCommand({
-    required String sha256Hex,
-    required Map<String, String> agents,
-    Map<String, String> versions = const {},
-    String? resolvedPath,
-  }) =>
-      '${_posixPathPrefix(resolvedPath)}${buildCachedPosixAgentUsageCommand(sha256Hex: sha256Hex, agents: agents, versions: versions)}';
-
-  String _buildBootstrapPosixUsageCommand({
-    required String source,
-    required String sha256Hex,
-    required Map<String, String> agents,
-    Map<String, String> versions = const {},
-    String? resolvedPath,
-  }) =>
-      '${_posixPathPrefix(resolvedPath)}${buildBootstrapPosixAgentUsageCommand(source: source, sha256Hex: sha256Hex, agents: agents, versions: versions)}';
-
   Future<Map<String, AgentUsage>> _readUsage(
     SshSession session,
     List<AgentRuntimeInfo> runtimes, {
@@ -2742,29 +2587,20 @@ class AgentManagementService {
       if (!shouldContinue()) throw const _UsageReadCancelled();
       final source = probe.source;
       final sha256Hex = probe.sha256Hex;
-      final resolvedPath = _cachedResolvedPath(session);
+      final pathPrefix = _posixPathPrefix(_cachedResolvedPath(session));
       final pendingVersions = <String, String>{
         for (final id in pending.keys) id: ?selectedVersions[id],
       };
+      String bootstrapCommand() =>
+          '$pathPrefix${buildBootstrapPosixAgentUsageCommand(source: source, sha256Hex: sha256Hex, agents: pending, versions: pendingVersions)}';
       final cachedOnRemote =
           !session.remoteIsWindows &&
           _remoteCachedUsageProbeSha[session.connectionId] == sha256Hex;
       final command = session.remoteIsWindows
           ? buildWindowsAgentUsageCommand(pending, versions: pendingVersions)
           : cachedOnRemote
-          ? _buildCachedPosixUsageCommand(
-              sha256Hex: sha256Hex,
-              agents: pending,
-              versions: pendingVersions,
-              resolvedPath: resolvedPath,
-            )
-          : _buildBootstrapPosixUsageCommand(
-              source: source,
-              sha256Hex: sha256Hex,
-              agents: pending,
-              versions: pendingVersions,
-              resolvedPath: resolvedPath,
-            );
+          ? '$pathPrefix${buildCachedPosixAgentUsageCommand(sha256Hex: sha256Hex, agents: pending, versions: pendingVersions)}'
+          : bootstrapCommand();
       final streamedValues = <String, AgentUsage>{};
       final lineBuffer = StringBuffer();
       var discardingOversizedLine = false;
@@ -2836,7 +2672,7 @@ class AgentManagementService {
         input: session.remoteIsWindows
             ? Uint8List.fromList(utf8.encode('$source\n'))
             : null,
-        timeout: _timeouts.install,
+        timeout: _timeouts.usageRead,
         keepPartialOutputOnTimeout: true,
         shouldContinue: shouldContinue,
         stdoutOnlyOutput: true,
@@ -2850,14 +2686,8 @@ class AgentManagementService {
         discardingOversizedLine = false;
         response = await _run(
           session,
-          _buildBootstrapPosixUsageCommand(
-            source: source,
-            sha256Hex: sha256Hex,
-            agents: pending,
-            versions: pendingVersions,
-            resolvedPath: resolvedPath,
-          ),
-          timeout: _timeouts.install,
+          bootstrapCommand(),
+          timeout: _timeouts.usageRead,
           keepPartialOutputOnTimeout: true,
           shouldContinue: shouldContinue,
           stdoutOnlyOutput: true,
@@ -3336,7 +3166,6 @@ class AgentManagementService {
     required Duration timeout,
     required SshExecPriority priority,
     String? stdin,
-    ValueChanged<String>? onOutput,
     ValueChanged<String>? onStdoutChunk,
     bool stdoutOnlyOutput = false,
     bool streamOutput = false,
@@ -3369,12 +3198,10 @@ class AgentManagementService {
                   stdoutOnly: stdoutOnlyOutput,
                   onStdoutChunk: (chunk) {
                     streamedSoFar.write(chunk);
-                    onOutput?.call(chunk);
                     onStdoutChunk?.call(chunk);
                   },
                   onStderrChunk: (chunk) {
                     if (!stdoutOnlyOutput) streamedSoFar.write(chunk);
-                    onOutput?.call(chunk);
                   },
                 )
                 .timeout(clientTimeout)
@@ -3392,9 +3219,6 @@ class AgentManagementService {
                 .timeout(clientTimeout);
       if (result.timedOut && !keepPartialOutputOnTimeout) {
         throw TimeoutException('MonkeyMux command timed out', timeout);
-      }
-      if (!streamOutput && onOutput != null && result.output.isNotEmpty) {
-        onOutput(result.output);
       }
       final exitCode = result.exitCode;
       return AgentRuntimeActionResult(
@@ -3629,7 +3453,6 @@ class AgentManagementService {
         command,
         timeout: runTimeout,
         priority: priority,
-        onOutput: onOutput,
         keepPartialOutputOnTimeout: keepPartialOutputOnTimeout,
         shouldContinue: shouldContinue,
       );
@@ -3773,7 +3596,7 @@ String _posixPathPrefix(String? resolvedPath) =>
         !resolvedPath.contains('\n') &&
         !resolvedPath.contains('\r')
     ? 'export PATH=${shellEscapePosix(resolvedPath)}; '
-    : _profilePrefix;
+    : remoteProfilePathPrefix;
 
 String? _extractResolvedPath(String output) =>
     _extractMarkerValue(output, _envPathMarker, trim: false);
@@ -3783,10 +3606,7 @@ String? _extractMarkerValue(String output, String marker, {bool trim = true}) {
     if (!rawLine.startsWith(marker)) continue;
     final rawValue = rawLine.substring(marker.length);
     final value = trim ? rawValue.trim() : rawValue;
-    if (value.isNotEmpty &&
-        !value.contains('\x00') &&
-        !value.contains('\r') &&
-        !value.contains('\n')) {
+    if (value.isNotEmpty && !value.contains('\x00')) {
       return value;
     }
   }
@@ -4215,12 +4035,6 @@ String buildAgentMetadataProbeCommand(
           '[void]\$__flOut.AppendLine(${powerShellSingleQuote('$_sourceMarker pipx')});'
           r'$__flInstalled=($__flLine.Trim() -split "\s+")[1]};',
         );
-        if (needsLatest(definition) &&
-            definition.officialVersionLookup == null) {
-          body.write(
-            '\$__flLatest=Invoke-AgentProbe ${powerShellSingleQuote('& py -m pip index versions ${powerShellSingleQuote(package)} --retries 0 --timeout 3 2>\$null; exit \$LASTEXITCODE')};',
-          );
-        }
         if (httpLookup != null) body.write(httpLookup);
       } else if (httpLookup != null) {
         body.write(httpLookup);
@@ -4380,15 +4194,6 @@ String buildAgentMetadataProbeCommand(
         'if [ -z "\$__fl_latest" ]; then $npmView fi; '
         'fi; ',
       );
-    } else if (package != null &&
-        definition.registry == AgentPackageRegistry.pipx &&
-        definition.officialVersionLookup == null) {
-      command.write(
-        '__fl_latest=\$(__fl_agent_version python3 -m pip index versions ${shellEscapePosix(package)} 2>/dev/null | head -n 1); ',
-      );
-      if (curlSnippet != null) {
-        command.write('if [ -z "\$__fl_latest" ]; then $curlSnippet fi; ');
-      }
     } else if (curlSnippet != null) {
       command.write(curlSnippet);
     }
@@ -4886,7 +4691,7 @@ String _buildOfficialAgentInstallerCommand(
       r'rm -f "$__fl_file"; exit "$__fl_code"';
   final run =
       '${_posixEnvironment(environment)}sh -c ${shellEscapePosix(script)}';
-  if (!userPath) return '$_profilePrefix$run';
+  if (!userPath) return '$remoteProfilePathPrefix$run';
   final targetBinary = binaryName ?? 'agent';
   // Debian and Ubuntu profiles add ~/.local/bin only once it exists, so it
   // exists while they are read and is removed again if nothing went in.

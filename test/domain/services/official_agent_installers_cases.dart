@@ -42,7 +42,7 @@ void registerDomainServicesOfficialAgentInstallersTests() {
     test('every supported runtime has an installer on supported platforms', () {
       for (final definition in [
         ...agentCliRuntimeDefinitions,
-        ...agentAcpRuntimeDefinitions,
+        ...agentStandaloneAcpRuntimeDefinitions,
       ]) {
         if (definition.deprecated) {
           expect(
