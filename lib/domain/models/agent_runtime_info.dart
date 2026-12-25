@@ -51,7 +51,6 @@ class AgentRuntimeDefinition {
     required this.kind,
     required this.executableNames,
     this.tool,
-    this.versionArguments = const ['--version'],
     this.registry,
     this.packageName,
     this.packageExtras = const [],
@@ -96,9 +95,6 @@ class AgentRuntimeDefinition {
 
   /// Executable names checked on the remote PATH, in priority order.
   final List<String> executableNames;
-
-  /// Arguments used to read the installed version.
-  final List<String> versionArguments;
 
   /// Registry used for latest-version checks and installation.
   final AgentPackageRegistry? registry;
@@ -158,7 +154,7 @@ class AgentRuntimeDefinition {
 
   /// Environment that makes the launcher's own version probe perform a
   /// synchronous update. When set, the launcher owns updates: MonkeySSH runs
-  /// `<executable> versionArguments` with this environment instead of
+  /// `<executable> --version` with this environment instead of
   /// installing a second copy.
   final Map<String, String> syncUpdateEnvironment;
 

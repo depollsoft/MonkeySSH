@@ -1,6 +1,6 @@
 import 'package:flutter/foundation.dart';
 
-import '../models/acp_provider.dart';
+import '../models/agent_catalog.dart';
 import 'shell_quoting.dart';
 import 'windows_remote_powershell.dart';
 
@@ -45,14 +45,14 @@ class AcpLaunchProfile {
 
 /// Builds a bounded, read-only remote command that enumerates launch profiles.
 String buildAcpLaunchProfileDiscoveryCommand({
-  required AcpLaunchProfileSupport support,
+  required AgentLaunchProfileConfig support,
   required bool isWindows,
 }) => switch (support.discoveryKind) {
-  AcpLaunchProfileDiscoveryKind.nestedProfileDirectories =>
+  AgentLaunchProfileDiscoveryKind.nestedProfileDirectories =>
     isWindows
         ? _buildWindowsNestedProfilesCommand(support)
         : _buildPosixNestedProfilesCommand(support),
-  AcpLaunchProfileDiscoveryKind.homeDirectoryPrefix =>
+  AgentLaunchProfileDiscoveryKind.homeDirectoryPrefix =>
     isWindows
         ? _buildWindowsHomePrefixCommand(support)
         : _buildPosixHomePrefixCommand(support),
@@ -61,12 +61,12 @@ String buildAcpLaunchProfileDiscoveryCommand({
 /// Parses profile discovery output, rejecting malformed or unsafe names.
 List<AcpLaunchProfile> parseAcpLaunchProfiles(
   String output,
-  AcpLaunchProfileSupport support,
+  AgentLaunchProfileConfig support,
 ) {
   final profiles = <String?, AcpLaunchProfile>{};
 
   void add(String? argument, {required bool active}) {
-    if (argument != null && !isValidAcpLaunchProfileName(argument)) return;
+    if (argument != null && !isValidAgentLaunchProfileName(argument)) return;
     final existing = profiles[argument];
     final label = argument == null || argument == support.defaultProfileArgument
         ? 'Default'
@@ -87,9 +87,9 @@ List<AcpLaunchProfile> parseAcpLaunchProfiles(
   }
 
   final defaultArgument = switch (support.discoveryKind) {
-    AcpLaunchProfileDiscoveryKind.nestedProfileDirectories =>
+    AgentLaunchProfileDiscoveryKind.nestedProfileDirectories =>
       support.defaultProfileArgument,
-    AcpLaunchProfileDiscoveryKind.homeDirectoryPrefix => null,
+    AgentLaunchProfileDiscoveryKind.homeDirectoryPrefix => null,
   };
   if (!profiles.containsKey(defaultArgument)) {
     add(defaultArgument, active: false);
@@ -116,7 +116,7 @@ typedef _NestedProfileMetadata = ({
 });
 
 _NestedProfileMetadata _requireNestedProfileMetadata(
-  AcpLaunchProfileSupport support,
+  AgentLaunchProfileConfig support,
 ) {
   final environment = support.profileHomeEnvironmentVariable;
   final homeDirectory = support.defaultProfileHomeDirectory;
@@ -139,7 +139,7 @@ _NestedProfileMetadata _requireNestedProfileMetadata(
   );
 }
 
-String _buildPosixNestedProfilesCommand(AcpLaunchProfileSupport support) {
+String _buildPosixNestedProfilesCommand(AgentLaunchProfileConfig support) {
   final metadata = _requireNestedProfileMetadata(support);
   final quotedMarker = shellEscapePosixArg(_profileMarker);
   final quotedEnvironment = shellEscapePosixArg(metadata.environment);
@@ -174,7 +174,7 @@ String _buildPosixNestedProfilesCommand(AcpLaunchProfileSupport support) {
       r'"$__fl_profile_name" "$__fl_profile_flag"; done';
 }
 
-String _buildPosixHomePrefixCommand(AcpLaunchProfileSupport support) {
+String _buildPosixHomePrefixCommand(AgentLaunchProfileConfig support) {
   final prefix = support.homeDirectoryPrefix;
   if (prefix == null || prefix.isEmpty) {
     throw const FormatException('Profile directory prefix is required');
@@ -190,7 +190,7 @@ String _buildPosixHomePrefixCommand(AcpLaunchProfileSupport support) {
       r'"$__fl_profile_name"; done';
 }
 
-String _buildWindowsNestedProfilesCommand(AcpLaunchProfileSupport support) {
+String _buildWindowsNestedProfilesCommand(AgentLaunchProfileConfig support) {
   final metadata = _requireNestedProfileMetadata(support);
   final env = powerShellSingleQuote(metadata.environment);
   final home = powerShellSingleQuote(metadata.homeDirectory);
@@ -222,7 +222,7 @@ String _buildWindowsNestedProfilesCommand(AcpLaunchProfileSupport support) {
   return buildWindowsPowerShellCommand(powerShellUtf8OutputScript(body));
 }
 
-String _buildWindowsHomePrefixCommand(AcpLaunchProfileSupport support) {
+String _buildWindowsHomePrefixCommand(AgentLaunchProfileConfig support) {
   final prefix = support.homeDirectoryPrefix;
   if (prefix == null || prefix.isEmpty) {
     throw const FormatException('Profile directory prefix is required');

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
@@ -83,10 +84,7 @@ void registerDomainServicesMuseCodeTests() {
     test(
       'Muse native chat uses a pinned separate adapter and terminal login',
       () {
-        expect(
-          agentLaunchToolForBuiltinAcpProviderId(acpMuseCodeProvider.id),
-          tool,
-        );
+        expect(agentToolForBuiltinAcpProviderId(acpMuseCodeProvider.id), tool);
         expect(acpMuseCodeProvider.launchCommand.argv, ['muse-code-acp']);
         expect(acpMuseCodeProvider.adapterFallbackCommand!.argv, [
           'npx',

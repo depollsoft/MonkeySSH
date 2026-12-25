@@ -48,7 +48,6 @@ final class AcpHandoffAgent {
     this.safeCommand,
     this.launchCommand,
     this.aliases = const <String>[],
-    this.commandIsSafe = false,
   }) : problem = null,
        transientFailure = false;
 
@@ -63,8 +62,7 @@ final class AcpHandoffAgent {
     this.transientFailure = false,
   }) : command = null,
        safeCommand = null,
-       launchCommand = null,
-       commandIsSafe = true;
+       launchCommand = null;
 
   /// Short id an agent names it by, for example `codex`.
   final String id;
@@ -95,27 +93,6 @@ final class AcpHandoffAgent {
   /// Whether [problem] came from a transient probe error rather than a
   /// confirmed missing installation, so callers avoid caching it.
   final bool transientFailure;
-
-  /// Whether [command] itself was built without permissive YOLO flags.
-  final bool commandIsSafe;
-
-  /// Returns an Ask-mode copy of this agent using [safeCommand] when present
-  /// or [command] when [commandIsSafe] is true, or `null` when no safe command
-  /// is known.
-  AcpHandoffAgent? toSafeAgent() {
-    if (command == null) return this;
-    if (safeCommand case final safe?) {
-      return AcpHandoffAgent(
-        id: id,
-        providerId: providerId,
-        label: label,
-        aliases: aliases,
-        command: safe,
-        commandIsSafe: true,
-      );
-    }
-    return commandIsSafe ? this : null;
-  }
 
   /// The wire form.
   AcpJsonMap toJson() => <String, Object?>{
@@ -966,12 +943,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
   // If even the newest single item exceeded the budget, clip it so we still
   // carry meaningful context rather than dropping everything.
   if (!chosen.any((picked) => picked)) {
-    final fallbackIndex = math.max(
-      0,
-      lastOf(AcpHandoffItemKind.agent) >= 0
-          ? lastOf(AcpHandoffItemKind.agent)
-          : items.length - 1,
-    );
+    final lastAgent = lastOf(AcpHandoffItemKind.agent);
+    final fallbackIndex = lastAgent >= 0 ? lastAgent : items.length - 1;
     final clipped = _clipUtf8Bytes(
       formatted[fallbackIndex],
       math.max(256, remaining - 2),

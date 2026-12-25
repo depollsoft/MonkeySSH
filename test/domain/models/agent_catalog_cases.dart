@@ -90,7 +90,6 @@ void registerDomainModelsAgentCatalogTests() {
         // Push labels & lookup parity.
         expect(pushAgentLabels[wireId], pushLabel);
         expect(agentDescriptorForWireId(wireId), same(descriptor));
-        expect(agentDescriptorForUsageId(usageId), same(descriptor));
         expect(
           agentDescriptorForHandoffId(identity.handoffId),
           same(descriptor),

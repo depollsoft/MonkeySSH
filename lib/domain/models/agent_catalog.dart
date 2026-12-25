@@ -565,7 +565,6 @@ final class AgentUsageSpec {
   const AgentUsageSpec({
     this.refreshInterval = const Duration(minutes: 5),
     this.ringStrategy = const NoUsageRingsStrategy(),
-    this.supportsModelProvider = false,
   });
 
   /// How long a quota read is reused before polling the provider again.
@@ -573,10 +572,6 @@ final class AgentUsageSpec {
 
   /// How reported quota windows project onto icon usage rings.
   final AgentUsageRingStrategy ringStrategy;
-
-  /// Whether this agent's usage rings are scoped by an active model provider
-  /// reported by the session (for example `provider/model`).
-  final bool supportsModelProvider;
 }
 
 /// Complete domain descriptor for one supported coding agent.
@@ -961,7 +956,6 @@ final _piDescriptor = AgentDescriptor(
       providerLabels: kPiUsageProviders,
       accountWindowProviders: kPiAccountWindowProviders,
     ),
-    supportsModelProvider: true,
   ),
 );
 
@@ -1157,11 +1151,6 @@ final Map<String, AgentDescriptor> _descriptorsByWireId = Map.unmodifiable({
   for (final descriptor in agentCatalog) descriptor.identity.wireId: descriptor,
 });
 
-final Map<String, AgentDescriptor> _descriptorsByUsageId = Map.unmodifiable({
-  for (final descriptor in agentCatalog)
-    descriptor.identity.usageId: descriptor,
-});
-
 final Map<String, AgentDescriptor> _descriptorsByHandoffId = Map.unmodifiable({
   for (final descriptor in agentCatalog)
     descriptor.identity.handoffId: descriptor,
@@ -1225,13 +1214,6 @@ AgentDescriptor? agentDescriptorForWireId(String? wireId) {
   final normalized = wireId?.trim();
   if (normalized == null || normalized.isEmpty) return null;
   return _descriptorsByWireId[normalized];
-}
-
-/// Resolves an [AgentDescriptor] from its quota-probe / runtime usage ID.
-AgentDescriptor? agentDescriptorForUsageId(String? usageId) {
-  final normalized = usageId?.trim();
-  if (normalized == null || normalized.isEmpty) return null;
-  return _descriptorsByUsageId[normalized];
 }
 
 /// Resolves an [AgentDescriptor] from its short handoff ID.

@@ -39,6 +39,7 @@ import '../models/acp_tool_subject.dart';
 import '../models/acp_updates.dart';
 import '../models/acp_usage_limit.dart';
 import '../models/acp_writer_lease.dart';
+import '../models/agent_catalog.dart';
 import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
@@ -4071,7 +4072,7 @@ class AcpSessionManager {
         argv.length >= 3 &&
         (argv[1] == support.profileOption ||
             argv[1] == support.shortProfileOption) &&
-        isValidAcpLaunchProfileName(argv[2])) {
+        isValidAgentLaunchProfileName(argv[2])) {
       return argv[2];
     }
     final label = (controller?.state ?? state.byKeyValue(key.value))
@@ -4082,7 +4083,7 @@ class AcpSessionManager {
     if (!label.startsWith(prefix)) return null;
     final suffix = label.substring(prefix.length).trim();
     if (suffix == 'Default') return support.defaultProfileArgument;
-    if (isValidAcpLaunchProfileName(suffix)) return suffix;
+    if (isValidAgentLaunchProfileName(suffix)) return suffix;
     return null;
   }
 

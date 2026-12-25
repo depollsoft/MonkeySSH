@@ -156,7 +156,6 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
           command: command,
           safeCommand: safeCommand,
           launchCommand: launch,
-          commandIsSafe: !startInYoloMode || safeCommand == null,
         );
       }
     } on Object {

@@ -200,7 +200,7 @@ class AcpRegistryService {
 
       final AcpRegistryCatalog catalog;
       try {
-        catalog = AcpRegistryCatalog.fromJson(decoded, skipInvalidAgents: true);
+        catalog = AcpRegistryCatalog.fromJson(decoded);
       } on FormatException {
         _logFailure(errorType: 'invalid_schema');
         throw const AcpRegistryFetchException(

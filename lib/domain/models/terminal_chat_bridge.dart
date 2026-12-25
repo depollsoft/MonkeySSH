@@ -252,8 +252,7 @@ const Set<AgentLaunchTool> monkeyMuxDemoteResumableTools = <AgentLaunchTool>{
 
 /// Whether [tool] supports in-place Demote ("Drop to Terminal") via MonkeyMux.
 bool agentToolSupportsMonkeyMuxDemote(AgentLaunchTool tool) =>
-    monkeyMuxDemoteResumableTools.contains(tool) &&
-    agentToolSupportsTerminalResume(tool);
+    monkeyMuxDemoteResumableTools.contains(tool);
 
 /// Evaluates whether a MonkeyMux native ACP [window] can be demoted in place
 /// back into a resumed CLI terminal window.
@@ -292,7 +291,7 @@ TerminalDemoteEligibility evaluateTerminalDemoteEligibility({
     session?.key.acpSessionId,
     window.nativeAcpSessionId,
   );
-  final tool = agentLaunchToolForBuiltinAcpProviderId(providerId);
+  final tool = agentToolForBuiltinAcpProviderId(providerId);
   final sessionId = rawSessionId;
 
   if (tool == null) {

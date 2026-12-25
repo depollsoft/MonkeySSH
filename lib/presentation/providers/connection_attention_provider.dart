@@ -15,11 +15,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/database/database.dart';
-import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
-import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_usage_rings.dart';
 import '../../domain/models/connection_attention.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
@@ -589,8 +588,7 @@ final class WaitingOnYouItem extends WaitingEntry {
   );
 
   @override
-  AgentLaunchTool? get tool =>
-      agentLaunchToolForBuiltinAcpProviderId(key.providerId);
+  AgentLaunchTool? get tool => agentToolForBuiltinAcpProviderId(key.providerId);
 
   /// The session inside its owning terminal, where its MonkeyMux window and
   /// pending request are shown.

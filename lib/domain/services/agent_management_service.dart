@@ -685,18 +685,17 @@ String? buildAgentInstallCommand(
       definition.launcherOwnsUpdates &&
       detectionSource != 'Homebrew') {
     if (executablePath == null) return null;
-    final arguments = definition.versionArguments;
     if (windows) {
       return buildCompactWindowsPowerShellCommand(
         '$powerShellProfilePathPreamble'
         '${_powerShellEnvironment(definition.syncUpdateEnvironment)}'
-        '& ${powerShellSingleQuote(executablePath)} ${arguments.join(' ')}; '
+        '& ${powerShellSingleQuote(executablePath)} --version; '
         r'exit $LASTEXITCODE',
         plainTextOutput: true,
       );
     }
     return '$_profilePrefix${_posixEnvironment(definition.syncUpdateEnvironment)}'
-        '${shellEscapePosix(executablePath)} ${arguments.join(' ')}';
+        '${shellEscapePosix(executablePath)} --version';
   }
   // Homebrew owns the files of a copy it installed, and some updaters refuse
   // one (`hermes update`).
@@ -4592,7 +4591,7 @@ String _buildWindowsProbeBody(AgentRuntimeDefinition definition) {
     '[void]\$__flOut.AppendLine(${powerShellSingleQuote(_pathMarker)} + \$__flCommand.Source);',
     if (definition.kind == AgentRuntimeKind.cli) ...[
       r'''$__flScript = '& ' + (ConvertTo-AgentLiteral $__flCommand.Source) + ' ' ''',
-      '+ ${powerShellSingleQuote(definition.versionArguments.map(powerShellSingleQuote).join(' '))} + ${powerShellSingleQuote(r'; exit $LASTEXITCODE')};',
+      '+ ${powerShellSingleQuote(powerShellSingleQuote('--version'))} + ${powerShellSingleQuote(r'; exit $LASTEXITCODE')};',
       if (definition.versionEnvironment.isNotEmpty)
         '\$__flScript = ${powerShellSingleQuote(_powerShellEnvironment(definition.versionEnvironment))} + \$__flScript;',
       r'$__flVersion = Invoke-AgentProbe $__flScript;',
@@ -4629,9 +4628,7 @@ String _buildPosixProbeBody(
   bool preferVersionCommand = false,
 }) {
   final candidates = definition.executableNames.map(shellEscapePosix).join(' ');
-  final versionArguments = definition.versionArguments
-      .map(shellEscapePosix)
-      .join(' ');
+  final versionArgument = shellEscapePosix('--version');
   final versionEnvironment = definition.versionEnvironment.isEmpty
       ? ''
       : 'env ${_posixEnvironment(definition.versionEnvironment)}';
@@ -4645,7 +4642,7 @@ String _buildPosixProbeBody(
             'if [ -z "\$version_output" ]; then '
             '__fl_version_file=\$(mktemp "\u0024{TMPDIR:-/tmp}/monkeyssh-version.XXXXXX" 2>/dev/null || true); '
             'if [ -n "\$__fl_version_file" ]; then '
-            'if __fl_agent_version $versionEnvironment"\$resolved" $versionArguments >"\$__fl_version_file" 2>&1; then '
+            'if __fl_agent_version $versionEnvironment"\$resolved" $versionArgument >"\$__fl_version_file" 2>&1; then '
             'version_output=\$(head -n 4 "\$__fl_version_file" | tr ${shellEscapePosix(r'\r\n')} ${shellEscapePosix('  ')}); '
             'elif grep -Eiq ${shellEscapePosix(_skippedPostinstallPattern)} "\$__fl_version_file"; then '
             'printf ${shellEscapePosix('$_repairMarker\n')}; '

@@ -13,11 +13,7 @@ export 'agent_catalog.dart' show AcpBuiltinProviderIds;
 
 part 'acp_custom_provider.dart';
 
-/// ID prefix shared by every built-in ACP provider.
-const acpBuiltinProviderIdPrefix = kAgentBuiltinAcpProviderIdPrefix;
-
 const _listEquality = ListEquality<String>();
-const _mapEquality = MapEquality<String, String>();
 
 /// Returns the built-in ACP provider matching [providerId], or `null` for
 /// custom providers and unrecognized IDs.
@@ -39,10 +35,6 @@ bool isAcpCustomProviderId(String providerId) =>
 /// The name of a provider the app defines, or `null` for any other id.
 String? acpAppDefinedProviderLabel(String providerId) =>
     acpBuiltinProviderForId(providerId)?.label;
-
-/// Resolves the terminal-agent identity sharing a built-in ACP provider.
-AgentLaunchTool? agentLaunchToolForBuiltinAcpProviderId(String providerId) =>
-    agentToolForBuiltinAcpProviderId(providerId);
 
 /// Resolves the built-in ACP provider for [tool], if one is registered.
 AcpBuiltinProvider? acpBuiltinProviderForTool(AgentLaunchTool tool) =>
@@ -68,8 +60,7 @@ String? acpProviderIdForAgentLaunchTool(
   return providers
       .firstWhereOrNull(
         (provider) =>
-            (provider is AcpBuiltinProvider && provider.tool == tool) ||
-            agentLaunchToolForBuiltinAcpProviderId(provider.id) == tool ||
+            agentToolForBuiltinAcpProviderId(provider.id) == tool ||
             agentLaunchToolForCommandName(provider.launchCommand.executable) ==
                 tool,
       )
@@ -120,17 +111,14 @@ class AcpLaunchCommand {
 class AcpExecutableProbe {
   /// Creates a new [AcpExecutableProbe].
   ///
-  /// [candidateExecutableNames], [versionArguments],
-  /// [requiredExecutableNames], and [executableOverrideEnvironmentVariables]
-  /// are defensively copied so later mutations to a caller-owned collection
-  /// can never change this probe after construction.
+  /// [candidateExecutableNames], [requiredExecutableNames], and
+  /// [executableOverrideEnvironmentVariables] are defensively copied so later
+  /// mutations to a caller-owned collection can never change this probe.
   AcpExecutableProbe({
     required List<String> candidateExecutableNames,
-    List<String> versionArguments = const ['--version'],
     List<String> requiredExecutableNames = const [],
     Map<String, String> executableOverrideEnvironmentVariables = const {},
   }) : candidateExecutableNames = List.unmodifiable(candidateExecutableNames),
-       versionArguments = List.unmodifiable(versionArguments),
        requiredExecutableNames = List.unmodifiable(requiredExecutableNames),
        executableOverrideEnvironmentVariables = Map.unmodifiable(
          executableOverrideEnvironmentVariables,
@@ -142,57 +130,22 @@ class AcpExecutableProbe {
   /// Commands needed by both the installed adapter and its fallback.
   final List<String> requiredExecutableNames;
 
-  /// Arguments used to probe the resolved executable's version.
-  final List<String> versionArguments;
-
   /// Environment variables that, when set on the host, name the absolute path
   /// to use for an executable instead of the PATH lookup, keyed by executable
   /// name.
   final Map<String, String> executableOverrideEnvironmentVariables;
 
   @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpExecutableProbe &&
-          _listEquality.equals(
-            candidateExecutableNames,
-            other.candidateExecutableNames,
-          ) &&
-          _listEquality.equals(versionArguments, other.versionArguments) &&
-          _listEquality.equals(
-            requiredExecutableNames,
-            other.requiredExecutableNames,
-          ) &&
-          _mapEquality.equals(
-            executableOverrideEnvironmentVariables,
-            other.executableOverrideEnvironmentVariables,
-          );
-
-  @override
-  int get hashCode => Object.hash(
-    _listEquality.hash(candidateExecutableNames),
-    _listEquality.hash(versionArguments),
-    _listEquality.hash(requiredExecutableNames),
-    _mapEquality.hash(executableOverrideEnvironmentVariables),
-  );
-
-  @override
   String toString() =>
       'AcpExecutableProbe(candidates: $candidateExecutableNames)';
 }
 
-/// How a built-in provider stores launch profiles on the remote host.
-typedef AcpLaunchProfileDiscoveryKind = AgentLaunchProfileDiscoveryKind;
-
-/// Profile-selection metadata for a built-in ACP provider.
-typedef AcpLaunchProfileSupport = AgentLaunchProfileConfig;
-
-/// Command-line profile helpers for [AcpLaunchProfileSupport].
+/// Command-line profile helpers for [AgentLaunchProfileConfig].
 extension AcpLaunchProfileSupportCommand on AgentLaunchProfileConfig {
   /// Adds an explicit profile selection before the provider subcommand.
   AcpLaunchCommand apply(AcpLaunchCommand command, String? profile) {
     if (profile == null) return command;
-    if (!isValidAcpLaunchProfileName(profile)) {
+    if (!isValidAgentLaunchProfileName(profile)) {
       throw const FormatException('Invalid ACP launch profile name');
     }
     return AcpLaunchCommand(
@@ -206,14 +159,10 @@ extension AcpLaunchProfileSupportCommand on AgentLaunchProfileConfig {
     if (_listEquality.equals(arguments, baseArguments)) return true;
     return arguments.length == baseArguments.length + 2 &&
         arguments[0] == profileOption &&
-        isValidAcpLaunchProfileName(arguments[1]) &&
+        isValidAgentLaunchProfileName(arguments[1]) &&
         _listEquality.equals(arguments.sublist(2), baseArguments);
   }
 }
-
-/// Returns whether [name] can safely be passed as one exact profile argument.
-bool isValidAcpLaunchProfileName(String name) =>
-    isValidAgentLaunchProfileName(name);
 
 /// Confirms that an installed CLI can start its ACP server before a native
 /// launch, and describes how MonkeySSH handles a missing server.
@@ -264,28 +213,6 @@ final class AcpPythonExtraSupportCheck extends AcpSupportCheck {
 
   @override
   bool get failClosed => false;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpPythonExtraSupportCheck &&
-          _listEquality.equals(arguments, other.arguments) &&
-          missingMessage == other.missingMessage &&
-          distribution == other.distribution &&
-          extra == other.extra &&
-          _listEquality.equals(
-            selfInstallArguments,
-            other.selfInstallArguments,
-          );
-
-  @override
-  int get hashCode => Object.hash(
-    _listEquality.hash(arguments),
-    missingMessage,
-    distribution,
-    extra,
-    _listEquality.hash(selfInstallArguments),
-  );
 }
 
 /// Support check for CLIs whose built-in ACP server is verified by matching a
@@ -315,32 +242,6 @@ final class AcpHelpOutputSupportCheck extends AcpSupportCheck {
 
   @override
   bool get failClosed => true;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpHelpOutputSupportCheck &&
-          _listEquality.equals(arguments, other.arguments) &&
-          requiredOutputPattern.pattern ==
-              other.requiredOutputPattern.pattern &&
-          requiredOutputPattern.isMultiLine ==
-              other.requiredOutputPattern.isMultiLine &&
-          requiredOutputPattern.isCaseSensitive ==
-              other.requiredOutputPattern.isCaseSensitive &&
-          missingMessage == other.missingMessage &&
-          probeFailedMessage == other.probeFailedMessage &&
-          postInstallMissingMessage == other.postInstallMissingMessage;
-
-  @override
-  int get hashCode => Object.hash(
-    _listEquality.hash(arguments),
-    requiredOutputPattern.pattern,
-    requiredOutputPattern.isMultiLine,
-    requiredOutputPattern.isCaseSensitive,
-    missingMessage,
-    probeFailedMessage,
-    postInstallMissingMessage,
-  );
 }
 
 /// Reads a bounded remote file on the target host for a provider hook.
@@ -424,7 +325,7 @@ class AcpBuiltinProvider implements AcpProvider {
   final AcpLaunchCommand? adapterFallbackCommand;
 
   /// Optional capability for discovering and selecting isolated CLI profiles.
-  final AcpLaunchProfileSupport? launchProfileSupport;
+  final AgentLaunchProfileConfig? launchProfileSupport;
 
   /// Optional shell statements run before this provider's argv on a POSIX host.
   final String? posixLaunchPreamble;
@@ -471,48 +372,6 @@ class AcpBuiltinProvider implements AcpProvider {
   bool get isCustom => false;
 
   @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpBuiltinProvider &&
-          id == other.id &&
-          label == other.label &&
-          tool == other.tool &&
-          telemetryCategory == other.telemetryCategory &&
-          launchCommand == other.launchCommand &&
-          executableProbe == other.executableProbe &&
-          terminalAuthCommand == other.terminalAuthCommand &&
-          keychainUnlockCommand == other.keychainUnlockCommand &&
-          adapterFallbackCommand == other.adapterFallbackCommand &&
-          launchProfileSupport == other.launchProfileSupport &&
-          posixLaunchPreamble == other.posixLaunchPreamble &&
-          windowsLaunchPreamble == other.windowsLaunchPreamble &&
-          supportCheck == other.supportCheck &&
-          _mapEquality.equals(
-            defaultLaunchEnvironment,
-            other.defaultLaunchEnvironment,
-          ) &&
-          resolveLegacyResumeSessionId == other.resolveLegacyResumeSessionId;
-
-  @override
-  int get hashCode => Object.hash(
-    id,
-    label,
-    tool,
-    telemetryCategory,
-    launchCommand,
-    executableProbe,
-    terminalAuthCommand,
-    keychainUnlockCommand,
-    adapterFallbackCommand,
-    launchProfileSupport,
-    posixLaunchPreamble,
-    windowsLaunchPreamble,
-    supportCheck,
-    _mapEquality.hash(defaultLaunchEnvironment),
-    resolveLegacyResumeSessionId,
-  );
-
-  @override
   String toString() => 'AcpBuiltinProvider(id: $id, label: $label)';
 }
 
@@ -547,7 +406,7 @@ bool isApprovedAcpBuiltinLaunchOverride(
     if (profileSupport != null &&
         command.arguments.length >= 2 &&
         command.arguments.first == profileSupport.profileOption &&
-        isValidAcpLaunchProfileName(command.arguments[1])) {
+        isValidAgentLaunchProfileName(command.arguments[1])) {
       profile = command.arguments[1];
     }
     final expected = <String>[
