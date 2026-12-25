@@ -202,6 +202,10 @@ void registerWidgetAcpSignInTerminalTests() {
         findsOneWidget,
       );
       expect(find.text('sign-in running · tap to type'), findsOneWidget);
+      expect(
+        tester.getSemantics(find.text('sign-in running · tap to type')).label,
+        'sign-in running · tap to type',
+      );
 
       process.emit(
         'Open \x1b[4mhttps://example.com/device?code=AB12\x1b[0m.\r\n',
