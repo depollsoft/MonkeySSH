@@ -264,6 +264,44 @@ void registerAcpToolPresentationMapperTests() {
       },
     );
 
+    for (final (name, before, rawOutput, streamed, stdout) in [
+      ('exit code', 'On branch main', {'exitCode': 1}, null, 'On branch main'),
+      ('same error', 'denied', {'exitCode': 1, 'stderr': 'denied'}, null, null),
+      ('same stream', 'On main', {'exitCode': 1}, 'On main\n--- a', null),
+      (
+        'text that looks like a batch',
+        '{"calls":[{"tool":"lint","status":"completed"}]}',
+        {'exitCode': 1},
+        null,
+        '{"calls":[{"tool":"lint","status":"completed"}]}',
+      ),
+    ]) {
+      test('a command with several diffs keeps its result: $name', () {
+        final call = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'failed',
+            order: 0,
+            toolKind: AcpToolKind.execute,
+            status: AcpToolStatus.failed,
+            rawOutput: rawOutput,
+            streamedTerminalOutput: streamed,
+            content: [
+              AcpToolContentBlock(
+                content: AcpTextContent(
+                  '$before\n'
+                  '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n'
+                  '--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-one\n+two\n',
+                ),
+              ),
+            ],
+          ),
+        );
+        final shell = call.presentation! as p.AcpCommandToolPresentation;
+        expect(shell.exitCode, 1);
+        expect(shell.stdout, stdout);
+      });
+    }
+
     for (final (tool, kind) in [
       ('edit', AcpToolKind.edit),
       ('command', AcpToolKind.execute),
@@ -278,6 +316,10 @@ void registerAcpToolPresentationMapperTests() {
               'diff --git a/b.txt b/b.txt\n${diff('b.txt')}',
         ),
         ('plain diffs', '${diff('a.txt')}${diff('b.txt')}'),
+        (
+          'plain diffs with CRLF',
+          '${diff('a.txt')}${diff('b.txt')}'.replaceAll('\n', '\r\n'),
+        ),
         (
           'Codex patches',
           '*** Begin Patch\n${patch('a.txt')}${patch('b.txt')}*** End Patch',
@@ -303,7 +345,7 @@ void registerAcpToolPresentationMapperTests() {
 
           expect(call.diffs.map((d) => d.path), ['a.txt', 'b.txt']);
           expect(countAcpDiffChanges(call.diffs), (added: 2, removed: 2));
-          expect(call.rawOutput, before);
+          expect(call.rawOutput, isNull);
           expect(switch (call.presentation) {
             final p.AcpCommandToolPresentation shell => shell.primaryOutput,
             final p.AcpEditToolPresentation edit => edit.textBeforeDiffs,

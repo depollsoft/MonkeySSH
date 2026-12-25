@@ -507,7 +507,7 @@ List<AcpDiff> extractAcpDiffsFromText(String output) {
   // Split multiple consecutive `--- ... / +++ ...` file diffs when no
   // `diff --git` header is present.
   final fileHeaderStarts = RegExp(
-    r'^---\s+.+\n\+\+\+\s+.+$',
+    r'^---\s+.+\r?\n\+\+\+\s+.+$',
     multiLine: true,
   ).allMatches(output).map((match) => match.start).toList(growable: false);
   if (fileHeaderStarts.length > 1) {
@@ -984,6 +984,7 @@ AcpToolPresentation? buildAcpToolPresentation({
       rawOutputMap: commandMetaMap,
       visibleOutputBlocks: visibleOutputBlocks,
       selectedRawOutput: selectedRawOutput,
+      textBeforeDiffs: textBeforeDiffs,
       terminalIds: terminalIds,
       primaryDisplayTerminal: displayTerminals.firstOrNull,
       maxToolTextChars: maxToolTextChars,
@@ -1098,6 +1099,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
   required Map<String, Object?>? rawOutputMap,
   required List<String> visibleOutputBlocks,
   required String? selectedRawOutput,
+  required String textBeforeDiffs,
   required List<String> terminalIds,
   required int maxToolTextChars,
   AcpDisplayTerminal? primaryDisplayTerminal,
@@ -1160,6 +1162,10 @@ AcpCommandToolPresentation _buildCommandPresentation({
       selectedRawOutput.isNotEmpty &&
       selectedRawOutput.trim() != streamedOutput?.trim()) {
     stdout = _boundText(selectedRawOutput, maxToolTextChars);
+  } else if (textBeforeDiffs.isNotEmpty &&
+      !(explicitStderr?.contains(textBeforeDiffs) ?? false) &&
+      !(streamedOutput?.contains(textBeforeDiffs) ?? false)) {
+    stdout = textBeforeDiffs;
   } else {
     stdout = null;
   }

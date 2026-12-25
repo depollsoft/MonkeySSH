@@ -2458,14 +2458,10 @@ AcpToolCallEntry _mapToolCall(
   final textBeforeDiffs = textualDiffs.isEmpty
       ? ''
       : textBeforeAcpDiffs(selectedRawOutput!, textualDiffs);
-  final rawOutput = textualDiffs.isEmpty
-      ? selectedRawOutput
-      : textBeforeDiffs.isEmpty
-      ? null
-      : textBeforeDiffs;
+  final rawOutput = textualDiffs.isEmpty ? selectedRawOutput : null;
   final presentationVisibleBlocks = textualDiffs.isEmpty
       ? rawVisibleOutputBlocks
-      : [?rawOutput];
+      : const <String>[];
   final terminalIdList = terminalIds.toList();
   final displayTerminalList = displayTerminalsById.values.toList(
     growable: false,

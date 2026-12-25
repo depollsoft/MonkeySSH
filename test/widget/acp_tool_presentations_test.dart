@@ -149,7 +149,6 @@ void main() {
                 title: 'Edit files',
                 kind: AcpToolKind.edit,
                 status: status,
-                rawOutput: 'On branch main',
                 presentation: AcpEditToolPresentation(
                   textBeforeDiffs: 'On branch main',
                   diffs: const [
