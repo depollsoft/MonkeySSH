@@ -148,6 +148,7 @@ import '../widgets/agent_worktree_removal.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/cursor_block.dart';
+import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/device_debug_sheet.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/incoming_share.dart';
@@ -18324,28 +18325,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final hasExistingInput =
         session.terminalCommandMarkTracker.hasPendingPromptInput;
     if (hasExistingInput) {
-      final replace = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('Replace current input?'),
-          content: const Text(
+      final replace = await showConfirmationDialog(
+        context,
+        title: 'Replace current input?',
+        message:
             'There is unfinished input at the shell prompt. Replace it and '
             'rerun this command?',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Replace & Rerun'),
-            ),
-          ],
-        ),
+        confirmLabel: 'Replace & Rerun',
       );
       if (!mounted ||
-          replace != true ||
+          !replace ||
           !_matchesCommandBlockOrigin(
             originConnectionId: originConnectionId,
             originGeneration: originGeneration,

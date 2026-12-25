@@ -4874,29 +4874,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   Future<void> _signOut(AcpSessionState session) async {
     final label = session.providerLabel;
-    final confirmed = await showDialog<bool>(
-      context: context,
+    final confirmed = await showConfirmationDialog(
+      context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Sign out of $label?'),
-        content: Text(
+      title: 'Sign out of $label?',
+      message:
           '$label signs out on this host. New sessions will ask you to sign '
           'in again, and this chat may need you to sign in before it '
           'continues.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Sign out'),
-          ),
-        ],
-      ),
+      confirmLabel: 'Sign out',
     );
-    if (!(confirmed ?? false) || !mounted) return;
+    if (!confirmed || !mounted) return;
     final error = await ref.read(acpSessionManagerProvider).logout(_key);
     if (!mounted) return;
     _showSnack(
@@ -5195,30 +5183,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         .requestFocus();
   }
 
-  Future<bool> _confirmArchiveSession() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Archive session?'),
-        content: const Text(
-          'This ends the active session and moves it to archived sessions. '
-          'You can unarchive or resume it later.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Archive session'),
-          ),
-        ],
-      ),
-    );
-    return confirmed ?? false;
-  }
+  Future<bool> _confirmArchiveSession() => showConfirmationDialog(
+    context,
+    requestFocus: terminalOverlayRouteRequestFocus(context),
+    title: 'Archive session?',
+    message:
+        'This ends the active session and moves it to archived sessions. '
+        'You can unarchive or resume it later.',
+    confirmLabel: 'Archive session',
+  );
 
   Future<bool> _confirmDeleteSession() => showDeleteConfirmationDialog(
     context,
@@ -5254,29 +5227,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         : '${session.providerLabel} still has active monitors or scheduled '
               'tasks on the remote host. Stopping ends them and shuts down the '
               'remote session.';
-    final confirmed = await showDialog<bool>(
-      context: context,
+    return showConfirmationDialog(
+      context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Stop $title?'),
-        content: Text(message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Keep running'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(dialogContext).colorScheme.error,
-              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Stop session'),
-          ),
-        ],
-      ),
+      title: 'Stop $title?',
+      message: message,
+      confirmLabel: 'Stop session',
+      cancelLabel: 'Keep running',
+      destructive: true,
     );
-    return confirmed ?? false;
   }
 
   Future<void> _handleAction(
@@ -5483,30 +5442,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final key = _key;
     final composer = _composer;
     final manager = ref.read(acpSessionManagerProvider);
-    final confirmed = await showDialog<bool>(
-      context: context,
+    final confirmed = await showConfirmationDialog(
+      context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Edit this message?'),
-        content: Text(
+      title: 'Edit this message?',
+      message:
           'This removes the message and everything after it from the chat, '
           'and stops background work. Files the agent changed stay changed.'
           '${edit.attachments > 0 ? '\n\nOnly the text comes back. Add the '
                     'attachments again if you still need them.' : ''}',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Edit message'),
-          ),
-        ],
-      ),
+      confirmLabel: 'Edit message',
     );
-    if (!(confirmed ?? false) ||
+    if (!confirmed ||
         !mounted ||
         _key != key ||
         _sessionChanging ||

@@ -27,6 +27,7 @@ import 'acp_restored_draft_banner.dart';
 import 'acp_slash_command_picker.dart';
 import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
 import 'acp_turn_recovery_banner.dart';
+import 'delete_confirmation_dialog.dart';
 import 'drag_menu_gesture.dart';
 import 'keyboard_toolbar.dart' show KeyboardToolbarController;
 import 'terminal_menu_style.dart';
@@ -1153,27 +1154,15 @@ class _AcpComposerState extends State<AcpComposer>
     AcpSteeringTarget? steerTarget,
     void Function(AcpSessionKey key, String localMessageId)? onQueued,
   }) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Upload to the server?'),
-        content: const Text(
+    final confirmed = await showConfirmationDialog(
+      context,
+      title: 'Upload to the server?',
+      message:
           'These attachments are too large or not supported inline. Upload '
           'them to the host\'s private directory and attach a link instead?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Upload'),
-          ),
-        ],
-      ),
+      confirmLabel: 'Upload',
     );
-    if (confirmed != true || !mounted || _controller.sendingPaused) {
+    if (!confirmed || !mounted || _controller.sendingPaused) {
       return;
     }
     if (steerTarget != null &&

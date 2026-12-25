@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show contrastRatio;
 import '../../domain/services/remote_file_edit_session.dart';
+import '../widgets/delete_confirmation_dialog.dart';
 
 /// Lets the remote editor check the host's file before saving and resolve a
 /// conflict when something else changed it.
@@ -91,33 +92,17 @@ Future<RemoteEditorConflictChoice?> showRemoteEditorConflictDialog(
 );
 
 /// Confirms that reloading may discard unsaved edits.
-Future<bool> confirmRemoteEditorReload(BuildContext context) async {
-  final confirmed = await showDialog<bool>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Discard your edits?'),
-      content: const Text(
-        'Reloading replaces the editor text with the version on the host. '
-        'Your unsaved edits will be lost.',
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(false),
-          child: const Text('Keep editing'),
-        ),
-        FilledButton(
-          style: FilledButton.styleFrom(
-            backgroundColor: Theme.of(dialogContext).colorScheme.error,
-            foregroundColor: Theme.of(dialogContext).colorScheme.onError,
-          ),
-          onPressed: () => Navigator.of(dialogContext).pop(true),
-          child: const Text('Discard and reload'),
-        ),
-      ],
-    ),
-  );
-  return confirmed ?? false;
-}
+Future<bool> confirmRemoteEditorReload(BuildContext context) =>
+    showConfirmationDialog(
+      context,
+      title: 'Discard your edits?',
+      message:
+          'Reloading replaces the editor text with the version on the host. '
+          'Your unsaved edits will be lost.',
+      confirmLabel: 'Discard and reload',
+      cancelLabel: 'Keep editing',
+      destructive: true,
+    );
 
 class _RemoteEditorConflictDialog extends StatelessWidget {
   const _RemoteEditorConflictDialog({

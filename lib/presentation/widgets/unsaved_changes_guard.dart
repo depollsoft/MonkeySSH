@@ -4,6 +4,8 @@ import 'package:go_router/go_router.dart';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'delete_confirmation_dialog.dart';
+
 /// Blocks route pops while a page has unsaved changes.
 class UnsavedChangesGuard extends StatefulWidget {
   /// Creates a guard that asks for confirmation before discarding changes.
@@ -61,30 +63,17 @@ class _UnsavedChangesGuardState extends State<UnsavedChangesGuard> {
   // only if the user explicitly discards the draft.
   Future<void> _confirmDiscardAndPop(Object? result) async {
     _isShowingPrompt = true;
-    final shouldDiscard = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(widget.title),
-        content: Text(widget.message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Keep editing'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(dialogContext).colorScheme.error,
-              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Discard'),
-          ),
-        ],
-      ),
+    final shouldDiscard = await showConfirmationDialog(
+      context,
+      title: widget.title,
+      message: widget.message,
+      confirmLabel: 'Discard',
+      cancelLabel: 'Keep editing',
+      destructive: true,
     );
     _isShowingPrompt = false;
 
-    if (!mounted || shouldDiscard != true) {
+    if (!mounted || !shouldDiscard) {
       return;
     }
 
