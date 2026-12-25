@@ -14,6 +14,7 @@ import 'acp_session_cursors.dart';
 import 'acp_tool_meta.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
+import 'utf16_prefix.dart';
 
 part 'acp_timeline_record.dart';
 
@@ -5718,17 +5719,6 @@ String _tailSubstring(String value, int maxCodeUnits) {
   return value.substring(start);
 }
 
-/// Returns the first [maxCodeUnits] UTF-16 code units of [value] without
-/// splitting a surrogate pair at the trailing boundary.
-String _headSubstring(String value, int maxCodeUnits) {
-  if (value.length <= maxCodeUnits) return value;
-  var end = maxCodeUnits;
-  if (end > 0 && (value.codeUnitAt(end - 1) & 0xFC00) == 0xD800) {
-    end--;
-  }
-  return value.substring(0, end);
-}
-
 /// Returns a prefix or suffix of [value] whose UTF-8 length fits [maxBytes],
 /// never splitting UTF-16 surrogate pairs.
 String _truncateUtf8String(
@@ -5748,7 +5738,7 @@ String _truncateUtf8String(
   // most [bodyBudget] code units avoids allocating multi-megabyte byte lists.
   final slice = keepTail
       ? _tailSubstring(value, bodyBudget)
-      : _headSubstring(value, bodyBudget);
+      : utf16Prefix(value, bodyBudget);
   final bytes = utf8.encode(slice);
   if (keepTail) {
     var start = math.max(0, bytes.length - bodyBudget);

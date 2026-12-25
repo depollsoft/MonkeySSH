@@ -42,6 +42,7 @@ import '../models/acp_writer_lease.dart';
 import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import '../models/utf16_prefix.dart';
 import 'acp_agent_config_store.dart';
 import 'acp_auth_browser_service.dart';
 import 'acp_auth_status_tracker.dart';
@@ -13067,7 +13068,7 @@ class _SessionController {
         ? null
         : compactDetail.length <= 240
         ? compactDetail
-        : '${compactDetail.substring(0, 239)}…';
+        : '${utf16Prefix(compactDetail, 239)}…';
     final title = switch (category) {
       'rate_limited' => 'Rate limited — retrying',
       'timed_out' => 'Request timed out — retrying',
@@ -13876,7 +13877,7 @@ class _SessionController {
 
   static String? _activityTitle(Object? value) {
     if (value is! String || value.trim().isEmpty) return null;
-    return value.length > 256 ? '${value.substring(0, 255)}…' : value;
+    return value.length > 256 ? '${utf16Prefix(value, 255)}…' : value;
   }
 
   void _recordLiveTool(String sessionId, AcpToolCallUpdate update) {
