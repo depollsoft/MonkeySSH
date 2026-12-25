@@ -99,6 +99,12 @@ const _helperTimeout = Duration(seconds: 15);
 const _defaultLegacyStopWaitTimeout = Duration(seconds: 5);
 const _defaultLegacyStopWaitPollInterval = Duration(milliseconds: 100);
 const _acpBridgeStopTimeoutMessage = 'ACP bridge did not stop';
+
+/// How the error starts with which a bridge refuses a hello when it could not
+/// save the workspace orchestrator policy the hello carried. A reason that
+/// names a path on the host follows, so it is never logged.
+const _acpBridgePolicyNotSavedMessage =
+    'failed to update orchestrator MCP policy';
 const _wireInputByteBudget = 32 * 1024;
 const _wireInputTimeBudget = Duration(milliseconds: 4);
 
@@ -2236,6 +2242,8 @@ final class MonkeyMuxAcpTransport
   // its reply arrives. A later reconnect must not silently take back a lease
   // another device deliberately took meanwhile.
   bool _takeOverRequested;
+  // Whether the last hello asked to take over.
+  var _helloTookOver = false;
   bool _heldWriterLease;
   EngagementTimer? _heartbeatTimer;
   // Both input views share one single-subscription buffer. Outputs received
@@ -2938,6 +2946,7 @@ final class MonkeyMuxAcpTransport
       _declaredSessions = null;
       // The bridge may act on this hello even if its reply is lost, so a
       // reconnect asks again only through a deliberate take over.
+      _helloTookOver = _takeOverRequested;
       _takeOverRequested = false;
       _diagnostics.debug(
         'acp.transport',
@@ -4403,6 +4412,32 @@ final class MonkeyMuxAcpTransport
 
   void _handleBridgeError(Map<String, Object?> message) {
     final errorText = message['error'];
+    if (!_connected &&
+        errorText is String &&
+        errorText.startsWith(_acpBridgePolicyNotSavedMessage)) {
+      // The bridges of a workspace share one policy file, and on Windows those
+      // before 0.1.351 fail to save it when several do so at once, as on a
+      // reconnect. The bridge refused before it moved the lease, so the next
+      // hello asks for the same.
+      _takeOverRequested = _helloTookOver;
+      _diagnostics.warning(
+        'acp.transport',
+        'attach_refused',
+        fields: {
+          'providerHash': _providerHash,
+          'bridgeId': _bridgeId,
+          'reason': 'policyNotSaved',
+        },
+      );
+      _handleChannelLoss(
+        _generation,
+        const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperProcess,
+          'The bridge could not save the workspace access setting.',
+        ),
+      );
+      return;
+    }
     if (errorText is! String || errorText.length > 256) {
       _failTerminal(
         const MonkeyMuxAcpBridgeException(
