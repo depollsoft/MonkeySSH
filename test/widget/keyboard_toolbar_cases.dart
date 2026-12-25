@@ -2653,6 +2653,34 @@ void registerKeyboardToolbarTests() {
         });
       });
 
+      test('armed modifiers reach Home, End, Page Up and Page Down', () {
+        fakeAsync((async) {
+          final output = <String>[];
+          terminal.onOutput = output.add;
+          final controller = KeyboardToolbarController();
+          addTearDown(controller.dispose);
+          final dispatcher = TerminalToolbarDispatcher(
+            terminal: terminal,
+            controller: controller,
+            refocusTerminal: () {},
+            lightImpact: () async {},
+          );
+
+          void send(TerminalKey key, String sequence) {
+            controller.toggleCtrl();
+            dispatcher.sendNavigationKey(key, sequence);
+          }
+
+          send(TerminalKey.home, '\x1b[H');
+          send(TerminalKey.end, '\x1b[F');
+          send(TerminalKey.pageUp, '\x1b[5~');
+          send(TerminalKey.pageDown, '\x1b[6~');
+          async.flushMicrotasks();
+
+          expect(output, ['\x1b[1;5H', '\x1b[1;5F', '\x1b[5;5~', '\x1b[6;5~']);
+        });
+      });
+
       test('navigation keys follow application cursor-key mode', () {
         fakeAsync((async) {
           final output = <String>[];
