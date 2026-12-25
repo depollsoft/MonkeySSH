@@ -13,18 +13,31 @@ PENDING, IDLE = wait_for_pr.PENDING, wait_for_pr.IDLE
 LATER = wait_for_pr.SETTLE_SECONDS + 1
 
 
-def job(name, conclusion=None, run=1, workflow='CI'):
+def job(name, conclusion=None, run=1, workflow='CI', started=None, check=7):
     return {
-        'name': name, 'conclusion': conclusion, 'databaseId': 7,
+        'name': name, 'conclusion': conclusion, 'databaseId': str(check),
         'status': 'COMPLETED' if conclusion else 'IN_PROGRESS',
-        'checkSuite': {'workflowRun': {'databaseId': run, 'workflow': {'name': workflow}}},
+        'startedAt': f'2026-01-01T00:{started or run:02}:30Z',
+        'checkSuite': {'workflowRun': {
+            'id': f'run{run}', 'createdAt': f'2026-01-01T00:{run:02}:00Z',
+            'workflow': {'name': workflow}}},
+    }
+
+
+def labeled(minute):
+    return {
+        'labels': {'nodes': [{'name': 'ready-for-ci'}]},
+        'timelineItems': {'nodes': [
+            {'createdAt': f'2026-01-01T00:{minute:02}:00Z', 'label': {'name': 'ready-for-ci'}},
+            {'createdAt': '2026-01-01T00:59:00Z', 'label': {'name': 'bug'}}]},
     }
 
 
 def pull(**changes):
     return {
         'state': 'OPEN', 'mergeable': 'MERGEABLE', 'isInMergeQueue': False,
-        'autoMergeRequest': None, 'labels': {'nodes': []}, 'mergeQueueEntry': None, **changes,
+        'autoMergeRequest': None, 'labels': {'nodes': []}, 'mergeQueueEntry': None,
+        'timelineItems': {'nodes': []}, **changes,
     }
 
 
@@ -68,9 +81,25 @@ class CiTest(unittest.TestCase):
         self.assertEqual(step(pull(), [*RUNNING, *other])[0], PENDING)
         self.assertEqual(step(pull(), [*PASSED, *other])[0], OK)
 
+    def test_an_older_run_that_runs_again_is_the_current_one(self):
+        newer = [job('Detect Changes', 'SUCCESS', run=2), job('CI', 'SUCCESS', run=2)]
+        again = [job('Detect Changes', 'SUCCESS'), job('Tests', started=5, check=9)]
+        self.assertEqual(step(pull(), [*again, *newer])[0], PENDING)
+        queued = {**job('Tests', check=9), 'status': 'QUEUED', 'startedAt': None}
+        self.assertEqual(step(pull(), [again[0], queued, *newer])[0], PENDING)
+
+    def test_a_job_that_ran_again_replaces_its_failure(self):
+        checks = [job('Tests', 'SUCCESS', started=5, check=9), job('Tests', 'FAILURE'),
+                  job('CI', 'SUCCESS', started=6, check=10), job('CI', 'FAILURE')]
+        self.assertEqual(step(pull(), checks)[0], OK)
+
     def test_fresh_label_hides_the_previous_result(self):
-        label = {'labels': {'nodes': [{'name': 'ready-for-ci'}]}}
-        self.assertEqual(step(pull(**label), PASSED)[0], PENDING)
+        self.assertEqual(step(pull(**labeled(3)), PASSED)[0], PENDING)
+        self.assertEqual(step(pull(**labeled(3)))[0], PENDING)
+
+    def test_label_that_was_never_removed_does_not_hide_its_run(self):
+        self.assertEqual(step(pull(**labeled(0)), PASSED, now=LATER)[0], OK)
+        self.assertEqual(step(pull(**labeled(0)), RUNNING, now=LATER)[0], PENDING)
 
     def test_gives_up_when_no_run_appears(self):
         self.assertEqual(step(pull())[0], PENDING)
@@ -95,6 +124,11 @@ class MergeTest(unittest.TestCase):
 
     def test_leaving_the_queue_gets_time_to_become_a_merge(self):
         left = dict(checks=PASSED, merged=True, queue_oid='abc')
+        self.assertEqual(step(pull(), **left)[0], PENDING)
+        self.assertEqual(step(pull(), **left, now=LATER)[0], BAD)
+
+    def test_leaving_the_queue_is_reported_while_other_ci_runs(self):
+        left = dict(checks=RUNNING, merged=True, queue_oid='abc')
         self.assertEqual(step(pull(), **left)[0], PENDING)
         self.assertEqual(step(pull(), **left, now=LATER)[0], BAD)
 

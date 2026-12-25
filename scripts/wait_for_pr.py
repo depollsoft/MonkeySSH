@@ -36,13 +36,15 @@ PENDING, OK, BAD, IDLE = 75, 0, 1, 3
 
 _CHECKS = '''statusCheckRollup { contexts(first: 100, after: $%s) {
   pageInfo { hasNextPage endCursor }
-  nodes { ... on CheckRun { name status conclusion databaseId
-    checkSuite { workflowRun { databaseId workflow { name } } } } } } }'''
+  nodes { ... on CheckRun { name status conclusion startedAt databaseId
+    checkSuite { workflowRun { id createdAt workflow { name } } } } } } }'''
 _QUERY = '''query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     state mergeable isInMergeQueue headRefOid
     autoMergeRequest { enabledAt }
     labels(first: 50) { nodes { name } }
+    timelineItems(last: 20, itemTypes: LABELED_EVENT) { nodes {
+      ... on LabeledEvent { createdAt label { name } } } }
     mergeQueueEntry { position headCommit { oid } }
     commits(last: 1) { nodes { commit { %s } } } } } }''' % (_CHECKS % 'after')
 _COMMIT_QUERY = '''query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
@@ -101,16 +103,40 @@ def fetch_commit_checks(owner: str, name: str, oid: str) -> list[dict]:
 
 def current_run(checks: list[dict]) -> list[dict]:
     """Return the checks of the newest CI run that really validates the commit."""
-    runs: dict[int, list[dict]] = {}
-    for check in checks:
+    runs: dict[str, dict[str, dict]] = {}
+    for check in sorted(checks, key=lambda check: int(check['databaseId'])):
         run = (check.get('checkSuite') or {}).get('workflowRun')
         if run and run['workflow']['name'] == WORKFLOW:
-            runs.setdefault(run['databaseId'], []).append(check)
-    real = {
-        run_id: jobs for run_id, jobs in runs.items()
-        if not any(j['name'] == CHANGES_JOB and j['conclusion'] == 'SKIPPED' for j in jobs)
-    }
-    return real[max(real)] if real else []
+            # A job that ran again replaces its earlier result.
+            runs.setdefault(run['id'], {})[check['name']] = check
+
+    def last_activity(jobs: list[dict]) -> str:
+        # Running an old run again keeps its ID, so go by when its jobs started.
+        # One that has not started is newer than any that has.
+        return max('9' if job['status'] != 'COMPLETED' and not job['startedAt']
+                   else job['startedAt'] or '' for job in jobs if job['conclusion'] != 'SKIPPED')
+
+    real = [
+        list(jobs.values()) for jobs in runs.values()
+        if CHANGES_JOB not in jobs or jobs[CHANGES_JOB]['conclusion'] != 'SKIPPED'
+    ]
+    real = [jobs for jobs in real if any(job['conclusion'] != 'SKIPPED' for job in jobs)]
+    return max(real, key=last_activity, default=[])
+
+
+def awaits_new_run(pr: dict, jobs: list[dict]) -> bool:
+    """Whether the ready label was set after the current run was created.
+
+    CI removes the label, but not on forks, and it can fail to.
+    """
+    if not any(node['name'] == READY_LABEL for node in pr['labels']['nodes']):
+        return False
+    labeled = max((event['createdAt'] for event in pr['timelineItems']['nodes']
+                   if event and event['label']['name'] == READY_LABEL), default='')
+    # A run started by hand again also counts as an answer to the label.
+    return not jobs or max(
+        jobs[0]['checkSuite']['workflowRun']['createdAt'],
+        *(job['startedAt'] or '' for job in jobs)) < labeled
 
 
 def judge(jobs: list[dict]) -> tuple[int, list[dict]]:
@@ -194,10 +220,15 @@ class Waiter:
             position = (pr['mergeQueueEntry'] or {}).get('position')
             return PENDING, f'merge queue position {position}: {progress(jobs)}', []
 
+        if self.merged and self.queue_oid:
+            # It merges some seconds after leaving the queue, or it was dropped.
+            verdict, message, _ = self._idle(
+                now, 'The pull request left the merge queue without merging.')
+            return (BAD if verdict == IDLE else verdict), message, []
+
         jobs = current_run(checks)
         verdict, failed = judge(jobs)
-        label = any(node['name'] == READY_LABEL for node in pr['labels']['nodes'])
-        if label:  # A new run is about to replace whatever is there.
+        if awaits_new_run(pr, jobs):
             return self._idle(now, f'{READY_LABEL} is set, but no run has picked it up')
         if verdict == BAD:
             return BAD, 'CI failed.' if failed else 'CI was cancelled or skipped.', failed
@@ -208,12 +239,10 @@ class Waiter:
             return self._idle(now, f'no CI run for this commit; add the {READY_LABEL} label')
         if not self.merged:
             return OK, 'CI passed.', []
-        if self.queue_oid is None and pr['autoMergeRequest']:
+        if pr['autoMergeRequest']:
             self.idle_since = None
             return PENDING, 'CI passed; auto-merge has not queued it yet', []
-        left = 'left the merge queue without merging' if self.queue_oid else 'is not queued to merge'
-        verdict, message, _ = self._idle(now, f'CI passed, but the pull request {left}')
-        return (BAD if verdict == IDLE and self.queue_oid else verdict), message, []
+        return self._idle(now, 'CI passed, but the pull request is not queued to merge')
 
 
 def wait(owner: str, name: str, number: int, merged: bool, interval: float,
