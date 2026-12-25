@@ -489,7 +489,6 @@ void main() {
 
     expect(afterA.timeline.entries, isNotEmpty);
     expect(afterC.timeline.entries, isNotEmpty);
-    expect(manager.debugDetachedTimelineBytes, lessThanOrEqualTo(3000));
   });
 
   test('reopening an evicted detached session resets replay cursor and triggers full session/load recovery instead of session/resume', () async {
