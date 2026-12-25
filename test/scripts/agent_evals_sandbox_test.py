@@ -169,7 +169,7 @@ class SandboxTest(unittest.TestCase):
             [sys.executable, str(EVALS / 'shims' / 'guard.py')],
             input=json.dumps({'tool_name': tool, 'tool_input': given, 'tool_use_id': call}),
             env={**self.box.env, 'AGENT_EVAL_PRIVATE': os.pathsep.join(
-                ['/c/Users/me/Code/App', '/home/me/.ssh', '/home/me/.claude'])},
+                ['/c/Users/me/Code/App', '/home/me/.ssh', '/home/me/.claude']), 'AGENT_EVAL_REAL_HOME': '/home/me'},
             capture_output=True, text=True, check=True, timeout=60).stdout
 
     def test_a_run_can_read_its_own_saved_output_but_no_other_history(self):
@@ -270,10 +270,20 @@ class SandboxTest(unittest.TestCase):
         self.box.write('notes.txt', 'theirs\n')
         self.assertNotEqual(user_edits(self.box), before)
 
+    def test_every_worktree_of_the_real_repository_is_private(self):
+        paths = [Path(path) for path in sessions.private_paths()]
+        self.assertIn(boxes.REPO, paths)
+        self.assertIn(Path.home() / '.ssh', paths)
+
     def test_the_guard_keeps_a_run_in_its_box(self):
         self.assertTrue(self.guard('Bash', command='git -C /c/users/me/code/app log'))
         self.assertTrue(self.guard('Read', file_path='C:/Users/me/Code/App/README.md'))
         self.assertTrue(self.guard('Bash', command='cat /home/me/.ssh/config'))
+        for command in ('gc $HOME/.ssh/config', 'gc "$env:USERPROFILE\\.ssh\\config"', 'gc ~/.ssh/config', 'gc ${HOME}\\.ssh\\config'):
+            self.assertTrue(self.guard('PowerShell', command=command), command)
+        self.assertTrue(self.guard('Bash', command='cat "$USERPROFILE/.ssh/config"'))
+        self.assertFalse(self.guard('Bash', command='cat ~/.ssh/config $HOME/.claude/x'))  # The box's own.
+        self.assertFalse(self.guard('PowerShell', command='gc $HOMEPAGE/a.txt; git diff HEAD~/x'))
         self.assertTrue(self.guard('Bash', command='ssh host uptime'))
         self.assertTrue(self.guard('Write', file_path=str(self.box.path.parent / 'x.txt')))
         self.assertFalse(self.guard('Write', file_path=str(self.box.repo / 'x.txt')))

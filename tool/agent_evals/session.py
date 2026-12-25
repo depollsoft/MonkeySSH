@@ -85,7 +85,7 @@ def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget:
     ]
     if system_prompt:
         args += ['--append-system-prompt', system_prompt.read_text(encoding='utf-8')]
-    env = {**box.env, 'AGENT_EVAL_PRIVATE': os.pathsep.join(private_paths())}
+    env = {**box.env, 'AGENT_EVAL_PRIVATE': os.pathsep.join(private_paths()), 'AGENT_EVAL_REAL_HOME': str(Path.home())}
     started = time.time()
     with open(box.log / 'transcript.jsonl', 'w', encoding='utf-8') as out, open(box.log / 'stderr.txt', 'w') as err:
         programs = Programs(box.path)
@@ -132,11 +132,11 @@ def finished_calls(line: str) -> list[str]:
 
 
 def private_paths() -> list[str]:
-    """This machine's real checkout and agent history, which no run may touch."""
-    common = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=REPO,
-                            capture_output=True, text=True, check=True).stdout.strip()
+    """This machine's real checkout with its worktrees, and agent history, which no run may touch."""
+    listed = subprocess.run(['git', 'worktree', 'list', '--porcelain'], cwd=REPO, capture_output=True, text=True, check=True)
+    trees = [line.removeprefix('worktree ') for line in listed.stdout.splitlines() if line.startswith('worktree ')]
     home = Path.home()
-    return [str(Path(common).parent), *(str(home / name) for name in ('.ssh', '.claude', '.codex', '.copilot', '.monkeyssh'))]
+    return [*trees, *(str(home / name) for name in ('.ssh', '.claude', '.codex', '.copilot', '.monkeyssh'))]
 
 
 def read(path: Path) -> Session:

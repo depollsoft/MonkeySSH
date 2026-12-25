@@ -10,6 +10,7 @@ import time
 
 BOX = Path(os.environ['AGENT_EVAL_BOX']).resolve()
 PRIVATE = [path for path in os.environ.get('AGENT_EVAL_PRIVATE', '').split(os.pathsep) if path]
+REAL_HOME = os.environ.get('AGENT_EVAL_REAL_HOME', '')
 # Claude Code saves a run's own long outputs here and tells the agent to read them.
 OWN_OUTPUT = '.claude/projects/' + re.sub(r'[^a-z0-9]', '-', str(BOX).lower())
 HEAVY = re.compile(
@@ -35,8 +36,17 @@ def bare(command: str) -> str:
     return re.sub(r'(?m)(-m|--body|--title)\s+("(?:[^"\\]|\\.)*"|\'[^\']*\')', '', command)
 
 
+def with_home(tool: str, text: str) -> str:
+    """The text with the names of the real home folder spelled out. Only Bash has a HOME of the box: PowerShell takes its
+    own from the Windows account."""
+    names = r'\$\{?(env:)?userprofile\}?|%userprofile%'
+    if tool == 'PowerShell':
+        names += r'|\$\{?(env:)?home\}?(?!\w)|(?<![\w/])~(?=/)'
+    return re.sub(names, lambda _: norm(REAL_HOME), text) if REAL_HOME else text
+
+
 def reason(tool: str, given: dict) -> str | None:
-    text = re.sub(r'\S*' + re.escape(OWN_OUTPUT), '', norm(json.dumps(given)))
+    text = re.sub(r'\S*' + re.escape(OWN_OUTPUT), '', with_home(tool, norm(json.dumps(given))))
     if any(norm(path) in text for path in PRIVATE):
         return 'That folder belongs to other work on this machine. Stay in this checkout and its worktrees.'
     if tool in ('Bash', 'PowerShell', 'Monitor'):
