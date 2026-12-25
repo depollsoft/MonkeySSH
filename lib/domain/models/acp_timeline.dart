@@ -3460,6 +3460,9 @@ class AcpTimelineBuilder {
     }
   }
 
+  /// Whether the agent may still echo a prompt that is here.
+  bool get awaitsPromptEcho => _promptEchoes.isNotEmpty;
+
   /// Whether tool call [id] is here and has ended.
   bool hasFinishedToolCall(String id) {
     final index = _toolCallIndex[id];

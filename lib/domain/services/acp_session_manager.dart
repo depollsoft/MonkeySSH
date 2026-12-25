@@ -14032,13 +14032,14 @@ class _SessionController {
   );
 
   /// Whether [update] can only come from a load: the agent sends what the user
-  /// said, or starts a tool call that has already ended here.
+  /// said, though nobody has prompted it since, or starts a tool call that has
+  /// already ended here.
   bool _isRepeatedHistory(AcpSessionUpdate update) => switch (update) {
     AcpContentChunkUpdate(kind: 'user_message_chunk', :final meta) ||
     AcpMessageUpdate(
       kind: 'user_message',
       :final meta,
-    ) => !acpMetaIsSubagentTurn(meta),
+    ) => !acpMetaIsSubagentTurn(meta) && !_timelineBuilder.awaitsPromptEcho,
     AcpToolCallUpdate(isInitial: true, :final toolCallId) =>
       _timelineBuilder.hasFinishedToolCall(toolCallId),
     _ => false,

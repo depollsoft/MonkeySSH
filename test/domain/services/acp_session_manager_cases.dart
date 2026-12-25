@@ -3274,6 +3274,27 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
         });
 
+        test('is not loaded after the agent echoed a prompt', () async {
+          final (connector, manager) = await join(
+            (server) => server
+              ..pushNotification(kAcpPeerPromptMethod, const {
+                'sessionId': session,
+                'prompt': [
+                  {'type': 'text', 'text': 'and this'},
+                ],
+              })
+              ..pushUpdate(session, said('and this', by: 'user'))
+              ..pushUpdate(session, said('Sure')),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(asked(connector), isNot(contains('session/load')));
+          expect(textsOf(stateOf(manager)), [
+            'The end, attach 1',
+            'and this',
+            'Sure',
+          ]);
+        });
+
         test('offers nothing when it came whole during a turn', () async {
           final (connector, manager) = await join((_) {}, whole: true);
           expect(asked(connector), ['session/resume']);
