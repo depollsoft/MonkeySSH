@@ -22,6 +22,10 @@ class WidgetShotsTest(unittest.TestCase):
 
     def test_the_runner_finds_the_helper_and_is_removed(self):
         seen = {}
+        # Named like a runner: the user's own file must survive.
+        scene = self.tree / 'build/shots/after_shots_test.dart'
+        scene.parent.mkdir(parents=True)
+        scene.write_text('mine')
 
         def run(command, cwd, **_):
             runner = cwd / command[-1]
@@ -35,7 +39,7 @@ class WidgetShotsTest(unittest.TestCase):
         self.assertIn("import 'scenes.dart';", seen['text'])
         self.assertIn('const Size(390, 844)', seen['text'])
         self.assertIn('fillScreen: true', seen['text'])
-        self.assertEqual(list(seen['folder'].iterdir()), [])
+        self.assertEqual([file.read_text() for file in seen['folder'].iterdir()], ['mine'])
         self.assertTrue((ROOT / shots.HELPER).is_file())
 
     def test_packages_are_shared_only_when_the_lockfiles_match(self):

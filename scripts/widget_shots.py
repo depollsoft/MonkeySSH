@@ -30,10 +30,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from flutter_test_fast import find_repo_root, prepare_checkout  # noqa: E402
+from flutter_test_fast import find_repo_root, only_run, prepare_checkout  # noqa: E402
 from on_main import clean_copy  # noqa: E402
 
 HELPER = Path('test/helpers/widget_shots.dart')
@@ -67,17 +68,22 @@ def share_packages(root: Path, tree: Path) -> None:
 def take(tree: Path, scenes: Path, prefix: Path, args: argparse.Namespace) -> str:
     """Runs the scenes on `tree`. Returns the output when that fails."""
     width, height = args.size.split('x')
-    runner = tree / scenes.parent / f'{prefix.name}_shots_test.dart'
-    runner.parent.mkdir(parents=True, exist_ok=True)
+    folder = tree / scenes.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    # A name of its own, so that it never replaces a scene file.
+    handle, name = tempfile.mkstemp('_shots_test.dart', f'{prefix.name}_', folder)
+    os.close(handle)
+    runner = Path(name)
     runner.write_text(RUNNER % {
         'helper': Path(os.path.relpath(tree / HELPER, runner.parent)).as_posix(), 'scenes': scenes.name,
         'prefix': prefix.as_posix(), 'width': width, 'height': height, 'screen': str(args.screen).lower(),
     }, encoding='utf-8')
     flutter = shutil.which('flutter') or 'flutter'
     try:
-        done = subprocess.run(
-            [flutter, 'test', '--no-pub', runner.relative_to(tree).as_posix()], cwd=tree, capture_output=True,
-            text=True, encoding='utf-8', errors='replace', check=False)
+        with only_run(tree):
+            done = subprocess.run(
+                [flutter, 'test', '--no-pub', runner.relative_to(tree).as_posix()], cwd=tree, capture_output=True,
+                text=True, encoding='utf-8', errors='replace', check=False)
     finally:
         runner.unlink()
     return '' if done.returncode == 0 else (done.stdout + done.stderr)[-3000:]
@@ -99,7 +105,8 @@ def main() -> int:
     out = root / scenes.parent
     for old in [*out.glob('before-*.png'), *out.glob('after-*.png')]:
         old.unlink()
-    prepare_checkout(root)
+    with only_run(root):
+        prepare_checkout(root)
     with ThreadPoolExecutor() as pool:
         after = pool.submit(take, root, scenes, out / 'after', args)
         before = ''

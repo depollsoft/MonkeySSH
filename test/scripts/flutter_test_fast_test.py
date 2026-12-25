@@ -1,11 +1,13 @@
-"""Tests for the kernel cache and launcher checks of scripts/flutter_test_fast.py."""
+"""Tests for the kernel cache, the lock and the launcher checks of scripts/flutter_test_fast.py."""
 
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -73,6 +75,38 @@ class KeepLargestKernelsTest(unittest.TestCase):
             self.assertEqual(self.run_leaves(1000, 100), (1000, 200))
         self.assertFalse(self.kept.exists())
         self.assertEqual([p.name for p in self.kept.parent.iterdir()], [])
+
+
+class OnlyRunTest(unittest.TestCase):
+    def test_a_second_run_waits_until_the_first_has_ended(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script = (
+                f'import sys; sys.path.insert(0, {str(ROOT / "scripts")!r}); import flutter_test_fast as fast\n'
+                'from pathlib import Path\n'
+                f'with fast.only_run(Path({folder!r})): print("in", flush=True); sys.stdin.read()'
+            )
+            first, second = (
+                subprocess.Popen(
+                    [sys.executable, '-c', script], text=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                for _ in range(2)
+            )
+            try:
+                # Either may be the first to get the lock; the other says that it waits.
+                waiting, running = queue.Queue(), queue.Queue()
+                for run in (first, second):
+                    threading.Thread(target=lambda run=run: run.stderr.readline() and waiting.put(run), daemon=True).start()
+                    threading.Thread(target=lambda run=run: run.stdout.readline() and running.put(run), daemon=True).start()
+                holder, waiter = running.get(timeout=20), waiting.get(timeout=20)
+                self.assertIsNot(holder, waiter)
+                self.assertTrue(running.empty())
+                holder.kill()  # Not a clean end: the lock must not outlive its holder.
+                self.assertIs(running.get(timeout=20), waiter)
+            finally:
+                for run in (first, second):
+                    run.kill()
+                    run.communicate()
 
 
 class DirectToolCommandTest(unittest.TestCase):
@@ -173,6 +207,20 @@ class PrepareCheckoutTest(unittest.TestCase):
         commands = self.commands()
         self.assertEqual(commands[0][1:], ['scripts/build_monkeymux_assets.sh'])
         self.assertEqual(commands[1][1:], ['pub', 'get'])
+
+    def test_prepares_only_what_the_arguments_need(self):
+        for args, scripts, packages in (['a_test.dart'], 1, 1), (['--no-test-assets'], 0, 1), (['--help'], 0, 0):
+            with (
+                self.subTest(args),
+                mock.patch.object(fast.shutil, 'which', return_value=str(self.root / 'flutter' / 'bin' / 'flutter')),
+                mock.patch.object(fast, 'find_repo_root', return_value=self.root),
+                mock.patch.object(fast.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run,
+            ):
+                self.assertEqual(fast.main(args), 0)
+                commands = [call.args[0][1:] for call in run.call_args_list]
+                self.assertEqual(commands.count(['scripts/build_monkeymux_assets.sh']), scripts)
+                self.assertEqual(commands.count(['pub', 'get']), packages)
+                self.assertEqual(commands[-1], ['test', *args])
 
     def test_does_nothing_once_both_are_there(self):
         write(self.root / 'assets' / 'monkeymux' / 'manifest.json', '{}', 10)
