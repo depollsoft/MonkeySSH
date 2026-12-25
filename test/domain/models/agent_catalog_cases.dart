@@ -14,7 +14,6 @@ import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_usage_parser.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
-import 'package:monkeyssh/domain/services/push/push_notification_text.dart';
 import 'package:monkeyssh/domain/services/shell_quoting.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
@@ -37,7 +36,7 @@ void registerDomainModelsAgentCatalogTests() {
           .cast<Map<String, Object?>>();
       expect(agents, hasLength(AgentLaunchTool.values.length));
       expect(agentCatalog, hasLength(AgentLaunchTool.values.length));
-      expect(pushAgentLabels, hasLength(agents.length));
+      expect(agentPushLabels, hasLength(agents.length));
 
       final builtinProvidersById = {
         for (final provider in acpBuiltinProviders) provider.id: provider,
@@ -88,7 +87,7 @@ void registerDomainModelsAgentCatalogTests() {
         expect(identity.stateDirectorySubpaths, isNotEmpty);
 
         // Push labels & lookup parity.
-        expect(pushAgentLabels[wireId], pushLabel);
+        expect(agentPushLabels[wireId], pushLabel);
         expect(agentDescriptorForWireId(wireId), same(descriptor));
         expect(
           agentDescriptorForHandoffId(identity.handoffId),

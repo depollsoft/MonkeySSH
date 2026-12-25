@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -119,6 +120,7 @@ void main() {
     const channel = MethodChannel('xyz.depollsoft.monkeyssh/app_privacy_test');
 
     tearDown(() {
+      debugDefaultTargetPlatformOverride = null;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, null);
     });
@@ -131,10 +133,8 @@ void main() {
             return true;
           });
 
-      final service = AppPrivacyCoverService(
-        channel: channel,
-        platformResolver: () => TargetPlatform.iOS,
-      );
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      final service = AppPrivacyCoverService(channel: channel);
       await service.setEnabled(enabled: true);
       await service.setEnabled(enabled: true);
       await service.setEnabled(enabled: false);
@@ -158,10 +158,8 @@ void main() {
         TargetPlatform.windows,
         TargetPlatform.linux,
       ]) {
-        final service = AppPrivacyCoverService(
-          channel: channel,
-          platformResolver: () => platform,
-        );
+        debugDefaultTargetPlatformOverride = platform;
+        final service = AppPrivacyCoverService(channel: channel);
         await service.setEnabled(enabled: true);
       }
 
@@ -169,10 +167,8 @@ void main() {
     });
 
     test('ignores MissingPluginException gracefully', () async {
-      final service = AppPrivacyCoverService(
-        channel: channel,
-        platformResolver: () => TargetPlatform.android,
-      );
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final service = AppPrivacyCoverService(channel: channel);
       await expectLater(service.setEnabled(enabled: true), completes);
     });
 
@@ -191,10 +187,8 @@ void main() {
             return Future<bool>.value(true);
           });
 
-      final service = AppPrivacyCoverService(
-        channel: channel,
-        platformResolver: () => TargetPlatform.android,
-      );
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final service = AppPrivacyCoverService(channel: channel);
       await service.setEnabled(enabled: true);
 
       final disableFuture = service.setEnabled(enabled: false);

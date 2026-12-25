@@ -6,10 +6,6 @@ import 'push_event.dart';
 /// both together.
 typedef PushNotificationText = ({String title, String body});
 
-/// The agent names MonkeyMux reports in a payload's `agent`, as people know
-/// them.
-final Map<String, String> pushAgentLabels = agentPushLabels;
-
 /// The text for [kind] that names nothing: what the push function sends, and
 /// what the phone shows when a payload does not open.
 PushNotificationText genericPushNotificationText(PushEventKind kind) =>
@@ -44,7 +40,7 @@ PushNotificationText pushNotificationText(
   String? hostLabel,
 }) {
   final generic = genericPushNotificationText(event.kind);
-  final agent = pushAgentLabels[event.agent];
+  final agent = agentPushLabels[event.agent];
   final title = switch (event.kind) {
     PushEventKind.permission when agent != null => '$agent needs approval',
     PushEventKind.input when agent != null => '$agent has a question',

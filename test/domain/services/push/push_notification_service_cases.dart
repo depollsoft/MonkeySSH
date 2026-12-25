@@ -44,6 +44,11 @@ const _fid = 'cTestFidThatMustNeverBeLogged';
 const _ticket = 'v1.k1.sealed-ticket-that-must-never-be-logged';
 const _deviceId = 'pX7cQe2LrV0sNw4yJk9aTg';
 
+extension on PushNotificationController {
+  Future<PushTestOutcome> sendTest() async =>
+      (await sendTestWithResult()).outcome;
+}
+
 class _FakeGateway implements PushMessagingGateway {
   bool permission = true;
   String? fid = _fid;

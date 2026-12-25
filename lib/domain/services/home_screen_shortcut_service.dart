@@ -152,12 +152,7 @@ int compareHomeScreenShortcutHosts(
 List<Host> selectHomeScreenShortcutHosts(
   Iterable<Host> hosts, {
   required Set<int> pinnedHostIds,
-  int limit = maxHomeScreenShortcutItems,
 }) {
-  if (limit <= 0) {
-    return const <Host>[];
-  }
-
   final rankedHosts = hosts.toList()
     ..sort(
       (left, right) => compareHomeScreenShortcutHosts(
@@ -166,7 +161,7 @@ List<Host> selectHomeScreenShortcutHosts(
         pinnedHostIds: pinnedHostIds,
       ),
     );
-  return List<Host>.unmodifiable(rankedHosts.take(limit));
+  return List<Host>.unmodifiable(rankedHosts.take(maxHomeScreenShortcutItems));
 }
 
 String _buildHomeScreenShortcutSubtitle(Host host) {

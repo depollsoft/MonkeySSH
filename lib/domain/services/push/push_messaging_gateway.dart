@@ -181,22 +181,11 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
     // Android and iOS share the app's permissions channel with local
     // notifications. It asks iOS for the alerts, sounds and badges Firebase
     // asks for by default.
-    if (!kIsWeb &&
-        (defaultTargetPlatform == TargetPlatform.android ||
-            defaultTargetPlatform == TargetPlatform.iOS)) {
-      final status = await _permissions.request(AppPermission.notifications);
-      if (defaultTargetPlatform == TargetPlatform.iOS) {
-        _log.debug(
-          'push',
-          'permission_result',
-          fields: {'status': status.name},
-        );
-      }
-      return status.isGranted;
+    final status = await _permissions.request(AppPermission.notifications);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      _log.debug('push', 'permission_result', fields: {'status': status.name});
     }
-    final settings = await _messaging.requestPermission();
-    return settings.authorizationStatus == AuthorizationStatus.authorized ||
-        settings.authorizationStatus == AuthorizationStatus.provisional;
+    return status.isGranted;
   }
 
   @override

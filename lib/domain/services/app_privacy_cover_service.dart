@@ -43,20 +43,14 @@ final appPrivacyCoverServiceProvider = Provider<AppPrivacyCoverService>(
 /// window protection.
 class AppPrivacyCoverService {
   /// Creates an [AppPrivacyCoverService].
-  AppPrivacyCoverService({
-    MethodChannel? channel,
-    TargetPlatform Function()? platformResolver,
-  }) : _channel = channel ?? _defaultChannel,
-       _platformResolver = platformResolver ?? _defaultPlatformResolver;
+  AppPrivacyCoverService({MethodChannel? channel})
+    : _channel = channel ?? _defaultChannel;
 
   static const _defaultChannel = MethodChannel(
     'xyz.depollsoft.monkeyssh/app_privacy',
   );
 
-  static TargetPlatform _defaultPlatformResolver() => defaultTargetPlatform;
-
   final MethodChannel _channel;
-  final TargetPlatform Function() _platformResolver;
   bool? _lastSentEnabled;
   Future<void> _pendingUpdate = Future<void>.value();
 
@@ -69,7 +63,7 @@ class AppPrivacyCoverService {
   }
 
   Future<void> _applyEnabled(bool enabled) async {
-    if (!supportsAppSwitcherPrivacyCover(_platformResolver())) {
+    if (!supportsAppSwitcherPrivacyCover(defaultTargetPlatform)) {
       return;
     }
     if (_lastSentEnabled == enabled) {
