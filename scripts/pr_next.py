@@ -3,12 +3,18 @@
 
     python3 scripts/pr_next.py 1234
     python3 scripts/pr_next.py 1234 --wait          # returns when there is something to do
-    python3 scripts/pr_next.py 1234 --reply PRRT_x "Fixed in abc123." --resolve
+    python3 scripts/pr_next.py 1234 --reply PRRT_x --resolve <<'EOF'
+    Fixed in abc123.
+    EOF
 
 It follows the order this repository needs: Copilot reviews the head, every
 thread is answered, `ready-for-ci` goes on that head, CI passes, the merge queue
 merges. The queue can drop a pull request without a comment; this notices and
 names the failed run. It reads only, apart from --reply and --resolve.
+
+The answer comes from standard input because arguments are not safe for free
+text: a shell runs what stands in backticks, and pyenv's `python3` on Windows, a
+batch file, cuts an argument at the first line break.
 
 Exit status: 0 merged, or something for you to do; 3 still waiting when --timeout ran out.
 """
@@ -169,7 +175,7 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
             facts.append(f'\n{thread["id"]}  {thread["path"]}:{thread["line"]}  ({len(thread["comments"]["nodes"]) - 1} replies)\n'
                          + first['body'].strip())
         return Status(False, 'Check each open thread against the code. Fix it or explain why not, push, then answer it with '
-                             '--reply THREAD "TEXT" --resolve.', facts)
+                             '--reply THREAD --resolve and the text on standard input.', facts)
     if ci == 'failed':
         return Status(False, 'CI failed:\n' + '\n'.join(failed), facts)
     if ci == 'running':
@@ -216,10 +222,9 @@ def look(number: int) -> Status:
     return assess(pr, number, failed_queue_run(number, added, removed['createdAt']))
 
 
-def answer(thread: str, text: str | None, resolve: bool) -> None:
-    if text:
-        gh('api', 'graphql', '-F', f'thread={thread}', '-f', f'body={text}', '-f', '''query=mutation($thread: ID!, $body: String!) {
-          addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { url } } }''')
+def answer(thread: str, text: str, resolve: bool) -> None:
+    gh('api', 'graphql', '-F', f'thread={thread}', '-f', f'body={text}', '-f', '''query=mutation($thread: ID!, $body: String!) {
+      addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { url } } }''')
     if resolve:
         gh('api', 'graphql', '-F', f'thread={thread}', '-f', '''query=mutation($thread: ID!) {
           resolveReviewThread(input: {threadId: $thread}) { thread { isResolved } } }''')
@@ -231,13 +236,16 @@ def main() -> int:
     parser.add_argument('--wait', action='store_true', help='return only when there is something to do, or it merged')
     parser.add_argument('--timeout', type=int, default=3000, help='seconds to wait at most (default: 3000)')
     parser.add_argument('--interval', type=int, default=30, help=argparse.SUPPRESS)
-    parser.add_argument('--reply', nargs=2, metavar=('THREAD', 'TEXT'), help='answer a review thread')
+    parser.add_argument('--reply', metavar='THREAD', help='answer a review thread with the text on standard input')
     parser.add_argument('--resolve', action='store_true', help='with --reply: also resolve the thread')
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     if args.reply:
-        answer(args.reply[0], args.reply[1], args.resolve)
-        print(f'Answered {args.reply[0]}' + (' and resolved it.' if args.resolve else '.'))
+        text = sys.stdin.buffer.read().decode('utf-8-sig').strip()
+        if not text:
+            parser.error("give the answer on standard input: --reply THREAD <<'EOF'")
+        answer(args.reply, text, args.resolve)
+        print(f'Answered {args.reply}' + (' and resolved it.' if args.resolve else '.'))
         return 0
     deadline, errors = time.monotonic() + args.timeout, 0
     while True:

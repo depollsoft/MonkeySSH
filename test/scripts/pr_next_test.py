@@ -1,6 +1,7 @@
 """Tests for the order of steps in scripts/pr_next.py."""
 
 from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import sys
@@ -195,6 +196,30 @@ class FetchTest(unittest.TestCase):
             event('AddedToMergeQueue', 1), removed(2), event('AddedToMergeQueue', 4), removed(6, reason='manual')])
         self.assertNotIn('failed queue run', '\n'.join(self.look([page], (run(1, 1),)).facts))
         self.assertIn('https://ci/2', '\n'.join(self.look([page], (run(2, 4), run(1, 1))).facts))
+
+
+class ReplyTest(unittest.TestCase):
+    def reply(self, text: str, *args: str) -> list:
+        sent: list = []
+        stdin = io.TextIOWrapper(io.BytesIO(text.encode('utf-8')))
+        with (mock.patch.object(pr_next, 'gh', lambda *words: sent.append(words)), mock.patch.object(sys, 'stdin', stdin),
+              mock.patch.object(sys, 'stdout', io.TextIOWrapper(io.BytesIO())),
+              mock.patch.object(sys, 'stderr', io.StringIO()),
+              mock.patch.object(sys, 'argv', ['pr_next.py', '7', '--reply', 'T1', *args])):
+            pr_next.main()
+        return sent
+
+    def test_sends_every_line_of_the_answer(self):
+        text = 'Renamed `a^b`.\n\n- “one” | two'
+        sent = self.reply(text + '\n', '--resolve')
+        self.assertIn(f'body={text}', sent[0])
+        self.assertIn('resolveReviewThread', sent[1][-1])
+        self.assertEqual(len(self.reply(text)), 1)
+
+    def test_sends_nothing_without_an_answer(self):
+        for text, args in (('', ['--resolve']), ('text', ['an old argument', '--resolve'])):
+            with self.assertRaises(SystemExit):
+                self.assertIsNone(self.reply(text, *args))
 
 
 if __name__ == '__main__':
