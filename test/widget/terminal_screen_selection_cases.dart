@@ -43,16 +43,13 @@ final class _StreamOnlyFile extends PlatformFile {
   Stream<Uint8List> readAsByteStream() => stream;
 }
 
-/// Test harness over the public detection entry points: the first path match
-/// on a row, resolved through the row's column offsets.
-({String text, int startColumn, int endColumn})?
-resolveTerminalFilePathSegmentOnRowForPath({
-  required String snapshotText,
-  required String rowText,
-  required int rowStartOffset,
-  required List<int> rowColumnOffsets,
+/// Test harness over the public detection entry points: the first match of
+/// [path] on the last row, resolved through the row's column offsets.
+({String text, int startColumn, int endColumn})? resolvePathSegmentOnLastRow(
+  String snapshotText, {
   required String path,
 }) {
+  final rowText = snapshotText.split('\n').last;
   final normalizedSnapshot = normalizeTerminalFilePathDetectionText(
     snapshotText,
   );
@@ -62,8 +59,8 @@ resolveTerminalFilePathSegmentOnRowForPath({
     }
     final segment = resolveTerminalFilePathSegmentOnRow(
       rowText: rowText,
-      rowStartOffset: rowStartOffset,
-      rowColumnOffsets: rowColumnOffsets,
+      rowStartOffset: snapshotText.length - rowText.length,
+      rowColumnOffsets: List.generate(rowText.length + 1, (i) => i),
       originalToNormalizedOffsets:
           normalizedSnapshot.originalToNormalizedOffsets,
       normalizedPathStart: match.normalizedStart,
@@ -738,93 +735,67 @@ void registerTerminalScreenSelectionTests() {
     });
 
     group('shouldInjectTerminalAttachmentViaMonkeyMuxControl', () {
+      bool inject({
+        bool bracketedPaste = true,
+        RemoteMuxBackend backend = RemoteMuxBackend.monkeyMux,
+        bool hasSession = true,
+        bool supportsControlInput = true,
+      }) => shouldInjectTerminalAttachmentViaMonkeyMuxControl(
+        bracketedPasteMode: bracketedPaste,
+        isMuxActive: true,
+        muxBackend: backend,
+        hasSession: hasSession,
+        hasSessionName: hasSession,
+        supportsBracketedPasteControlInput: supportsControlInput,
+      );
+
       test('uses framed control delivery only for active MonkeyMux pastes', () {
-        expect(
-          shouldInjectTerminalAttachmentViaMonkeyMuxControl(
-            bracketedPasteMode: true,
-            isMuxActive: true,
-            muxBackend: RemoteMuxBackend.monkeyMux,
-            hasSession: true,
-            hasSessionName: true,
-            supportsBracketedPasteControlInput: true,
-          ),
-          isTrue,
-        );
-        expect(
-          shouldInjectTerminalAttachmentViaMonkeyMuxControl(
-            bracketedPasteMode: true,
-            isMuxActive: true,
-            muxBackend: RemoteMuxBackend.monkeyMux,
-            hasSession: true,
-            hasSessionName: true,
-            supportsBracketedPasteControlInput: false,
-          ),
-          isFalse,
-        );
-        expect(
-          shouldInjectTerminalAttachmentViaMonkeyMuxControl(
-            bracketedPasteMode: false,
-            isMuxActive: true,
-            muxBackend: RemoteMuxBackend.monkeyMux,
-            hasSession: true,
-            hasSessionName: true,
-            supportsBracketedPasteControlInput: true,
-          ),
-          isFalse,
-        );
-        expect(
-          shouldInjectTerminalAttachmentViaMonkeyMuxControl(
-            bracketedPasteMode: true,
-            isMuxActive: true,
-            muxBackend: RemoteMuxBackend.tmux,
-            hasSession: true,
-            hasSessionName: true,
-            supportsBracketedPasteControlInput: true,
-          ),
-          isFalse,
-        );
-        expect(
-          shouldInjectTerminalAttachmentViaMonkeyMuxControl(
-            bracketedPasteMode: true,
-            isMuxActive: true,
-            muxBackend: RemoteMuxBackend.monkeyMux,
-            hasSession: false,
-            hasSessionName: false,
-            supportsBracketedPasteControlInput: true,
-          ),
-          isFalse,
-        );
+        expect(inject(), isTrue);
+        expect(inject(supportsControlInput: false), isFalse);
+        expect(inject(bracketedPaste: false), isFalse);
+        expect(inject(backend: RemoteMuxBackend.tmux), isFalse);
+        expect(inject(hasSession: false), isFalse);
       });
     });
 
     group('deliverTerminalAttachmentPasteSegments', () {
-      test('injects once without writing the raw terminal fallback', () async {
-        var inputGeneration = 0;
-        final injected = <String>[];
-        final terminalOutput = <String>[];
+      late int inputGeneration;
+      late int waits;
+      late List<String> terminalOutput;
 
-        final result = await deliverTerminalAttachmentPasteSegments(
-          segments: const ['first'],
-          injectViaMonkeyMuxControl:
-              shouldInjectTerminalAttachmentViaMonkeyMuxControl(
-                bracketedPasteMode: true,
-                isMuxActive: true,
-                muxBackend: RemoteMuxBackend.monkeyMux,
-                hasSession: true,
-                hasSessionName: true,
-                supportsBracketedPasteControlInput: true,
-              ),
-          injectInput: (segment) async {
-            injected.add(segment);
-            return true;
-          },
-          writeTerminalOutput: terminalOutput.add,
-          initialInputGeneration: inputGeneration,
-          currentInputGeneration: () => inputGeneration,
-          recordDeliveredInput: () => inputGeneration++,
-          blockedReason: () => null,
-          waitBetweenSegments: () async {},
-        );
+      setUp(() {
+        inputGeneration = 0;
+        waits = 0;
+        terminalOutput = [];
+      });
+
+      Future<
+        ({
+          int deliveredSegmentCount,
+          TerminalAttachmentPasteStopReason? stopReason,
+        })
+      >
+      deliver(
+        Future<bool> Function(String segment) injectInput, {
+        List<String> segments = const ['first'],
+      }) => deliverTerminalAttachmentPasteSegments(
+        segments: segments,
+        injectViaMonkeyMuxControl: true,
+        injectInput: injectInput,
+        writeTerminalOutput: terminalOutput.add,
+        initialInputGeneration: inputGeneration,
+        currentInputGeneration: () => inputGeneration,
+        recordDeliveredInput: () => inputGeneration++,
+        blockedReason: () => null,
+        waitBetweenSegments: () async => waits++,
+      );
+
+      test('injects once without writing the raw terminal fallback', () async {
+        final injected = <String>[];
+        final result = await deliver((segment) async {
+          injected.add(segment);
+          return true;
+        });
 
         expect(injected, const ['first']);
         expect(terminalOutput, isEmpty);
@@ -833,20 +804,7 @@ void registerTerminalScreenSelectionTests() {
       });
 
       test('falls back when control declines before dispatch', () async {
-        var inputGeneration = 0;
-        final terminalOutput = <String>[];
-
-        final result = await deliverTerminalAttachmentPasteSegments(
-          segments: const ['first'],
-          injectViaMonkeyMuxControl: true,
-          injectInput: (_) async => false,
-          writeTerminalOutput: terminalOutput.add,
-          initialInputGeneration: inputGeneration,
-          currentInputGeneration: () => inputGeneration,
-          recordDeliveredInput: () => inputGeneration++,
-          blockedReason: () => null,
-          waitBetweenSegments: () async {},
-        );
+        final result = await deliver((_) async => false);
 
         expect(terminalOutput, const ['first']);
         expect(result.deliveredSegmentCount, 1);
@@ -854,21 +812,8 @@ void registerTerminalScreenSelectionTests() {
       });
 
       test('does not retry an indeterminate control failure', () async {
-        var inputGeneration = 0;
-        final terminalOutput = <String>[];
-
         await expectLater(
-          deliverTerminalAttachmentPasteSegments(
-            segments: const ['first'],
-            injectViaMonkeyMuxControl: true,
-            injectInput: (_) async => throw StateError('acknowledgement lost'),
-            writeTerminalOutput: terminalOutput.add,
-            initialInputGeneration: inputGeneration,
-            currentInputGeneration: () => inputGeneration,
-            recordDeliveredInput: () => inputGeneration++,
-            blockedReason: () => null,
-            waitBetweenSegments: () async {},
-          ),
+          deliver((_) async => throw StateError('acknowledgement lost')),
           throwsA(isA<StateError>()),
         );
 
@@ -877,23 +822,10 @@ void registerTerminalScreenSelectionTests() {
       });
 
       test('rechecks input before a declined-control fallback', () async {
-        var inputGeneration = 0;
-        final terminalOutput = <String>[];
-
-        final result = await deliverTerminalAttachmentPasteSegments(
-          segments: const ['first'],
-          injectViaMonkeyMuxControl: true,
-          injectInput: (_) async {
-            inputGeneration++;
-            return false;
-          },
-          writeTerminalOutput: terminalOutput.add,
-          initialInputGeneration: inputGeneration,
-          currentInputGeneration: () => inputGeneration,
-          recordDeliveredInput: () => inputGeneration++,
-          blockedReason: () => null,
-          waitBetweenSegments: () async {},
-        );
+        final result = await deliver((_) async {
+          inputGeneration++;
+          return false;
+        });
 
         expect(terminalOutput, isEmpty);
         expect(result.deliveredSegmentCount, 0);
@@ -906,26 +838,14 @@ void registerTerminalScreenSelectionTests() {
       test(
         'stops after input arrives during the first control await',
         () async {
-          var inputGeneration = 0;
-          var waits = 0;
           final injected = <String>[];
-          final terminalOutput = <String>[];
-
-          final result = await deliverTerminalAttachmentPasteSegments(
-            segments: const ['first', 'second'],
-            injectViaMonkeyMuxControl: true,
-            injectInput: (segment) async {
-              injected.add(segment);
-              inputGeneration++;
-              return true;
-            },
-            writeTerminalOutput: terminalOutput.add,
-            initialInputGeneration: inputGeneration,
-            currentInputGeneration: () => inputGeneration,
-            recordDeliveredInput: () => inputGeneration++,
-            blockedReason: () => null,
-            waitBetweenSegments: () async => waits++,
-          );
+          final result = await deliver(segments: const ['first', 'second'], (
+            segment,
+          ) async {
+            injected.add(segment);
+            inputGeneration++;
+            return true;
+          });
 
           expect(injected, const ['first']);
           expect(terminalOutput, isEmpty);
@@ -1121,60 +1041,31 @@ void registerTerminalScreenSelectionTests() {
     });
 
     group('shouldRetryTerminalPasteModeSettle', () {
+      bool retry({
+        bool refreshSucceeded = true,
+        bool hasActiveWindow = true,
+        bool modeReliable = false,
+        bool targetsCurrentWindow = true,
+      }) => shouldRetryTerminalPasteModeSettle(
+        refreshAttempted: true,
+        refreshSucceeded: refreshSucceeded,
+        hasActiveWindow: hasActiveWindow,
+        modeReliable: modeReliable,
+        targetsCurrentWindow: targetsCurrentWindow,
+      );
+
       test('does not retry a failed refresh', () {
         expect(
-          shouldRetryTerminalPasteModeSettle(
-            refreshAttempted: true,
-            refreshSucceeded: false,
-            hasActiveWindow: true,
-            modeReliable: false,
-            targetsCurrentWindow: false,
-          ),
+          retry(refreshSucceeded: false, targetsCurrentWindow: false),
           isFalse,
         );
       });
 
       test('only retries successful snapshots for window settling', () {
-        expect(
-          shouldRetryTerminalPasteModeSettle(
-            refreshAttempted: true,
-            refreshSucceeded: true,
-            hasActiveWindow: true,
-            modeReliable: false,
-            targetsCurrentWindow: true,
-          ),
-          isFalse,
-        );
-        expect(
-          shouldRetryTerminalPasteModeSettle(
-            refreshAttempted: true,
-            refreshSucceeded: true,
-            hasActiveWindow: false,
-            modeReliable: false,
-            targetsCurrentWindow: true,
-          ),
-          isTrue,
-        );
-        expect(
-          shouldRetryTerminalPasteModeSettle(
-            refreshAttempted: true,
-            refreshSucceeded: true,
-            hasActiveWindow: true,
-            modeReliable: true,
-            targetsCurrentWindow: false,
-          ),
-          isTrue,
-        );
-        expect(
-          shouldRetryTerminalPasteModeSettle(
-            refreshAttempted: true,
-            refreshSucceeded: true,
-            hasActiveWindow: true,
-            modeReliable: true,
-            targetsCurrentWindow: true,
-          ),
-          isFalse,
-        );
+        expect(retry(), isFalse);
+        expect(retry(hasActiveWindow: false), isTrue);
+        expect(retry(modeReliable: true, targetsCurrentWindow: false), isTrue);
+        expect(retry(modeReliable: true), isFalse);
       });
     });
 
@@ -1383,28 +1274,83 @@ void registerTerminalScreenSelectionTests() {
     });
 
     group('detectTerminalLinkAtTextOffset', () {
-      test('detects an https link at the tapped offset', () {
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          'Visit https://example.com/docs for details.',
-          12,
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(detectedLink!.uri.toString(), 'https://example.com/docs');
-      });
-
-      test('normalizes case-insensitive www links to https', () {
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          'Open WWW.github.com/features/copilot now',
-          10,
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(
-          detectedLink!.uri.toString(),
-          'https://www.github.com/features/copilot',
-        );
-      });
+      for (final (:name, :text, :tap, :uri) in [
+        (
+          name: 'detects an https link at the tapped offset',
+          text: 'Visit https://example.com/docs for details.',
+          tap: '//example.com',
+          uri: 'https://example.com/docs',
+        ),
+        (
+          name: 'normalizes case-insensitive www links to https',
+          text: 'Open WWW.github.com/features/copilot now',
+          tap: 'github.com',
+          uri: 'https://www.github.com/features/copilot',
+        ),
+        (
+          name: 'detects visible tel links at the tapped offset',
+          text: 'Call tel:+15551234567 for help.',
+          tap: '1555',
+          uri: 'tel:+15551234567',
+        ),
+        (
+          name: 'detects file links at the tapped offset',
+          text: 'Open file:///srv/app/main.dart in the browser.',
+          tap: '/srv',
+          uri: 'file:///srv/app/main.dart',
+        ),
+        (
+          name: 'reconstructs a URL split across rendered lines',
+          text:
+              'See PR https://github.com/depoll-personal/LANbu-Han │\n'
+              'dy/pull/187 for details',
+          tap: 'https',
+          uri: 'https://github.com/depoll-personal/LANbu-Handy/pull/187',
+        ),
+        (
+          name: 'resolves a tap on a URL continuation line to the full URL',
+          text:
+              'See PR https://github.com/depoll-personal/LANbu-Han │\n'
+              'dy/pull/187 for details',
+          tap: 'dy/pull',
+          uri: 'https://github.com/depoll-personal/LANbu-Handy/pull/187',
+        ),
+        (
+          name: 'reconstructs a URL wrapped past a TUI gutter and scrollbar',
+          text:
+              'See https://github.com/depoll-personal/LANbu-Han █\n'
+              '  dy/pull/187 done                              █',
+          tap: 'https',
+          uri: 'https://github.com/depoll-personal/LANbu-Handy/pull/187',
+        ),
+        (
+          name: 'reconstructs a URL wrapped after a trailing slash (Copilot)',
+          text:
+              'See PR #590 at https://github.com/ │\n'
+              'depollsoft/MonkeySSH/pull/590 done',
+          tap: 'depollsoft',
+          uri: 'https://github.com/depollsoft/MonkeySSH/pull/590',
+        ),
+        (
+          // A TUI (e.g. Copilot CLI) char-wraps a URL against its right box border
+          // with no separating space, so the border glyph sits immediately after
+          // the URL. The border must not be swallowed into the link.
+          name: 'excludes a box border flush against the end of a URL',
+          text: '\u2502https://github.com/depollsoft/MonkeySSH/pull/590\u2502',
+          tap: 'https',
+          uri: 'https://github.com/depollsoft/MonkeySSH/pull/590',
+        ),
+      ]) {
+        test(name, () {
+          expect(
+            detectTerminalLinkAtTextOffset(
+              text,
+              text.lastIndexOf(tap),
+            )?.uri.toString(),
+            uri,
+          );
+        });
+      }
 
       test('returns null when the tapped offset is outside a link', () {
         expect(
@@ -1413,90 +1359,6 @@ void registerTerminalScreenSelectionTests() {
             2,
           ),
           isNull,
-        );
-      });
-
-      test('detects visible tel links at the tapped offset', () {
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          'Call tel:+15551234567 for help.',
-          10,
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(detectedLink!.uri.toString(), 'tel:+15551234567');
-      });
-
-      test('detects file links at the tapped offset', () {
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          'Open file:///srv/app/main.dart in the browser.',
-          12,
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(detectedLink!.uri.toString(), 'file:///srv/app/main.dart');
-      });
-
-      test('reconstructs a URL split across rendered lines', () {
-        const text =
-            'See PR https://github.com/depoll-personal/LANbu-Han │\n'
-            'dy/pull/187 for details';
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          text,
-          text.indexOf('https'),
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(
-          detectedLink!.uri.toString(),
-          'https://github.com/depoll-personal/LANbu-Handy/pull/187',
-        );
-      });
-
-      test('resolves a tap on a URL continuation line to the full URL', () {
-        const text =
-            'See PR https://github.com/depoll-personal/LANbu-Han │\n'
-            'dy/pull/187 for details';
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          text,
-          text.indexOf('dy/pull'),
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(
-          detectedLink!.uri.toString(),
-          'https://github.com/depoll-personal/LANbu-Handy/pull/187',
-        );
-      });
-
-      test('reconstructs a URL wrapped past a TUI gutter and scrollbar', () {
-        const text =
-            'See https://github.com/depoll-personal/LANbu-Han █\n'
-            '  dy/pull/187 done                              █';
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          text,
-          text.indexOf('https'),
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(
-          detectedLink!.uri.toString(),
-          'https://github.com/depoll-personal/LANbu-Handy/pull/187',
-        );
-      });
-
-      test('reconstructs a URL wrapped after a trailing slash (Copilot)', () {
-        const text =
-            'See PR #590 at https://github.com/ │\n'
-            'depollsoft/MonkeySSH/pull/590 done';
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          text,
-          text.indexOf('depollsoft'),
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(
-          detectedLink!.uri.toString(),
-          'https://github.com/depollsoft/MonkeySSH/pull/590',
         );
       });
 
@@ -1542,24 +1404,6 @@ void registerTerminalScreenSelectionTests() {
             text.indexOf('github.com/depoll/b'),
           )?.uri.toString(),
           'https://github.com/depoll/b/pull/2',
-        );
-      });
-
-      test('excludes a box border flush against the end of a URL', () {
-        // A TUI (e.g. Copilot CLI) char-wraps a URL against its right box border
-        // with no separating space, so the border glyph sits immediately after
-        // the URL. The border must not be swallowed into the link.
-        const text =
-            '\u2502https://github.com/depollsoft/MonkeySSH/pull/590\u2502';
-        final detectedLink = detectTerminalLinkAtTextOffset(
-          text,
-          text.indexOf('https'),
-        );
-
-        expect(detectedLink, isNotNull);
-        expect(
-          detectedLink!.uri.toString(),
-          'https://github.com/depollsoft/MonkeySSH/pull/590',
         );
       });
 
@@ -1680,288 +1524,194 @@ void registerTerminalScreenSelectionTests() {
     });
 
     group('detectTerminalFilePathAtTextOffset', () {
-      test('detects an absolute remote path at the tapped offset', () {
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          'Open /var/log/nginx/access.log in SFTP.',
-          12,
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(detectedPath!.path, '/var/log/nginx/access.log');
-      });
-
-      test('detects tilde-prefixed paths at the tapped offset', () {
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          'Open ~/.config/ghostty/config in SFTP.',
-          10,
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(detectedPath!.path, '~/.config/ghostty/config');
-      });
-
-      test('detects absolute paths split across wrapped lines', () {
-        const text =
-            'Open /srv/app/lib/presentation/screens/\nterminal_screen.dart next.';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('terminal_screen'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '/srv/app/lib/presentation/screens/terminal_screen.dart',
-        );
-      });
-
-      test('detects paths split across indented continuation lines', () {
-        const text =
-            'Open /srv/app/lib/presentation/\n'
-            '    screens/terminal_screen.dart next.';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('screens'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '/srv/app/lib/presentation/screens/terminal_screen.dart',
-        );
-      });
-
-      test(
-        'detects relative paths split immediately after a directory slash',
-        () {
-          const text =
+      for (final (:name, :text, :tap, :path) in [
+        (
+          name: 'detects an absolute remote path at the tapped offset',
+          text: 'Open /var/log/nginx/access.log in SFTP.',
+          tap: 'log/nginx',
+          path: '/var/log/nginx/access.log',
+        ),
+        (
+          name: 'detects tilde-prefixed paths at the tapped offset',
+          text: 'Open ~/.config/ghostty/config in SFTP.',
+          tap: 'config/ghostty',
+          path: '~/.config/ghostty/config',
+        ),
+        (
+          name: 'detects absolute paths split across wrapped lines',
+          text: 'Open /srv/app/lib/presentation/screens/\nterminal_screen.dart next.',
+          tap: 'terminal_screen',
+          path: '/srv/app/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'detects paths split across indented continuation lines',
+          text:
+              'Open /srv/app/lib/presentation/\n'
+              '    screens/terminal_screen.dart next.',
+          tap: 'screens',
+          path: '/srv/app/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'detects relative paths split immediately after a directory slash',
+          text:
               'Open lib/presentation/\n'
-              '    screens/terminal_screen.dart next.';
-          final detectedPath = detectTerminalFilePathAtTextOffset(
-            text,
-            text.indexOf('screens'),
-          );
-
-          expect(detectedPath, isNotNull);
-          expect(
-            detectedPath!.path,
-            'lib/presentation/screens/terminal_screen.dart',
-          );
-        },
-      );
-
-      test('detects tilde-root paths split before the next segment', () {
-        const text = 'Open ~/\nCode/flutty next.';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('Code'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(detectedPath!.path, '~/Code/flutty');
-      });
-
-      test(
-        'detects absolute paths that resume with a slash after leading context',
-        () {
-          const text = 'Open /Users/tester\n/project/lib/main.dart next.';
-          final detectedPath = detectTerminalFilePathAtTextOffset(
-            text,
-            text.indexOf('project/lib'),
-          );
-
-          expect(detectedPath, isNotNull);
-          expect(detectedPath!.path, '/Users/tester/project/lib/main.dart');
-        },
-      );
-
-      test('ignores colored guide prefixes in continuation indentation', () {
-        const text =
-            'Open /srv/app/lib/presentation/\n'
-            '│   screens/terminal_screen.dart next.';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('screens'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '/srv/app/lib/presentation/screens/terminal_screen.dart',
-        );
-      });
-
-      test('detects paths split across TUI guide continuation rows', () {
-        const text =
-            "│ p = Path('/Users/depoll/.copilot/session-state/6745\n"
-            "  │ 9a12-f8a8-405a-a838-2fc3a30dadd4/plan.md')";
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('9a12'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '/Users/depoll/.copilot/session-state/67459a12-f8a8-405a-a838-2fc3a30dadd4/plan.md',
-        );
-      });
-
-      test('detects tilde paths split across TUI guide continuation rows', () {
-        const text =
-            '│ Edit ~/Code/flutty.worktrees/fix-local-path-link-sepa\n'
-            '  │ rators/lib/presentation/screens/terminal_screen.dart';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('rators'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '~/Code/flutty.worktrees/fix-local-path-link-separators/lib/presentation/screens/terminal_screen.dart',
-        );
-      });
-
-      test(
-        'detects tilde paths split across unindented continuation lines',
-        () {
-          const text =
+              '    screens/terminal_screen.dart next.',
+          tap: 'screens',
+          path: 'lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'detects tilde-root paths split before the next segment',
+          text: 'Open ~/\nCode/flutty next.',
+          tap: 'Code',
+          path: '~/Code/flutty',
+        ),
+        (
+          name: 'detects absolute paths that resume with a slash after leading context',
+          text: 'Open /Users/tester\n/project/lib/main.dart next.',
+          tap: 'project/lib',
+          path: '/Users/tester/project/lib/main.dart',
+        ),
+        (
+          name: 'ignores colored guide prefixes in continuation indentation',
+          text:
+              'Open /srv/app/lib/presentation/\n'
+              '│   screens/terminal_screen.dart next.',
+          tap: 'screens',
+          path: '/srv/app/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'detects paths split across TUI guide continuation rows',
+          text:
+              "│ p = Path('/Users/depoll/.copilot/session-state/6745\n"
+              "  │ 9a12-f8a8-405a-a838-2fc3a30dadd4/plan.md')",
+          tap: '9a12',
+          path: '/Users/depoll/.copilot/session-state/67459a12-f8a8-405a-a838-2fc3a30dadd4/plan.md',
+        ),
+        (
+          name: 'detects tilde paths split across TUI guide continuation rows',
+          text:
+              '│ Edit ~/Code/flutty.worktrees/fix-local-path-link-sepa\n'
+              '  │ rators/lib/presentation/screens/terminal_screen.dart',
+          tap: 'rators',
+          path: '~/Code/flutty.worktrees/fix-local-path-link-separators/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name:
+              'detects tilde paths split across unindented continuation lines',
+          text:
               'Edit ~/Code/flutty.worktrees/fix-sftp-local-path-link\n'
-              's/lib/presentation/screens/terminal_screen.dart';
-          final detectedPath = detectTerminalFilePathAtTextOffset(
-            text,
-            text.indexOf('terminal_screen'),
-          );
-
-          expect(detectedPath, isNotNull);
-          expect(
-            detectedPath!.path,
-            '~/Code/flutty.worktrees/fix-sftp-local-path-links/lib/presentation/screens/terminal_screen.dart',
-          );
-        },
-      );
-
-      test('detects local paths split across three wrapped lines', () {
-        const text =
-            'Read ~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/\n'
-            'presentation/widgets/terminal_text_input_handler.dar\n'
-            't';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.lastIndexOf('t'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/presentation/widgets/terminal_text_input_handler.dart',
-        );
-      });
-
-      test('detects local paths split across three TUI continuation rows', () {
-        const text =
-            '│ Read ~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/\n'
-            '│ presentation/widgets/terminal_text_input_handler.dar\n'
-            '│ t';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.lastIndexOf('t'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/presentation/widgets/terminal_text_input_handler.dart',
-        );
-      });
-
-      test(
-        'detects paths split across lines ending with a scrollbar glyph',
-        () {
-          const text =
+              's/lib/presentation/screens/terminal_screen.dart',
+          tap: 'terminal_screen',
+          path: '~/Code/flutty.worktrees/fix-sftp-local-path-links/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'detects local paths split across three wrapped lines',
+          text:
+              'Read ~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/\n'
+              'presentation/widgets/terminal_text_input_handler.dar\n'
+              't',
+          tap: 't',
+          path: '~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/presentation/widgets/terminal_text_input_handler.dart',
+        ),
+        (
+          name: 'detects local paths split across three TUI continuation rows',
+          text:
+              '│ Read ~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/\n'
+              '│ presentation/widgets/terminal_text_input_handler.dar\n'
+              '│ t',
+          tap: 't',
+          path: '~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/presentation/widgets/terminal_text_input_handler.dart',
+        ),
+        (
+          name:
+              'detects paths split across lines ending with a scrollbar glyph',
+          text:
               'Read ~/Code/flutty/lib/presentation/screens/   █\n'
-              'terminal_screen.dart for the link logic.       █';
-          final detectedPath = detectTerminalFilePathAtTextOffset(
-            text,
-            text.indexOf('terminal_screen'),
-          );
-
-          expect(detectedPath, isNotNull);
-          expect(
-            detectedPath!.path,
-            '~/Code/flutty/lib/presentation/screens/terminal_screen.dart',
-          );
-        },
-      );
-
-      test('detects absolute paths split before a right-edge scrollbar', () {
-        const text =
-            'Open /srv/app/lib/presentation/                ▐\n'
-            'screens/terminal_screen.dart next.            ▐';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('screens'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '/srv/app/lib/presentation/screens/terminal_screen.dart',
-        );
-      });
-
-      test('detects paths split across three scrollbar-padded rows', () {
-        const text =
-            'Read ~/Code/flutty/lib/                        ▌\n'
-            'presentation/widgets/terminal_text_input_handl ▌\n'
-            'er.dart for review.                            ▌';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('er.dart'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '~/Code/flutty/lib/presentation/widgets/terminal_text_input_handler.dart',
-        );
-      });
-
-      test(
-        'detects paths split across mixed scrollbar thumb and track rows',
-        () {
-          const text =
+              'terminal_screen.dart for the link logic.       █',
+          tap: 'terminal_screen',
+          path: '~/Code/flutty/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'detects absolute paths split before a right-edge scrollbar',
+          text:
+              'Open /srv/app/lib/presentation/                ▐\n'
+              'screens/terminal_screen.dart next.            ▐',
+          tap: 'screens',
+          path: '/srv/app/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'detects paths split across three scrollbar-padded rows',
+          text:
+              'Read ~/Code/flutty/lib/                        ▌\n'
+              'presentation/widgets/terminal_text_input_handl ▌\n'
+              'er.dart for review.                            ▌',
+          tap: 'er.dart',
+          path: '~/Code/flutty/lib/presentation/widgets/terminal_text_input_handler.dart',
+        ),
+        (
+          name:
+              'detects paths split across mixed scrollbar thumb and track rows',
+          text:
               'Read /srv/app/lib/presentation/screens/        ░\n'
-              'terminal_screen.dart for the link logic.       █';
-          final detectedPath = detectTerminalFilePathAtTextOffset(
-            text,
-            text.indexOf('terminal_screen'),
-          );
-
-          expect(detectedPath, isNotNull);
+              'terminal_screen.dart for the link logic.       █',
+          tap: 'terminal_screen',
+          path: '/srv/app/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'drops wrapped result counts from grep-style file path matches',
+          text:
+              '(~/Code/flutty.worktrees/fix-swipe-keyboard-typing/test/\n'
+              'widget/terminal_text_input_handler_test.dart)6 lines found',
+          tap: 'terminal_text_input_handler_test.dart',
+          path: '~/Code/flutty.worktrees/fix-swipe-keyboard-typing/test/widget/terminal_text_input_handler_test.dart',
+        ),
+        (
+          name: 'detects dot-relative paths',
+          text: 'Inspect ../lib/main.dart next.',
+          tap: 'lib/main',
+          path: '../lib/main.dart',
+        ),
+        (
+          name: 'drops wrapped view line-range suffixes from detected paths',
+          text:
+              '~/Code/flutty.worktrees/fix-local-path-link-separators/'
+              'lib/presentation/screens/terminal_screen.dartL360:430',
+          tap: 'terminal_screen',
+          path: '~/Code/flutty.worktrees/fix-local-path-link-separators/lib/presentation/screens/terminal_screen.dart',
+        ),
+        (
+          name: 'detects prompt-style explicit paths after ordinary prose rows',
+          text:
+              'metadata rows no longer get folded into the path\n'
+              '~/Code/flutty [⇢main]',
+          tap: 'Code',
+          path: '~/Code/flutty',
+        ),
+        (
+          name: 'does not merge separate absolute paths on adjacent lines',
+          text: '/tmp/foo\n/var/log/app.log',
+          tap: '/var/log',
+          path: '/var/log/app.log',
+        ),
+        (
+          name: 'does not merge separate relative paths on adjacent lines',
+          text:
+              'lib/presentation/screens/terminal_screen.dart\n'
+              'test/widget/terminal_screen_selection_test.dart',
+          tap: 'test/widget',
+          path: 'test/widget/terminal_screen_selection_test.dart',
+        ),
+      ]) {
+        test(name, () {
           expect(
-            detectedPath!.path,
-            '/srv/app/lib/presentation/screens/terminal_screen.dart',
+            detectTerminalFilePathAtTextOffset(
+              text,
+              text.lastIndexOf(tap),
+            )?.path,
+            path,
           );
-        },
-      );
-
-      test('drops wrapped result counts from grep-style file path matches', () {
-        const text =
-            '(~/Code/flutty.worktrees/fix-swipe-keyboard-typing/test/\n'
-            'widget/terminal_text_input_handler_test.dart)6 lines found';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('terminal_text_input_handler_test.dart'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '~/Code/flutty.worktrees/fix-swipe-keyboard-typing/test/widget/terminal_text_input_handler_test.dart',
-        );
-      });
+        });
+      }
 
       test('keeps suffix taps inside the hit-test range for stack traces', () {
         const line = 'Error in /srv/app/lib/main.dart:42:7';
@@ -1985,16 +1735,6 @@ void registerTerminalScreenSelectionTests() {
         );
       });
 
-      test('detects dot-relative paths', () {
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          'Inspect ../lib/main.dart next.',
-          12,
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(detectedPath!.path, '../lib/main.dart');
-      });
-
       test('stops before shell operators that follow a wrapped path', () {
         const text =
             'cd /Users/depoll/Code/flutty.worktrees/fix-main-ci&& git status';
@@ -2011,22 +1751,6 @@ void registerTerminalScreenSelectionTests() {
         expect(
           text.substring(detectedPath.start, detectedPath.end),
           '/Users/depoll/Code/flutty.worktrees/fix-main-ci',
-        );
-      });
-
-      test('drops wrapped view line-range suffixes from detected paths', () {
-        const text =
-            '~/Code/flutty.worktrees/fix-local-path-link-separators/'
-            'lib/presentation/screens/terminal_screen.dartL360:430';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('terminal_screen'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          '~/Code/flutty.worktrees/fix-local-path-link-separators/lib/presentation/screens/terminal_screen.dart',
         );
       });
 
@@ -2054,46 +1778,6 @@ void registerTerminalScreenSelectionTests() {
           );
         },
       );
-
-      test('detects prompt-style explicit paths after ordinary prose rows', () {
-        const text =
-            'metadata rows no longer get folded into the path\n'
-            '~/Code/flutty [⇢main]';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('Code'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(detectedPath!.path, '~/Code/flutty');
-      });
-
-      test('does not merge separate absolute paths on adjacent lines', () {
-        const text = '/tmp/foo\n/var/log/app.log';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('/var/log'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(detectedPath!.path, '/var/log/app.log');
-      });
-
-      test('does not merge separate relative paths on adjacent lines', () {
-        const text =
-            'lib/presentation/screens/terminal_screen.dart\n'
-            'test/widget/terminal_screen_selection_test.dart';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('test/widget'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(
-          detectedPath!.path,
-          'test/widget/terminal_screen_selection_test.dart',
-        );
-      });
 
       test('ignores branch-like slash paths without a file-like basename', () {
         expect(
@@ -2138,13 +1822,9 @@ void registerTerminalScreenSelectionTests() {
         const snapshotText =
             'Open /srv/app/lib/presentation/\n'
             '    screens/terminal_screen.dart next.';
-        const rowText = '    screens/terminal_screen.dart next.';
         expect(
-          resolveTerminalFilePathSegmentOnRowForPath(
-            snapshotText: snapshotText,
-            rowText: rowText,
-            rowStartOffset: snapshotText.indexOf(rowText),
-            rowColumnOffsets: List<int>.generate(rowText.length + 1, (i) => i),
+          resolvePathSegmentOnLastRow(
+            snapshotText,
             path: '/srv/app/lib/presentation/screens/terminal_screen.dart',
           ),
           (text: 'screens/terminal_screen.dart', startColumn: 4, endColumn: 31),
@@ -2155,13 +1835,9 @@ void registerTerminalScreenSelectionTests() {
         const snapshotText =
             "│ p = Path('/Users/depoll/.copilot/session-state/6745\n"
             "  │ 9a12-f8a8-405a-a838-2fc3a30dadd4/plan.md')";
-        const rowText = '  │ 9a12-f8a8-405a-a838-2fc3a30dadd4/plan.md\')';
         expect(
-          resolveTerminalFilePathSegmentOnRowForPath(
-            snapshotText: snapshotText,
-            rowText: rowText,
-            rowStartOffset: snapshotText.indexOf(rowText),
-            rowColumnOffsets: List<int>.generate(rowText.length + 1, (i) => i),
+          resolvePathSegmentOnLastRow(
+            snapshotText,
             path: '/Users/depoll/.copilot/session-state/67459a12-f8a8-405a-a838-2fc3a30dadd4/plan.md',
           ),
           (
@@ -2176,14 +1852,9 @@ void registerTerminalScreenSelectionTests() {
         const snapshotText =
             '│ Edit ~/Code/flutty.worktrees/fix-local-path-link-sepa\n'
             '  │ rators/lib/presentation/screens/terminal_screen.dart';
-        const rowText =
-            '  │ rators/lib/presentation/screens/terminal_screen.dart';
         expect(
-          resolveTerminalFilePathSegmentOnRowForPath(
-            snapshotText: snapshotText,
-            rowText: rowText,
-            rowStartOffset: snapshotText.indexOf(rowText),
-            rowColumnOffsets: List<int>.generate(rowText.length + 1, (i) => i),
+          resolvePathSegmentOnLastRow(
+            snapshotText,
             path: '~/Code/flutty.worktrees/fix-local-path-link-separators/lib/presentation/screens/terminal_screen.dart',
           ),
           (
@@ -2200,16 +1871,9 @@ void registerTerminalScreenSelectionTests() {
           const snapshotText =
               'Edit ~/Code/flutty.worktrees/fix-sftp-local-path-link\n'
               's/lib/presentation/screens/terminal_screen.dart';
-          const rowText = 's/lib/presentation/screens/terminal_screen.dart';
           expect(
-            resolveTerminalFilePathSegmentOnRowForPath(
-              snapshotText: snapshotText,
-              rowText: rowText,
-              rowStartOffset: snapshotText.indexOf(rowText),
-              rowColumnOffsets: List<int>.generate(
-                rowText.length + 1,
-                (i) => i,
-              ),
+            resolvePathSegmentOnLastRow(
+              snapshotText,
               path: '~/Code/flutty.worktrees/fix-sftp-local-path-links/lib/presentation/screens/terminal_screen.dart',
             ),
             (
@@ -2226,13 +1890,9 @@ void registerTerminalScreenSelectionTests() {
             'Read ~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/\n'
             'presentation/widgets/terminal_text_input_handler.dar\n'
             't';
-        const rowText = 't';
         expect(
-          resolveTerminalFilePathSegmentOnRowForPath(
-            snapshotText: snapshotText,
-            rowText: rowText,
-            rowStartOffset: snapshotText.lastIndexOf(rowText),
-            rowColumnOffsets: List<int>.generate(rowText.length + 1, (i) => i),
+          resolvePathSegmentOnLastRow(
+            snapshotText,
             path: '~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/presentation/widgets/terminal_text_input_handler.dart',
           ),
           (text: 't', startColumn: 0, endColumn: 0),
@@ -2404,76 +2064,35 @@ void registerTerminalScreenSelectionTests() {
     });
 
     group('resolveTerminalPathInlineUnderline', () {
+      ({int row, int startColumn, int endColumn})? underline(
+        int row,
+        int startColumn,
+        int endColumn, {
+        int columnCount = 80,
+      }) => resolveTerminalPathInlineUnderline(
+        row: row,
+        startColumn: startColumn,
+        endColumn: endColumn,
+        rowCount: 20,
+        columnCount: columnCount,
+      );
+
       test('returns the requested cell range', () {
-        expect(
-          resolveTerminalPathInlineUnderline(
-            row: 12,
-            startColumn: 4,
-            endColumn: 18,
-            rowCount: 100,
-            columnCount: 80,
-          ),
-          (row: 12, startColumn: 4, endColumn: 18),
-        );
+        expect(underline(12, 4, 18), (row: 12, startColumn: 4, endColumn: 18));
       });
 
       test('clamps columns to the terminal width', () {
-        expect(
-          resolveTerminalPathInlineUnderline(
-            row: 2,
-            startColumn: -4,
-            endColumn: 100,
-            rowCount: 20,
-            columnCount: 80,
-          ),
-          (row: 2, startColumn: 0, endColumn: 79),
-        );
+        expect(underline(2, -4, 100), (row: 2, startColumn: 0, endColumn: 79));
       });
 
       test('returns null for invalid rows or empty terminal width', () {
-        expect(
-          resolveTerminalPathInlineUnderline(
-            row: -1,
-            startColumn: 0,
-            endColumn: 4,
-            rowCount: 20,
-            columnCount: 80,
-          ),
-          isNull,
-        );
-        expect(
-          resolveTerminalPathInlineUnderline(
-            row: 20,
-            startColumn: 0,
-            endColumn: 4,
-            rowCount: 20,
-            columnCount: 80,
-          ),
-          isNull,
-        );
-        expect(
-          resolveTerminalPathInlineUnderline(
-            row: 0,
-            startColumn: 0,
-            endColumn: 4,
-            rowCount: 20,
-            columnCount: 0,
-          ),
-          isNull,
-        );
+        expect(underline(-1, 0, 4), isNull);
+        expect(underline(20, 0, 4), isNull);
+        expect(underline(0, 0, 4, columnCount: 0), isNull);
       });
 
       test('returns null when the normalized range is empty', () {
-        expect(
-          resolveTerminalPathInlineUnderline(
-            row: 0,
-            startColumn: 8,
-            endColumn: 4,
-            rowCount: 20,
-            columnCount: 80,
-          ),
-          isNull,
-        );
+        expect(underline(0, 8, 4), isNull);
       });
     });
 
@@ -2562,6 +2181,25 @@ void registerTerminalScreenSelectionTests() {
     });
 
     group('resolveTerminalPathSnapshotRowRange', () {
+      ({int startRow, int endRow, int signatureStartRow, int signatureEndRow})
+      expectRowRange(
+        List<String> lines,
+        int row,
+        int startRow,
+        int endRow, [
+        String label = 'row',
+      ]) {
+        final range = resolveTerminalPathSnapshotRowRange(
+          lineCount: lines.length,
+          row: row,
+          isWrappedAt: (_) => false,
+          lineTextAt: (i) => lines[i],
+        );
+        expect(range.startRow, startRow, reason: '$label $row');
+        expect(range.endRow, endRow, reason: '$label $row');
+        return range;
+      }
+
       test('preserves context across three-row gutter-wrapped paths from every row', () {
         const lines = [
           'Read /Users/me/lib █',
@@ -2569,14 +2207,7 @@ void registerTerminalScreenSelectionTests() {
           '│ dules/pkg/index.js',
         ];
         for (var row = 0; row < lines.length; row++) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: lines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => lines[i],
-          );
-          expect(range.startRow, 0, reason: 'tapped row $row');
-          expect(range.endRow, 2, reason: 'tapped row $row');
+          expectRowRange(lines, row, 0, 2, 'tapped row');
         }
       });
 
@@ -2590,14 +2221,7 @@ void registerTerminalScreenSelectionTests() {
             '│ /pkg/index.js │',
           ];
           for (var row = 0; row < lines.length; row++) {
-            final range = resolveTerminalPathSnapshotRowRange(
-              lineCount: lines.length,
-              row: row,
-              isWrappedAt: (_) => false,
-              lineTextAt: (i) => lines[i],
-            );
-            expect(range.startRow, 0, reason: 'tapped row $row');
-            expect(range.endRow, 3, reason: 'tapped row $row');
+            expectRowRange(lines, row, 0, 3, 'tapped row');
           }
         },
       );
@@ -2611,14 +2235,7 @@ void registerTerminalScreenSelectionTests() {
             '│ /callback │',
           ];
           for (var row = 0; row < lines.length; row++) {
-            final range = resolveTerminalPathSnapshotRowRange(
-              lineCount: lines.length,
-              row: row,
-              isWrappedAt: (_) => false,
-              lineTextAt: (i) => lines[i],
-            );
-            expect(range.startRow, 0, reason: 'tapped row $row');
-            expect(range.endRow, 2, reason: 'tapped row $row');
+            expectRowRange(lines, row, 0, 2, 'tapped row');
           }
           final fullText = lines.join('\n');
           expect(
@@ -2635,14 +2252,7 @@ void registerTerminalScreenSelectionTests() {
         'keeps bordered slash commands separate from a following path row',
         () {
           const lines = ['│ /doit │', '│ /help │', '│ lib/main.dart │'];
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: lines.length,
-            row: 2,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => lines[i],
-          );
-          expect(range.startRow, 2);
-          expect(range.endRow, 2);
+          expectRowRange(lines, 2, 2, 2);
         },
       );
 
@@ -2659,14 +2269,7 @@ void registerTerminalScreenSelectionTests() {
             'https://example.com/oauth?state=seed00${fragments.join()}';
 
         for (var row = 0; row < lines.length; row++) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: lines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => lines[i],
-          );
-          expect(range.startRow, 0, reason: 'tapped row $row');
-          expect(range.endRow, lines.length - 1, reason: 'tapped row $row');
+          expectRowRange(lines, row, 0, lines.length - 1, 'tapped row');
         }
 
         final fullText = lines.join('\n');
@@ -2686,43 +2289,15 @@ void registerTerminalScreenSelectionTests() {
             '│ frag${i.toString().padLeft(3, '0')}abcdef │',
         ];
         for (final row in const [0, 64, 127]) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: longUrlLines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => longUrlLines[i],
-          );
-          expect(range.startRow, 0, reason: 'row $row');
-          expect(range.endRow, 127, reason: 'row $row');
+          expectRowRange(longUrlLines, row, 0, 127);
         }
-        final pastUrlCap = resolveTerminalPathSnapshotRowRange(
-          lineCount: longUrlLines.length,
-          row: 128,
-          isWrappedAt: (_) => false,
-          lineTextAt: (i) => longUrlLines[i],
-        );
-        expect(pastUrlCap.startRow, 128);
-        expect(pastUrlCap.endRow, 128);
+        expectRowRange(longUrlLines, 128, 128, 128);
 
         final longPathLines = List<String>.filled(140, '│ /seg/part │');
         for (final row in const [0, 64, 127]) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: longPathLines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => longPathLines[i],
-          );
-          expect(range.startRow, 0, reason: 'row $row');
-          expect(range.endRow, 127, reason: 'row $row');
+          expectRowRange(longPathLines, row, 0, 127);
         }
-        final pastPathCap = resolveTerminalPathSnapshotRowRange(
-          lineCount: longPathLines.length,
-          row: 128,
-          isWrappedAt: (_) => false,
-          lineTextAt: (i) => longPathLines[i],
-        );
-        expect(pastPathCap.startRow, 128);
-        expect(pastPathCap.endRow, 128);
+        expectRowRange(longPathLines, 128, 128, 128);
 
         // Mixed-fragment 140-row URL: scheme on row 0, slashless fragments
         // on rows 1..99, and path-like `/seg/part` fragments on rows 100..139.
@@ -2735,24 +2310,16 @@ void registerTerminalScreenSelectionTests() {
           for (var i = 100; i < 140; i++) '│ /seg/part │',
         ];
         for (final row in const [0, 64, 100, 127]) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: longMixedUrlLines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => longMixedUrlLines[i],
-          );
-          expect(range.startRow, 0, reason: 'mixed row $row');
-          expect(range.endRow, 127, reason: 'mixed row $row');
+          expectRowRange(longMixedUrlLines, row, 0, 127, 'mixed row');
         }
         for (final row in const [128, 129, 139]) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: longMixedUrlLines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => longMixedUrlLines[i],
+          final range = expectRowRange(
+            longMixedUrlLines,
+            row,
+            row,
+            row,
+            'past mixed cap row',
           );
-          expect(range.startRow, row, reason: 'past mixed cap row $row');
-          expect(range.endRow, row, reason: 'past mixed cap row $row');
           expect(range.signatureStartRow, 0, reason: 'sig start row $row');
         }
 
@@ -2765,14 +2332,13 @@ void registerTerminalScreenSelectionTests() {
           for (var i = 128; i < 140; i++) '│ /seg/part │',
         ];
         for (final row in const [128, 129, 139]) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: boundaryMixedUrlLines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => boundaryMixedUrlLines[i],
+          expectRowRange(
+            boundaryMixedUrlLines,
+            row,
+            row,
+            row,
+            'boundary mixed row',
           );
-          expect(range.startRow, row, reason: 'boundary mixed row $row');
-          expect(range.endRow, row, reason: 'boundary mixed row $row');
         }
 
         final shortGapMixedUrlLines = <String>[
@@ -2781,14 +2347,13 @@ void registerTerminalScreenSelectionTests() {
           for (var i = 2; i < 140; i++) '│ /seg/part │',
         ];
         for (final row in const [128, 129, 139]) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: shortGapMixedUrlLines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => shortGapMixedUrlLines[i],
+          expectRowRange(
+            shortGapMixedUrlLines,
+            row,
+            row,
+            row,
+            'short-gap mixed row',
           );
-          expect(range.startRow, row, reason: 'short-gap mixed row $row');
-          expect(range.endRow, row, reason: 'short-gap mixed row $row');
         }
 
         // Unrelated single-token rows before a real wrapped path must still
@@ -2802,14 +2367,7 @@ void registerTerminalScreenSelectionTests() {
           '│ /pkg/index.js │',
         ];
         for (final row in const [200, 201, 202, 203]) {
-          final range = resolveTerminalPathSnapshotRowRange(
-            lineCount: wordsBeforePathLines.length,
-            row: row,
-            isWrappedAt: (_) => false,
-            lineTextAt: (i) => wordsBeforePathLines[i],
-          );
-          expect(range.startRow, 200, reason: 'real path row $row');
-          expect(range.endRow, 203, reason: 'real path row $row');
+          expectRowRange(wordsBeforePathLines, row, 200, 203, 'real path row');
         }
 
         var reads = 0;
