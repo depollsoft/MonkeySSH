@@ -796,6 +796,23 @@ void main() {
     });
   });
 
+  test('goes to the first message left when a prompt is gone', () async {
+    start();
+    view();
+    await settle();
+    host.drop(turns: 12);
+    expect(dotsOf(view()), allPrompts(40));
+    await open(3);
+    final opened = view().opened!.entryId;
+    expect(opened, view().entries.first.id);
+    expect(rowsOf(view()).first, 'Prompt 12');
+    // The dots of what is gone go as well.
+    await settle();
+    expect(dotsOf(view()), allPrompts(40).sublist(12));
+    expect(view().hasEarlier, isFalse);
+    expect(view().needsAgent, isTrue);
+  });
+
   test('asks again after a failure', () async {
     start();
     host.fails = true;

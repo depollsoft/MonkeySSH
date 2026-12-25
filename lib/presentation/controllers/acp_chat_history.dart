@@ -225,7 +225,13 @@ class AcpChatHistory extends ChangeNotifier {
       if (superseded() || (until != null && prompt.start >= until)) return;
     }
     final page = await _loadPage({'from': prompt.start, 'until': ?until});
-    if (page == null || page.isEmpty || superseded()) return;
+    if (page == null || superseded()) return;
+    if (page.isEmpty || page.from != prompt.start) {
+      // The host drops the start of a very long conversation in the end. The
+      // page then starts with the first message that is left.
+      _indexIsOld = true;
+    }
+    if (page.isEmpty) return _changed();
     if (after) {
       if (_pages.lastOrNull?.to != page.from) {
         _pages.clear();
@@ -242,7 +248,7 @@ class AcpChatHistory extends ChangeNotifier {
       _pages.insert(0, page);
       _atStart = page.first;
     }
-    _opened = (start: prompt.start, liveOrder: null, serial: opening);
+    _opened = (start: page.from, liveOrder: null, serial: opening);
     // The reader leaves the rows on screen for these.
     _visible = null;
     _pagesChanged(earlier: !after);

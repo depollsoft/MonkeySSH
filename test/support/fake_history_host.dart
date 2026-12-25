@@ -54,6 +54,16 @@ class FakeHistoryHost {
   /// Where each turn starts.
   final _turnStarts = <int>[];
 
+  /// Where what the bridge still has of the conversation starts.
+  int _left = 0;
+
+  /// Drops the first [turns] turns, as a bridge does when they take too much
+  /// room.
+  void drop({required int turns}) {
+    _left = _turnStarts[turns];
+    complete = false;
+  }
+
   /// How many turns the conversation has.
   int get turns => _turnStarts.length;
 
@@ -231,7 +241,7 @@ class FakeHistoryHost {
       'anchor': ?found,
       if (start != null && start > 0) 'anchorStart': start,
       'prompts': [
-        for (final (position, update) in _updates.indexed)
+        for (final (position, update) in _updates.indexed.skip(_left))
           if (_promptOf(update) case final text?)
             {'start': position, 'text': text},
       ],
@@ -249,9 +259,9 @@ class FakeHistoryHost {
     final int to;
     if (request['before'] case final int before) {
       to = before;
-      from = math.max(0, to - pageLength);
+      from = math.max(math.min(_left, to), to - pageLength);
     } else {
-      from = request['from'] as int? ?? 0;
+      from = math.max(_left, request['from'] as int? ?? 0);
       to = math.min(
         request['until'] as int? ?? _updates.length,
         math.min(_updates.length, from + pageLength),
@@ -261,7 +271,7 @@ class FakeHistoryHost {
       'epoch': epoch,
       if (from > 0) 'from': from,
       if (to > 0) 'to': to,
-      if (from == 0) 'first': true,
+      if (from <= _left) 'first': true,
       'parents': {
         for (final update in _updates.getRange(from, to))
           if (update[_childSession] case final String child) child: sessionId,
