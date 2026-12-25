@@ -467,7 +467,7 @@ void registerDomainModelsAcpTimelineTests() {
         });
 
         test('matches a full upsert completing an existing live message', () {
-          for (final initial in [
+          for (final initial in <AcpSessionUpdate>[
             prompt('provider', 'do'),
             upsert('do'),
             const AcpMessageUpdate(

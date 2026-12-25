@@ -898,35 +898,12 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   AcpToolCallEntry appendToolContent(
     AcpToolContent item, {
     DateTime? timestamp,
-  }) => AcpToolCallEntry._(
-    toolCallId: toolCallId,
-    order: order,
-    title: title,
-    name: name,
-    reason: reason,
-    toolKind: toolKind,
-    status: status,
+  }) => _copyWith(
     content: [...content, item],
-    hasWholeContent: hasWholeContent,
     imageState: _appendToolImageState(_imageState, item),
-    locations: locations,
-    rawInput: rawInput,
-    rawOutput: rawOutput,
-    canCancel: canCancel,
-    parentToolCallId: parentToolCallId,
-    isSubagent: isSubagent,
-    meta: meta,
-    mcpUiAttachments: mcpUiAttachments,
     startedAt: startedAt ?? (!_isTerminalToolStatus(status) ? timestamp : null),
-    updatedAt: timestamp ?? updatedAt,
-    completedAt: completedAt,
+    updatedAt: timestamp,
     streamUpdateCount: streamUpdateCount + 1,
-    streamedTerminalOutput: streamedTerminalOutput,
-    streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
-    streamedTerminalId: streamedTerminalId,
-    streamedTerminalCwd: streamedTerminalCwd,
-    streamedTerminalExitCode: streamedTerminalExitCode,
-    streamedTerminalSignal: streamedTerminalSignal,
   );
 
   /// This tool call as it went on in [later], the same one from another
@@ -1063,29 +1040,48 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     AcpToolStatus? status,
     Object? rawInput,
     Object? rawOutput,
+  }) => _copyWith(
+    status: status,
+    rawInput: rawInput,
+    rawOutput: rawOutput,
+    mcpUiAttachments: attachments,
+  );
+
+  /// A copy with the arguments that are not null.
+  AcpToolCallEntry _copyWith({
+    int? order,
+    AcpToolStatus? status,
+    List<AcpToolContent>? content,
+    _AcpToolImageState? imageState,
+    Object? rawInput,
+    Object? rawOutput,
+    List<McpUiAttachment>? mcpUiAttachments,
+    DateTime? startedAt,
+    DateTime? updatedAt,
+    int? streamUpdateCount,
   }) => AcpToolCallEntry._(
     toolCallId: toolCallId,
-    order: order,
+    order: order ?? this.order,
     title: title,
     name: name,
     reason: reason,
     toolKind: toolKind,
     status: status ?? this.status,
-    content: content,
+    content: content ?? this.content,
     hasWholeContent: hasWholeContent,
     locations: locations,
-    imageState: _imageState,
+    imageState: imageState ?? _imageState,
     rawInput: rawInput ?? this.rawInput,
     rawOutput: rawOutput ?? this.rawOutput,
     canCancel: canCancel,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
-    mcpUiAttachments: attachments,
-    startedAt: startedAt,
-    updatedAt: updatedAt,
+    mcpUiAttachments: mcpUiAttachments ?? this.mcpUiAttachments,
+    startedAt: startedAt ?? this.startedAt,
+    updatedAt: updatedAt ?? this.updatedAt,
     completedAt: completedAt,
-    streamUpdateCount: streamUpdateCount,
+    streamUpdateCount: streamUpdateCount ?? this.streamUpdateCount,
     streamedTerminalOutput: streamedTerminalOutput,
     streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
     streamedTerminalId: streamedTerminalId,
@@ -3764,40 +3760,9 @@ class AcpTimelineBuilder {
     _enforceLimits();
   }
 
-  AcpToolCallEntry _newToolCall(String id, int order) {
-    final defaults = _toolCallDefaults[id];
-    return AcpToolCallEntry._(
-      toolCallId: id,
-      order: order,
-      title: defaults?.title,
-      name: defaults?.name,
-      reason: defaults?.reason,
-      toolKind: defaults?.toolKind,
-      status: defaults?.status,
-      content: defaults?.content ?? const [],
-      hasWholeContent: defaults?.hasWholeContent ?? false,
-      imageState: defaults?._imageState ?? _emptyToolImageState,
-      locations: defaults?.locations ?? const [],
-      rawInput: defaults?.rawInput,
-      rawOutput: defaults?.rawOutput,
-      canCancel: defaults?.canCancel ?? false,
-      parentToolCallId: defaults?.parentToolCallId,
-      isSubagent: defaults?.isSubagent ?? false,
-      meta: defaults?.meta ?? const <String, Object?>{},
-      mcpUiAttachments: defaults?.mcpUiAttachments ?? const <McpUiAttachment>[],
-      startedAt: defaults?.startedAt,
-      updatedAt: defaults?.updatedAt,
-      completedAt: defaults?.completedAt,
-      streamUpdateCount: defaults?.streamUpdateCount ?? 0,
-      streamedTerminalOutput: defaults?.streamedTerminalOutput,
-      streamedTerminalOutputTruncated:
-          defaults?.streamedTerminalOutputTruncated ?? false,
-      streamedTerminalId: defaults?.streamedTerminalId,
-      streamedTerminalCwd: defaults?.streamedTerminalCwd,
-      streamedTerminalExitCode: defaults?.streamedTerminalExitCode,
-      streamedTerminalSignal: defaults?.streamedTerminalSignal,
-    );
-  }
+  AcpToolCallEntry _newToolCall(String id, int order) =>
+      _toolCallDefaults[id]?._copyWith(order: order) ??
+      AcpToolCallEntry(toolCallId: id, order: order);
 
   void _applyContentChunk(
     AcpContentChunkUpdate update,
@@ -4271,7 +4236,8 @@ class AcpTimelineBuilder {
     _openMessages[child] = (
       index: index,
       order: order,
-      plain: update.meta.isEmpty && update.extensions.isEmpty,
+      plain:
+          update.meta.isEmpty && (update as AcpExtensible).extensions.isEmpty,
     );
     if (update is! AcpContentChunkUpdate) return;
     // Keep only one full pair of provider-owned metadata maps. Across
@@ -4550,90 +4516,62 @@ class AcpTimelineBuilder {
     AcpToolCallUpdate update, {
     String? child,
     DateTime? timestamp,
-  }) {
-    final id = acpScopedToolId(child, update.toolCallId);
-    if (update.toolCallId.isEmpty) return;
-    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
-      _clearPendingUserEcho();
-    }
-    final existingIndex = _toolCallIndex[id];
-    if (existingIndex != null && existingIndex < _entries.length) {
-      final existing = _entries[existingIndex];
-      if (existing is AcpToolCallEntry) {
-        final merged = _syncToolCallTerminals(
-          existing.merge(update, child: child, timestamp: timestamp),
-          child: child,
-        );
-        final absorbed = child == null
-            ? _absorbMatchingSyntheticMcpUi(merged)
-            : merged;
-        final currentIndex = _toolCallIndex[id] ?? existingIndex;
-        if (currentIndex < _entries.length) {
-          _replaceEntry(currentIndex, absorbed);
-        }
-        return;
-      }
-    }
-    final order = _nextOrder++;
-    final merged = _syncToolCallTerminals(
-      _newToolCall(id, order).merge(update, child: child, timestamp: timestamp),
-      child: child,
-    );
-    final absorbed = child == null
-        ? _absorbMatchingSyntheticMcpUi(merged)
-        : merged;
-    final entry = _boundedToolCall(absorbed);
-    if (child == null &&
-        entry.parentToolCallId == null &&
-        !acpMetaIsSubagentTurn(update.meta)) {
-      _settleReplayEcho();
-    }
-    _toolCallIndex[id] = _entries.length;
-    _totalBytes += approximateTimelineEntryBytes(entry);
-    _entries.add(entry);
-    // A tool call interrupts streaming in its own session.
-    _openMessages.remove(child);
-  }
+  }) => _upsertToolCall(
+    update.toolCallId,
+    update.meta,
+    (entry) => entry.merge(update, child: child, timestamp: timestamp),
+    child: child,
+    absorbsSynthetic: true,
+  );
 
   void _applyToolCallContentChunk(
     AcpToolCallContentChunkUpdate update, {
     String? child,
     DateTime? timestamp,
+  }) => _upsertToolCall(
+    update.toolCallId,
+    update.meta,
+    (entry) => entry.appendToolContent(update.content, timestamp: timestamp),
+    child: child,
+  );
+
+  /// Applies [change] to the tool call that [toolCallId] names in [child], or
+  /// to a new one. With [absorbsSynthetic] a root call also takes over the
+  /// `mcp-ui-<eventId>` row that arrived before it.
+  void _upsertToolCall(
+    String toolCallId,
+    AcpJsonMap updateMeta,
+    AcpToolCallEntry Function(AcpToolCallEntry entry) change, {
+    required String? child,
+    bool absorbsSynthetic = false,
   }) {
-    if (update.toolCallId.isEmpty) return;
-    final id = acpScopedToolId(child, update.toolCallId);
-    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
-      _clearPendingUserEcho();
-    }
+    if (toolCallId.isEmpty) return;
+    final id = acpScopedToolId(child, toolCallId);
+    final isRootTurn = child == null && !acpMetaIsSubagentTurn(updateMeta);
+    if (isRootTurn) _clearPendingUserEcho();
     final existingIndex = _toolCallIndex[id];
-    if (existingIndex != null && existingIndex < _entries.length) {
-      final existing = _entries[existingIndex];
-      if (existing is AcpToolCallEntry) {
-        final updated = _syncToolCallTerminals(
-          existing.appendToolContent(update.content, timestamp: timestamp),
-          child: child,
-        );
-        _replaceEntry(existingIndex, updated);
-        return;
-      }
-    }
-    final order = _nextOrder++;
-    final created = _syncToolCallTerminals(
-      _newToolCall(
-        id,
-        order,
-      ).appendToolContent(update.content, timestamp: timestamp),
+    var entry = _syncToolCallTerminals(
+      change(
+        existingIndex == null
+            ? _newToolCall(id, _nextOrder++)
+            : _entries[existingIndex] as AcpToolCallEntry,
+      ),
       child: child,
     );
-    final entry = _boundedToolCall(created);
-    if (child == null &&
-        entry.parentToolCallId == null &&
-        !acpMetaIsSubagentTurn(update.meta)) {
-      _settleReplayEcho();
+    if (absorbsSynthetic && child == null) {
+      entry = _absorbMatchingSyntheticMcpUi(entry);
     }
+    if (existingIndex != null) {
+      // Absorbing a row before this one moves it.
+      _replaceEntry(_toolCallIndex[id]!, entry);
+      return;
+    }
+    entry = _boundedToolCall(entry);
+    if (isRootTurn && entry.parentToolCallId == null) _settleReplayEcho();
     _toolCallIndex[id] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
+    // A tool call interrupts streaming in its own session.
     _openMessages.remove(child);
   }
 
