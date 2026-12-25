@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
-	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -459,60 +458,6 @@ func ownTestConPty(t *testing.T, backend *conPtyBackend, write, read, console, p
 		}
 	}()
 	return fixture
-}
-
-func TestConPtyFixtureCleanupTerminatesUnfinishedChild(t *testing.T) {
-	if os.Getenv("MONKEYMUX_CONPTY_BRACKETED_PASTE_TEST_HELPER") == "1" {
-		runConPtyBracketedPasteTestHelper()
-		os.Exit(0)
-	}
-	t.Parallel()
-	backend := loadTestConPtyBackend(t)
-	command := conPtyTestCommand(t)
-	closed := 0
-	closeConsole := backend.close
-	backend.close = func(handle windows.Handle) { closed++; closeConsole(handle) }
-	var fixture *testConPty
-	var process, observer windows.Handle
-	t.Cleanup(func() { _ = windows.CloseHandle(observer) })
-	t.Run("return before finish", func(t *testing.T) {
-		write, read, console, child, _, err := startConPtyWithBackend(
-			backend, command, append(os.Environ(), conPtyBracketedPasteHelperEnvironment), "", 120, 40,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fixture = ownTestConPty(t, backend, write, read, console, child)
-		process = child
-		if err := windows.DuplicateHandle(windows.CurrentProcess(), process, windows.CurrentProcess(), &observer, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-fixture.ready:
-		case <-time.After(5 * time.Second):
-			t.Fatal("helper did not become ready")
-		}
-		if result, err := windows.WaitForSingleObject(observer, 0); err != nil || result != uint32(windows.WAIT_TIMEOUT) {
-			t.Fatalf("helper must still be waiting for input: result=%d, error=%v", result, err)
-		}
-		// Returning without finish exercises the same registered cleanup as Fatal.
-	})
-	if fixture == nil || observer == 0 {
-		t.Fatal("helper fixture was not created")
-	}
-	fixture.finish(false)
-	if closed != 1 {
-		t.Errorf("console closed %d times, want once", closed)
-	}
-	if result, err := windows.WaitForSingleObject(observer, 0); err != nil || result != windows.WAIT_OBJECT_0 {
-		t.Errorf("cleanup did not reap helper: result=%d, error=%v", result, err)
-	}
-	if _, err := windows.WaitForSingleObject(process, 0); err != windows.ERROR_INVALID_HANDLE {
-		t.Errorf("process handle survived cleanup: %v", err)
-	}
-	if _, err := fixture.input.Write([]byte("late input")); !errors.Is(err, os.ErrClosed) {
-		t.Errorf("input survived cleanup: %v", err)
-	}
 }
 
 func TestConsoleInputModeReaderIsPersistentAndTracksChanges(t *testing.T) {

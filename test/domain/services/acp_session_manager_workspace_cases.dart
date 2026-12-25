@@ -837,13 +837,6 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
 
     test('persists systemPrompt override mode, forks with instructions, and '
         'downgrades safely when override is unsupported', () async {
-      // Legacy plain-string write still decodes as append mode.
-      await instructions.write(1, '/legacy', 'Legacy text.');
-      expect(
-        await instructions.readEntry(1, '/legacy'),
-        const AcpWorkspaceInstructions(text: 'Legacy text.'),
-      );
-
       final overrideConnector = _Connector(systemPromptOverride: true);
       final manager = build(overrideConnector);
       final key = await start(

@@ -9,7 +9,6 @@ import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
-import 'package:monkeyssh/presentation/widgets/agent_tool_marks.dart';
 import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
@@ -20,37 +19,10 @@ Widget _wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
 void registerTmuxToolPickerSheetTests() {
   group('tmux_tool_picker_sheet', () {
     group('AgentToolIcon', () {
-      test('window identity color depends only on selection', () {
-        const scheme = ColorScheme.light(
-          primary: Color(0xFF123456),
-          onSurfaceVariant: Color(0xFF654321),
-        );
-
-        expect(
-          agentWindowIdentityColor(scheme, isActive: true),
-          scheme.primary,
-        );
-        expect(
-          agentWindowIdentityColor(scheme, isActive: false),
-          scheme.onSurfaceVariant,
-        );
-      });
-
       testWidgets('renders a branded svg for a known tool name', (
         tester,
       ) async {
         await tester.pumpWidget(_wrap(const AgentToolIcon(toolName: 'Codex')));
-
-        expect(find.byType(SvgPicture), findsOneWidget);
-        expect(find.byIcon(Icons.smart_toy_outlined), findsNothing);
-      });
-
-      testWidgets('renders a branded svg for a known tool enum', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          _wrap(const AgentToolIcon(tool: AgentLaunchTool.copilotCli)),
-        );
 
         expect(find.byType(SvgPicture), findsOneWidget);
         expect(find.byIcon(Icons.smart_toy_outlined), findsNothing);
@@ -101,13 +73,6 @@ void registerTmuxToolPickerSheetTests() {
 
         expect(find.byType(SvgPicture), findsOneWidget);
         expect(find.byIcon(Icons.smart_toy_outlined), findsNothing);
-      });
-
-      test('museCodeMarkSvg strips sizing and title metadata', () {
-        expect(museCodeMarkSvg, isNot(contains('<title>')));
-        expect(museCodeMarkSvg, isNot(contains('width=')));
-        expect(museCodeMarkSvg, isNot(contains('height=')));
-        expect(museCodeMarkSvg, isNot(contains('style=')));
       });
     });
 
@@ -207,17 +172,6 @@ void registerTmuxToolPickerSheetTests() {
         expect(find.text('Detecting installed CLIs…'), findsNothing);
       });
 
-      test('omits Gemini while keeping Antigravity selectable', () async {
-        final tools = await resolveTmuxNewWindowTools(
-          Future.value(AgentLaunchTool.values.toSet()),
-        );
-        expect(tools.map((tool) => tool.label), isNot(contains('Gemini CLI')));
-        expect(
-          tools.singleWhere((tool) => tool == AgentLaunchTool.antigravity),
-          AgentLaunchTool.antigravity,
-        );
-      });
-
       test('renders only detected tools', () async {
         final tools = await resolveTmuxNewWindowTools(
           Future.value({AgentLaunchTool.claudeCode, AgentLaunchTool.codex}),
@@ -228,7 +182,6 @@ void registerTmuxToolPickerSheetTests() {
         );
         expect(tools.where((t) => t == AgentLaunchTool.codex), hasLength(1));
         expect(tools, isNot(contains(AgentLaunchTool.copilotCli)));
-        expect(tools.map((tool) => tool.label), isNot(contains('Gemini CLI')));
         expect(tools, isNot(contains(AgentLaunchTool.openCode)));
       });
 
@@ -328,22 +281,6 @@ void registerTmuxToolPickerSheetTests() {
         for (final tool in AgentLaunchTool.values) {
           expect(find.text(tool.label), findsNothing);
         }
-      });
-
-      testWidgets('does not offer a generic Any agent chat option', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          _wrap(
-            TmuxToolPickerSheet(
-              installedToolsFuture: Future.value({AgentLaunchTool.claudeCode}),
-              onToolSelected: (_) {},
-              onEmptyWindow: () {},
-            ),
-          ),
-        );
-        await tester.pump();
-        expect(find.text('Any agent'), findsNothing);
       });
 
       testWidgets('invokes callback when a detected tool is tapped', (

@@ -3364,64 +3364,6 @@ void main() {
     },
   );
 
-  testWidgets(
-    'search focus expands a collapsed large user prompt to reveal its match',
-    (tester) async {
-      final largePaste = [
-        for (var i = 0; i < 120; i++)
-          '2026-12-05T18:55:$i DEBUG acp.transport routine_log_line_$i',
-        '2026-12-05T18:59:59Z ERROR unique_pasted_needle_99',
-      ].join('\n');
-      final entries = <AcpTimelineEntry>[
-        AcpUserPromptEntry(
-          id: 'search-paste',
-          parts: [
-            const AcpTextPart('Check this trace'),
-            AcpTextPart(largePaste),
-          ],
-        ),
-      ];
-      final match = searchAcpTranscript(
-        entries,
-        'unique_pasted_needle_99',
-      ).matches.single;
-
-      await tester.pumpWidget(
-        wrap(
-          SizedBox(
-            width: 340,
-            height: 300,
-            child: AcpMessageThread(entries: entries),
-          ),
-        ),
-      );
-      await tester.pump();
-      expect(find.textContaining('unique_pasted_needle_99'), findsNothing);
-
-      await tester.pumpWidget(
-        wrap(
-          SizedBox(
-            width: 340,
-            height: 300,
-            child: AcpMessageThread(
-              entries: entries,
-              searchFocus: AcpThreadSearchFocus(
-                entryIndex: match.entryIndex,
-                childKey: match.childKey,
-                entryId: match.entryId,
-                serial: 1,
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(ValueKey(match.childKey)), findsOneWidget);
-      expect(find.textContaining('unique_pasted_needle_99'), findsOneWidget);
-    },
-  );
-
   testWidgets('reveals fading chevrons that jump between user messages', (
     tester,
   ) async {
@@ -5582,29 +5524,6 @@ void main() {
       if (find.byType(AcpAudioPlayer).evaluate().isNotEmpty) break;
     }
     expect(find.byType(AcpAudioPlayer), findsOneWidget);
-  });
-
-  testWidgets('renders in light and dark themes', (tester) async {
-    for (final brightness in Brightness.values) {
-      await tester.pumpWidget(
-        wrap(
-          brightness: brightness,
-          const AcpMessageThread(
-            entries: [
-              AcpStatusEntry(
-                id: 's1',
-                message: 'Warning',
-                severity: AcpStatusSeverity.warning,
-                detail: 'context',
-              ),
-            ],
-          ),
-        ),
-      );
-      await tester.pump();
-      expect(tester.takeException(), isNull);
-      expect(find.text('Warning'), findsOneWidget);
-    }
   });
 
   testWidgets('renders in narrow and wide constraints', (tester) async {

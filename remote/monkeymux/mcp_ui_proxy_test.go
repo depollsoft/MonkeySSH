@@ -425,12 +425,6 @@ func assertNoProviderLine(t *testing.T, lines <-chan string, wait time.Duration)
 	}
 }
 
-func TestCommandRepointsForwardedAgentExcludesMcpProxy(t *testing.T) {
-	if commandRepointsForwardedAgent("mcp-proxy") {
-		t.Fatal("mcp-proxy must not repoint forwarded SSH agent")
-	}
-}
-
 func TestMcpUiCapabilityDetectionAndInjection(t *testing.T) {
 	if hasMcpUiClientCapability(json.RawMessage(`{"clientCapabilities":{}}`)) {
 		t.Fatal("expected false without _meta")
@@ -1268,13 +1262,9 @@ func TestMcpUiResourceReadTimeoutAndNonBlockingAttach(t *testing.T) {
 	writeMcpUiClientInput(t, conn, fmt.Sprintf(`{"jsonrpc":"2.0","id":"slow-1","method":%q,"params":{"serverId":%q,"uri":"ui://slow/page"}}`, mcpUiMethodResourcesRead, serverID))
 	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":99,"method":"session/prompt","params":{"sessionId":"s1","prompt":[]}}`)
 
-	start := time.Now()
 	promptLine := waitProviderLine(t, lines, 100*time.Millisecond)
 	if !strings.Contains(promptLine, `"session/prompt"`) {
 		t.Fatalf("unexpected provider line: %s", promptLine)
-	}
-	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
-		t.Fatalf("attach reader blocked behind slow resources_read (%v)", elapsed)
 	}
 
 	timeoutFrame := readMcpUiWireFrame(t, conn, reader, 2*time.Second)

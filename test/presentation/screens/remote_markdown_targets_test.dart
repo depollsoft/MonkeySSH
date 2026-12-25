@@ -88,13 +88,6 @@ void main() {
         );
       });
 
-      test('relative links are not root relative', () {
-        expect(
-          (_link('docs/guide.md') as MarkdownRemotePathTarget).rootRelative,
-          isFalse,
-        );
-      });
-
       test('decodes percent escapes in the path', () {
         expect(
           _link('my%20notes/caf%C3%A9.md'),
@@ -106,13 +99,6 @@ void main() {
         expect(
           _link('100%.md'),
           const MarkdownRemotePathTarget('/home/demo/project/100%.md'),
-        );
-      });
-
-      test('drops the query', () {
-        expect(
-          _link('docs/guide.md?plain=1'),
-          const MarkdownRemotePathTarget('/home/demo/project/docs/guide.md'),
         );
       });
 

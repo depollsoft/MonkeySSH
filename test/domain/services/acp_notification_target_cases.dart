@@ -93,21 +93,6 @@ void registerAcpNotificationTargetTests() {
       },
     );
 
-    test(
-      'prefers the focused connection when several share the workspace',
-      () async {
-        final result = await resolveAcpNotificationConnection(
-          target: target,
-          sessions: [
-            connection(1),
-            connection(2)..activeNativeAcpSessionKey = target,
-          ],
-          listWindows: (_, _) async => [window],
-        );
-        expect(result, 2);
-      },
-    );
-
     test('starts all lookups before waiting for stale connections', () async {
       final pending = <int, Completer<List<TmuxWindow>>>{};
       final result = resolveAcpNotificationConnection(

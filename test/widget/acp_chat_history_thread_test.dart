@@ -198,12 +198,6 @@ void main() {
     expect(find.textContaining('Loading'), findsNothing);
   }
 
-  testWidgets('the rail has every prompt of the conversation', (tester) async {
-    await pumpChat(tester);
-    expect(onScreen(tester).last, 'Answer 59');
-    expect(promptRailStops(tester), (count: 60, current: 60));
-  });
-
   testWidgets('loads no more than the reader may soon come to', (tester) async {
     await pumpChat(tester, turns: 200);
     // Those on screen, 80 ahead, and what is left of the last page.

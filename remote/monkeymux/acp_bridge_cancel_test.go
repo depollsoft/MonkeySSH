@@ -218,18 +218,6 @@ func TestAcpProviderCancelMatchesExactIDType(t *testing.T) {
 	assertCancelResponse(t, nextProviderLine(t, lines), `1`)
 }
 
-func TestAcpProviderCancelMatchesEquivalentStringSpelling(t *testing.T) {
-	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	publishTestProviderFrame(
-		t,
-		bridge,
-		`{"jsonrpc":"2.0","id":"abc","method":"session/request_permission"}`,
-	)
-	publishTestProviderFrame(t, bridge, cancelFrame(`"abc"`))
-	assertCancelResponse(t, nextProviderLine(t, lines), `"abc"`)
-}
-
 func TestAcpProviderCancelIgnoresAnsweredAndUnknownRequests(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)

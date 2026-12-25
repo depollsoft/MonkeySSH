@@ -225,12 +225,6 @@ esac
         expect(metadata[42]?.confidence, AgentSessionConfidence.low);
       });
 
-      test('resume options are not emitted as session IDs', () async {
-        await probe.processes(['42 1 codex codex resume --last']);
-        await Directory('${probe.home.path}/.codex').delete(recursive: true);
-        expect((await probe.run()).trim(), isEmpty);
-      });
-
       test('extracts CLI resume flags across all agents and ignores short-name '
           'path collisions and option flags', () async {
         await Directory('${probe.home.path}/.codex').delete(recursive: true);

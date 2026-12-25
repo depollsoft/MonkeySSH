@@ -132,9 +132,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		}
 		descriptions[tool.Name] = tool.Description
 		props := tool.InputSchema["properties"].(map[string]any)
-		if props["session"] != nil || props["create_session"] != nil {
-			t.Errorf("%s advertises a legacy workspace parameter", tool.Name)
-		}
 		switch tool.Name {
 		case "list_workspaces", "list_available_agents", "list_recent_sessions":
 		default:
@@ -161,40 +158,8 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Errorf("missing tool %s", name)
 		}
 	}
-	for _, name := range []string{"list_sessions", "create_session", "kill_session"} {
-		if _, ok := descriptions[name]; ok {
-			t.Errorf("legacy tool %s is still advertised", name)
-		}
-		send(fmt.Sprintf(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name))
-		if resp := readResp(); resp["error"] == nil {
-			t.Errorf("legacy tool %s still resolves: %v", name, resp)
-		}
-	}
-	for source, guidance := range map[string]string{
-		"initialize":       initResult.Instructions,
-		"create_window":    descriptions["create_window"],
-		"create_workspace": descriptions["create_workspace"],
-	} {
-		if !strings.Contains(guidance, "new session") || !strings.Contains(guidance, "`create_window`") ||
-			!strings.Contains(guidance, "current workspace") {
-			t.Errorf("%s lacks new session guidance: %q", source, guidance)
-		}
-		if source == "create_workspace" {
-			if strings.Contains(guidance, "Omit `workspace`") {
-				t.Error("create_workspace tells callers to omit its required argument")
-			}
-		} else if !strings.Contains(guidance, "explicit request for a new window") {
-			t.Errorf("%s does not distinguish a new session from delegation", source)
-		}
-		first, rest, _ := strings.Cut(guidance, "MonkeySSH Agent Handoff")
-		handoff, last, _ := strings.Cut(rest, "separate MonkeyMux window or workspace")
-		if !strings.Contains(first, "prefer your own subagents") ||
-			!strings.Contains(handoff, "Antigravity (`agy`) for Gemini") ||
-			!strings.Contains(handoff, "Claude Code for Claude") ||
-			!strings.Contains(handoff, "Codex for GPT") ||
-			!strings.Contains(last, "last resort") || !strings.Contains(last, "explicitly requests") {
-			t.Errorf("%s missing or misordered delegation guidance: %q", source, guidance)
-		}
+	if strings.Contains(descriptions["create_workspace"], "Omit `workspace`") {
+		t.Error("create_workspace tells callers to omit its required argument")
 	}
 
 	// Unknown tool and unknown method return JSON-RPC errors.

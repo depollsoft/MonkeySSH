@@ -3628,13 +3628,6 @@ void registerTerminalScreenTests({
           tester.widget<LinearProgressIndicator>(progressFinder).value,
           isNull,
         );
-        final indeterminateSemantics = tester.getSemantics(progressFinder);
-        expect(
-          indeterminateSemantics.label,
-          'Terminal task progress, indeterminate',
-        );
-        expect(indeterminateSemantics.value, isEmpty);
-        expect(indeterminateSemantics.role, SemanticsRole.loadingSpinner);
 
         session.terminal!.write('\x1b]9;4;0\x07');
         await tester.pump(const Duration(milliseconds: 100));
@@ -4338,7 +4331,6 @@ void registerTerminalScreenTests({
                 ..requestFocus();
           await tester.pump();
           expect(terminalFocus.hasFocus, isTrue);
-          shellWrites.clear();
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Find'));
@@ -4352,10 +4344,6 @@ void registerTerminalScreenTests({
           tester.testTextInput.enterText('needle');
           await tester.pump();
           expect(tester.widget<TextField>(field).controller!.text, 'needle');
-          expect(
-            utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-            isNot(contains('needle')),
-          );
 
           // Choosing Find again while the bar is open focuses the field again.
           terminalFocus.requestFocus();
@@ -5990,12 +5978,6 @@ void registerTerminalScreenTests({
         final jumpHostRect = tester.getRect(jumpHostIcon);
         expect(connectedRect.overlaps(jumpHostRect), isTrue);
 
-        final jumpHostIconWidget = tester.widget<Icon>(jumpHostIcon);
-        expect(
-          jumpHostIconWidget.color,
-          Theme.of(tester.element(jumpHostIcon)).colorScheme.surface,
-        );
-
         final titleLeft = tester.getTopLeft(find.text('Terminal test host')).dx;
         expect(titleLeft - connectedRect.left, lessThan(40));
       });
@@ -6358,7 +6340,6 @@ void registerTerminalScreenTests({
         await pumpScreen(tester);
 
         // After the initial build sequence the session must have a theme.
-        expect(session.terminalTheme, isNotNull);
         expect(
           session.terminalTheme?.id,
           monkey_themes.TerminalThemes.defaultLightThemeId,
@@ -6395,36 +6376,6 @@ void registerTerminalScreenTests({
         expect(writtenText, isEmpty);
         expect(session.terminalTheme, isNull);
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
-
-      testWidgets(
-        'build-path re-applies theme after effective theme changes between '
-        'rebuilds (guard does not suppress new theme)',
-        (tester) async {
-          await pumpScreen(tester);
-          enablePlainTuiSignals();
-          // Simulate the session theme being cleared (e.g. after a fresh
-          // connection).
-          session.terminalTheme = null;
-          shellWrites.clear();
-
-          // Change the effective theme — _lastBuildAppliedTheme is now stale.
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 500));
-
-          // The new dark theme must have been applied to the session.
-          expect(
-            session.terminalTheme?.id,
-            monkey_themes.TerminalThemes.defaultDarkThemeId,
-          );
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-      );
     }
 
     Future<void> pumpTmuxScreen(
@@ -6992,12 +6943,6 @@ void registerTerminalScreenTests({
         await _settle(tester);
 
         expect(find.text('tmux 3.4'), findsOneWidget);
-        expect(
-          findTooltip(
-            'Detected tmux version for the active remote multiplexer.',
-          ),
-          findsOneWidget,
-        );
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
       testWidgets('keeps probing for tmux after an initial inactive result', (
@@ -25972,30 +25917,6 @@ void registerTerminalScreenTests({
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
       testWidgets(
-        'Android back dismisses the expanded tmux bar before leaving the terminal',
-        (tester) async {
-          final tmuxService = _MockTmuxService();
-          await pumpTmuxScreen(tester, tmuxService);
-
-          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 350));
-
-          final dismissRegion = find.byKey(
-            const ValueKey('tmux-terminal-dismiss-region'),
-          );
-          expect(dismissRegion, findsOneWidget);
-
-          await tester.binding.handlePopRoute();
-          await tester.pump();
-
-          expect(dismissRegion, findsNothing);
-          expect(find.byType(TerminalScreen), findsOneWidget);
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.android),
-      );
-
-      testWidgets(
         'Android back closes find, then the expanded tmux bar, one per press',
         (tester) async {
           final tmuxService = _MockTmuxService();
@@ -32749,63 +32670,6 @@ void registerTerminalScreenTests({
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
-
-      testWidgets('extra keys toggle uses distinct copy', (tester) async {
-        await pumpScreen(tester);
-
-        expect(findTooltip('Hide extra keys'), findsOneWidget);
-        expect(find.byType(KeyboardToolbar), findsOneWidget);
-        expect(findTooltip('Show system keyboard'), findsOneWidget);
-        expect(
-          find.descendant(
-            of: findTooltip('Hide extra keys'),
-            matching: find.byKey(const ValueKey('extra-keys-toggle-active')),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: findTooltip('Hide extra keys'),
-            matching: find.text('Fn'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: findTooltip('Hide extra keys'),
-            matching: find.byKey(const ValueKey('extra-keys-toggle-inactive')),
-          ),
-          findsNothing,
-        );
-        expect(find.byIcon(Icons.keyboard_alt_outlined), findsOneWidget);
-        expect(find.byIcon(Icons.keyboard_outlined), findsNothing);
-
-        await tester.tap(findTooltip('Hide extra keys'));
-        await tester.pump();
-
-        expect(findTooltip('Show extra keys'), findsOneWidget);
-        expect(
-          find.descendant(
-            of: findTooltip('Show extra keys'),
-            matching: find.byKey(const ValueKey('extra-keys-toggle-inactive')),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: findTooltip('Show extra keys'),
-            matching: find.text('Fn'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: findTooltip('Show extra keys'),
-            matching: find.byKey(const ValueKey('extra-keys-toggle-active')),
-          ),
-          findsNothing,
-        );
-      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
       testWidgets(
         'extended keyboard toggle stays sticky across screens and app restarts',

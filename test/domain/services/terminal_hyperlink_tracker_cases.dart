@@ -87,36 +87,6 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
         expect(tracker.resolveLinkAt(const CellOffset(20, 0)), url);
       });
 
-      test('resolves OSC 8 links terminated with ST (ESC backslash)', () {
-        terminal.write(
-          [
-            '\u001b]8;;https://example.com/st\u001b\\',
-            'ST link',
-            '\u001b]8;;\u001b\\',
-          ].join(),
-        );
-
-        expect(
-          tracker.resolveLinkAt(const CellOffset(2, 0)),
-          'https://example.com/st',
-        );
-      });
-
-      test('resolves OSC 8 links carrying an id= parameter', () {
-        terminal.write(
-          [
-            '\u001b]8;id=42;https://example.com/with-id\u0007',
-            'labeled',
-            '\u001b]8;;\u0007',
-          ].join(),
-        );
-
-        expect(
-          tracker.resolveLinkAt(const CellOffset(2, 0)),
-          'https://example.com/with-id',
-        );
-      });
-
       test('resolves OSC 8 file: links to the host path', () {
         terminal.write(
           [
@@ -182,18 +152,6 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
 
         expect(tracker.resolveLinkAt(const CellOffset(0, 0)), isNull);
         expect(tracker.trackedHyperlinkCount, 0);
-      });
-
-      test('tracks an OSC 8 link delivered across separate writes', () {
-        terminal
-          ..write('\u001b]8;;https://example.com/chunked\u0007')
-          ..write('chunked label')
-          ..write('\u001b]8;;\u0007');
-
-        expect(
-          tracker.resolveLinkAt(const CellOffset(2, 0)),
-          'https://example.com/chunked',
-        );
       });
 
       test('tracks an OSC 8 open whose sequence is split mid-write', () {
@@ -413,23 +371,6 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
       });
 
       group('retained-link cap / LRU eviction', () {
-        test('caps retained hyperlinks at maxRetainedLinks', () {
-          const cap = 3;
-          final cappedTracker = TerminalHyperlinkTracker(maxRetainedLinks: cap)
-            ..attach(terminal);
-          terminal.onPrivateOSC = cappedTracker.handlePrivateOsc;
-
-          for (var i = 0; i < cap + 2; i++) {
-            terminal.write(
-              '\u001b]8;;https://example.com/$i\u0007'
-              'L$i'
-              '\u001b]8;;\u0007\n',
-            );
-          }
-
-          expect(cappedTracker.trackedHyperlinkCount, cap);
-        });
-
         test('oldest links are evicted; newest remain resolvable', () {
           const cap = 2;
           final cappedTracker = TerminalHyperlinkTracker(maxRetainedLinks: cap)

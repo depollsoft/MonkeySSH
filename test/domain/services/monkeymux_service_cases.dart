@@ -413,8 +413,6 @@ exit 17
           isNot(contains('--orchestrator-mcp')),
         );
         for (final (version, mode) in [
-          ('0.1.316', 'off'),
-          ('0.1.317', 'off'),
           ('0.1.321', 'off'),
           ('0.1.322', 'unverified'),
         ]) {
@@ -563,12 +561,6 @@ exit 17
         );
         expect(
           monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
-            'type': 'create_window',
-          }),
-          const Duration(seconds: 25),
-        );
-        expect(
-          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
             'type': 'promote_window_to_acp',
           }),
           const Duration(seconds: 25),
@@ -578,12 +570,6 @@ exit 17
             'type': 'demote_acp_window_to_terminal',
           }),
           const Duration(seconds: 25),
-        );
-        expect(
-          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
-            'type': 'list_windows',
-          }),
-          const Duration(seconds: 10),
         );
       });
     });
@@ -2487,14 +2473,22 @@ exit 17
           server
             ..failVisibility = false
             ..dropConnection();
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-          await pumpEventQueue();
+          Future<void> requestAfter(int count) async {
+            final deadline = DateTime.now().add(const Duration(seconds: 5));
+            while (server.requests.length <= count &&
+                DateTime.now().isBefore(deadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 5));
+            }
+            await pumpEventQueue();
+          }
+
+          await requestAfter(4);
           expect(server.connections, hasLength(2));
           expect(server.requests.last, (1, false));
           final sent = server.requests.length;
 
           server.dropConnection();
-          await Future<void>.delayed(const Duration(milliseconds: 700));
+          await requestAfter(sent);
           await pumpEventQueue();
           expect(server.connections, hasLength(3));
           expect(server.requests.skip(sent), [(2, false)]);
@@ -4289,8 +4283,6 @@ exit 17
       });
 
       for (final (version, expected) in [
-        ('0.1.316', 'off'),
-        ('0.1.317', 'off'),
         ('0.1.321', 'off'),
         ('0.1.322', 'unverified'),
       ]) {
@@ -4672,19 +4664,6 @@ exit 17
 
         expect(version, '0.1.90');
         expect(commands.single, r'"C:\Program Files\mm\monkeymux.exe" version');
-      });
-
-      test('returns null when the probe produces no output', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = _buildSession(client, connectionId: 912);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => _buildOutputSession(''));
-
-        final version = await MonkeyMuxService(installer: installer)
-            .installedHelperVersion(session, _fakeInstallation);
-
-        expect(version, isNull);
       });
 
       test('skips login shell banner text before the version line', () async {

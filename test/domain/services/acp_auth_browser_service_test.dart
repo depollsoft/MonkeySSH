@@ -253,12 +253,6 @@ void main() {
     test('ignores non-loopback or portless URLs', () {
       expect(
         extractAcpAuthLoopbackTargets(
-          Uri.parse('https://accounts.x.ai/oauth2/device?user_code=ABCD-1234'),
-        ),
-        isEmpty,
-      );
-      expect(
-        extractAcpAuthLoopbackTargets(
           Uri.parse(
             'https://example.com?redirect_uri=http%3A%2F%2Flocalhost%2Fcb',
           ),

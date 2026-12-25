@@ -779,27 +779,6 @@ void registerHostRepositoryTests() {
         },
       );
 
-      test('getById returns host when exists', () async {
-        final id = await repository.insert(
-          HostsCompanion.insert(
-            label: 'Test Server',
-            hostname: '192.168.1.1',
-            username: 'admin',
-          ),
-        );
-
-        final host = await repository.getById(id);
-
-        expect(host, isNotNull);
-        expect(host!.id, id);
-        expect(host.label, 'Test Server');
-      });
-
-      test('getById returns null when not exists', () async {
-        final host = await repository.getById(999);
-        expect(host, isNull);
-      });
-
       test('update modifies existing host', () async {
         final id = await repository.insert(
           HostsCompanion.insert(

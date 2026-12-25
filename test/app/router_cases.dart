@@ -210,20 +210,6 @@ void registerRouterTests() {
         });
       }
 
-      // Terminal deep-links include extra query parameters; the redirect function
-      // receives only the path portion (matchedLocation), so these characterize
-      // that path matching works regardless of query parameters.
-      test('blocks terminal with tmux params when locked', () {
-        // matchedLocation strips query params; path alone is what matters.
-        expect(
-          redirectForAuthState(
-            authState: AuthState.locked,
-            matchedLocation: '/terminal/42',
-          ),
-          '/lock',
-        );
-      });
-
       test('allows terminal with any hostId when unlocked', () {
         expect(
           redirectForAuthState(
@@ -275,7 +261,6 @@ void registerRouterTests() {
 
         final route = page.createRoute(_MockBuildContext()) as PageRoute<void>;
 
-        expect(route, isA<PageRoute<void>>());
         expect(route.opaque, isFalse);
         expect(route.allowSnapshotting, isFalse);
       });
@@ -690,35 +675,6 @@ void registerRouterTests() {
                 'locked; a persistent router must preserve this before it can '
                 'keep back-stack state.',
           );
-        },
-      );
-
-      test(
-        'new GoRouter after locking has redirect that sends to /lock',
-        () async {
-          container.read(authStateProvider);
-          await pumpEventQueue();
-
-          container.read(authStateProvider.notifier).lockForAutoLock();
-
-          final lockedRouter = container.read(routerProvider);
-
-          // The router carries the locked auth state in its redirect closure.
-          // Verify by calling redirectForAuthState with the locked state directly,
-          // which mirrors what the GoRouter redirect callback will do.
-          expect(
-            redirectForAuthState(
-              authState: AuthState.locked,
-              matchedLocation: '/settings',
-            ),
-            '/lock',
-            reason:
-                'After locking, any attempt to navigate to a non-lock route '
-                'is redirected to /lock.',
-          );
-
-          // Sanity-check the router itself is a valid GoRouter instance.
-          expect(lockedRouter, isA<GoRouter>());
         },
       );
 

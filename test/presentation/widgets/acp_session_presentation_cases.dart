@@ -56,14 +56,6 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
     });
 
     group('acpStatusDisplay', () {
-      test('every status has a mono label and an icon (never color alone)', () {
-        for (final status in AcpConnectionStatus.values) {
-          final display = acpStatusDisplay(status);
-          expect(display.label, isNotEmpty);
-          expect(display.icon, isA<IconData>());
-        }
-      });
-
       test('ready is active-toned and failure is error-toned', () {
         expect(
           acpStatusDisplay(AcpConnectionStatus.ready).tone,

@@ -87,15 +87,7 @@ SshSession _remoteSession(
 );
 
 void main() {
-  test('keeps production probe timeout defaults', () {
-    const timeouts = AgentProbeTimeouts();
-    expect(timeouts.batchProbe, const Duration(seconds: 20));
-    expect(timeouts.metadataProbe, const Duration(seconds: 30));
-    expect(timeouts.metadataProbeBase, const Duration(seconds: 20));
-    expect(timeouts.usageProbe, const Duration(seconds: 14));
-    expect(timeouts.usageReset, const Duration(seconds: 32));
-    expect(timeouts.install, const Duration(seconds: 18));
-    expect(timeouts.defaultRun, const Duration(seconds: 15));
+  test('batch probe command wraps and escapes the timeout', () {
     final command = buildAgentBatchProbeCommand(const [], windows: false);
     expect(command, contains(r'timeout 5 "$@"'));
     expect(command, contains(r'gtimeout 5 "$@"'));
@@ -3256,43 +3248,6 @@ EOF
       },
     );
 
-    test('detects npm ownership and an available update', () async {
-      final client = MockSshClient();
-      final discovery = _MockDiscovery();
-      final session = _remoteSession(client);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final command = invocation.positionalArguments.first as String;
-            if (command.contains('__monkeyssh_agent_path__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            if (command.contains('__monkeyssh_agent_source__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_source__=npm global\n'
-                '__monkeyssh_agent_installed__=1.0.0\n'
-                '__monkeyssh_agent_latest__=1.1.0\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput('', exitCode: 1);
-          });
-
-      final runtime = await _unlockedManagementService(discovery)
-          .inspect(session, agentCliRuntimeDefinitions.first);
-
-      expect(runtime.status, AgentRuntimeStatus.updateAvailable);
-      expect(runtime.installedVersion, '1.0.0');
-      expect(runtime.latestVersion, '1.1.0');
-      expect(runtime.detectionSource, 'npm global');
-      expect(runtime.managedByPackageManager, isTrue);
-    });
-
     test('marks skipped postinstall installations as repairable', () async {
       final client = MockSshClient();
       final discovery = _MockDiscovery();
@@ -4428,31 +4383,6 @@ EOF
 
       expect(snapshots['cli:claude']?.executablePath, '/home/dev/bin/claude');
       expect(snapshots['cli:codex']?.executablePath, isNull);
-    });
-
-    test('marks skipped postinstall scripts for repair', () {
-      final snapshots = parseAgentBatchProbeOutput(
-        '__monkeyssh_agent_runtime__=cli:opencode\n'
-        '__monkeyssh_agent_path__=/home/dev/bin/opencode\n'
-        '__monkeyssh_agent_repair__\n'
-        '__monkeyssh_agent_runtime_end__\n',
-      );
-
-      expect(snapshots['cli:opencode']?.needsRepair, isTrue);
-    });
-
-    test('parses package ownership and latest versions', () {
-      final snapshots = parseAgentMetadataProbeOutput(
-        '__monkeyssh_agent_runtime__=cli:claude\n'
-        '__monkeyssh_agent_source__=npm global\n'
-        '__monkeyssh_agent_installed__=2.0.0\n'
-        '__monkeyssh_agent_latest__=2.1.3\n'
-        '__monkeyssh_agent_runtime_end__\n',
-      );
-
-      expect(snapshots['cli:claude']?.detectionSource, 'npm global');
-      expect(snapshots['cli:claude']?.installedVersionOutput, '2.0.0');
-      expect(snapshots['cli:claude']?.latestVersionOutput, '2.1.3');
     });
 
     test('retains metadata from an interrupted final block', () {

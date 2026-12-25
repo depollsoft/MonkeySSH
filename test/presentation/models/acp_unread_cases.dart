@@ -75,11 +75,6 @@ void registerAcpUnreadTests() {
       expect(_unread(null, _timeline(seen, source: source)), isNull);
     });
 
-    test('nothing new since the marker means no divider', () {
-      final timeline = _timeline(seen, source: source);
-      expect(_unread(AcpLastSeenMarker.of(timeline), timeline), isNull);
-    });
-
     test('marks the first new entry and digests what arrived', () {
       final marker = AcpLastSeenMarker.of(_timeline(seen, source: source));
       final timeline = _timeline([

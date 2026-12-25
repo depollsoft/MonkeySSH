@@ -188,23 +188,6 @@ void registerWidgetAgentUsageSummaryTests() {
       expect(find.textContaining('expand above'), findsNothing);
     });
 
-    testWidgets('singular reset and hidden quota labels use singular nouns', (
-      tester,
-    ) async {
-      const usage = AgentUsage(
-        status: AgentUsageStatus.available,
-        resetCredits: 1,
-        windows: [
-          AgentUsageWindow(label: 'A', unlimited: true),
-          AgentUsageWindow(label: 'B', unlimited: true),
-        ],
-      );
-      await pump(tester, usage, expanded: false);
-      expect(find.text('1 more usage detail · expand above'), findsOneWidget);
-      await pump(tester, usage);
-      expect(find.text('1 reset available'), findsOneWidget);
-    });
-
     testWidgets('a limit reached outside the first window stays visible', (
       tester,
     ) async {

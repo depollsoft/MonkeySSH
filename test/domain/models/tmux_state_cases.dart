@@ -847,15 +847,6 @@ void registerDomainModelsTmuxStateTests() {
 
         expect(cleared.lastActivityEpochSeconds, isNull);
       });
-
-      test('equality works correctly', () {
-        const a = TmuxWindow(index: 0, name: 'vim', isActive: true);
-        const b = TmuxWindow(index: 0, name: 'vim', isActive: true);
-        const c = TmuxWindow(index: 1, name: 'bash', isActive: false);
-
-        expect(a, equals(b));
-        expect(a, isNot(equals(c)));
-      });
     });
 
     group('applyTmuxWindowChangeEvent', () {

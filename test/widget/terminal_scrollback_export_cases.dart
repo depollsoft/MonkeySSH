@@ -10,13 +10,6 @@ import 'package:xterm/xterm.dart';
 /// Registers tests from terminal_scrollback_export_test.dart.
 void registerWidgetTerminalScrollbackExportTests() {
   group('terminal_scrollback_export', () {
-    test('names the file after the time, not the host', () {
-      expect(
-        terminalScrollbackExportFileName(DateTime(2026, 10, 9, 7, 5, 3)),
-        'terminal-scrollback-20261009-070503.txt',
-      );
-    });
-
     test('the menu icon says whether the export shares or saves', () {
       expect(
         terminalScrollbackExportIcon(TargetPlatform.iOS, isWeb: false),

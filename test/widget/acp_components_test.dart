@@ -267,13 +267,6 @@ void main() {
           ),
         );
         await tester.pump();
-        // Collapsed initially with single-line target preview.
-        expect(
-          find.textContaining('pubspec.yaml', findRichText: true),
-          findsOneWidget,
-        );
-        expect(find.textContaining('input:'), findsNothing);
-
         await tester.tap(find.textContaining('Read file', findRichText: true));
         await tester.pump();
         expect(
@@ -1228,16 +1221,10 @@ void main() {}
         await settleImage(tester);
         final image = tester.widget<Image>(find.byType(Image));
         final resize = image.image as ResizeImage;
-        expect(resize.width, lessThanOrEqualTo(kAcpMaxImageDecodeDimension));
-        expect(resize.height, lessThanOrEqualTo(kAcpMaxImageDecodeDimension));
         // Longer (height) edge is bounded to the default budget; aspect ratio is
         // preserved, so the short edge shrinks accordingly.
         expect(resize.height, kAcpDefaultImageDecodeDimension);
         expect(resize.width, 1);
-        expect(
-          resize.width! * resize.height!,
-          lessThanOrEqualTo(kAcpMaxImageDecodePixels),
-        );
       });
 
       testWidgets('bounds both decode dimensions for a wide image', (

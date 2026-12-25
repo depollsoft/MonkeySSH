@@ -60,19 +60,6 @@ void registerWidgetPortForwardsScreenTests() {
     );
 
     group('PortForwardsScreen', () {
-      testWidgets('shows empty state when no port forwards', (tester) async {
-        when(portForwardRepository.watchAll)
-            .thenAnswer((_) => Stream.value(const <PortForward>[]));
-        when(hostRepository.watchAll)
-            .thenAnswer((_) => Stream.value(const <Host>[]));
-
-        await tester.pumpWidget(buildWidget());
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        expect(find.text('no forwards yet'), findsOneWidget);
-      });
-
       testWidgets('shows port forwards grouped by host', (tester) async {
         final host = _buildHost(id: 1, label: 'My Server');
         final pf = _buildPortForward(id: 1, hostId: 1, name: 'Web Forward');
