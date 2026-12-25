@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/agent_catalog.dart';
+import '../models/agent_changelog.dart';
 import '../models/agent_runtime_info.dart';
 import '../models/agent_usage.dart';
 import '../models/agent_version.dart';
@@ -139,6 +140,59 @@ const _openCodeLegacyInstallation = (
   message: 'OpenCode 2 uses a new package. Install it from https://opencode.ai/v2/docs, then re-check.',
 );
 
+const _claudeChangelog = AgentChangelogSource.gitHubFile(
+  'anthropics/claude-code',
+);
+const _copilotChangelog = AgentChangelogSource.gitHubFile(
+  'github/copilot-cli',
+  path: 'changelog.md',
+);
+// The repository's changelog file only links to its GitHub releases, which are
+// mostly alphas and take megabytes to list.
+const _codexChangelog = AgentChangelogSource(
+  url: 'https://developers.openai.com/codex/changelog/rss.xml',
+  page: 'https://developers.openai.com/codex/changelog',
+  format: AgentChangelogFormat.rss,
+  titlePattern: r'^Codex CLI Release: v?(\d\S*)$',
+);
+const _openCodeChangelog = AgentChangelogSource.gitHubFile(
+  'anomalyco/opencode',
+);
+const _antigravityChangelog = AgentChangelogSource.gitHubFile(
+  'google-antigravity/antigravity-cli',
+);
+const _piChangelog = AgentChangelogSource.gitHubFile(
+  'earendil-works/pi',
+  path: 'packages/coding-agent/CHANGELOG.md',
+);
+const _hermesChangelog = AgentChangelogSource.gitHubReleases(
+  'NousResearch/hermes-agent',
+);
+const _openClawChangelog = AgentChangelogSource.gitHubFile(
+  'openclaw/openclaw',
+  format: AgentChangelogFormat.markdownIndex,
+);
+const _grokChangelog = AgentChangelogSource(
+  url: 'https://grok.com/product/build/changelog/rss.xml',
+  page: 'https://grok.com/product/build/changelog',
+  format: AgentChangelogFormat.rss,
+  titlePattern: r'^Grok Build v?(\d\S*)$',
+);
+const _museChangelog = AgentChangelogSource(
+  url: 'https://dev.meta.ai/docs/muse-code/changelog.md',
+  page: 'https://dev.meta.ai/docs/muse-code/changelog',
+);
+const _claudeAcpChangelog = AgentChangelogSource.gitHubFile(
+  'agentclientprotocol/claude-agent-acp',
+);
+const _codexAcpChangelog = AgentChangelogSource.gitHubFile(
+  'agentclientprotocol/codex-acp',
+);
+const _piAcpChangelog = AgentChangelogSource.gitHubReleases('svkozak/pi-acp');
+const _museAcpChangelog = AgentChangelogSource.gitHubFile(
+  'bex-co/muse-code-acp',
+);
+
 ({String url, String pattern})? _fallbackVersionLookup(
   AgentRuntimeDefinition definition, {
   required bool windows,
@@ -246,6 +300,7 @@ const _installedMarker = '__monkeyssh_agent_installed__=';
 AgentRuntimeDefinition _standaloneAcpRuntime(
   AgentLaunchTool tool, {
   required String packageName,
+  required AgentChangelogSource changelog,
 }) {
   final identity = agentDescriptorFor(tool).identity;
   return AgentRuntimeDefinition(
@@ -256,6 +311,7 @@ AgentRuntimeDefinition _standaloneAcpRuntime(
     executableNames: identity.acpCandidateExecutableNames,
     registry: AgentPackageRegistry.npm,
     packageName: packageName,
+    changelog: changelog,
   );
 }
 
@@ -267,18 +323,21 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         registry: AgentPackageRegistry.npm,
         packageName: '@anthropic-ai/claude-code',
         selfUpdateArguments: const ['update'],
+        changelog: _claudeChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.copilotCli,
         registry: AgentPackageRegistry.npm,
         packageName: '@github/copilot',
         selfUpdateArguments: const ['update'],
+        changelog: _copilotChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.codex,
         registry: AgentPackageRegistry.npm,
         packageName: '@openai/codex',
         selfUpdateArguments: const ['update'],
+        changelog: _codexChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.openCode,
@@ -288,6 +347,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         selfUpdateArguments: const ['upgrade'],
         repairScript: _openCodeRepairScript,
         legacyInstallation: _openCodeLegacyInstallation,
+        changelog: _openCodeChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.antigravity,
@@ -299,6 +359,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
           pattern: _jsonVersionPattern,
         ),
         latestVersionUrlPlatformSuffix: true,
+        changelog: _antigravityChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.cursorAgent,
@@ -336,6 +397,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
           marker: 'install/managed-install.json',
           source: 'Pi installer',
         ),
+        changelog: _piChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.hermes,
@@ -358,6 +420,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         retiredRegistry: (lastVersion: '0.19.0', installMethod: 'pip'),
         // A git checkout updates itself, whatever formula Homebrew also lists.
         selfManagedInstallMethods: const {'git'},
+        changelog: _hermesChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.openclaw,
@@ -377,6 +440,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         // Since 2026.9.5, an update handed to a managed Gateway's background
         // helper exits 75: accepted and still running.
         backgroundUpdateExitCode: 75,
+        changelog: _openClawChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.grokBuild,
@@ -390,6 +454,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         // installs to 2.x and writes `[cli.channels.unified]` in config.toml so
         // later updates run `grok update` natively.
         installerUpgradeBelowVersion: '2.0.0',
+        changelog: _grokChangelog,
       ),
       AgentRuntimeDefinition.cli(
         AgentLaunchTool.museCode,
@@ -408,6 +473,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
           'MUSE_SYNC_UPDATE': '1',
           'MUSE_NO_AUTO_UPDATE': '0',
         },
+        changelog: _museChangelog,
       ),
     ]);
 
@@ -423,15 +489,22 @@ final agentStandaloneAcpRuntimeDefinitions =
       _standaloneAcpRuntime(
         AgentLaunchTool.claudeCode,
         packageName: '@agentclientprotocol/claude-agent-acp',
+        changelog: _claudeAcpChangelog,
       ),
       _standaloneAcpRuntime(
         AgentLaunchTool.codex,
         packageName: '@agentclientprotocol/codex-acp',
+        changelog: _codexAcpChangelog,
       ),
-      _standaloneAcpRuntime(AgentLaunchTool.pi, packageName: 'pi-acp'),
+      _standaloneAcpRuntime(
+        AgentLaunchTool.pi,
+        packageName: 'pi-acp',
+        changelog: _piAcpChangelog,
+      ),
       _standaloneAcpRuntime(
         AgentLaunchTool.museCode,
         packageName: '@bex-co/muse-code-acp',
+        changelog: _museAcpChangelog,
       ),
     ]);
 

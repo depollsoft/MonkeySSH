@@ -1,4 +1,5 @@
 import 'agent_catalog.dart';
+import 'agent_changelog.dart';
 
 /// Type of remote coding-agent runtime managed by MonkeySSH.
 enum AgentRuntimeKind {
@@ -77,6 +78,7 @@ class AgentRuntimeDefinition {
     this.deprecationMessage,
     this.rejectedResolvedPathSubstrings = const <String>[],
     this.rejectedVersionOutputPattern,
+    this.changelog,
   });
 
   /// Creates the metadata of [tool]'s own command-line tool.
@@ -108,6 +110,7 @@ class AgentRuntimeDefinition {
     String? deprecationMessage,
     this.rejectedResolvedPathSubstrings = const <String>[],
     this.rejectedVersionOutputPattern,
+    this.changelog,
   }) : id = 'cli:${agentDescriptorFor(tool).identity.usageId}',
        label = agentDescriptorFor(tool).identity.label,
        kind = AgentRuntimeKind.cli,
@@ -257,6 +260,9 @@ class AgentRuntimeDefinition {
   /// Pattern matched against version output that proves a detected binary
   /// belongs to another agent rather than this runtime.
   final RegExp? rejectedVersionOutputPattern;
+
+  /// Public release notes, when the agent publishes them.
+  final AgentChangelogSource? changelog;
 
   /// Whether the launcher performs its own updates (see
   /// [syncUpdateEnvironment]).
