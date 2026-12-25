@@ -572,7 +572,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                   textInputAction: TextInputAction.next,
                                   autocorrect: false,
                                   validator: (value) {
-                                    if (value == null || value.isEmpty) {
+                                    if (value == null || value.trim().isEmpty) {
                                       return 'Please enter a hostname';
                                     }
                                     if (value.length > 255) {
@@ -628,7 +628,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                 textInputAction: TextInputAction.next,
                                 autocorrect: false,
                                 validator: (value) {
-                                  if (value == null || value.isEmpty) {
+                                  if (value == null || value.trim().isEmpty) {
                                     return 'Please enter a username';
                                   }
                                   if (value.length > 255) {

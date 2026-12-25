@@ -380,7 +380,7 @@ class HostEditViewModel extends Notifier<HostEditState> {
         message: 'Fix label to save this host',
       );
     }
-    if (draft.hostname.isEmpty) {
+    if (draft.hostname.trim().isEmpty) {
       return const HostEditValidationIssue(
         target: HostEditValidationTarget.hostname,
         message: 'Fix hostname to save this host',
@@ -394,7 +394,7 @@ class HostEditViewModel extends Notifier<HostEditState> {
         message: 'Fix port to save this host',
       );
     }
-    if (draft.username.isEmpty) {
+    if (draft.username.trim().isEmpty) {
       return const HostEditValidationIssue(
         target: HostEditValidationTarget.username,
         message: 'Fix username to save this host',
@@ -606,9 +606,9 @@ class HostEditViewModel extends Notifier<HostEditState> {
 
     return SaveHostInput(
       label: draft.label,
-      hostname: draft.hostname,
+      hostname: draft.hostname.trim(),
       port: port,
-      username: draft.username,
+      username: draft.username.trim(),
       password: password,
       tags: tags,
       keyId: draft.selectedKeyId,

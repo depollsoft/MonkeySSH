@@ -423,6 +423,29 @@ void main() {
       });
     }
 
+    testWidgets('saves the hostname and username without stray spaces', (
+      tester,
+    ) async {
+      final harness = await _pumpHostCreateScreen(tester);
+      await _fillRequiredHostFields(tester);
+      final hostname = find.byKey(const Key('host-hostname-field'));
+      await tester.enterText(hostname, '  ');
+      await tester.enterText(
+        find.byKey(const Key('host-username-field')),
+        'root ',
+      );
+
+      await _tapBottomSave(tester);
+      expect(find.text('Please enter a hostname'), findsOneWidget);
+      expect(harness.hostRepository.insertedHost, isNull);
+
+      await tester.enterText(hostname, ' new.example.com ');
+      await _tapBottomSave(tester);
+      final saved = harness.hostRepository.insertedHost!;
+      expect(saved.hostname.value, 'new.example.com');
+      expect(saved.username.value, 'root');
+    });
+
     for (final error in <Exception>[
       InvalidDataException('invalid stored data'),
       const FormatException('invalid saved credential'),
