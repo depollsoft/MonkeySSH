@@ -246,17 +246,31 @@ class AcpChatHistory extends ChangeNotifier {
 
   /// Shows [prompt], which the live timeline has.
   void _openLive(AcpHistoryPrompt prompt, AcpHistoryIndex index, int opening) {
-    // The last prompts of the index are the live ones it was asked with.
     final place = index.prompts.indexOf(prompt);
-    final live = _promptsWithIndex - (index.prompts.length - place);
+    final live = place < 0 ? null : _livePromptsBefore(place);
     _showLiveAlone();
     _opened = (
       start: prompt.start,
-      liveOrder: place < 0 ? null : _livePrompts.elementAtOrNull(live),
+      liveOrder: live == null ? null : _livePrompts.elementAtOrNull(live),
       serial: opening,
     );
     _visible = null;
     _changed();
+  }
+
+  /// How many of [_livePrompts] come before the prompt at [place] in [_index],
+  /// counted from the entry that both have. `null` when there is none.
+  int? _livePromptsBefore(int place) {
+    final index = _index;
+    final order = _anchorOrder;
+    final start = index?.anchorStart;
+    if (index == null || order == null || start == null) return null;
+    final before = _livePrompts.takeWhile((prompt) => prompt < order).length;
+    final since = index.prompts
+        .take(place)
+        .where((prompt) => prompt.start >= start)
+        .length;
+    return before + since;
   }
 
   /// Where what the chat shows starts. From now on what the live timeline
@@ -296,6 +310,8 @@ class AcpChatHistory extends ChangeNotifier {
 
   void _leaveLive() {
     _joined = false;
+    // The live timeline lists its own prompts only while it is shown.
+    if (_livePrompts.length > _promptsWithIndex) _indexIsOld = true;
     _liveFrom = null;
     _dropped.clear();
   }
@@ -341,6 +357,7 @@ class AcpChatHistory extends ChangeNotifier {
       }
       return;
     }
+    if (previous.rewinds != live.rewinds) return _restart();
     if (_liveFrom != null) {
       _keepDropped(previous.entries, live.entries);
     } else if (_pages.isEmpty &&
@@ -423,6 +440,7 @@ class AcpChatHistory extends ChangeNotifier {
     final generation = _generation;
     final anchors = acpHistoryAnchors(session.timeline);
     final source = session.timeline.source;
+    final askedThrough = _lastLiveOrder;
     final AcpHistoryIndex index;
     try {
       index = await readAcpHistoryIndex(
@@ -446,7 +464,6 @@ class AcpChatHistory extends ChangeNotifier {
     // The host has replaced the conversation the pages are of.
     if (_pages.isNotEmpty && _pages.first.epoch != index.epoch) _restart();
     _index = index;
-    _indexIsOld = false;
     final anchor = index.anchor;
     _anchorOrder = anchor == null || anchor >= anchors.length
         ? null
@@ -454,7 +471,11 @@ class AcpChatHistory extends ChangeNotifier {
     _livePrompts.clear();
     _promptsSeenThrough = -1;
     _countPrompts(live);
-    _promptsWithIndex = _livePrompts.length;
+    // A prompt that came while the host answered can be missing from it.
+    final asked = _livePrompts.where((order) => order <= askedThrough).length;
+    _promptsWithIndex = (_livePromptsBefore(index.prompts.length) ?? asked)
+        .clamp(asked, _livePrompts.length);
+    _indexIsOld = !_joined && _livePrompts.length > _promptsWithIndex;
     final start = index.anchorStart;
     if (_anchorOrder case final order? when start != null) {
       final before = index.prompts.where((prompt) => prompt.start < start);
@@ -464,7 +485,7 @@ class AcpChatHistory extends ChangeNotifier {
         index.prompts.length,
       );
     } else {
-      _promptsBeforeLive = (index.prompts.length - _livePrompts.length).clamp(
+      _promptsBeforeLive = (index.prompts.length - _promptsWithIndex).clamp(
         0,
         index.prompts.length,
       );

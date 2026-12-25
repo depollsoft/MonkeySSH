@@ -418,6 +418,79 @@ void main() {
     expect(rowsOf(view()), turns(10, 15));
   });
 
+  for (final turnsLeft in [37, 25]) {
+    test('starts anew after a rewind to turn $turnsLeft elsewhere', () async {
+      start();
+      view();
+      await settle();
+      await open(10);
+      expect(dotsOf(view()), allPrompts(40));
+      FakeHistoryHost.apply(live, host.rewind(turns: turnsLeft));
+      session = FakeHistoryHost.session(live.snapshot());
+      expect(history.isDetached, isTrue);
+      expect(view().hasLater, isFalse);
+      expect(history.isDetached, isFalse);
+      await settle();
+      // What the live part has from before a rewind that went further back
+      // stays: the chat says so.
+      if (turnsLeft == 37) {
+        expect(rowsOf(view()), turns(35, 37));
+        expect(dotsOf(view()), allPrompts(37));
+        await open(10);
+        expect(rowsOf(view()), turns(10, 15));
+        expect(dotsOf(view()), allPrompts(37));
+      }
+    });
+  }
+
+  test('a prompt that came while the host answered is not mixed up', () async {
+    start();
+    final gate = host.gate = Completer<void>();
+    view();
+    liveTurn();
+    view();
+    host.gate = null;
+    gate.complete();
+    await settle();
+    expect(dotsOf(view()), allPrompts(41));
+
+    await open(18);
+    view();
+    await settle();
+    expect(dotsOf(view()), allPrompts(41));
+    for (final turn in [39, 40]) {
+      await open(turn);
+      expect(history.isDetached, isFalse);
+      final opened = view().opened!.entryId;
+      expect(
+        describe(view().entries.firstWhere((row) => row.id == opened)),
+        'Prompt $turn',
+      );
+      await open(18);
+    }
+  });
+
+  test('opens the right prompt while a newer one is on its way', () async {
+    start();
+    final gate = host.gate = Completer<void>();
+    view();
+    liveTurn();
+    view();
+    gate.complete();
+    await settle();
+    await open(18);
+    // The new list has not come yet, and the old one ends with this prompt.
+    host.gate = Completer<void>();
+    final last = view().laterPrompts.last;
+    expect(last.text, 'Prompt 39');
+    await history.open(last);
+    final opened = view().opened!.entryId;
+    expect(
+      describe(view().entries.firstWhere((row) => row.id == opened)),
+      'Prompt 39',
+    );
+  });
+
   test('starts anew when the chat was built anew', () async {
     start();
     view();

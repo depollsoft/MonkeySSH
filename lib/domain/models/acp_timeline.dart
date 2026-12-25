@@ -1293,6 +1293,7 @@ final class AcpTimeline {
     Map<String, AcpChildRuntime> childRuntimes = const {},
     Map<String, AcpDisplayTerminal> terminals = const {},
     this.legacyPlanUpdateSequence = 0,
+    this.rewinds = 0,
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
        queuedPrompts = List.unmodifiable(queuedPrompts),
        childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels),
@@ -1310,7 +1311,8 @@ final class AcpTimeline {
       childLabels = const <String, AcpChildLabel>{},
       childRuntimes = const <String, AcpChildRuntime>{},
       terminals = const <String, AcpDisplayTerminal>{},
-      legacyPlanUpdateSequence = 0;
+      legacyPlanUpdateSequence = 0,
+      rewinds = 0;
 
   /// Conversation history in delivery order.
   final List<AcpTimelineEntry> entries;
@@ -1356,6 +1358,10 @@ final class AcpTimeline {
   /// `plan_update` records and v1 plans stay strictly ordered.
   final int legacyPlanUpdateSequence;
 
+  /// How many times the agent rewound the conversation, whether or not the
+  /// place it went back to is in [entries].
+  final int rewinds;
+
   /// Whether the timeline currently holds no entries.
   bool get isEmpty => entries.isEmpty && queuedPrompts.isEmpty;
 
@@ -1367,6 +1373,7 @@ final class AcpTimeline {
       identical(this, other) ||
       other is AcpTimeline &&
           overflowed == other.overflowed &&
+          rewinds == other.rewinds &&
           cursors == other.cursors &&
           const MapEquality<String, String>().equals(
             userMessageAliases,
@@ -2110,6 +2117,7 @@ class AcpTimelineBuilder {
   // edits must never consume a second replayed prompt.
   int _reconciledThroughOrder;
   int _turnStartOrder;
+  var _rewinds = 0;
   ({int order, int target})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
@@ -3177,6 +3185,7 @@ class AcpTimelineBuilder {
         if (!_cursors.apply(cursor)) return null;
         return createSnapshot ? snapshot() : null;
       case AcpSessionRewoundUpdate(:final cursorId) when childSessionId == null:
+        _rewinds++;
         if (!_rewindTo(cursorId)) return null;
         return createSnapshot ? snapshot() : null;
       // Root v1 plans live on AcpSessionState.plan rather than as timeline
@@ -3307,6 +3316,7 @@ class AcpTimelineBuilder {
 
   /// Returns an immutable snapshot of the current timeline.
   AcpTimeline snapshot() => AcpTimeline(
+    rewinds: _rewinds,
     entries: _entries,
     queuedPrompts: _queuedPrompts.values,
     overflowed: _overflowed,

@@ -120,6 +120,26 @@ class FakeHistoryHost {
   /// Names, in an update, the subagent that sent it.
   static const _childSession = '_child';
 
+  /// Removes what follows the first [turns] turns, and returns the updates that
+  /// tell a chat.
+  List<Map<String, Object?>> rewind({required int turns}) {
+    epoch++;
+    _updates.length = _turnStarts[turns];
+    _turnStarts.length = turns;
+    return [
+      {
+        'sessionUpdate': 'cursor_update',
+        'cursorId': 'after-${turns - 1}',
+        'anchor': {
+          'type': 'agent_message',
+          'messageId': 'answer-${turns - 1}',
+          'position': 'after',
+        },
+      },
+      {'sessionUpdate': 'session_rewound', 'cursorId': 'after-${turns - 1}'},
+    ];
+  }
+
   /// Replaces the conversation with one of [turns] turns.
   void replace({required int turns}) {
     epoch++;
@@ -174,9 +194,10 @@ class FakeHistoryHost {
   /// Answers [request] as the bridge does.
   Future<String> request(Map<String, Object?> request) async {
     requests.add(request);
+    final answer = request['op'] == 'index' ? _index(request) : _page(request);
+    // On its way.
     await gate?.future;
     if (fails) throw const SocketException('gone');
-    final answer = request['op'] == 'index' ? _index(request) : _page(request);
     return base64Encode(gzip.encode(utf8.encode(jsonEncode(answer))));
   }
 
