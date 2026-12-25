@@ -48,8 +48,6 @@ class SSHKeepAlive {
   @visibleForTesting
   static DateTime Function() now = DateTime.now;
 
-  bool _isChecking = false;
-
   /// The check in progress, if any.
   Future<void>? _check;
 
@@ -124,8 +122,6 @@ class SSHKeepAlive {
   }
 
   Future<void> _tick() async {
-    if (_stopped || _isChecking) return;
-
     final readPackets = readInboundPacketCount;
     if (readPackets != null) {
       final currentPackets = readPackets();
@@ -138,7 +134,6 @@ class SSHKeepAlive {
       _lastObservedInboundPackets = currentPackets;
     }
 
-    _isChecking = true;
     final packetsBefore = readPackets?.call();
     try {
       var pingFuture = _inFlightPing;
@@ -193,8 +188,6 @@ class SSHKeepAlive {
       }
     } catch (_) {
       // Ignore errors, the client transport will handle disconnection.
-    } finally {
-      _isChecking = false;
     }
   }
 

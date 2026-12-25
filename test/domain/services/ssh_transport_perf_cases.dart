@@ -297,7 +297,7 @@ void registerDomainServicesSshTransportPerfTests() {
         expect(totalComp, lessThan(totalRaw ~/ 5));
       });
 
-      test('enforces maxDecompressedBytes against zip bombs', () {
+      test('rejects zip bombs above the packet maximum', () {
         final comp = createSSHPacketCompressor(SSHCompressionType.zlibDelayed)!;
         final decomp = createSSHPacketDecompressor(
           SSHCompressionType.zlibDelayed,
@@ -306,7 +306,7 @@ void registerDomainServicesSshTransportPerfTests() {
         final compressed = comp.compress(bigZeros);
         expect(compressed.length, lessThan(2048));
         expect(
-          () => decomp.decompress(compressed, maxDecompressedBytes: 256 * 1024),
+          () => decomp.decompress(compressed),
           throwsA(isA<SSHPacketError>()),
         );
       });

@@ -111,13 +111,12 @@ class OpenSSHChaCha20Poly1305 {
   /// The returned bytes include the decrypted four-byte packet length. No
   /// plaintext is returned unless the Poly1305 tag is valid.
   ///
-  /// When [knownPacketLength] is supplied (already decrypted by
-  /// [decryptPacketLength] for the same [sequenceNumber]), skips re-decrypting
-  /// the 4-byte length header after Poly1305 authentication succeeds.
+  /// [knownPacketLength] is the length that [decryptPacketLength] returned for
+  /// the same [sequenceNumber].
   Uint8List decryptPacket(
     Uint8List packet,
     int sequenceNumber, {
-    int? knownPacketLength,
+    required int knownPacketLength,
   }) {
     const minimumPacketSize = encryptedLengthSize + tagSize;
     if (packet.length < minimumPacketSize) {
@@ -146,13 +145,8 @@ class OpenSSHChaCha20Poly1305 {
     }
 
     final output = Uint8List(ciphertextLength);
-    if (knownPacketLength != null) {
-      ByteData.sublistView(output, 0, encryptedLengthSize)
-          .setUint32(0, knownPacketLength);
-    } else {
-      _lengthCipher.init(true, ParametersWithIV(_lengthKeyParam, nonce));
-      _lengthCipher.processBytes(packet, 0, encryptedLengthSize, output, 0);
-    }
+    ByteData.sublistView(output, 0, encryptedLengthSize)
+        .setUint32(0, knownPacketLength);
 
     _payloadCipherEngine.processBytes(
       packet,

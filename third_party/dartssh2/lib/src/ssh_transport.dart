@@ -404,11 +404,6 @@ class SSHTransport {
       return;
     }
 
-    final isServerSendingAuthSuccess = isServer &&
-        !_isAuthenticated &&
-        data.isNotEmpty &&
-        data[0] == SSH_Message_Userauth_Success.messageId;
-
     final payload =
         _localCompressor != null ? _localCompressor!.compress(data) : data;
 
@@ -421,9 +416,6 @@ class SSHTransport {
         localChaChaCipher != null) {
       _sendChaChaPacket(payload, localChaChaCipher);
       _localPacketSN.increase();
-      if (isServerSendingAuthSuccess) {
-        _activatePostAuthCompression();
-      }
       return;
     }
 
@@ -432,9 +424,6 @@ class SSHTransport {
         _localAesGcm != null) {
       _sendAeadPacket(payload, localCipherType);
       _localPacketSN.increase();
-      if (isServerSendingAuthSuccess) {
-        _activatePostAuthCompression();
-      }
       return;
     }
 
@@ -536,9 +525,6 @@ class SSHTransport {
     }
 
     _localPacketSN.increase();
-    if (isServerSendingAuthSuccess) {
-      _activatePostAuthCompression();
-    }
   }
 
   /// Sends a packet using the OpenSSH ChaCha20-Poly1305 construction.
@@ -1279,16 +1265,10 @@ class SSHTransport {
     final compressionType =
         isClient ? _clientCompressionType : _serverCompressionType;
     _localCompressionType = compressionType;
-    if (compressionType == null || compressionType == SSHCompressionType.none) {
-      _localCompressor?.close();
-      _localCompressor = null;
-    } else if (!compressionType.isDelayed || _isAuthenticated) {
-      _localCompressor?.close();
-      _localCompressor = createSSHPacketCompressor(compressionType);
-    } else {
-      _localCompressor?.close();
-      _localCompressor = null;
-    }
+    // Compression only starts after authentication.
+    _localCompressor = compressionType != null && _isAuthenticated
+        ? createSSHPacketCompressor(compressionType)
+        : null;
 
     if (cipherType == SSHCipherType.chacha20poly1305) {
       final key = _deriveKey(
@@ -1362,16 +1342,9 @@ class SSHTransport {
     final compressionType =
         isClient ? _serverCompressionType : _clientCompressionType;
     _remoteCompressionType = compressionType;
-    if (compressionType == null || compressionType == SSHCompressionType.none) {
-      _remoteDecompressor?.close();
-      _remoteDecompressor = null;
-    } else if (!compressionType.isDelayed || _isAuthenticated) {
-      _remoteDecompressor?.close();
-      _remoteDecompressor = createSSHPacketDecompressor(compressionType);
-    } else {
-      _remoteDecompressor?.close();
-      _remoteDecompressor = null;
-    }
+    _remoteDecompressor = compressionType != null && _isAuthenticated
+        ? createSSHPacketDecompressor(compressionType)
+        : null;
 
     if (cipherType == SSHCipherType.chacha20poly1305) {
       final key = _deriveKey(
