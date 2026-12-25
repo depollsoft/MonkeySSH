@@ -105,20 +105,7 @@ func (s *muxServer) promoteWindowToAcp(
 	}
 	defer releaseReservation()
 
-	rollbackTerminalWindow := func() {
-		exited := false
-		s.mu.Lock()
-		if current := s.windowByIDLocked(oldWindowID); current == window && !current.closed {
-			current.restarting = false
-			current.closing = false
-			exited = current.exitedDuringRestart
-			current.exitedDuringRestart = false
-		}
-		s.mu.Unlock()
-		if exited {
-			s.markWindowClosedForWindow(window, oldWindowID)
-		}
-	}
+	rollbackTerminalWindow := func() { s.cancelWindowReplacement(window, oldWindowID) }
 
 	if err := preflightAcpReplacement(ctx, request.ProviderID); err != nil {
 		rollbackTerminalWindow()
@@ -154,8 +141,6 @@ func (s *muxServer) promoteWindowToAcp(
 		s.attachMu.Unlock()
 		return nil, "", "", "", fmt.Errorf("window %q not found", oldWindowID)
 	}
-	oldOrder := s.windowOrderLocked(window)
-	wasActive := s.activeID == window.id
 	foregroundGroups := shutdownForegroundGroups([]*muxWindow{window})
 	var gracefulShutdown func(time.Time)
 	if lifecycle := agentRegistry[tool].lifecycle; lifecycle != nil && lifecycle.gracefulShutdown != nil {
@@ -163,13 +148,7 @@ func (s *muxServer) promoteWindowToAcp(
 	}
 	oldProc := window.proc
 	oldPty := window.pty
-	s.retireWindowLocked(window)
-	if s.lastActiveID == oldWindowID {
-		s.lastActiveID = ""
-	}
-	if wasActive {
-		s.activeID = ""
-	}
+	oldOrder, wasActive := s.retireReplacedWindowLocked(window)
 	s.mu.Unlock()
 	s.attachMu.Unlock()
 
@@ -387,20 +366,7 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 	defer releaseReservation()
 
-	rollbackWindow := func() {
-		exited := false
-		s.mu.Lock()
-		if current := s.windowByIDLocked(oldWindowID); current == window && !current.closed {
-			current.restarting = false
-			current.closing = false
-			exited = current.exitedDuringRestart
-			current.exitedDuringRestart = false
-		}
-		s.mu.Unlock()
-		if exited {
-			s.markWindowClosedForWindow(window, oldWindowID)
-		}
-	}
+	rollbackWindow := func() { s.cancelWindowReplacement(window, oldWindowID) }
 
 	// Resolve target CLI tool and exact session ID before stopping the bridge
 	// so invalid/non-resumable windows remain intact. Prefer the caller's
@@ -454,17 +420,9 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		s.attachMu.Unlock()
 		return nil, fmt.Errorf("window %q not found", oldWindowID)
 	}
-	oldOrder := s.windowOrderLocked(window)
-	wasActive := s.activeID == window.id
 	oldProc := window.proc
 	oldPty := window.pty
-	s.retireWindowLocked(window)
-	if s.lastActiveID == oldWindowID {
-		s.lastActiveID = ""
-	}
-	if wasActive {
-		s.activeID = ""
-	}
+	oldOrder, wasActive := s.retireReplacedWindowLocked(window)
 	s.mu.Unlock()
 	s.attachMu.Unlock()
 
@@ -508,16 +466,7 @@ func (s *muxServer) resumeCliInSlot(
 		s.activateFallbackAfterFailedReplace(state.ID, wasActive)
 		return nil, err
 	}
-	if lifecycle := agentRegistry[options.agentTool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
-		lifecycle.postRestoreWatch(s, newWindow, options)
-	}
-	s.mu.Lock()
-	newWindowActive := s.activeID == newWindow.id
-	s.mu.Unlock()
-	if newWindowActive && s.windowUsesForegroundRedraw(newWindow.id) {
-		s.markRestoreRedrawPending([]string{newWindow.id})
-		s.scheduleRestoreRedrawFollowUps(newWindow.id)
-	}
+	s.watchResumedWindow(newWindow, options)
 	return newWindow, nil
 }
 

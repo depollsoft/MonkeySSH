@@ -6798,19 +6798,8 @@ func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow) {
 	window.metadataRefreshInFlight = false
 	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
 		window.broadcastIdentityLocked() != before {
-		snap := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
 		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snap,
-		})
+		s.broadcastLocked(s.windowUpdatedLocked(window))
 	}
 	s.mu.Unlock()
 }
@@ -10784,19 +10773,8 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		window.agentSessionTitle = ""
 	}
 	window.nativeAcpSessionID = sessionID
-	snapshot := s.snapshotLocked(window)
-	serverID := s.serverIDLocked()
-	orderRevision := s.orderRevisionLocked()
-	stateRevision := s.bumpStateRevisionLocked()
 	window.lastBroadcast = time.Now()
-	s.broadcastLocked(controlResponse{
-		Type:          "window_updated",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Window:        &snapshot,
-	})
+	s.broadcastLocked(s.windowUpdatedLocked(window))
 	s.mu.Unlock()
 }
 
@@ -11038,19 +11016,8 @@ func (s *muxServer) refreshWindowProcessMetadataAndBroadcast(window *muxWindow) 
 	s.mu.Lock()
 	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
 		window.broadcastIdentityLocked() != before {
-		snap := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
 		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snap,
-		})
+		s.broadcastLocked(s.windowUpdatedLocked(window))
 	}
 	s.mu.Unlock()
 }
@@ -11422,15 +11389,7 @@ func (s *muxServer) acknowledgeWindowAlertsLocked(window *muxWindow) {
 	if window.alert || len(window.notificationOscs) != 0 {
 		window.alert = false
 		window.notificationOscs = nil
-		snapshot := s.snapshotLocked(window)
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      s.serverIDLocked(),
-			OrderRevision: s.orderRevisionLocked(),
-			StateRevision: s.bumpStateRevisionLocked(),
-			Window:        &snapshot,
-		})
+		s.broadcastLocked(s.windowUpdatedLocked(window))
 	}
 }
 
@@ -15296,25 +15255,15 @@ func stripFocusReportsFromAttachInput(data []byte) []byte {
 	if len(data) < 3 || !bytes.Contains(data, []byte("\x1b[")) {
 		return data
 	}
-	var output []byte
-	copyStart := 0
+	var reports [][2]int
 	for i := 0; i+2 < len(data); i++ {
-		if data[i] != '\x1b' || data[i+1] != '[' ||
-			(data[i+2] != 'I' && data[i+2] != 'O') {
-			continue
+		if data[i] == '\x1b' && data[i+1] == '[' &&
+			(data[i+2] == 'I' || data[i+2] == 'O') {
+			reports = append(reports, [2]int{i, i + 3})
+			i += 2
 		}
-		if output == nil {
-			output = make([]byte, 0, len(data)-3)
-		}
-		output = append(output, data[copyStart:i]...)
-		copyStart = i + 3
-		i += 2
 	}
-	if output == nil {
-		return data
-	}
-	output = append(output, data[copyStart:]...)
-	return output
+	return withoutByteRanges(data, reports)
 }
 
 func (w *muxWindow) observeTerminalOutputStateLocked(data []byte) (bool, [][]byte) {
@@ -16406,8 +16355,7 @@ func (w *muxWindow) secondaryAttachOutputForLocked(chunk []byte, buildSecondary 
 		leadingUtf8Prefix = 0
 	}
 
-	var output []byte
-	copyStart := 0
+	var removed [][2]int
 	hasQuery := false
 	for i := 0; i < len(data); {
 		sequenceEnd, isQuery, incomplete, recognized :=
@@ -16418,24 +16366,13 @@ func (w *muxWindow) secondaryAttachOutputForLocked(chunk []byte, buildSecondary 
 			)
 		if incomplete {
 			w.queryUtf8Remaining = 0
-			if !w.storeSecondaryQueryCarryLocked(data[i:]) {
-				if !buildSecondary {
-					return nil, hasQuery
-				}
-				if output == nil {
-					return data, hasQuery
-				}
-				output = append(output, data[copyStart:]...)
-				return output, hasQuery
+			if w.storeSecondaryQueryCarryLocked(data[i:]) {
+				data = data[:i]
 			}
 			if !buildSecondary {
 				return nil, hasQuery
 			}
-			if output == nil {
-				return data[:i], hasQuery
-			}
-			output = append(output, data[copyStart:i]...)
-			return output, hasQuery
+			return withoutByteRanges(data, removed), hasQuery
 		}
 		if !recognized {
 			i++
@@ -16451,20 +16388,12 @@ func (w *muxWindow) secondaryAttachOutputForLocked(chunk []byte, buildSecondary 
 				)
 			}
 			if buildSecondary {
-				if output == nil {
-					output = make([]byte, 0, len(data)-(sequenceEnd-i))
-				}
-				output = append(output, data[copyStart:i]...)
-				copyStart = sequenceEnd
+				removed = append(removed, [2]int{i, sequenceEnd})
 			}
 		} else if buildSecondary && isKittyClipboardOscSequence(data[i:sequenceEnd]) {
 			// Clipboard requests go to the primary client alone, which
 			// answers them.
-			if output == nil {
-				output = make([]byte, 0, len(data)-(sequenceEnd-i))
-			}
-			output = append(output, data[copyStart:i]...)
-			copyStart = sequenceEnd
+			removed = append(removed, [2]int{i, sequenceEnd})
 		}
 		i = sequenceEnd
 	}
@@ -16476,11 +16405,7 @@ func (w *muxWindow) secondaryAttachOutputForLocked(chunk []byte, buildSecondary 
 	if !buildSecondary {
 		return nil, hasQuery
 	}
-	if output == nil {
-		return data, hasQuery
-	}
-	output = append(output, data[copyStart:]...)
-	return output, hasQuery
+	return withoutByteRanges(data, removed), hasQuery
 }
 
 func (w *muxWindow) storeSecondaryQueryCarryLocked(data []byte) bool {
@@ -20566,19 +20491,8 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 			s.mu.Unlock()
 			continue
 		}
-		snapshot := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
 		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snapshot,
-		})
+		s.broadcastLocked(s.windowUpdatedLocked(window))
 		s.mu.Unlock()
 	}
 	return true

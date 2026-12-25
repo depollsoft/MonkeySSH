@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -135,26 +136,29 @@ func (s *muxServer) normalizeWindowPartitionLocked() {
 	if len(s.windows) == 0 {
 		return
 	}
-	pinned := make([]*muxWindow, 0, len(s.windows))
-	unpinned := make([]*muxWindow, 0, len(s.windows))
-	closed := make([]*muxWindow, 0)
-	for _, window := range s.windows {
-		if window.closed {
-			closed = append(closed, window)
-			continue
-		}
-		if window.pinned {
-			pinned = append(pinned, window)
-		} else {
-			unpinned = append(unpinned, window)
+	s.windows = s.partitionedWindowsLocked(nil)
+	s.reindexWindowsLocked()
+}
+
+// partitionedWindowsLocked returns the open pinned windows, the open unpinned
+// ones and the closed ones, each group in its present order. A boundary window
+// goes between the pinned and the unpinned.
+func (s *muxServer) partitionedWindowsLocked(boundary *muxWindow) []*muxWindow {
+	rank := func(window *muxWindow) int {
+		switch {
+		case window == boundary:
+			return 1
+		case window.closed:
+			return 3
+		case window.pinned:
+			return 0
+		default:
+			return 2
 		}
 	}
-	next := make([]*muxWindow, 0, len(s.windows))
-	next = append(next, pinned...)
-	next = append(next, unpinned...)
-	next = append(next, closed...)
-	s.windows = next
-	s.reindexWindowsLocked()
+	windows := slices.Clone(s.windows)
+	slices.SortStableFunc(windows, func(a, b *muxWindow) int { return rank(a) - rank(b) })
+	return windows
 }
 
 func (s *muxServer) handlePinWindowRequest(client *controlClient, request controlMessage) {
@@ -196,32 +200,9 @@ func (s *muxServer) handlePinWindowRequest(client *controlClient, request contro
 	}
 
 	target.pinned = desiredPinned
-	pinned := make([]*muxWindow, 0, len(s.windows))
-	unpinned := make([]*muxWindow, 0, len(s.windows))
-	closed := make([]*muxWindow, 0)
-	for _, window := range s.windows {
-		if window == target {
-			continue
-		}
-		if window.closed {
-			closed = append(closed, window)
-			continue
-		}
-		if window.pinned {
-			pinned = append(pinned, window)
-		} else {
-			unpinned = append(unpinned, window)
-		}
-	}
-
 	// Pinning puts the window at the end of the pinned block; unpinning puts
 	// it at the start of the unpinned block. Both are the partition boundary.
-	next := make([]*muxWindow, 0, len(s.windows))
-	next = append(next, pinned...)
-	next = append(next, target)
-	next = append(next, unpinned...)
-	next = append(next, closed...)
-	s.windows = next
+	s.windows = s.partitionedWindowsLocked(target)
 	s.reindexWindowsLocked()
 	serverID := s.serverIDLocked()
 	rev := s.bumpOrderRevisionLocked()
@@ -314,67 +295,22 @@ func (s *muxServer) handleMoveWindowRequest(client *controlClient, request contr
 		}
 	}
 
-	beforeOrder := make([]*muxWindow, 0, len(s.windows))
-	pinned := make([]*muxWindow, 0, len(s.windows))
-	unpinned := make([]*muxWindow, 0, len(s.windows))
-	closed := make([]*muxWindow, 0)
-	for _, window := range s.windows {
-		if window.closed {
-			closed = append(closed, window)
-			continue
+	next := slices.DeleteFunc(s.partitionedWindowsLocked(nil), func(window *muxWindow) bool { return window == source })
+	position := slices.IndexFunc(next, func(window *muxWindow) bool {
+		if anchor != nil {
+			return window == anchor
 		}
-		beforeOrder = append(beforeOrder, window)
-		if window == source {
-			continue
-		}
-		if window.pinned {
-			pinned = append(pinned, window)
-		} else {
-			unpinned = append(unpinned, window)
-		}
+		// The end of source's group.
+		return window.closed || expectedPinned && !window.pinned
+	})
+	if position < 0 {
+		position = len(next)
 	}
-
-	insertIntoGroup := func(group []*muxWindow) []*muxWindow {
-		result := make([]*muxWindow, 0, len(group)+1)
-		if anchor == nil {
-			result = append(result, group...)
-			result = append(result, source)
-			return result
-		}
-		inserted := false
-		for _, window := range group {
-			if window == anchor {
-				result = append(result, source)
-				inserted = true
-			}
-			result = append(result, window)
-		}
-		if !inserted {
-			result = append(result, source)
-		}
-		return result
+	next = slices.Insert(next, position, source)
+	openWindows := func(windows []*muxWindow) []*muxWindow {
+		return slices.DeleteFunc(slices.Clone(windows), func(window *muxWindow) bool { return window.closed })
 	}
-
-	if expectedPinned {
-		pinned = insertIntoGroup(pinned)
-	} else {
-		unpinned = insertIntoGroup(unpinned)
-	}
-
-	afterOrder := make([]*muxWindow, 0, len(pinned)+len(unpinned))
-	afterOrder = append(afterOrder, pinned...)
-	afterOrder = append(afterOrder, unpinned...)
-
-	changed := len(beforeOrder) != len(afterOrder)
-	if !changed {
-		for i := range beforeOrder {
-			if beforeOrder[i] != afterOrder[i] {
-				changed = true
-				break
-			}
-		}
-	}
-	if !changed {
+	if slices.Equal(openWindows(s.windows), openWindows(next)) {
 		serverID := s.serverIDLocked()
 		rev := s.orderRevisionLocked()
 		stateRev := s.stateRevisionLocked()
@@ -392,9 +328,6 @@ func (s *muxServer) handleMoveWindowRequest(client *controlClient, request contr
 		return
 	}
 
-	next := make([]*muxWindow, 0, len(afterOrder)+len(closed))
-	next = append(next, afterOrder...)
-	next = append(next, closed...)
 	s.windows = next
 	s.reindexWindowsLocked()
 	serverID := s.serverIDLocked()
