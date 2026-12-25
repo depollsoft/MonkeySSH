@@ -26,7 +26,9 @@ import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/test_png.dart';
+import '../helpers/wrap_scrollable.dart';
 import 'acp_attachment_strip_cases.dart';
 import 'acp_concurrency_choice_cases.dart';
 import 'acp_config_option_controls_cases.dart';
@@ -47,14 +49,6 @@ final _pngBytes = Uint8List.fromList([
   0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
   0x42, 0x60, 0x82,
 ]);
-
-Widget wrap(Widget child) => MaterialApp(
-  theme: FluttyTheme.dark,
-  home: MediaQuery(
-    data: const MediaQueryData(disableAnimations: true),
-    child: Scaffold(body: SingleChildScrollView(child: child)),
-  ),
-);
 
 // Pumps enough frames for the async header-inspection (ImageDescriptor) flow
 // to settle to a ready/error state.
@@ -1881,16 +1875,7 @@ void main() {}
       testWidgets('shows name, metadata and fires open/copy callbacks', (
         tester,
       ) async {
-        final clipboardCalls = <MethodCall>[];
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          (call) async {
-            if (call.method == 'Clipboard.setData') {
-              clipboardCalls.add(call);
-            }
-            return null;
-          },
-        );
+        final clipboard = recordPlatformCalls('Clipboard.setData');
 
         AcpResourceRef? opened;
         AcpResourceRef? copied;
@@ -1917,15 +1902,9 @@ void main() {}
         await tester.tap(find.byIcon(Icons.copy_rounded));
         await tester.pump();
         expect(copied?.uri, 'file:///a/report.pdf');
-        expect(
-          (clipboardCalls.single.arguments as Map)['text'],
-          'file:///a/report.pdf',
-        );
-
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        );
+        expect(clipboard, [
+          {'text': 'file:///a/report.pdf'},
+        ]);
       });
     });
 

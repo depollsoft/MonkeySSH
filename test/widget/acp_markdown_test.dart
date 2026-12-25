@@ -17,7 +17,9 @@ import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_body.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/wrap_scrollable.dart';
 
 Iterable<TextSpan> leafSpans(
   TextSpan span, [
@@ -31,14 +33,6 @@ Iterable<TextSpan> leafSpans(
     if (child is TextSpan) yield* leafSpans(child, style);
   }
 }
-
-Widget wrap(Widget child) => MaterialApp(
-  theme: FluttyTheme.dark,
-  home: MediaQuery(
-    data: const MediaQueryData(disableAnimations: true),
-    child: Scaffold(body: SingleChildScrollView(child: child)),
-  ),
-);
 
 const _pngData =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC'
@@ -163,16 +157,7 @@ void main() {
 
   testWidgets('copies code and shows copied state', (tester) async {
     final copied = <String>[];
-    final clipboardCalls = <MethodCall>[];
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      (call) async {
-        if (call.method == 'Clipboard.setData') {
-          clipboardCalls.add(call);
-        }
-        return null;
-      },
-    );
+    final clipboard = recordPlatformCalls('Clipboard.setData');
 
     await tester.pumpWidget(
       wrap(
@@ -186,18 +171,14 @@ void main() {
     await tester.pump();
 
     expect(copied, ['print("hi")']);
-    expect(clipboardCalls, hasLength(1));
-    expect((clipboardCalls.first.arguments as Map)['text'], 'print("hi")');
+    expect(clipboard, [
+      {'text': 'print("hi")'},
+    ]);
     expect(find.byIcon(Icons.check), findsOneWidget);
 
     // The copied state reverts after the timeout.
     await tester.pump(const Duration(seconds: 2));
     expect(find.byIcon(Icons.copy_rounded), findsOneWidget);
-
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      null,
-    );
   });
 
   for (final source in ['lib/main.dart', '`lib/main.dart`']) {
@@ -305,16 +286,7 @@ void main() {
   ) async {
     const code = 'cat lib/main.dart:42\n/tmp/output.log';
     String? copied;
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      (call) async => null,
-    );
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        null,
-      ),
-    );
+    recordPlatformCalls('Clipboard.setData');
     await tester.pumpWidget(
       wrap(
         AcpMarkdown(

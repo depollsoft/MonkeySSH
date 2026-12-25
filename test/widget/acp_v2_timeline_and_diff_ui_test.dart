@@ -19,13 +19,7 @@ import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_summary.dart';
 
-Widget _wrap(Widget child) => MaterialApp(
-  theme: FluttyTheme.dark,
-  home: MediaQuery(
-    data: const MediaQueryData(disableAnimations: true),
-    child: Scaffold(body: SingleChildScrollView(child: child)),
-  ),
-);
+import '../helpers/wrap_scrollable.dart';
 
 AcpTranscriptExport _export(List<AcpTimelineEntry> entries) =>
     buildAcpTranscriptMarkdown(
@@ -113,7 +107,7 @@ void main() {
 
         final tappedPaths = <String>[];
         await tester.pumpWidget(
-          _wrap(AcpDiffView(diff: diff, onTapPath: tappedPaths.add)),
+          wrap(AcpDiffView(diff: diff, onTapPath: tappedPaths.add)),
         );
         await tester.pump();
 
@@ -174,7 +168,7 @@ void main() {
       );
       expect((call.presentation! as AcpEditToolPresentation).isNewFile, isTrue);
 
-      await tester.pumpWidget(_wrap(AcpDiffView(diff: diff)));
+      await tester.pumpWidget(wrap(AcpDiffView(diff: diff)));
       await tester.pump();
       expect(find.text('add'), findsOneWidget);
       expect(find.text('+2'), findsOneWidget);
@@ -316,7 +310,7 @@ void main() {
 
         final tapped = <String>[];
         await tester.pumpWidget(
-          _wrap(
+          wrap(
             Column(
               children: [
                 AcpDiffView(diff: call.diffs[0], onTapPath: tapped.add),
@@ -410,7 +404,7 @@ void main() {
 
         final semantics = tester.ensureSemantics();
         await tester.pumpWidget(
-          _wrap(AcpToolCallView(toolCall: entry.toolCall)),
+          wrap(AcpToolCallView(toolCall: entry.toolCall)),
         );
         await tester.pump();
 
@@ -529,7 +523,7 @@ void main() {
         expect(doneCall.displayTerminals.single.canCancel, isFalse);
 
         await tester.pumpWidget(
-          _wrap(AcpToolCallView(toolCall: doneCall, initiallyExpanded: true)),
+          wrap(AcpToolCallView(toolCall: doneCall, initiallyExpanded: true)),
         );
         await tester.pump();
 
@@ -579,7 +573,7 @@ void main() {
         expect(call.displayTerminals, hasLength(2));
 
         await tester.pumpWidget(
-          _wrap(AcpToolCallView(toolCall: call, initiallyExpanded: true)),
+          wrap(AcpToolCallView(toolCall: call, initiallyExpanded: true)),
         );
         await tester.pump();
 
@@ -628,7 +622,7 @@ void main() {
 
         final opened = <AcpToolLocation>[];
         await tester.pumpWidget(
-          _wrap(AcpPlanView(plan: planEntry.plan, onOpenLocation: opened.add)),
+          wrap(AcpPlanView(plan: planEntry.plan, onOpenLocation: opened.add)),
         );
         await tester.pump();
 
@@ -671,7 +665,7 @@ void main() {
 
         final tappedLinks = <String?>[];
         await tester.pumpWidget(
-          _wrap(
+          wrap(
             AcpPlanView(
               plan: plan,
               onOpenLocation: (_) {},
@@ -702,7 +696,7 @@ void main() {
         'orders thinking/thought_level as Thinking before Permissions and formats unknown snake_case/_-prefixed categories',
         (tester) async {
           await tester.pumpWidget(
-            _wrap(
+            wrap(
               AcpConfigOptionControls(
                 options: const [
                   AcpBooleanConfigOption(
