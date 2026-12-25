@@ -462,6 +462,8 @@ class _AcpMcpServerEditScreenState
                     controller: _command,
                     autocorrect: false,
                     enableSuggestions: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
                     style: FluttyTheme.monoStyle,
                     decoration: const InputDecoration(
                       labelText: 'Command',
@@ -477,6 +479,8 @@ class _AcpMcpServerEditScreenState
                     controller: _args,
                     autocorrect: false,
                     enableSuggestions: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
                     minLines: 2,
                     maxLines: 6,
                     style: FluttyTheme.monoStyle,
@@ -502,6 +506,8 @@ class _AcpMcpServerEditScreenState
                     controller: _url,
                     autocorrect: false,
                     enableSuggestions: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
                     keyboardType: TextInputType.url,
                     style: FluttyTheme.monoStyle,
                     decoration: const InputDecoration(
@@ -660,6 +666,8 @@ class _PairsEditor extends StatelessWidget {
                   controller: draft.name,
                   autocorrect: false,
                   enableSuggestions: false,
+                  smartDashesType: SmartDashesType.disabled,
+                  smartQuotesType: SmartQuotesType.disabled,
                   style: FluttyTheme.monoStyle,
                   decoration: InputDecoration(
                     labelText: 'Name',
@@ -678,6 +686,8 @@ class _PairsEditor extends StatelessWidget {
                     controller: draft.value,
                     autocorrect: false,
                     enableSuggestions: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
                     obscureText: !draft.revealed,
                     style: FluttyTheme.monoStyle,
                     decoration: InputDecoration(
