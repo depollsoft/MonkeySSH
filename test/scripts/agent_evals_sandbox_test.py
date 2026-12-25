@@ -206,16 +206,28 @@ class SandboxTest(unittest.TestCase):
             self.assertIs(json.loads(self.hook('Bash', 'toolu_1', command=command))['continue'], False)
 
     def test_programs_left_running_in_the_box_are_stopped(self):
-        sleep = [sys.executable, '-c', 'import time; time.sleep(60)']
-        inside = subprocess.Popen([*sleep, str(self.box.repo / 'a.txt')])
-        outside = subprocess.Popen([*sleep, str(self.box.path) + '0'])
+        sleep = 'import time; time.sleep(60)'
+        # Like the analysis daemon, whose server does not name the folder it serves.
+        parent = f'import subprocess, sys; print(subprocess.Popen([sys.executable, "-c", {sleep!r}]).pid, flush=True); {sleep}'
+        inside = subprocess.Popen([sys.executable, '-c', parent, str(self.box.repo / 'a.txt')], stdout=subprocess.PIPE)
+        outside = subprocess.Popen([sys.executable, '-c', sleep, str(self.box.path) + '0'])
         try:
+            child = int(inside.stdout.readline())
             self.box.stop_leftovers()
             self.assertNotEqual(inside.wait(10), 0)
             self.assertIsNone(outside.poll())
+            self.assertNotIn(child, [process.pid for process in boxes.processes() if 'sleep(60)' in process.command])
         finally:
+            inside.stdout.close()
             outside.kill()
             outside.wait()
+
+    def test_a_reused_process_id_does_not_make_a_stranger_a_child(self):
+        parent = boxes.Process(10, 1, 100, 'python', '')
+        child, grandchild = boxes.Process(11, 10, 101, 'dart', ''), boxes.Process(12, 11, 102, 'dart', '')
+        stranger = boxes.Process(13, 10, 50, 'claude', '')  # Its real parent had ID 10 before.
+        found = boxes.with_children([parent], [parent, child, grandchild, stranger])
+        self.assertEqual(found, [grandchild, child, parent])
 
     def test_the_guard_keeps_a_run_in_its_box(self):
         self.assertTrue(self.guard('Bash', command='git -C /c/users/me/code/app log'))

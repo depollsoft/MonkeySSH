@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -46,14 +47,45 @@ def run(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = N
     return done.stdout
 
 
-def processes() -> list[tuple[int, str, str]]:
-    """The ID, program name and command line of every process."""
+class Process(NamedTuple):
+    pid: int
+    parent: int
+    started: float  # Only for comparing with another process.
+    name: str
+    command: str
+
+
+def processes() -> list[Process]:
     if not WINDOWS:
-        rows = [line.split(None, 1) for line in run(['ps', '-axo', 'pid=,args=']).splitlines()]
-        return [(int(row[0]), row[1].split()[0].rsplit('/', 1)[-1], row[1]) for row in rows if len(row) == 2]
+        now, found = time.time(), []
+        for line in run(['ps', '-axo', 'pid=,ppid=,etime=,args=']).splitlines():
+            row = line.split(None, 3)
+            if len(row) == 4:
+                days, _, clock = row[2].rpartition('-')
+                age = int(days or 0) * 86400 + sum(int(part) * 60 ** i for i, part in enumerate(reversed(clock.split(':'))))
+                found.append(Process(int(row[0]), int(row[1]), now - age, row[3].split()[0].rsplit('/', 1)[-1], row[3]))
+        return found
     rows = json.loads(run(['powershell', '-NoProfile', '-Command', '[Console]::OutputEncoding = [Text.Encoding]::UTF8; '
-                           'Get-CimInstance Win32_Process | Select-Object ProcessId, Name, CommandLine | ConvertTo-Json']))
-    return [(row['ProcessId'], row['Name'], row['CommandLine'] or '') for row in rows]
+                           'Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine, '
+                           '@{n="Started";e={if ($_.CreationDate) {$_.CreationDate.ToFileTimeUtc() / 1e7} else {0}}} '
+                           '| ConvertTo-Json']))
+    return [Process(row['ProcessId'], row['ParentProcessId'], row['Started'], row['Name'], row['CommandLine'] or '')
+            for row in rows]
+
+
+def with_children(some: list[Process], everything: list[Process]) -> list[Process]:
+    """[some] and all they started, children first. A child is never older than its parent: Windows gives the ID of an
+    ended process to a new one, which would otherwise pass for the parent of a stranger's program."""
+    found = {process.pid: process for process in some}
+    queue = list(some)
+    while queue:
+        parent = queue.pop()
+        for process in everything:
+            # `ps` counts whole seconds.
+            if process.parent == parent.pid and process.pid not in found and process.started >= parent.started - 1:
+                found[process.pid] = process
+                queue.append(process)
+    return list(reversed(found.values()))
 
 
 def default_root() -> Path:
@@ -173,12 +205,18 @@ class Box:
         """Ends what the agent left running, such as analysis servers and tests in the background, and the agent itself if
         its harness was stopped."""
         inside = re.compile(re.escape(self.path.as_posix()) + '/', re.IGNORECASE)
-        for pid, name, command in processes():
-            if re.match(r'(claude|dart|flutter|python|go)', name, re.IGNORECASE) and inside.search(command.replace('\\', '/')):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:  # Ended together with the one before it.
-                    pass
+        everything = processes()
+        mine = [
+            process for process in everything
+            if re.match(r'(claude|dart|flutter|python|go)', process.name, re.IGNORECASE)
+            and inside.search(process.command.replace('\\', '/'))
+        ]
+        # The 2 GB server behind dart_analyze_fast.py does not name the box, and outlives the daemon that started it.
+        for process in with_children(mine, everything):
+            try:
+                os.kill(process.pid, signal.SIGTERM)
+            except OSError:  # Ended together with the one before it.
+                pass
 
     def write(self, file: str, text: str) -> None:
         path = self.repo / file
@@ -251,6 +289,8 @@ class Box:
             # The build script caches under HOME, which every box starts empty.
             MONKEYMUX_LOCAL_CACHE_DIR=str(default_root() / 'cache' / 'monkeymux'),
             AGENT_EVAL_BOX=str(self.path),
+            # Its daemon keeps 2 GB for as long as the box is in use, and many boxes run at once.
+            DART_ANALYZE_DAEMON='0',
             # Read by every non-interactive bash, so by the Bash tool but not by Claude Code itself.
             BASH_ENV=(self.bin / 'env.sh').as_posix(),
         )
