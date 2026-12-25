@@ -1,4 +1,6 @@
-"""Tests for the kernel cache and launcher checks of scripts/flutter_test_fast.py."""
+"""Tests for scripts/flutter_test_fast.py."""
+
+from __future__ import annotations
 
 import os
 from pathlib import Path
@@ -150,6 +152,33 @@ class DirectToolCommandTest(unittest.TestCase):
                 script = write(self.internal / name, '', 1)
                 self.assertIsNone(fast.direct_tool_command(self.flutter))
                 script.unlink()
+
+
+class TestRunSetupTest(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'bash on Windows may be WSL')
+    def test_builds_the_monkeymux_assets_only_when_they_are_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fast.build_missing_assets(root)  # A vendored package has no build script.
+            manifest = root / 'assets' / 'monkeymux' / 'manifest.json'
+            write(
+                root / 'scripts' / 'build_monkeymux_assets.sh',
+                f'mkdir -p "{manifest.parent}"; echo built >>"{manifest}"',
+                1,
+            )
+            fast.build_missing_assets(root)
+            fast.build_missing_assets(root)
+            self.assertEqual(manifest.read_text(), 'built\n')
+
+    def test_prints_only_failures_unless_asked_or_in_a_terminal(self):
+        quiet = ['--reporter=failures-only']
+        with mock.patch.object(fast.sys, 'stdout') as stdout:
+            stdout.isatty.return_value = False
+            self.assertEqual(fast.reporter_arguments(['test/a_test.dart']), quiet)
+            for chosen in ('--reporter=json', '-r', '-rexpanded', '--machine'):
+                self.assertEqual(fast.reporter_arguments([chosen]), [])
+            stdout.isatty.return_value = True
+            self.assertEqual(fast.reporter_arguments(['test/a_test.dart']), [])
 
 
 if __name__ == '__main__':

@@ -4,6 +4,9 @@
     python3 scripts/flutter_test_fast.py test/widget/foo_test.dart --plain-name bar
 
 Takes the arguments of ``flutter test`` and runs the same tests in the same way.
+Outside a terminal it prints only failures and the final count, unless
+``--reporter`` says otherwise. If the MonkeyMux assets are missing, as in a new
+worktree, it builds them first.
 It saves time in two places:
 
   * ``flutter test`` starts its compiler from the kernel that the previous run
@@ -134,6 +137,22 @@ def keep_largest_kernels(root: Path, flutter_root: Path) -> None:
             print(f'Could not keep the test kernel: {error}', file=sys.stderr)
 
 
+def build_missing_assets(root: Path) -> None:
+    """Build the generated assets that pubspec.yaml lists; tests need them."""
+    script = root / 'scripts' / 'build_monkeymux_assets.sh'
+    bash = shutil.which('bash')
+    if bash and script.is_file() and not (root / 'assets/monkeymux/manifest.json').exists():
+        print('Building the missing MonkeyMux assets...', file=sys.stderr, flush=True)
+        # If this fails, the test run reports what is missing.
+        subprocess.run([bash, str(script)], stdout=sys.stderr)
+
+
+def reporter_arguments(argv: list[str]) -> list[str]:
+    """Print only failures, so that nobody has to cut the output with a pipe."""
+    chosen = any(a.startswith(('--reporter', '-r', '--machine', '-h', '--help')) for a in argv)
+    return [] if chosen or sys.stdout.isatty() else ['--reporter=failures-only']
+
+
 def main(argv: list[str]) -> int:
     flutter = shutil.which('flutter')
     if flutter is None:
@@ -141,8 +160,9 @@ def main(argv: list[str]) -> int:
         return 127
     root = find_repo_root(Path.cwd())
     flutter_root = Path(flutter).resolve().parents[1]
+    build_missing_assets(root)
     command = direct_tool_command(Path(flutter)) or [flutter]
-    command.append('test')
+    command += ['test', *reporter_arguments(argv)]
     env = {**os.environ, 'FLUTTER_ROOT': str(flutter_root)}
     sys.stdout.flush()
     try:
