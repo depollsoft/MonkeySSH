@@ -2688,19 +2688,25 @@ func (s *muxServer) pollPushBridges() {
 		notifier.mu.Unlock()
 		return
 	}
-	s.flushPushDeferred()
 	notifier.mu.Lock()
-	if s.superseded.Load() {
+	superseded := s.superseded.Load()
+	if superseded {
 		// The newer server watches these chats, and only it knows whether the
 		// user already looks at one. Should it fail, start from a new baseline.
 		clear(notifier.bridges)
 		clear(notifier.pending)
-		notifier.mu.Unlock()
+		notifier.deferred = slices.DeleteFunc(notifier.deferred, func(event pushDeferred) bool {
+			return event.chat.BridgeID != ""
+		})
+	} else {
+		notifier.sending++
+		defer notifier.doneSending()
+	}
+	notifier.mu.Unlock()
+	s.flushPushDeferred()
+	if superseded {
 		return
 	}
-	notifier.sending++
-	notifier.mu.Unlock()
-	defer notifier.doneSending()
 	type target struct{ windowID, bridgeID string }
 	s.mu.Lock()
 	targets := make([]target, 0)

@@ -229,7 +229,8 @@ func TestSupersededServerKeepsPhoneNotifications(t *testing.T) {
 // one. An older server that notifies as well does so behind the user's back.
 func TestSupersededServerLeavesChatNotificationsToTheNewerOne(t *testing.T) {
 	h := newPushTestHarness(t)
-	h.register(t, newPushTestDevice(t, 1))
+	phone := newPushTestDevice(t, 1)
+	h.register(t, phone)
 	h.server.mu.Lock()
 	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: foreignTestBridgeID})
 	h.server.mu.Unlock()
@@ -244,6 +245,13 @@ func TestSupersededServerLeavesChatNotificationsToTheNewerOne(t *testing.T) {
 		return h.kinds()
 	}
 	h.server.pollPushBridges()
+	// Held back because the app covers it, and due once the app goes quiet.
+	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
+	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Bridges: []string{foreignTestBridgeID}})
+	if got := finishTurn(); got != "" {
+		t.Fatalf("requests while covered by the app = %q, want none", got)
+	}
+	h.clock.Advance(pushLocalTTL + time.Second)
 	h.server.superseded.Store(true)
 	if got := finishTurn(); got != "" {
 		t.Fatalf("requests while superseded = %q, want none", got)
