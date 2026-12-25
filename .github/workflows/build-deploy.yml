@@ -1032,6 +1032,7 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: ios-arm64
+          apple-only-sdk: 'true'
 
       - name: Wait for caches
         wait: [spm-cache, apple-cache]
