@@ -7,7 +7,6 @@ import 'dart:ui' as ui;
 import 'package:xterm/src/core/buffer/line.dart';
 import 'package:xterm/src/utils/async_semaphore.dart';
 import 'package:xterm/src/utils/circular_buffer.dart';
-import 'package:xterm/src/utils/zlib_inflate.dart';
 
 /// Optional observer invoked after each Kitty graphics decode attempt.
 ///
@@ -148,15 +147,6 @@ class DecodedTerminalImage {
 
 /// A decoded image retained for the Kitty graphics protocol.
 class TerminalImage {
-  TerminalImage(
-    this.id,
-    ui.Image image, {
-    this.sourceSignature = 0,
-    this.transient = false,
-  })  : sourceWidth = image.width,
-        sourceHeight = image.height,
-        _frames = <TerminalImageFrame>[TerminalImageFrame(image)];
-
   /// Creates a retained image from a decoded frame sequence.
   TerminalImage.fromDecoded(
     this.id,
@@ -997,9 +987,8 @@ class GraphicsManager {
   int _nextPlaceholderSequence = 1;
   int _generation = 0;
   int _clears = 0;
-  final SplayTreeMap<int, int> _placementFirstRowCounts = SplayTreeMap();
   final SplayTreeMap<int, int> _placementLastRowCounts = SplayTreeMap();
-  final Map<CellAnchor, ({int first, int last})> _placementRowsByAnchor = {};
+  final Map<CellAnchor, int> _placementRowsByAnchor = {};
   final Map<int, int> _placementCountByImage = {};
   bool _placementRelativeRowsDirty = false;
   int _placementExtentRebuildCount = 0;
@@ -1237,8 +1226,7 @@ class GraphicsManager {
         final placement = _placementsByAnchor[anchor];
         if (placement == null) continue;
         final range = _placementRelativeCellRange(placement);
-        final scrolls = row + range.firstRow >= top &&
-            (!hasMargins || row + range.lastRow <= bottom);
+        final scrolls = !hasMargins || row + range.lastRow <= bottom;
         // The column is read while the anchor is attached: insertions and
         // deletions may have moved it since the placement was made.
         moves.add((
@@ -1305,10 +1293,9 @@ class GraphicsManager {
     IndexAwareCircularBuffer<BufferLine> lines,
   ) {
     final range = _placementRelativeCellRange(placement, column: col);
-    final first = row + range.firstRow;
     final last = row + range.lastRow;
-    if (last < scroll.top || first > scroll.bottom) return null;
-    final clipTop = first < scroll.top;
+    if (last < scroll.top || row > scroll.bottom) return null;
+    final clipTop = row < scroll.top;
     final clipBottom = scroll.hasMargins && last > scroll.bottom;
     if (!clipTop && !clipBottom) {
       return placement._withAnchor(lines[row].createAnchor(col));
@@ -1345,7 +1332,7 @@ class GraphicsManager {
     } else {
       final clippedRows = last - scroll.bottom;
       final visibleHeight =
-          cellHeight * (last - first + 1 - clippedRows) - yOffset;
+          cellHeight * (last - row + 1 - clippedRows) - yOffset;
       final visibleSource = scale * visibleHeight;
       if (visibleSource <= 0) return null;
       if (visibleSource < srcHeight) srcHeight = visibleSource;
@@ -1402,8 +1389,8 @@ class GraphicsManager {
 
   /// Attached physical placements intersecting the requested buffer rows.
   ///
-  /// Placements can shift above or below their anchor with `Y=`, so candidate
-  /// anchor rows use the retained minimum/maximum shifted cell extents.
+  /// Placements extend below their anchor, so candidate anchor rows start
+  /// above the range by the retained maximum cell extent.
   List<TerminalImagePlacement> placementsInRows(
     IndexAwareCircularBuffer<BufferLine> lines,
     int firstRow,
@@ -1419,13 +1406,8 @@ class GraphicsManager {
     }
     final result = <TerminalImagePlacement>[];
     if (_placementsByAnchor.isNotEmpty) {
-      final relativeRows = _placementRelativeRowExtent;
-      final firstAnchorRow = math.max(0, first - relativeRows.last);
-      final lastAnchorRow = math.min(
-        lines.length - 1,
-        last - relativeRows.first,
-      );
-      final candidateRowCount = math.max(0, lastAnchorRow - firstAnchorRow + 1);
+      final firstAnchorRow = math.max(0, first - _placementRelativeRowExtent);
+      final candidateRowCount = last - firstAnchorRow + 1;
       if (candidateRowCount > _placementsByAnchor.length) {
         for (final placement in _placementsByAnchor.values) {
           if (placement.attached &&
@@ -1434,7 +1416,7 @@ class GraphicsManager {
           }
         }
       } else {
-        for (var row = firstAnchorRow; row <= lastAnchorRow; row++) {
+        for (var row = firstAnchorRow; row <= last; row++) {
           for (final anchor in lines[row].anchors) {
             final placement = _placementsByAnchor[anchor];
             if (placement != null &&
@@ -1457,10 +1439,9 @@ class GraphicsManager {
     return result;
   }
 
-  ({int first, int last}) get _placementRelativeRowExtent {
+  int get _placementRelativeRowExtent {
     if (_placementRelativeRowsDirty) {
       _placementExtentRebuildCount += 1;
-      _placementFirstRowCounts.clear();
       _placementLastRowCounts.clear();
       _placementRowsByAnchor.clear();
       for (final placement in _placementsByAnchor.values) {
@@ -1468,45 +1449,28 @@ class GraphicsManager {
       }
       _placementRelativeRowsDirty = false;
     }
-    return (
-      first: _placementFirstRowCounts.isEmpty
-          ? 0
-          : _placementFirstRowCounts.firstKey()!,
-      last: _placementLastRowCounts.isEmpty
-          ? 0
-          : _placementLastRowCounts.lastKey()!,
-    );
+    return _placementLastRowCounts.lastKey() ?? 0;
   }
 
   void _indexPlacementRows(TerminalImagePlacement placement) {
-    final range = _placementCandidateRelativeRows(placement);
-    _placementRowsByAnchor[placement.anchor!] = range;
-    _placementFirstRowCounts.update(
-      range.first,
-      (count) => count + 1,
-      ifAbsent: () => 1,
-    );
+    final last = _placementCandidateRelativeRows(placement);
+    _placementRowsByAnchor[placement.anchor!] = last;
     _placementLastRowCounts.update(
-      range.last,
+      last,
       (count) => count + 1,
       ifAbsent: () => 1,
     );
   }
 
   void _unindexPlacementRows(CellAnchor anchor) {
-    final range = _placementRowsByAnchor.remove(anchor);
-    if (range == null) return;
-    void decrement(SplayTreeMap<int, int> counts, int key) {
-      final count = counts[key];
-      if (count == null || count <= 1) {
-        counts.remove(key);
-      } else {
-        counts[key] = count - 1;
-      }
+    final last = _placementRowsByAnchor.remove(anchor);
+    if (last == null) return;
+    final count = _placementLastRowCounts[last];
+    if (count == null || count <= 1) {
+      _placementLastRowCounts.remove(last);
+    } else {
+      _placementLastRowCounts[last] = count - 1;
     }
-
-    decrement(_placementFirstRowCounts, range.first);
-    decrement(_placementLastRowCounts, range.last);
   }
 
   /// Attached Unicode placeholders whose cells are within the requested rows.
@@ -1586,17 +1550,6 @@ class GraphicsManager {
   /// Looks up virtual placement dimensions for [imageId].
   TerminalImageVirtualPlacement? virtualPlacementById(int imageId) =>
       _virtualPlacements[imageId];
-
-  /// Associates a client image number (`I=`) with the [imageId] it was
-  /// transmitted with. Later transmits of the same number overwrite the mapping.
-  bool registerImageNumber(int number, int imageId) {
-    if (number <= 0 || imageId <= 0 || !_makeRoomForImageNumber(number)) {
-      return false;
-    }
-    _imageNumberToId[number] = imageId;
-    _imageNumberLastAccess[number] = ++_accessClock;
-    return true;
-  }
 
   /// Reserves a fresh protocol image id and maps [number] to it immediately.
   ///
@@ -2038,17 +1991,6 @@ class GraphicsManager {
       width: kept.width,
       height: kept.height,
     );
-  }
-
-  /// Intrinsic dimensions retained for a pending encoded image, if known.
-  ({int width, int height})? pendingImageDimensions(int id) {
-    final pending = _pendingImages[id];
-    if (pending == null ||
-        pending.sourceWidth <= 0 ||
-        pending.sourceHeight <= 0) {
-      return null;
-    }
-    return (width: pending.sourceWidth, height: pending.sourceHeight);
   }
 
   /// Whether a pending (undecoded) image [id] carries a matching
@@ -2512,7 +2454,7 @@ class GraphicsManager {
   }) async {
     try {
       final image = _images[imageId];
-      if (image == null || frameData.frames.isEmpty) {
+      if (image == null) {
         return TerminalAnimationFrameResult.imageNotFound;
       }
       final existingEditFrame =
@@ -2542,10 +2484,7 @@ class GraphicsManager {
         }
       }
 
-      final root = image.imageAtFrame(1);
-      if (root == null) {
-        return TerminalAnimationFrameResult.frameNotFound;
-      }
+      final root = image.imageAtFrame(1)!;
       final newFrameBytes = root.width * root.height * 4;
       if (existingEditFrame <= 0 &&
           !_evictAdditionalMemory(
@@ -3141,7 +3080,7 @@ class GraphicsManager {
       _generation++;
     }
     pruneDetachedPlaceholders();
-    _dropUnreferencedImages();
+    pruneUnreferencedImages();
   }
 
   /// Deletes image placements in response to a Kitty graphics delete command
@@ -3292,7 +3231,7 @@ class GraphicsManager {
         changed = true;
       }
     } else if (removed.isNotEmpty) {
-      _dropUnreferencedImages();
+      pruneUnreferencedImages();
     }
 
     // No generation bump: a delete runs in its image's queue or as a barrier
@@ -3329,10 +3268,6 @@ class GraphicsManager {
     for (final placeholder in _placeholdersByAnchor.values.toList()) {
       _disposePlaceholder(placeholder);
     }
-    _placementsByAnchor.clear();
-    _relativePlacements.clear();
-    _placementsById.clear();
-    _placeholdersByAnchor.clear();
     _placeholderGrids.clear();
     for (final id in _images.keys.toList()) {
       if (!_retainedImageIds.contains(id)) {
@@ -3359,10 +3294,7 @@ class GraphicsManager {
   ///
   /// Retained protocol-id images (Unicode-placeholder backing) and images still
   /// referenced by a placement or placeholder cell are kept.
-  void pruneUnreferencedImages() => _dropUnreferencedImages();
-
-  /// Drops stored images that no longer have a placement referencing them.
-  void _dropUnreferencedImages() {
+  void pruneUnreferencedImages() {
     if (_images.isEmpty) return;
     pruneDetachedPlaceholders();
     final referenced = {
@@ -3382,9 +3314,8 @@ class GraphicsManager {
     int lastRow,
   ) {
     final range = _placementRelativeCellRange(placement);
-    final placementFirst = placement.row + range.firstRow;
-    final placementLast = placement.row + range.lastRow;
-    return placementFirst <= lastRow && placementLast >= firstRow;
+    return placement.row <= lastRow &&
+        placement.row + range.lastRow >= firstRow;
   }
 
   bool _placementIntersectsCols(
@@ -3393,15 +3324,13 @@ class GraphicsManager {
     int lastCol,
   ) {
     final range = _placementRelativeCellRange(placement);
-    final placementFirst = placement.col + range.firstCol;
-    final placementLast = placement.col + range.lastCol;
-    return placementFirst <= lastCol && placementLast >= firstCol;
+    return placement.col <= lastCol &&
+        placement.col + range.lastCol >= firstCol;
   }
 
   /// [column] overrides the placement's own column, for a placement whose
   /// anchor is detached while it moves.
-  ({int firstCol, int lastCol, int firstRow, int lastRow})
-      _placementRelativeCellRange(
+  ({int lastCol, int lastRow}) _placementRelativeCellRange(
     TerminalImagePlacement placement, {
     int? column,
   }) {
@@ -3413,14 +3342,12 @@ class GraphicsManager {
     final lastCol = ((xOffset + size.width) / cellWidth).ceil() - 1;
     final lastRow = ((yOffset + size.height) / cellHeight).ceil() - 1;
     return (
-      firstCol: 0,
       lastCol: math.max(0, lastCol),
-      firstRow: 0,
       lastRow: math.max(0, lastRow),
     );
   }
 
-  ({int first, int last}) _placementCandidateRelativeRows(
+  int _placementCandidateRelativeRows(
     TerminalImagePlacement placement,
   ) {
     final size = _placementDestinationSize(
@@ -3430,7 +3357,7 @@ class GraphicsManager {
     final cellHeight = _cellPixelHeight > 0 ? _cellPixelHeight : 20.0;
     final yOffset = placement.cellYOffset(cellHeight);
     final last = ((yOffset + size.height) / cellHeight).ceil() - 1;
-    return (first: 0, last: math.max(0, last));
+    return math.max(0, last);
   }
 
   ({double width, double height}) _placementDestinationSize(
@@ -4039,31 +3966,6 @@ Future<DecodedTerminalImage?> decodeTerminalImageSequence(
   }
 }
 
-/// Decodes Kitty graphics payload [bytes] and returns its first frame.
-///
-/// Prefer [decodeTerminalImageSequence] when retaining the result so animated
-/// GIF/APNG frames and durations are preserved.
-Future<ui.Image?> decodeTerminalImage(
-  Uint8List bytes, {
-  int format = 100,
-  int width = 0,
-  int height = 0,
-}) async {
-  if (bytes.isEmpty) {
-    return null;
-  }
-  final decoded = await decodeTerminalImageFirstFrameSequence(
-    bytes,
-    format: format,
-    width: width,
-    height: height,
-  );
-  if (decoded == null || decoded.frames.isEmpty) {
-    return null;
-  }
-  return decoded.frames.first.image;
-}
-
 /// Decodes one frame while preserving the encoded image's source dimensions.
 ///
 /// Protocol `a=f` transmits one logical frame per command even when its payload
@@ -4152,9 +4054,6 @@ Future<DecodedTerminalImage?> _decodeEncodedImageSequenceBounded(
         }
         rethrow;
       }
-      if (frames.isEmpty) {
-        return null;
-      }
       return DecodedTerminalImage(
         frames: frames,
         sourceWidth: srcWidth,
@@ -4173,22 +4072,6 @@ Future<DecodedTerminalImage?> _decodeEncodedImageSequenceBounded(
 /// Largest Kitty graphics payload the terminal accepts, compressed or, once
 /// inflated, uncompressed.
 const maxTerminalGraphicsPayloadBytes = 16 * 1024 * 1024;
-
-/// Inflates a zlib-compressed (`o=z`) Kitty graphics payload.
-///
-/// Returns null if [bytes] is empty, is not valid zlib data, or would inflate
-/// past [maxBytes]: the decoder stops there, so a small payload cannot expand
-/// to fill memory or hold up the UI thread. Uses `package:archive`, whose
-/// decoder works on both `dart:io` and web targets.
-Uint8List? inflateZlibData(
-  Uint8List bytes, {
-  int maxBytes = maxTerminalGraphicsPayloadBytes,
-}) {
-  if (bytes.isEmpty) {
-    return null;
-  }
-  return inflateZlibNative(bytes, maxBytes: maxBytes);
-}
 
 Uint8List _rgbToRgba(Uint8List rgb) {
   final pixels = rgb.length ~/ 3;

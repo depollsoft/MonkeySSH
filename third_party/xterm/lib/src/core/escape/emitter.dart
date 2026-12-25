@@ -2,12 +2,9 @@ class EscapeEmitter {
   const EscapeEmitter();
 
   String primaryDeviceAttributes() {
-    // DA1: VT220 service class (62) advertising ANSI colour (feature 22). This
-    // replaces the old VT100 identity (`?1;2c`) now that the terminal also
-    // reports a kitty identity via XTVERSION; it is a more accurate, widely
-    // compatible reply and lets apps that branch on DA1 see colour support.
-    // Only flags the terminal genuinely implements are claimed (colour);
-    // 132-column, selective-erase, etc. are intentionally omitted.
+    // VT220 service class (62) with ANSI colour (22), which apps that branch
+    // on DA1 look for. Claims only what the terminal implements, so not
+    // 132 columns or selective erase.
     return '\x1b[?62;22c';
   }
 

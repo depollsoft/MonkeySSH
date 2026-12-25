@@ -19,11 +19,6 @@ class GraphemeBreakState {
     _base = _baseDefault;
   }
 
-  /// Copies [other] into this state.
-  void copyFrom(GraphemeBreakState other) {
-    _base = other._base;
-  }
-
   static const _baseDefault = 0;
   static const _basePictographic = 1;
   static const _baseRegionalIndicator = 2;

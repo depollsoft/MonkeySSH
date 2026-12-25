@@ -85,7 +85,6 @@ class TerminalStyle {
     bool underline = false,
     bool strikethrough = false,
     bool overline = false,
-    TextDecorationStyle underlineStyle = TextDecorationStyle.solid,
     Color? decorationColor,
   }) {
     final decorations = <TextDecoration>[
@@ -105,9 +104,8 @@ class TerminalStyle {
       decoration: decorations.isEmpty
           ? TextDecoration.none
           : TextDecoration.combine(decorations),
-      // Flutter applies a single decoration style/color to all lines at once,
-      // so the underline style/color also governs any overline/strikethrough.
-      decorationStyle: decorations.isEmpty ? null : underlineStyle,
+      // Flutter applies a single decoration color to all lines at once, so the
+      // underline color also governs any overline/strikethrough.
       decorationColor: decorations.isEmpty ? null : decorationColor,
     );
   }

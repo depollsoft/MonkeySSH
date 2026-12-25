@@ -207,8 +207,8 @@ class EscapeParser {
     '('.charCode: _escHandleDesignateCharset0, //  SCS - G0
     ')'.charCode: _escHandleDesignateCharset1, //  SCS - G1
     '_'.charCode: _escHandleAPC, // APC - Kitty graphics protocol
-    '*'.charCode: _escHandleDesignateCharset2, //  SCS - G2 (vt220)
-    '+'.charCode: _escHandleDesignateCharset3, //  SCS - G3 (vt220)
+    '*'.charCode: () => _escHandleDesignateCharset(2), //  SCS - G2 (vt220)
+    '+'.charCode: () => _escHandleDesignateCharset(3), //  SCS - G3 (vt220)
     '>'.charCode: _escHandleResetAppKeypadMode, // Normal Keypad (DECKPNM)
     '='.charCode: _escHandleSetAppKeypadMode, // Application Keypad (DECKPAM)
   });
@@ -263,9 +263,8 @@ class EscapeParser {
 
   /// `ESC c` Reset to Initial State (RIS)
   ///
-  /// The first half of what `/usr/bin/reset` writes (`rs1`). Dropping it left
-  /// `reset` clearing nothing, so a terminal left in a broken state by a
-  /// crashed full-screen program stayed broken.
+  /// The first half of what `/usr/bin/reset` writes (`rs1`), to recover a
+  /// terminal that a crashed full-screen program left broken.
   ///
   /// https://terminalguide.namepad.de/seq/a_esc_cc/
   bool _escHandleFullReset() {
@@ -292,12 +291,6 @@ class EscapeParser {
   bool _escHandleDesignateCharset0() => _escHandleDesignateCharset(0);
 
   bool _escHandleDesignateCharset1() => _escHandleDesignateCharset(1);
-
-  /// `ESC * <name>` Designate G2 Character Set (SCS)
-  bool _escHandleDesignateCharset2() => _escHandleDesignateCharset(2);
-
-  /// `ESC + <name>` Designate G3 Character Set (SCS)
-  bool _escHandleDesignateCharset3() => _escHandleDesignateCharset(3);
 
   /// `ESC =` Set Application Keypad Mode (DECKPAM)
   ///
@@ -957,16 +950,13 @@ class EscapeParser {
       if (i + 4 >= params.length) {
         return 2;
       }
-      final r = i + 2 < params.length ? params[i + 2] : 0;
-      final g = i + 3 < params.length ? params[i + 3] : 0;
-      final b = i + 4 < params.length ? params[i + 4] : 0;
-      _applySgrColorRgb(code, r, g, b);
+      _applySgrColorRgb(code, params[i + 2], params[i + 3], params[i + 4]);
       return 4;
     } else if (mode == 5) {
       if (i + 2 >= params.length) {
         return 2;
       }
-      _applySgrColorIndexed(code, i + 2 < params.length ? params[i + 2] : 0);
+      _applySgrColorIndexed(code, params[i + 2]);
       return 2;
     }
     return i + 1 < params.length ? 1 : 0;
