@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
@@ -93,6 +95,29 @@ final class AcpSessionCursors {
   int get hashCode => const MapEquality<String, AcpSessionCursor>().hash(_byId);
 }
 
+/// Joins the cursors of [parts], which come in the order of the conversation.
+///
+/// Where several have the same one, the last says what it grants. Its anchor is
+/// the first that is known, as it never moves.
+AcpSessionCursors joinAcpSessionCursors(Iterable<AcpSessionCursors> parts) {
+  final known = parts.where((part) => !part.isEmpty).toList();
+  if (known.isEmpty) return const AcpSessionCursors.empty();
+  if (known.length == 1) return known.single;
+  final joined = <String, AcpSessionCursor>{};
+  for (final cursor in known.expand((part) => part.values)) {
+    final before = joined[cursor.cursorId];
+    joined[cursor.cursorId] = before?.anchor == null
+        ? cursor
+        : AcpSessionCursor(
+            cursorId: cursor.cursorId,
+            anchor: before!.anchor,
+            canFork: cursor.canFork,
+            canRewind: cursor.canRewind,
+          );
+  }
+  return AcpSessionCursors._(Map.unmodifiable(joined));
+}
+
 /// Applies `cursor_update` upserts for one root session, bounded in size.
 ///
 /// The first update for a cursor id creates it with no capabilities, then
@@ -106,8 +131,8 @@ final class AcpSessionCursorTracker {
   AcpSessionCursorTracker({this.maxCursors = defaultMaxCursors})
     : assert(maxCursors > 0);
 
-  /// Default bound: a little more than one cursor per retained timeline entry.
-  static const defaultMaxCursors = 512;
+  /// Default bound: one cursor per retained timeline entry.
+  static const defaultMaxCursors = 2048;
 
   /// Most cursors held at once.
   final int maxCursors;
@@ -145,6 +170,16 @@ final class AcpSessionCursorTracker {
     final before = _cursors.length;
     _cursors.removeWhere((_, cursor) => test(cursor));
     if (_cursors.length != before) _snapshot = null;
+  }
+
+  /// Has [cursors] in place of those it had, or the last [maxCursors] of them.
+  void replaceWith(AcpSessionCursors cursors) {
+    _cursors
+      ..clear()
+      ..addEntries(
+        cursors._byId.entries.skip(math.max(0, cursors.length - maxCursors)),
+      );
+    _snapshot = null;
   }
 
   /// The current cursors, rebuilt only after a change.

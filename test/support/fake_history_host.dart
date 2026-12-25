@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/services/acp_history_pages.dart';
 
 /// A bridge that has a whole conversation and answers for its parts.
 ///
@@ -14,7 +16,12 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 class FakeHistoryHost {
   /// Creates a conversation of [turns] turns, sent in pages of [pageLength]
   /// positions.
-  FakeHistoryHost({int turns = 40, this.pageLength = 15}) {
+  FakeHistoryHost({
+    int turns = 40,
+    this.pageLength = 15,
+    this.sendsRewinds = true,
+    this.hasCursors = false,
+  }) {
     for (var turn = 0; turn < turns; turn++) {
       addTurn();
     }
@@ -31,8 +38,15 @@ class FakeHistoryHost {
     acpSessionId: sessionId,
   );
 
-  /// Most positions in a page.
+  /// Most updates in a page.
   final int pageLength;
+
+  /// Whether the bridge says what a rewind left, as an older one does not.
+  final bool sendsRewinds;
+
+  /// Whether the agent can go back to before each prompt but the first, for
+  /// which it names the end of the turn before.
+  final bool hasCursors;
 
   /// Counts the conversations the bridge had.
   int epoch = 1;
@@ -49,7 +63,13 @@ class FakeHistoryHost {
   /// Every request, oldest first.
   final requests = <Map<String, Object?>>[];
 
-  final _updates = <Map<String, Object?>>[];
+  /// The updates by position. A rewind leaves a gap, as no position is used
+  /// again.
+  final _updates = <Map<String, Object?>?>[];
+
+  /// What began each epoch after the first: up to where positions held, and
+  /// for a rewind the cursor and where it took place.
+  final _epochs = <({int kept, String? cursorId, int end})>[];
 
   /// Where each turn starts.
   final _turnStarts = <int>[];
@@ -140,30 +160,58 @@ class FakeHistoryHost {
   /// Names, in an update, the subagent that sent it.
   static const _childSession = '_child';
 
+  /// The cursor that goes back to before the prompt of [turn].
+  static String cursorOf(int turn) => 'after-${turn - 1}';
+
+  static Map<String, Object?> _cursorUpdate(int turn) => {
+    'sessionUpdate': 'cursor_update',
+    'cursorId': cursorOf(turn),
+    'anchor': {
+      'type': 'agent_message',
+      'messageId': 'answer-${turn - 1}',
+      'position': 'after',
+    },
+    'capabilities': {
+      'fork': <String, Object?>{},
+      'rewind': <String, Object?>{},
+    },
+  };
+
   /// Removes what follows the first [turns] turns, and returns the updates that
   /// tell a chat.
   List<Map<String, Object?>> rewind({required int turns}) {
-    epoch++;
-    _updates.length = _turnStarts[turns];
+    final cut = _turnStarts[turns];
+    _begin(kept: cut, cursorId: cursorOf(turns));
     _turnStarts.length = turns;
     return [
-      {
-        'sessionUpdate': 'cursor_update',
-        'cursorId': 'after-${turns - 1}',
-        'anchor': {
-          'type': 'agent_message',
-          'messageId': 'answer-${turns - 1}',
-          'position': 'after',
-        },
-      },
-      {'sessionUpdate': 'session_rewound', 'cursorId': 'after-${turns - 1}'},
+      _cursorUpdate(turns),
+      {'sessionUpdate': 'session_rewound', 'cursorId': cursorOf(turns)},
     ];
+  }
+
+  /// Does [rewind], for a chat whose [live] timeline has nothing from before
+  /// the place it goes back to. The chat asks for what is left.
+  Future<void> rewindLive(AcpTimelineBuilder live, {required int turns}) async {
+    rewind(turns: turns);
+    final firstOrder = live.awaitRewound();
+    final page = await readAcpHistoryPage(
+      await request({'op': 'page', 'rewound': cursorOf(turns)}),
+      sessionId: sessionId,
+      firstOrder: firstOrder,
+    );
+    requests.removeLast();
+    live.takeRewound(page.timeline);
+  }
+
+  void _begin({required int kept, String? cursorId}) {
+    epoch++;
+    _epochs.add((kept: kept, cursorId: cursorId, end: _updates.length));
+    _updates.fillRange(kept, _updates.length);
   }
 
   /// Replaces the conversation with one of [turns] turns.
   void replace({required int turns}) {
-    epoch++;
-    _updates.clear();
+    _begin(kept: 0);
     _turnStarts.clear();
     for (var turn = 0; turn < turns; turn++) {
       addTurn();
@@ -191,7 +239,13 @@ class FakeHistoryHost {
     final builder = AcpTimelineBuilder(
       limits: AcpTimelineLimits(maxEntries: maxEntries),
     );
-    apply(builder, _updates.skip(_turnStarts[this.turns - turns]));
+    apply(builder, _updates.skip(_turnStarts[this.turns - turns]).nonNulls);
+    if (hasCursors) {
+      apply(builder, [
+        for (var turn = this.turns - turns + 1; turn < this.turns; turn++)
+          _cursorUpdate(turn),
+      ]);
+    }
     return builder;
   }
 
@@ -200,6 +254,7 @@ class FakeHistoryHost {
     AcpTimeline timeline, {
     AcpEarlierMessages earlierMessages = AcpEarlierMessages.onHost,
     AcpConnectionStatus status = AcpConnectionStatus.ready,
+    AcpInitializeResult? initialization,
   }) => AcpSessionState(
     key: key,
     providerLabel: 'Claude Code',
@@ -209,6 +264,7 @@ class FakeHistoryHost {
     lastActivityAt: DateTime(2026),
     timeline: timeline,
     earlierMessages: earlierMessages,
+    initialization: initialization,
   );
 
   /// Answers [request] as the bridge does.
@@ -228,9 +284,10 @@ class FakeHistoryHost {
     for (final (index, anchor) in anchors.indexed) {
       final position = _updates.indexWhere(
         (update) => switch (anchor! as Map<String, Object?>) {
-          {'entity': 'tool_call', 'id': final id} => update['toolCallId'] == id,
+          {'entity': 'tool_call', 'id': final id} =>
+            update?['toolCallId'] == id,
           {'entity': 'agent_message', 'id': final id} =>
-            update['messageId'] == id,
+            update?['messageId'] == id,
           {'prompt': final prompt} => _promptOf(update) == prompt,
           _ => false,
         },
@@ -242,6 +299,13 @@ class FakeHistoryHost {
     return {
       'epoch': epoch,
       if (complete) 'complete': true,
+      if (request['since'] case final int since when sendsRewinds)
+        'kept': _epochs
+            .skip(since - 1)
+            .fold<int>(
+              _updates.length,
+              (kept, began) => math.min(kept, began.kept),
+            ),
       'anchor': ?found,
       if (start != null && start > 0) 'anchorStart': start,
       'prompts': [
@@ -252,36 +316,70 @@ class FakeHistoryHost {
     };
   }
 
-  static String? _promptOf(Map<String, Object?> update) =>
-      update['sessionUpdate'] == 'user_message_chunk'
-      ? (update['content']! as Map<String, Object?>)['text']! as String
+  static String? _promptOf(Map<String, Object?>? update) =>
+      update?['sessionUpdate'] == 'user_message_chunk'
+      ? (update!['content']! as Map<String, Object?>)['text']! as String
       : null;
 
   Map<String, Object?> _page(Map<String, Object?> request) {
-    if (request['epoch'] != epoch) return {'epoch': epoch, 'stale': true};
+    var before = request['before'] as int?;
+    if (request['rewound'] case final String cursorId) {
+      final rewinds = _epochs.reversed
+          .takeWhile((began) => began.cursorId != null)
+          .where((began) => began.cursorId == cursorId);
+      if (rewinds.isEmpty) return {'epoch': epoch, 'stale': true};
+      before = rewinds.first.end;
+    } else if (request['epoch'] != epoch) {
+      return {'epoch': epoch, 'stale': true};
+    }
+    final here = [
+      for (final (position, update) in _updates.indexed.skip(_left))
+        if (update != null) position,
+    ];
+    final List<int> positions;
     final int from;
     final int to;
-    if (request['before'] case final int before) {
+    if (before != null) {
+      final earlier = here.where((position) => position < before!).toList();
+      positions = earlier.sublist(math.max(0, earlier.length - pageLength));
+      from = positions.firstOrNull ?? before;
       to = before;
-      from = math.max(math.min(_left, to), to - pageLength);
     } else {
-      from = math.max(_left, request['from'] as int? ?? 0);
-      to = math.min(
-        request['until'] as int? ?? _updates.length,
-        math.min(_updates.length, from + pageLength),
-      );
+      final start = request['from'] as int? ?? 0;
+      final until = request['until'] as int? ?? _updates.length;
+      positions = here
+          .where((position) => position >= start && position < until)
+          .take(pageLength)
+          .toList();
+      from = positions.firstOrNull ?? start;
+      // Where the next one is, however far that is after a gap.
+      to = positions.isEmpty
+          ? start
+          : here.where((position) => position > positions.last).firstOrNull ??
+                _updates.length;
     }
+    final updates = [for (final position in positions) _updates[position]!];
     return {
       'epoch': epoch,
       if (from > 0) 'from': from,
       if (to > 0) 'to': to,
-      if (from <= _left) 'first': true,
+      if (positions.isEmpty || positions.first == here.firstOrNull)
+        'first': true,
+      if (complete) 'complete': true,
       'parents': {
-        for (final update in _updates.getRange(from, to))
+        for (final update in updates)
           if (update[_childSession] case final String child) child: sessionId,
       },
       'frames': [
-        for (final update in _updates.getRange(from, to))
+        for (final update in [
+          ...updates,
+          if (hasCursors)
+            for (var turn = 1; turn <= turns; turn++)
+              if (updates.any(
+                (update) => update['messageId'] == 'answer-${turn - 1}',
+              ))
+                _cursorUpdate(turn),
+        ])
           {
             'jsonrpc': '2.0',
             'method': 'session/update',

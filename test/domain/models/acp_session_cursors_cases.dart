@@ -163,6 +163,65 @@ void registerDomainModelsAcpSessionCursorsTests() {
     });
   });
 
+  group('joinAcpSessionCursors', () {
+    AcpSessionCursors cursors(List<AcpCursorUpdate> updates) {
+      final tracker = AcpSessionCursorTracker();
+      updates.forEach(tracker.apply);
+      return tracker.snapshot();
+    }
+
+    AcpCursorUpdate placed(String id, {Object? capabilities = _fork}) =>
+        _update(
+          id,
+          anchorType: 'user_message',
+          anchorId: id,
+          position: 'before',
+          capabilities: capabilities,
+        );
+
+    test('has those of every part, in order', () {
+      final joined = joinAcpSessionCursors([
+        cursors([placed('c1'), placed('c2')]),
+        const AcpSessionCursors.empty(),
+        cursors([placed('c3')]),
+      ]);
+      expect(
+        [for (final cursor in joined.values) cursor.cursorId],
+        ['c1', 'c2', 'c3'],
+      );
+      expect(joinAcpSessionCursors(const []).isEmpty, isTrue);
+    });
+
+    test('takes the latest capabilities and the first anchor', () {
+      final joined = joinAcpSessionCursors([
+        cursors([placed('c1'), _update('c2', capabilities: _fork)]),
+        // An update without an anchor, for a message that is further up.
+        cursors([
+          _update('c1', capabilities: _rewind),
+          placed('c2', capabilities: _rewind),
+        ]),
+      ]);
+      for (final id in ['c1', 'c2']) {
+        final cursor = joined[id]!;
+        expect(cursor.anchor?.entityId, id);
+        expect((cursor.canFork, cursor.canRewind), (false, true));
+      }
+    });
+
+    test('replace those of a tracker, up to its bound', () {
+      final tracker = AcpSessionCursorTracker(maxCursors: 2)
+        ..apply(placed('old'));
+      expect(tracker.snapshot().canFork('old'), isTrue);
+      tracker.replaceWith(cursors([placed('c1'), placed('c2'), placed('c3')]));
+      expect(
+        [for (final cursor in tracker.snapshot().values) cursor.cursorId],
+        ['c2', 'c3'],
+      );
+      tracker.replaceWith(const AcpSessionCursors.empty());
+      expect(tracker.snapshot().isEmpty, isTrue);
+    });
+  });
+
   group('AcpTimelineBuilder cursors', () {
     test('tracks root cursors and ignores a child session', () {
       final builder = AcpTimelineBuilder();
@@ -332,6 +391,188 @@ void registerDomainModelsAcpSessionCursorsTests() {
       cursor('user_message', 'u2', 'before');
       _wire(builder, _rewound);
       expect(builder.snapshot().queuedPrompts, hasLength(1));
+    });
+
+    test('knows whether anything is left before a cursor', () {
+      cursor('user_message', 'u1', 'before', cursorId: 'start');
+      cursor('user_message', 'u2', 'before', cursorId: 'middle');
+      cursor('user_message', 'elsewhere', 'before', cursorId: 'unplaced');
+      expect(builder.keepsSomeBefore('start'), isFalse);
+      expect(builder.keepsSomeBefore('middle'), isTrue);
+      expect(builder.keepsSomeBefore('unplaced'), isFalse);
+      expect(builder.keepsSomeBefore('unknown'), isFalse);
+    });
+
+    group('to before what is here', () {
+      /// What the host says is left, with [updates] at its end.
+      AcpTimeline rest(
+        int firstOrder, [
+        List<(Map<String, Object?>, String?)> updates = const [],
+      ]) {
+        final earlier = AcpTimelineBuilder(firstOrder: firstOrder);
+        _wire(earlier, _text('user_message_chunk', 'u0', 'zeroth'));
+        _wire(earlier, _text('agent_message_chunk', 'a0', 'zero'));
+        for (final (update, child) in updates) {
+          _wire(earlier, update, child: child);
+        }
+        return earlier.snapshot();
+      }
+
+      Map<String, Object?> subagent(String id, String state) => {
+        'sessionUpdate': 'subagent_update',
+        'sessionId': id,
+        'title': id,
+        'state': {'state': state},
+      };
+
+      test('keeps what was removed until the rest is here', () {
+        cursor('user_message', 'u2', 'before');
+        final order = builder.awaitRewound();
+        expect(_left(builder), ['first', 'one', 'second', 't2', 'two']);
+        // No message that is gone can be edited or forked from.
+        expect(builder.snapshot().cursors.isEmpty, isTrue);
+        _wire(builder, _text('user_message_chunk', 'u9', 'edited'));
+        _wire(builder, _text('agent_message_chunk', 'a9', 'nine'));
+
+        final before = builder.snapshot();
+        builder.takeRewound(rest(order));
+        final after = builder.snapshot();
+        expect(_left(builder), ['zeroth', 'zero', 'edited', 'nine']);
+        expect(after.rewinds, before.rewinds + 1);
+        final orders = [for (final entry in after.entries) entry.order];
+        expect(orders, List.of(orders)..sort());
+        expect(orders.toSet(), hasLength(4));
+
+        // The next messages go on from there.
+        _wire(builder, _text('agent_message_chunk', 'a9', ' and more'));
+        _wire(builder, _text('user_message_chunk', 'u10', 'tenth'));
+        expect(_left(builder), [
+          'zeroth',
+          'zero',
+          'edited',
+          'nine and more',
+          'tenth',
+        ]);
+      });
+
+      test('has the cursors of the rest and those that came since', () {
+        cursor('user_message', 'u2', 'before', cursorId: 'gone');
+        final order = builder.awaitRewound();
+        _wire(builder, _text('user_message_chunk', 'u9', 'edited'));
+        cursor('user_message', 'u9', 'before', cursorId: 'new');
+        final earlier = AcpTimelineBuilder(firstOrder: order);
+        _wire(earlier, _text('user_message_chunk', 'u0', 'zeroth'));
+        earlier.apply(
+          _update(
+            'old',
+            anchorType: 'user_message',
+            anchorId: 'u0',
+            position: 'before',
+            capabilities: _rewind,
+          ),
+        );
+        builder.takeRewound(earlier.snapshot());
+        expect(
+          [for (final c in builder.snapshot().cursors.values) c.cursorId],
+          ['old', 'new'],
+        );
+        _wire(builder, {...(_rewound), 'cursorId': 'new'});
+        expect(_left(builder), ['zeroth']);
+      });
+
+      test('keeps the plan, and a tool call that went on since', () {
+        _wire(builder, {
+          'sessionUpdate': 'plan_update',
+          'plan': {
+            'type': 'items',
+            'planId': 'plan',
+            'entries': [
+              {'content': 'Step', 'priority': 'high', 'status': 'pending'},
+            ],
+          },
+        });
+        final planned = _left(builder).last;
+        expect(planned, startsWith('plan:'));
+        final order = builder.awaitRewound();
+        _wire(builder, {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 't0',
+          'status': 'completed',
+        });
+        builder.takeRewound(rest(order, [(_tool('t0'), null)]));
+        expect(_left(builder), [planned, 'zeroth', 'zero', 't0']);
+        final tool = builder
+            .snapshot()
+            .entries
+            .whereType<AcpToolCallEntry>()
+            .single;
+        expect(tool.status, 'completed');
+      });
+
+      test(
+        'goes on with a subagent that stays, and drops one that does not',
+        () {
+          for (final id in ['stays', 'goes']) {
+            _wire(builder, subagent(id, 'running'));
+            _wire(
+              builder,
+              _text('agent_message_chunk', 'early-$id', 'early $id'),
+              child: id,
+            );
+          }
+          final order = builder.awaitRewound();
+          void late(String id, String word) => _wire(
+            builder,
+            _text('agent_message_chunk', '$word-$id', '$word $id'),
+            child: id,
+          );
+
+          late('stays', 'meanwhile');
+          late('goes', 'meanwhile');
+          builder.takeRewound(
+            rest(order, [
+              (subagent('stays', 'running'), null),
+              (
+                _text('agent_message_chunk', 'early-stays', 'early stays'),
+                'stays',
+              ),
+            ]),
+          );
+          late('stays', 'later');
+          expect(_left(builder), [
+            'zeroth',
+            'zero',
+            'child:stays',
+            'early stays',
+            'meanwhile stays',
+            'later stays',
+          ]);
+        },
+      );
+
+      test('says whether the host had to leave any of it out', () {
+        final small = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxEntries: 3),
+        );
+        for (final id in ['u1', 'u2', 'u3', 'u4']) {
+          _wire(small, _text('user_message_chunk', id, id));
+        }
+        expect(small.snapshot().overflowed, isTrue);
+        final order = small.awaitRewound();
+        small.takeRewound(rest(order));
+        expect(_left(small), ['zeroth', 'zero']);
+        expect(small.snapshot().overflowed, isFalse);
+
+        // Its own limits hold for the rest too.
+        small.takeRewound(
+          rest(small.awaitRewound(), [
+            (_tool('t1'), null),
+            (_tool('t2'), null),
+          ]),
+        );
+        expect(_left(small), hasLength(lessThanOrEqualTo(3)));
+        expect(small.snapshot().overflowed, isTrue);
+      });
     });
 
     test('grants rewind apart from fork', () {
