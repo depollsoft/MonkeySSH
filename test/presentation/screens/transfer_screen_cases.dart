@@ -75,6 +75,19 @@ void registerPresentationScreensTransferScreenTests() {
       container.dispose();
     });
 
+    Future<void> build(WidgetTester tester) => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (buildContext) {
+              context = buildContext;
+              return const SizedBox();
+            },
+          ),
+        ),
+      ),
+    );
+
     group('transfer file IO', () {
       late _TransferFilePicker picker;
 
@@ -91,19 +104,6 @@ void registerPresentationScreensTransferScreenTests() {
           buildSignature: '',
         );
       });
-
-      Future<void> build(WidgetTester tester) => tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Builder(
-              builder: (buildContext) {
-                context = buildContext;
-                return const SizedBox();
-              },
-            ),
-          ),
-        ),
-      );
 
       testWidgets('imports a single memory file and permits cancellation', (
         tester,
@@ -346,18 +346,7 @@ void registerPresentationScreensTransferScreenTests() {
       testWidgets(
         'discloses enabled agent handoff and workspace orchestrator with warning',
         (tester) async {
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (buildContext) {
-                    context = buildContext;
-                    return const SizedBox();
-                  },
-                ),
-              ),
-            ),
-          );
+          await build(tester);
 
           final payload = TransferPayload(
             type: TransferPayloadType.host,
@@ -397,18 +386,7 @@ void registerPresentationScreensTransferScreenTests() {
       testWidgets(
         'omits remote automation disclosure when host flags are disabled',
         (tester) async {
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (buildContext) {
-                    context = buildContext;
-                    return const SizedBox();
-                  },
-                ),
-              ),
-            ),
-          );
+          await build(tester);
 
           final payload = TransferPayload(
             type: TransferPayloadType.host,
