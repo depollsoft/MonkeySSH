@@ -612,6 +612,23 @@ void main() {
       expect(history.lostPlaces, 1);
     });
 
+    test('shows the end to a reader below the pages it leaves', () async {
+      for (final (row, lost) in [('Prompt 39', 1), ('Prompt 36', 0)]) {
+        start();
+        view();
+        await settle();
+        reads('Prompt 35', nearStart: true);
+        await settle();
+        reads(row);
+        expect(rowsOf(view()), turns(30, 40));
+        await rewindTo(38, isInSight: true);
+        expect(rowsOf(view()).last, 'Answer 37');
+        expect(history.isDetached, isFalse);
+        expect(history.lostPlaces, lost);
+        expect(dotsOf(view()), allPrompts(38));
+      }
+    });
+
     test('keeps the pages with the live messages after them', () async {
       start();
       view();

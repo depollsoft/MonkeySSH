@@ -445,6 +445,7 @@ class AcpChatHistory extends ChangeNotifier {
           )) {
         return _liveReplaced();
       }
+      if (!_showsReader) return _restart();
       _abandonRequests();
       _indexIsOld = true;
       return;
