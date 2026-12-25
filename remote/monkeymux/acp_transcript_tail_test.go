@@ -283,6 +283,7 @@ func transcriptTexts(bridge *acpBridge) []string {
 			Params struct {
 				SessionID string `json:"sessionId"`
 				Update    struct {
+					Kind    string `json:"sessionUpdate"`
 					Content struct {
 						Text string `json:"text"`
 					} `json:"content"`
@@ -290,6 +291,9 @@ func transcriptTexts(bridge *acpBridge) []string {
 			} `json:"params"`
 		}
 		_ = json.Unmarshal(frame.Data, &notification)
+		if notification.Params.Update.Kind == "subagent_update" {
+			continue
+		}
 		texts = append(texts, notification.Params.SessionID+":"+notification.Params.Update.Content.Text)
 	}
 	return texts

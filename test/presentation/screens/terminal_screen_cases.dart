@@ -763,6 +763,9 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
       supportsWindowPromoteDemoteValue;
 
   @override
+  bool relaysAcpStreams(SshSession session) => false;
+
+  @override
   Future<MonkeyMuxServerStatus?> runningServerStatus(
     SshSession session,
     MonkeyMuxInstallation installation,
@@ -22114,6 +22117,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           bool appShortcuts = false,
           bool savedChats = false,
           bool agentInLogs = false,
+          bool otherLostConnection = false,
         }) async {
           await tester.binding.setSurfaceSize(const Size(1100, 800));
           addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -22134,7 +22138,27 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           manager =
               _HeldLookupAcpSessionManager(
-                  sessions: [fakeAcpSession(key: live, title: 'Live chat')],
+                  sessions: [
+                    fakeAcpSession(key: live, title: 'Live chat'),
+                    if (otherLostConnection)
+                      fakeAcpSession(
+                        key: other,
+                        status: AcpConnectionStatus.detached,
+                        timeline: AcpTimeline(
+                          entries: [
+                            AcpMessageEntry(
+                              order: 0,
+                              role: AcpMessageRole.agent,
+                              messageId: 'kept',
+                              content: const [AcpTextContent('Kept reply')],
+                            ),
+                          ],
+                        ),
+                      ).copyWith(
+                        attached: false,
+                        detachReason: AcpDetachReason.connectionLost,
+                      ),
+                  ],
                 )
                 ..remoteBridges = [bridge(slow), bridge(other), bridge(live)]
                 ..reconnectOutcomes[slow.bridgeId] = Completer()
@@ -22401,6 +22425,56 @@ void registerTerminalScreenTests({required int partIndex}) {
           ).called(1);
           expect(starting, findsNothing);
           expect(terminal, findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('a chat that lost its connection shows its conversation '
+            'while it reattaches', (tester) async {
+          await open(tester, otherLostConnection: true);
+          await tester.tap(row(3));
+          await settle(tester);
+
+          // The host has not even listed its chats yet.
+          expect(manager.lookups, hasLength(1));
+          expect(manager.reconnects, isEmpty);
+          expect(starting, findsNothing);
+          expect(shownBridge(tester), other.bridgeId);
+          expect(find.textContaining('Kept reply'), findsOneWidget);
+          expect(find.text('reattaching session'), findsOneWidget);
+          expect(find.text('Reconnect'), findsNothing);
+
+          // The screen reattaches it once, not the chat view as well.
+          manager.lookups.single.complete();
+          await settle(tester);
+          expect(manager.reconnects.single.bridgeId, other.bridgeId);
+          expect(shownBridge(tester), other.bridgeId);
+
+          manager.reconnectOutcomes[other.bridgeId]!.complete(
+            const AcpSessionLaunchFailed(
+              null,
+              AcpSessionError(
+                kind: AcpSessionErrorKind.unknown,
+                message: 'Not this time.',
+              ),
+            ),
+          );
+          await settle(tester);
+          // Nothing was on screen before it but the terminal.
+          expect(find.text('Not this time.'), findsOneWidget);
+          expect(terminal, findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('a chat that lost its connection offers to reconnect when '
+            'the host cannot be asked', (tester) async {
+          await open(tester, otherLostConnection: true);
+          await tester.tap(row(3));
+          await settle(tester);
+
+          manager.lookups.single.completeError(StateError('no answer'));
+          await settle(tester);
+          expect(manager.reconnects, isEmpty);
+          expect(shownBridge(tester), other.bridgeId);
+          expect(find.textContaining('Kept reply'), findsOneWidget);
+          expect(find.text('Reconnect'), findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
         testWidgets('a live chat opens at once', (tester) async {

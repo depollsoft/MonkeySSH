@@ -23,11 +23,20 @@ type acpTranscriptCursor struct {
 	entity   string
 	entityID string
 	after    bool
+	// anchor and capabilities are as the agent sent them, for a view that
+	// attaches later.
+	anchor       json.RawMessage
+	capabilities json.RawMessage
+	// load is the session/load that replayed the announcement.
+	load *acpTranscriptLoad
+	// stale marks a cursor that a later load of its session left out.
+	stale bool
 }
 
 type acpTranscriptEntity struct {
-	CursorID json.RawMessage `json:"cursorId"`
-	Anchor   *struct {
+	CursorID     json.RawMessage `json:"cursorId"`
+	Capabilities json.RawMessage `json:"capabilities"`
+	Anchor       *struct {
 		Type     string `json:"type"`
 		Position string `json:"position"`
 		acpTranscriptEntityIDs
@@ -66,31 +75,87 @@ func parseAcpTranscriptEntity(data json.RawMessage) (acpTranscriptEntity, bool) 
 	return notification.Params.Update, true
 }
 
-// recordTranscriptCursorLocked remembers where an announced cursor sits. Only
-// an update that carries an anchor places it.
+// recordTranscriptCursorLocked remembers where an announced cursor sits and
+// what the agent allows there. Like the client, the first update that carries
+// an anchor places it, and it stays there until a load replays the session. An
+// update that omits the capabilities keeps the earlier ones. A load starts over
+// with both.
 func (b *acpBridge) recordTranscriptCursorLocked(sessionID string, data json.RawMessage) {
 	update, ok := parseAcpTranscriptEntity(data)
-	if !ok || update.Anchor == nil {
+	if !ok {
+		return
+	}
+	var load *acpTranscriptLoad
+	if b.childInLoadLocked(sessionID) {
+		load = b.replayingLoadLocked(sessionID)
+	}
+	if len(update.Capabilities) > acpTranscriptCursorFieldMaxBytes {
+		b.noteTranscriptLossLocked(sessionID, load)
+		return
+	}
+	cursorID := acpNormalizeMessageID(update.CursorID)
+	at := slices.IndexFunc(b.transcript.cursors, func(known acpTranscriptCursor) bool {
+		return known.sessionID == sessionID && known.cursorID == cursorID
+	})
+	placed := at >= 0 && !b.transcript.cursors[at].stale &&
+		(load == nil || b.transcript.cursors[at].load == load)
+	if update.Anchor == nil || placed {
+		switch {
+		case update.Capabilities == nil:
+		case placed:
+			b.transcript.cursors[at].capabilities = update.Capabilities
+		default:
+			// A client keeps these for when the anchor comes.
+			b.noteTranscriptLossLocked(sessionID, load)
+		}
 		return
 	}
 	cursor := acpTranscriptCursor{
-		sessionID: b.transcript.internSession(sessionID),
-		cursorID:  acpNormalizeMessageID(update.CursorID),
-		entity:    update.Anchor.Type,
-		entityID:  update.Anchor.of(update.Anchor.Type),
-		after:     update.Anchor.Position == "after",
+		sessionID:    b.transcript.internSession(sessionID),
+		cursorID:     cursorID,
+		entity:       update.Anchor.Type,
+		entityID:     update.Anchor.of(update.Anchor.Type),
+		after:        update.Anchor.Position == "after",
+		anchor:       acpUpdateField(data, "anchor"),
+		capabilities: update.Capabilities,
+		load:         load,
 	}
 	if cursor.cursorID == "" || cursor.entityID == "" ||
 		(!cursor.after && update.Anchor.Position != "before") {
 		return
 	}
-	b.transcript.cursors = slices.DeleteFunc(b.transcript.cursors, func(known acpTranscriptCursor) bool {
-		return known.sessionID == cursor.sessionID && known.cursorID == cursor.cursorID
-	})
+	if len(cursor.anchor) > acpTranscriptCursorFieldMaxBytes {
+		b.noteTranscriptLossLocked(sessionID, load)
+		return
+	}
+	if at >= 0 {
+		b.transcript.cursors = slices.Delete(b.transcript.cursors, at, at+1)
+	}
 	if len(b.transcript.cursors) >= acpTranscriptCursorsMax {
+		oldest := b.transcript.cursors[0]
 		b.transcript.cursors = slices.Delete(b.transcript.cursors, 0, 1)
+		if !oldest.stale {
+			evicted := oldest.load
+			if evicted != nil && b.transcript.loads[evicted.id] != evicted {
+				evicted = nil
+			}
+			b.noteTranscriptLossLocked(oldest.sessionID, evicted)
+		}
 	}
 	b.transcript.cursors = append(b.transcript.cursors, cursor)
+}
+
+// acpUpdateField returns one field of a session/update as the agent sent it.
+func acpUpdateField(data json.RawMessage, field string) json.RawMessage {
+	var notification struct {
+		Params struct {
+			Update map[string]json.RawMessage `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &notification) != nil {
+		return nil
+	}
+	return notification.Params.Update[field]
 }
 
 // rewindTranscriptLocked drops the conversation of sessionID after the cursor
@@ -107,6 +172,7 @@ func (b *acpBridge) recordTranscriptCursorLocked(sessionID string, data json.Raw
 func (b *acpBridge) rewindTranscriptLocked(sessionID string, data json.RawMessage) {
 	update, ok := parseAcpTranscriptEntity(data)
 	if !ok || b.childInLoadLocked(sessionID) {
+		b.noteUnkeptOutputLocked(sessionID)
 		return
 	}
 	b.sealTranscriptLocked()
@@ -139,6 +205,14 @@ func (b *acpBridge) rewindTranscriptLocked(sessionID string, data json.RawMessag
 	b.removeTranscriptEntriesLocked(func(_ int, entry *acpTranscriptEntry) bool {
 		start, ok := placed[entry]
 		return ok && removed(start)
+	})
+	if !found {
+		b.noteTranscriptLossLocked(sessionID, nil)
+	}
+	// The cursors of what is gone go with it.
+	b.transcript.cursors = slices.DeleteFunc(b.transcript.cursors, func(cursor acpTranscriptCursor) bool {
+		unit, ok := units[acpTranscriptUnitKey{cursor.entity, cursor.entityID}]
+		return cursor.sessionID == sessionID && ok && removed(unit.first)
 	})
 	// The agent has nothing left to echo from the turns it removed.
 	delete(b.transcript.echoes, sessionID)

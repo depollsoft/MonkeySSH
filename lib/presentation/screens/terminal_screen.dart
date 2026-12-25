@@ -10735,6 +10735,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       canPreload: _canPreloadNativeAcpWindows,
       autoApprovePermissions: () => _startClisInYoloMode,
       foregroundOpen: () => _openingNativeAcpWindow,
+      foregroundBridgeId: () => _openingNativeAcpBridgeId,
+      concurrentAttaches: (connectionId) {
+        final session = _activeSession();
+        return session != null &&
+                session.connectionId == connectionId &&
+                _monkeyMuxService.relaysAcpStreams(session)
+            ? nativeAcpConcurrentAttaches
+            : 1;
+      },
     )).update(
       hostId: session.hostId,
       connectionId: session.connectionId,
@@ -12241,7 +12250,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _openingNativeAcpWindow = completer.future;
     _nativeAcpWindowCancellation = cancellation;
     final generation = ++_nativeAcpLaunchGeneration;
-    if (!showNow) {
+    final previousKey = _activeNativeAcpSessionKey;
+    // A chat that only lost its connection still has its conversation: show
+    // that while it reattaches, rather than a launch.
+    final retained =
+        !showNow &&
+            share == null &&
+            defaultWindow == null &&
+            tracked != null &&
+            tracked.status == AcpConnectionStatus.detached &&
+            tracked.detachReason == AcpDetachReason.connectionLost &&
+            tracked.remoteWriter == null &&
+            !tracked.timeline.isEmpty
+        ? tracked.key
+        : null;
+    if (retained != null) {
+      _nativeAcpReconnectOwnedKeyValues.add(retained.value);
+      _openNativeAcpSession(retained, preserveNavigationGeneration: true);
+    } else if (!showNow) {
       final providerLabel = _acpProviderLabel(providerId);
       _beginNativeAcpLaunch(
         sshSession,
@@ -12273,6 +12299,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           tracked: tracked,
           matchesRequestedSession: matchesRequestedSession,
           alreadyShown: showNow,
+          previousKey: previousKey,
           defaultWindow: defaultWindow,
           cancellation: cancellation.future,
           navigationGeneration: requestedNavigationGeneration,
@@ -12296,7 +12323,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (identical(_nativeAcpWindowCancellation, cancellation)) {
           _nativeAcpWindowCancellation = null;
         }
-        if (showNow) {
+        if (retained != null) {
+          _nativeAcpReconnectOwnedKeyValues.remove(retained.value);
+          // The chat says it is reattaching for as long as this open runs.
+          if (mounted) setState(() {});
+        }
+        if (showNow || retained != null) {
           // No launch overlay will finish for an already visible chat.
           // Its close may have deferred recovery until this select settled.
           if (mounted) unawaited(_retryPendingNativeAcpCloseRecovery());
@@ -12368,6 +12400,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required ShareReconnect? share,
     required bool Function(String) matchesRequestedSession,
     required bool alreadyShown,
+    required AcpSessionKey? previousKey,
     required _DefaultMuxWindow? defaultWindow,
     required Future<void> cancellation,
     required int navigationGeneration,
@@ -12629,7 +12662,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return result;
     }
 
-    final previousKey = _activeNativeAcpSessionKey;
     _nativeAcpReconnectOwnedKeyValues.add(provisionalKey.value);
     _openNativeAcpSession(provisionalKey, preserveNavigationGeneration: true);
     DiagnosticsLogService.instance.info(
@@ -13320,6 +13352,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       chatActions: _nativeChatActions,
       hostsActivityInBottomBar: hostsActivityInBottomBar,
       suppressStatusBanner: suppressStatusBanner,
+      reattaching:
+          _openingNativeAcpWindow != null &&
+          _openingNativeAcpBridgeId == key.bridgeId,
       preferredFontSize: fontSize,
       preferredFontFamily: fontFamily,
       preferredTerminalTheme: _currentTheme,

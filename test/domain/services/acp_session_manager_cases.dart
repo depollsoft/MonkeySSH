@@ -18,6 +18,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_activity.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
@@ -819,7 +820,18 @@ class _FakeConnector
 
   /// Whether the bridge lets other devices attach beside this one.
   bool sharesAttach = false;
+
+  /// Delivers what a bridge replays, once per connection that waits for it.
   Future<void> Function(_FakeAcpServer server)? waitForReplay;
+
+  /// Whether the bridge says its replay held the whole conversation.
+  bool deliveredWholeConversation = false;
+
+  /// Whether the bridge says the agent has the session open.
+  bool agentHasOpen = true;
+
+  /// The turns each new connection's hello says are in flight.
+  int? handshakeInFlightTurnCount;
   final Map<String, int> lastDeliveredSequences = <String, int>{};
   final Map<String, List<int>> connectionAcknowledgements =
       <String, List<int>>{};
@@ -982,9 +994,27 @@ class _FakeConnector
     transportErrorControllers[bridgeId] = errors;
     final connection = AcpJsonRpcConnection(transport: server);
     final client = AcpClient(connection);
+    Future<void>? replay;
+    final handshakeInFlight = handshakeInFlightTurnCount;
     return AcpBridgeSession(
       client: client,
       readStatus: () => bridgeStatus(hostId, bridgeId),
+      deliveredWholeConversation: (_) => deliveredWholeConversation,
+      agentHasOpen: (_) => agentHasOpen,
+      handshakeMetadata: () => handshakeInFlight == null
+          ? null
+          : MonkeyMuxAcpBridgeMetadata(
+              id: bridgeId,
+              provider: 'Copilot CLI',
+              commandHash: 'hash',
+              state: MonkeyMuxAcpProviderState.running,
+              clientCount: 1,
+              pendingRequestCount: 0,
+              inFlightTurnCount: handshakeInFlight,
+              lastActivity: DateTime.now(),
+              startedAt: DateTime.now(),
+              nextSequence: 1,
+            ),
       transportStates: states.stream,
       transportErrors: errors.stream,
       skippedHistoricalReplay: () => skippedHistoricalReplay,
@@ -1000,7 +1030,7 @@ class _FakeConnector
         ));
         return reconnectNowResult;
       },
-      waitForReplay: () async => waitForReplay?.call(server),
+      waitForReplay: () async => replay ??= waitForReplay?.call(server),
       setBackgroundIngest: ({required background}) => backgroundIngest
           .putIfAbsent(bridgeId, () => <bool>[])
           .add(background),
@@ -2672,6 +2702,275 @@ void registerDomainServicesAcpSessionManagerTests() {
           final state = await reconnect(loaded: const []);
           expect(texts(state), ['Replayed tail']);
           expect(state.availableCommands.single.name, 'review');
+        });
+      });
+
+      group('a chat the attach alone brings up to date', () {
+        const session = 'hist-session';
+        const setupCalls = ['session/load', 'session/resume', 'session/new'];
+
+        // The bridge replays one message and the session's setup.
+        _FakeConnector bridge({
+          bool supportsResume = true,
+          String replayed = 'From the bridge',
+          bool setup = true,
+        }) =>
+            _FakeConnector(
+                serverFactory: (_, _) => _FakeAcpServer(
+                  supportsResume: supportsResume,
+                  replayTextOnLoad: 'From the agent',
+                ),
+              )
+              ..availableBridges.add('bridge')
+              ..waitForReplay = (server) async {
+                server.pushUpdate(session, {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': replayed},
+                });
+                if (!setup) return;
+                server.pushNotification(kAcpBridgeSessionSetupMethod, {
+                  'sessionId': session,
+                  'modes': {
+                    'currentModeId': 'plan',
+                    'availableModes': [
+                      {'id': 'plan', 'name': 'Plan'},
+                    ],
+                  },
+                });
+              };
+
+        Future<AcpSessionLaunchResult> attach(
+          AcpSessionManager manager, {
+          AcpSessionWorkspaceOptions? workspace,
+          String acpSessionId = session,
+          String cwd = '/repo',
+        }) => manager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          bridgeId: 'bridge',
+          acpSessionId: acpSessionId,
+          cwd: cwd,
+          workspace: workspace,
+        );
+
+        Future<AcpSessionKey> open(
+          AcpSessionManager manager, {
+          AcpSessionWorkspaceOptions? workspace,
+        }) async => (await attach(
+          manager,
+          workspace: workspace,
+        ) as AcpSessionLaunchStarted).key;
+
+        List<String> texts(AcpSessionManager manager, AcpSessionKey key) => [
+          for (final entry
+              in manager.state
+                  .byKeyValue(key.value)!
+                  .timeline
+                  .entries
+                  .whereType<AcpMessageEntry>())
+            entry.content
+                .whereType<AcpTextContent>()
+                .map((content) => content.text)
+                .join(),
+        ];
+
+        List<String> asked(_FakeConnector connector) => [
+          for (final method in connector.servers['bridge']!.methods)
+            if (setupCalls.contains(method)) method,
+        ];
+
+        test('is not loaded when the bridge sent all of it', () async {
+          final connector = bridge()..deliveredWholeConversation = true;
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+
+          expect(asked(connector), isEmpty);
+          expect(texts(manager, key), ['From the bridge']);
+          final state = manager.state.byKeyValue(key.value)!;
+          expect(state.status, AcpConnectionStatus.ready);
+          expect(state.promptStatus, AcpPromptStatus.idle);
+          expect(state.modeState?.currentModeId, 'plan');
+
+          await manager.prompt(key, const [AcpTextContent('next')]);
+          expect(
+            connector.servers['bridge']!.methods,
+            contains('session/prompt'),
+          );
+        });
+
+        test('is loaded when the bridge has only its end', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          expect(asked(connector), ['session/load']);
+          expect(texts(manager, key), ['From the agent']);
+        });
+
+        test('is loaded when its session ended since', () async {
+          final connector = bridge()
+            ..deliveredWholeConversation = true
+            ..agentHasOpen = false;
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          expect(asked(connector), ['session/load']);
+          expect(texts(manager, key), ['From the agent']);
+        });
+
+        test('is loaded with a workspace chosen for it', () async {
+          final connector = bridge()..deliveredWholeConversation = true;
+          await open(
+            buildManagerWith(connector),
+            workspace: AcpSessionWorkspaceOptions(mcpServerIds: const []),
+          );
+          expect(asked(connector), ['session/load']);
+        });
+
+        test('is loaded over a connection another chat opened', () async {
+          isPro = true;
+          final connector = bridge()..deliveredWholeConversation = true;
+          final manager = buildManagerWith(connector);
+          await open(manager);
+          await attach(manager, acpSessionId: 'sibling');
+          expect(asked(connector), ['session/load']);
+          expect(
+            connector.servers['bridge']!.loadRequests.single.$1,
+            'sibling',
+          );
+        });
+
+        test('shows a turn that began after the bridge was listed', () async {
+          final connector = bridge()
+            ..deliveredWholeConversation = true
+            ..skippedHistoricalReplay = true
+            ..handshakeInFlightTurnCount = 1
+            ..bridgeStatusInFlightTurnCount = 1;
+          connector.remoteMetadata = [
+            for (final listed in await connector.listBridges(1))
+              MonkeyMuxAcpBridgeMetadata(
+                id: listed.id,
+                provider: listed.provider,
+                commandHash: listed.commandHash,
+                state: listed.state,
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: listed.lastActivity,
+                startedAt: listed.startedAt,
+                nextSequence: 1,
+              ),
+          ];
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+          expect(state().status, AcpConnectionStatus.ready);
+          expect(state().promptStatus, AcpPromptStatus.streaming);
+
+          connector.bridgeStatusInFlightTurnCount = 0;
+          await _waitUntil(() => state().promptStatus == AcpPromptStatus.idle);
+          // The end of the turn reads the setup again, not the history.
+          expect(asked(connector), isNot(contains('session/load')));
+          expect(texts(manager, key), ['From the bridge']);
+        });
+
+        // What a chat asks the agent for when it reattaches.
+        Future<(_FakeConnector, AcpSessionManager, AcpSessionKey)> reattach({
+          bool setup = true,
+          bool supportsResume = true,
+          AcpSessionWorkspaceOptions? workspace,
+          String cwd = '/repo',
+          bool overflow = false,
+          bool agentHasOpen = true,
+        }) async {
+          final connector = bridge(
+            supportsResume: supportsResume,
+            replayed: 'Before',
+            setup: setup,
+          )..deliveredWholeConversation = true;
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          await manager.detachSession(key);
+          connector
+            ..deliveredWholeConversation = false
+            ..agentHasOpen = agentHasOpen
+            ..waitForReplay = (server) async {
+              if (overflow) {
+                connector
+                    .errorsFor('bridge')
+                    .add(
+                      const MonkeyMuxAcpBridgeException(
+                        MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+                        'gap',
+                      ),
+                    );
+                await _pump();
+              }
+              server.pushUpdate(session, {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': ' and after'},
+              });
+              if (setup) {
+                server.pushNotification(kAcpBridgeSessionSetupMethod, {
+                  'sessionId': session,
+                  'modes': {
+                    'currentModeId': 'code',
+                    'availableModes': [
+                      {'id': 'code', 'name': 'Code'},
+                    ],
+                  },
+                });
+              }
+            };
+          expect(
+            await attach(manager, workspace: workspace, cwd: cwd),
+            isA<AcpSessionLaunchStarted>(),
+          );
+          return (connector, manager, key);
+        }
+
+        for (final supportsResume in [true, false]) {
+          test('takes what it missed and the setup from the bridge, '
+              'resume=$supportsResume', () async {
+            final (connector, manager, key) = await reattach(
+              supportsResume: supportsResume,
+            );
+            expect(asked(connector), isEmpty);
+            expect(texts(manager, key).join(), 'Before and after');
+            final state = manager.state.byKeyValue(key.value)!;
+            expect(state.status, AcpConnectionStatus.ready);
+            expect(state.modeState?.currentModeId, 'code');
+          });
+        }
+
+        test('is resumed when the bridge has no setup for it', () async {
+          final (connector, _, _) = await reattach(setup: false);
+          expect(asked(connector), ['session/resume']);
+        });
+
+        test('is resumed unless the bridge says its session is open', () async {
+          final (connector, manager, key) = await reattach(agentHasOpen: false);
+          expect(asked(connector), ['session/resume']);
+          expect(texts(manager, key).join(), 'Before and after');
+        });
+
+        test('is resumed when its workspace changed', () async {
+          final (connector, _, _) = await reattach(
+            workspace: AcpSessionWorkspaceOptions(
+              additionalDirectories: const ['/other'],
+            ),
+          );
+          expect(asked(connector), ['session/resume']);
+        });
+
+        test('is resumed when its directory changed', () async {
+          final (connector, manager, key) = await reattach(cwd: '/elsewhere');
+          expect(asked(connector), ['session/resume']);
+          expect(manager.state.byKeyValue(key.value)!.cwd, '/elsewhere');
+        });
+
+        test('is loaded when the bridge lost what it missed', () async {
+          final (connector, manager, key) = await reattach(overflow: true);
+          expect(asked(connector), ['session/load']);
+          expect(texts(manager, key), ['From the agent']);
         });
       });
 

@@ -64,6 +64,7 @@ import 'acp_side_chat.dart';
 import 'acp_telemetry.dart';
 import 'acp_telemetry_adapter.dart';
 import 'acp_workspace_instructions_store.dart';
+import 'background_ingest_pace.dart';
 import 'diagnostics_log_service.dart';
 import 'host_agent_features_service.dart';
 import 'monetization_service.dart';
@@ -1669,7 +1670,7 @@ class AcpSessionManager {
               // Re-send this workspace on the reattached session's load/resume.
               existing
                 ..updateWorkingDirectory(resolvedCwd)
-                .._workspace = reconnectWorkspace;
+                .._useWorkspace(reconnectWorkspace);
               try {
                 await existing.reconnect(
                   remoteBridge: liveBridge,
@@ -1764,6 +1765,7 @@ class AcpSessionManager {
               : permissionPolicy,
           preserveHostYoloPermissions: preserveHostYoloPermissions,
           workspace: reconnectWorkspace,
+          workspaceChosen: workspace != null,
           liveBridge: liveBridge,
           cancelled: recoveredWindow || restored
               ? cancelled
@@ -4899,6 +4901,7 @@ class AcpSessionManager {
     required MonkeyMuxInstallConfirmation? confirmInstall,
     required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
+    bool workspaceChosen = false,
     bool preserveHostYoloPermissions = false,
     AcpAuthenticationChooser? chooseAuthentication,
     MonkeyMuxAcpBridgeMetadata? liveBridge,
@@ -4985,6 +4988,13 @@ class AcpSessionManager {
       openedByUser: selectOnSuccess && cancelled == null,
       initialPendingHandoffContext: pendingHandoffContext,
     ).._acquireLease(attachment);
+    if (workspaceChosen ||
+        (replacing != null && !workspace.setsUpLike(replacing._workspace))) {
+      controller._workspaceUnsent = true;
+    }
+    if (sharedAttachment == null && liveBridge != null) {
+      controller._openedAttachment = attachment;
+    }
     // Only a transport this open made is its own to pace; a shared one
     // carries other sessions.
     if (background != null &&
@@ -6650,6 +6660,11 @@ class _BridgeAttachment {
   Stream<Uri> get authBrowserUrls => _session.authBrowserUrls;
   AcpInitializeResult? get initialization => _initialization;
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
+  bool deliveredWholeConversation(String sessionId) =>
+      _session.deliveredWholeConversation(sessionId);
+  bool agentHasOpen(String sessionId) => _session.agentHasOpen(sessionId);
+  MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
+      _session.handshakeMetadata;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
   bool get supportsPrivateAuthUrlPolling =>
       _session.supportsPrivateAuthUrlPolling;
@@ -8285,6 +8300,25 @@ class _SessionController {
   /// The attachment this chat already loaded its history on.
   _BridgeAttachment? _historyLoadedOn;
 
+  /// The attachment this chat opened to reattach, and so has listened to from
+  /// its first output. Another chat's had delivered output before.
+  _BridgeAttachment? _openedAttachment;
+
+  /// Whether this chat showed nothing when it opened [_openedAttachment], so
+  /// that a conversation replayed from its start is not there twice.
+  bool _openedBlank = true;
+
+  /// Whether the agent has yet to be given [_workspace].
+  bool _workspaceUnsent = false;
+
+  /// Whether the last session setup had nothing to ask the agent for.
+  bool _setupSkipped = false;
+
+  void _useWorkspace(_ResolvedWorkspace workspace) {
+    if (!workspace.setsUpLike(_workspace)) _workspaceUnsent = true;
+    _workspace = workspace;
+  }
+
   /// Counts the times this chat stopped listening to its attachment. A
   /// history load begun before the last one has missed part of its replay.
   int _listeningEpoch = 0;
@@ -8592,6 +8626,8 @@ class _SessionController {
       return;
     }
     _cwd = cwd;
+    // The agent runs in the old one until it sets the session up again.
+    _workspaceUnsent = true;
     _update((state) => state.copyWith(cwd: cwd));
   }
 
@@ -9957,7 +9993,11 @@ class _SessionController {
                 chooseAuthentication,
                 liveBridge: setupBridge,
                 cancelled: cancelled,
+                attaching: !requireLoad && !recovering,
               );
+        if (!reattachingActiveTurn) {
+          reattachingActiveTurn = _joinedRunningTurn;
+        }
         if (holdHistoryReplay) {
           await _drainHistoryReplayNotifications();
           if (fallbackTranscript != null &&
@@ -10111,6 +10151,7 @@ class _SessionController {
     AcpInitializeResult init,
     AcpAuthenticationChooser? chooseAuthentication, {
     required MonkeyMuxAcpBridgeMetadata? liveBridge,
+    required bool attaching,
     bool Function()? cancelled,
   }) async {
     // A new attachment's liveness was reset when it was acquired (see
@@ -10127,6 +10168,7 @@ class _SessionController {
         existingSessionId,
         init,
         liveBridge: liveBridge,
+        attaching: attaching,
         cancelled: cancelled,
       );
     } on _LaunchException catch (error) {
@@ -10867,12 +10909,83 @@ class _SessionController {
     }
   }
 
+  /// Whether the attach alone brought this chat up to date, so that the agent
+  /// has nothing to add.
+  ///
+  /// `session/load` has the agent replay the whole conversation, which for a
+  /// long one takes seconds, and even `session/resume` costs a round trip. A
+  /// chat this device did not have needs neither when the bridge says it sent
+  /// the conversation from its first message. One that only lost its
+  /// connection needs neither when the bridge still had all that it missed and
+  /// says that the agent has the session open. The bridge sends the session's
+  /// current setup along with either.
+  ///
+  /// Only an [attaching] chat skips the agent altogether. One whose turn just
+  /// ended still asks for its setup, but no longer for its history.
+  Future<bool> _restoredByAttach(
+    String sessionId,
+    bool Function()? cancelled, {
+    required bool attaching,
+  }) async {
+    final attached = attachment;
+    // The agent has to set up a session it does not run yet, and to be told
+    // of a changed workspace.
+    if (_freshBridge ||
+        _workspaceUnsent ||
+        !identical(_openedAttachment, attached)) {
+      return false;
+    }
+    final epoch = _listeningEpoch;
+    await attached.waitForReplay();
+    _checkSetupAuthorization(cancelled);
+    if (epoch != _listeningEpoch) throw const AcpConnectionClosedException();
+    // Also when the conversation came whole: the connection can have dropped
+    // and come back since, with the session ended in between.
+    if (!attached.agentHasOpen(sessionId)) return false;
+    final needsHistory =
+        _needsInitialHistory ||
+        (attached.skippedHistoricalReplay &&
+            !identical(_historyLoadedOn, attached));
+    if (needsHistory) {
+      if (!_openedBlank ||
+          _historyGap ||
+          !attached.deliveredWholeConversation(sessionId)) {
+        return false;
+      }
+      _needsInitialHistory = false;
+      _historyLoadedOn = attached;
+      _loadedHistoryCleanly = true;
+      _clearHistoryUnavailableWarning();
+    } else if (_historyGapFillable ||
+        attached.client.latestSessionSetupFor(sessionId) == null) {
+      return false;
+    }
+    if (!attaching) return false;
+    _setupSkipped = true;
+    _diagnostics.info(
+      'acp.session',
+      'restored_by_attach',
+      fields: {'wholeConversation': needsHistory},
+    );
+    return true;
+  }
+
+  /// Whether the setup that just ended asked the agent nothing and found a
+  /// turn running. The list this chat was opened from may be older than the
+  /// turn, and no answer of the agent told of it.
+  bool get _joinedRunningTurn =>
+      _setupSkipped &&
+      (attachment.handshakeMetadata?.hasTurnInFlightFor(_key.acpSessionId) ??
+          false);
+
   Future<String> _establishSession(
     String? existingSessionId,
     AcpInitializeResult init, {
     MonkeyMuxAcpBridgeMetadata? liveBridge,
+    bool attaching = false,
     bool Function()? cancelled,
   }) async {
+    _setupSkipped = false;
     _checkSetupAuthorization(cancelled);
     final caps = init.agentCapabilities;
     final workspace = await _workspaceSetup(init);
@@ -10948,22 +11061,24 @@ class _SessionController {
         _unarchiveBeforeEstablish = false;
         attachment.sessionPageCache.forgetSession(existingSessionId);
         _diagnostics.info('acp.session', 'unarchive_before_resume');
+      } else if (await _restoredByAttach(
+        existingSessionId,
+        cancelled,
+        attaching: attaching,
+      )) {
+        return existingSessionId;
       }
       // A newly opened view needs the provider's stored conversation. A live
       // bridge replays provider output, which can omit user prompts, and a
       // successful session/resume can return just the current setup.
-      if ((_needsInitialHistory ||
-              _freshBridge ||
-              attachment.skippedHistoricalReplay ||
-              _historyGapFillable) &&
-          caps.loadSession) {
-        // The transport goes on saying it skipped its replay after the
-        // history was loaded.
-        final needsHistory =
-            _needsInitialHistory ||
-            _freshBridge ||
-            (attachment.skippedHistoricalReplay &&
-                !identical(_historyLoadedOn, attachment));
+      // The transport goes on saying it skipped its replay after this chat got
+      // its history.
+      final needsHistory =
+          _needsInitialHistory ||
+          _freshBridge ||
+          (attachment.skippedHistoricalReplay &&
+              !identical(_historyLoadedOn, attachment));
+      if ((needsHistory || _historyGapFillable) && caps.loadSession) {
         final fillsGap = _historyGap;
         final epoch = _listeningEpoch;
         _historyGapTried = true;
@@ -10993,6 +11108,7 @@ class _SessionController {
         }
         _needsInitialHistory = false;
         _historyLoadedOn = attachment;
+        _workspaceUnsent = false;
         if (result != null) {
           if (result.meta['sessionLoadReady'] != 'replay_idle') {
             _loadedHistoryCleanly = true;
@@ -11044,6 +11160,7 @@ class _SessionController {
           systemPromptMode: workspace.systemPromptMode,
           additionalDirectories: workspace.additionalDirectories,
         );
+        _workspaceUnsent = false;
         _applySetupResult(result);
         return existingSessionId;
       }
@@ -11054,6 +11171,7 @@ class _SessionController {
           cancelled,
         );
         _checkSetupAuthorization(cancelled);
+        _workspaceUnsent = false;
         if (result != null) {
           if (result.meta['sessionLoadReady'] != 'replay_idle') {
             _loadedHistoryCleanly = true;
@@ -12893,6 +13011,7 @@ class _SessionController {
     var updateCount = 0;
     var unpublishedCount = 0;
     var yieldCount = 0;
+    final leavePace = _backgroundIngest ? BackgroundIngestPace.enter() : null;
     _coalescingSessionUpdateNotifications = true;
     try {
       _drainDueBridgeSessionSetups();
@@ -12935,7 +13054,9 @@ class _SessionController {
           // caller hears of it.
           _coalescingSessionUpdateNotifications = false;
           await Future<void>.delayed(
-            _backgroundIngest ? _backgroundSessionUpdatePause : Duration.zero,
+            _backgroundIngest
+                ? BackgroundIngestPace.pause(_backgroundSessionUpdatePause)
+                : Duration.zero,
           );
           _coalescingSessionUpdateNotifications = true;
         }
@@ -12945,6 +13066,7 @@ class _SessionController {
       // therefore mount the final tail instead of visibly walking from the
       // oldest history toward the newest message.
     } finally {
+      leavePace?.call();
       _coalescingSessionUpdateNotifications = false;
       if ((unpublishedCount > 0 || _managerNotificationPending) && !_disposed) {
         if (_historyReplayPublicationHeld) {
@@ -16910,6 +17032,9 @@ class _SessionController {
       _manager._attachments[bridgeKey.value] = target;
     }
     _acquireLease(target);
+    _openedAttachment = identical(existing, target) ? null : target;
+    _openedBlank =
+        _timelineBuilder.isEmpty && !_timelineBuilder.snapshot().overflowed;
     _syncPermissionPolicies();
     _syncAllowedRoots();
     // Only a transport this reattach opened is paced; a shared one carries
@@ -16948,7 +17073,7 @@ class _SessionController {
           !init.agentCapabilities.session.resume) {
         throw const AcpUnsupportedCapabilityException('session/load');
       }
-      final detachedTurnRunning =
+      var detachedTurnRunning =
           (wasDetached || background?.userInitiated == true) &&
           !requireLoad &&
           (background?.userInitiated == true
@@ -16966,7 +17091,9 @@ class _SessionController {
             chooseAuthentication,
             liveBridge: remoteBridge,
             cancelled: cancelled,
+            attaching: !requireLoad,
           );
+          detachedTurnRunning = _joinedRunningTurn;
           await _drainHistoryReplayNotifications();
           _applyHistoryUnavailableWarningIfNeeded();
           if (_loadedHistoryCleanly &&
@@ -18186,6 +18313,13 @@ final class _ResolvedWorkspace {
           mcpServers: mcpServers,
           additionalDirectories: additionalDirectories,
         );
+
+  /// Whether the agent would set a running session up the same for [other].
+  bool setsUpLike(_ResolvedWorkspace other) =>
+      instructions == other.instructions &&
+      systemPromptMode == other.systemPromptMode &&
+      listEquals(mcpServers, other.mcpServers) &&
+      listEquals(additionalDirectories, other.additionalDirectories);
 
   AcpSessionWorkspaceOptions get options => AcpSessionWorkspaceOptions(
     mcpServerIds: mcpServerIds,

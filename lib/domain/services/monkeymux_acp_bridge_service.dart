@@ -25,6 +25,7 @@ import 'acp_auth_browser_service.dart';
 import 'acp_device_label.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_transport.dart';
+import 'background_ingest_pace.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_installer_service.dart';
 import 'monkeymux_service.dart';
@@ -2117,6 +2118,14 @@ final class _SshAcpBridgeChannel implements _AcpBridgeChannel {
   }
 }
 
+/// An exited bridge or a dropped control channel is the same retryable loss an
+/// SSH attach reports.
+MonkeyMuxAcpBridgeException _monkeyMuxStreamNotOpened(Object error) =>
+    MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.sshChannel,
+      'The MonkeyMux bridge stream did not open (${error.runtimeType}).',
+    );
+
 /// A bridge relayed by the MonkeyMux server over the workspace control
 /// connection, which holds no SSH channel of its own.
 final class _MonkeyMuxAcpBridgeChannel implements _AcpBridgeChannel {
@@ -2127,8 +2136,11 @@ final class _MonkeyMuxAcpBridgeChannel implements _AcpBridgeChannel {
   @override
   String get via => 'monkeymux';
 
+  // The only error a stream reports is that it did not open.
   @override
-  Stream<Uint8List> get output => _stream.output;
+  Stream<Uint8List> get output => _stream.output.handleError(
+    (Object error) => throw _monkeyMuxStreamNotOpened(error),
+  );
 
   @override
   void consumed(int bytes) => _stream.consumed(bytes);
@@ -2409,6 +2421,22 @@ final class MonkeyMuxAcpTransport
   /// Whether the first handshake deliberately skipped superseded replay.
   bool didSkipHistoricalReplay() => _skippedHistoricalReplay;
 
+  /// Whether the last fresh handshake replayed [sessionId]'s conversation from
+  /// its first message, as the bridge itself said. Its history then needs no
+  /// `session/load`.
+  bool deliveredWholeConversation(String sessionId) =>
+      _wholeSessions.contains(sessionId);
+  var _wholeSessions = const <String>{};
+
+  /// Whether the agent had [sessionId] open at the last handshake, as the
+  /// bridge itself said. An older bridge does not say.
+  bool agentHasOpen(String sessionId) => _agentSessions.contains(sessionId);
+  var _agentSessions = const <String>{};
+
+  /// The bridge as its last hello described it, or `null` before the first.
+  MonkeyMuxAcpBridgeMetadata? get handshakeMetadata => _handshakeMetadata;
+  MonkeyMuxAcpBridgeMetadata? _handshakeMetadata;
+
   /// Whether the bridge's last hello advertised the agent handoff tools.
   bool get supportsAgentHandoff => _supportsAgentHandoff;
   var _supportsAgentHandoff = false;
@@ -2504,11 +2532,25 @@ final class MonkeyMuxAcpTransport
   @override
   Stream<Uri> get authBrowserUrls => _authBrowserUrls.stream;
 
-  /// Waits for a status response queued after the attachment's buffered replay.
-  /// This also works when overflow omitted the advertised final sequence.
+  /// Waits until this attachment's buffered replay has arrived.
+  ///
+  /// A fresh handshake ends its replay with a marker of its own. Any other
+  /// replay is over once the bridge answers a status request queued after it,
+  /// which also works when overflow omitted the advertised final sequence.
   Future<void> waitForReplay({Duration timeout = const Duration(seconds: 60)}) {
     if (_replayComplete && !_closed && !_terminalFailure) return Future.value();
-    return readStatus(timeout: timeout).then<void>((_) {});
+    return Future.any([
+      (_replayEnd ??= Completer<void>()).future,
+      readStatus(timeout: timeout).then<void>((_) {}),
+    ]);
+  }
+
+  Completer<void>? _replayEnd;
+
+  void _markReplayComplete() {
+    _replayComplete = true;
+    _replayEnd?.complete();
+    _replayEnd = null;
   }
 
   /// Reads current turn state on this attachment's existing SSH channel.
@@ -2541,8 +2583,9 @@ final class MonkeyMuxAcpTransport
     );
   }
 
-  void _requestStatus() {
-    if (!_connected || _statusWaiter == null || _statusRequested) return;
+  void _requestStatus({bool withHello = false}) {
+    if (!_connected && !withHello) return;
+    if (_statusWaiter == null || _statusRequested) return;
     _statusRequested = true;
     try {
       _sendWire({
@@ -2783,6 +2826,7 @@ final class MonkeyMuxAcpTransport
       _pendingOnlyHandshakeRequested =
           !_freshBaselineEstablished && _lastDeliveredSequence == 0;
       _acceptsPendingFrames = false;
+      if (_pendingOnlyHandshakeRequested) _wholeSessions = const {};
       _sendWire({
         'version': monkeyMuxAcpBridgeProtocolVersion,
         'type': 'hello',
@@ -2809,6 +2853,10 @@ final class MonkeyMuxAcpTransport
         if (orchestratorLease?.unverified ?? false)
           'orchestratorMcpUnverified': true,
       });
+      // Asked for along with the hello, the status that ends a resumed replay
+      // costs no round trip of its own. A bridge that refuses the hello reads
+      // no further.
+      _requestStatus(withHello: true);
       _helloSessions = _openSessions;
       _declaredSessions = null;
       // The bridge may act on this hello even if its reply is lost, so a
@@ -2855,12 +2903,7 @@ final class MonkeyMuxAcpTransport
         installedVersion: installedVersion,
       );
     } on Object catch (error) {
-      // An exited bridge or a dropped control channel is the same retryable
-      // loss an SSH attach reports.
-      throw MonkeyMuxAcpBridgeException(
-        MonkeyMuxAcpBridgeErrorKind.sshChannel,
-        'The MonkeyMux bridge stream did not open (${error.runtimeType}).',
-      );
+      throw _monkeyMuxStreamNotOpened(error);
     }
     if (stream == null) return null;
     if (_closed || _terminalFailure || generation != _generation) {
@@ -2912,6 +2955,7 @@ final class MonkeyMuxAcpTransport
   }
 
   Future<void> _pumpWireInput() async {
+    final leavePace = backgroundIngest ? BackgroundIngestPace.enter() : null;
     try {
       while (!_closed && !_terminalFailure) {
         // Timed on the clock its pauses run on, so that a test in fake time
@@ -2989,10 +3033,13 @@ final class MonkeyMuxAcpTransport
         _flushPendingAck();
         _wireInputPumpYieldCount += 1;
         await Future<void>.delayed(
-          backgroundIngest ? _backgroundWireInputPause : Duration.zero,
+          backgroundIngest
+              ? BackgroundIngestPace.pause(_backgroundWireInputPause)
+              : Duration.zero,
         );
       }
     } finally {
+      leavePace?.call();
       _wireInputPumpActive = false;
       if (!_closed &&
           !_terminalFailure &&
@@ -3201,7 +3248,13 @@ final class MonkeyMuxAcpTransport
       return;
     }
     load.owedCredit.add(credit);
-    load.creditTimer ??= Timer.periodic(_backgroundWireInputPause, (_) {
+    if (load.creditTimer != null) return;
+    load.leavePace = BackgroundIngestPace.enter();
+    var ticks = 0;
+    load.creditTimer = Timer.periodic(_backgroundWireInputPause, (_) {
+      if (backgroundIngest && ++ticks % BackgroundIngestPace.stretch != 0) {
+        return;
+      }
       if (!backgroundIngest) {
         load.returnOwedCredit();
         return;
@@ -3213,10 +3266,7 @@ final class MonkeyMuxAcpTransport
         returned += owed.bytes;
         owed.give();
       }
-      if (load.owedCredit.isEmpty) {
-        load.creditTimer?.cancel();
-        load.creditTimer = null;
-      }
+      if (load.owedCredit.isEmpty) load.stopPacingCredit();
     });
   }
 
@@ -3238,6 +3288,7 @@ final class MonkeyMuxAcpTransport
   Future<void> _pumpHistoryItems(_HistoryLoad load) async {
     if (load.pumping) return;
     load.pumping = true;
+    final leavePace = backgroundIngest ? BackgroundIngestPace.enter() : null;
     try {
       while (load.items.isNotEmpty && !_closed && !_terminalFailure) {
         final turn = clock.stopwatch()..start();
@@ -3271,11 +3322,14 @@ final class MonkeyMuxAcpTransport
         _flushPendingAck();
         if (load.items.isNotEmpty) {
           await Future<void>.delayed(
-            backgroundIngest ? _backgroundWireInputPause : Duration.zero,
+            backgroundIngest
+                ? BackgroundIngestPace.pause(_backgroundWireInputPause)
+                : Duration.zero,
           );
         }
       }
     } finally {
+      leavePace?.call();
       load.pumping = false;
       _completeHistoryLoadIfDrained(load);
     }
@@ -3502,7 +3556,7 @@ final class MonkeyMuxAcpTransport
             providerState: metadata.state,
           );
           if (_statusRequested) {
-            _replayComplete = true;
+            _markReplayComplete();
             _statusRequested = false;
             _statusWaiter?.complete(metadata);
             _statusWaiter = null;
@@ -3563,6 +3617,10 @@ final class MonkeyMuxAcpTransport
     _supportsPrivateAuthUrlPolling =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpOpenUrlCapability);
+    _agentSessions = switch (message['openSessions']) {
+      final List<Object?> sessions => sessions.whereType<String>().toSet(),
+      _ => const {},
+    };
     _settleDroppedChannel(
       _readNonNegativeInt(message['previousAcceptedInputs']),
     );
@@ -3582,6 +3640,7 @@ final class MonkeyMuxAcpTransport
     _handshakeTimer?.cancel();
     _handshakeTimer = null;
     _connected = true;
+    _handshakeMetadata = metadata;
     _reconnectAttempt = 0;
     _retryImmediatelyOnFailure = false;
     _heldWriterLease = true;
@@ -3758,6 +3817,10 @@ final class MonkeyMuxAcpTransport
     while (_pendingReplayFrames.isNotEmpty && !_closed && !_terminalFailure) {
       _deliverOutput(_pendingReplayFrames.removeFirst());
     }
+    if (message['wholeSessions'] case final List<Object?> sessions) {
+      _wholeSessions = sessions.whereType<String>().toSet();
+    }
+    _markReplayComplete();
     _flushPendingInput();
   }
 
@@ -3807,9 +3870,12 @@ final class MonkeyMuxAcpTransport
     if (sequence == 0) {
       // During pending-only attach, buffer bridge-primed session setup frames
       // behind queued transcript_tail frames so replay drains before the
-      // authoritative setup snapshot is delivered on replay_end.
+      // authoritative setup snapshot is delivered on replay_end. What the
+      // subagents do now waits likewise, so that the transcript shows each
+      // where it started.
       if (_acceptsPendingFrames &&
-          data['method'] == monkeyMuxAcpSessionSetupMethod) {
+          (data['method'] == monkeyMuxAcpSessionSetupMethod ||
+              data['method'] == 'session/update')) {
         _pendingReplayFrames.addLast(output!);
         return;
       }
@@ -4699,11 +4765,18 @@ final class _HistoryLoad implements AcpHistoryLoad {
   /// load. See [MonkeyMuxAcpTransport._returnHistoryCredit].
   final owedCredit = Queue<_HistoryCredit>();
   Timer? creditTimer;
+  void Function()? leavePace;
+
+  void stopPacingCredit() {
+    creditTimer?.cancel();
+    creditTimer = null;
+    leavePace?.call();
+    leavePace = null;
+  }
 
   /// Returns all held credit and stops pacing it.
   void returnOwedCredit() {
-    creditTimer?.cancel();
-    creditTimer = null;
+    stopPacingCredit();
     while (owedCredit.isNotEmpty) {
       owedCredit.removeFirst().give();
     }
