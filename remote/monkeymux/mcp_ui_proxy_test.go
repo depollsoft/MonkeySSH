@@ -679,6 +679,51 @@ func TestMcpUiServersOfAnUnfinishedSetupStay(t *testing.T) {
 	}
 }
 
+func TestMcpUiSessionThatHoldsEverySlotIsWrappedAgain(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	bridge.ensureMcpUiState().enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	server := `{"name":"files","command":"files-mcp","args":[],"env":[]}`
+	request := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"chat","mcpServers":[` +
+		strings.Repeat(server+",", mcpUiMaxServersPerBridge-1) + server + `]}}`)
+	load := func(id string) (wrapped int) {
+		rewritten, _ := bridge.rewriteSessionMcpServers(request, "session/load", id)
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		bridge.completeMcpUiSessionSetupLocked(id, "", "chat", true)
+		return mcpUiMaxServersPerBridge - bytes.Count(rewritten, []byte("files-mcp"))
+	}
+
+	if wrapped := load("first"); wrapped != mcpUiMaxServersPerBridge {
+		t.Fatalf("the first setup wrapped %d servers", wrapped)
+	}
+	// The second finds no free slot, and the first setup's servers are not
+	// given up before the agent has answered it.
+	load("second")
+	if wrapped := load("third"); wrapped != mcpUiMaxServersPerBridge {
+		t.Fatalf("a later setup wrapped %d servers", wrapped)
+	}
+}
+
+func TestMcpUiServerStaysWhileItsProxyConnects(t *testing.T) {
+	bridge := newTestAcpBridge()
+	state := bridge.ensureMcpUiState()
+	entry := &mcpUiServerEntry{id: "files", token: "token", transport: "stdio", stale: true}
+	state.byToken[entry.token] = entry
+
+	if bridge.claimMcpUiServerByToken("other") != nil || bridge.claimMcpUiServerByToken("token") != entry {
+		t.Fatal("the token did not find its server")
+	}
+	if entry.closeIfIdle() {
+		t.Fatal("the server was dropped while its proxy connected")
+	}
+	entry.releaseStdioClaim()
+	if !entry.closeIfIdle() {
+		t.Fatal("the server stayed in use after its proxy left")
+	}
+}
+
 func TestMcpUiAppRequestKeepsAnHTTPServerInUse(t *testing.T) {
 	requestStarted, endRequest := make(chan struct{}), make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

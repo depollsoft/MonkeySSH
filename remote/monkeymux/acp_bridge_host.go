@@ -243,6 +243,14 @@ func (t *acpHostTurn) observeWholeMessage(data json.RawMessage) {
 			if block.Type != "text" || block.Text == "" {
 				continue
 			}
+			remaining := acpHostMessageMaxBytes - assembled.Len()
+			if remaining <= 0 {
+				break
+			}
+			if len(block.Text) > remaining {
+				assembled.WriteString(block.Text[:remaining])
+				break
+			}
 			assembled.WriteString(block.Text)
 		}
 	}
