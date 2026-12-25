@@ -8,6 +8,7 @@ import dataclasses
 import hashlib
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -92,7 +93,10 @@ def keep_apart(file: Path, config: dict) -> None:
         for key in ('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill', 'texts'):
             if old.get(key) != config[key]:
                 raise SystemExit(f'{file.parent.name} holds runs with {key} {old.get(key)}, not {config[key]}. Use another --name.')
-    file.write_text(json.dumps(config), encoding='utf-8')
+    # Two harnesses may add runs to one name at the same time.
+    part = file.with_name(f'{file.name}.{os.getpid()}')
+    part.write_text(json.dumps(config), encoding='utf-8')
+    os.replace(part, file)
 
 
 def regrade(out: Path, args: argparse.Namespace) -> list[dict]:
