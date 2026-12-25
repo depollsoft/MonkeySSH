@@ -58,7 +58,7 @@ void registerSshExecQueueCrashlyticsTests() {
       );
 
       final queries = <String, Future<Object?> Function(SshSession)>{
-        'foregroundSessionName': service.foregroundSessionName,
+        'currentSessionName': service.currentSessionName,
         'currentPaneContext': (session) =>
             service.currentPaneContext(session, 'main'),
       };
