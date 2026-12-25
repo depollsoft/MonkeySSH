@@ -834,7 +834,7 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request'", tuning['if'])
         self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', tuning['if'])
         self.assertIn("contains(github.event.pull_request.body, '[benchmark-writeback]')", tuning['if'])
-        self.assertIn("contains(fromJSON('[1,3,5,7,9]'), matrix.shard-index)", tuning['if'])
+        self.assertIn("contains(fromJSON('[1,3,5,7,9,11,13,15]'), matrix.shard-index)", tuning['if'])
         setup = next(s for s in steps if s.get('uses') == '$/.github/actions/flutter-setup')
         self.assertLess(steps.index(tuning), steps.index(setup))
 
@@ -910,10 +910,10 @@ class WorkflowContractsTest(unittest.TestCase):
     def test_shards_use_the_whole_runner_and_no_build_artifacts_are_uploaded(self):
         jobs = self.workflows['ci.yml']['jobs']
         self.assertEqual(jobs['test']['runs-on'], 'ubuntu-latest')
-        self.assertEqual(jobs['test']['strategy']['matrix']['shard-index'], list(range(10)))
-        self.assertIn('Shard ${{ matrix.shard-index }}/10', jobs['test']['name'])
+        self.assertEqual(jobs['test']['strategy']['matrix']['shard-index'], list(range(16)))
+        self.assertIn('Shard ${{ matrix.shard-index }}/16', jobs['test']['name'])
         shard = next(s for s in jobs['test']['steps'] if s.get('name') == 'Run tests')
-        self.assertIn('scripts/ci_test_shard.py --total-shards 10', shard['run'])
+        self.assertIn('scripts/ci_test_shard.py --total-shards 16', shard['run'])
         self.assertIn('flutter test --no-pub -j 4', shard['run'])
         # Lightweight gates and Flutter analyze/test run on free ubuntu-latest;
         # heavy Android/Linux builds stay on Ubicloud for 8-core compute + free
@@ -1741,8 +1741,8 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
 
         timings = json.loads((ROOT / 'scripts/ci_test_timings.json').read_text())
         self.assertTrue(timings)
-        shards_a = sharder.partition_shards(discovered, 10, test_root, ROOT, timings=timings)
-        shards_b = sharder.partition_shards(discovered[::-1], 10, test_root, ROOT, timings=timings)
+        shards_a = sharder.partition_shards(discovered, 16, test_root, ROOT, timings=timings)
+        shards_b = sharder.partition_shards(discovered[::-1], 16, test_root, ROOT, timings=timings)
         self.assertEqual(shards_a, shards_b)
 
         seen = []
@@ -1756,6 +1756,30 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         self.assertEqual(sorted(seen), expected)
         # LPT packing keeps shard weights tightly balanced.
         self.assertLessEqual(max(weights) - min(weights), max(weights) * 0.15)
+
+    def test_sliced_suites_have_an_entry_point_for_every_slice(self):
+        # A missing entry point would drop its slice of the tests in silence.
+        screens = ROOT / 'test/presentation/screens'
+        parts = {}
+        for path in screens.glob('terminal_screen*_test.dart'):
+            call = re.search(
+                r'registerTerminalScreenTests\(\s*partIndex: (\d+)(?:,\s*slice: (\d+))?(?:,\s*slices: (\d+))?,?\s*\)',
+                path.read_text(encoding='utf-8'))
+            if call:
+                part, index, count = (int(value or default) for value, default in zip(call.groups(), (0, 0, 1)))
+                parts.setdefault(part, []).append((index, count))
+        cases = (screens / 'terminal_screen_cases.dart').read_text(encoding='utf-8')
+        self.assertEqual(set(parts), {int(n) for n in re.findall(r'partIndex == (\d+)', cases)})
+        for part, slices in parts.items():
+            self.assertEqual(sorted(slices), [(i, len(slices)) for i in range(len(slices))], part)
+
+        chat = (ROOT / 'test/widget/agent_chat_screen_test.dart').read_text(encoding='utf-8')
+        count = int(re.search(r'TestSlice\(slice, count: (\d+)\)', chat)[1])
+        indexes = [
+            int(call[1]) for path in (ROOT / 'test/widget').glob('agent_chat_screen*_test.dart')
+            if (call := re.search(r'=> registerAgentChatScreenTests\(slice: (\d+)\)', path.read_text(encoding='utf-8')))
+        ]
+        self.assertEqual(sorted(indexes), list(range(count)))
 
     def test_ci_test_shard_uses_history_and_runs_slowest_first(self):
         # With identical source and misleading filenames, the longest
