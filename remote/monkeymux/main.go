@@ -11374,7 +11374,9 @@ func (s *muxServer) runShellCommandContextWithOptions(
 		return output.String(), 0, false, errRunCommandCanceled
 	}
 	exitCode := 0
-	if err != nil {
+	// ErrWaitDelay means that the command succeeded and left a background
+	// process holding its output.
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
 		} else {
