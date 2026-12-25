@@ -285,6 +285,54 @@ void main() {
     );
   });
 
+  testWidgets('says what becomes of the earlier messages', (tester) async {
+    Future<void> show(AcpThreadEarlierMessages? earlier) => tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          earlierMessages: earlier,
+          entries: [
+            for (var i = 0; i < 60; i++)
+              AcpStatusEntry(id: 'entry-$i', message: 'status $i'),
+          ],
+        ),
+      ),
+    );
+    Future<void> toTop() async {
+      final position = tester
+          .state<ScrollableState>(find.byType(Scrollable).first)
+          .position;
+      for (var i = 0; i < 10; i++) {
+        position.jumpTo(position.minScrollExtent);
+        await tester.pump();
+      }
+    }
+
+    var asked = 0;
+    await show(AcpThreadEarlierMessages(onLoad: () => asked++));
+    await toTop();
+    await tester.tap(find.text('Load earlier messages'));
+    expect(asked, 1);
+
+    await show(const AcpThreadEarlierMessages());
+    await toTop();
+    await tester.tap(find.text('Load earlier messages'));
+    expect(asked, 1);
+
+    await show(
+      const AcpThreadEarlierMessages(loading: true, waitsForAgent: true),
+    );
+    await toTop();
+    expect(
+      find.text('Earlier messages load once the agent is done'),
+      findsOneWidget,
+    );
+    expect(find.text('Load earlier messages'), findsNothing);
+
+    await show(null);
+    await toTop();
+    expect(find.textContaining('arlier messages'), findsNothing);
+  });
+
   testWidgets('uses a dense native transcript viewport', (tester) async {
     await tester.pumpWidget(
       wrap(

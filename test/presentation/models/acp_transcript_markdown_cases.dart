@@ -356,6 +356,19 @@ void registerAcpTranscriptMarkdownTests() {
       expect(header, contains('starts at the oldest message still loaded'));
     });
 
+    test('says when the host has earlier messages', () {
+      final gaps = acpTranscriptHistoryGaps(
+        fakeAcpSession().copyWith(earlierMessages: AcpEarlierMessages.onHost),
+      );
+      expect(gaps, {AcpTranscriptHistoryGap.notLoaded});
+      final export = _export(_conversation(), gaps: gaps);
+      expect(export.historyIncomplete, isTrue);
+      expect(
+        export.markdown.split('\n---\n').first,
+        contains('There may be earlier messages on the host'),
+      );
+    });
+
     test('exports child input and counts its attachments', () {
       final exported = _export([
         AcpSubagentTranscriptEntry(

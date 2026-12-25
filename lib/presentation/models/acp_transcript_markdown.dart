@@ -26,6 +26,9 @@ enum AcpTranscriptHistoryGap {
 
   /// The agent could not replay earlier messages into this view.
   unavailable,
+
+  /// Earlier messages are on the host and were not loaded.
+  notLoaded,
 }
 
 /// The history gaps [session] reports for its loaded transcript.
@@ -37,6 +40,8 @@ Set<AcpTranscriptHistoryGap> acpTranscriptHistoryGaps(
     AcpTranscriptHistoryGap.replayOverflow,
   if (session.warning?.kind == d.AcpSessionErrorKind.historyUnavailable)
     AcpTranscriptHistoryGap.unavailable,
+  if (session.earlierMessages != d.AcpEarlierMessages.none)
+    AcpTranscriptHistoryGap.notLoaded,
 };
 
 /// The conversation to export.
@@ -189,12 +194,16 @@ const _unavailableNote =
 const _replayOverflowNote =
     'The host’s replay buffer overflowed, so some earlier history never '
     'reached this device.';
+const _notLoadedNote =
+    'This device had only the end of the conversation when it was exported. '
+    'There may be earlier messages on the host.';
 const _trimmedNote =
     'Older messages were dropped, or long ones shortened, to stay within the '
     'app’s memory limit.';
 
 String _gapExplanation(Set<AcpTranscriptHistoryGap> gaps) => [
   if (gaps.contains(AcpTranscriptHistoryGap.unavailable)) _unavailableNote,
+  if (gaps.contains(AcpTranscriptHistoryGap.notLoaded)) _notLoadedNote,
   if (gaps.contains(AcpTranscriptHistoryGap.replayOverflow))
     _replayOverflowNote,
   if (gaps.contains(AcpTranscriptHistoryGap.trimmed)) _trimmedNote,

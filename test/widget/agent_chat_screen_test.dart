@@ -6585,6 +6585,68 @@ void main() {
     expect(chatOffersLatest(tester), isTrue);
   });
 
+  testWidgets('loads earlier messages from the top and keeps the place', (
+    tester,
+  ) async {
+    // The conversation has 60 messages. The chat opens with the last 30, and
+    // numbers what it has from the first one.
+    AcpSessionState chat(AcpEarlierMessages earlier, {int from = 30}) =>
+        fakeAcpSession(
+          timeline: AcpTimeline(
+            entries: [
+              for (var index = from; index < 60; index++)
+                AcpMessageEntry(
+                  order: index - from,
+                  role: AcpMessageRole.agent,
+                  content: [AcpTextContent('Response $index. ' * 12)],
+                ),
+            ],
+          ),
+        ).copyWith(earlierMessages: earlier);
+    final manager = FakeAcpSessionManager(
+      sessions: [chat(AcpEarlierMessages.onHost)],
+    );
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+    final button = find.text('Load earlier messages');
+    final scrollable = find.descendant(
+      of: find.byType(AcpMessageThread),
+      matching: find.byType(Scrollable),
+    );
+    final position = tester.state<ScrollableState>(scrollable.first).position;
+    for (var i = 0; i < 40 && button.hitTestable().evaluate().isEmpty; i++) {
+      await tester.drag(find.byType(AcpMessageThread), const Offset(0, 400));
+      await tester.pumpAndSettle();
+    }
+    final first = find.textContaining('Response 30.', findRichText: true);
+    expect(
+      tester.getRect(button).bottom,
+      lessThan(tester.getRect(first.first).top),
+    );
+    await tester.tap(button);
+    expect(manager.earlierMessageLoads, [
+      manager.state.sessions.single.key.value,
+    ]);
+
+    manager.emit(
+      AcpSessionManagerState(sessions: [chat(AcpEarlierMessages.loading)]),
+    );
+    await tester.pumpAndSettle();
+    expect(button, findsNothing);
+    expect(find.textContaining('Loading earlier messages'), findsOneWidget);
+    final top = tester.getRect(first.first).top;
+
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [chat(AcpEarlierMessages.none, from: 0)],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Loading earlier messages'), findsNothing);
+    expect(tester.getRect(first.first).top, closeTo(top, 1));
+    expect(position.extentBefore, greaterThan(400));
+  });
+
   group('the keyboard pushes the transcript up', () {
     Future<ScrollPosition> pumpChat(
       WidgetTester tester,

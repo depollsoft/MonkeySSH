@@ -3694,6 +3694,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 controller: _scroll,
                 maxContentWidth: measure,
                 bottomOverlayInset: bottomInset,
+                earlierMessages: _earlierMessages(session),
                 followTail: _autoScroll,
                 // Search steers the scroll position while it is open.
                 showsPromptRail: !_search.isOpen,
@@ -3914,6 +3915,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           .whenComplete(() => _subagentRoutes.remove(route)),
     );
   }
+
+  AcpThreadEarlierMessages? _earlierMessages(AcpSessionState session) =>
+      session.earlierMessages == AcpEarlierMessages.none
+      ? null
+      : AcpThreadEarlierMessages(
+          loading: session.earlierMessages == AcpEarlierMessages.loading,
+          waitsForAgent:
+              session.promptStatus != AcpPromptStatus.idle ||
+              session.backgroundWork.agentTurn,
+          onLoad:
+              session.attached && session.status == AcpConnectionStatus.ready
+              ? () => ref
+                    .read(acpSessionManagerProvider)
+                    .loadEarlierMessages(session.key)
+              : null,
+        );
 
   void _handleStickyPromptVisibilityChanged(bool visible) {
     if (_stickyPromptVisible == visible || !mounted) return;

@@ -210,6 +210,27 @@ const double _unreadDividerTopInset = 44;
 /// matching the chat's wide layout breakpoint.
 const double _unreadDividerWideWidth = 840;
 
+/// What a thread offers above its first entry when the conversation began
+/// before it.
+@immutable
+final class AcpThreadEarlierMessages {
+  /// Creates an offer to load the messages before the first entry.
+  const AcpThreadEarlierMessages({
+    this.loading = false,
+    this.waitsForAgent = false,
+    this.onLoad,
+  });
+
+  /// Whether the messages were asked for and are not here yet.
+  final bool loading;
+
+  /// Whether the agent is busy, and sends them only once it is done.
+  final bool waitsForAgent;
+
+  /// Asks for the messages. Null while that is not possible.
+  final VoidCallback? onLoad;
+}
+
 /// Where the "unread since you left" divider sits in a thread.
 @immutable
 final class AcpThreadUnreadDivider {
@@ -277,6 +298,7 @@ class AcpMessageThread extends StatefulWidget {
     this.awayFromLatest = false,
     this.onJumpToLatest,
     this.searchFocus,
+    this.earlierMessages,
     this.unreadDivider,
     this.unreadJumpSerial = 0,
     this.onUnreadDividerPositionChanged,
@@ -316,6 +338,10 @@ class AcpMessageThread extends StatefulWidget {
 
   /// Optional scroll physics.
   final ScrollPhysics? physics;
+
+  /// The messages from before [entries] that can be loaded, if there are any.
+  /// A shrink-wrapped thread does not show them.
+  final AcpThreadEarlierMessages? earlierMessages;
 
   /// Optional live indicator shown inline with a final usage entry, or below
   /// the last history entry, above any queued prompts.
@@ -680,7 +706,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         openedStackForEdit = true;
       }
     }
-    final synced = _syncThreadChildren();
+    final synced = _syncThreadChildren(
+      loadedAnew:
+          (oldWidget.earlierMessages?.loading ?? false) &&
+          widget.earlierMessages == null,
+    );
     if (!synced &&
         openedStackForEdit &&
         _anyQueuedEntryHasExpandedVirtualText()) {
@@ -847,7 +877,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     super.dispose();
   }
 
-  bool _syncThreadChildren() {
+  /// Builds the thread's children where the entries changed. With [loadedAnew]
+  /// they changed because the messages before them were loaded.
+  bool _syncThreadChildren({bool loadedAnew = false}) {
     final nextSplit = widget.unreadDivider?.entryIndex;
     final entriesChanged =
         !identical(_threadEntries, widget.entries) ||
@@ -855,11 +887,31 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (!entriesChanged) return false;
     final previousEntries = _threadEntries;
     final previousSplit = _splitBeforeEntryIndex;
-    final previousAnchor = _scrollAnchor;
+    var previousAnchor = _scrollAnchor;
     final previousRunStart = _anchorRunStartEntryIndex;
-    final lowestMaterializedEntryId = _earlierChildren.isEmpty
+    var lowestMaterializedEntryId = _earlierChildren.isEmpty
         ? null
         : _earlierChildren.last.entry.id;
+    if (loadedAnew && previousEntries != null) {
+      // Entries are numbered from the first one, so the same message now has
+      // another ID. It is as far from the end as it was.
+      String? idNow(String? id) {
+        final before = previousEntries.indexWhere((entry) => entry.id == id);
+        final index = widget.entries.length - previousEntries.length + before;
+        return before < 0 || index < 0 ? null : widget.entries[index].id;
+      }
+
+      if (previousAnchor case final anchor?) {
+        final id = idNow(anchor.entryId);
+        previousAnchor = id == null
+            ? null
+            : AcpThreadScrollAnchor(
+                entryId: id,
+                childKey: anchor.childKey.replaceFirst(anchor.entryId, id),
+              );
+      }
+      lowestMaterializedEntryId = idNow(lowestMaterializedEntryId);
+    }
     _threadEntries = widget.entries;
     _splitBeforeEntryIndex = nextSplit;
     _updateQueueMarkers();
@@ -901,8 +953,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
 
     if (previousAnchor != null) {
+      final anchorId = previousAnchor.entryId;
       final retainedEntry = widget.entries.indexWhere(
-        (entry) => entry.id == previousAnchor.entryId,
+        (entry) => entry.id == anchorId,
       );
       if (retainedEntry >= 0) {
         final runStart = acpGroupedRunStart(
@@ -3250,6 +3303,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         : null;
     _promptStops = _findPromptStops();
     final hasEarlierSliver = !widget.shrinkWrap && _hasEarlierChildren;
+    final earlierMessages = widget.shrinkWrap ? null : widget.earlierMessages;
     final hasFooterRow =
         widget.footer != null &&
         _firstQueuedEntryIndex == widget.entries.length &&
@@ -3356,6 +3410,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           ),
                     semanticChildCount: semanticChildCount,
                     slivers: [
+                      if (earlierMessages != null)
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(
+                            resolvedPadding.left + gutter,
+                            resolvedPadding.top,
+                            resolvedPadding.right + gutter,
+                            0,
+                          ),
+                          sliver: SliverToBoxAdapter(
+                            child: _EarlierMessagesRow(earlierMessages),
+                          ),
+                        ),
                       if (hasEarlierSliver)
                         SliverPadding(
                           padding: EdgeInsets.fromLTRB(
@@ -3766,6 +3832,49 @@ class _SearchMatchHighlight extends StatelessWidget {
         ),
         child,
       ],
+    );
+  }
+}
+
+/// The button above the first message that loads the ones before it, or what
+/// became of the request.
+class _EarlierMessagesRow extends StatelessWidget {
+  const _EarlierMessagesRow(this.earlier);
+
+  final AcpThreadEarlierMessages earlier;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    if (!earlier.loading) {
+      return Center(
+        child: TextButton.icon(
+          key: const ValueKey('acp-load-earlier-messages'),
+          onPressed: earlier.onLoad,
+          icon: const Icon(Icons.history, size: 18),
+          label: const Text('Load earlier messages'),
+        ),
+      );
+    }
+    // No spinner: a load can take minutes, and this is mostly out of sight.
+    return Semantics(
+      key: const ValueKey('acp-loading-earlier-messages'),
+      liveRegion: true,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 48),
+        child: Center(
+          child: Text(
+            earlier.waitsForAgent
+                ? 'Earlier messages load once the agent is done'
+                : 'Loading earlier messages. New prompts wait until then.',
+            textAlign: TextAlign.center,
+            style: FluttyTheme.monoStyle.copyWith(
+              fontSize: 12,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
