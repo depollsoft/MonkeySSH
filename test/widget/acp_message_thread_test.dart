@@ -32,6 +32,7 @@ import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/viewport_end_anchored_scroll_physics.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
@@ -63,6 +64,95 @@ Widget wrap(
     child: Scaffold(body: child),
   ),
 );
+
+String longResponse(String label, {int paragraphs = 18}) => List.generate(
+  paragraphs,
+  (index) => '$label response paragraph $index with enough text to wrap.',
+).join('\n\n');
+
+final twoExchanges = [
+  AcpUserPromptEntry(
+    id: 'u1',
+    parts: const [AcpTextPart('first user request')],
+  ),
+  AcpAssistantMessageEntry(id: 'a1', markdown: longResponse('first')),
+  AcpUserPromptEntry(
+    id: 'u2',
+    parts: const [AcpTextPart('second user request')],
+  ),
+  AcpAssistantMessageEntry(id: 'a2', markdown: longResponse('second')),
+];
+
+/// A queued prompt with one text part.
+AcpUserPromptEntry queuedPrompt(String id, String localId, String text) =>
+    AcpUserPromptEntry(
+      id: id,
+      localMessageId: localId,
+      queued: true,
+      parts: [AcpTextPart(text)],
+    );
+
+AcpThreadSearchFocus focusOn(AcpTranscriptMatch match, {required int serial}) =>
+    AcpThreadSearchFocus(
+      entryIndex: match.entryIndex,
+      childKey: match.childKey,
+      entryId: match.entryId,
+      serial: serial,
+    );
+
+/// A thread in a top-aligned box as tall as [height]. Every change of height
+/// builds a new thread.
+Widget resizable(
+  ValueNotifier<double> height,
+  AcpMessageThread Function() thread,
+) => ValueListenableBuilder<double>(
+  valueListenable: height,
+  builder: (_, value, _) => Align(
+    alignment: Alignment.topCenter,
+    child: SizedBox(height: value, child: thread()),
+  ),
+);
+
+Finder bubbleBoxOf(Key childKey) => find
+    .descendant(
+      of: find.byKey(childKey),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is DecoratedBox &&
+            widget.decoration is ShapeDecoration &&
+            (widget.decoration as ShapeDecoration).shape
+                is AcpUserPromptBubbleShape,
+      ),
+    )
+    .first;
+
+FixedScrollMetrics metrics({
+  required double pixels,
+  double viewport = 300,
+  double min = 0,
+  double max = 700,
+}) => FixedScrollMetrics(
+  minScrollExtent: min,
+  maxScrollExtent: max,
+  pixels: pixels,
+  viewportDimension: viewport,
+  axisDirection: AxisDirection.down,
+  devicePixelRatio: 1,
+);
+
+extension on ViewportEndAnchoredScrollPhysics {
+  double adjust(
+    FixedScrollMetrics oldPosition,
+    FixedScrollMetrics newPosition, {
+    bool isScrolling = false,
+    double velocity = 0,
+  }) => adjustPositionForNewDimensions(
+    oldPosition: oldPosition,
+    newPosition: newPosition,
+    isScrolling: isScrolling || velocity != 0,
+    velocity: velocity,
+  );
+}
 
 void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
@@ -423,23 +513,6 @@ void main() {
   });
 
   group('reading column', () {
-    String longResponse(String label) => List.generate(
-      18,
-      (index) => '$label response paragraph $index with enough text to wrap.',
-    ).join('\n\n');
-    final entries = [
-      AcpUserPromptEntry(
-        id: 'u1',
-        parts: const [AcpTextPart('first user request')],
-      ),
-      AcpAssistantMessageEntry(id: 'a1', markdown: longResponse('first')),
-      AcpUserPromptEntry(
-        id: 'u2',
-        parts: const [AcpTextPart('second user request')],
-      ),
-      AcpAssistantMessageEntry(id: 'a2', markdown: longResponse('second')),
-    ];
-
     /// Pumps a thread [width] wide whose content is capped at 400, scrolled
     /// until the first prompt is pinned and the prompt navigation shows.
     Future<void> pumpScrolled(WidgetTester tester, double width) async {
@@ -449,7 +522,10 @@ void main() {
           size: Size(width, 800),
           SizedBox(
             height: 240,
-            child: AcpMessageThread(entries: entries, maxContentWidth: 400),
+            child: AcpMessageThread(
+              entries: twoExchanges,
+              maxContentWidth: 400,
+            ),
           ),
         ),
       );
@@ -468,6 +544,46 @@ void main() {
         find.byKey(const ValueKey('acp-sticky-user-prompt')),
         findsOneWidget,
       );
+    }
+
+    /// Pumps a thread beside a vertical bar whose [freeBand] could hold the
+    /// prompt navigation, scrolled until the navigation shows.
+    Future<({ScrollController controller, Rect threadRect, Rect navRect})>
+    pumpInVerticalBar(WidgetTester tester, Rect freeBand) async {
+      const windowSize = Size(466, 678);
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await useSurfaceSize(tester, windowSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.light,
+          home: VerticalBarRailSpaceScope(
+            freeBand: freeBand,
+            child: Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.only(right: 84),
+                child: AcpMessageThread(
+                  entries: twoExchanges,
+                  controller: controller,
+                  maxContentWidth: 400,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      // Drag upward so prompt navigation fades in.
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      final threadRect = tester.getRect(find.byType(AcpMessageThread));
+      final navRect = tester.getRect(
+        find.byKey(const ValueKey('acp-user-prompt-navigation')),
+      );
+      return (controller: controller, threadRect: threadRect, navRect: navRect);
     }
 
     testWidgets('centres capped content in a wider viewport', (tester) async {
@@ -574,39 +690,10 @@ void main() {
     testWidgets(
       'places prompt navigation in the vertical bar gutter when it fits',
       (tester) async {
-        const windowSize = Size(466, 678);
         const freeBand = Rect.fromLTRB(396, 226, 440, 384);
-        final controller = ScrollController();
-        addTearDown(controller.dispose);
-        await useSurfaceSize(tester, windowSize);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.light,
-            home: VerticalBarRailSpaceScope(
-              freeBand: freeBand,
-              child: Scaffold(
-                body: Padding(
-                  padding: const EdgeInsets.only(right: 84),
-                  child: AcpMessageThread(
-                    entries: entries,
-                    controller: controller,
-                    maxContentWidth: 400,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pump();
-        // Drag upward so prompt navigation fades in.
-        await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 200));
-
-        final threadRect = tester.getRect(find.byType(AcpMessageThread));
-        final navRect = tester.getRect(
-          find.byKey(const ValueKey('acp-user-prompt-navigation')),
+        final (:controller, :threadRect, :navRect) = await pumpInVerticalBar(
+          tester,
+          freeBand,
         );
         expect(navRect.left, greaterThanOrEqualTo(threadRect.right));
         expect(navRect.center.dx, closeTo(freeBand.center.dx, 0.01));
@@ -625,39 +712,9 @@ void main() {
       'keeps prompt navigation inside the viewport when the vertical bar band '
       'is too short',
       (tester) async {
-        const windowSize = Size(466, 678);
-        const shortBand = Rect.fromLTRB(396, 226, 440, 266);
-        final controller = ScrollController();
-        addTearDown(controller.dispose);
-        await tester.binding.setSurfaceSize(windowSize);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.light,
-            home: VerticalBarRailSpaceScope(
-              freeBand: shortBand,
-              child: Scaffold(
-                body: Padding(
-                  padding: const EdgeInsets.only(right: 84),
-                  child: AcpMessageThread(
-                    entries: entries,
-                    controller: controller,
-                    maxContentWidth: 400,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 200));
-
-        final threadRect = tester.getRect(find.byType(AcpMessageThread));
-        final navRect = tester.getRect(
-          find.byKey(const ValueKey('acp-user-prompt-navigation')),
+        final (controller: _, :threadRect, :navRect) = await pumpInVerticalBar(
+          tester,
+          const Rect.fromLTRB(396, 226, 440, 266),
         );
         expect(navRect.right, lessThanOrEqualTo(threadRect.right));
         await tester.pump(const Duration(seconds: 4));
@@ -709,34 +766,13 @@ void main() {
     tester,
   ) async {
     final controller = ScrollController();
-    String longResponse(String label) => List.generate(
-      18,
-      (index) => '$label response paragraph $index with enough text to wrap.',
-    ).join('\n\n');
     await tester.pumpWidget(
       wrap(
         SizedBox(
           height: 240,
           child: AcpMessageThread(
             controller: controller,
-            entries: [
-              AcpUserPromptEntry(
-                id: 'u1',
-                parts: const [AcpTextPart('first user request')],
-              ),
-              AcpAssistantMessageEntry(
-                id: 'a1',
-                markdown: longResponse('first'),
-              ),
-              AcpUserPromptEntry(
-                id: 'u2',
-                parts: const [AcpTextPart('second user request')],
-              ),
-              AcpAssistantMessageEntry(
-                id: 'a2',
-                markdown: longResponse('second'),
-              ),
-            ],
+            entries: twoExchanges,
           ),
         ),
       ),
@@ -979,18 +1015,9 @@ void main() {
         StatefulBuilder(
           builder: (context, setState) {
             setEntries = setState;
-            return ValueListenableBuilder<double>(
-              valueListenable: height,
-              builder: (_, value, _) => Align(
-                alignment: Alignment.topCenter,
-                child: SizedBox(
-                  height: value,
-                  child: AcpMessageThread(
-                    controller: controller,
-                    entries: shown,
-                  ),
-                ),
-              ),
+            return resizable(
+              height,
+              () => AcpMessageThread(controller: controller, entries: shown),
             );
           },
         ),
@@ -1051,15 +1078,9 @@ void main() {
     ];
     await tester.pumpWidget(
       wrap(
-        ValueListenableBuilder<double>(
-          valueListenable: height,
-          builder: (_, value, _) => Align(
-            alignment: Alignment.topCenter,
-            child: SizedBox(
-              height: value,
-              child: AcpMessageThread(controller: controller, entries: entries),
-            ),
-          ),
+        resizable(
+          height,
+          () => AcpMessageThread(controller: controller, entries: entries),
         ),
       ),
     );
@@ -1104,22 +1125,16 @@ void main() {
     ];
     await tester.pumpWidget(
       wrap(
-        ValueListenableBuilder<double>(
-          valueListenable: height,
-          builder: (_, value, _) => Align(
-            alignment: Alignment.topCenter,
-            child: SizedBox(
-              height: value,
-              child: AcpMessageThread(
-                controller: controller,
-                entries: entries,
-                searchFocus: const AcpThreadSearchFocus(
-                  entryIndex: 20,
-                  childKey: 'top-status-20',
-                  entryId: 'top-status-20',
-                  serial: 1,
-                ),
-              ),
+        resizable(
+          height,
+          () => AcpMessageThread(
+            controller: controller,
+            entries: entries,
+            searchFocus: const AcpThreadSearchFocus(
+              entryIndex: 20,
+              childKey: 'top-status-20',
+              entryId: 'top-status-20',
+              serial: 1,
             ),
           ),
         ),
@@ -1154,30 +1169,24 @@ void main() {
     addTearDown(height.dispose);
     await tester.pumpWidget(
       wrap(
-        ValueListenableBuilder<double>(
-          valueListenable: height,
-          builder: (_, value, _) => Align(
-            alignment: Alignment.topCenter,
-            child: SizedBox(
-              height: value,
-              child: AcpMessageThread(
-                controller: controller,
-                entries: [
-                  for (var index = 0; index < 60; index++)
-                    AcpStatusEntry(
-                      id: 'end-status-$index',
-                      message: 'status $index',
-                    ),
-                ],
-                // Too near the end to reach the top, so the reveal stops at
-                // the end.
-                searchFocus: const AcpThreadSearchFocus(
-                  entryIndex: 58,
-                  childKey: 'end-status-58',
-                  entryId: 'end-status-58',
-                  serial: 1,
+        resizable(
+          height,
+          () => AcpMessageThread(
+            controller: controller,
+            entries: [
+              for (var index = 0; index < 60; index++)
+                AcpStatusEntry(
+                  id: 'end-status-$index',
+                  message: 'status $index',
                 ),
-              ),
+            ],
+            // Too near the end to reach the top, so the reveal stops at
+            // the end.
+            searchFocus: const AcpThreadSearchFocus(
+              entryIndex: 58,
+              childKey: 'end-status-58',
+              entryId: 'end-status-58',
+              serial: 1,
             ),
           ),
         ),
@@ -1206,23 +1215,17 @@ void main() {
         StatefulBuilder(
           builder: (context, setState) {
             setEntries = setState;
-            return ValueListenableBuilder<double>(
-              valueListenable: height,
-              builder: (_, value, _) => Align(
-                alignment: Alignment.topCenter,
-                child: SizedBox(
-                  height: value,
-                  child: AcpMessageThread(
-                    controller: controller,
-                    entries: [
-                      for (var index = 0; index < count; index++)
-                        AcpStatusEntry(
-                          id: 'jump-status-$index',
-                          message: 'status $index',
-                        ),
-                    ],
-                  ),
-                ),
+            return resizable(
+              height,
+              () => AcpMessageThread(
+                controller: controller,
+                entries: [
+                  for (var index = 0; index < count; index++)
+                    AcpStatusEntry(
+                      id: 'jump-status-$index',
+                      message: 'status $index',
+                    ),
+                ],
               ),
             );
           },
@@ -1261,22 +1264,16 @@ void main() {
     Future<void> reveal(int index) async {
       await tester.pumpWidget(
         wrap(
-          ValueListenableBuilder<double>(
-            valueListenable: height,
-            builder: (_, value, _) => Align(
-              alignment: Alignment.topCenter,
-              child: SizedBox(
-                height: value,
-                child: AcpMessageThread(
-                  controller: controller,
-                  entries: entries,
-                  searchFocus: AcpThreadSearchFocus(
-                    entryIndex: index,
-                    childKey: 'close-status-$index',
-                    entryId: 'close-status-$index',
-                    serial: index,
-                  ),
-                ),
+          resizable(
+            height,
+            () => AcpMessageThread(
+              controller: controller,
+              entries: entries,
+              searchFocus: AcpThreadSearchFocus(
+                entryIndex: index,
+                childKey: 'close-status-$index',
+                entryId: 'close-status-$index',
+                serial: index,
               ),
             ),
           ),
@@ -1325,22 +1322,16 @@ void main() {
     Future<void> pumpThread(int dividerIndex, int jumpSerial) =>
         tester.pumpWidget(
           wrap(
-            ValueListenableBuilder<double>(
-              valueListenable: height,
-              builder: (_, value, _) => Align(
-                alignment: Alignment.topCenter,
-                child: SizedBox(
-                  height: value,
-                  child: AcpMessageThread(
-                    controller: controller,
-                    entries: entries,
-                    unreadDivider: AcpThreadUnreadDivider(
-                      entryIndex: dividerIndex,
-                      earlierHistoryUnavailable: false,
-                    ),
-                    unreadJumpSerial: jumpSerial,
-                  ),
+            resizable(
+              height,
+              () => AcpMessageThread(
+                controller: controller,
+                entries: entries,
+                unreadDivider: AcpThreadUnreadDivider(
+                  entryIndex: dividerIndex,
+                  earlierHistoryUnavailable: false,
                 ),
+                unreadJumpSerial: jumpSerial,
               ),
             ),
           ),
@@ -1387,29 +1378,7 @@ void main() {
   test('viewport-end anchoring anchors a resize once and leaves an animating '
       'or overscrolled position to the parent physics', () {
     const physics = ViewportEndAnchoredScrollPhysics();
-    FixedScrollMetrics metrics({
-      required double pixels,
-      double viewport = 300,
-      double max = 700,
-    }) => FixedScrollMetrics(
-      minScrollExtent: 0,
-      maxScrollExtent: max,
-      pixels: pixels,
-      viewportDimension: viewport,
-      axisDirection: AxisDirection.down,
-      devicePixelRatio: 1,
-    );
-    double adjust(
-      FixedScrollMetrics oldPosition,
-      FixedScrollMetrics newPosition, {
-      bool isScrolling = false,
-      double velocity = 0,
-    }) => physics.adjustPositionForNewDimensions(
-      oldPosition: oldPosition,
-      newPosition: newPosition,
-      isScrolling: isScrolling || velocity != 0,
-      velocity: velocity,
-    );
+    final adjust = physics.adjust;
     FixedScrollMetrics atEnd() => metrics(pixels: 500, viewport: 500, max: 500);
 
     final settled = atEnd();
@@ -1469,30 +1438,7 @@ void main() {
     final physics = ViewportEndAnchoredScrollPhysics(
       followsContentEnd: () => follow,
     );
-    FixedScrollMetrics metrics({
-      required double pixels,
-      double viewport = 360,
-      double min = 0,
-      double max = 500,
-    }) => FixedScrollMetrics(
-      minScrollExtent: min,
-      maxScrollExtent: max,
-      pixels: pixels,
-      viewportDimension: viewport,
-      axisDirection: AxisDirection.down,
-      devicePixelRatio: 1,
-    );
-    double adjust(
-      FixedScrollMetrics oldPosition,
-      FixedScrollMetrics newPosition, {
-      bool isScrolling = false,
-      double velocity = 0,
-    }) => physics.adjustPositionForNewDimensions(
-      oldPosition: oldPosition,
-      newPosition: newPosition,
-      isScrolling: isScrolling || velocity != 0,
-      velocity: velocity,
-    );
+    final adjust = physics.adjust;
 
     // First overflow (0 -> >0) and incremental growth while at the end pin on
     // the same layout pass.
@@ -2826,19 +2772,6 @@ void main() {
       expect(expandedCopySize.width, greaterThanOrEqualTo(48));
       expect(expandedCopySize.height, greaterThanOrEqualTo(48));
 
-      Finder bubbleBoxOf(Key childKey) => find
-          .descendant(
-            of: find.byKey(childKey),
-            matching: find.byWidgetPredicate(
-              (widget) =>
-                  widget is DecoratedBox &&
-                  widget.decoration is ShapeDecoration &&
-                  (widget.decoration as ShapeDecoration).shape
-                      is AcpUserPromptBubbleShape,
-            ),
-          )
-          .first;
-
       AcpUserPromptBubbleShape shapeOf(Key childKey) {
         final box = tester.widget<DecoratedBox>(bubbleBoxOf(childKey));
         return (box.decoration as ShapeDecoration).shape
@@ -2965,19 +2898,6 @@ void main() {
         ),
       );
       await tester.pump();
-
-      Finder bubbleBoxOf(Key childKey) => find
-          .descendant(
-            of: find.byKey(childKey),
-            matching: find.byWidgetPredicate(
-              (widget) =>
-                  widget is DecoratedBox &&
-                  widget.decoration is ShapeDecoration &&
-                  (widget.decoration as ShapeDecoration).shape
-                      is AcpUserPromptBubbleShape,
-            ),
-          )
-          .first;
 
       // Collapsed: short intro and collapsed card have identical bubble bounds.
       final introCollapsed = tester.getRect(
@@ -3110,12 +3030,7 @@ void main() {
             height: 300,
             child: AcpMessageThread(
               entries: entries,
-              searchFocus: AcpThreadSearchFocus(
-                entryIndex: part2Match.entryIndex,
-                childKey: part2Match.childKey,
-                entryId: part2Match.entryId,
-                serial: 1,
-              ),
+              searchFocus: focusOn(part2Match, serial: 1),
             ),
           ),
         ),
@@ -3145,12 +3060,7 @@ void main() {
             height: 300,
             child: AcpMessageThread(
               entries: entries,
-              searchFocus: AcpThreadSearchFocus(
-                entryIndex: part0Match.entryIndex,
-                childKey: part0Match.childKey,
-                entryId: part0Match.entryId,
-                serial: 2,
-              ),
+              searchFocus: focusOn(part0Match, serial: 2),
             ),
           ),
         ),
@@ -3374,10 +3284,6 @@ void main() {
       120,
       (index) => 'diagnostic line $index: state and timing details',
     ).join('\n');
-    String response(String label) => List.generate(
-      20,
-      (index) => '$label response paragraph $index with enough text to wrap.',
-    ).join('\n\n');
     await tester.pumpWidget(
       wrap(
         SizedBox(
@@ -3392,7 +3298,7 @@ void main() {
               ),
               AcpAssistantMessageEntry(
                 id: 'answer-1',
-                markdown: response('first'),
+                markdown: longResponse('first', paragraphs: 20),
               ),
               AcpUserPromptEntry(
                 id: 'prompt-2',
@@ -3400,7 +3306,7 @@ void main() {
               ),
               AcpAssistantMessageEntry(
                 id: 'answer-2',
-                markdown: response('second'),
+                markdown: longResponse('second', paragraphs: 20),
               ),
               AcpUserPromptEntry(
                 id: 'prompt-3',
@@ -3408,7 +3314,7 @@ void main() {
               ),
               AcpAssistantMessageEntry(
                 id: 'answer-3',
-                markdown: response('third'),
+                markdown: longResponse('third', paragraphs: 20),
               ),
             ],
           ),
@@ -3572,16 +3478,7 @@ void main() {
       (tester) async {
         final links = <String>[];
         String? copied;
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          (_) async => null,
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            null,
-          ),
-        );
+        recordPlatformCalls('Clipboard.setData');
         await tester.pumpWidget(
           wrap(
             AcpMessageThread(
@@ -3885,24 +3782,9 @@ void main() {
         wrap(
           AcpMessageThread(
             entries: [
-              AcpUserPromptEntry(
-                id: 'q1',
-                localMessageId: 'local-1',
-                queued: true,
-                parts: const [AcpTextPart('First follow up message')],
-              ),
-              AcpUserPromptEntry(
-                id: 'q2',
-                localMessageId: 'local-2',
-                queued: true,
-                parts: const [AcpTextPart('Second follow up message')],
-              ),
-              AcpUserPromptEntry(
-                id: 'q3',
-                localMessageId: 'local-3',
-                queued: true,
-                parts: const [AcpTextPart('Third follow up message')],
-              ),
+              queuedPrompt('q1', 'local-1', 'First follow up message'),
+              queuedPrompt('q2', 'local-2', 'Second follow up message'),
+              queuedPrompt('q3', 'local-3', 'Third follow up message'),
             ],
             onSteerQueuedPrompt: (_) {},
             onEditQueuedPrompt: (_) {},
@@ -4033,12 +3915,7 @@ void main() {
     String? steered;
     final entries = [
       AcpUserPromptEntry(id: 'sent', parts: const [AcpTextPart('first')]),
-      AcpUserPromptEntry(
-        id: 'msg-2',
-        localMessageId: 'local-2',
-        queued: true,
-        parts: const [AcpTextPart('follow up')],
-      ),
+      queuedPrompt('msg-2', 'local-2', 'follow up'),
     ];
     await tester.pumpWidget(
       wrap(
@@ -4079,14 +3956,7 @@ void main() {
   });
 
   group('queued item keeps its height when steering starts', () {
-    final entries = [
-      AcpUserPromptEntry(
-        id: 'msg',
-        localMessageId: 'local',
-        queued: true,
-        parts: const [AcpTextPart('follow up')],
-      ),
-    ];
+    final entries = [queuedPrompt('msg', 'local', 'follow up')];
     Widget thread({
       required double width,
       double textScale = 1,
@@ -4228,14 +4098,7 @@ void main() {
       'steering', (tester) async {
     String? edited;
     String? cancelled;
-    final entries = [
-      AcpUserPromptEntry(
-        id: 'msg-1',
-        localMessageId: 'local-1',
-        queued: true,
-        parts: const [AcpTextPart('follow up')],
-      ),
-    ];
+    final entries = [queuedPrompt('msg-1', 'local-1', 'follow up')];
     await tester.pumpWidget(
       wrap(
         AcpMessageThread(
@@ -4263,14 +4126,7 @@ void main() {
 
   testWidgets('queued message highlights editing state and hides all actions '
       'while steering without jumping height', (tester) async {
-    final entries = [
-      AcpUserPromptEntry(
-        id: 'msg-1',
-        localMessageId: 'local-1',
-        queued: true,
-        parts: const [AcpTextPart('follow up')],
-      ),
-    ];
+    final entries = [queuedPrompt('msg-1', 'local-1', 'follow up')];
     Widget buildThread({String? editing, String? steering}) => wrap(
       AcpMessageThread(
         entries: entries,
@@ -4342,12 +4198,7 @@ void main() {
             ),
           ],
         ),
-        AcpUserPromptEntry(
-          id: 'q2',
-          localMessageId: 'local-2',
-          queued: true,
-          parts: const [AcpTextPart('Second follow-up')],
-        ),
+        queuedPrompt('q2', 'local-2', 'Second follow-up'),
       ];
       Widget buildThread({String? editing}) => wrap(
         AcpMessageThread(
@@ -4447,18 +4298,8 @@ void main() {
   testWidgets(
     'keeps stack expanded when head message dispatches and resets when empty',
     (tester) async {
-      final first = AcpUserPromptEntry(
-        id: 'q1',
-        localMessageId: 'local-1',
-        queued: true,
-        parts: const [AcpTextPart('first queued')],
-      );
-      final second = AcpUserPromptEntry(
-        id: 'q2',
-        localMessageId: 'local-2',
-        queued: true,
-        parts: const [AcpTextPart('second queued')],
-      );
+      final first = queuedPrompt('q1', 'local-1', 'first queued');
+      final second = queuedPrompt('q2', 'local-2', 'second queued');
 
       await tester.pumpWidget(wrap(AcpMessageThread(entries: [first, second])));
       await tester.tap(find.byKey(const ValueKey('acp-queued-stack-header')));
@@ -4510,18 +4351,8 @@ void main() {
         wrap(
           AcpMessageThread(
             entries: [
-              AcpUserPromptEntry(
-                id: 'q3',
-                localMessageId: 'local-3',
-                queued: true,
-                parts: const [AcpTextPart('fresh queued')],
-              ),
-              AcpUserPromptEntry(
-                id: 'q4',
-                localMessageId: 'local-4',
-                queued: true,
-                parts: const [AcpTextPart('hidden queued')],
-              ),
+              queuedPrompt('q3', 'local-3', 'fresh queued'),
+              queuedPrompt('q4', 'local-4', 'hidden queued'),
             ],
           ),
         ),
@@ -4535,18 +4366,8 @@ void main() {
   testWidgets('transcript search reveals a match inside a collapsed queued '
       'stack', (tester) async {
     final entries = <AcpTimelineEntry>[
-      AcpUserPromptEntry(
-        id: 'q1',
-        localMessageId: 'local-1',
-        queued: true,
-        parts: const [AcpTextPart('first item')],
-      ),
-      AcpUserPromptEntry(
-        id: 'q2',
-        localMessageId: 'local-2',
-        queued: true,
-        parts: const [AcpTextPart('needle inside second queued')],
-      ),
+      queuedPrompt('q1', 'local-1', 'first item'),
+      queuedPrompt('q2', 'local-2', 'needle inside second queued'),
     ];
 
     await tester.pumpWidget(wrap(AcpMessageThread(entries: entries)));
@@ -4559,12 +4380,7 @@ void main() {
       wrap(
         AcpMessageThread(
           entries: entries,
-          searchFocus: AcpThreadSearchFocus(
-            entryIndex: match.entryIndex,
-            childKey: match.childKey,
-            entryId: match.entryId,
-            serial: 1,
-          ),
+          searchFocus: focusOn(match, serial: 1),
         ),
       ),
     );
@@ -4593,12 +4409,7 @@ void main() {
           AcpTextPart(hugePaste),
         ],
       ),
-      AcpUserPromptEntry(
-        id: 'q2',
-        localMessageId: 'local-2',
-        queued: true,
-        parts: const [AcpTextPart('Then run the migration')],
-      ),
+      queuedPrompt('q2', 'local-2', 'Then run the migration'),
     ];
 
     await tester.pumpWidget(
@@ -4689,12 +4500,7 @@ void main() {
       expect(shouldCollapseAcpUserText(secondPaste), isTrue);
 
       final entries = <AcpTimelineEntry>[
-        AcpUserPromptEntry(
-          id: 'q1',
-          localMessageId: 'local-1',
-          queued: true,
-          parts: const [AcpTextPart('First queued message')],
-        ),
+        queuedPrompt('q1', 'local-1', 'First queued message'),
         AcpUserPromptEntry(
           id: 'q2',
           localMessageId: 'local-2',
@@ -4727,12 +4533,7 @@ void main() {
             height: 360,
             child: AcpMessageThread(
               entries: entries,
-              searchFocus: AcpThreadSearchFocus(
-                entryIndex: part2Match.entryIndex,
-                childKey: part2Match.childKey,
-                entryId: part2Match.entryId,
-                serial: 1,
-              ),
+              searchFocus: focusOn(part2Match, serial: 1),
             ),
           ),
         ),
@@ -4753,12 +4554,7 @@ void main() {
             height: 360,
             child: AcpMessageThread(
               entries: entries,
-              searchFocus: AcpThreadSearchFocus(
-                entryIndex: hugeMatch.entryIndex,
-                childKey: hugeMatch.childKey,
-                entryId: hugeMatch.entryId,
-                serial: 2,
-              ),
+              searchFocus: focusOn(hugeMatch, serial: 2),
             ),
           ),
         ),
@@ -4773,23 +4569,7 @@ void main() {
     'queued compact resource chip retains Copy path action and 48px touch '
     'targets',
     (tester) async {
-      String? clipboardText;
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            final args = call.arguments as Map<dynamic, dynamic>;
-            clipboardText = args['text'] as String?;
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
+      final clipboard = recordPlatformCalls('Clipboard.setData');
 
       AcpResourceRef? opened;
       AcpResourceRef? copied;
@@ -4845,7 +4625,9 @@ void main() {
 
       await tester.tap(copyInkWell);
       await tester.pump();
-      expect(clipboardText, 'file:///tmp/trace.log');
+      expect(clipboard, [
+        {'text': 'file:///tmp/trace.log'},
+      ]);
       expect(copied, resource);
     },
   );
@@ -4879,24 +4661,9 @@ void main() {
             (i) => 'Second reply line $i with enough text to scroll',
           ).join('\n\n'),
         ),
-        AcpUserPromptEntry(
-          id: 'q1',
-          localMessageId: 'local-q1',
-          queued: true,
-          parts: const [AcpTextPart('First queued prompt')],
-        ),
-        AcpUserPromptEntry(
-          id: 'q2',
-          localMessageId: 'local-q2',
-          queued: true,
-          parts: const [AcpTextPart('Second queued prompt')],
-        ),
-        AcpUserPromptEntry(
-          id: 'q3',
-          localMessageId: 'local-q3',
-          queued: true,
-          parts: const [AcpTextPart('Third queued prompt')],
-        ),
+        queuedPrompt('q1', 'local-q1', 'First queued prompt'),
+        queuedPrompt('q2', 'local-q2', 'Second queued prompt'),
+        queuedPrompt('q3', 'local-q3', 'Third queued prompt'),
       ];
 
       await tester.pumpWidget(
@@ -5109,24 +4876,9 @@ void main() {
             const AcpTextPart('needle_in_queued_part_9'),
           ],
         ),
-        AcpUserPromptEntry(
-          id: 'q2',
-          localMessageId: 'local-q2',
-          queued: true,
-          parts: const [AcpTextPart('Queued trailing message two')],
-        ),
-        AcpUserPromptEntry(
-          id: 'q3',
-          localMessageId: 'local-q3',
-          queued: true,
-          parts: const [AcpTextPart('Queued trailing message three')],
-        ),
-        AcpUserPromptEntry(
-          id: 'q4',
-          localMessageId: 'local-q4',
-          queued: true,
-          parts: const [AcpTextPart('Queued trailing message four')],
-        ),
+        queuedPrompt('q2', 'local-q2', 'Queued trailing message two'),
+        queuedPrompt('q3', 'local-q3', 'Queued trailing message three'),
+        queuedPrompt('q4', 'local-q4', 'Queued trailing message four'),
       ];
 
       final match = searchAcpTranscript(
@@ -5143,12 +4895,7 @@ void main() {
             child: AcpMessageThread(
               controller: controller,
               entries: entries,
-              searchFocus: AcpThreadSearchFocus(
-                entryIndex: match.entryIndex,
-                childKey: match.childKey,
-                entryId: match.entryId,
-                serial: 1,
-              ),
+              searchFocus: focusOn(match, serial: 1),
             ),
           ),
         ),
@@ -5186,12 +4933,7 @@ void main() {
         queued: true,
         parts: [AcpTextPart(hugePaste)],
       ),
-      AcpUserPromptEntry(
-        id: 'q2',
-        localMessageId: 'local-q2',
-        queued: true,
-        parts: const [AcpTextPart('Second queued follow-up')],
-      ),
+      queuedPrompt('q2', 'local-q2', 'Second queued follow-up'),
     ];
 
     await tester.pumpWidget(
@@ -5257,18 +4999,8 @@ void main() {
     'positions at narrow width and large text',
     (tester) async {
       final entries = <AcpTimelineEntry>[
-        AcpUserPromptEntry(
-          id: 'q1',
-          localMessageId: 'local-1',
-          queued: true,
-          parts: const [AcpTextPart('First follow-up while setting up')],
-        ),
-        AcpUserPromptEntry(
-          id: 'q2',
-          localMessageId: 'local-2',
-          queued: true,
-          parts: const [AcpTextPart('Second follow-up while setting up')],
-        ),
+        queuedPrompt('q1', 'local-1', 'First follow-up while setting up'),
+        queuedPrompt('q2', 'local-2', 'Second follow-up while setting up'),
       ];
 
       Widget buildThread({String? editing}) => wrap(
@@ -5684,50 +5416,23 @@ void main() {
       wrap(
         AcpMessageThread(
           entries: [
-            AcpToolCallEntry(
-              id: 't1',
-              toolCall: AcpToolCall(
-                id: 't1',
-                title: 'Read a.dart',
-                kind: AcpToolKind.read,
-                status: AcpToolStatus.completed,
-                locations: const [AcpToolLocation(path: 'lib/a.dart')],
-                rawOutput: 'alpha output',
+            for (final (id, file, word) in const [
+              ('t1', 'a', 'alpha'),
+              ('t2', 'b', 'beta'),
+              ('t3', 'c', 'gamma'),
+              ('t4', 'd', 'delta'),
+            ])
+              AcpToolCallEntry(
+                id: id,
+                toolCall: AcpToolCall(
+                  id: id,
+                  title: 'Read $file.dart',
+                  kind: AcpToolKind.read,
+                  status: AcpToolStatus.completed,
+                  locations: [AcpToolLocation(path: 'lib/$file.dart')],
+                  rawOutput: '$word output',
+                ),
               ),
-            ),
-            AcpToolCallEntry(
-              id: 't2',
-              toolCall: AcpToolCall(
-                id: 't2',
-                title: 'Read b.dart',
-                kind: AcpToolKind.read,
-                status: AcpToolStatus.completed,
-                locations: const [AcpToolLocation(path: 'lib/b.dart')],
-                rawOutput: 'beta output',
-              ),
-            ),
-            AcpToolCallEntry(
-              id: 't3',
-              toolCall: AcpToolCall(
-                id: 't3',
-                title: 'Read c.dart',
-                kind: AcpToolKind.read,
-                status: AcpToolStatus.completed,
-                locations: const [AcpToolLocation(path: 'lib/c.dart')],
-                rawOutput: 'gamma output',
-              ),
-            ),
-            AcpToolCallEntry(
-              id: 't4',
-              toolCall: AcpToolCall(
-                id: 't4',
-                title: 'Read d.dart',
-                kind: AcpToolKind.read,
-                status: AcpToolStatus.completed,
-                locations: const [AcpToolLocation(path: 'lib/d.dart')],
-                rawOutput: 'delta output',
-              ),
-            ),
           ],
         ),
       ),
@@ -5918,8 +5623,10 @@ void main() {
     (int, String)? lastVisibleWithInset;
 
     Widget buildThread({
+      required ScrollController controller,
       required double inset,
       required void Function(int, String) onLastVisible,
+      Key? key,
     }) => MaterialApp(
       theme: FluttyTheme.dark,
       home: Scaffold(
@@ -5927,6 +5634,7 @@ void main() {
           width: 390,
           height: 400,
           child: AcpMessageThread(
+            key: key,
             controller: controller,
             entries: entries,
             bottomOverlayInset: inset,
@@ -5938,6 +5646,7 @@ void main() {
 
     await tester.pumpWidget(
       buildThread(
+        controller: controller,
         inset: 0,
         onLastVisible: (index, id) => lastVisibleNoInset = (index, id),
       ),
@@ -5951,25 +5660,13 @@ void main() {
     // and its last visible entry.
     final insetController = ScrollController();
     addTearDown(insetController.dispose);
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: FluttyTheme.dark,
-        home: Scaffold(
-          body: SizedBox(
-            width: 390,
-            height: 400,
-            child: AcpMessageThread(
-              key: const ValueKey('inset-thread'),
-              controller: insetController,
-              entries: entries,
-              bottomOverlayInset: 180,
-              onLastVisibleEntryChanged: (index, id) =>
-                  lastVisibleWithInset = (index, id),
-            ),
-          ),
-        ),
-      ),
+    Widget insetThread(double inset) => buildThread(
+      key: const ValueKey('inset-thread'),
+      controller: insetController,
+      inset: inset,
+      onLastVisible: (index, id) => lastVisibleWithInset = (index, id),
     );
+    await tester.pumpWidget(insetThread(180));
     await tester.pumpAndSettle();
     expect(lastVisibleWithInset, isNotNull);
     expect(lastVisibleWithInset!.$1, lessThan(lastVisibleNoInset!.$1));
@@ -5981,47 +5678,11 @@ void main() {
     await tester.pumpAndSettle();
     final fromEnd = position.maxScrollExtent - position.pixels;
 
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: FluttyTheme.dark,
-        home: Scaffold(
-          body: SizedBox(
-            width: 390,
-            height: 400,
-            child: AcpMessageThread(
-              key: const ValueKey('inset-thread'),
-              controller: insetController,
-              entries: entries,
-              bottomOverlayInset: 240,
-              onLastVisibleEntryChanged: (index, id) =>
-                  lastVisibleWithInset = (index, id),
-            ),
-          ),
-        ),
-      ),
-    );
+    await tester.pumpWidget(insetThread(240));
     await tester.pump();
     expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
 
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: FluttyTheme.dark,
-        home: Scaffold(
-          body: SizedBox(
-            width: 390,
-            height: 400,
-            child: AcpMessageThread(
-              key: const ValueKey('inset-thread'),
-              controller: insetController,
-              entries: entries,
-              bottomOverlayInset: 120,
-              onLastVisibleEntryChanged: (index, id) =>
-                  lastVisibleWithInset = (index, id),
-            ),
-          ),
-        ),
-      ),
-    );
+    await tester.pumpWidget(insetThread(120));
     await tester.pump();
     expect(position.maxScrollExtent - position.pixels, closeTo(fromEnd, 1));
   });
