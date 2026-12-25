@@ -9627,7 +9627,6 @@ class _SessionController {
       return;
     }
     // Shown once the conversation has loaded, unless that already has it.
-    if (_heldRemotePrompts.length >= _maxHeldRemotePrompts) return;
     String? messageId;
     if (_historyLoadDone == null &&
         content.isNotEmpty &&
@@ -9637,12 +9636,31 @@ class _SessionController {
       _applyReceivedSessionUpdates();
       messageId = _appendRemotePrompt(content, peer);
     }
+    if (_heldRemotePrompts.length >= _maxHeldRemotePrompts) {
+      // One that is in the conversation needs only its withdrawal looked for.
+      final placed = _heldRemotePrompts.indexWhere(
+        (prompt) => prompt.messageId != null,
+      );
+      if (placed < 0) return;
+      final prompt = _heldRemotePrompts.removeAt(placed);
+      if (placed < _heldRemotePromptsBeforeLoad) _heldRemotePromptsBeforeLoad--;
+      _rememberPeerPrompt(prompt.requestId, prompt.messageId);
+    }
     _heldRemotePrompts.add((
       content: content,
       requestId: requestId,
       peer: peer,
       messageId: messageId,
     ));
+  }
+
+  /// Keeps which message a withdrawal of [requestId] takes out.
+  void _rememberPeerPrompt(Object? requestId, String? messageId) {
+    if (requestId == null || messageId == null) return;
+    while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
+      _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
+    }
+    _peerPromptMessageIds[requestId] = messageId;
   }
 
   String _appendRemotePrompt(
@@ -10357,12 +10375,7 @@ class _SessionController {
     if (messageId == null && content.isNotEmpty) {
       messageId = _appendRemotePrompt(content, peer);
     }
-    if (messageId != null && requestId != null) {
-      while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
-        _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
-      }
-      _peerPromptMessageIds[requestId] = messageId;
-    }
+    _rememberPeerPrompt(requestId, messageId);
     if (requestId != null && turnModelChange != null) {
       while (_peerPromptModelChanges.length >= _maxPeerPromptMessageIds) {
         _peerPromptModelChanges.remove(_peerPromptModelChanges.keys.first);
@@ -12559,7 +12572,11 @@ class _SessionController {
           _rewoundChildren.removeAll(_childrenBackInLoad ?? const {});
         }
         _childrenBackInLoad = null;
+        if (!hasHistory) _heldRemotePromptsBeforeLoad = 0;
       } else if (!revoked && replayed != null) {
+        // The conversation that stays has none of the prompts that came
+        // meanwhile.
+        _heldRemotePromptsBeforeLoad = 0;
         // Only the local answers survive a discarded replay. An adopted
         // replay already has them in order among the provider's messages.
         _timelineBuilder.retainQuestionResponsesFrom(replayed);
