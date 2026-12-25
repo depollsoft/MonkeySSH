@@ -73,23 +73,17 @@ const _posixSnapshotSegmentMaxBytes = 16 * 1024;
 /// metadata documents.
 const _posixSnapshotWholeFileMaxBytes = 16 * 1024;
 
-/// How a POSIX snapshot read of [fileCount] files is split and bounded.
+/// How many files one POSIX snapshot read command covers.
 ///
 /// [perFileBytes] is the most one file can return across its segments. A
 /// batch holds as many files as fit [_posixSnapshotBatchMaxBytes], and at most
 /// [_remoteFileSnapshotBatchSize].
 @visibleForTesting
-({int batchSize, int batchCount}) posixSnapshotBatches(
-  int fileCount, {
-  required int perFileBytes,
-}) {
-  final batchSize = (_posixSnapshotBatchMaxBytes ~/ math.max(1, perFileBytes))
-      .clamp(1, _remoteFileSnapshotBatchSize);
-  return (
-    batchSize: batchSize,
-    batchCount: (fileCount + batchSize - 1) ~/ batchSize,
-  );
-}
+int posixSnapshotBatchSize(int perFileBytes) =>
+    (_posixSnapshotBatchMaxBytes ~/ math.max(1, perFileBytes)).clamp(
+      1,
+      _remoteFileSnapshotBatchSize,
+    );
 
 /// Decodes the JSON object at the start of [text] when a byte limit cut the
 /// record short.
@@ -666,12 +660,8 @@ String? resolveTmuxAiSessionScopeWorkingDirectory({
   );
   if (liveScope != null) return liveScope;
 
-  final trimmedTmuxWorkingDirectory = _trimWorkingDirectory(
-    tmuxWorkingDirectory,
-  );
-  if (trimmedTmuxWorkingDirectory == null) return null;
   return resolveAgentSessionScopeWorkingDirectory(
-    activeWorkingDirectory: trimmedTmuxWorkingDirectory,
+    activeWorkingDirectory: tmuxWorkingDirectory,
     sessionWorkingDirectory: sessionWorkingDirectory,
   );
 }
@@ -1355,7 +1345,6 @@ class AgentSessionDiscoveryService {
           maxPerTool: maxPerTool,
           toolName: toolName,
           tools: tools,
-          previewOnly: toolName == null,
         );
         final pendingResults = <int, Future<_IndexedToolDiscoveryResult>>{
           for (var index = 0; index < discoveries.length; index++)
@@ -1559,7 +1548,6 @@ class AgentSessionDiscoveryService {
     required List<String> relatedWorkingDirectories,
     required int maxPerTool,
     required String? toolName,
-    required bool previewOnly,
     List<AgentLaunchTool>? tools,
   }) {
     final selectedTools = toolName != null
@@ -1569,8 +1557,8 @@ class AgentSessionDiscoveryService {
     final request = _AgentSessionDiscoveryRequest(
       workingDirectory: workingDirectory,
       relatedWorkingDirectories: relatedWorkingDirectories,
-      max: previewOnly ? 1 : maxPerTool,
-      previewOnly: toolName == null && previewOnly,
+      max: toolName == null ? 1 : maxPerTool,
+      previewOnly: toolName == null,
       allowAcpDiscovery: toolName != null,
     );
     return [
@@ -1854,8 +1842,6 @@ class AgentSessionDiscoveryService {
       max,
     );
   }
-
-  // ── Helpers ────────────────────────────────────────────────────────────
 
   /// Runs a POSIX discovery [command] and returns its stdout.
   ///
@@ -2355,10 +2341,7 @@ class AgentSessionDiscoveryService {
         : maxBytes == null
         ? _posixSnapshotWholeFileMaxBytes
         : maxBytes ~/ 2;
-    final batchSize = posixSnapshotBatches(
-      uniquePaths.length,
-      perFileBytes: perFileBytes,
-    ).batchSize;
+    final batchSize = posixSnapshotBatchSize(perFileBytes);
     final batches = await Future.wait([
       for (var start = 0; start < uniquePaths.length; start += batchSize)
         _exec(
@@ -2468,7 +2451,8 @@ class AgentSessionDiscoveryService {
       session,
       workingDirectory: workingDirectory,
     );
-    if (key.workingDirectory == null) {
+    final scopeDirectory = key.workingDirectory;
+    if (scopeDirectory == null) {
       return Future<List<String>>.value(const <String>[]);
     }
 
@@ -2484,7 +2468,7 @@ class AgentSessionDiscoveryService {
     }
 
     late final Future<List<String>> future;
-    future = _resolveRelatedWorkingDirectories(session, key.workingDirectory)
+    future = _resolveRelatedWorkingDirectories(session, scopeDirectory)
         .then((directories) {
           if (identical(_inFlightRelatedWorkingDirectories[key], future)) {
             _relatedWorkingDirectoriesCache[key] =
@@ -2506,34 +2490,31 @@ class AgentSessionDiscoveryService {
 
   Future<List<String>> _resolveRelatedWorkingDirectories(
     SshSession session,
-    String? workingDirectory,
+    String workingDirectory,
   ) async {
-    final trimmedWorkingDirectory = _trimWorkingDirectory(workingDirectory);
-    if (trimmedWorkingDirectory == null) return const <String>[];
-
     if (session.remoteIsWindows) {
       // The related-directory probe uses a POSIX `git ... worktree list`
       // pipeline that Windows shells cannot run. Use the pure-Dart heuristic
       // expansion instead of firing a failing exec on every discovery.
-      return buildRelatedWorkingDirectories(trimmedWorkingDirectory);
+      return buildRelatedWorkingDirectories(workingDirectory);
     }
 
     try {
       final gitOutput = await _exec(
         session,
         r'ROOT=$(git -C '
-        '${shellEscapePosix(trimmedWorkingDirectory)}'
+        '${shellEscapePosix(workingDirectory)}'
         ' rev-parse --show-toplevel 2>/dev/null) && '
         r'[ -n "$ROOT" ] && printf "root=%s\n" "$ROOT" && '
         'git -C '
-        '${shellEscapePosix(trimmedWorkingDirectory)}'
+        '${shellEscapePosix(workingDirectory)}'
         ' worktree list --porcelain 2>/dev/null',
         // Git sits in a stock tool directory; the login environment, which
         // is slow to source, would only delay every tool behind this probe.
         sourceProfile: false,
       );
       if (gitOutput.trim().isEmpty) {
-        return buildRelatedWorkingDirectories(trimmedWorkingDirectory);
+        return buildRelatedWorkingDirectories(workingDirectory);
       }
 
       String? gitRoot;
@@ -2547,12 +2528,12 @@ class AgentSessionDiscoveryService {
       }
 
       return buildRelatedWorkingDirectories(
-        trimmedWorkingDirectory,
+        workingDirectory,
         gitRoot: gitRoot,
         gitWorktreeRoots: parseGitWorktreeRoots(worktreeLines.toString()),
       );
     } on Object {
-      return buildRelatedWorkingDirectories(trimmedWorkingDirectory);
+      return buildRelatedWorkingDirectories(workingDirectory);
     }
   }
 
@@ -2585,13 +2566,10 @@ class AgentSessionDiscoveryService {
 
   static bool _matchesWorkingDirectory(
     String expectedDirectory,
-    String? sessionDirectory,
-  ) {
-    if (sessionDirectory == null || sessionDirectory.isEmpty) return false;
-    return sessionDirectory == expectedDirectory ||
-        _pathLastSegment(sessionDirectory) ==
-            _pathLastSegment(expectedDirectory);
-  }
+    String sessionDirectory,
+  ) =>
+      sessionDirectory == expectedDirectory ||
+      _pathLastSegment(sessionDirectory) == _pathLastSegment(expectedDirectory);
 }
 
 final _safeShellTokenPattern = RegExp(r'^[A-Za-z0-9_./:-]+$');

@@ -558,7 +558,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(failed.agentOrchestrator, isFalse);
     });
 
-    test('hostOrchestratorSyncProvider pushes updates only when '
+    test('hostOrchestratorPolicyCoordinatorProvider pushes updates only when '
         'agentOrchestrator changes', () async {
       final controller = StreamController<Map<int, HostAgentFeatures>>();
       addTearDown(controller.close);
@@ -595,7 +595,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       addTearDown(container.dispose);
 
       final sub = container.listen<void>(
-        hostOrchestratorSyncProvider,
+        hostOrchestratorPolicyCoordinatorProvider,
         (_, _) {},
       );
       addTearDown(sub.close);
@@ -627,7 +627,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       ).called(1);
     });
 
-    test('hostOrchestratorSyncProvider updates host-wide policy on SSH '
+    test('hostOrchestratorPolicyCoordinatorProvider updates host-wide policy on SSH '
         'connections without an attached MonkeyMux workspace', () async {
       final controller = StreamController<Map<int, HostAgentFeatures>>();
       addTearDown(controller.close);
@@ -662,7 +662,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       addTearDown(container.dispose);
 
       final sub = container.listen<void>(
-        hostOrchestratorSyncProvider,
+        hostOrchestratorPolicyCoordinatorProvider,
         (_, _) {},
       );
       addTearDown(sub.close);
@@ -704,7 +704,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       ).called(1);
     });
 
-    test('hostOrchestratorSyncProvider serializes per-host updates so a '
+    test('hostOrchestratorPolicyCoordinatorProvider serializes per-host updates so a '
         'delayed enable never overwrites a newer disable or stream error', () async {
       final controller = StreamController<Map<int, HostAgentFeatures>>();
       addTearDown(controller.close);
@@ -775,7 +775,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       addTearDown(container.dispose);
 
       final sub = container.listen<void>(
-        hostOrchestratorSyncProvider,
+        hostOrchestratorPolicyCoordinatorProvider,
         (_, _) {},
       );
       addTearDown(sub.close);
@@ -830,7 +830,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
     });
 
     test(
-      'hostOrchestratorSyncProvider syncs saved policy when a plain SSH '
+      'hostOrchestratorPolicyCoordinatorProvider syncs saved policy when a plain SSH '
       'session connects after an offline disable or before features load',
       () async {
         final controller = StreamController<Map<int, HostAgentFeatures>>();
@@ -873,7 +873,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         addTearDown(container.dispose);
 
         final sub = container.listen<void>(
-          hostOrchestratorSyncProvider,
+          hostOrchestratorPolicyCoordinatorProvider,
           (_, _) {},
         );
         addTearDown(sub.close);
@@ -921,7 +921,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       },
     );
 
-    test('hostOrchestratorSyncProvider queues connect sync when SSH connects '
+    test('hostOrchestratorPolicyCoordinatorProvider queues connect sync when SSH connects '
         'before the initial feature snapshot arrives', () async {
       final controller = StreamController<Map<int, HostAgentFeatures>>();
       addTearDown(controller.close);
@@ -959,7 +959,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       addTearDown(container.dispose);
 
       final sub = container.listen<void>(
-        hostOrchestratorSyncProvider,
+        hostOrchestratorPolicyCoordinatorProvider,
         (_, _) {},
       );
       addTearDown(sub.close);

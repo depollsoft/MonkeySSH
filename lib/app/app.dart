@@ -269,8 +269,8 @@ class _BackgroundLifecycleBridgeState
     // Keeps connected MonkeyMux workspaces synced when a host's orchestrator
     // setting changes. Using listenManual prevents Riverpod 3 from pausing
     // the provider while no widget watches it.
-    _hostOrchestratorSyncSubscription = ref.listenManual<void>(
-      hostOrchestratorSyncProvider,
+    _hostOrchestratorSyncSubscription = ref.listenManual(
+      hostOrchestratorPolicyCoordinatorProvider,
       (_, _) {},
     );
     // Registers the host handoff service with the session manager so direct

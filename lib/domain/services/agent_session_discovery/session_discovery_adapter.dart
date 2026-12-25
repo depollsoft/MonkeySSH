@@ -3,7 +3,6 @@ part of '../agent_session_discovery_service.dart';
 /// Per-request discovery context passed to each [_AgentSessionDiscoveryAdapter].
 @immutable
 final class _AgentSessionDiscoveryRequest {
-  /// Creates an immutable discovery request.
   const _AgentSessionDiscoveryRequest({
     required this.workingDirectory,
     required this.relatedWorkingDirectories,
@@ -18,7 +17,6 @@ final class _AgentSessionDiscoveryRequest {
   /// Related working directories (for example sibling git worktrees).
   final List<String> relatedWorkingDirectories;
 
-  /// Maximum number of sessions requested for this adapter.
   final int max;
 
   /// Whether only a lightweight preview (top session) is requested.
@@ -31,7 +29,6 @@ final class _AgentSessionDiscoveryRequest {
 /// Contract implemented by each coding agent's recent-session discovery
 /// adapter.
 abstract base class _AgentSessionDiscoveryAdapter {
-  /// Creates an [_AgentSessionDiscoveryAdapter].
   const _AgentSessionDiscoveryAdapter();
 
   /// Canonical agent identity this adapter discovers sessions for.
@@ -41,7 +38,6 @@ abstract base class _AgentSessionDiscoveryAdapter {
   /// readers (automatically added to the login environment capture).
   List<String> get requiredLoginEnvVars => const <String>[];
 
-  /// Discovers recent sessions for [tool] on [session].
   Future<_ToolDiscoveryResult> discover(
     AgentSessionDiscoveryService service,
     SshSession session,

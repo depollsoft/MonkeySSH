@@ -455,16 +455,6 @@ final hostOrchestratorPolicyCoordinatorProvider =
       return coordinator;
     });
 
-/// Keeps connected MonkeyMux hosts in sync when a host's workspace orchestrator
-/// setting changes (through Host Edit or backup import) or when SSH becomes
-/// reachable.
-///
-/// Listened to once at app startup via `ref.listenManual` so changes propagate
-/// even before any native chat is opened.
-final hostOrchestratorSyncProvider = Provider<void>((ref) {
-  ref.watch(hostOrchestratorPolicyCoordinatorProvider);
-});
-
 /// Pushes an updated per-host orchestrator setting to connected SSH sessions
 /// for a host, using attached MonkeyMux workspaces when present and falling
 /// back to a host-level helper command over reachable SSH connections (for
