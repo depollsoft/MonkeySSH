@@ -14,6 +14,25 @@ AcpContentChunkUpdate _chunk(String kind, String text, {String? messageId}) =>
       messageId: messageId,
     );
 
+/// An agent's `user_message` upsert, decoded from the wire.
+AcpSessionUpdate _userMessage(String id, String text) =>
+    AcpSessionUpdate.fromJson({
+      'sessionUpdate': 'user_message',
+      'messageId': id,
+      'content': [
+        {'type': 'text', 'text': text},
+      ],
+    });
+
+/// Each message's id with its joined text.
+List<(String?, String)> _messageTexts(AcpTimeline timeline) => [
+  for (final entry in timeline.entries.whereType<AcpMessageEntry>())
+    (
+      entry.messageId,
+      entry.content.whereType<AcpTextContent>().map((b) => b.text).join(),
+    ),
+];
+
 /// Applies every update in order and returns the final timeline snapshot.
 AcpTimeline _run(AcpTimelineBuilder builder, List<AcpSessionUpdate> updates) {
   for (final update in updates) {
@@ -2659,15 +2678,7 @@ void registerDomainModelsAcpTimelineTests() {
         expect(sent.queued, isFalse);
 
         // The agent's echo of it, which names it, is that entry.
-        builder.apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'user_message',
-            'messageId': 'remote-b',
-            'content': [
-              {'type': 'text', 'text': 'b'},
-            ],
-          }),
-        );
+        builder.apply(_userMessage('remote-b', 'b'));
         expect(builder.snapshot().entries, hasLength(1));
       });
 
@@ -2700,15 +2711,7 @@ void registerDomainModelsAcpTimelineTests() {
         // markLocalUserPromptSent is a no-op.
         builder
           ..expectSteerEcho(u3, const [AcpTextContent('third')])
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-u3',
-              'content': [
-                {'type': 'text', 'text': 'third'},
-              ],
-            }),
-          )
+          ..apply(_userMessage('srv-u3', 'third'))
           ..apply(
             AcpSessionUpdate.fromJson({
               'sessionUpdate': 'agent_message',
@@ -2725,15 +2728,7 @@ void registerDomainModelsAcpTimelineTests() {
               'content': null,
             }),
           )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-u3',
-              'content': [
-                {'type': 'text', 'text': 'third (edited)'},
-              ],
-            }),
-          )
+          ..apply(_userMessage('srv-u3', 'third (edited)'))
           ..markLocalUserPromptSent(u3);
         final snapshot = builder.snapshot();
         expect(snapshot.queuedPrompts.map((entry) => entry.messageId), [u2]);
@@ -2794,44 +2789,17 @@ void registerDomainModelsAcpTimelineTests() {
         // original's pending srv-1 chunk progress rather than overwriting
         // original on a pre-ACK edit for srv-2.
         builder
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'hello world'},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'edited steer'},
-              ],
-            }),
-          )
+          ..apply(_userMessage('srv-2', 'hello world'))
+          ..apply(_userMessage('srv-2', 'edited steer'))
           ..apply(_chunk('user_message_chunk', 'world', messageId: 'srv-1'))
           ..markLocalUserPromptSent(steered);
 
         final snapshot = builder.snapshot();
         expect(snapshot.queuedPrompts, isEmpty);
-        expect(
-          snapshot.entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => (
-                  entry.messageId,
-                  entry.content
-                      .whereType<AcpTextContent>()
-                      .map((b) => b.text)
-                      .join(),
-                ),
-              )
-              .toList(),
-          [(original, 'hello world'), (steered, 'edited steer')],
-        );
+        expect(_messageTexts(snapshot), [
+          (original, 'hello world'),
+          (steered, 'edited steer'),
+        ]);
       });
 
       test('uses prompt ACK correlation to disambiguate pending chunk and full echoes', () {
@@ -2848,44 +2816,17 @@ void registerDomainModelsAcpTimelineTests() {
           // Reversed identity: original's ACK proves srv-2 belongs to original,
           // so the in-flight srv-1 partial chunk commits to steered.
           ..correlatePromptRemoteMessageId(original, 'srv-2')
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'hello world'},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'edited original'},
-              ],
-            }),
-          )
+          ..apply(_userMessage('srv-2', 'hello world'))
+          ..apply(_userMessage('srv-2', 'edited original'))
           ..apply(_chunk('user_message_chunk', 'world', messageId: 'srv-1'))
           ..markLocalUserPromptSent(steered);
 
         final snapshot = builder.snapshot();
         expect(snapshot.queuedPrompts, isEmpty);
-        expect(
-          snapshot.entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => (
-                  entry.messageId,
-                  entry.content
-                      .whereType<AcpTextContent>()
-                      .map((b) => b.text)
-                      .join(),
-                ),
-              )
-              .toList(),
-          [(original, 'edited original'), (steered, 'hello world')],
-        );
+        expect(_messageTexts(snapshot), [
+          (original, 'edited original'),
+          (steered, 'hello world'),
+        ]);
       });
 
       test('promotes queued prompt on chunked steer echo above reply without duplicating on upsert or ACK', () {
@@ -2913,15 +2854,7 @@ void registerDomainModelsAcpTimelineTests() {
               messageId: 'srv-a2',
             ),
           )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'follow up (edited)'},
-              ],
-            }),
-          )
+          ..apply(_userMessage('srv-2', 'follow up (edited)'))
           ..markLocalUserPromptSent(steered);
 
         final snapshot = builder.snapshot();
@@ -2962,33 +2895,9 @@ void registerDomainModelsAcpTimelineTests() {
           // original, then a pre-ACK edit on srv-2 overwrites original, then
           // original's full echo (srv-1) arrives and speculatively binds to
           // steered.
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'same prompt'},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'steered (edited pre-ack)'},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-1',
-              'content': [
-                {'type': 'text', 'text': 'same prompt'},
-              ],
-            }),
-          );
+          ..apply(_userMessage('srv-2', 'same prompt'))
+          ..apply(_userMessage('srv-2', 'steered (edited pre-ack)'))
+          ..apply(_userMessage('srv-1', 'same prompt'));
 
         final repaired = builder.correlatePromptRemoteMessageId(
           original,
@@ -2997,21 +2906,10 @@ void registerDomainModelsAcpTimelineTests() {
         expect(repaired, isNotNull);
         expect(builder.localUserMessageIdForEchoedRemoteId('srv-1'), original);
         expect(builder.localUserMessageIdForEchoedRemoteId('srv-2'), steered);
-        expect(
-          repaired!.entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => (
-                  entry.messageId,
-                  entry.content
-                      .whereType<AcpTextContent>()
-                      .map((b) => b.text)
-                      .join(),
-                ),
-              )
-              .toList(),
-          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
-        );
+        expect(_messageTexts(repaired!), [
+          (original, 'same prompt'),
+          (steered, 'steered (edited pre-ack)'),
+        ]);
 
         // Steer ACK confirms the already-repaired binding without changing
         // visible entries; subsequent edits target the right prompts.
@@ -3020,45 +2918,13 @@ void registerDomainModelsAcpTimelineTests() {
           isNull,
         );
         builder
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-1',
-              'content': [
-                {'type': 'text', 'text': 'original (edited post-ack)'},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'steered (edited post-ack)'},
-              ],
-            }),
-          );
+          ..apply(_userMessage('srv-1', 'original (edited post-ack)'))
+          ..apply(_userMessage('srv-2', 'steered (edited post-ack)'));
 
-        expect(
-          builder
-              .snapshot()
-              .entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => (
-                  entry.messageId,
-                  entry.content
-                      .whereType<AcpTextContent>()
-                      .map((b) => b.text)
-                      .join(),
-                ),
-              )
-              .toList(),
-          [
-            (original, 'original (edited post-ack)'),
-            (steered, 'steered (edited post-ack)'),
-          ],
-        );
+        expect(_messageTexts(builder.snapshot()), [
+          (original, 'original (edited post-ack)'),
+          (steered, 'steered (edited post-ack)'),
+        ]);
       });
 
       test('reconciles reversed pre-ACK full echoes and edits when steer ACKs first', () {
@@ -3071,33 +2937,9 @@ void registerDomainModelsAcpTimelineTests() {
         ], queued: true);
         builder
           ..expectSteerEcho(steered, const [AcpTextContent('same prompt')])
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'same prompt'},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'steered (edited pre-ack)'},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-1',
-              'content': [
-                {'type': 'text', 'text': 'same prompt'},
-              ],
-            }),
-          );
+          ..apply(_userMessage('srv-2', 'same prompt'))
+          ..apply(_userMessage('srv-2', 'steered (edited pre-ack)'))
+          ..apply(_userMessage('srv-1', 'same prompt'));
 
         final repaired = builder.correlatePromptRemoteMessageId(
           steered,
@@ -3106,21 +2948,10 @@ void registerDomainModelsAcpTimelineTests() {
         expect(repaired, isNotNull);
         expect(builder.localUserMessageIdForEchoedRemoteId('srv-1'), original);
         expect(builder.localUserMessageIdForEchoedRemoteId('srv-2'), steered);
-        expect(
-          repaired!.entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => (
-                  entry.messageId,
-                  entry.content
-                      .whereType<AcpTextContent>()
-                      .map((b) => b.text)
-                      .join(),
-                ),
-              )
-              .toList(),
-          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
-        );
+        expect(_messageTexts(repaired!), [
+          (original, 'same prompt'),
+          (steered, 'steered (edited pre-ack)'),
+        ]);
       });
 
       test('reconciles single reversed pre-ACK full echo and edit before original echoes', () {
@@ -3133,24 +2964,8 @@ void registerDomainModelsAcpTimelineTests() {
         ], queued: true);
         builder
           ..expectSteerEcho(steered, const [AcpTextContent('same prompt')])
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'same prompt'},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-2',
-              'content': [
-                {'type': 'text', 'text': 'steered (edited pre-ack)'},
-              ],
-            }),
-          );
+          ..apply(_userMessage('srv-2', 'same prompt'))
+          ..apply(_userMessage('srv-2', 'steered (edited pre-ack)'));
 
         // Original ACKs as srv-1 before srv-1 has echoed: original is restored,
         // steered adopts srv-2 and its edit, and srv-1's later echo is
@@ -3161,48 +2976,16 @@ void registerDomainModelsAcpTimelineTests() {
         );
         expect(repaired, isNotNull);
         expect(repaired!.queuedPrompts, isEmpty);
-        expect(
-          repaired.entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => (
-                  entry.messageId,
-                  entry.content
-                      .whereType<AcpTextContent>()
-                      .map((b) => b.text)
-                      .join(),
-                ),
-              )
-              .toList(),
-          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
-        );
+        expect(_messageTexts(repaired), [
+          (original, 'same prompt'),
+          (steered, 'steered (edited pre-ack)'),
+        ]);
 
-        builder.apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'user_message',
-            'messageId': 'srv-1',
-            'content': [
-              {'type': 'text', 'text': 'same prompt'},
-            ],
-          }),
-        );
-        expect(
-          builder
-              .snapshot()
-              .entries
-              .whereType<AcpMessageEntry>()
-              .map(
-                (entry) => (
-                  entry.messageId,
-                  entry.content
-                      .whereType<AcpTextContent>()
-                      .map((b) => b.text)
-                      .join(),
-                ),
-              )
-              .toList(),
-          [(original, 'same prompt'), (steered, 'steered (edited pre-ack)')],
-        );
+        builder.apply(_userMessage('srv-1', 'same prompt'));
+        expect(_messageTexts(builder.snapshot()), [
+          (original, 'same prompt'),
+          (steered, 'steered (edited pre-ack)'),
+        ]);
       });
 
       test('releases echo reconciliation payloads once authoritative while preserving deduplication and edits', () {
@@ -3212,24 +2995,8 @@ void registerDomainModelsAcpTimelineTests() {
           AcpTextContent(largePrompt),
         ]);
         builder
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-1',
-              'content': [
-                {'type': 'text', 'text': largePrompt},
-              ],
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-1',
-              'content': [
-                {'type': 'text', 'text': '$largePrompt (edited pre-ack)'},
-              ],
-            }),
-          );
+          ..apply(_userMessage('srv-1', largePrompt))
+          ..apply(_userMessage('srv-1', '$largePrompt (edited pre-ack)'));
         expect(builder.debugRetainedEchoCacheBytes, greaterThan(4096));
 
         builder.correlatePromptRemoteMessageId(localId, 'srv-1');
@@ -3238,15 +3005,7 @@ void registerDomainModelsAcpTimelineTests() {
 
         // Post-ACK edits still target the correlated local entry without
         // retaining reconciliation payloads.
-        builder.apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'user_message',
-            'messageId': 'srv-1',
-            'content': [
-              {'type': 'text', 'text': 'post-ack edit'},
-            ],
-          }),
-        );
+        builder.apply(_userMessage('srv-1', 'post-ack edit'));
         expect(builder.debugRetainedEchoCacheBytes, 0);
         final messages = builder
             .snapshot()
@@ -3276,24 +3035,8 @@ void registerDomainModelsAcpTimelineTests() {
           final localId = builder.appendLocalUserPrompt([AcpTextContent(text)]);
           ids.add(localId);
           builder
-            ..apply(
-              AcpSessionUpdate.fromJson({
-                'sessionUpdate': 'user_message',
-                'messageId': 'srv-$i',
-                'content': [
-                  {'type': 'text', 'text': text},
-                ],
-              }),
-            )
-            ..apply(
-              AcpSessionUpdate.fromJson({
-                'sessionUpdate': 'user_message',
-                'messageId': 'srv-$i',
-                'content': [
-                  {'type': 'text', 'text': 'edited-$i-${'b' * 600}'},
-                ],
-              }),
-            );
+            ..apply(_userMessage('srv-$i', text))
+            ..apply(_userMessage('srv-$i', 'edited-$i-${'b' * 600}'));
           expect(
             builder.debugRetainedEchoCacheBytes,
             lessThanOrEqualTo(limits.maxTotalBytes),
@@ -3312,25 +3055,9 @@ void registerDomainModelsAcpTimelineTests() {
           AcpTextContent('d' * 600),
         ]);
         displacedBuilder
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-wrong',
-              'content': [
-                {'type': 'text', 'text': 'd' * 600},
-              ],
-            }),
-          )
+          ..apply(_userMessage('srv-wrong', 'd' * 600))
           ..correlatePromptRemoteMessageId(first, 'srv-real')
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message',
-              'messageId': 'srv-wrong',
-              'content': [
-                {'type': 'text', 'text': 'e' * 3000},
-              ],
-            }),
-          );
+          ..apply(_userMessage('srv-wrong', 'e' * 3000));
         expect(
           displacedBuilder.debugRetainedEchoCacheBytes,
           lessThanOrEqualTo(limits.maxTotalBytes),

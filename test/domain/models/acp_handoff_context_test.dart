@@ -4,6 +4,8 @@ import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 
+import '../../helpers/acp_chunk.dart';
+
 void main() {
   group('acpLeadingSlashCommand', () {
     test('detects leading slash commands and ignores plain text', () {
@@ -56,20 +58,8 @@ void main() {
 
     test('captures messages, commands, changed files, and plan in order', () {
       final builder = AcpTimelineBuilder()
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'user_message_chunk',
-            'messageId': 'u1',
-            'content': {'type': 'text', 'text': 'Fix the failing test'},
-          }),
-        )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_thought_chunk',
-            'messageId': 't1',
-            'content': {'type': 'text', 'text': 'Internal reasoning'},
-          }),
-        )
+        ..apply(acpChunk('user_message_chunk', 'u1', 'Fix the failing test'))
+        ..apply(acpChunk('agent_thought_chunk', 't1', 'Internal reasoning'))
         ..apply(
           AcpToolCallUpdate.fromJson({
             'sessionUpdate': 'tool_call',
@@ -92,11 +82,7 @@ void main() {
           }),
         )
         ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'messageId': 'a1',
-            'content': {'type': 'text', 'text': 'Patched lib/parser.dart.'},
-          }),
+          acpChunk('agent_message_chunk', 'a1', 'Patched lib/parser.dart.'),
         );
 
       final handoff = buildAcpHandoffContext(
@@ -157,19 +143,9 @@ void main() {
       'multi-hop handoff unwraps earlier context without nesting markers',
       () {
         final firstTimeline = AcpTimelineBuilder()
+          ..apply(acpChunk('user_message_chunk', 'u1', 'Step one from user'))
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message_chunk',
-              'messageId': 'u1',
-              'content': {'type': 'text', 'text': 'Step one from user'},
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'agent_message_chunk',
-              'messageId': 'a1',
-              'content': {'type': 'text', 'text': 'Claude finished step one.'},
-            }),
+            acpChunk('agent_message_chunk', 'a1', 'Claude finished step one.'),
           );
         final hop1 = buildAcpHandoffContext(
           timeline: firstTimeline.snapshot(),
@@ -178,21 +154,14 @@ void main() {
 
         final secondTimeline = AcpTimelineBuilder()
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message_chunk',
-              'messageId': 'u2',
-              'content': {
-                'type': 'text',
-                'text': '${hop1.note}\n\nStep two with Codex',
-              },
-            }),
+            acpChunk(
+              'user_message_chunk',
+              'u2',
+              '${hop1.note}\n\nStep two with Codex',
+            ),
           )
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'agent_message_chunk',
-              'messageId': 'a2',
-              'content': {'type': 'text', 'text': 'Codex finished step two.'},
-            }),
+            acpChunk('agent_message_chunk', 'a2', 'Codex finished step two.'),
           );
         final hop2 = buildAcpHandoffContext(
           timeline: secondTimeline.snapshot(),
@@ -222,24 +191,18 @@ void main() {
       for (var i = 1; i <= 6; i++) {
         builder
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message_chunk',
-              'messageId': 'u$i',
-              'content': {
-                'type': 'text',
-                'text': 'User message $i ${'x' * 120}',
-              },
-            }),
+            acpChunk(
+              'user_message_chunk',
+              'u$i',
+              'User message $i ${'x' * 120}',
+            ),
           )
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'agent_message_chunk',
-              'messageId': 'a$i',
-              'content': {
-                'type': 'text',
-                'text': 'Agent reply $i ${'y' * 120}',
-              },
-            }),
+            acpChunk(
+              'agent_message_chunk',
+              'a$i',
+              'Agent reply $i ${'y' * 120}',
+            ),
           );
       }
 
@@ -262,24 +225,18 @@ void main() {
       for (var i = 1; i <= 5; i++) {
         firstTimeline
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message_chunk',
-              'messageId': 'u$i',
-              'content': {
-                'type': 'text',
-                'text': 'Earlier user turn $i ${'a' * 140}',
-              },
-            }),
+            acpChunk(
+              'user_message_chunk',
+              'u$i',
+              'Earlier user turn $i ${'a' * 140}',
+            ),
           )
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'agent_message_chunk',
-              'messageId': 'a$i',
-              'content': {
-                'type': 'text',
-                'text': 'Earlier agent reply $i ${'b' * 140}',
-              },
-            }),
+            acpChunk(
+              'agent_message_chunk',
+              'a$i',
+              'Earlier agent reply $i ${'b' * 140}',
+            ),
           );
       }
       final hop1 = buildAcpHandoffContext(
@@ -289,22 +246,13 @@ void main() {
 
       final secondTimeline = AcpTimelineBuilder()
         ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'user_message_chunk',
-            'messageId': 'u6',
-            'content': {
-              'type': 'text',
-              'text': '${hop1.note}\n\nLatest follow-up in Codex',
-            },
-          }),
+          acpChunk(
+            'user_message_chunk',
+            'u6',
+            '${hop1.note}\n\nLatest follow-up in Codex',
+          ),
         )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'messageId': 'a6',
-            'content': {'type': 'text', 'text': 'Codex latest answer'},
-          }),
-        );
+        ..apply(acpChunk('agent_message_chunk', 'a6', 'Codex latest answer'));
 
       // Tighter than the full prior summary + new turn, but large enough to
       // keep earlier turns once flattened into individually budgeted items.
@@ -323,38 +271,18 @@ void main() {
     test('preserves previousHandoff ahead of non-empty timeline entries such as /help', () {
       final firstTimeline = AcpTimelineBuilder()
         ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'user_message_chunk',
-            'messageId': 'u1',
-            'content': {'type': 'text', 'text': 'Original task from chat A'},
-          }),
+          acpChunk('user_message_chunk', 'u1', 'Original task from chat A'),
         )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'messageId': 'a1',
-            'content': {'type': 'text', 'text': 'Agent A findings'},
-          }),
-        );
+        ..apply(acpChunk('agent_message_chunk', 'a1', 'Agent A findings'));
       final hop1 = buildAcpHandoffContext(
         timeline: firstTimeline.snapshot(),
         sourceAgentLabel: 'Claude Code',
       )!;
 
       final secondTimeline = AcpTimelineBuilder()
+        ..apply(acpChunk('user_message_chunk', 'u2', '/help'))
         ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'user_message_chunk',
-            'messageId': 'u2',
-            'content': {'type': 'text', 'text': '/help'},
-          }),
-        )
-        ..apply(
-          AcpSessionUpdate.fromJson({
-            'sessionUpdate': 'agent_message_chunk',
-            'messageId': 'a2',
-            'content': {'type': 'text', 'text': 'Available commands: /help'},
-          }),
+          acpChunk('agent_message_chunk', 'a2', 'Available commands: /help'),
         );
 
       final hop2 = buildAcpHandoffContext(
@@ -373,33 +301,11 @@ void main() {
       'respects /clear, /new, /reset and explicit resetAfterOrder boundaries',
       () {
         final builder = AcpTimelineBuilder()
+          ..apply(acpChunk('user_message_chunk', 'u1', 'Secret old topic'))
+          ..apply(acpChunk('agent_message_chunk', 'a1', 'Old answer'))
+          ..apply(acpChunk('user_message_chunk', 'u2', '/clear'))
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message_chunk',
-              'messageId': 'u1',
-              'content': {'type': 'text', 'text': 'Secret old topic'},
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'agent_message_chunk',
-              'messageId': 'a1',
-              'content': {'type': 'text', 'text': 'Old answer'},
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message_chunk',
-              'messageId': 'u2',
-              'content': {'type': 'text', 'text': '/clear'},
-            }),
-          )
-          ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'agent_message_chunk',
-              'messageId': 'a2',
-              'content': {'type': 'text', 'text': 'Conversation cleared.'},
-            }),
+            acpChunk('agent_message_chunk', 'a2', 'Conversation cleared.'),
           );
 
         final clearedTimeline = builder.snapshot();
@@ -438,18 +344,10 @@ void main() {
         // messages or the /clear acknowledgement.
         builder
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'user_message_chunk',
-              'messageId': 'u3',
-              'content': {'type': 'text', 'text': 'Fresh topic after clear'},
-            }),
+            acpChunk('user_message_chunk', 'u3', 'Fresh topic after clear'),
           )
           ..apply(
-            AcpSessionUpdate.fromJson({
-              'sessionUpdate': 'agent_message_chunk',
-              'messageId': 'a3',
-              'content': {'type': 'text', 'text': 'Working on fresh topic.'},
-            }),
+            acpChunk('agent_message_chunk', 'a3', 'Working on fresh topic.'),
           );
 
         final afterClear = buildAcpHandoffContext(

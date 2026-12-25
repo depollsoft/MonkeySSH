@@ -10,6 +10,31 @@ import 'dart:convert';
 
 const probeOutputPath = '/tmp/acp-probe/tasks/bk1.output';
 
+/// The `content` of a tool call that holds only [text].
+List<Map<String, Object?>> probeTextContent(String text) => [
+  {
+    'type': 'content',
+    'content': {'type': 'text', 'text': text},
+  },
+];
+
+/// One update of the tool call [id], with only the fields that are set.
+Map<String, Object?> probeTool(
+  String id, {
+  String? name,
+  bool update = false,
+  String status = 'completed',
+  Map<String, Object?>? input,
+  Object? output,
+}) => {
+  'sessionUpdate': update ? 'tool_call_update' : 'tool_call',
+  'toolCallId': id,
+  'name': ?name,
+  'status': status,
+  'rawInput': ?input,
+  'rawOutput': ?output,
+};
+
 /// A Bash call with `run_in_background`, through its detached result. The
 /// command's end comes later, as [probeBackgroundBashExit].
 List<Map<String, Object?>> probeBackgroundBash({
@@ -234,15 +259,9 @@ List<Map<String, Object?>> probeMonitor({
     'rawOutput':
         'Monitor started (task $taskId, expires in 1m unless the source ends '
         'first). You will be notified on each event.',
-    'content': [
-      {
-        'type': 'content',
-        'content': {
-          'type': 'text',
-          'text': 'Monitor started (task $taskId, expires in 1m).',
-        },
-      },
-    ],
+    'content': probeTextContent(
+      'Monitor started (task $taskId, expires in 1m).',
+    ),
   },
 ];
 
@@ -301,12 +320,7 @@ List<Map<String, Object?>> probeTaskStop({
       'toolCallId': id,
       'status': 'completed',
       'rawOutput': result,
-      'content': [
-        {
-          'type': 'content',
-          'content': {'type': 'text', 'text': result},
-        },
-      ],
+      'content': probeTextContent(result),
     },
   ];
 }

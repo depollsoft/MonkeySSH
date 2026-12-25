@@ -3,18 +3,11 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
-import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as ui;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
+import '../../helpers/acp_chunk.dart';
 import '../../support/fake_acp_session_manager.dart';
-
-AcpSessionUpdate _chunk(String kind, String id, String text) =>
-    AcpSessionUpdate.fromJson({
-      'sessionUpdate': kind,
-      'messageId': id,
-      'content': {'type': 'text', 'text': text},
-    });
 
 /// A message by id, whether delivered or still waiting in the queue.
 AcpMessageEntry _message(AcpTimeline timeline, String id) => [
@@ -34,11 +27,11 @@ void registerDomainModelsAcpTimelineTimesTests() {
     });
 
     test('a live message keeps the time its first chunk arrived', () {
-      builder.apply(_chunk('agent_message_chunk', 'a1', 'Hello'));
+      builder.apply(acpChunk('agent_message_chunk', 'a1', 'Hello'));
       now = now.add(const Duration(minutes: 3));
       builder
-        ..apply(_chunk('agent_message_chunk', 'a1', ' there'))
-        ..apply(_chunk('agent_thought_chunk', 't1', 'Thinking'));
+        ..apply(acpChunk('agent_message_chunk', 'a1', ' there'))
+        ..apply(acpChunk('agent_thought_chunk', 't1', 'Thinking'));
       final timeline = builder.snapshot();
       expect(
         _message(timeline, 'a1').startedAt,
@@ -53,11 +46,11 @@ void registerDomainModelsAcpTimelineTimesTests() {
     test('replayed history gets no time', () {
       builder
         ..apply(
-          _chunk('agent_message_chunk', 'old', 'From history'),
+          acpChunk('agent_message_chunk', 'old', 'From history'),
           recordTimestamps: false,
         )
         ..apply(
-          _chunk('user_message_chunk', 'u-old', 'An old prompt'),
+          acpChunk('user_message_chunk', 'u-old', 'An old prompt'),
           recordTimestamps: false,
         );
       final timeline = builder.snapshot();
@@ -67,7 +60,7 @@ void registerDomainModelsAcpTimelineTimesTests() {
       final replay = AcpTimelineBuilder(
         clock: () => now,
         recordTimestamps: false,
-      )..apply(_chunk('agent_message_chunk', 'r1', 'Replayed'));
+      )..apply(acpChunk('agent_message_chunk', 'r1', 'Replayed'));
       expect(_message(replay.snapshot(), 'r1').startedAt, isNull);
     });
 
@@ -99,8 +92,8 @@ void registerDomainModelsAcpTimelineTimesTests() {
     test('the presentation entries carry the times', () {
       builder
         ..appendLocalUserPrompt(const [AcpTextContent('Hi')])
-        ..apply(_chunk('agent_thought_chunk', 't1', 'Thinking'))
-        ..apply(_chunk('agent_message_chunk', 'a1', 'Hello'));
+        ..apply(acpChunk('agent_thought_chunk', 't1', 'Thinking'))
+        ..apply(acpChunk('agent_message_chunk', 'a1', 'Hello'));
       final entries = mapAcpSessionTimeline(
         fakeAcpSession(timeline: builder.snapshot()),
       );

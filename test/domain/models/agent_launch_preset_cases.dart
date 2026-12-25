@@ -261,6 +261,12 @@ void registerDomainModelsAgentLaunchPresetTests() {
     });
 
     group('buildAgentLaunchCommand', () {
+      const passthroughSuffix =
+          r'\; set-option -g focus-events on '
+          r'\; if-shell '
+          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
+          "'set-option -gq allow-passthrough on'";
+
       test('builds a working-directory command without tmux', () {
         const preset = AgentLaunchPreset(
           tool: AgentLaunchTool.claudeCode,
@@ -287,10 +293,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
           buildAgentLaunchCommand(preset),
           'tmux new-session -A -s \'nightly review\' -c '
           '"\$HOME/src/app" -x 160 -y 48 \'codex --message "hello"\' '
-          r'\; set-option -g focus-events on '
-          r'\; if-shell '
-          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-          "'set-option -gq allow-passthrough on'",
+          '$passthroughSuffix',
         );
       });
 
@@ -336,10 +339,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
             buildAgentLaunchCommand(preset),
             'tmux new-session -A -s \'nightly review\' '
             '-x 160 -y 48 \'codex\' '
-            r'\; set-option -g focus-events on '
-            r'\; if-shell '
-            r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-            "'set-option -gq allow-passthrough on'",
+            '$passthroughSuffix',
           );
         },
       );
@@ -354,10 +354,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
         expect(
           buildAgentLaunchCommand(preset),
           "tmux new-session -A -s 'nightly review' -n 'review window' "
-          r"'codex' \; set-option -g focus-events on "
-          r'\; if-shell '
-          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-          "'set-option -gq allow-passthrough on'",
+          "'codex' $passthroughSuffix",
         );
       });
 
@@ -390,10 +387,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
         expect(
           buildAgentLaunchCommand(preset),
           r"tmux new-session -A -s 'copilot' 'copilot' \; set status off "
-          r'\; set-option -g focus-events on '
-          r'\; if-shell '
-          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-          "'set-option -gq allow-passthrough on'",
+          '$passthroughSuffix',
         );
       });
 
