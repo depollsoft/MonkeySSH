@@ -126,7 +126,7 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
   HostSessionKind _sessionKind() {
     final presetKind = ref.watch(
       agentLaunchPresetMapProvider.select((presets) {
-        final preset = presets.value?[host.id.toString()];
+        final preset = presets.value?[host.id];
         if (preset == null) return null;
         if (!preset.usesMuxSession) return HostSessionKind.shell;
         return preset.usesTmuxSession

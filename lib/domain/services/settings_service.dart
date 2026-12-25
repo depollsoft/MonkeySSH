@@ -615,6 +615,10 @@ class SettingsService {
   Stream<String?> watchString(String key) => (_db.select(
     _db.settings,
   )..where((s) => s.key.equals(key))).watchSingleOrNull().map((s) => s?.value);
+
+  /// Watch a JSON setting.
+  Stream<Map<String, dynamic>?> watchJson(String key) =>
+      watchString(key).distinct().map(_decodeJsonMap);
 }
 
 /// Matches setting keys that start with [prefix].

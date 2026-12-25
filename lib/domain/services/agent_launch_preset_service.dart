@@ -38,16 +38,20 @@ class AgentLaunchPresetService {
 
   /// Loads every saved, still-supported preset keyed by host id, decoding
   /// the stored payload once.
-  Future<Map<int, AgentLaunchPreset>> getAllPresets() async {
-    final presets =
-        await _settings.getJson(SettingKeys.agentLaunchPresets) ?? {};
-    return {
-      for (final MapEntry(:key, :value) in presets.entries)
-        if (int.tryParse(key) case final hostId?)
-          if (value is Map<String, dynamic>)
-            hostId: ?AgentLaunchPreset.tryFromJson(value),
-    };
-  }
+  Future<Map<int, AgentLaunchPreset>> getAllPresets() async =>
+      _decodeAll(await _settings.getJson(SettingKeys.agentLaunchPresets));
+
+  /// Follows the presets that [getAllPresets] loads.
+  Stream<Map<int, AgentLaunchPreset>> watchAllPresets() =>
+      _settings.watchJson(SettingKeys.agentLaunchPresets).map(_decodeAll);
+
+  static Map<int, AgentLaunchPreset> _decodeAll(Map<String, dynamic>? stored) =>
+      {
+        for (final MapEntry(:key, :value) in (stored ?? const {}).entries)
+          if (int.tryParse(key) case final hostId?)
+            if (value is Map<String, dynamic>)
+              hostId: ?AgentLaunchPreset.tryFromJson(value),
+      };
 
   /// Saves [preset] for [hostId].
   Future<void> setPresetForHost(int hostId, AgentLaunchPreset preset) =>
