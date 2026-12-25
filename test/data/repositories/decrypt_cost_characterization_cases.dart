@@ -230,10 +230,9 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       });
 
       test('hosts without passwords are unaffected by cache', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final enc = SecretEncryptionService.forTesting();
         final repo = HostRepository(db, enc);
-        addTearDown(db.close);
 
         await repo.insert(
           HostsCompanion.insert(
@@ -314,10 +313,9 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       });
 
       test('keys without passphrase are unaffected by cache', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final enc = SecretEncryptionService.forTesting();
         final repo = KeyRepository(db, enc);
-        addTearDown(db.close);
 
         await repo.insert(
           SshKeysCompanion.insert(

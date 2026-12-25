@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart' show TestAuthStateNotifier;
 
 typedef _Harness = ({
@@ -30,7 +31,6 @@ typedef _Harness = ({
   OpenHostsRestoreController controller,
 });
 
-class _MockMonetizationService extends Mock implements MonetizationService {}
 
 class _ConnectCall {
   _ConnectCall({
@@ -257,13 +257,13 @@ void registerOpenHostsRestoreControllerTests() {
     late AppDatabase db;
     late HostRepository hostRepo;
     late SettingsService settings;
-    late _MockMonetizationService monetization;
+    late MockMonetizationService monetization;
 
     setUp(() {
       db = AppDatabase.forTesting(NativeDatabase.memory());
       hostRepo = HostRepository(db, SecretEncryptionService.forTesting());
       settings = SettingsService(db);
-      monetization = _MockMonetizationService();
+      monetization = MockMonetizationService();
       when(() => monetization.currentState)
           .thenReturn(MonetizationState.initial(debugUnlockAvailable: false));
     });

@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/security/hardened_keychain_store.dart';
 
-class _MockSecureStorage extends Mock implements FlutterSecureStorage {}
+import '../../helpers/mocks.dart';
 
 const _loginKeychain = MacOsOptions(usesDataProtectionKeychain: false);
 
@@ -19,12 +19,12 @@ final _missingEntitlement = PlatformException(
 
 void main() {
   group('HardenedKeychainStore on macOS', () {
-    late _MockSecureStorage storage;
+    late MockFlutterSecureStorage storage;
 
     setUp(() {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      storage = _MockSecureStorage();
+      storage = MockFlutterSecureStorage();
     });
 
     When<Future<String?>> whenRead(String key, MacOsOptions options) =>

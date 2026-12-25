@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,8 +15,6 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier;
-
-class _MockXFile extends Mock implements XFile {}
 
 class _TransferFilePicker extends FilePickerPlatform {
   PlatformFile? selectedFile;
@@ -135,7 +132,7 @@ void registerPresentationScreensTransferScreenTests() {
           tester,
         ) async {
           await build(tester);
-          final file = _MockXFile();
+          final file = MockXFile();
           var cancelled = false;
           var chunksRead = 0;
           when(file.openRead).thenAnswer(

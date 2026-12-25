@@ -114,9 +114,9 @@ void registerPresentationScreensSftpEditorConflictTests() {
 
         expect(find.text('File changed on the host'), findsNothing);
         expect(find.byType(RemoteTextEditorScreen), findsNothing);
-        expect(_text(server, _notes), 'line one\nfrom the phone\n');
+        expect(server.text(_notes), 'line one\nfrom the phone\n');
         expect(find.text('Saved "notes.txt"'), findsOneWidget);
-        await _tearDown(tester);
+        await closeSftpApp(tester);
       });
 
       testWidgets(

@@ -2,7 +2,6 @@
 
 import 'dart:async';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -24,12 +23,9 @@ import 'package:monkeyssh/presentation/providers/connection_attention_provider.d
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 
 import '../../helpers/app_lifecycle.dart';
+import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../support/fake_acp_session_manager.dart';
-
-class _MockSshClient extends Mock implements SSHClient {}
-
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 class _StubMonkeyMuxService extends Fake implements MonkeyMuxService {
   _StubMonkeyMuxService(this.windows);
@@ -53,7 +49,7 @@ SshSession _session({
   bool unnamedWorkspace = false,
 }) =>
     testSshSession(
-        _MockSshClient(),
+        MockSshClient(),
         connectionId: connectionId,
         hostId: hostId,
         hostname: 'example.test',
@@ -186,6 +182,62 @@ AcpPendingPermission _permission(
   requestedAt: at,
 );
 
+/// A form question asked by [sessionId], or by an ACP request if null.
+AcpSessionElicitation _question(String key, {String? sessionId}) =>
+    AcpSessionElicitation(
+      requestKey: key,
+      requestedAt: DateTime(2026),
+      request: AcpElicitationRequest.parse(
+        {
+          if (sessionId == null) 'requestId': 1 else 'sessionId': sessionId,
+          'mode': 'form',
+          'message': 'Private question',
+          'requestedSchema': const {
+            'type': 'object',
+            'properties': <String, Object?>{},
+          },
+        },
+        formSupported: true,
+        urlSupported: true,
+      ),
+    );
+
+AcpPendingWrite _write(String key, String sessionId) => AcpPendingWrite(
+  requestKey: key,
+  sessionId: sessionId,
+  path: '/private.txt',
+  contentByteLength: 1,
+  requestedAt: DateTime(2026),
+);
+
+/// What waits on host 1, whose helper reported [bridges], or nothing yet.
+List<WaitingOnYouItem> _waiting(
+  List<AcpSessionState> sessions, {
+  List<MonkeyMuxAcpBridgeMetadata>? bridges,
+}) => buildWaitingOnYouItems(
+  sessions: sessions,
+  bridges: bridges == null
+      ? HostBridgeMetadata.empty
+      : HostBridgeMetadata({
+          1: HostBridges(connectionId: 10, bridges: bridges),
+        }),
+  connectedHosts: const {1},
+  hostLabels: const {},
+);
+
+/// Stops watching from inside a fake clock, where a test's polling runs.
+void _stop(
+  ProviderContainer container,
+  FakeAcpSessionManager manager,
+  List<ProviderSubscription<Object?>> subscriptions,
+) {
+  for (final subscription in subscriptions) {
+    subscription.close();
+  }
+  container.dispose();
+  unawaited(manager.dispose());
+}
+
 /// Registers tests from connection_attention_provider_test.dart.
 void registerPresentationProvidersConnectionAttentionProviderTests() {
   group('connection_attention_provider', () {
@@ -196,37 +248,13 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         'lists each live decision once across forks, providers and hosts',
         () {
           final now = DateTime(2026);
-          final shared = AcpSessionElicitation(
-            requestKey: 'shared',
-            requestedAt: now,
-            request: AcpElicitationRequest.parse(
-              const {
-                'requestId': 1,
-                'mode': 'form',
-                'message': 'Private question',
-                'requestedSchema': {
-                  'type': 'object',
-                  'properties': <String, Object?>{},
-                },
-              },
-              formSupported: true,
-              urlSupported: true,
-            ),
-          );
+          final shared = _question('shared');
           final first = fakeAcpSession(
             pendingPermissions: [
               _permission(now),
               _permission(now, key: 'choice', interaction: true),
             ],
-            pendingWrites: [
-              AcpPendingWrite(
-                requestKey: 'file',
-                sessionId: 'session-1',
-                path: '/private.txt',
-                contentByteLength: 21,
-                requestedAt: now,
-              ),
-            ],
+            pendingWrites: [_write('file', 'session-1')],
             pendingElicitations: [shared],
           );
           final fork = fakeAcpSession(
@@ -287,23 +315,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
       );
 
       test('a mirrored question leaves a blocked child visible in either fork order', () {
-        final shared = AcpSessionElicitation(
-          requestKey: 'shared',
-          requestedAt: DateTime(2026),
-          request: AcpElicitationRequest.parse(
-            const {
-              'requestId': 1,
-              'mode': 'form',
-              'message': 'Choose',
-              'requestedSchema': {
-                'type': 'object',
-                'properties': <String, Object?>{},
-              },
-            },
-            formSupported: true,
-            urlSupported: true,
-          ),
-        );
+        final shared = _question('shared');
         final sibling = fakeAcpSession(pendingElicitations: [shared]);
         final blocked = sibling.copyWith(
           key: fakeAcpKey(acpSessionId: 'fork'),
@@ -343,22 +355,11 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             status: AcpConnectionStatus.detached,
             pendingPermissions: [_permission(DateTime(2026))],
           );
-          List<WaitingOnYouItem> items(List<AcpSessionState> sessions) =>
-              buildWaitingOnYouItems(
-                sessions: sessions,
-                bridges: HostBridgeMetadata({
-                  1: HostBridges(
-                    connectionId: 10,
-                    bridges: [_bridge(pending: 2, permissions: 1, inputs: 1)],
-                  ),
-                }),
-                connectedHosts: const {1},
-                hostLabels: const {},
-              );
-          final row = items([
+          final reported = [_bridge(pending: 2, permissions: 1, inputs: 1)];
+          final row = _waiting([
             fakeAcpSession(status: AcpConnectionStatus.detached),
             retained,
-          ]).single;
+          ], bridges: reported).single;
           expect(row.key, retained.key);
           expect(row.reported, isTrue);
           expect(row.alsoNeedsInput, isTrue);
@@ -369,7 +370,10 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             AcpConnectionStatus.providerExited,
             AcpConnectionStatus.reconnecting,
           ]) {
-            expect(items([fakeAcpSession(status: status)]), isEmpty);
+            expect(
+              _waiting([fakeAcpSession(status: status)], bridges: reported),
+              isEmpty,
+            );
           }
         },
       );
@@ -378,15 +382,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         final stale = fakeAcpSession(
           key: fakeAcpKey(acpSessionId: 'old'),
           status: AcpConnectionStatus.detached,
-          pendingWrites: [
-            AcpPendingWrite(
-              requestKey: 'stale',
-              sessionId: 'old',
-              path: 'private',
-              contentByteLength: 1,
-              requestedAt: DateTime(2026),
-            ),
-          ],
+          pendingWrites: [_write('stale', 'old')],
         );
         final items = buildWaitingOnYouItems(
           sessions: [stale],
@@ -495,12 +491,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         List<WaitingOnYouItem> items(
           List<AcpSessionState> sessions,
           MonkeyMuxAcpBridgeMetadata bridge,
-        ) => buildWaitingOnYouItems(
-          sessions: sessions,
-          bridges: reporting(bridge),
-          connectedHosts: const {1},
-          hostLabels: const {},
-        );
+        ) => _waiting(sessions, bridges: [bridge]);
 
         group('child owners', () {
           const child = (
@@ -596,9 +587,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                 expect(inbox.read().unavailable, [
                   'Host 1 · requests unverified',
                 ]);
-                inbox.close();
-                container.dispose();
-                unawaited(manager.dispose());
+                _stop(container, manager, [inbox]);
               });
             });
 
@@ -672,9 +661,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                   AcpRequestFocus.permission(other),
                 );
                 expect(inbox.read().unavailable, isEmpty);
-                inbox.close();
-                container.dispose();
-                unawaited(manager.dispose());
+                _stop(container, manager, [inbox]);
               });
             },
           );
@@ -773,9 +760,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                 check(changed, known: false);
                 check(withCard(changed, true), known: true);
                 check(withCard(changed, true, id: 'another'), known: false);
-                inbox.close();
-                container.dispose();
-                unawaited(manager.dispose());
+                _stop(container, manager, [inbox]);
               });
             },
           );
@@ -784,23 +769,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         test(
           'a live mirrored question exhausts the report before owner lookup',
           () {
-            final question = AcpSessionElicitation(
-              requestKey: 'shared',
-              requestedAt: DateTime(2026),
-              request: AcpElicitationRequest.parse(
-                const {
-                  'requestId': 1,
-                  'mode': 'form',
-                  'message': 'Choose',
-                  'requestedSchema': {
-                    'type': 'object',
-                    'properties': <String, Object?>{},
-                  },
-                },
-                formSupported: true,
-                urlSupported: true,
-              ),
-            );
+            final question = _question('shared');
             final a = fakeAcpSession(
               key: fakeAcpKey(acpSessionId: 'a'),
               status: AcpConnectionStatus.detached,
@@ -842,25 +811,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             final c = fakeAcpSession(
               key: fakeAcpKey(acpSessionId: 'c'),
               status: AcpConnectionStatus.detached,
-              pendingElicitations: [
-                AcpSessionElicitation(
-                  requestKey: 'private-c',
-                  requestedAt: DateTime(2026),
-                  request: AcpElicitationRequest.parse(
-                    const {
-                      'sessionId': 'c',
-                      'mode': 'form',
-                      'message': 'Choose',
-                      'requestedSchema': {
-                        'type': 'object',
-                        'properties': <String, Object?>{},
-                      },
-                    },
-                    formSupported: true,
-                    urlSupported: true,
-                  ),
-                ),
-              ],
+              pendingElicitations: [_question('private-c', sessionId: 'c')],
             );
             for (final id in ['a', 'unknown', 'c']) {
               final missing = <int>[];
@@ -958,23 +909,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         test(
           'a live question and detached permission resolve independently',
           () {
-            final question = AcpSessionElicitation(
-              requestKey: 'ask',
-              requestedAt: DateTime(2026),
-              request: AcpElicitationRequest.parse(
-                const {
-                  'sessionId': 'fork-b',
-                  'mode': 'form',
-                  'message': 'Pick one',
-                  'requestedSchema': {
-                    'type': 'object',
-                    'properties': <String, Object?>{},
-                  },
-                },
-                formSupported: true,
-                urlSupported: true,
-              ),
-            );
+            final question = _question('ask', sessionId: 'fork-b');
             final a = fakeAcpSession(
               key: fakeAcpKey(bridgeId: 'shared', acpSessionId: 'fork-a'),
               status: AcpConnectionStatus.detached,
@@ -1043,24 +978,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                     if (!question) _permission(DateTime(2026), key: id),
                   ],
                   pendingElicitations: [
-                    if (question)
-                      AcpSessionElicitation(
-                        requestKey: id,
-                        requestedAt: DateTime(2026),
-                        request: AcpElicitationRequest.parse(
-                          {
-                            'sessionId': id,
-                            'mode': 'form',
-                            'message': 'Choose',
-                            'requestedSchema': const {
-                              'type': 'object',
-                              'properties': <String, Object?>{},
-                            },
-                          },
-                          formSupported: true,
-                          urlSupported: true,
-                        ),
-                      ),
+                    if (question) _question(id, sessionId: id),
                   ],
                 );
             final live = fork('live', AcpConnectionStatus.ready);
@@ -1108,15 +1026,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             AcpSessionState writer(String id) => fakeAcpSession(
               key: fakeAcpKey(acpSessionId: id),
               status: AcpConnectionStatus.detached,
-              pendingWrites: [
-                AcpPendingWrite(
-                  requestKey: id,
-                  sessionId: id,
-                  path: 'private',
-                  contentByteLength: 1,
-                  requestedAt: DateTime(2026),
-                ),
-              ],
+              pendingWrites: [_write(id, id)],
             );
             final a = writer('a');
             final b = writer('b');
@@ -1187,15 +1097,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             final b = fakeAcpSession(
               key: fakeAcpKey(acpSessionId: 'writer'),
               status: AcpConnectionStatus.detached,
-              pendingWrites: [
-                AcpPendingWrite(
-                  requestKey: 'write',
-                  sessionId: 'writer',
-                  path: 'private',
-                  contentByteLength: 1,
-                  requestedAt: DateTime(2026),
-                ),
-              ],
+              pendingWrites: [_write('write', 'writer')],
             );
             MonkeyMuxAcpBridgeMetadata report(int count) => _bridge(
               pending: count,
@@ -1357,17 +1259,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             message: 'The agent connection failed.',
           ),
         );
-        final listed = buildWaitingOnYouItems(
-          sessions: [failed],
-          bridges: HostBridgeMetadata(const {}).withHost(
-            1,
-            HostBridges(
-              connectionId: 10,
-              bridges: [_bridge(id: 'b1', pending: 1)],
-            ),
-          ),
-          connectedHosts: const {1},
-          hostLabels: const {},
+        final listed = _waiting(
+          [failed],
+          bridges: [_bridge(id: 'b1', pending: 1)],
         );
         expect(listed.single.key, failed.key);
         expect(listed.single.tracked, isTrue);
@@ -1380,17 +1274,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           status: AcpConnectionStatus.detached,
           pendingPermissions: [_permission(DateTime(2026))],
         );
-        List<WaitingOnYouItem> items(int pending) => buildWaitingOnYouItems(
-          sessions: [detached],
-          bridges: HostBridgeMetadata(const {}).withHost(
-            1,
-            HostBridges(
-              connectionId: 10,
-              bridges: [_bridge(id: 'b1', pending: pending)],
-            ),
-          ),
-          connectedHosts: const {1},
-          hostLabels: const {},
+        List<WaitingOnYouItem> items(int pending) => _waiting(
+          [detached],
+          bridges: [_bridge(id: 'b1', pending: pending)],
         );
         expect(items(1).single.reason, AttentionReason.permission);
         expect(items(0), isEmpty);
@@ -1402,24 +1288,11 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           status: AcpConnectionStatus.detached,
           pendingPermissions: [_permission(DateTime(2026))],
         );
-        List<WaitingOnYouItem> items(HostBridgeMetadata bridges) =>
-            buildWaitingOnYouItems(
-              sessions: [detached],
-              bridges: bridges,
-              connectedHosts: const {1},
-              hostLabels: const {},
-            );
         // The stopped bridge no longer appears in `acp list`.
-        expect(
-          items(
-            HostBridgeMetadata(const {})
-                .withHost(1, HostBridges(connectionId: 10, bridges: const [])),
-          ),
-          isEmpty,
-        );
+        expect(_waiting([detached], bridges: const []), isEmpty);
         // Before the first poll after returning, retained requests are not
         // claimed either; they may have been answered meanwhile.
-        expect(items(HostBridgeMetadata.empty), isEmpty);
+        expect(_waiting([detached]), isEmpty);
       });
 
       test('orders permission before sign-in, then most recent first', () {
@@ -1616,18 +1489,12 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         AcpSessionsDigest.forWaitingOnYou([session('running')]),
         isNot(AcpSessionsDigest.forWaitingOnYou([blocked])),
       );
-      List<WaitingOnYouItem> items(AcpSessionState s) => buildWaitingOnYouItems(
-        sessions: [s],
-        bridges: HostBridgeMetadata.empty,
-        connectedHosts: const {1},
-        hostLabels: const {},
-      );
-      expect(items(blocked).single.reason, AttentionReason.blocked);
-      expect(items(session('running')), isEmpty);
+      expect(_waiting([blocked]).single.reason, AttentionReason.blocked);
+      expect(_waiting([session('running')]), isEmpty);
       expect(
-        items(
+        _waiting([
           blocked.copyWith(pendingPermissions: [_permission(DateTime(2026))]),
-        ).single.reason,
+        ]).single.reason,
         AttentionReason.permission,
       );
     });
@@ -1718,9 +1585,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           async.elapse(connectionAttentionPollInterval);
           expect(calls, 2);
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -1765,10 +1630,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             async.elapse(connectionAttentionPollInterval * 2);
             expect(calls, 4);
 
-            inbox.close();
-            shared.close();
-            container.dispose();
-            unawaited(manager.dispose());
+            _stop(container, manager, [inbox, shared]);
           });
         },
       );
@@ -1815,10 +1677,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             async.elapse(connectionAttentionPollInterval);
             expect(calls, 3);
 
-            inbox.close();
-            visible.close();
-            container.dispose();
-            unawaited(manager.dispose());
+            _stop(container, manager, [inbox, visible]);
           });
         },
       );
@@ -1870,9 +1729,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             isEmpty,
             reason: 'The snapshot is dropped after the grace period.',
           );
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -1921,9 +1778,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             expect(calls, 3);
             final row = watcher.read().items.single as WaitingOnYouItem;
             expect(row.key.bridgeId, 'new');
-            watcher.close();
-            container.dispose();
-            unawaited(manager.dispose());
+            _stop(container, manager, [watcher]);
           });
         },
       );
@@ -1961,9 +1816,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           async.elapse(connectionAttentionPollInterval);
           expect(calls, 5);
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -2003,9 +1856,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           );
           expect(_read(container).hosts[1]?.connectionId, 11);
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -2046,9 +1897,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           async.elapse(connectionAttentionPollInterval);
           expect(calls, 3, reason: 'Nor does it back off the new connection.');
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -2080,9 +1929,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           async.flushMicrotasks();
           expect(_read(container).hosts, isEmpty);
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
     });
@@ -2223,9 +2070,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         async.flushMicrotasks();
         expect(subscription.read().items, isEmpty);
         expect(calls, 1);
-        subscription.close();
-        container.dispose();
-        unawaited(manager.dispose());
+        _stop(container, manager, [subscription]);
       });
     });
 
@@ -2272,9 +2117,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           async.elapse(connectionAttentionPollInterval);
           expect(subscription.read().items, isEmpty);
           expect(subscription.read().unavailable, isEmpty);
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       },
     );
@@ -2312,9 +2155,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         expect(signIn.key.hostId, 2);
         expect(signIn.reason, AttentionReason.signIn);
         expect(inbox.read().unavailable, ['Host 1 · requests unverified']);
-        inbox.close();
-        container.dispose();
-        unawaited(manager.dispose());
+        _stop(container, manager, [inbox]);
       });
     });
 
@@ -2349,9 +2190,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           async.elapse(connectionAttentionPollInterval);
           expect(subscription.read().items, isEmpty);
           expect(calls, 0);
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       },
     );
@@ -2401,9 +2240,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         expect(item.tracked, isFalse);
         expect(Uri.parse(item.chatLocation).queryParameters['s'], 'saved-fork');
         expect(inbox.read().unavailable, isEmpty);
-        inbox.close();
-        container.dispose();
-        unawaited(manager.dispose());
+        _stop(container, manager, [inbox]);
       });
     });
 
@@ -2435,9 +2272,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           ),
         );
 
-        subscription.close();
-        container.dispose();
-        unawaited(manager.dispose());
+        _stop(container, manager, [subscription]);
       });
     });
 
@@ -2454,7 +2289,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             hostId: 17,
             workspace: 'keyboard',
           );
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(
             () =>
                 monkeyMux.watchWindowStatusChanges(keyboardSession, 'keyboard'),
@@ -2508,9 +2343,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           expect(snapshot.items, isEmpty);
           expect(snapshot.unavailable, ['Host 16 · disconnected']);
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -2526,7 +2359,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             hostId: 17,
             workspace: 'keyboard',
           );
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(
             () => monkeyMux.watchWindowStatusChanges(
               monkeysshSession,
@@ -2582,9 +2415,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           expect(item.key.hostId, 16);
           expect(item.key.bridgeId, 'bridge-monkeyssh');
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -2600,7 +2431,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             hostId: 1,
             workspace: 'side',
           );
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(() => monkeyMux.watchWindowStatusChanges(primary, 'main'))
               .thenAnswer((_) => openWindowList(const []));
           when(() => monkeyMux.watchWindowStatusChanges(secondary, 'side'))
@@ -2646,9 +2477,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             ..elapse(Duration.zero);
           expect(subscription.read().items, isEmpty);
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -2660,7 +2489,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             workspace: 'main',
           );
           final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(() => monkeyMux.watchWindowStatusChanges(session, 'main'))
               .thenAnswer((_) => changes.stream);
           final detached = fakeAcpSession(
@@ -2760,9 +2589,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           final item = subscription.read().items.single as WaitingOnYouItem;
           expect(item.key.bridgeId, 'bridge-mine');
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
 
@@ -2778,7 +2605,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             hostId: 1,
             unnamedWorkspace: true,
           );
-          final monkeyMux = _MockMonkeyMuxService();
+          final monkeyMux = MockMonkeyMuxService();
           when(() => monkeyMux.watchWindowStatusChanges(named, 'main'))
               .thenAnswer((_) => openWindowList([_nativeWindow('bridge-own')]));
           final retainedUnverified = fakeAcpSession(
@@ -2814,9 +2641,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           );
           expect(snapshot.unavailable, ['Host 1 · requests unverified']);
 
-          subscription.close();
-          container.dispose();
-          unawaited(manager.dispose());
+          _stop(container, manager, [subscription]);
         });
       });
     });

@@ -22,9 +22,7 @@ import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
-
-class _MockAgentManagementService extends Mock
-    implements AgentManagementService {}
+import '../helpers/view_size.dart';
 
 class _FakeChangelogs extends Fake implements AgentChangelogService {
   final requests = <AgentRuntimeInfo>[];
@@ -40,7 +38,7 @@ class _FakeChangelogs extends Fake implements AgentChangelogService {
 }
 
 void main() {
-  late _MockAgentManagementService service;
+  late MockAgentManagementService service;
   late MockSshSession session;
   late AppDatabase db;
   late List<AgentRuntimeInfo> runtimes;
@@ -62,7 +60,7 @@ void main() {
     when(billing.refreshCatalog).thenAnswer((_) async {});
     when(() => billing.canUseFeature(MonetizationFeature.agentManagement))
         .thenAnswer((_) async => access.isProUnlocked);
-    service = _MockAgentManagementService();
+    service = MockAgentManagementService();
 
     db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);
@@ -1513,10 +1511,7 @@ void main() {
   });
 
   testWidgets('compact rows avoid overflow on narrow phones', (tester) async {
-    tester.view.physicalSize = const Size(320, 640);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    useViewSize(tester, const Size(320, 640));
     runtimes[0] = AgentRuntimeInfo(
       definition: agentCliRuntimeDefinitions.first,
       status: AgentRuntimeStatus.updateAvailable,
@@ -1810,10 +1805,7 @@ void main() {
     ).called(2);
   });
   testWidgets('live update output plays in a small terminal', (tester) async {
-    tester.view
-      ..physicalSize = const Size(400, 548)
-      ..devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    useViewSize(tester, const Size(400, 548));
     final semantics = tester.ensureSemantics();
     final definition = agentCliRuntimeDefinitions.first;
     final result = Completer<AgentRuntimeActionResult>();
@@ -1884,10 +1876,7 @@ void main() {
   testWidgets('live output redraws lines wider than the card in place', (
     tester,
   ) async {
-    tester.view
-      ..physicalSize = const Size(400, 500)
-      ..devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    useViewSize(tester, const Size(400, 500));
     final semantics = tester.ensureSemantics();
     final result = Completer<AgentRuntimeActionResult>();
     late ValueChanged<String> output;
@@ -2290,10 +2279,7 @@ void main() {
       testWidgets('${layout.key} at ${scale}x text has no overflow and keeps '
           'Update all reachable', (tester) async {
         final size = layout.value;
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, size);
         runtimes[0] = AgentRuntimeInfo(
           definition: agentCliRuntimeDefinitions.first,
           status: AgentRuntimeStatus.updateAvailable,

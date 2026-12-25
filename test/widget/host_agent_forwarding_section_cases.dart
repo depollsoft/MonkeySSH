@@ -19,6 +19,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/host_agent_forwarding_section.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/recording_diagnostics_logger.dart';
 
 MonetizationState _access({required bool pro}) => MonetizationState(
@@ -52,8 +53,6 @@ SshKey _key(int id, String name, {String privateKey = 'private'}) => SshKey(
   createdAt: DateTime(2026),
 );
 
-class _MockSession extends Mock implements SshSession {}
-
 /// Open connections by ID, each with its host, state and forwarding.
 class _Connections extends ActiveSessionsNotifier {
   _Connections(this.connections);
@@ -81,7 +80,7 @@ class _Connections extends ActiveSessionsNotifier {
     if (connection == null) {
       return null;
     }
-    final session = _MockSession();
+    final session = MockSshSession();
     when(() => session.config).thenReturn(
       SshConnectionConfig(
         hostname: 'example.test',

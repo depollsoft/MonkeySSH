@@ -6,19 +6,16 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/agent_management_presentation.dart';
 import 'package:monkeyssh/presentation/view_models/agent_management_view_model.dart';
 
-class _Service extends Mock implements AgentManagementService {}
-
-class _Session extends Mock implements SshSession {}
+import '../../helpers/mocks.dart';
 
 /// Registers tests from agent_management_view_model_test.dart.
 void registerPresentationViewModelsAgentManagementViewModelTests() {
   group('agent_management_view_model', () {
-    late _Service service;
-    late _Session session;
+    late MockAgentManagementService service;
+    late MockSshSession session;
     late AgentManagementViewModel model;
     late List<AgentRuntimeInfo> runtimes;
     late bool permitted;
@@ -27,8 +24,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
     late List<String> failures;
     late List<String> bulkFailures;
     setUp(() {
-      service = _Service();
-      session = _Session();
+      service = MockAgentManagementService();
+      session = MockSshSession();
       permitted = true;
       providerRefreshes = 0;
       publishedRuntimes = [];
