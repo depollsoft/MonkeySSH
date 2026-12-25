@@ -29,9 +29,16 @@ func TestMcpUiHelperProcess(t *testing.T) {
 	case "mock_mcp_server":
 		runMockStdioMcpServer()
 		os.Exit(0)
+	case "last_words":
+		fmt.Printf("%s\n%s\n", mcpUiLastWords("a", 4000), mcpUiLastWords("b", 1000))
+		os.Exit(0)
 	default:
 		os.Exit(2)
 	}
+}
+
+func mcpUiLastWords(letter string, length int) string {
+	return `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"` + strings.Repeat(letter, length) + `"}}`
 }
 
 func runMockStdioMcpServer() {
@@ -906,6 +913,40 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	case <-proxyErrCh:
 	case <-time.After(3 * time.Second):
 		t.Fatal("stdio proxy did not exit after bridge stop")
+	}
+}
+
+func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
+	bridge, _, sockPath := newMcpUiTestBridge(t)
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, _ := json.Marshal(testExe)
+	_, entry, ok := bridge.wrapStdioMcpServer(nil, map[string]json.RawMessage{
+		"command": command,
+		"args":    json.RawMessage(`["-test.run=^TestMcpUiHelperProcess$"]`),
+		"env": json.RawMessage(`[{"name":"GO_WANT_MCP_UI_HELPER_PROCESS","value":"1"},
+			{"name":"MCP_UI_HELPER_MODE","value":"last_words"}]`),
+	}, "last-words")
+	if !ok {
+		t.Fatal("the server was not wrapped")
+	}
+
+	agentIn, agentInWriter := io.Pipe()
+	defer agentInWriter.Close()
+	var agentOut bytes.Buffer
+	if err := runMcpStdioProxy(sockPath, entry.token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
+		if agentOut.Len() == 0 {
+			// The server exits while the agent takes in its first line.
+			time.Sleep(250 * time.Millisecond)
+		}
+		return agentOut.Write(data)
+	}}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if want := mcpUiLastWords("a", 4000) + "\n" + mcpUiLastWords("b", 1000) + "\n"; agentOut.String() != want {
+		t.Fatalf("the agent got %d bytes, want %d", agentOut.Len(), len(want))
 	}
 }
 

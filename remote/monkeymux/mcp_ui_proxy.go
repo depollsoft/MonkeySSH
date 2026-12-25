@@ -2582,24 +2582,38 @@ func runMcpStdioProxy(
 	if err != nil {
 		return err
 	}
-	childStdout, err := cmd.StdoutPipe()
+	// Not StdoutPipe: Wait closes that one when the child exits, with its last
+	// output possibly still unread.
+	childStdout, childStdoutWriter, err := os.Pipe()
 	if err != nil {
 		_ = childStdin.Close()
 		return err
 	}
+	defer childStdout.Close()
+	cmd.Stdout = childStdoutWriter
 	if childStderr != nil {
 		cmd.Stderr = childStderr
 	} else {
 		cmd.Stderr = io.Discard
 	}
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	_ = childStdoutWriter.Close()
+	if err != nil {
 		_ = childStdin.Close()
 		return err
 	}
 
-	childDone := make(chan error, 1)
+	childStdoutDone := make(chan struct{})
+	childDone := make(chan struct{})
 	go func() {
-		childDone <- cmd.Wait()
+		_ = cmd.Wait()
+		close(childDone)
+		// A process the child left behind may hold its stdout open.
+		select {
+		case <-childStdoutDone:
+		case <-time.After(mcpProxyChildStopGrace):
+			_ = childStdout.Close()
+		}
 	}()
 
 	var (
@@ -2685,7 +2699,6 @@ func runMcpStdioProxy(
 		}
 	}()
 
-	childStdoutDone := make(chan struct{})
 	bridgeDone := make(chan struct{})
 
 	// 1. Agent stdin -> MCP child stdin.
@@ -2802,7 +2815,6 @@ func runMcpStdioProxy(
 		<-childDone
 	}
 
-	_ = childStdout.Close()
 	<-childStdoutDone
 	<-bridgeDone
 	return nil
