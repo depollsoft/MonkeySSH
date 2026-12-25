@@ -2321,6 +2321,39 @@ void main() {
         verifyNever(() => sftp.rename(any(), any()));
       });
 
+      testWidgets('says where the item is when it cannot be put back', (
+        tester,
+      ) async {
+        final sftp = await _pumpCrashlyticsBrowser(tester);
+        final names = {'notes.txt'};
+        stubRenames(
+          sftp,
+          names,
+          taken: (name) {
+            // Someone else creates the new name while the item is aside.
+            if (!names.contains('notes.txt')) names.add('Notes.txt');
+            return names.any((n) => n.toLowerCase() == name.toLowerCase());
+          },
+        );
+        when(() => sftp.listdir('/home/demo'))
+            .thenAnswer((_) async => names.map(_fileEntry).toList());
+
+        await rename(tester, 'notes.txt', 'Notes.txt');
+
+        final aside = names.singleWhere((name) => name != 'Notes.txt');
+        // It fits wherever the old name did.
+        expect(aside, hasLength(lessThan(20)));
+        expect(find.text(aside), findsOneWidget);
+        expect(
+          find.text(
+            'Could not finish renaming "notes.txt". '
+            'It is now called "$aside".',
+          ),
+          findsOneWidget,
+        );
+        verifyNever(() => sftp.rename(any(), any()));
+      });
+
       testWidgets('keeps a file that has the other case of the name', (
         tester,
       ) async {

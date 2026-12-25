@@ -2625,6 +2625,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         }
         await _loadDirectory(_currentPath);
         _showMessage('Renamed to "$newName"');
+      } on _SftpRenameStoppedHalfwayException catch (e) {
+        await _loadDirectory(_currentPath);
+        _showSftpFailureSnackBar(
+          message:
+              'Could not finish renaming "${file.filename}". '
+              'It is now called "${e.currentName}".',
+          eventName: 'rename_undo_failed',
+          error: e.cause,
+        );
       } on Object catch (e) {
         if (e is! Exception && !isExpectedSshOperationError(e)) {
           rethrow;
@@ -2663,12 +2672,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (entries.any((entry) => entry.filename == to)) return false;
     // Moved aside, the item no longer takes its own new name.
     final suffix = math.Random().nextInt(1 << 32).toRadixString(16);
-    final aside = '$source.renaming-$suffix';
+    final asideName = 'renaming-$suffix';
+    final aside = joinRemotePath(directory, asideName);
     await sftp.renameNoReplace(source, aside);
     try {
       await sftp.renameNoReplace(aside, target);
     } on Object {
-      await sftp.renameNoReplace(aside, source);
+      try {
+        await sftp.renameNoReplace(aside, source);
+      } on Object catch (error) {
+        throw _SftpRenameStoppedHalfwayException(asideName, error);
+      }
       rethrow;
     }
     return true;
@@ -4206,6 +4220,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
     _showMessage(message);
   }
+}
+
+/// A rename that could be neither finished nor undone.
+class _SftpRenameStoppedHalfwayException implements Exception {
+  const _SftpRenameStoppedHalfwayException(this.currentName, this.cause);
+
+  /// The temporary name the item was left with.
+  final String currentName;
+
+  final Object cause;
 }
 
 class _SftpNameDialog extends StatefulWidget {
