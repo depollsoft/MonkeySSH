@@ -63,6 +63,7 @@ import 'terminal_iterm2_control.dart';
 import 'terminal_iterm2_image.dart';
 import 'terminal_notification.dart';
 import 'terminal_osc_color_overrides.dart';
+import 'terminal_parse_backlog.dart';
 import 'terminal_preview_graphics.dart';
 import 'user_engagement.dart';
 import 'wifi_network_service.dart';
@@ -90,10 +91,10 @@ const maxSynchronizedOutputHoldChars = 512 * 1024;
 const _synchronizedOutputMode = 2026;
 const _monkeyMuxSynchronizedOutputMode = 9002;
 
-/// Splits terminal [input] into the prefix that may be parsed now and the
-/// suffix that belongs to an unfinished synchronized-output transaction
-/// (DEC mode 2026, or MonkeyMux's private mode 9002) and must wait for its end
-/// marker.
+/// Splits terminal output, in arbitrary stream slices, into the prefix that may
+/// be parsed now and the suffix that belongs to an unfinished
+/// synchronized-output transaction (DEC mode 2026, or MonkeyMux's private mode
+/// 9002) and must wait for its end marker.
 ///
 /// DEC private-mode sets and resets are scanned in wire order, including
 /// multi-parameter forms such as `CSI ? 25 ; 2026 h`, and both modes are
@@ -103,82 +104,6 @@ const _monkeyMuxSynchronizedOutputMode = 9002;
 /// that is still incomplete and could open a transaction (for example
 /// `ESC [ ? 20`) is withheld too, so a marker split across two chunks is not
 /// parsed as an already-open transaction's body.
-///
-/// Pass the previous call's [resume] when [input] starts with the hold that
-/// call returned: scanning restarts where it stopped instead of rescanning the
-/// whole transaction on every slice.
-({String apply, String hold, SynchronizedOutputScanState? resume})
-splitSynchronizedOutputHold(
-  String input, {
-  SynchronizedOutputScanState? resume,
-}) {
-  if (resume == null && !input.contains('\x1b')) {
-    return (apply: input, hold: '', resume: null);
-  }
-  if (resume == null &&
-      !input.contains('\x1b[?') &&
-      !input.endsWith('\x1b') &&
-      !input.endsWith('\x1b[')) {
-    return (apply: input, hold: '', resume: null);
-  }
-  var synchronizedOpen = resume?.synchronizedOpen ?? false;
-  var monkeyMuxOpen = resume?.monkeyMuxOpen ?? false;
-  var holdFrom = resume == null ? -1 : 0;
-  var index = resume?.index ?? 0;
-  var resumeIndex = input.length;
-  while (index < input.length) {
-    final escape = input.indexOf('\x1b', index);
-    if (escape < 0) {
-      break;
-    }
-    final sequence = _parsePrivateModeSequence(input, escape);
-    if (sequence == null) {
-      index = escape + 1;
-      continue;
-    }
-    if (sequence.end < 0) {
-      // Incomplete at the end of the input. Withhold it if it could still
-      // become a begin marker for a transaction that is not already held.
-      resumeIndex = escape;
-      if (holdFrom < 0 && sequence.couldOpenTransaction) {
-        holdFrom = escape;
-      }
-      break;
-    }
-    if (sequence.enabled != null) {
-      for (final mode in sequence.modes) {
-        if (mode == _synchronizedOutputMode) {
-          synchronizedOpen = sequence.enabled!;
-        } else if (mode == _monkeyMuxSynchronizedOutputMode) {
-          monkeyMuxOpen = sequence.enabled!;
-        }
-      }
-      final open = synchronizedOpen || monkeyMuxOpen;
-      if (open && holdFrom < 0) {
-        holdFrom = escape;
-      } else if (!open) {
-        holdFrom = -1;
-      }
-    }
-    index = sequence.end;
-  }
-  if (holdFrom < 0 ||
-      input.length - holdFrom > maxSynchronizedOutputHoldChars) {
-    return (apply: input, hold: '', resume: null);
-  }
-  return (
-    apply: input.substring(0, holdFrom),
-    hold: input.substring(holdFrom),
-    resume: (
-      index: resumeIndex - holdFrom,
-      synchronizedOpen: synchronizedOpen,
-      monkeyMuxOpen: monkeyMuxOpen,
-    ),
-  );
-}
-
-/// Incremental O(N) buffer for withholding unfinished synchronized-output
-/// transactions (DEC 2026 / MonkeyMux 9002) across arbitrary stream slices.
 ///
 /// Unlike concatenating `hold + slice` on every chunk (which is O(N²) when a
 /// large frame streams in many small slices), this keeps the held body in a
@@ -227,13 +152,12 @@ class SynchronizedOutputHoldBuffer {
   String add(String slice) {
     if (slice.isEmpty) return '';
     final wasHolding = isNotEmpty;
-    if (!wasHolding) {
-      final split = splitSynchronizedOutputHold(slice);
-      if (split.hold.isEmpty) {
-        return split.apply;
-      }
-      _storeHold(split.hold, split.resume);
-      return split.apply;
+    if (!wasHolding &&
+        (!slice.contains('\x1b') ||
+            (!slice.contains('\x1b[?') &&
+                !slice.endsWith('\x1b') &&
+                !slice.endsWith('\x1b[')))) {
+      return slice;
     }
 
     final scanInput = _trailingPrefix.isEmpty ? slice : _trailingPrefix + slice;
@@ -244,9 +168,9 @@ class SynchronizedOutputHoldBuffer {
     // When holding, every byte before the current scan belongs to the hold
     // (either an open transaction or a trailing incomplete begin marker that
     // started in `_trailingPrefix`). Track where a new hold begins inside
-    // `scanInput`: `-1` means the transaction closed and nothing in `scanInput`
+    // `scanInput`: `-1` means no transaction is open and nothing in `scanInput`
     // is currently held.
-    var holdFrom = 0;
+    var holdFrom = wasHolding ? 0 : -1;
     var index = 0;
     var incompleteStart = -1;
 
@@ -359,31 +283,7 @@ class SynchronizedOutputHoldBuffer {
     _monkeyMuxOpen = monkeyMuxOpen;
     return apply;
   }
-
-  void _storeHold(String hold, SynchronizedOutputScanState? resume) {
-    _held.clear();
-    _trailingPrefix = '';
-    final resumeIndex = resume?.index ?? hold.length;
-    if (resumeIndex < hold.length) {
-      if (resumeIndex > 0) {
-        _held.write(hold.substring(0, resumeIndex));
-      }
-      _trailingPrefix = hold.substring(resumeIndex);
-    } else {
-      _held.write(hold);
-    }
-    _synchronizedOpen = resume?.synchronizedOpen ?? false;
-    _monkeyMuxOpen = resume?.monkeyMuxOpen ?? false;
-  }
 }
-
-/// Where [splitSynchronizedOutputHold] stopped scanning its returned hold:
-/// the offset into the hold to resume at and the modes open at that point.
-typedef SynchronizedOutputScanState = ({
-  int index,
-  bool synchronizedOpen,
-  bool monkeyMuxOpen,
-});
 
 /// A `CSI ? Pm h/l` sequence starting at an ESC, or an incomplete prefix of
 /// one at the end of the input ([end] < 0).
@@ -2822,9 +2722,7 @@ class SshService {
             );
             rejectedTrustedHostKey = !trusted;
             if (!trusted) {
-              rejectedCallbackFingerprint = _formatCallbackHostKeyFingerprint(
-                fingerprint,
-              );
+              rejectedCallbackFingerprint = utf8.decode(fingerprint);
             }
             return trusted;
           });
@@ -3265,9 +3163,7 @@ class SshService {
           username: config.username,
           onVerifyHostKey: (type, fingerprint) {
             callbackKeyType = type;
-            callbackFingerprint = _formatCallbackHostKeyFingerprint(
-              fingerprint,
-            );
+            callbackFingerprint = utf8.decode(fingerprint);
             return true;
           },
         );
@@ -3366,7 +3262,7 @@ class SshService {
   ) => sshHostTrustMatches(
     firstFingerprint: trustedHost.fingerprint,
     firstEncodedHostKey: trustedHost.hostKey,
-    secondFingerprint: _formatCallbackHostKeyFingerprint(fingerprint),
+    secondFingerprint: utf8.decode(fingerprint),
     secondEncodedHostKey: '',
   );
 
@@ -3375,7 +3271,7 @@ class SshService {
     Uint8List fingerprint,
   ) => _hostKeyFingerprintMatchesPresentedKey(
     presentedHostKey,
-    _formatCallbackHostKeyFingerprint(fingerprint),
+    utf8.decode(fingerprint),
   );
 
   bool _hostKeyFingerprintMatchesPresentedKey(
@@ -3387,30 +3283,6 @@ class SshService {
     secondFingerprint: callbackFingerprint,
     secondEncodedHostKey: '',
   );
-
-  String _formatCallbackHostKeyFingerprint(Uint8List fingerprint) {
-    final openSshFingerprint = _tryDecodeOpenSshHostKeyFingerprint(fingerprint);
-    if (openSshFingerprint != null) {
-      return openSshFingerprint;
-    }
-    return _formatLegacyFingerprintBytes(fingerprint);
-  }
-
-  String? _tryDecodeOpenSshHostKeyFingerprint(Uint8List fingerprint) {
-    try {
-      final text = utf8.decode(fingerprint);
-      if (text.startsWith('SHA256:')) {
-        return text;
-      }
-    } on FormatException {
-      return null;
-    }
-    return null;
-  }
-
-  String _formatLegacyFingerprintBytes(Uint8List fingerprint) => fingerprint
-      .map((value) => value.toRadixString(16).padLeft(2, '0'))
-      .join(':');
 
   /// Disconnect a session by connection ID.
   Future<void> disconnect(int connectionId) async {
@@ -7339,37 +7211,35 @@ class SshSession {
     required Object host,
     required int port,
     bool v6Only = false,
+  }) => _awaitForwardStart(
+    bindPortForwardServerSocket(host, port, v6Only: v6Only),
+    closeLate: (serverSocket) => serverSocket.close(),
+  );
+
+  /// Waits for [request], or returns null once the session starts closing.
+  ///
+  /// A result that arrives after that, or after the timeout, goes to
+  /// [closeLate].
+  Future<T?> _awaitForwardStart<T extends Object>(
+    Future<T?> request, {
+    required Future<void> Function(T result) closeLate,
   }) async {
-    final request = bindPortForwardServerSocket(host, port, v6Only: v6Only);
-    late final ({bool cancelled, ServerSocket? serverSocket}) outcome;
+    void abandon() => unawaited(
+      request.then<void>((result) async {
+        if (result != null) await closeLate(result);
+      }, onError: (Object _, StackTrace _) {}),
+    );
     try {
-      outcome =
-          await Future.any<({bool cancelled, ServerSocket? serverSocket})>([
-            request.then(
-              (serverSocket) => (cancelled: false, serverSocket: serverSocket),
-            ),
-            _closeStarted.future.then(
-              (_) => (cancelled: true, serverSocket: null),
-            ),
-          ]).timeout(portForwardStartTimeout);
+      final result = await Future.any<T?>([
+        request,
+        _closeStarted.future.then((_) => null),
+      ]).timeout(portForwardStartTimeout);
+      if (result == null) abandon();
+      return result;
     } on TimeoutException {
-      _closeLateServerSocket(request);
+      abandon();
       rethrow;
     }
-    if (outcome.cancelled) {
-      _closeLateServerSocket(request);
-      return null;
-    }
-    return outcome.serverSocket;
-  }
-
-  void _closeLateServerSocket(Future<ServerSocket> request) {
-    unawaited(
-      request.then<void>(
-        (serverSocket) => serverSocket.close(),
-        onError: (Object _, StackTrace _) {},
-      ),
-    );
   }
 
   StreamSubscription<Socket> _listenToLocalForwardConnections(
@@ -7504,30 +7374,10 @@ class SshSession {
 
     SSHRemoteForward? remoteForward;
     try {
-      final request = client.forwardRemote(host: remoteHost, port: remotePort);
-      late final ({bool cancelled, SSHRemoteForward? remoteForward}) outcome;
-      try {
-        outcome =
-            await Future.any<
-                  ({bool cancelled, SSHRemoteForward? remoteForward})
-                >([
-                  request.then(
-                    (forward) => (cancelled: false, remoteForward: forward),
-                  ),
-                  _closeStarted.future.then(
-                    (_) => (cancelled: true, remoteForward: null),
-                  ),
-                ])
-                .timeout(portForwardStartTimeout);
-      } on TimeoutException {
-        _closeLateRemoteForward(request);
-        rethrow;
-      }
-      if (outcome.cancelled) {
-        _closeLateRemoteForward(request);
-        return false;
-      }
-      remoteForward = outcome.remoteForward;
+      remoteForward = await _awaitForwardStart(
+        client.forwardRemote(host: remoteHost, port: remotePort),
+        closeLate: _cancelRemoteForwardBestEffort,
+      );
       if (remoteForward == null) {
         return false;
       }
@@ -7689,16 +7539,6 @@ class SshSession {
     unawaited(
       stopForward(portForwardId)
           .then<void>((_) {}, onError: (Object _, StackTrace _) {}),
-    );
-  }
-
-  void _closeLateRemoteForward(Future<SSHRemoteForward?> request) {
-    unawaited(
-      request.then<void>((remoteForward) {
-        if (remoteForward != null) {
-          unawaited(_cancelRemoteForwardBestEffort(remoteForward));
-        }
-      }, onError: (Object _, StackTrace _) {}),
     );
   }
 
@@ -9282,7 +9122,9 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       ...additionalExcludedListeners,
     };
     var configurationFailed = false;
-    final customProxyName = normalizeOptionalPortProxyName(host.portProxyName);
+    final customProxyName = normalizeOptionalStoredPortProxyName(
+      host.portProxyName,
+    );
     var resolvedProxyName = customProxyName;
     if (customProxyName == null) {
       resolvedProxyName = generatedPortProxyName(

@@ -12,15 +12,14 @@ class PortProxyNameConflictException extends FormatException {
   final String proxyName;
 }
 
-/// Normalizes a stored custom proxy name without its `.localhost` suffix.
+/// Normalizes a custom proxy name to the prefix stored before `.localhost`,
+/// or null when nothing is left.
 String? normalizeOptionalStoredPortProxyName(String? value) {
-  final normalized = value?.trim().toLowerCase() ?? '';
-  if (normalized.isEmpty) {
-    return null;
-  }
-  return normalized.endsWith('.localhost')
-      ? normalized.substring(0, normalized.length - '.localhost'.length)
-      : normalized;
+  final normalized = value?.trim().toLowerCase().replaceFirst(
+    RegExp(r'\.localhost$'),
+    '',
+  );
+  return normalized == null || normalized.isEmpty ? null : normalized;
 }
 
 /// Builds the complete normalized base used by generated proxy aliases.

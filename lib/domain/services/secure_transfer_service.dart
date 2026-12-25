@@ -17,6 +17,7 @@ import '../models/acp_provider.dart';
 import '../models/auto_connect_command.dart';
 import '../models/host_cli_launch_preferences.dart';
 import '../models/port_forward_type.dart';
+import '../models/port_proxy_name.dart';
 import '../models/snippet_key_tokens.dart';
 import 'diagnostics_log_service.dart';
 import 'host_cli_launch_preferences_service.dart';
@@ -1524,7 +1525,9 @@ class SecureTransferService {
   String? _optionalString(Object? value) => value is String ? value : null;
 
   String? _importedPortProxyName(Object? value) {
-    final normalized = normalizeOptionalPortProxyName(_optionalString(value));
+    final normalized = normalizeOptionalStoredPortProxyName(
+      _optionalString(value),
+    );
     if (validatePortProxyName(normalized) != null) {
       _diagnosticsLogger.warning(
         'secure_transfer',

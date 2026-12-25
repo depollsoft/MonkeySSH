@@ -70,9 +70,7 @@ class _SshSessionRuntime {
   final _terminalOutputDecoder = TerminalXtermOutputDecoder();
   String _monkeyMuxReplayDetectionTail = '';
   DateTime? _monkeyMuxReplayCoalesceDeadline;
-  final _terminalParseBacklog = Queue<String>();
-  int _terminalParsePendingChars = 0;
-  int _terminalParseOffset = 0;
+  final _terminalParseBacklog = TerminalParseBacklog();
   bool _shellStreamsPausedForBackpressure = false;
   bool _shellHadBackpressurePause = false;
   bool _drainingCompletedShell = false;
@@ -167,20 +165,10 @@ class _SshSessionRuntime {
       'FORCE_HYPERLINK=1 MONKEYSSH_SHELL_TOKEN=${_session.shellLineageToken} '
       r"""/bin/sh -lc 'if [ -n "$SHELL" ]; then exec "$SHELL" -l; else exec /bin/sh; fi'""";
   static const _windowsShellDetectionTimeout = Duration(seconds: 2);
-  static const _windowsShellDetectionCommand = r'''
-$ErrorActionPreference='SilentlyContinue'
-function __flNormalizeShellName([string]$value){
-if(!$value){return ''}
-$value=[System.IO.Path]::GetFileNameWithoutExtension($value).ToLowerInvariant()
-while($value.StartsWith('-')){$value=$value.Substring(1)}
-if($value -eq 'cmd' -or $value -eq 'powershell' -or $value -eq 'pwsh'){$value}else{''}
-}
-$__flDefault=''
-try{$__flDefault=(Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction Stop).DefaultShell}catch{}
-$__flResolved=__flNormalizeShellName $__flDefault
-if(!$__flResolved){$__flResolved='cmd'}
-[Console]::Out.Write($__flResolved)
-''';
+  static const _windowsShellDetectionCommand =
+      r"$ErrorActionPreference='SilentlyContinue';"
+      '$windowsShellDetectionLogic'
+      '[Console]::Out.Write((__flResolveShellName))';
 
   /// UTF-8 decoder that tolerates malformed bytes by emitting U+FFFD instead
   /// of throwing a [FormatException]. The shell stream carries raw terminal
@@ -1479,7 +1467,9 @@ if(!$__flResolved){$__flResolved='cmd'}
         );
       }
       while (_terminalParseBacklog.isNotEmpty) {
-        _respondToTerminalWindowControlQueries(_takeTerminalParseSlice());
+        _respondToTerminalWindowControlQueries(
+          _terminalParseBacklog.takeSlice(_maxTerminalParseSliceChars),
+        );
       }
       _terminalOutputDecoder.reset();
       _terminalControlModeUpdatePendingInput = '';
@@ -1513,7 +1503,6 @@ if(!$__flResolved){$__flResolved='cmd'}
       return;
     }
     _terminalParseBacklog.add(data);
-    _terminalParsePendingChars += data.length;
     _pumpTerminalParse(terminal);
   }
 
@@ -1523,13 +1512,11 @@ if(!$__flResolved){$__flResolved='cmd'}
     if (_terminalParsingPaused) return;
     if (!identical(_terminal, terminal)) {
       _terminalParseBacklog.clear();
-      _terminalParsePendingChars = 0;
-      _terminalParseOffset = 0;
       return;
     }
 
     final diagnosticsEnabled = DiagnosticsLogService.instance.enabled;
-    final pendingBefore = _terminalParsePendingChars;
+    final pendingBefore = _terminalParseBacklog.pendingChars;
     final stopwatch = Stopwatch()..start();
     var processedAny = false;
     var appliedAny = false;
@@ -1541,7 +1528,7 @@ if(!$__flResolved){$__flResolved='cmd'}
           : 0;
       appliedAny |= _processTerminalParseSlice(
         terminal,
-        _takeTerminalParseSlice(),
+        _terminalParseBacklog.takeSlice(_maxTerminalParseSliceChars),
       );
       processedAny = true;
       sliceCount += 1;
@@ -1556,8 +1543,8 @@ if(!$__flResolved){$__flResolved='cmd'}
       }
     }
 
-    final processedChars = pendingBefore - _terminalParsePendingChars;
-    final remaining = _terminalParsePendingChars;
+    final remaining = _terminalParseBacklog.pendingChars;
+    final processedChars = pendingBefore - remaining;
     if (remaining > 0) {
       _scheduleTerminalParsePump(terminal);
     }
@@ -1760,24 +1747,6 @@ if(!$__flResolved){$__flResolved='cmd'}
     _synchronizedOutputHold.clear();
   }
 
-  String _takeTerminalParseSlice() {
-    final start = _terminalParseOffset;
-    final head = _terminalParseBacklog.first;
-    var end = math.min(start + _maxTerminalParseSliceChars, head.length);
-    if (end < head.length && _isHighSurrogate(head.codeUnitAt(end - 1))) {
-      end--;
-    }
-    final slice = head.substring(start, end);
-    _terminalParsePendingChars -= slice.length;
-    if (end == head.length) {
-      _terminalParseBacklog.removeFirst();
-      _terminalParseOffset = 0;
-    } else {
-      _terminalParseOffset = end;
-    }
-    return slice;
-  }
-
   /// Applies [slice] to [terminal], withholding any unfinished
   /// synchronized-output transaction until its end marker arrives.
   ///
@@ -1852,9 +1821,6 @@ if(!$__flResolved){$__flResolved='cmd'}
     });
   }
 
-  bool _isHighSurrogate(int codeUnit) =>
-      codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
-
   ({String stdoutData, String terminalData}) _drainPendingShellOutputs({
     required bool drainAll,
   }) {
@@ -1913,8 +1879,6 @@ if(!$__flResolved){$__flResolved='cmd'}
     _terminalParsePumpTimer?.cancel();
     _terminalParsePumpTimer = null;
     _terminalParseBacklog.clear();
-    _terminalParsePendingChars = 0;
-    _terminalParseOffset = 0;
     _discardSynchronizedOutputHold();
     _lastTerminalParseNotifyAtMs = null;
     _lastShellOutputFlushAt = null;
@@ -1933,15 +1897,16 @@ if(!$__flResolved){$__flResolved='cmd'}
     final terminal = _terminal;
     if (terminal == null) {
       _terminalParseBacklog.clear();
-      _terminalParsePendingChars = 0;
-      _terminalParseOffset = 0;
       _discardSynchronizedOutputHold();
       return;
     }
     final hadBacklog =
         _terminalParseBacklog.isNotEmpty || _synchronizedOutputHold.isNotEmpty;
     while (_terminalParseBacklog.isNotEmpty) {
-      _processTerminalParseSlice(terminal, _takeTerminalParseSlice());
+      _processTerminalParseSlice(
+        terminal,
+        _terminalParseBacklog.takeSlice(_maxTerminalParseSliceChars),
+      );
     }
     _synchronizedOutputWatchdog?.cancel();
     _synchronizedOutputWatchdog = null;
@@ -2118,7 +2083,7 @@ if(!$__flResolved){$__flResolved='cmd'}
 
   void _syncShellOutputBackpressure() {
     final pendingTotal =
-        _pendingTerminalWriteChars + _terminalParsePendingChars;
+        _pendingTerminalWriteChars + _terminalParseBacklog.pendingChars;
     if (!_shellStreamsPausedForBackpressure &&
         !_terminalParsingPaused &&
         !_drainingCompletedShell &&

@@ -247,7 +247,7 @@ void registerUnitDomainServicesPortForwardBrowserServiceTests() {
 
         test('uses and normalizes a custom localhost prefix', () {
           expect(
-            normalizeOptionalPortProxyName('API.Dev.LocalHost'),
+            normalizeOptionalStoredPortProxyName('API.Dev.LocalHost'),
             'api.dev',
           );
         });

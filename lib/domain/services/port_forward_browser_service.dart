@@ -61,24 +61,10 @@ String portForwardBrowserFallbackHostForHostId(int hostId) {
       '${(addressValue >> 8) & 0xff}.${addressValue & 0xff}';
 }
 
-/// Normalizes a user-entered proxy name to the prefix stored before
-/// `.localhost`.
-String normalizePortProxyName(String value) =>
-    normalizeOptionalStoredPortProxyName(value) ?? '';
-
-/// Normalizes an optional proxy name, returning null for an empty value.
-String? normalizeOptionalPortProxyName(String? value) {
-  if (value == null) {
-    return null;
-  }
-  final normalized = normalizePortProxyName(value);
-  return normalized.isEmpty ? null : normalized;
-}
-
 /// Returns a validation message when [value] is not a valid `.localhost`
 /// prefix.
 String? validatePortProxyName(String? value) {
-  final normalized = normalizeOptionalPortProxyName(value);
+  final normalized = normalizeOptionalStoredPortProxyName(value);
   if (normalized == null) {
     return null;
   }

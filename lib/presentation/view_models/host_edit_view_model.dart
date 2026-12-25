@@ -11,6 +11,7 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/port_proxy_name.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/tmux_state.dart';
@@ -510,10 +511,9 @@ class HostEditViewModel extends Notifier<HostEditState> {
     final port = int.parse(draft.port);
     final password = draft.password.isEmpty ? null : draft.password;
     final tags = draft.tags.trim().isEmpty ? null : draft.tags.trim();
-    final portProxyName =
-        !draft.autoForwardPorts || draft.portProxyName.trim().isEmpty
-        ? null
-        : normalizePortProxyName(draft.portProxyName);
+    final portProxyName = draft.autoForwardPorts
+        ? normalizeOptionalStoredPortProxyName(draft.portProxyName)
+        : null;
 
     final autoConnectSnippetId =
         draft.selectedAutoConnectMode == AutoConnectCommandMode.snippet

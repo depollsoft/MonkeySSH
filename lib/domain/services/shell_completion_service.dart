@@ -449,52 +449,65 @@ class ShellCompletionService {
     }
   }
 
+  /// Runs a helper for [invocation] over the MonkeyMux control channel, or over
+  /// an SSH exec without one, and returns at most [outputLimit] characters.
+  ///
+  /// Pass [queueExec] unless the caller already holds the session's exec queue.
+  Future<String> _runHelper(
+    SshSession session,
+    ShellCompletionInvocation invocation, {
+    required String Function(ShellCompletionInvocation) windowsScript,
+    required String Function(ShellCompletionInvocation) posixCommand,
+    required int outputLimit,
+    required Duration timeout,
+    required bool queueExec,
+  }) async {
+    final workspace = MonkeyMuxService.workspaceName(session);
+    final monkeyMux = _monkeyMux;
+    final hasMonkeyMux = monkeyMux != null && workspace != null;
+    final command = !session.remoteIsWindows
+        ? posixCommand(invocation)
+        : hasMonkeyMux
+        ? buildCompactWindowsPowerShellCommand(windowsScript(invocation))
+        : buildWindowsPowerShellCommand(windowsScript(invocation));
+    if (hasMonkeyMux &&
+        (!session.remoteIsWindows ||
+            !command.contains('"') ||
+            await _supportsWindowsRawRunCommand(
+              monkeyMux,
+              session,
+              workspace,
+              timeout: timeout,
+            ))) {
+      final result = await monkeyMux
+          .runClientCommand(session, workspace, command, timeout: timeout)
+          .timeout(timeout);
+      return result.output.length > outputLimit
+          ? result.output.substring(0, outputLimit)
+          : result.output;
+    }
+    Future<String> runExec() async => _collectStdout(
+      await openSshExec(session.execute(command), timeout),
+      outputLimit: outputLimit,
+      timeout: timeout,
+    );
+    return queueExec ? session.runQueuedExec(runExec) : runExec();
+  }
+
   Future<List<String>> _runHistoryCommand(
     SshSession session,
     ShellCompletionInvocation invocation,
   ) async {
-    final workspace = MonkeyMuxService.workspaceName(session);
-    final monkeyMux = _monkeyMux;
-    final hasMonkeyMux = monkeyMux != null && workspace != null;
-    final command = session.remoteIsWindows
-        ? (hasMonkeyMux
-              ? buildCompactWindowsPowerShellCommand(
-                  buildWindowsShellHistoryScript(invocation),
-                )
-              : buildWindowsPowerShellCommand(
-                  buildWindowsShellHistoryScript(invocation),
-                ))
-        : buildShellHistoryRemoteCommand(invocation);
     try {
-      if (monkeyMux != null &&
-          workspace != null &&
-          (!session.remoteIsWindows ||
-              !command.contains('"') ||
-              await _supportsWindowsRawRunCommand(
-                monkeyMux,
-                session,
-                workspace,
-                timeout: historyTimeout,
-              ))) {
-        final result = await monkeyMux
-            .runClientCommand(
-              session,
-              workspace,
-              command,
-              timeout: historyTimeout,
-            )
-            .timeout(historyTimeout);
-        final output = result.output.length > maxHistoryOutputChars
-            ? result.output.substring(0, maxHistoryOutputChars)
-            : result.output;
-        return parseShellHistoryOutput(output);
-      }
-      final exec = await openSshExec(session.execute(command), historyTimeout);
       return parseShellHistoryOutput(
-        await _collectStdout(
-          exec,
+        await _runHelper(
+          session,
+          invocation,
+          windowsScript: buildWindowsShellHistoryScript,
+          posixCommand: buildShellHistoryRemoteCommand,
           outputLimit: maxHistoryOutputChars,
           timeout: historyTimeout,
+          queueExec: false,
         ),
       );
     } on TimeoutException {
@@ -556,44 +569,16 @@ class ShellCompletionService {
       }
     }
 
-    final workspace = MonkeyMuxService.workspaceName(session);
-    final monkeyMux = _monkeyMux;
-    final hasMonkeyMux = monkeyMux != null && workspace != null;
-    final command = session.remoteIsWindows
-        ? (hasMonkeyMux
-              ? buildCompactWindowsPowerShellCommand(
-                  buildWindowsShellCompletionScript(invocation),
-                )
-              : buildWindowsPowerShellCommand(
-                  buildWindowsShellCompletionScript(invocation),
-                ))
-        : buildShellCompletionRemoteCommand(invocation);
     try {
-      if (monkeyMux != null &&
-          workspace != null &&
-          (!session.remoteIsWindows ||
-              !command.contains('"') ||
-              await _supportsWindowsRawRunCommand(
-                monkeyMux,
-                session,
-                workspace,
-                timeout: timeout,
-              ))) {
-        final result = await monkeyMux
-            .runClientCommand(session, workspace, command, timeout: timeout)
-            .timeout(timeout);
-        return result.output.length > maxOutputChars
-            ? result.output.substring(0, maxOutputChars)
-            : result.output;
-      }
-      return await session.runQueuedExec(() async {
-        final exec = await openSshExec(session.execute(command), timeout);
-        return _collectStdout(
-          exec,
-          outputLimit: maxOutputChars,
-          timeout: timeout,
-        );
-      });
+      return await _runHelper(
+        session,
+        invocation,
+        windowsScript: buildWindowsShellCompletionScript,
+        posixCommand: buildShellCompletionRemoteCommand,
+        outputLimit: maxOutputChars,
+        timeout: timeout,
+        queueExec: true,
+      );
     } on TimeoutException {
       DiagnosticsLogService.instance.warning(
         'shell_completion',
@@ -2416,32 +2401,6 @@ String _bashCompWordsAssignment(ShellCompletionInvocation invocation) {
   return 'COMP_WORDS=(${words.map(shellEscapePosix).join(' ')})';
 }
 
-/// PowerShell logic that normalizes the active Windows shell name into `cmd`,
-/// `powershell`, `pwsh`, or an empty string.
-///
-/// When a mux pane reports its foreground command, Dart assigns `$__flShell`
-/// before this script runs. For plain Windows OpenSSH sessions, that foreground
-/// command is not observable from the side channel, so this falls back to the
-/// OpenSSH `DefaultShell` registry value. Missing `DefaultShell` means OpenSSH is
-/// using its default `cmd.exe` shell.
-const _windowsShellDetectionLogic = r'''
-function __flNormalizeShellName([string]$value){
-if(!$value){return ''}
-$value=[System.IO.Path]::GetFileNameWithoutExtension($value).ToLowerInvariant()
-while($value.StartsWith('-')){$value=$value.Substring(1)}
-if($value -eq 'cmd' -or $value -eq 'powershell' -or $value -eq 'pwsh'){return $value}
-return ''
-}
-function __flResolveShellName(){
-$__flResolved=__flNormalizeShellName $__flShell
-if($__flResolved){return $__flResolved}
-try{$__flDefault=(Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction Stop).DefaultShell}catch{$__flDefault=''}
-$__flResolved=__flNormalizeShellName $__flDefault
-if($__flResolved){return $__flResolved}
-return 'cmd'
-}
-''';
-
 /// Static PowerShell logic for [buildWindowsShellCompletionScript]. Reads the
 /// `$__flMode`/`$__flToken`/`$__flCwd`/`$__flLimit` parameters assigned by the
 /// caller and appends `<kind>\t<value>[\t<native>]` lines to `$__flOut` after a
@@ -2558,7 +2517,7 @@ String buildWindowsShellCompletionScript(ShellCompletionInvocation invocation) {
     ..write(r'$__flEmitCount=0;')
     ..write('\$__flLimit=$limit;');
   return powerShellUtf8OutputScript(
-    '$assignments$_windowsShellDetectionLogic$_windowsCompletionLogic',
+    '$assignments$windowsShellDetectionLogic$_windowsCompletionLogic',
   );
 }
 
@@ -2577,7 +2536,7 @@ String buildWindowsShellHistoryScript(ShellCompletionInvocation invocation) {
     ..write(r'$__flShell=')
     ..write(powerShellSingleQuote(shellCommand ?? ''))
     ..write(';')
-    ..write(_windowsShellDetectionLogic)
+    ..write(windowsShellDetectionLogic)
     ..write(r'$__flShell=__flResolveShellName;')
     ..write(
       r'$__flHistPaths=New-Object System.Collections.Generic.List[string];',

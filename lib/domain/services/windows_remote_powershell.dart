@@ -140,6 +140,32 @@ const String powerShellUtf8OutputEpilogue =
 String powerShellUtf8OutputScript(String body) =>
     '$powerShellUtf8OutputPreamble$body$powerShellUtf8OutputEpilogue';
 
+/// PowerShell functions that resolve the active Windows shell to `cmd`,
+/// `powershell` or `pwsh`.
+///
+/// When a mux pane reports its foreground command, Dart assigns `$__flShell`
+/// before this script runs. For plain Windows OpenSSH sessions, that foreground
+/// command is not observable from the side channel, so this falls back to the
+/// OpenSSH `DefaultShell` registry value. Missing `DefaultShell` means OpenSSH is
+/// using its default `cmd.exe` shell.
+const windowsShellDetectionLogic = r'''
+function __flNormalizeShellName([string]$value){
+if(!$value){return ''}
+$value=[System.IO.Path]::GetFileNameWithoutExtension($value).ToLowerInvariant()
+while($value.StartsWith('-')){$value=$value.Substring(1)}
+if($value -eq 'cmd' -or $value -eq 'powershell' -or $value -eq 'pwsh'){return $value}
+return ''
+}
+function __flResolveShellName(){
+$__flResolved=__flNormalizeShellName $__flShell
+if($__flResolved){return $__flResolved}
+try{$__flDefault=(Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction Stop).DefaultShell}catch{$__flDefault=''}
+$__flResolved=__flNormalizeShellName $__flDefault
+if($__flResolved){return $__flResolved}
+return 'cmd'
+}
+''';
+
 /// PowerShell statements that apply the signed-in user's profile `PATH` to the
 /// running process.
 ///
