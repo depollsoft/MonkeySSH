@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 
 import '../../helpers/tooltip_finder.dart';
+import '../../helpers/view_size.dart';
 
 Widget _buildRemoteEditorWithKeyboardInset({
   required ValueNotifier<double> keyboardInset,
@@ -359,8 +360,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
       testWidgets('wrap off keeps long logical lines on one visual row', (
         tester,
       ) async {
-        await tester.binding.setSurfaceSize(const Size(390, 844));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await useSurfaceSize(tester, const Size(390, 844));
 
         final firstLine = 'ssh-ed25519 ${'A' * 120}';
         final controller = TextEditingController(text: '$firstLine\nsecond')

@@ -13,6 +13,7 @@ import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 const _terminalShiftEnterNewlineInput = '\n';
 
@@ -144,8 +145,7 @@ void registerKeyboardToolbarTests() {
       testWidgets('stops at a vertical bar but runs beside a notch', (
         tester,
       ) async {
-        await tester.binding.setSurfaceSize(const Size(678, 466));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await useSurfaceSize(tester, const Size(678, 466));
         const padding = EdgeInsets.only(left: 84, bottom: 34);
         Future<Rect> pumpToolbar(SystemVerticalBar? bar) async {
           await tester.pumpWidget(
@@ -327,8 +327,7 @@ void registerKeyboardToolbarTests() {
       testWidgets('keeps the landscape Enter key fully on screen', (
         tester,
       ) async {
-        await tester.binding.setSurfaceSize(const Size(844, 390));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await useSurfaceSize(tester, const Size(844, 390));
 
         await tester.pumpWidget(
           MaterialApp(
@@ -1792,8 +1791,7 @@ void registerKeyboardToolbarTests() {
       );
 
       Future<void> pumpPhoneToolbar(WidgetTester tester, Size size) async {
-        await tester.binding.setSurfaceSize(size);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await useSurfaceSize(tester, size);
         await tester.pumpWidget(
           MaterialApp(
             home: MediaQuery(
@@ -2166,8 +2164,7 @@ void registerKeyboardToolbarTests() {
           // Too short for the column above the key, though the overlay (which
           // spans the whole window, keyboard included) still fits it beside.
           const size = Size(844, 170);
-          await tester.binding.setSurfaceSize(size);
-          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await useSurfaceSize(tester, size);
           var mediaPasteCount = 0;
           var filePasteCount = 0;
 

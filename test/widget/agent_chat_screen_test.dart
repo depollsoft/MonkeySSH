@@ -104,6 +104,7 @@ import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
 import '../helpers/test_slice.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
 import '../support/fake_history_host.dart';
@@ -8663,8 +8664,7 @@ void registerAgentChatScreenTests({required int slice}) {
       'composer surface blocks taps from reaching hidden rows',
       (tester) async {
         const size = Size(1200, 800);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.binding.setSurfaceSize(size);
+        await useSurfaceSize(tester, size);
         final manager = FakeAcpSessionManager(
           sessions: [
             fakeAcpSession(
@@ -8775,8 +8775,7 @@ void registerAgentChatScreenTests({required int slice}) {
       'space beside the suggestion chips passes scrolls to the transcript',
       (tester) async {
         const size = Size(1200, 800);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.binding.setSurfaceSize(size);
+        await useSurfaceSize(tester, size);
         final manager = FakeAcpSessionManager(
           sessions: [
             fakeAcpSession(
@@ -8927,8 +8926,7 @@ void registerAgentChatScreenTests({required int slice}) {
       'clear of the dock when one asks for it',
       (tester) async {
         const size = Size(1200, 800);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.binding.setSurfaceSize(size);
+        await useSurfaceSize(tester, size);
         final semantics = tester.ensureSemantics();
         final manager = FakeAcpSessionManager(
           sessions: [
@@ -9040,8 +9038,7 @@ void registerAgentChatScreenTests({required int slice}) {
       // A phone in landscape with its keyboard up: the dock leaves less
       // room above it than the digest's two lines want.
       const size = Size(320, 120);
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(size);
+      await useSurfaceSize(tester, size);
       final key = fakeAcpKey();
       final source = Object();
       final registry = AcpLastSeenRegistry();
@@ -9990,8 +9987,7 @@ void registerAgentChatScreenTests({required int slice}) {
           const outerDisplay = Size(466, 678);
           // Matches outer portrait with Back leading and 4 trailing keys.
           const freeBand = Rect.fromLTRB(396, 226, 440, 436);
-          await tester.binding.setSurfaceSize(outerDisplay);
-          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await useSurfaceSize(tester, outerDisplay);
 
           final manager = FakeAcpSessionManager(sessions: [longSession()]);
           addTearDown(manager.dispose);
@@ -10045,8 +10041,7 @@ void registerAgentChatScreenTests({required int slice}) {
         (tester) async {
           const outerLandscape = Size(678, 466);
           const tightBand = Rect.fromLTRB(26, 134, 70, 224);
-          await tester.binding.setSurfaceSize(outerLandscape);
-          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await useSurfaceSize(tester, outerLandscape);
 
           final manager = FakeAcpSessionManager(sessions: [longSession()]);
           addTearDown(manager.dispose);
@@ -10100,8 +10095,7 @@ void registerAgentChatScreenTests({required int slice}) {
             edge: SystemVerticalBarEdge.right,
             itemColumn: Rect.fromLTRB(881, 124, 925, 635),
           );
-          await tester.binding.setSurfaceSize(innerWide);
-          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await useSurfaceSize(tester, innerWide);
 
           final manager = FakeAcpSessionManager(sessions: [longSession()]);
           addTearDown(manager.dispose);

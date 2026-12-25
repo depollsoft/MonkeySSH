@@ -36,6 +36,7 @@ import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 // A tiny valid 1x1 PNG.
 final _pngBytes = Uint8List.fromList([
@@ -442,8 +443,7 @@ void main() {
     /// Pumps a thread [width] wide whose content is capped at 400, scrolled
     /// until the first prompt is pinned and the prompt navigation shows.
     Future<void> pumpScrolled(WidgetTester tester, double width) async {
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(Size(width, 800));
+      await useSurfaceSize(tester, Size(width, 800));
       await tester.pumpWidget(
         wrap(
           size: Size(width, 800),
@@ -578,8 +578,7 @@ void main() {
         const freeBand = Rect.fromLTRB(396, 226, 440, 384);
         final controller = ScrollController();
         addTearDown(controller.dispose);
-        await tester.binding.setSurfaceSize(windowSize);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await useSurfaceSize(tester, windowSize);
 
         await tester.pumpWidget(
           MaterialApp(
