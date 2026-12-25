@@ -179,20 +179,13 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
           LayoutBuilder(
             builder: (context, subtitleConstraints) => Row(
               children: [
-                if (agentLabel != null || agentProviderId != null)
-                  AgentToolIcon(
-                    tool: agentTool,
-                    toolName: agentLabel,
-                    size: 13,
-                    color: subtitleColor,
-                    fallbackIcon: Icons.account_tree_outlined,
-                  )
-                else
-                  Icon(
-                    Icons.account_tree_outlined,
-                    size: 13,
-                    color: subtitleColor,
-                  ),
+                AgentToolIcon(
+                  tool: agentTool,
+                  toolName: agentLabel,
+                  size: 13,
+                  color: subtitleColor,
+                  fallbackIcon: Icons.account_tree_outlined,
+                ),
                 const SizedBox(width: FluttyTheme.spacingXs),
                 Flexible(
                   child: Text(

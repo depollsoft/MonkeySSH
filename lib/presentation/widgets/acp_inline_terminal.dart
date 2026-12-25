@@ -92,10 +92,8 @@ class AcpInlineTerminalCard extends StatefulWidget {
     required this.entry,
     super.key,
     this.session,
-    this.terminalTheme,
     this.focusController,
     this.keyboardToolbarController,
-    this.onFocusedTerminalChanged,
   });
 
   /// Immutable timeline entry describing this terminal command.
@@ -105,21 +103,11 @@ class AcpInlineTerminalCard extends StatefulWidget {
   /// from [AcpInlineTerminalScope].
   final AcpInlineTerminalSession? session;
 
-  /// Optional terminal theme override.
-  final TerminalThemeData? terminalTheme;
-
   /// Optional focus controller override.
   final AcpComposerFocusController? focusController;
 
   /// Optional extra-keys toolbar controller override.
   final KeyboardToolbarController? keyboardToolbarController;
-
-  /// Optional focus callback override.
-  final void Function(
-    AcpInlineTerminalSession session, {
-    required bool focused,
-  })?
-  onFocusedTerminalChanged;
 
   @override
   State<AcpInlineTerminalCard> createState() => _AcpInlineTerminalCardState();
@@ -156,8 +144,7 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
       _focusController?.keyboardToolbarController;
 
   void Function(AcpInlineTerminalSession session, {required bool focused})?
-  get _onFocusedTerminalChanged =>
-      widget.onFocusedTerminalChanged ?? _scope?.onFocusedTerminalChanged;
+  get _onFocusedTerminalChanged => _scope?.onFocusedTerminalChanged;
 
   bool get _isMobilePlatform {
     final platform = Theme.of(context).platform;
@@ -385,7 +372,6 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
     final session = _attachedSession;
     final isMobile = _isMobilePlatform;
     final terminalTheme =
-        widget.terminalTheme ??
         _scope?.terminalTheme ??
         TerminalThemes.defaultThemeForBrightness(theme.brightness);
     final keyboardAppearance = terminalTheme.isDark

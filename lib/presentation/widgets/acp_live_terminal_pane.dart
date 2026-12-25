@@ -105,13 +105,11 @@ class AcpLiveTerminalPane extends StatefulWidget {
     this.truncated = false,
     this.exitBadge,
     this.embedded = false,
-    this.showCommandHeader = true,
     this.maxHeight = 240,
     this.onTapPath,
   });
 
-  /// Shell command line shown with a `$` prefix when [showCommandHeader] is
-  /// true.
+  /// Shell command line shown with a `$` prefix.
   final String? command;
 
   /// Optional working directory shown beneath the command.
@@ -134,9 +132,6 @@ class AcpLiveTerminalPane extends StatefulWidget {
 
   /// Whether this pane is embedded inside an enclosing card surface.
   final bool embedded;
-
-  /// Whether to render the `$ command` header bar when [command] is present.
-  final bool showCommandHeader;
 
   /// Maximum height of the scrollable output viewport.
   final double maxHeight;
@@ -353,12 +348,11 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
     final hasStderr = _stderrPlain.isNotEmpty;
     final hasOutput = hasStdout || hasStderr;
     final command = widget.command?.trim();
-    final hasCommand =
-        widget.showCommandHeader && command != null && command.isNotEmpty;
+    final hasCommand = command != null && command.isNotEmpty;
     final cwd = widget.cwd?.trim();
-    final hasCwd = widget.showCommandHeader && cwd != null && cwd.isNotEmpty;
+    final hasCwd = cwd != null && cwd.isNotEmpty;
     final exit = widget.exitBadge;
-    final canCopy = hasOutput || (command != null && command.isNotEmpty);
+    final canCopy = hasOutput || hasCommand;
     final showHeader = hasCommand || hasCwd || exit != null;
 
     final exitColor = exit == null

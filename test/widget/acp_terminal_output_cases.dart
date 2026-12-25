@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart' as d;
 import 'package:monkeyssh/domain/models/acp_updates.dart' as d;
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+import 'package:monkeyssh/presentation/widgets/acp_ansi_text.dart';
 import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 import 'package:monkeyssh/presentation/widgets/acp_resource_text_sheet.dart';
@@ -26,9 +27,20 @@ void registerWidgetAcpTerminalOutputTests() {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
     tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
-    test('plain terminal text strips escapes and resolves overwrites', () {
+    test('terminal text strips escapes and resolves overwrites', () {
+      final palette = AcpAnsiPalette.of(
+        FluttyTheme.dark.colorScheme,
+        brightness: Brightness.dark,
+      );
+      String plainText(String raw) => TextSpan(
+        children: acpStyledTerminalSpans(
+          raw,
+          baseStyle: const TextStyle(),
+          palette: palette,
+        ),
+      ).toPlainText();
       expect(
-        acpPlainTerminalText(
+        plainText(
           '\x1B[32mPASS\x1B[0m a\r\n'
           '10%\r50%\r100%\n'
           '\x1B]0;title\x07done\r',
@@ -36,12 +48,12 @@ void registerWidgetAcpTerminalOutputTests() {
         'PASS a\n100%\ndone',
       );
       // A carriage return moves the cursor; it does not erase the line.
-      expect(acpPlainTerminalText('abc\rX'), 'Xbc');
-      expect(acpPlainTerminalText('loading 50%\rdone\x1B[K'), 'done');
-      expect(acpPlainTerminalText('old line\r\x1B[2Knew'), 'new');
-      expect(acpPlainTerminalText('ab\x08c'), 'ac');
-      expect(acpPlainTerminalText('12345\x1B[3Gx'), '12x45');
-      expect(acpPlainTerminalText('😀😀\rA'), 'A😀');
+      expect(plainText('abc\rX'), 'Xbc');
+      expect(plainText('loading 50%\rdone\x1B[K'), 'done');
+      expect(plainText('old line\r\x1B[2Knew'), 'new');
+      expect(plainText('ab\x08c'), 'ac');
+      expect(plainText('12345\x1B[3Gx'), '12x45');
+      expect(plainText('😀😀\rA'), 'A😀');
     });
 
     testWidgets('shows live output and exit status for an embedded terminal', (
