@@ -2115,6 +2115,22 @@ void main() {
         tester.element(find.byType(HomeScreen)),
       ).read(previewedConnectionsProvider);
       expect(previewed.contains(7), isTrue);
+      var changes = 0;
+      void count() => changes++;
+      previewed.addListener(count);
+      sessionsNotifier.updatePreviewOnly(
+        _buildActiveConnection(
+          connectionId: 7,
+          hostId: 1,
+          state: SshConnectionState.connecting,
+          preview: 'more',
+          previewSnapshot: _buildStyledPreviewSnapshot(),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(changes, 0, reason: 'an update leaves the card on screen');
+      previewed.removeListener(count);
 
       await tester.tap(
         find
@@ -2450,10 +2466,31 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        final previewed = ProviderScope.containerOf(
+          tester.element(find.byType(HomeScreen)),
+        ).read(previewedConnectionsProvider);
+        var viewerChanges = 0;
+        void countViewerChange() => viewerChanges++;
+        Future<void> expectCountedThroughUpdates(String reason) async {
+          expect(previewed.contains(1), isTrue, reason: reason);
+          expect(previewed.contains(2), isTrue, reason: reason);
+          viewerChanges = 0;
+          previewed.addListener(countViewerChange);
+          for (final id in [1, 2]) {
+            sessions.updatePreviewOnly(sessions.getActiveConnection(id)!);
+          }
+          await tester.pump();
+          await tester.pump();
+          previewed.removeListener(countViewerChange);
+          expect(viewerChanges, 0, reason: reason);
+        }
+
+        await expectCountedThroughUpdates('host row');
 
         await tester.tap(find.text('Alpha'));
         await tester.pumpAndSettle();
         expect(find.byType(BottomSheet), findsOneWidget);
+        await expectCountedThroughUpdates('chooser');
         expect(
           find.descendant(
             of: find.byType(BottomSheet),
