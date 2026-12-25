@@ -1472,6 +1472,7 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
   var column = buffer.cursorX.clamp(0, buffer.viewWidth);
   final characters = <int>[];
   var length = 0;
+  var masks = 0;
   while (true) {
     final line = buffer.lines[row];
     while (column > 0) {
@@ -1484,9 +1485,15 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
       }
       final codePoint = line.getCodePoint(column);
       final character = codePoint == 0 ? 0x20 : codePoint;
-      if (characters.isEmpty &&
-          (_isWhitespaceCodePoint(character) ||
-              _maskCodePoints.contains(character))) {
+      if (characters.isEmpty && _maskCodePoints.contains(character)) {
+        // This runs on every update, so output of nothing but masks must not
+        // make it read the whole scrollback.
+        if (++masks > 1000) {
+          return null;
+        }
+        continue;
+      }
+      if (characters.isEmpty && _isWhitespaceCodePoint(character)) {
         continue;
       }
       length += character > 0xffff ? 2 : 1;

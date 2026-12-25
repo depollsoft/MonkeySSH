@@ -3159,6 +3159,14 @@ void registerTerminalScreenSelectionTests() {
         expect(asksForSecret(terminal), isTrue);
       });
 
+      test('is given up after more masks than a secret has characters', () {
+        final terminal = Terminal()
+          ..resize(80, 24)
+          ..write('Password: ${'*' * 1001}');
+        expect(terminalSensitivePromptTextBeforeCursor(terminal), isNull);
+        expect(asksForSecret(terminal), isFalse);
+      });
+
       test('is not assumed for other text after the colon', () {
         for (final text in [
           'Password: hunter2',
