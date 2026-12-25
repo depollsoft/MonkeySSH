@@ -579,11 +579,6 @@ func (b *acpBridge) hostPromptWithDispatchContext(
 	defer releaseSlot()
 
 	prompt := []map[string]string{{"type": "text", "text": text}}
-	notice, noticeErr := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  acpHostPromptMethod,
-		"params":  map[string]any{"sessionId": sessionID, "prompt": prompt},
-	})
 	turn := &acpHostTurn{idle: make(chan acpStateUpdate, 1)}
 	var rawID json.RawMessage
 	var key string
@@ -648,11 +643,18 @@ func (b *acpBridge) hostPromptWithDispatchContext(
 	}
 	// Tell clients before writing to the provider, so a fast response chunk
 	// cannot reach them ahead of the prompt that caused it.
+	notice, noticeErr := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  acpHostPromptMethod,
+		"params":  map[string]any{"sessionId": sessionID, "requestId": rawID, "prompt": prompt},
+	})
 	if noticeErr == nil {
 		b.publishNotice(notice, acpEventRoute{})
 	}
 	if err := b.forwardInput(data, parseAcpEnvelope(data)); err != nil {
 		b.hostForget(key)
+		// A later client would be sent the notice too.
+		b.publishNotice(acpPromptWithdrawnNotice(sessionID, rawID), acpEventRoute{})
 		return acpHostTurnResult{}, err
 	}
 	if afterSend != nil {

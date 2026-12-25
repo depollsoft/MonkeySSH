@@ -1129,6 +1129,7 @@ func TestAcpHostPromptReachesADeviceThatWasAway(t *testing.T) {
 	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 1)
 	prompt := readSharedOutput(t, iphoneReader, iphone, 2)
 	if prompt.Method != acpHostPromptMethod || prompt.Params.SessionID != "s" ||
+		string(prompt.Params.RequestID) != string(sent.ID) ||
 		len(prompt.Params.Prompt) != 1 || !bytes.Contains(prompt.Params.Prompt[0], []byte("Carry on")) {
 		t.Fatalf("frame = %#v, want the prompt", prompt)
 	}
@@ -1153,6 +1154,24 @@ func TestAcpHostPromptReachesADeviceThatWasAway(t *testing.T) {
 	}
 	if shown != 1 {
 		t.Fatalf("the prompt was sent %d times, want once", shown)
+	}
+}
+
+func TestAcpHostPromptTheProviderDidNotGetIsWithdrawn(t *testing.T) {
+	t.Parallel()
+	// The provider's input is closed, so the prompt cannot be sent on.
+	bridge := newTestAcpBridge()
+	publishTestProviderFrame(t, bridge, testAgentUpdate)
+	if _, err := bridge.hostPrompt(context.Background(), "s", "Carry on"); err == nil {
+		t.Fatal("the prompt was sent")
+	}
+	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 1)
+	prompt := readSharedOutput(t, iphoneReader, iphone, 2)
+	withdrawn := readSharedOutput(t, iphoneReader, iphone, 3)
+	if prompt.Method != acpHostPromptMethod || withdrawn.Method != acpPeerPromptWithdrawnMethod ||
+		withdrawn.Params.SessionID != "s" || len(prompt.Params.RequestID) == 0 ||
+		string(withdrawn.Params.RequestID) != string(prompt.Params.RequestID) {
+		t.Fatalf("frames = %#v and %#v, want the prompt withdrawn", prompt, withdrawn)
 	}
 }
 

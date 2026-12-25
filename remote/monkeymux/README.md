@@ -641,10 +641,12 @@ Rules the bridge applies:
 
 The bridge tells clients about a prompt it sent, so they can show it and treat
 the turn as running until the bridge status reports none in flight. The notice
-is numbered like the agent's output, so a client that was away gets it too:
+is numbered like the agent's output, so a client that was away gets it too. If
+the agent never got the prompt, `monkeyssh/peer/prompt_withdrawn` names its
+`requestId` and the client takes it out again:
 
 ```json
-{"jsonrpc":"2.0","method":"monkeyssh/host/prompt","params":{"sessionId":"...","prompt":[{"type":"text","text":"..."}]}}
+{"jsonrpc":"2.0","method":"monkeyssh/host/prompt","params":{"sessionId":"...","requestId":"...","prompt":[{"type":"text","text":"..."}]}}
 ```
 
 ### Orchestrator MCP server

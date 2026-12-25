@@ -511,6 +511,27 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       });
     }
 
+    test('takes out what the host asked if the agent never got it', () async {
+      await saved();
+      const id = 'monkeymux-host-1';
+      bridge
+        ..emit(kAcpHostPromptMethod, const {
+          'sessionId': 'session-1',
+          'requestId': id,
+          'prompt': [
+            {'type': 'text', 'text': 'Carry on'},
+          ],
+        })
+        ..emit(kAcpPeerPromptWithdrawnMethod, const {
+          'sessionId': 'session-1',
+          'requestId': id,
+        });
+      await open();
+      expect(conversation(), ['agent: Hello there']);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(state().promptStatus, AcpPromptStatus.idle);
+    });
+
     test('joins a turn that is running', () async {
       await saved();
       bridge

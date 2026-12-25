@@ -9294,14 +9294,22 @@ class _SessionController {
   }
 
   /// The bridge sent this session a prompt itself.
-  void _onHostPrompt(AcpHostPrompt prompt) =>
-      _showRemotePrompt(prompt.sessionId, [AcpTextContent(prompt.text)]);
+  void _onHostPrompt(AcpHostPrompt prompt) => _showRemotePrompt(
+    prompt.sessionId,
+    [AcpTextContent(prompt.text)],
+    requestId: prompt.requestId,
+  );
 
   /// Another device sharing this chat sent the agent a prompt or a steer.
   void _onPeerPrompt(AcpPeerPrompt prompt) {
     if (_disposed || prompt.sessionId != _key.acpSessionId) return;
     if (!_historyReplayPublicationHeld) {
-      _showRemotePrompt(prompt.sessionId, prompt.content, peer: prompt);
+      _showRemotePrompt(
+        prompt.sessionId,
+        prompt.content,
+        requestId: prompt.requestId,
+        peer: prompt,
+      );
       return;
     }
     // Shown once the conversation has loaded, unless that already has it.
@@ -9942,7 +9950,12 @@ class _SessionController {
       }
     }
     for (final prompt in held.skip(firstNew)) {
-      _showRemotePrompt(_key.acpSessionId, prompt.content, peer: prompt);
+      _showRemotePrompt(
+        _key.acpSessionId,
+        prompt.content,
+        requestId: prompt.requestId,
+        peer: prompt,
+      );
     }
     if (firstNew < held.length) return;
     // The conversation shows them all; the turn they started may still run.
@@ -9956,10 +9969,11 @@ class _SessionController {
   /// Shows a prompt this client did not send, and treats the agent as
   /// working until the bridge reports no turn in flight: no response for the
   /// request arrives here. [peer] is set for a prompt from another device,
-  /// and left out for one the bridge sent.
+  /// and left out for one the bridge sent. A withdrawal names [requestId].
   void _showRemotePrompt(
     String sessionId,
     List<AcpContentBlock> content, {
+    required Object? requestId,
     AcpPeerPrompt? peer,
   }) {
     if (_disposed ||
@@ -10003,7 +10017,6 @@ class _SessionController {
         messageId = _timelineBuilder.appendPeerUserPrompt(content);
       }
     }
-    final requestId = peer?.requestId;
     if (messageId != null && requestId != null) {
       while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
         _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
