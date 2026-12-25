@@ -1,12 +1,20 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
+import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ansi_text.dart';
 import 'package:monkeyssh/presentation/widgets/acp_live_terminal_pane.dart';
+import 'package:monkeyssh/presentation/widgets/acp_path_text.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 
@@ -19,6 +27,30 @@ Widget _wrap(Widget child, {ThemeData? theme}) => MaterialApp(
     child: Scaffold(body: SingleChildScrollView(child: child)),
   ),
 );
+
+/// The paragraphs the pane shows, top to bottom.
+List<AcpPathText> _paragraphs(WidgetTester tester) =>
+    tester.widgetList<AcpPathText>(find.byType(AcpPathText)).toList();
+
+String _shownText(WidgetTester tester) =>
+    _paragraphs(tester).map((paragraph) => paragraph.text).join('\n');
+
+/// Each visible character with its style, however the text is cut into spans.
+List<(int, TextStyle?)> _characters(Iterable<TextSpan> spans) => [
+  for (final span in spans)
+    for (final unit in span.text!.codeUnits)
+      (unit, unit == 0x0A ? null : span.style),
+];
+
+Future<Uint8List> _pixels(WidgetTester tester, Finder boundary) async {
+  final render = tester.renderObject<RenderRepaintBoundary>(boundary);
+  return (await tester.runAsync(() async {
+    final image = await render.toImage();
+    final data = await image.toByteData();
+    image.dispose();
+    return data!.buffer.asUint8List();
+  }))!;
+}
 
 void main() {
   group('acp_ansi_text', () {
@@ -92,6 +124,70 @@ void main() {
       expect(spans.map((s) => s.text ?? '').join(), 'done\nnext');
       expect(spans.first.text, 'done');
       expect(spans.first.style?.color, isNot(equals(base.color)));
+    });
+
+    test('reading only what changed shows what reading it all does', () {
+      final palette = AcpAnsiPalette.of(
+        FluttyTheme.dark.colorScheme,
+        brightness: Brightness.dark,
+      );
+      const base = TextStyle(fontSize: 12, color: Color(0xFFF0F0F5));
+      const plain = ['word ', 'a', '  ', '\t', '\n', '\n\n', '\u00a0', '🐒'];
+      const styled = [
+        ...plain, '\r', '\r\n', '\x08', '\x1B', '[', '3', 'm', '/tmp/a.txt', //
+        '\x1B[31m', '\x1B[0m', '\x1B[1;4m', '\x1B[48;5;20m', '\x1B[K',
+        '\x1B[2K', '\x1B[1K', '\x1B[5G', '\x1B[3C', '\x1B[2D',
+        '\x1B]0;title\x07',
+      ];
+      // An OSC string left open can swallow line feeds.
+      const openOsc = [...styled, '\x1B]8;;x', '\x07', '\x1B\\'];
+      for (var seed = 0; seed < 300; seed++) {
+        final random = Random(seed);
+        final pieces = [plain, styled, openOsc][seed % 3];
+        final limit = 200 + random.nextInt(1500);
+        final lines = AcpTerminalLines(baseStyle: base, palette: palette);
+        var raw = '';
+        for (var step = 0; step < 25; step++) {
+          if (step == 20 && seed % 7 == 0) raw = 'something else\n';
+          raw = [
+            raw,
+            for (var i = random.nextInt(30); i >= 0; i--)
+              pieces[random.nextInt(pieces.length)],
+          ].join();
+          raw = raw.substring(max(0, raw.length - limit));
+          lines.update(raw);
+
+          final expected = acpStyledTerminalSpans(
+            raw,
+            baseStyle: base,
+            palette: palette,
+          );
+          final reason = 'seed $seed, step $step';
+          expect(
+            lines.text,
+            expected.map((span) => span.text).join(),
+            reason: reason,
+          );
+          expect(
+            listEquals(
+              _characters([
+                for (final (i, paragraph) in lines.paragraphs.indexed) ...[
+                  if (i > 0) const TextSpan(text: '\n'),
+                  ...paragraph.spans,
+                ],
+              ]),
+              _characters(expected),
+            ),
+            isTrue,
+            reason: reason,
+          );
+          expect(
+            lines.paragraphs.map((paragraph) => paragraph.id).toSet(),
+            hasLength(lines.paragraphs.length),
+            reason: reason,
+          );
+        }
+      }
     });
 
     test('caps CSI G and C cursor jumps so malformed escapes stay bounded', () {
@@ -311,6 +407,337 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Follow'), findsNothing);
     });
+
+    testWidgets('looks like one selectable text', (tester) async {
+      final random = Random(4);
+      final raw = [
+        for (var i = 0; i < 60; i++)
+          [
+            '\x1B[3${random.nextInt(8)}m$i\x1B[0m ',
+            'word ' * random.nextInt(30),
+            if (i % 7 == 0) '\n',
+            if (i % 5 == 0) '\x1B[7m 🐒 é \x1B[0m',
+          ].join(),
+      ].join('\n');
+      for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
+        final palette = AcpAnsiPalette.of(
+          theme.colorScheme,
+          brightness: theme.brightness,
+        );
+        final base = FluttyTheme.monoStyle.copyWith(
+          fontSize: 11.5,
+          height: 1.4,
+          color: theme.colorScheme.onSurface,
+        );
+        final lines = AcpTerminalLines(baseStyle: base, palette: palette)
+          ..update(raw);
+        expect(lines.paragraphs.length, greaterThan(3));
+        final images = <Uint8List>[];
+        for (final whole in [true, false]) {
+          final key = GlobalKey();
+          await tester.pumpWidget(
+            _wrap(
+              theme: theme,
+              RepaintBoundary(
+                key: key,
+                child: SizedBox(
+                  width: 333,
+                  child: whole
+                      ? SelectableText.rich(
+                          TextSpan(
+                            style: base,
+                            children: acpStyledTerminalSpans(
+                              raw,
+                              baseStyle: base,
+                              palette: palette,
+                            ),
+                          ),
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (final paragraph in lines.paragraphs)
+                              AcpPathText(
+                                text: paragraph.text,
+                                spans: paragraph.spans,
+                                style: base,
+                                inSelectionArea: true,
+                              ),
+                          ],
+                        ),
+                ),
+              ),
+            ),
+          );
+          images.add(await _pixels(tester, find.byKey(key)));
+        }
+        expect(images[1].length, images[0].length);
+        expect(listEquals(images[1], images[0]), isTrue);
+      }
+    });
+
+    Widget pane({
+      required String stdout,
+      String? stderr,
+      bool running = true,
+      ThemeData? theme,
+      ValueChanged<String>? onTapPath,
+    }) => _wrap(
+      theme: theme,
+      AcpLiveTerminalPane(
+        command: 'make',
+        stdout: stdout,
+        stderr: stderr,
+        running: running,
+        onTapPath: onTapPath,
+      ),
+    );
+
+    String output(int from, int to) =>
+        [for (var i = from; i < to; i++) 'line $i of the output\n'].join();
+
+    testWidgets('new output leaves finished paragraphs as they were', (
+      tester,
+    ) async {
+      await tester.pumpWidget(pane(stdout: output(0, 200)));
+      final before = _paragraphs(tester);
+      expect(before.length, greaterThan(10));
+
+      // At the size limit the start goes as the end grows.
+      await tester.pumpWidget(pane(stdout: output(0, 204).substring(40)));
+      final after = _paragraphs(tester);
+      expect(_shownText(tester), output(0, 204).substring(40).trimRight());
+      expect(
+        after.where((widget) => !before.any((old) => identical(old, widget))),
+        hasLength(lessThanOrEqualTo(3)),
+      );
+    });
+
+    testWidgets('restyles both streams when the theme changes', (tester) async {
+      for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
+        await tester.pumpWidget(
+          pane(
+            stdout: 'out\n',
+            stderr: 'err \x1B[32mok\x1B[0m\n',
+            theme: theme,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final [out, err] = _paragraphs(tester);
+        expect(out.text, 'out');
+        expect(err.text, 'err ok');
+        expect(out.spans!.single.style!.color, theme.colorScheme.onSurface);
+        expect(
+          err.spans!.first.style!.color,
+          isNot(out.spans!.single.style!.color),
+        );
+        final surface = AcpToolSurfaces.of(
+          tester.element(find.byType(AcpLiveTerminalPane)),
+        ).body;
+        for (final span in [...out.spans!, ...err.spans!]) {
+          expect(
+            contrastRatio(span.style!.color!, surface),
+            greaterThanOrEqualTo(4.5),
+          );
+        }
+      }
+    });
+
+    testWidgets('opens a path with the handler of the latest build', (
+      tester,
+    ) async {
+      final opened = <String>[];
+      for (final name in ['first', 'second']) {
+        await tester.pumpWidget(
+          pane(
+            stdout: '/tmp/a.log\n',
+            onTapPath: (path) => opened.add('$name $path'),
+          ),
+        );
+      }
+      await tester.tapAt(
+        tester.getTopLeft(find.byType(AcpPathText)) + const Offset(20, 8),
+      );
+      await tester.pump(kDoubleTapTimeout);
+      expect(opened, ['second /tmp/a.log']);
+
+      await tester.pumpWidget(pane(stdout: '/tmp/a.log\n'));
+      expect(_paragraphs(tester).single.onTapPath, isNull);
+    });
+
+    testWidgets('a selection spans paragraphs and outlives new output', (
+      tester,
+    ) async {
+      String? copied;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                copied = (call.arguments as Map)['text'] as String?;
+              }
+              return null;
+            });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      // A quiet command that still runs, tail in view.
+      await tester.pumpWidget(pane(stdout: output(0, 100)));
+      await tester.pump();
+      final paragraphs = find.byType(AcpPathText);
+      expect(paragraphs, findsNWidgets(7));
+      // From the last lines of one paragraph to the first of the next.
+      final next = tester.getTopLeft(paragraphs.last);
+      final gesture = await tester.startGesture(
+        next + const Offset(-6, -24),
+        kind: PointerDeviceKind.mouse,
+      );
+      addTearDown(gesture.removePointer);
+      await tester.pump();
+      // Outside the pane the edge stays on the pointer's line.
+      await gesture.moveTo(next + const Offset(900, -8));
+      await tester.pump();
+      await gesture.moveTo(next + const Offset(150, 8));
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+
+      Future<void> copy() async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pump();
+      }
+
+      await copy();
+      final lines = copied!.split('\n');
+      expect(lines, hasLength(3));
+      expect(lines.first, 'line 94 of the output');
+      expect(lines[1], 'line 95 of the output');
+      expect(lines.last, startsWith('line 96'));
+
+      final first = copied;
+      final all = output(0, 160);
+      Future<void> expectKept(Widget widget) async {
+        copied = null;
+        await tester.pumpWidget(widget);
+        await tester.pump();
+        await copy();
+        expect(copied, first);
+      }
+
+      // More paragraphs, more text in the last one, text dropped at the start,
+      // and stderr below.
+      await expectKept(pane(stdout: output(0, 140)));
+      await expectKept(pane(stdout: output(0, 141)));
+      await expectKept(pane(stdout: all.substring(100)));
+      await expectKept(pane(stdout: all.substring(1200)));
+      await expectKept(pane(stdout: all.substring(1200), stderr: 'oh\n'));
+      await expectKept(
+        pane(stdout: '${all.substring(1200)}more\n', stderr: 'oh\nno\n'),
+      );
+
+      // Still there once the command ends.
+      await expectKept(pane(stdout: all.substring(1200), running: false));
+
+      // Selecting everything, then losing all of it.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      copied = null;
+      await copy();
+      expect(copied, all.substring(1200).trimRight());
+      await tester.pumpWidget(pane(stdout: output(300, 320)));
+      await tester.pump();
+      await tester.pumpWidget(pane(stdout: ''));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'the selection menu offers what a selectable text does',
+      (tester) async {
+        final calls = <(String, Object?)>[];
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+                calls.add((call.method, call.arguments));
+                return null;
+              });
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+        List<ContextMenuButtonKind> menu() => tester
+            .widget<AdaptiveTextSelectionToolbar>(
+              find.byType(AdaptiveTextSelectionToolbar),
+            )
+            .buttonItems!
+            .map((item) => item.kind)
+            .toList();
+
+        await tester.pumpWidget(
+          _wrap(const Center(child: SelectableText('needle'))),
+        );
+        await tester.longPress(find.text('needle'));
+        await tester.pumpAndSettle();
+        final expected = menu()..remove(ContextMenuButtonKind.selectAll);
+
+        await tester.pumpWidget(pane(stdout: 'needle\n'));
+        await tester.pumpAndSettle();
+        await tester.longPressAt(
+          tester.getTopLeft(find.byType(AcpPathText)) + const Offset(30, 8),
+        );
+        await tester.pumpAndSettle();
+        expect(menu()..remove(ContextMenuButtonKind.selectAll), expected);
+
+        if (defaultTargetPlatform != TargetPlatform.iOS) return;
+        tester
+            .widget<AdaptiveTextSelectionToolbar>(
+              find.byType(AdaptiveTextSelectionToolbar),
+            )
+            .buttonItems!
+            .firstWhere((item) => item.kind == ContextMenuButtonKind.lookUp)
+            .onPressed!();
+        await tester.pumpAndSettle();
+        expect(calls, contains(('LookUp.invoke', 'needle')));
+        expect(find.byType(AdaptiveTextSelectionToolbar), findsNothing);
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+      }),
+    );
+
+    testWidgets(
+      'search opens the card on all the output of a running command',
+      (tester) async {
+        Widget card(Object? reveal, int lines) => _wrap(
+          AcpToolCallView(
+            autoExpandWhenActive: false,
+            revealToken: reveal,
+            toolCall: AcpToolCall(
+              id: 'run',
+              title: 'make',
+              kind: AcpToolKind.execute,
+              status: AcpToolStatus.running,
+              presentation: AcpCommandToolPresentation(
+                command: 'make',
+                streamedOutput: output(0, lines),
+                isLiveOutput: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpWidget(card(null, 90));
+        expect(find.byType(AcpLiveTerminalPane), findsNothing);
+        await tester.pumpWidget(card(1, 90));
+        await tester.pumpAndSettle();
+        expect(_shownText(tester), output(0, 90).trimRight());
+        await tester.pumpWidget(card(1, 120));
+        await tester.pumpAndSettle();
+        expect(_shownText(tester), output(0, 120).trimRight());
+      },
+    );
 
     testWidgets(
       'provides at least a 44x44 copy target in header and headerless overlay modes',

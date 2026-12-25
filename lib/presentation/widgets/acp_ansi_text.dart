@@ -297,78 +297,15 @@ List<TextSpan> acpStyledTerminalSpans(
   }
 
   final lines = <List<_AnsiCell>>[];
-  var line = <_AnsiCell>[];
-  var cursor = 0;
-  var style = _AnsiCellStyle.plain;
-
-  void writeRune(int rune) {
-    while (line.length < cursor) {
-      line.add(const _AnsiCell(0x20, _AnsiCellStyle.plain));
-    }
-    final cell = _AnsiCell(rune, style);
-    if (cursor < line.length) {
-      line[cursor] = cell;
-    } else {
-      line.add(cell);
-    }
-    cursor++;
-  }
-
-  List<_AnsiCell> trimLineRight(List<_AnsiCell> cells) {
-    var end = cells.length;
-    while (end > 0) {
-      final rune = cells[end - 1].rune;
-      if (rune == 0x20 || rune == 0x09) {
-        end--;
-      } else {
-        break;
-      }
-    }
-    return end == cells.length ? cells : cells.sublist(0, end);
-  }
-
+  final replay = _LineReplay(palette);
   for (final token in _ansiToken.allMatches(raw)) {
-    final finalByte = token.group(2);
-    if (finalByte != null) {
-      final paramsText = token.group(1) ?? '';
-      if (finalByte == 'm') {
-        style = _applySgr(style, paramsText, palette);
-        continue;
-      }
-      final count = int.tryParse(paramsText.split(';').first) ?? 0;
-      switch (finalByte) {
-        case 'K':
-          switch (count) {
-            case 0:
-              if (cursor < line.length) line = line.sublist(0, cursor);
-            case 1:
-              for (var i = 0; i <= cursor && i < line.length; i++) {
-                line[i] = const _AnsiCell(0x20, _AnsiCellStyle.plain);
-              }
-            case 2:
-              line = <_AnsiCell>[];
-          }
-        case 'G':
-          cursor = ((count < 1 ? 1 : count) - 1).clamp(0, _kMaxAnsiColumn);
-        case 'C':
-          cursor = (cursor + (count < 1 ? 1 : count)).clamp(0, _kMaxAnsiColumn);
-        case 'D':
-          cursor -= count < 1 ? 1 : count;
-          if (cursor < 0) cursor = 0;
-      }
-    } else if (token.group(3) != null) {
-      lines.add(trimLineRight(line));
-      line = <_AnsiCell>[];
-      cursor = 0;
-    } else if (token.group(4) != null) {
-      cursor = 0;
-    } else if (token.group(5) != null) {
-      if (cursor > 0) cursor--;
-    } else if (token.group(6) case final text?) {
-      text.runes.forEach(writeRune);
+    if (token.group(3) != null) {
+      lines.add(replay.endLine());
+    } else {
+      replay.add(token);
     }
   }
-  lines.add(trimLineRight(line));
+  lines.add(replay.endLine());
 
   if (trimTrailing) {
     while (lines.isNotEmpty && lines.last.isEmpty) {
@@ -377,42 +314,554 @@ List<TextSpan> acpStyledTerminalSpans(
   }
   if (lines.isEmpty) return const <TextSpan>[];
 
-  final resolvedCache = <_AnsiCellStyle, TextStyle>{};
-  TextStyle resolveStyle(_AnsiCellStyle cellStyle) => resolvedCache.putIfAbsent(
-    cellStyle,
-    () => cellStyle.resolve(baseStyle, palette),
+  final writer = _SpanWriter(
+    resolve: _AnsiStyleCache(baseStyle, palette).resolve,
   );
-
-  final spans = <TextSpan>[];
-  var currentStyle = _AnsiCellStyle.plain;
-  final run = StringBuffer();
-
-  void flush() {
-    if (run.isEmpty) return;
-    spans.add(
-      TextSpan(text: run.toString(), style: resolveStyle(currentStyle)),
-    );
-    run.clear();
-  }
-
   for (var lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    if (lineIndex > 0) {
-      if (currentStyle != _AnsiCellStyle.plain) {
-        flush();
-        currentStyle = _AnsiCellStyle.plain;
-      }
-      run.write('\n');
+    if (lineIndex > 0) writer.lineFeed();
+    lines[lineIndex].forEach(writer.add);
+  }
+  return writer.finish();
+}
+
+/// Resolves each distinct cell style once.
+final class _AnsiStyleCache {
+  _AnsiStyleCache(this.baseStyle, this.palette);
+
+  final TextStyle baseStyle;
+  final AcpAnsiPalette palette;
+  final _resolved = <_AnsiCellStyle, TextStyle>{};
+
+  TextStyle resolve(_AnsiCellStyle style) =>
+      _resolved.putIfAbsent(style, () => style.resolve(baseStyle, palette));
+}
+
+/// Joins cells of the same style into spans.
+final class _SpanWriter {
+  _SpanWriter({required this.resolve});
+
+  final TextStyle Function(_AnsiCellStyle) resolve;
+  final _spans = <TextSpan>[];
+  final _run = StringBuffer();
+  var _style = _AnsiCellStyle.plain;
+
+  void _flush() {
+    if (_run.isEmpty) return;
+    _spans.add(TextSpan(text: _run.toString(), style: resolve(_style)));
+    _run.clear();
+  }
+
+  void _use(_AnsiCellStyle style) {
+    if (identical(style, _style) || style == _style) return;
+    _flush();
+    _style = style;
+  }
+
+  void add(_AnsiCell cell) {
+    _use(cell.style);
+    _run.writeCharCode(cell.rune);
+  }
+
+  void addText(String text, _AnsiCellStyle style) {
+    if (text.isEmpty) return;
+    _use(style);
+    _run.write(text);
+  }
+
+  void lineFeed() {
+    _use(_AnsiCellStyle.plain);
+    _run.write('\n');
+  }
+
+  List<TextSpan> finish() {
+    _flush();
+    return _spans;
+  }
+}
+
+/// One line of terminal output while its cursor moves and erases are played
+/// back. The style carries over to the next line.
+final class _LineReplay {
+  _LineReplay(this._palette, [this.style = _AnsiCellStyle.plain]);
+
+  final AcpAnsiPalette _palette;
+  _AnsiCellStyle style;
+  var _line = <_AnsiCell>[];
+  var _cursor = 0;
+
+  void _writeRune(int rune) {
+    while (_line.length < _cursor) {
+      _line.add(const _AnsiCell(0x20, _AnsiCellStyle.plain));
     }
-    for (final cell in lines[lineIndex]) {
-      if (cell.style != currentStyle) {
-        flush();
-        currentStyle = cell.style;
+    final cell = _AnsiCell(rune, style);
+    if (_cursor < _line.length) {
+      _line[_cursor] = cell;
+    } else {
+      _line.add(cell);
+    }
+    _cursor++;
+  }
+
+  /// Plays [token], a match of [_ansiToken] other than a line feed.
+  void add(RegExpMatch token) {
+    final finalByte = token.group(2);
+    if (finalByte != null) {
+      final paramsText = token.group(1) ?? '';
+      if (finalByte == 'm') {
+        style = _applySgr(style, paramsText, _palette);
+        return;
       }
-      run.writeCharCode(cell.rune);
+      final count = int.tryParse(paramsText.split(';').first) ?? 0;
+      switch (finalByte) {
+        case 'K':
+          switch (count) {
+            case 0:
+              if (_cursor < _line.length) _line = _line.sublist(0, _cursor);
+            case 1:
+              for (var i = 0; i <= _cursor && i < _line.length; i++) {
+                _line[i] = const _AnsiCell(0x20, _AnsiCellStyle.plain);
+              }
+            case 2:
+              _line = <_AnsiCell>[];
+          }
+        case 'G':
+          _cursor = ((count < 1 ? 1 : count) - 1).clamp(0, _kMaxAnsiColumn);
+        case 'C':
+          _cursor = (_cursor + (count < 1 ? 1 : count)).clamp(
+            0,
+            _kMaxAnsiColumn,
+          );
+        case 'D':
+          _cursor -= count < 1 ? 1 : count;
+          if (_cursor < 0) _cursor = 0;
+      }
+    } else if (token.group(4) != null) {
+      _cursor = 0;
+    } else if (token.group(5) != null) {
+      if (_cursor > 0) _cursor--;
+    } else if (token.group(6) case final text?) {
+      text.runes.forEach(_writeRune);
     }
   }
-  flush();
-  return spans;
+
+  /// The finished line without the blanks that end it. Starts the next one.
+  List<_AnsiCell> endLine() {
+    final line = _line;
+    while (line.isNotEmpty &&
+        (line.last.rune == 0x20 || line.last.rune == 0x09)) {
+      line.removeLast();
+    }
+    _line = <_AnsiCell>[];
+    _cursor = 0;
+    return line;
+  }
+}
+
+final class _TerminalLine {
+  const _TerminalLine({
+    required this.rawLength,
+    required this.entryStyle,
+    required this.exitStyle,
+    required this.text,
+    required this.runs,
+    required this.hasControls,
+    this.hasOpenOsc = false,
+  });
+
+  /// Raw characters, the line feed included.
+  final int rawLength;
+  final _AnsiCellStyle entryStyle;
+  final _AnsiCellStyle exitStyle;
+  final String text;
+
+  /// [text] in stretches of one style.
+  final List<(String, _AnsiCellStyle)> runs;
+
+  /// Whether the raw line has an escape, carriage return or backspace.
+  final bool hasControls;
+
+  /// Whether an OSC string that starts here may end on a later line.
+  final bool hasOpenOsc;
+}
+
+/// Some consecutive lines of terminal output, drawn as one paragraph.
+///
+/// The same instance means the same lines, so that a widget built for one can
+/// be kept while other output changes.
+@immutable
+final class AcpTerminalParagraph {
+  const AcpTerminalParagraph._(this.id, this.text, this.spans);
+
+  /// Stays the same while lines are added to or dropped from the paragraph.
+  final int id;
+
+  /// The lines, without a line feed at the end.
+  final String text;
+
+  /// [text] with its styles.
+  final List<TextSpan> spans;
+}
+
+final class _TerminalBlock {
+  _TerminalBlock(this.id);
+
+  final int id;
+  final lines = <_TerminalLine>[];
+  int rawLength = 0;
+
+  AcpTerminalParagraph? paragraph;
+  int _shown = 0;
+  bool _last = false;
+
+  bool get isFull =>
+      lines.length >= AcpTerminalLines._blockLines ||
+      rawLength >= AcpTerminalLines._blockChars;
+}
+
+/// Parses terminal output that grows, and at its size limit also loses its
+/// start, by reading only what changed.
+///
+/// [paragraphs] put below one another show what [acpStyledTerminalSpans]
+/// returns for the same output.
+final class AcpTerminalLines {
+  /// Creates a parser that has read nothing.
+  AcpTerminalLines({
+    required TextStyle baseStyle,
+    required AcpAnsiPalette palette,
+  }) : _palette = palette,
+       _styles = _AnsiStyleCache(baseStyle, palette);
+
+  // A paragraph is laid out again as a whole when one of its lines changes.
+  // Few lines keep that cheap; more keep down the number of paragraphs.
+  static const _blockLines = 16;
+  static const _blockChars = 2048;
+
+  /// Characters that find where the last output goes on in the next.
+  static const _probeLength = 256;
+
+  final AcpAnsiPalette _palette;
+  final _AnsiStyleCache _styles;
+  final _blocks = <_TerminalBlock>[];
+  var _raw = '';
+
+  /// Whether [_blocks] belong to [_raw], so that they can be continued.
+  var _continues = false;
+  var _nextId = 0;
+  var _controlLines = 0;
+  var _openOscLines = 0;
+
+  // Blanks at the end of a line go once the output has any control character.
+  var _trimsLines = false;
+
+  /// The output as paragraphs, without the blank lines that end it.
+  List<AcpTerminalParagraph> get paragraphs => _paragraphs;
+  var _paragraphs = const <AcpTerminalParagraph>[];
+
+  /// The visible text of all [paragraphs].
+  String get text => _paragraphs.map((paragraph) => paragraph.text).join('\n');
+
+  /// Reads [raw], all the output there is now.
+  void update(String raw) {
+    if (raw == _raw) return;
+    final dropped = _continues ? _droppedFrom(_raw, raw) : null;
+    if (dropped == null) {
+      _readAll(raw);
+    } else {
+      final kept = _raw.length - dropped;
+      _raw = raw;
+      if (dropped > 0) _dropStart(dropped);
+      // The last line may go on.
+      final last = _takeLastLine();
+      _readFrom(kept - last.rawLength, last.entryStyle);
+      if (_trimsLines != _controlLines > 0) _readAll(raw);
+    }
+    if (_openOscLines > 0) _readWithOpenOsc(raw);
+    _paragraphs = _buildParagraphs();
+  }
+
+  /// How many characters at the start of [before] are gone from [after], or
+  /// null when [after] does not continue [before].
+  static int? _droppedFrom(String before, String after) {
+    if (after.startsWith(before)) return 0;
+    if (after.length < _probeLength) return null;
+    final probe = after.substring(0, _probeLength);
+    var from = 0;
+    // Any place where all the rest agrees is right. Repetitive output can
+    // have some where it does not.
+    for (var attempt = 0; attempt < 8; attempt++) {
+      final at = before.indexOf(probe, from);
+      if (at < 0) return null;
+      if (after.startsWith(before.substring(at))) return at;
+      from = at + 1;
+    }
+    return null;
+  }
+
+  void _readAll(String raw) {
+    _blocks.clear();
+    _controlLines = 0;
+    _openOscLines = 0;
+    _raw = raw;
+    _continues = true;
+    _trimsLines = _hasControls(raw);
+    _readFrom(0, _AnsiCellStyle.plain);
+  }
+
+  /// An OSC string can hold line feeds, which only reading all the output at
+  /// once tells from those that end a line.
+  void _readWithOpenOsc(String raw) {
+    _blocks.clear();
+    _controlLines = 0;
+    _openOscLines = 0;
+    _continues = false;
+    final replay = _LineReplay(_palette);
+    void endLine() {
+      final runs = _runsOf(replay.endLine());
+      final text = _textOf(runs);
+      _addLine(
+        _TerminalLine(
+          rawLength: text.length,
+          entryStyle: _AnsiCellStyle.plain,
+          exitStyle: _AnsiCellStyle.plain,
+          text: text,
+          runs: runs,
+          hasControls: true,
+        ),
+      );
+    }
+
+    for (final token in _ansiToken.allMatches(raw)) {
+      if (token.group(3) != null) {
+        endLine();
+      } else {
+        replay.add(token);
+      }
+    }
+    endLine();
+  }
+
+  void _dropStart(int dropped) {
+    var left = dropped;
+    while (true) {
+      final block = _blocks.first;
+      final isOnly = _blocks.length == 1;
+      var gone = 0;
+      while (gone < block.lines.length - (isOnly ? 1 : 0) &&
+          left >= block.lines[gone].rawLength) {
+        final line = block.lines[gone++];
+        left -= line.rawLength;
+        block.rawLength -= line.rawLength;
+        _forget(line);
+      }
+      if (gone < block.lines.length) {
+        if (gone > 0) {
+          block.lines.removeRange(0, gone);
+          block.paragraph = null;
+        }
+        break;
+      }
+      _blocks.removeAt(0);
+    }
+    // The first line may have lost its start, and a style set in what is gone
+    // no longer reaches the lines that follow.
+    var start = 0;
+    var cut = left;
+    var style = _AnsiCellStyle.plain;
+    for (final block in _blocks) {
+      for (var i = 0; i < block.lines.length; i++) {
+        final old = block.lines[i];
+        if (cut == 0 && old.entryStyle == style) return;
+        final end = start + old.rawLength - cut;
+        final line = _readLine(start, end, style);
+        _forget(old);
+        _count(line);
+        block
+          ..lines[i] = line
+          ..rawLength -= cut
+          ..paragraph = null;
+        cut = 0;
+        start = end;
+        style = line.exitStyle;
+      }
+    }
+  }
+
+  _TerminalLine _takeLastLine() {
+    final block = _blocks.last;
+    final line = block.lines.removeLast();
+    block
+      ..rawLength -= line.rawLength
+      ..paragraph = null;
+    _forget(line);
+    if (block.lines.isEmpty) {
+      _blocks.removeLast();
+      // Its line comes back, and the paragraph with it.
+      _nextId = block.id;
+    }
+    return line;
+  }
+
+  void _addLine(_TerminalLine line) {
+    if (_blocks.isEmpty || _blocks.last.isFull) {
+      _blocks.add(_TerminalBlock(_nextId++));
+    }
+    _blocks.last
+      ..lines.add(line)
+      ..rawLength += line.rawLength
+      ..paragraph = null;
+    _count(line);
+  }
+
+  void _count(_TerminalLine line) {
+    if (line.hasControls) _controlLines++;
+    if (line.hasOpenOsc) _openOscLines++;
+  }
+
+  void _forget(_TerminalLine line) {
+    if (line.hasControls) _controlLines--;
+    if (line.hasOpenOsc) _openOscLines--;
+  }
+
+  void _readFrom(int offset, _AnsiCellStyle entryStyle) {
+    var start = offset;
+    var style = entryStyle;
+    while (true) {
+      final feed = _raw.indexOf('\n', start);
+      final end = feed < 0 ? _raw.length : feed + 1;
+      final line = _readLine(start, end, style);
+      _addLine(line);
+      if (feed < 0) return;
+      start = end;
+      style = line.exitStyle;
+    }
+  }
+
+  _TerminalLine _readLine(int start, int end, _AnsiCellStyle entryStyle) {
+    final ended = end > start && _raw.codeUnitAt(end - 1) == 0x0A;
+    final raw = _raw.substring(start, ended ? end - 1 : end);
+    if (!_hasControls(raw)) {
+      final text = _trimsLines ? _withoutEndingBlanks(raw) : raw;
+      return _TerminalLine(
+        rawLength: end - start,
+        entryStyle: entryStyle,
+        exitStyle: entryStyle,
+        text: text,
+        runs: [(text, entryStyle)],
+        hasControls: false,
+      );
+    }
+    final replay = _LineReplay(_palette, entryStyle);
+    _ansiToken.allMatches(raw).forEach(replay.add);
+    final runs = _runsOf(replay.endLine());
+    return _TerminalLine(
+      rawLength: end - start,
+      entryStyle: entryStyle,
+      exitStyle: replay.style,
+      text: _textOf(runs),
+      runs: runs,
+      hasControls: true,
+      hasOpenOsc: ended && _endsInOsc(raw),
+    );
+  }
+
+  List<AcpTerminalParagraph> _buildParagraphs() {
+    // Blank lines at the end of the output are not shown.
+    var last = _blocks.length - 1;
+    var lastShown = 0;
+    for (; last >= 0; last--) {
+      final lines = _blocks[last].lines;
+      lastShown = lines.length;
+      while (lastShown > 0 && _isBlank(lines[lastShown - 1].text)) {
+        lastShown--;
+      }
+      if (lastShown > 0) break;
+    }
+    return List.unmodifiable([
+      for (var i = 0; i <= last; i++)
+        _paragraphOf(
+          _blocks[i],
+          i == last ? lastShown : _blocks[i].lines.length,
+          isLast: i == last,
+        ),
+    ]);
+  }
+
+  bool _isBlank(String text) =>
+      _trimsLines ? text.isEmpty : text.trimRight().isEmpty;
+
+  AcpTerminalParagraph _paragraphOf(
+    _TerminalBlock block,
+    int shown, {
+    required bool isLast,
+  }) {
+    final built = block.paragraph;
+    if (built != null && block._shown == shown && block._last == isLast) {
+      return built;
+    }
+    final text = StringBuffer();
+    final writer = _SpanWriter(resolve: _styles.resolve);
+    for (var i = 0; i < shown; i++) {
+      if (i > 0) {
+        text.write('\n');
+        writer.lineFeed();
+      }
+      final line = block.lines[i];
+      for (final (run, style) in line.runs) {
+        // The output ends without blanks, as each line of styled output does.
+        final shownRun = isLast && i == shown - 1 && !_trimsLines
+            ? run.trimRight()
+            : run;
+        text.write(shownRun);
+        writer.addText(shownRun, style);
+      }
+    }
+    block
+      .._shown = shown
+      .._last = isLast;
+    return block.paragraph = AcpTerminalParagraph._(
+      block.id,
+      text.toString(),
+      writer.finish(),
+    );
+  }
+
+  static bool _hasControls(String text) =>
+      text.contains('\x1B') || text.contains('\r') || text.contains('\x08');
+
+  static bool _endsInOsc(String line) {
+    final start = line.lastIndexOf('\x1B]');
+    return start >= 0 &&
+        line.indexOf('\x07', start + 2) < 0 &&
+        line.indexOf('\x1B', start + 2) < 0;
+  }
+
+  static List<(String, _AnsiCellStyle)> _runsOf(List<_AnsiCell> cells) {
+    final runs = <(String, _AnsiCellStyle)>[];
+    for (var start = 0; start < cells.length;) {
+      final style = cells[start].style;
+      final runes = <int>[];
+      var i = start;
+      for (; i < cells.length && cells[i].style == style; i++) {
+        runes.add(cells[i].rune);
+      }
+      runs.add((String.fromCharCodes(runes), style));
+      start = i;
+    }
+    return runs;
+  }
+
+  static String _textOf(List<(String, _AnsiCellStyle)> runs) =>
+      runs.length == 1 ? runs.single.$1 : runs.map((run) => run.$1).join();
+
+  static String _withoutEndingBlanks(String text) {
+    var end = text.length;
+    while (end > 0) {
+      final unit = text.codeUnitAt(end - 1);
+      if (unit != 0x20 && unit != 0x09) break;
+      end--;
+    }
+    return text.substring(0, end);
+  }
 }
 
 _AnsiCellStyle _applySgr(

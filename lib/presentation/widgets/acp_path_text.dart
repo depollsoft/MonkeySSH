@@ -19,6 +19,7 @@ class AcpPathText extends StatefulWidget {
     this.spans,
     this.onTapPath,
     this.deferPathDetection = false,
+    this.inSelectionArea = false,
   });
 
   /// Literal text to display and copy through text selection.
@@ -36,6 +37,13 @@ class AcpPathText extends StatefulWidget {
   /// Skips path detection while content is actively streaming; detection runs
   /// as soon as this flips back to `false`.
   final bool deferPathDetection;
+
+  /// Whether a [SelectionArea] around this text selects it, together with
+  /// what else it holds. Otherwise the text is selectable on its own.
+  final bool inSelectionArea;
+
+  /// Space after text that a [SelectionArea] selects.
+  static const double selectionAreaEndInset = 3;
 
   @override
   State<AcpPathText> createState() => _AcpPathTextState();
@@ -91,12 +99,10 @@ class _AcpPathTextState extends State<AcpPathText> {
   Widget build(BuildContext context) {
     final spans = widget.spans ?? [TextSpan(text: widget.text)];
     if (_paths.isEmpty) {
-      if (widget.spans == null) {
+      if (widget.spans == null && !widget.inSelectionArea) {
         return SelectableText(widget.text, style: widget.style);
       }
-      return SelectableText.rich(
-        TextSpan(style: widget.style, children: spans),
-      );
+      return _buildText(TextSpan(style: widget.style, children: spans));
     }
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
@@ -156,6 +162,22 @@ class _AcpPathTextState extends State<AcpPathText> {
     for (final span in spans) {
       append(span, widget.style ?? const TextStyle());
     }
-    return SelectableText.rich(TextSpan(children: linked));
+    return _buildText(TextSpan(children: linked));
+  }
+
+  Widget _buildText(TextSpan span) {
+    if (!widget.inSelectionArea) return SelectableText.rich(span);
+    // Lines are as high, and wrap at the same width, as in SelectableText,
+    // which keeps room for a cursor at the end.
+    final style = DefaultTextStyle.of(context).style.merge(widget.style);
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(
+        end: AcpPathText.selectionAreaEndInset,
+      ),
+      child: Text.rich(
+        span,
+        strutStyle: StrutStyle.fromTextStyle(style, forceStrutHeight: true),
+      ),
+    );
   }
 }
