@@ -210,6 +210,59 @@ const double _unreadDividerTopInset = 44;
 /// matching the chat's wide layout breakpoint.
 const double _unreadDividerWideWidth = 840;
 
+/// Finds the entry of [now] that shows what the entry [id] of [before] did.
+///
+/// Entries are numbered from the first one, so after a load of the whole
+/// conversation the same message has another ID. It reads the same as before.
+/// Of several that do, it is the one as far from the end as it was. One that
+/// reads differently, such as the first of a part, is taken to be there too.
+String? _entryIdAfterLoad(
+  List<AcpTimelineEntry> before,
+  List<AcpTimelineEntry> now,
+  String id,
+) {
+  // What follows the conversation, and comes and goes with the chat's state.
+  int conversationLength(List<AcpTimelineEntry> entries) =>
+      entries.lastIndexWhere(
+        (entry) => switch (entry) {
+          AcpPlanEntry() || AcpUsageEntry() => false,
+          AcpStatusEntry(:final id) => !id.startsWith('status-'),
+          _ => true,
+        },
+      ) +
+      1;
+
+  Object? contentOf(AcpTimelineEntry entry) => switch (entry) {
+    AcpUserPromptEntry(:final parts) => (
+      'user',
+      parts.whereType<AcpTextPart>().map((part) => part.text).join('\n'),
+    ),
+    AcpAssistantMessageEntry(:final markdown) => ('assistant', markdown),
+    AcpThoughtEntry(:final markdown) => ('thought', markdown),
+    _ => entry.id,
+  };
+
+  final index = before.indexWhere((entry) => entry.id == id);
+  if (index < 0) return null;
+  final length = conversationLength(now);
+  if (index >= conversationLength(before)) {
+    return now.skip(length).any((entry) => entry.id == id)
+        ? id
+        : now.lastOrNull?.id;
+  }
+  final aligned = index + length - conversationLength(before);
+  final content = contentOf(before[index]);
+  int? found;
+  for (var i = 0; i < length; i++) {
+    if (contentOf(now[i]) == content &&
+        (found == null || (i - aligned).abs() < (found - aligned).abs())) {
+      found = i;
+    }
+  }
+  found ??= aligned;
+  return found < 0 || found >= length ? null : now[found].id;
+}
+
 /// What a thread offers above its first entry when the conversation began
 /// before it.
 @immutable
@@ -709,7 +762,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final synced = _syncThreadChildren(
       loadedAnew:
           (oldWidget.earlierMessages?.loading ?? false) &&
-          widget.earlierMessages == null,
+          !(widget.earlierMessages?.loading ?? false),
     );
     if (!synced &&
         openedStackForEdit &&
@@ -878,7 +931,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   /// Builds the thread's children where the entries changed. With [loadedAnew]
-  /// they changed because the messages before them were loaded.
+  /// a load of the earlier messages has ended, and may have replaced them all.
   bool _syncThreadChildren({bool loadedAnew = false}) {
     final nextSplit = widget.unreadDivider?.entryIndex;
     final entriesChanged =
@@ -893,13 +946,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         ? null
         : _earlierChildren.last.entry.id;
     if (loadedAnew && previousEntries != null) {
-      // Entries are numbered from the first one, so the same message now has
-      // another ID. It is as far from the end as it was.
-      String? idNow(String? id) {
-        final before = previousEntries.indexWhere((entry) => entry.id == id);
-        final index = widget.entries.length - previousEntries.length + before;
-        return before < 0 || index < 0 ? null : widget.entries[index].id;
-      }
+      String? idNow(String? id) => id == null
+          ? null
+          : _entryIdAfterLoad(previousEntries, widget.entries, id);
 
       if (previousAnchor case final anchor?) {
         final id = idNow(anchor.entryId);
