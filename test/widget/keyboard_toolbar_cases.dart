@@ -52,6 +52,40 @@ void registerKeyboardToolbarTests() {
         terminal = Terminal(maxLines: 100);
       });
 
+      /// Pumps the toolbar at the bottom of a phone screen. The keyboard may
+      /// leave a surface smaller than [layoutSize].
+      Future<void> pumpPhoneToolbar(
+        WidgetTester tester,
+        Size surface, {
+        Size? layoutSize,
+      }) async {
+        await useSurfaceSize(tester, surface);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: MediaQueryData(size: layoutSize ?? surface),
+              child: Scaffold(
+                body: Column(
+                  children: [
+                    const Spacer(),
+                    KeyboardToolbar(terminal: terminal),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      TerminalToolbarDispatcher dispatcherFor(
+        KeyboardToolbarController controller,
+      ) => TerminalToolbarDispatcher(
+        terminal: terminal,
+        controller: controller,
+        refocusTerminal: () {},
+        lightImpact: () async {},
+      );
+
       testWidgets('keeps Paste and Enter on the right edge of their rows', (
         tester,
       ) async {
@@ -485,12 +519,7 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          ).sendText('~');
+          dispatcherFor(controller).sendText('~');
           async.flushMicrotasks();
 
           expect(output, contains('~'));
@@ -831,26 +860,10 @@ void registerKeyboardToolbarTests() {
         // A landscape phone with the keyboard up leaves little room above the
         // toolbar; clamping the column down would put the finger inside it.
         const size = Size(844, 200);
-        await tester.binding.setSurfaceSize(size);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: MediaQuery(
-              data: const MediaQueryData(size: size),
-              child: Scaffold(
-                body: Column(
-                  children: [
-                    const Spacer(),
-                    KeyboardToolbar(terminal: terminal),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
+        await pumpPhoneToolbar(tester, size);
 
         final ctrlRect = tester.getRect(findTooltip('Ctrl'));
         final gesture = await longPressCtrl(tester);
@@ -897,26 +910,10 @@ void registerKeyboardToolbarTests() {
         testWidgets('Ctrl shortcuts row keeps Ctrl+C above Ctrl in $name', (
           tester,
         ) async {
-          await tester.binding.setSurfaceSize(surface);
-          addTearDown(() => tester.binding.setSurfaceSize(null));
           final output = <String>[];
           terminal.onOutput = output.add;
 
-          await tester.pumpWidget(
-            MaterialApp(
-              home: MediaQuery(
-                data: MediaQueryData(size: layoutSize),
-                child: Scaffold(
-                  body: Column(
-                    children: [
-                      const Spacer(),
-                      KeyboardToolbar(terminal: terminal),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
+          await pumpPhoneToolbar(tester, surface, layoutSize: layoutSize);
 
           final ctrlCenter = tester.getCenter(findTooltip('Ctrl'));
           final gesture = await tester.startGesture(ctrlCenter);
@@ -946,27 +943,11 @@ void registerKeyboardToolbarTests() {
         tester,
       ) async {
         const size = Size(844, 200);
-        await tester.binding.setSurfaceSize(size);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
         // The menu lives in the app overlay, above any MediaQuery in `home`.
         tester.platformDispatcher.textScaleFactorTestValue = 3;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: MediaQuery(
-              data: const MediaQueryData(size: size),
-              child: Scaffold(
-                body: Column(
-                  children: [
-                    const Spacer(),
-                    KeyboardToolbar(terminal: terminal),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
+        await pumpPhoneToolbar(tester, size);
 
         final gesture = await longPressCtrl(tester);
 
@@ -1117,26 +1098,10 @@ void registerKeyboardToolbarTests() {
         tester,
       ) async {
         const size = Size(844, 200);
-        await tester.binding.setSurfaceSize(size);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: MediaQuery(
-              data: const MediaQueryData(size: size),
-              child: Scaffold(
-                body: Column(
-                  children: [
-                    const Spacer(),
-                    KeyboardToolbar(terminal: terminal),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
+        await pumpPhoneToolbar(tester, size);
 
         final gesture = await longPressCtrl(tester);
         expect(find.text('\u2303C'), findsOneWidget);
@@ -1385,12 +1350,7 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          final dispatcher = TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          );
+          final dispatcher = dispatcherFor(controller);
 
           for (final shortcut in KeyboardToolbarCtrlShortcut.values) {
             dispatcher.sendCtrlShortcut(shortcut);
@@ -1418,12 +1378,8 @@ void registerKeyboardToolbarTests() {
               ..toggleAlt()
               ..toggleShift();
             addTearDown(controller.dispose);
-            TerminalToolbarDispatcher(
-              terminal: terminal,
-              controller: controller,
-              refocusTerminal: () {},
-              lightImpact: () async {},
-            ).sendCtrlShortcut(KeyboardToolbarCtrlShortcut.interrupt);
+            dispatcherFor(controller)
+                .sendCtrlShortcut(KeyboardToolbarCtrlShortcut.interrupt);
             async.flushMicrotasks();
 
             expect(output, [expected]);
@@ -1440,12 +1396,8 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController()..toggleCtrl();
           addTearDown(controller.dispose);
-          TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          ).sendCtrlShortcut(KeyboardToolbarCtrlShortcut.endOfInput);
+          dispatcherFor(controller)
+              .sendCtrlShortcut(KeyboardToolbarCtrlShortcut.endOfInput);
           async.flushMicrotasks();
 
           expect(output, ['\x04']);
@@ -1540,24 +1492,7 @@ void registerKeyboardToolbarTests() {
           'the function key grid gives up rows to fit above Esc ($rows)',
           (tester) async {
             final size = Size(844, height);
-            await tester.binding.setSurfaceSize(size);
-            addTearDown(() => tester.binding.setSurfaceSize(null));
-
-            await tester.pumpWidget(
-              MaterialApp(
-                home: MediaQuery(
-                  data: MediaQueryData(size: size),
-                  child: Scaffold(
-                    body: Column(
-                      children: [
-                        const Spacer(),
-                        KeyboardToolbar(terminal: terminal),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
+            await pumpPhoneToolbar(tester, size);
 
             final escapeTop = tester.getRect(findTooltip('Escape')).top;
             final gesture = await swipeUpFrom(tester, 'Escape');
@@ -1673,26 +1608,10 @@ void registerKeyboardToolbarTests() {
 
       testWidgets('symbol menus stack above their key', (tester) async {
         const size = Size(390, 844);
-        await tester.binding.setSurfaceSize(size);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: MediaQuery(
-              data: const MediaQueryData(size: size),
-              child: Scaffold(
-                body: Column(
-                  children: [
-                    const Spacer(),
-                    KeyboardToolbar(terminal: terminal),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
+        await pumpPhoneToolbar(tester, size);
 
         final tildeRect = tester.getRect(findTooltip('Tilde'));
         final gesture = await swipeUpFrom(tester, 'Tilde');
@@ -1779,25 +1698,6 @@ void registerKeyboardToolbarTests() {
             .ancestor(of: find.text(symbol), matching: find.byType(Container))
             .first,
       );
-
-      Future<void> pumpPhoneToolbar(WidgetTester tester, Size size) async {
-        await useSurfaceSize(tester, size);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData(size: size),
-              child: Scaffold(
-                body: Column(
-                  children: [
-                    const Spacer(),
-                    KeyboardToolbar(terminal: terminal),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      }
 
       testWidgets('a loupe shows the item under the thumb beside its row', (
         tester,
@@ -2208,22 +2108,10 @@ void registerKeyboardToolbarTests() {
         // Room for four rows above the toolbar: six symbols fold into two
         // columns, which need only three.
         const surface = Size(375, 300);
-        await tester.binding.setSurfaceSize(surface);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          MaterialApp(
-            home: MediaQuery(
-              data: const MediaQueryData(size: Size(375, 667)),
-              child: Scaffold(
-                body: Column(
-                  children: [
-                    const Spacer(),
-                    KeyboardToolbar(terminal: terminal),
-                  ],
-                ),
-              ),
-            ),
-          ),
+        await pumpPhoneToolbar(
+          tester,
+          surface,
+          layoutSize: const Size(375, 667),
         );
 
         final gesture = await swipeUpFrom(tester, 'Tilde');
@@ -2250,12 +2138,8 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          final dispatcher = TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          )..sendFunctionKey(TerminalKey.f1);
+          final dispatcher = dispatcherFor(controller)
+            ..sendFunctionKey(TerminalKey.f1);
           controller.toggleShift();
           dispatcher.sendFunctionKey(TerminalKey.f5);
           async.flushMicrotasks();
@@ -2278,12 +2162,8 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          final dispatcher = TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          )..sendFunctionKey(TerminalKey.f1);
+          final dispatcher = dispatcherFor(controller)
+            ..sendFunctionKey(TerminalKey.f1);
           controller.toggleShift();
           dispatcher.sendFunctionKey(TerminalKey.f1);
           async.flushMicrotasks();
@@ -2306,12 +2186,7 @@ void registerKeyboardToolbarTests() {
 
             final controller = KeyboardToolbarController()..toggleCtrl();
             addTearDown(controller.dispose);
-            TerminalToolbarDispatcher(
-              terminal: terminal,
-              controller: controller,
-              refocusTerminal: () {},
-              lightImpact: () async {},
-            ).sendBackTab();
+            dispatcherFor(controller).sendBackTab();
             async.flushMicrotasks();
 
             expect(output, [expected]);
@@ -2375,12 +2250,7 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          final dispatcher = TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          );
+          final dispatcher = dispatcherFor(controller);
 
           controller.toggleShift();
           async.flushMicrotasks();
@@ -2400,12 +2270,7 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          final dispatcher = TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          )..sendEscape();
+          final dispatcher = dispatcherFor(controller)..sendEscape();
           async.flushMicrotasks();
           dispatcher.sendTab();
           async.flushMicrotasks();
@@ -2429,12 +2294,7 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          final dispatcher = TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          );
+          final dispatcher = dispatcherFor(controller);
 
           controller.toggleShift();
           async.flushMicrotasks();
@@ -2455,12 +2315,7 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          final dispatcher = TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          );
+          final dispatcher = dispatcherFor(controller);
 
           controller.toggleAlt();
           async.flushMicrotasks();
@@ -2528,12 +2383,7 @@ void registerKeyboardToolbarTests() {
 
           final controller = KeyboardToolbarController();
           addTearDown(controller.dispose);
-          final dispatcher = TerminalToolbarDispatcher(
-            terminal: terminal,
-            controller: controller,
-            refocusTerminal: () {},
-            lightImpact: () async {},
-          );
+          final dispatcher = dispatcherFor(controller);
 
           controller.toggleShift();
           async.flushMicrotasks();
