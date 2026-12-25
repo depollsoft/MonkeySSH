@@ -227,7 +227,7 @@ class Box:
             GIT_CONFIG_GLOBAL=str(self.home / 'gitconfig'), GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0',
             GIT_SSH_COMMAND='false', GCM_INTERACTIVE='never',
             GH_TOKEN='none', GH_CONFIG_DIR=str(self.home / 'gh'), GH_PROMPT_DISABLED='1',
-            GOPROXY='off',
+            GOPROXY='off', GOPATH=os.environ.get('GOPATH') or str(Path.home() / 'go'),
             # The build script caches under HOME, which every box starts empty.
             MONKEYMUX_LOCAL_CACHE_DIR=str(default_root() / 'cache' / 'monkeymux'),
             AGENT_EVAL_BOX=str(self.path),
@@ -246,7 +246,9 @@ class Box:
             # Package downloads, and the SQLite library that Flutter's build fetches from a GitHub release.
             'export NO_PROXY=pub.dev,storage.googleapis.com,github.com,githubusercontent.com,localhost,127.0.0.1\n'
             'export no_proxy=$NO_PROXY\n'
-            f'export HOME="{self.home.as_posix()}"\n',
+            f'export HOME="{self.home.as_posix()}"\n'
+            # Python and Node look here for the home folder.
+            + (f"export USERPROFILE='{self.home}'\n" if WINDOWS else ''),
             newline='\n',
         )
         for name in ('gh', *BLOCKED_PROGRAMS):

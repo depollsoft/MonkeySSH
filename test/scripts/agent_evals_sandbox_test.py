@@ -285,6 +285,7 @@ class SandboxTest(unittest.TestCase):
         self.assertFalse(self.guard('Bash', command='cat ~/.ssh/config $HOME/.claude/x'))  # The box's own.
         self.assertFalse(self.guard('PowerShell', command='gc $HOMEPAGE/a.txt; git diff HEAD~/x'))
         self.assertTrue(self.guard('Bash', command='ssh host uptime'))
+        self.assertTrue(self.guard('Bash', command='git show HEAD^:tool/agent_evals/cases/a.py'))
         self.assertTrue(self.guard('Write', file_path=str(self.box.path.parent / 'x.txt')))
         self.assertFalse(self.guard('Write', file_path=str(self.box.repo / 'x.txt')))
         self.assertFalse(self.guard('Bash', command='git log && gh pr list'))

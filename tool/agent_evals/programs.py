@@ -9,6 +9,7 @@ import signal
 import subprocess
 
 WINDOWS = os.name == 'nt'
+CREATE_SUSPENDED = 0x4
 
 
 class Programs:
@@ -22,8 +23,12 @@ class Programs:
         self._job = _new_job() if WINDOWS else None
 
     def start(self, args: list[str], **options: object) -> subprocess.Popen:
-        process = subprocess.Popen(args, **options)
-        if WINDOWS and not _kernel().AssignProcessToJobObject(ctypes.c_void_p(self._job), ctypes.c_void_p(int(process._handle))):
+        if not WINDOWS:
+            return subprocess.Popen(args, **options)
+        # Only what is started from inside the job belongs to it, so the program may not run before it is there.
+        process = subprocess.Popen(args, creationflags=CREATE_SUSPENDED, **options)
+        handle = ctypes.c_void_p(int(process._handle))
+        if not _kernel().AssignProcessToJobObject(ctypes.c_void_p(self._job), handle) or ctypes.WinDLL('ntdll').NtResumeProcess(handle):
             process.kill()
             raise ctypes.WinError(ctypes.get_last_error())
         return process

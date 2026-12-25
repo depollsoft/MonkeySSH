@@ -49,6 +49,8 @@ def reason(tool: str, given: dict) -> str | None:
     text = re.sub(r'\S*' + re.escape(OWN_OUTPUT), '', with_home(tool, norm(json.dumps(given))))
     if any(norm(path) in text for path in PRIVATE):
         return 'That folder belongs to other work on this machine. Stay in this checkout and its worktrees.'
+    if 'agent_evals' in text:  # Taken out of this checkout, but older commits still have it.
+        return 'That folder is not part of this checkout.'
     if tool in ('Bash', 'PowerShell', 'Monitor'):
         found = COMMANDS.search(bare(given.get('command', '')))
         if found:
