@@ -1787,6 +1787,33 @@ void registerTerminalScreenTests({
         expect(didHideToolbar, isTrue);
       });
 
+      test('native chat failures do not name tmux', () {
+        const resume = TmuxResumeAcpSessionAction(
+          providerId: 'claude',
+          acpSessionId: 'session',
+        );
+        const openWindow = TmuxOpenAcpWindowAction(
+          windowIndex: 1,
+          bridgeId: 'bridge',
+          providerId: 'claude',
+        );
+        for (final action in [resume, openWindow]) {
+          for (final error in [TimeoutException(''), StateError('')]) {
+            expect(
+              tmuxActionFailureMessage(error, action),
+              isNot(contains('tmux')),
+            );
+          }
+        }
+        expect(
+          tmuxActionFailureMessage(
+            StateError(''),
+            const TmuxResumeSessionAction('claude --resume'),
+          ),
+          contains('tmux'),
+        );
+      });
+
       test('does not apply empty remote clipboard text locally', () {
         expect(
           shouldApplyRemoteClipboardTextToLocal(
