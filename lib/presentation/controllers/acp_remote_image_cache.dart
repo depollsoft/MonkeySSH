@@ -70,15 +70,21 @@ class AcpRemoteImageCache {
       );
       _downloads[path] = download;
       final Uint8List? bytes;
+      // Another load may find a newer version and replace this download.
+      var latest = false;
       try {
         bytes = await download.bytes;
       } finally {
-        if (identical(_downloads[path], download)) _downloads.remove(path);
+        latest = identical(_downloads[path]?.bytes, download.bytes);
+        if (latest) _downloads.remove(path);
       }
       final modifyTime = stat.modifyTime;
       // A length other than the one just reported means that the file changed
       // while it was read.
-      if (bytes != null && modifyTime != null && bytes.length == size) {
+      if (latest &&
+          bytes != null &&
+          modifyTime != null &&
+          bytes.length == size) {
         _add(path, (bytes: bytes, modifyTime: modifyTime));
       }
       return bytes;
@@ -109,7 +115,6 @@ class AcpRemoteImageCache {
   void _add(String path, _CachedImage image) {
     // Empty files would add entries that the budget never drops.
     if (image.bytes.isEmpty || image.bytes.length > budgetBytes) return;
-    // Another version of the file can have finished first.
     _remove(path);
     _images[path] = image;
     _retainedBytes += image.bytes.length;

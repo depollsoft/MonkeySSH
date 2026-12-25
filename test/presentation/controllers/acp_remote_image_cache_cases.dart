@@ -15,6 +15,9 @@ class _Host extends Fake implements SftpClient {
   int stats = 0;
   bool failReads = false;
 
+  /// Holds back the downloads started while it is set.
+  Completer<void>? gate;
+
   void write(String path, int length, {int fill = 1, int modifyTime = 100}) {
     files[path] = (
       bytes: Uint8List(length)..fillRange(0, length, fill),
@@ -41,15 +44,20 @@ class _Host extends Fake implements SftpClient {
     SftpFileOpenMode mode = SftpFileOpenMode.read,
   }) async {
     downloads.add(filename);
-    return _HostHandle(files[filename]!.bytes, fail: failReads);
+    return _HostHandle(
+      files[filename]!.bytes,
+      fail: failReads,
+      gate: gate?.future,
+    );
   }
 }
 
 class _HostHandle extends Fake implements SftpFile {
-  _HostHandle(this._bytes, {required this.fail});
+  _HostHandle(this._bytes, {required this.fail, this.gate});
 
   final Uint8List _bytes;
   final bool fail;
+  final Future<void>? gate;
 
   @override
   Stream<Uint8List> read({
@@ -59,6 +67,7 @@ class _HostHandle extends Fake implements SftpFile {
     int chunkSize = 0,
     int maxPendingRequests = 0,
   }) async* {
+    await gate;
     for (var at = 0; at < _bytes.length; at += 10) {
       if (fail && at > 0) throw StateError('connection closed');
       final end = at + 10 < _bytes.length ? at + 10 : _bytes.length;
@@ -166,14 +175,20 @@ void registerPresentationControllersAcpRemoteImageCacheTests() {
     });
 
     test('a file rewritten during a download is loaded on its own', () async {
+      final gate = host.gate = Completer<void>();
       host.write('/a', 40);
-      final first = read('/a');
-      await pumpEventQueue(times: 2);
-      host.write('/a', 40, fill: 2, modifyTime: 101);
+      final older = read('/a');
+      await pumpEventQueue();
+      expect(host.downloads, hasLength(1));
+      host
+        ..gate = null
+        ..write('/a', 40, fill: 2, modifyTime: 101);
       expect((await read('/a'))!.first, 2);
-      await first;
-      host.downloads.clear();
+      // The older download ends last and must not replace the newer image.
+      gate.complete();
+      expect((await older)!.first, 1);
       expect((await read('/a'))!.first, 2);
+      expect(host.downloads, hasLength(2));
     });
 
     test('drops the least recently used images over the budget', () async {
