@@ -1179,6 +1179,7 @@ type muxWindow struct {
 	// for.
 	foregroundCommandPid         int
 	foregroundCommand            string
+	foregroundAgent              foregroundAgent
 	lastForegroundCommandRefresh time.Time
 	lastProcessStartRefresh      time.Time
 	paneTitle                    string
@@ -4643,28 +4644,31 @@ var processOpenFilePathsForMetadata = defaultProcessOpenFilePathsForMetadata
 var processWorkingDirectoryForMetadata = defaultProcessWorkingDirectoryForMetadata
 
 func cachedProcessTable(now time.Time) map[int]processInfo {
-	return processTableSnapshot(now, false)
+	processes, _ := processTableSnapshot(now, false)
+	return processes
 }
 
 func refreshCachedProcessTable(now time.Time) map[int]processInfo {
-	return processTableSnapshot(now, true)
+	processes, _ := processTableSnapshot(now, true)
+	return processes
 }
 
-func processTableSnapshot(now time.Time, force bool) map[int]processInfo {
+// processTableSnapshot also reports whether this call made the list.
+func processTableSnapshot(now time.Time, force bool) (processes map[int]processInfo, listed bool) {
 	commandProcessTableCache.mu.Lock()
 	defer commandProcessTableCache.mu.Unlock()
 	if !force && !commandProcessTableCache.loadedAt.IsZero() &&
 		now.Sub(commandProcessTableCache.loadedAt) < processMetadataInterval {
-		return commandProcessTableCache.processes
+		return commandProcessTableCache.processes, false
 	}
 	started := time.Now()
-	processes := readProcessTable()
+	processes = processTableForCommandNames()
 	commandProcessTableCache.processes = processes
 	commandProcessTableCache.loadedAt = now
 	if processes == nil {
 		commandProcessTableCache.loadedAt = now.Add(time.Since(started))
 	}
-	return processes
+	return processes, true
 }
 
 // normalizedWorkingDirectory canonicalizes a working directory so a
@@ -19017,13 +19021,18 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.lastForegroundCommandRefresh.IsZero() ||
 		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval
 	existingCommand := w.foregroundCommand
+	existingAgent := w.foregroundAgent
 	s.mu.Unlock()
 
 	command := existingCommand
+	var agent foregroundAgent
 	if needCommandLookup {
-		if force {
+		switch {
+		case force:
 			command = commandNameForProcessGroupWithProcesses(pgrp, refreshCachedProcessTable(now))
-		} else {
+		case agentToolFromCommandName(existingCommand) != "":
+			command, agent = recheckAgentCommand(pgrp, existingCommand, existingAgent)
+		default:
 			command = commandNameForProcessGroup(pgrp)
 		}
 	}
@@ -19127,6 +19136,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	if command != "" {
 		if needCommandLookup {
 			w.lastForegroundCommandRefresh = now
+			w.foregroundAgent = agent
 		}
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()
