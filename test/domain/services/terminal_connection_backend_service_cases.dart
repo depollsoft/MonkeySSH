@@ -19,6 +19,7 @@ import 'package:monkeyssh/domain/services/tmux_service.dart'
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
@@ -240,16 +241,8 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
   });
 }
 
-SshSession _buildSession(SSHClient client) => SshSession(
-  connectionId: 42,
-  hostId: 7,
-  client: client,
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'tester',
-  ),
-);
+SshSession _buildSession(SSHClient client) =>
+    testSshSession(client, connectionId: 42, hostId: 7);
 
 SSHSession _buildExecSession({
   String stdout = '',

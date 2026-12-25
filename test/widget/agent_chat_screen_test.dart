@@ -4,7 +4,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -101,6 +100,7 @@ import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/test_fixtures.dart';
 import '../helpers/test_png.dart';
 import '../helpers/test_slice.dart';
 import '../helpers/tooltip_finder.dart';
@@ -3073,8 +3073,7 @@ void registerAgentChatScreenTests({required int slice}) {
   testWidgets('a chat switches directly to another agent from the model menu '
       'with context carry-over even when host agent handoff is off and '
       'loadSession is unsupported', (tester) async {
-    final database = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(database.close);
+    final database = openTestDatabase();
     final key = fakeAcpKey();
     final manager = _HandoffManager(
       sessions: [
@@ -8545,8 +8544,7 @@ void registerAgentChatScreenTests({required int slice}) {
     ) async {
       const screen = Size(390, 800);
       const capture = ValueKey('chat-capture');
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final manager = FakeAcpSessionManager(
         sessions: [longSessionWithActivity()],
       );

@@ -25,6 +25,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/agent_outdated_restart_banner.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
@@ -444,15 +445,11 @@ void main() {
 
         final client = MockSshClient();
         when(() => client.isClosed).thenReturn(false);
-        final sshSession = SshSession(
+        final sshSession = testSshSession(
+          client,
           connectionId: 9,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'dev.example.com',
-            port: 22,
-            username: 'dev',
-          ),
+          hostname: 'dev.example.com',
+          username: 'dev',
         );
 
         await tester.pumpWidget(

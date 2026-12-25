@@ -8,12 +8,10 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
-import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:mocktail/mocktail.dart';
-import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
@@ -34,6 +32,7 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
 import '../../helpers/test_directory.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _MockSettingsService extends Mock implements SettingsService {}
 
@@ -5776,8 +5775,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
     });
 
     test('persists host snapshots to SettingsService across service restarts while keeping quotas session-bound', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settings = SettingsService(db);
       final client = MockSshClient();
       final session1 = _remoteSession(client, connectionId: 930, hostId: 88);
@@ -6227,8 +6225,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
     });
 
     test('host snapshot cache evicts the oldest checkedAt host after newest-first disk hydration', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settings = SettingsService(db);
       final base = DateTime(2026, 12, 6, 12);
       final claudeDef = _cli('claude');
@@ -6506,8 +6503,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
     );
 
     test('rejects cached host snapshots when SSH endpoint identity changes on the same hostId', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settings = SettingsService(db);
       final posixClient = MockSshClient();
       _stubClaudeProbe(
@@ -6644,8 +6640,7 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
     });
 
     test('action verification does not merge into a stale host snapshot from a different endpoint', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settings = SettingsService(db);
       final client = MockSshClient();
       when(() => client.execute(any(), pty: any(named: 'pty')))

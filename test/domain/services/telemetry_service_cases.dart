@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +14,7 @@ import 'package:monkeyssh/domain/services/telemetry_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
 import '../../helpers/telemetry_test_fakes.dart';
+import '../../helpers/test_fixtures.dart';
 
 /// Registers tests from telemetry_service_test.dart.
 void registerDomainServicesTelemetryServiceTests() {
@@ -860,8 +860,7 @@ void registerDomainServicesTelemetryServiceTests() {
 
     group('TelemetryCollectionNotifier', () {
       test('a stale initialization read cannot undo opt-out', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final settings = _DelayedTelemetryReadSettingsService(db);
         final service = TelemetryService(
           status: TelemetryServiceStatus.ready,
@@ -897,8 +896,7 @@ void registerDomainServicesTelemetryServiceTests() {
       test(
         'does not re-apply a collection state the service already holds',
         () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           await SettingsService(db)
               .setBool(SettingKeys.telemetryCollection, value: true);
           final analytics = FakeTelemetryAnalyticsClient();
@@ -931,8 +929,7 @@ void registerDomainServicesTelemetryServiceTests() {
           'opt-out gates events during queued persistence from '
           'enabled=$initiallyEnabled and skips the superseded enable',
           () async {
-            final db = AppDatabase.forTesting(NativeDatabase.memory());
-            addTearDown(db.close);
+            final db = openTestDatabase();
             final settings = _DelayedTelemetryWriteSettingsService(db);
             final analytics = FakeTelemetryAnalyticsClient();
             final crashReporter = FakeTelemetryCrashReporter();
@@ -993,8 +990,7 @@ void registerDomainServicesTelemetryServiceTests() {
       test(
         'opt-out gates events while an older SDK enable is pending',
         () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           final analytics = _DelayedAnalyticsClient();
           final crashReporter = FakeTelemetryCrashReporter();
           final service = TelemetryService(
@@ -1041,8 +1037,7 @@ void registerDomainServicesTelemetryServiceTests() {
       );
 
       test('failed opt-out persistence still disables and clears SDK data', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         await SettingsService(db)
             .setBool(SettingKeys.telemetryCollection, value: true);
         final settings = _DelayedTelemetryWriteSettingsService(
@@ -1091,8 +1086,7 @@ void registerDomainServicesTelemetryServiceTests() {
       });
 
       test('a newer enable does not skip queued opt-out cleanup', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final settings = _DelayedTelemetryWriteSettingsService(
           db,
           delayedValue: false,
@@ -1173,8 +1167,7 @@ void registerDomainServicesTelemetryServiceTests() {
       test(
         'a failed preference write does not block a queued opt-out',
         () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           final settings = _DelayedTelemetryWriteSettingsService(
             db,
             failEnable: true,
@@ -1213,8 +1206,7 @@ void registerDomainServicesTelemetryServiceTests() {
       );
 
       test('finishes a pending preference write after disposal', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final settings = _DelayedTelemetryWriteSettingsService(db);
         final container = ProviderContainer(
           overrides: [settingsServiceProvider.overrideWithValue(settings)],
@@ -1236,10 +1228,9 @@ void registerDomainServicesTelemetryServiceTests() {
 
     group('TelemetryOptInPromptNotifier', () {
       test('records launch count for delayed prompt eligibility', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final container = _createTelemetryContainer(db: db);
         addTearDown(container.dispose);
-        addTearDown(db.close);
 
         final notifier = container.read(
           telemetryOptInPromptNotifierProvider.notifier,
@@ -1261,7 +1252,7 @@ void registerDomainServicesTelemetryServiceTests() {
       });
 
       test('overlapping markShown calls log and persist once', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final logger = RecordingDiagnosticsLogger();
         final container = _createTelemetryContainer(
           db: db,
@@ -1272,7 +1263,6 @@ void registerDomainServicesTelemetryServiceTests() {
           ),
         );
         addTearDown(container.dispose);
-        addTearDown(db.close);
         final notifier = container.read(
           telemetryOptInPromptNotifierProvider.notifier,
         );
@@ -1295,7 +1285,7 @@ void registerDomainServicesTelemetryServiceTests() {
       });
 
       test('accept enables collection and resolves prompt', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final analytics = FakeTelemetryAnalyticsClient();
         final crashReporter = FakeTelemetryCrashReporter();
         final container = _createTelemetryContainer(
@@ -1309,7 +1299,6 @@ void registerDomainServicesTelemetryServiceTests() {
           ),
         );
         addTearDown(container.dispose);
-        addTearDown(db.close);
 
         await container
             .read(telemetryOptInPromptNotifierProvider.notifier)
@@ -1330,10 +1319,9 @@ void registerDomainServicesTelemetryServiceTests() {
       });
 
       test('dismiss resolves prompt without enabling collection', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final container = _createTelemetryContainer(db: db);
         addTearDown(container.dispose);
-        addTearDown(db.close);
 
         await container
             .read(telemetryOptInPromptNotifierProvider.notifier)

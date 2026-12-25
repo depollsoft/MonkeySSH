@@ -7,16 +7,13 @@ import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interfac
 
 import '../../helpers/fake_wakelock_plus_platform.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
-SshSession _session(int id) => SshSession(
+SshSession _session(int id) => testSshSession(
+  MockSshClient(),
   connectionId: id,
   hostId: id,
-  client: MockSshClient(),
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'test',
-  ),
+  username: 'test',
 );
 
 /// Registers tests from terminal_session_controller_test.dart.

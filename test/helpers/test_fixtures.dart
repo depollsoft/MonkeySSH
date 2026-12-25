@@ -2,6 +2,9 @@
 
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
@@ -238,4 +241,25 @@ Host testHost({
     agentHandoff: agentHandoff,
     agentOrchestrator: agentOrchestrator,
   );
+}
+
+/// A plain [SshSession] over [client], on port 22.
+SshSession testSshSession(
+  SSHClient client, {
+  int connectionId = 1,
+  int hostId = 1,
+  String hostname = 'example.com',
+  String username = 'tester',
+}) => SshSession(
+  connectionId: connectionId,
+  hostId: hostId,
+  client: client,
+  config: SshConnectionConfig(hostname: hostname, port: 22, username: username),
+);
+
+/// An in-memory [AppDatabase] that closes after the test.
+AppDatabase openTestDatabase() {
+  final database = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(database.close);
+  return database;
 }

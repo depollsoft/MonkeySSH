@@ -8,6 +8,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/terminal_session_fixture.dart';
+import '../../helpers/test_fixtures.dart' show testSshSession;
 
 PortForward _forward({String forwardType = 'dynamic'}) => PortForward(
   id: 7,
@@ -31,15 +32,11 @@ void registerDomainServicesSocksForwardRouteTests() {
     late ActiveSessionsNotifier sessions;
 
     setUp(() {
-      session = SshSession(
+      session = testSshSession(
+        MockSshClient(),
         connectionId: 3,
         hostId: 42,
-        client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'host.example.com',
-          port: 22,
-          username: 'tester',
-        ),
+        hostname: 'host.example.com',
       );
       addTearDown(session.stopAllForwards);
       final container = ProviderContainer(

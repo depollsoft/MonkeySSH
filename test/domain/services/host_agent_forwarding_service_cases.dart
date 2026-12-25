@@ -25,6 +25,7 @@ import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 import '../../helpers/ssh_key_fixtures.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _FailingSaves extends SettingsService {
   _FailingSaves(super.db);
@@ -43,25 +44,11 @@ Future<void> _until(bool Function() condition) async {
   }
 }
 
-Host _host({int id = 3, String label = 'build box'}) => Host(
+Host _host({int id = 3, String label = 'build box'}) => testHost(
   id: id,
   label: label,
   hostname: 'build.example.com',
-  port: 22,
   username: 'dev',
-  isFavorite: false,
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 SshAgentSignatureRequest _request({

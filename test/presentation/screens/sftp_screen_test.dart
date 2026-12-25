@@ -213,15 +213,11 @@ class _SftpFilePicker extends FilePickerPlatform {
   }
 }
 
-SshSession _sftpSession(SSHClient client) => SshSession(
+SshSession _sftpSession(SSHClient client) => testSshSession(
+  client,
   connectionId: 7,
-  hostId: 1,
-  client: client,
-  config: const SshConnectionConfig(
-    hostname: 'demo.example.com',
-    port: 22,
-    username: 'demo',
-  ),
+  hostname: 'demo.example.com',
+  username: 'demo',
 );
 
 class _ReconnectingSessions extends TestActiveSessionsNotifier {

@@ -10,6 +10,7 @@ import 'package:xterm/xterm.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
 const _begin = '\x1b[?2026h';
 const _end = '\x1b[?2026l';
@@ -290,20 +291,10 @@ void registerDomainServicesSynchronizedOutputHoldTests() {
         when(() => shell.done).thenAnswer((_) => Completer<void>().future);
         when(() => shell.write(any())).thenAnswer((_) {});
         when(shell.close).thenAnswer((_) {});
-        session =
-            SshSession(
-                connectionId: 2026,
-                hostId: 1,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'example.com',
-                  port: 22,
-                  username: 'tester',
-                ),
-              )
-              // Let a chunk without an escape introducer (which does not bypass the
-              // output coalescer) reach the parser on the next event-queue turn.
-              ..debugTerminalOutputFlushInterval = Duration.zero;
+        session = testSshSession(client, connectionId: 2026)
+          // Let a chunk without an escape introducer (which does not bypass the
+          // output coalescer) reach the parser on the next event-queue turn.
+          ..debugTerminalOutputFlushInterval = Duration.zero;
         terminal = session.getOrCreateTerminal()..resize(40, 6);
         notifications = 0;
         terminal.addListener(() => notifications++);

@@ -298,15 +298,11 @@ ProviderContainer _container(
 }) {
   final ssh = ClosableMockSshClient();
   when(ssh.sftp).thenAnswer((_) async => sftp);
-  final session = SshSession(
+  final session = testSshSession(
+    ssh,
     connectionId: 7,
-    hostId: 1,
-    client: ssh,
-    config: const SshConnectionConfig(
-      hostname: 'demo.example.com',
-      port: 22,
-      username: 'demo',
-    ),
+    hostname: 'demo.example.com',
+    username: 'demo',
   );
   addTearDown(session.close);
   final container = ProviderContainer(

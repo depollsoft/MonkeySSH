@@ -21,6 +21,7 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
 import '../../helpers/test_directory.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _MockTerminalConnectionBackendService extends Mock
     implements TerminalConnectionBackendService {}
@@ -35,16 +36,8 @@ class _MockTerminalConnectionBackend extends Mock
 AgentSessionDiscoveryService _realProcessDiscovery() =>
     AgentSessionDiscoveryService(execOutputTimeout: const Duration(minutes: 2));
 
-SshSession _buildDiscoverySession(SSHClient client) => SshSession(
-  connectionId: 1,
-  hostId: 1,
-  client: client,
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'demo',
-  ),
-);
+SshSession _buildDiscoverySession(SSHClient client) =>
+    testSshSession(client, username: 'demo');
 
 MockSshClient _discoveryClient({required bool windows}) {
   final client = MockSshClient();
@@ -5165,15 +5158,12 @@ HEAD b
         }
         final sessions = [
           _buildDiscoverySession(clients[0]),
-          SshSession(
+          testSshSession(
+            clients[1],
             connectionId: 2,
             hostId: 2,
-            client: clients[1],
-            config: const SshConnectionConfig(
-              hostname: 'other.example.com',
-              port: 22,
-              username: 'demo',
-            ),
+            hostname: 'other.example.com',
+            username: 'demo',
           ),
         ];
         final discovery = AgentSessionDiscoveryService();

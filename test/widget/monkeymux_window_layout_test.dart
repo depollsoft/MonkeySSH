@@ -39,6 +39,7 @@ import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
@@ -263,15 +264,11 @@ TmuxWindow _win(
   currentCommand: 'zsh',
 );
 
-SshSession _session() => SshSession(
+SshSession _session() => testSshSession(
+  MockSshClient(),
   connectionId: 42,
   hostId: 7,
-  client: MockSshClient(),
-  config: const SshConnectionConfig(
-    hostname: 'example.test',
-    port: 22,
-    username: 'tester',
-  ),
+  hostname: 'example.test',
 );
 
 Future<void> _pumpNavigatorSheet(

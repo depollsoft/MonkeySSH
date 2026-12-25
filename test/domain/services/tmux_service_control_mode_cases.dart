@@ -15,6 +15,8 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
+import '../../helpers/test_fixtures.dart';
+import '../../helpers/wait_until.dart';
 
 String _tmuxSendKeysHex(String value) => value.codeUnits
     .map((codeUnit) => codeUnit.toRadixString(16).padLeft(2, '0'))
@@ -1285,7 +1287,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             .watchWindowChanges(session, 'main')
             .listen((_) {});
         addTearDown(changes.cancel);
-        await _waitUntil(() => subscription != null && probes >= 3);
+        await waitUntil(() => subscription != null && probes >= 3);
 
         now = now.add(const Duration(minutes: 3));
         await Future<void>.delayed(const Duration(milliseconds: 60));
@@ -1299,7 +1301,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             '${windowLine(1001)}\n',
           ),
         );
-        await _waitUntil(() => probes > whenSilent);
+        await waitUntil(() => probes > whenSilent);
       });
 
       test('Copilot metadata refreshes wait for exec channel backoff', () async {
@@ -3428,16 +3430,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
 
 SshSession _buildSession(SSHClient client, {int connectionId = 1}) {
   addTearDown(() => const TmuxService().clearCache(connectionId));
-  return SshSession(
-    connectionId: connectionId,
-    hostId: 1,
-    client: client,
-    config: const SshConnectionConfig(
-      hostname: 'example.com',
-      port: 22,
-      username: 'tester',
-    ),
-  );
+  return testSshSession(client, connectionId: connectionId);
 }
 
 String _tmuxWindowLine({
@@ -3459,14 +3452,6 @@ String _tmuxWindowLine({
   id,
   '$panePid',
 ].join(tmuxWindowFieldSeparator);
-
-Future<void> _waitUntil(bool Function() condition) async {
-  for (var attempt = 0; attempt < 200; attempt++) {
-    if (condition()) return;
-    await Future<void>.delayed(const Duration(milliseconds: 10));
-  }
-  fail('Timed out waiting for condition');
-}
 
 bool _isCopilotMetadataCommand(String command) =>
     command.contains('ps -eo pid=,ppid=,comm=,args=');

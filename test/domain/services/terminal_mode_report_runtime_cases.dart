@@ -9,6 +9,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
 /// Registers tests from terminal_mode_report_runtime_test.dart.
 void registerDomainServicesTerminalModeReportRuntimeTests() {
@@ -46,16 +47,8 @@ void registerDomainServicesTerminalModeReportRuntimeTests() {
           );
         });
         when(shell.close).thenAnswer((_) {});
-        session = SshSession(
-          connectionId: 33,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.com',
-            port: 22,
-            username: 'tester',
-          ),
-        )..debugTerminalOutputFlushInterval = Duration.zero;
+        session = testSshSession(client, connectionId: 33)
+          ..debugTerminalOutputFlushInterval = Duration.zero;
         session.getOrCreateTerminal().resize(40, 6);
         await session.getShell(requestPty: false, command: 'tui');
         addTearDown(() async {

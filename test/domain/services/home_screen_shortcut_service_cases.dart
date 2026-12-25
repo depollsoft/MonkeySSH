@@ -8,6 +8,8 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
+import '../../helpers/test_fixtures.dart';
+
 Host _buildHost({
   required int id,
   required String label,
@@ -15,41 +17,14 @@ Host _buildHost({
   bool isFavorite = false,
   DateTime? lastConnectedAt,
   int port = 22,
-}) => Host(
+}) => testHost(
   id: id,
   label: label,
   hostname: '$label.example.com',
   port: port,
-  username: 'root',
-  password: null,
-  keyId: null,
-  groupId: null,
-  jumpHostId: null,
   isFavorite: isFavorite,
-  color: null,
-  notes: null,
-  tags: null,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
   lastConnectedAt: lastConnectedAt,
-  terminalThemeLightId: null,
-  terminalThemeDarkId: null,
-  terminalFontFamily: null,
-  autoConnectCommand: null,
-  autoConnectSnippetId: null,
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  tmuxSessionName: null,
-  tmuxWorkingDirectory: null,
-  tmuxExtraFlags: null,
   sortOrder: sortOrder,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 /// Registers tests from home_screen_shortcut_service_test.dart.

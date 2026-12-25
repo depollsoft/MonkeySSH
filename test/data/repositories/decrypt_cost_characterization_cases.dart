@@ -1,7 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:drift/drift.dart' show Value;
-import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -13,6 +12,7 @@ import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 
 import '../../helpers/pausing_secret_encryption_service.dart';
+import '../../helpers/test_fixtures.dart';
 
 /// Inserts [count] SSH keys with encrypted private key + passphrase.
 Future<void> _insertKeysWithSecrets(KeyRepository repo, int count) async {
@@ -33,8 +33,7 @@ Future<void> _insertKeysWithSecrets(KeyRepository repo, int count) async {
 void registerDataRepositoriesDecryptCostCharacterizationTests() {
   group('decrypt_cost_characterization', () {
     test('clear during a key list decrypt also rejects later rows', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final encryption = PausingSecretEncryptionService();
       final repository = KeyRepository(db, encryption);
       await _insertKeysWithSecrets(repository, 2);
@@ -49,8 +48,7 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
 
     for (final kind in ['host', 'key']) {
       test('$kind cache hits skip envelope validation until cleared', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final encryption = PausingSecretEncryptionService();
         final hosts = HostRepository(db, encryption);
         final keys = KeyRepository(db, encryption);
@@ -100,8 +98,7 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
         if (kind == 'host') 'update',
       ]) {
         test('$kind cache rejects $operation insertion after clear', () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           final encryption = PausingSecretEncryptionService();
           final hosts = HostRepository(db, encryption);
           final keys = KeyRepository(db, encryption);
@@ -176,10 +173,9 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
     // ---------------------------------------------------------------------------
     group('Cache correctness – HostRepository', () {
       test('cache does not serve stale value after password update', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final enc = SecretEncryptionService.forTesting();
         final repo = HostRepository(db, enc);
-        addTearDown(db.close);
 
         final id = await repo.insert(
           HostsCompanion.insert(
@@ -212,10 +208,9 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       });
 
       test('cache evicts deleted host password plaintext', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final enc = SecretEncryptionService.forTesting();
         final repo = HostRepository(db, enc);
-        addTearDown(db.close);
 
         final id = await repo.insert(
           HostsCompanion.insert(
@@ -260,10 +255,9 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       test(
         'cache does not serve stale private key after replacement',
         () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          final db = openTestDatabase();
           final enc = SecretEncryptionService.forTesting();
           final repo = KeyRepository(db, enc);
-          addTearDown(db.close);
 
           final id = await repo.insert(
             SshKeysCompanion.insert(
@@ -295,10 +289,9 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       );
 
       test('cache evicts deleted key plaintexts', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        final db = openTestDatabase();
         final enc = SecretEncryptionService.forTesting();
         final repo = KeyRepository(db, enc);
-        addTearDown(db.close);
 
         final id = await repo.insert(
           SshKeysCompanion.insert(
@@ -346,8 +339,7 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       test(
         'concurrent reads of the same encrypted host coalesce into one decrypt',
         () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           final encryption = PausingSecretEncryptionService();
           final repo = HostRepository(db, encryption);
           final id = await repo.insert(
@@ -379,8 +371,7 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       );
 
       test('failing in-flight decrypt cleans up so a subsequent read retries and succeeds', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final encryption = PausingSecretEncryptionService();
         final repo = HostRepository(db, encryption);
         final id = await repo.insert(
@@ -416,8 +407,7 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       });
 
       test('clear during an in-flight decrypt does not populate cache or clobber a newer concurrent read', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final encryption = PausingSecretEncryptionService();
         final repo = HostRepository(db, encryption);
         final id = await repo.insert(
@@ -468,8 +458,7 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
       });
 
       test('non-secret host metadata, push, and notification prefs queries never decrypt passwords', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final encryption = PausingSecretEncryptionService();
         final repo = HostRepository(db, encryption);
         final id = await repo.insert(

@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal/terminal_agent_worktree_launch.dart';
 
+import '../helpers/test_fixtures.dart';
 import '../support/fake_agent_worktree.dart';
 
 class _MockSshClient extends Mock implements SSHClient {}
@@ -20,16 +21,7 @@ class _MockSshClient extends Mock implements SSHClient {}
 SshSession _session({String version = 'SSH-2.0-OpenSSH_9.6'}) {
   final client = _MockSshClient();
   when(() => client.remoteVersion).thenReturn(version);
-  return SshSession(
-    connectionId: 3,
-    hostId: 5,
-    client: client,
-    config: const SshConnectionConfig(
-      hostname: 'example.com',
-      port: 22,
-      username: 'dev',
-    ),
-  );
+  return testSshSession(client, connectionId: 3, hostId: 5, username: 'dev');
 }
 
 const _preset = AgentLaunchPreset(

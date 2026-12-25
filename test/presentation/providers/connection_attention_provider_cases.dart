@@ -24,6 +24,7 @@ import 'package:monkeyssh/presentation/providers/connection_attention_provider.d
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 
 import '../../helpers/app_lifecycle.dart';
+import '../../helpers/test_fixtures.dart';
 import '../../support/fake_acp_session_manager.dart';
 
 class _MockSshClient extends Mock implements SSHClient {}
@@ -51,15 +52,12 @@ SshSession _session({
   String? workspace,
   bool unnamedWorkspace = false,
 }) =>
-    SshSession(
+    testSshSession(
+        _MockSshClient(),
         connectionId: connectionId,
         hostId: hostId,
-        client: _MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'example.test',
-          port: 22,
-          username: 'dev',
-        ),
+        hostname: 'example.test',
+        username: 'dev',
       )
       ..remoteMuxBackend = backend
       ..remoteMuxSessionName = unnamedWorkspace

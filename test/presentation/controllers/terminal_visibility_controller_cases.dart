@@ -5,6 +5,7 @@ import 'package:monkeyssh/presentation/controllers/terminal_visibility_controlle
 import 'package:xterm/xterm.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
 /// A terminal with visibility reports on, recording the reports it sends.
 ({Terminal terminal, List<String> reports}) _reportingTerminal() {
@@ -19,16 +20,8 @@ import '../../helpers/mocks.dart';
 const _visible = '\x1b[?999;1n';
 const _hidden = '\x1b[?999;2n';
 
-SshSession _session(int connectionId) => SshSession(
-  connectionId: connectionId,
-  hostId: 1,
-  client: MockSshClient(),
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'tester',
-  ),
-);
+SshSession _session(int connectionId) =>
+    testSshSession(MockSshClient(), connectionId: connectionId);
 
 /// Registers tests from terminal_visibility_controller_test.dart.
 void registerPresentationControllersTerminalVisibilityControllerTests() {

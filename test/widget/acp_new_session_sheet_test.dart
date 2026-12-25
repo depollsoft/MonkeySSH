@@ -1081,15 +1081,11 @@ void main() {
             when(exec.close).thenAnswer((_) {});
             return exec;
           });
-      return SshSession(
+      return testSshSession(
+        client,
         connectionId: 7,
-        hostId: 1,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'alpha.example.com',
-          port: 22,
-          username: 'root',
-        ),
+        hostname: 'alpha.example.com',
+        username: 'root',
       );
     }
 

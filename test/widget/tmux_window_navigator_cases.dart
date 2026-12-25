@@ -3,7 +3,6 @@
 import 'dart:async';
 
 import 'package:clock/clock.dart';
-import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -69,6 +68,7 @@ import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
 import '../helpers/mocks.dart';
 import '../helpers/notification_fakes.dart';
 import '../helpers/powershell_test_helpers.dart';
+import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
@@ -383,8 +383,7 @@ void registerTmuxWindowNavigatorTests() {
     testWidgets('saved close preference is honored on the first app frame', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       await SettingsService(db)
           .setBool(SettingKeys.confirmMuxWindowClose, value: false);
 
@@ -1227,8 +1226,7 @@ void registerTmuxWindowNavigatorTests() {
       late SshSession session;
       late AppDatabase db;
       setUp(() {
-        db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        db = openTestDatabase();
         discovery = _MockAgentSessionDiscoveryService();
         defaultTmux = _MockTmuxService();
         session = _navigatorSession();
@@ -2494,8 +2492,7 @@ void registerTmuxWindowNavigatorTests() {
         AcpSessionKey? activeNativeAcpSessionKey,
         List<TmuxWindow>? initialWindows,
       }) async {
-        final database = db ?? AppDatabase.forTesting(NativeDatabase.memory());
-        if (db == null) addTearDown(database.close);
+        final database = db ?? openTestDatabase();
         final resolvedAcpManager = acpManager ?? FakeAcpSessionManager();
         addTearDown(resolvedAcpManager.dispose);
         await tester.pumpWidget(
@@ -2579,8 +2576,7 @@ void registerTmuxWindowNavigatorTests() {
         when(() => tmuxService.prefetchInstalledAgentTools(session))
             .thenAnswer((_) async {});
         const barKey = ValueKey('bar-paint');
-        final database = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(database.close);
+        final database = openTestDatabase();
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
@@ -2668,8 +2664,7 @@ void registerTmuxWindowNavigatorTests() {
             .thenAnswer((_) => events.stream);
         when(() => tmuxService.prefetchInstalledAgentTools(session))
             .thenAnswer((_) async {});
-        final database = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(database.close);
+        final database = openTestDatabase();
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
@@ -4460,8 +4455,7 @@ void registerTmuxWindowNavigatorTests() {
       testWidgets(
         'MonkeyMux hides a preferred agent in New window but keeps its open window',
         (tester) async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           await SettingsService(db).setJson(SettingKeys.hiddenAgentTools, {
             '${session.hostId}': ['codex'],
           });
@@ -4557,8 +4551,7 @@ void registerTmuxWindowNavigatorTests() {
         'loads AI session providers only after expanding the section',
         (tester) async {
           const tmuxSessionName = 'main';
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
 
           when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
             (_) async => const <AgentLaunchTool>{AgentLaunchTool.claudeCode},
@@ -4824,8 +4817,7 @@ void registerTmuxWindowNavigatorTests() {
       testWidgets(
         'pickTmuxNewWindowAction resolves secondary executables for Windows OpenCode and POSIX Copilot',
         (tester) async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           for (final (windows, tool, resolvedExecutable) in [
             (true, AgentLaunchTool.openCode, 'opencode2'),
             (false, AgentLaunchTool.copilotCli, 'github-copilot'),
@@ -5237,8 +5229,7 @@ void registerTmuxWindowNavigatorTests() {
       testWidgets('ellipsis chooses a mode and remembers it app-wide', (
         tester,
       ) async {
-        final database = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(database.close);
+        final database = openTestDatabase();
         TmuxNavigatorAction? result;
         await tester.pumpWidget(
           ProviderScope(
@@ -5975,16 +5966,8 @@ Widget _pickerHost(Future<void> Function(BuildContext) open) => MaterialApp(
   ),
 );
 
-SshSession _navigatorSession() => SshSession(
-  connectionId: 1,
-  hostId: 1,
-  client: MockSshClient(),
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'demo',
-  ),
-);
+SshSession _navigatorSession() =>
+    testSshSession(MockSshClient(), username: 'demo');
 
 List<AcpPlanEntry> _halfFinishedPlan(AcpPlanPriority nextPriority) => [
   const AcpPlanEntry(

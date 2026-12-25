@@ -3,7 +3,6 @@
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
-import 'package:drift/native.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
@@ -509,8 +508,7 @@ void main() {
     testWidgets(
       '${tab.name} export shows unreadable secrets without reporting an error',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final host = _buildHost(id: 1, label: 'Alpha', sortOrder: 0);
         final key = SshKey(
           id: 1,
@@ -645,8 +643,7 @@ void main() {
     testWidgets('keeps navigation destinations above the system bar', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
 
       await tester.pumpWidget(
         buildMobileHomeScreen(
@@ -676,8 +673,7 @@ void main() {
     testWidgets('does not shrink the home content for a stale keyboard inset', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
 
       await tester.pumpWidget(
         buildMobileHomeScreen(
@@ -716,8 +712,7 @@ void main() {
       testWidgets(
         'narrow Home at $width keeps Connections on one accessible line',
         (tester) async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           final size = Size(width, 740);
           useViewSize(tester, size);
           // Ahem makes every glyph a full em wide, including the panel headings.
@@ -826,8 +821,7 @@ void main() {
       (const Size(390, 844), 2.0),
     ]) {
       testWidgets('Home fits $size with text scale $scale', (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         useViewSize(tester, size);
         await tester.pumpWidget(
           buildMobileHomeScreen(
@@ -873,8 +867,7 @@ void main() {
     }
 
     testWidgets('keeps rows clear of a side status bar strip', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       useViewSize(tester, const Size(466, 678));
 
       await tester.pumpWidget(
@@ -914,8 +907,7 @@ void main() {
     testWidgets('keeps the wide sidebar whole beside a side strip', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       useViewSize(tester, const Size(951, 669));
 
       await tester.pumpWidget(
@@ -954,8 +946,7 @@ void main() {
     testWidgets(
       'splits home across a book fold with connections on the right',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         useViewSize(tester, const Size(951, 669));
 
         await tester.pumpWidget(
@@ -1054,8 +1045,7 @@ void main() {
     testWidgets('puts the tabs and Settings in the vertical bar', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       tester.view
         ..physicalSize = outerDisplay
         ..devicePixelRatio = 1;
@@ -1198,8 +1188,7 @@ void main() {
       GoRouter? router,
       List<Host> hosts = const [],
     }) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       tester.view
         ..physicalSize = pose.size
         ..devicePixelRatio = 1;
@@ -1790,8 +1779,7 @@ void main() {
     testWidgets('an upgraded snippet shows and copies as it reads', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final copied = <String>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform,
@@ -1862,8 +1850,7 @@ void main() {
 
   group('HomeScreen empty states', () {
     testWidgets('hosts empty state offers first-run actions', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
 
       await tester.pumpWidget(
         buildMobileHomeScreen(
@@ -1890,8 +1877,7 @@ void main() {
     testWidgets('repeated connection taps push one terminal route', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -1957,8 +1943,7 @@ void main() {
     testWidgets('terminal opens again after the route is removed via go()', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -2029,8 +2014,7 @@ void main() {
     });
 
     testWidgets('connections preview tap opens terminal route', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -2124,8 +2108,7 @@ void main() {
     testWidgets('arrows and Return open a connection from the keyboard', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -2206,8 +2189,7 @@ void main() {
     testWidgets(
       'terminal route return clears the app theme override immediately',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final sessionsNotifier = _MutableActiveSessionsNotifier(
           initialConnections: [
             _buildActiveConnection(
@@ -2291,8 +2273,7 @@ void main() {
     );
 
     testWidgets('hosts preview tap opens terminal route', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final openedRoutes = <String>[];
       final sessionsNotifier = _MutableActiveSessionsNotifier(
         initialConnections: [
@@ -2353,8 +2334,7 @@ void main() {
     testWidgets('connection chooser rebuilds after its host row is removed', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final hosts = StreamController<List<Host>>();
       addTearDown(hosts.close);
       final sessions = _MutableActiveSessionsNotifier(
@@ -2403,8 +2383,7 @@ void main() {
     testWidgets(
       'connection chooser renders live preview updates without activeSessionsProvider rebuilds',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final host = _buildHost(id: 1, label: 'Alpha', sortOrder: 0);
         final sessions = _MutableActiveSessionsNotifier(
           initialConnections: [
@@ -2515,8 +2494,7 @@ void main() {
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(400, 500));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final openedRoutes = <String>[];
         final sessionsNotifier = _MutableActiveSessionsNotifier(
           initialConnections: [
@@ -2595,8 +2573,7 @@ void main() {
   });
 
   testWidgets('context menu triggers expose semantics labels', (tester) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
 
     await tester.pumpWidget(
       buildMobileHomeScreen(
@@ -2628,8 +2605,7 @@ void main() {
   testWidgets('updates the tmux badge when host session info loads later', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final tmuxService = MockTmuxService();
 
     final hostsController = StreamController<List<Host>>.broadcast();
@@ -2691,8 +2667,7 @@ void main() {
     testWidgets('failed ${backend.name} badge query waits for retry timer', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmux = MockTmuxService();
       final monkeyMux = _homeMonkeyMuxService();
       final session = _badgeSession()
@@ -2763,8 +2738,7 @@ void main() {
     testWidgets(
       'preview updates reuse preferences and saved ${backend.name} presets refresh the badge',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final settings = _CountingSettingsService(db);
         final presets = AgentLaunchPresetService(settings);
         final tmux = MockTmuxService();
@@ -2877,8 +2851,7 @@ void main() {
     testWidgets(
       'stops tmux work after disposal during ${duringCancellation ? 'cancellation' : 'preferences'}',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final cliLaunchPreferencesService =
             MockHostCliLaunchPreferencesService();
         final tmuxService = MockTmuxService();
@@ -2997,8 +2970,7 @@ void main() {
   testWidgets('attention count keeps a gap before the workspace chevron', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final session = _badgeSession()
       ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
       ..remoteMuxSessionName = 'workspace';
@@ -3076,8 +3048,7 @@ void main() {
     testWidgets(
       '${backend.name} badge switches and closes using the stable window ID',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final tmuxService = MockTmuxService();
         final monkeyMuxService = _homeMonkeyMuxService();
         final acpManager = FakeAcpSessionManager();
@@ -3215,8 +3186,7 @@ void main() {
     'closing the last MonkeyMux window from the badge offers its worktree '
     'even when the close loses its answer',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
@@ -3337,8 +3307,7 @@ void main() {
   testWidgets(
     'loads the current tmux query after an overlapping stale refresh finishes',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
       final preferences = StreamController<Map<String, AgentLaunchPreset>>();
       final oldWindows = Completer<List<TmuxWindow>>();
@@ -3459,8 +3428,7 @@ void main() {
   testWidgets(
     'connection badge includes native windows in MonkeyMux window list',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
 
@@ -3570,8 +3538,7 @@ void main() {
   testWidgets(
     'connection badge shows tool icon and native badge for untracked native windows',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
@@ -3675,8 +3642,7 @@ void main() {
   testWidgets(
     'connection preview prefers active agent session title from mux',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
 
       const sessionName = 'work';
@@ -3739,8 +3705,7 @@ void main() {
   testWidgets(
     'ignores stale tmux retries after host session info loads later',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
 
       final hostsController = StreamController<List<Host>>.broadcast();
@@ -3815,8 +3780,7 @@ void main() {
   testWidgets('refreshes tmux badge when host extra flags change', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final tmuxService = MockTmuxService();
 
     final hostsController = StreamController<List<Host>>.broadcast();
@@ -3898,8 +3862,7 @@ void main() {
   testWidgets(
     'home tmux badge uses latest host yolo preference when resuming a session',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settingsService = SettingsService(db);
       final cliLaunchPreferencesService = HostCliLaunchPreferencesService(
         settingsService,
@@ -4052,8 +4015,7 @@ void main() {
   testWidgets('resumes recent AI sessions with windows flag on Windows hosts', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final settingsService = SettingsService(db);
     final tmuxService = MockTmuxService();
     final discoveryService = MockAgentSessionDiscoveryService();
@@ -4204,8 +4166,7 @@ void main() {
   testWidgets(
     'Connections tab AI Sessions shows only installed resumable agents and retries after failure',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
@@ -4363,8 +4324,7 @@ void main() {
   testWidgets(
     'Connections tab AI Sessions surfaces a live MonkeyMux session when history scan is empty',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
@@ -4520,8 +4480,7 @@ void main() {
       })
     >
     startResume(WidgetTester tester, {required bool initiallyPaused}) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
@@ -4771,8 +4730,7 @@ void main() {
   testWidgets('returns to Hosts when the last active connection disappears', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final sessionsNotifier = _MutableActiveSessionsNotifier(
       initialConnections: [
         _buildActiveConnection(
@@ -4813,8 +4771,7 @@ void main() {
     testWidgets('${tab.name} isolates live preview updates by connection', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final connectionA = _buildActiveConnection(
         connectionId: 1,
         hostId: 1,
@@ -4883,8 +4840,7 @@ void main() {
     testWidgets('preview ticks rebuild only rows whose inputs changed', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final first = _buildActiveConnection(
         connectionId: 1,
         hostId: 1,
@@ -4951,8 +4907,7 @@ void main() {
     testWidgets(
       'adding a connection to host B does not remove host A connection badge',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
 
         final sessionsNotifier = _MutableActiveSessionsNotifier(
           initialConnections: [
@@ -5007,8 +4962,7 @@ void main() {
     testWidgets(
       'host, connections, and chooser previews switch immediately between light and dark mode',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
 
         // Both connections still carry stale themes from the opposite mode,
         // as happens after switching appearance without re-entering them.
@@ -5224,8 +5178,7 @@ void main() {
     testWidgets(
       'chooser sheet reacts to custom themes loading, applies OSC overrides, and gates host themes by Pro',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final customDark = TerminalThemes.defaultDarkTheme.copyWith(
           id: 'custom-sheet-dark',
           name: 'Custom Sheet Dark',

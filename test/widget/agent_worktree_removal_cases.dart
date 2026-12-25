@@ -16,6 +16,8 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
 
+import '../helpers/test_fixtures.dart';
+
 class _MockSshClient extends Mock implements SSHClient {}
 
 class _FakeService extends AgentWorktreeService {
@@ -168,16 +170,7 @@ void registerWidgetAgentWorktreeRemovalTests() {
         await registry.add(_record);
         final client = _MockSshClient();
         when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        session = SshSession(
-          connectionId: 9,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.com',
-            port: 22,
-            username: 'dev',
-          ),
-        );
+        session = testSshSession(client, connectionId: 9, username: 'dev');
       });
 
       tearDown(() async {
