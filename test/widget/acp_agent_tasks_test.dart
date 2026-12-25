@@ -196,6 +196,23 @@ void main() {
       },
     );
 
+    testWidgets('a long plan preview leaves out an emoji at its cut', (
+      tester,
+    ) async {
+      final board = AcpTaskBoard(
+        current: AcpTaskList(
+          id: 'plan',
+          plan: ui.AcpPlan(markdown: '${'x' * 599}😀 and more'),
+          target: const AcpActivityEntryTarget(1, 'plan'),
+          updateSequence: 1,
+        ),
+      );
+      await tester.pumpWidget(
+        _wrapWidget(AcpTaskSection(board: board, onShowInChat: (_) {})),
+      );
+      expect(find.text('x' * 599), findsOneWidget);
+    });
+
     testWidgets(
       'compact mode shows 3 representative rows and All N tasks button',
       (tester) async {
