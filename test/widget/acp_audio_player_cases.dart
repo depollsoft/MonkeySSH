@@ -2,7 +2,6 @@
 
 import 'dart:io';
 
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -10,59 +9,9 @@ import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/services/acp_audio_clip_cache.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_audio_player.dart';
-import 'package:video_player/video_player.dart';
 
+import '../helpers/fake_video_controller.dart';
 import '../helpers/tooltip_finder.dart';
-
-class FakeAcpAudioController extends ValueNotifier<VideoPlayerValue>
-    implements VideoPlayerController {
-  FakeAcpAudioController({
-    this.duration = const Duration(seconds: 63),
-    this.failInitialize = false,
-  }) : super(const VideoPlayerValue.uninitialized());
-
-  final Duration duration;
-  final bool failInitialize;
-  int playCount = 0;
-  int pauseCount = 0;
-  Duration? lastSeek;
-  bool disposed = false;
-
-  @override
-  Future<void> initialize() async {
-    if (failInitialize) {
-      throw PlatformException(code: 'VideoError', message: 'unsupported');
-    }
-    value = value.copyWith(duration: duration, isInitialized: true);
-  }
-
-  @override
-  Future<void> play() async {
-    playCount++;
-    value = value.copyWith(isPlaying: true);
-  }
-
-  @override
-  Future<void> pause() async {
-    pauseCount++;
-    value = value.copyWith(isPlaying: false);
-  }
-
-  @override
-  Future<void> seekTo(Duration position) async {
-    lastSeek = position;
-    value = value.copyWith(position: position);
-  }
-
-  @override
-  Future<void> dispose() async {
-    disposed = true;
-    super.dispose();
-  }
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
 
 class FakeAcpAudioClipCache extends AcpAudioClipCache {
   FakeAcpAudioClipCache({this.fail = false})
@@ -127,7 +76,7 @@ void registerWidgetAcpAudioPlayerTests() {
       tester,
     ) async {
       final cache = FakeAcpAudioClipCache();
-      final controller = FakeAcpAudioController();
+      final controller = FakeVideoController();
       final semantics = tester.ensureSemantics();
       await _pump(
         tester,
@@ -149,7 +98,7 @@ void registerWidgetAcpAudioPlayerTests() {
 
     testWidgets('plays, reports position, and pauses', (tester) async {
       final cache = FakeAcpAudioClipCache();
-      final controller = FakeAcpAudioController();
+      final controller = FakeVideoController();
       await _pump(
         tester,
         AcpAudioPlayer(
@@ -180,7 +129,7 @@ void registerWidgetAcpAudioPlayerTests() {
     });
 
     testWidgets('scrubbing seeks once the drag ends', (tester) async {
-      final controller = FakeAcpAudioController();
+      final controller = FakeVideoController();
       await _pump(
         tester,
         AcpAudioPlayer(
@@ -207,7 +156,7 @@ void registerWidgetAcpAudioPlayerTests() {
       tester,
     ) async {
       final cache = FakeAcpAudioClipCache();
-      final controller = FakeAcpAudioController();
+      final controller = FakeVideoController();
       await _pump(
         tester,
         AcpAudioPlayer(
@@ -228,8 +177,8 @@ void registerWidgetAcpAudioPlayerTests() {
     });
 
     testWidgets('starting one clip pauses another', (tester) async {
-      final first = FakeAcpAudioController();
-      final second = FakeAcpAudioController();
+      final first = FakeVideoController();
+      final second = FakeVideoController();
       final cache = FakeAcpAudioClipCache();
       await _pump(
         tester,
@@ -299,7 +248,7 @@ void registerWidgetAcpAudioPlayerTests() {
       tester,
     ) async {
       final saved = <AcpAudioExport>[];
-      final controller = FakeAcpAudioController(failInitialize: true);
+      final controller = FakeVideoController(failInitialize: true);
       await _pump(
         tester,
         AcpAudioPlayer(
@@ -330,7 +279,7 @@ void registerWidgetAcpAudioPlayerTests() {
         AcpAudioPlayer(
           clip: _clip,
           cache: FakeAcpAudioClipCache(fail: true),
-          controllerFactory: (_) => FakeAcpAudioController(),
+          controllerFactory: (_) => FakeVideoController(),
           playbackSupported: true,
         ),
       );
