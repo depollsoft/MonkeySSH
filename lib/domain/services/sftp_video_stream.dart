@@ -186,15 +186,15 @@ class SftpVideoStream implements RemoteVideoSource {
   );
   late final _stored = List.filled(_blockCount, false);
   var _storedBlocks = 0;
-  final _fetching = <int, Future<Uint8List>>{};
+
+  /// Requests under way. Each ends with the reason once the host is lost.
+  final _fetching = <int, Completer<Uint8List>>{};
   final _players = <Completer<Object?>>{};
   HttpServer? _server;
   late int _port;
   Future<void> _diskQueue = Future.value();
   Timer? _stallTimer;
 
-  /// Ends every wait for a block, with the reason, once the host is lost.
-  var _lost = Completer<Uint8List>()..future.ignore();
   Future<void> _restarting = Future.value();
 
   /// Time spent with a request under way, and what the last ones brought.
@@ -258,8 +258,11 @@ class SftpVideoStream implements RemoteVideoSource {
   }
 
   @override
-  Future<void> restart() =>
-      _restarting = _restarting.then((_) => _replaceServer());
+  Future<void> restart() {
+    final restart = _restarting.then((_) => _replaceServer());
+    _restarting = restart.then((_) {}, onError: (_) {});
+    return restart;
+  }
 
   Future<void> _replaceServer() async {
     _disconnectPlayers();
@@ -283,11 +286,11 @@ class SftpVideoStream implements RemoteVideoSource {
     }
     // Replies to the old handle no longer count.
     _generation++;
+    _endFetches(const RemoteFileDownloadCancelledException());
     _fetching.clear();
     _stallTimer?.cancel();
     _busy.stop();
     _arrivals.clear();
-    _lost = Completer()..future.ignore();
     _remoteFile.close().ignore();
     _sftp = sftp;
     _remoteFile = file;
@@ -302,9 +305,7 @@ class SftpVideoStream implements RemoteVideoSource {
     _generation++;
     _stallTimer?.cancel();
     _busy.stop();
-    if (!_lost.isCompleted) {
-      _lost.completeError(const RemoteFileDownloadCancelledException());
-    }
+    _endFetches(const RemoteFileDownloadCancelledException());
     _disconnectPlayers();
     _remoteFile.close().ignore();
     await _server?.close(force: true);
@@ -318,6 +319,12 @@ class SftpVideoStream implements RemoteVideoSource {
     }
   }
 
+  void _endFetches(Object error) {
+    for (final fetch in _fetching.values) {
+      if (!fetch.isCompleted) fetch.completeError(error);
+    }
+  }
+
   void _fail(Object error, int generation) {
     if (_closed || generation != _generation || _failure.value != null) return;
     _stallTimer?.cancel();
@@ -327,7 +334,7 @@ class SftpVideoStream implements RemoteVideoSource {
       fields: {'errorType': error.runtimeType},
     );
     _busy.stop();
-    if (!_lost.isCompleted) _lost.completeError(error);
+    _endFetches(error);
     _failure.value = error;
     _disconnectPlayers();
   }
@@ -359,7 +366,7 @@ class SftpVideoStream implements RemoteVideoSource {
         return _disk.read(_blockLength(index));
       });
     }
-    return _fetching[index] ?? _fetch(index);
+    return _fetching[index]?.future ?? _fetch(index);
   }
 
   Future<Uint8List> _fetch(int index) {
@@ -368,20 +375,20 @@ class SftpVideoStream implements RemoteVideoSource {
     if (failure != null) return Future.error(failure);
     final idle = _fetching.isEmpty;
     // A block that was only read ahead has nobody waiting for its error.
-    final fetch = _fetching[index] = Future.any([
-      _read(index, generation),
-      _lost.future,
-    ])..ignore();
+    final fetch = _fetching[index] = Completer()..future.ignore();
+    unawaited(_read(index, generation, fetch));
     if (idle) {
       _busy.start();
       _watchForStall();
     }
-    return fetch;
+    return fetch.future;
   }
 
-  Future<Uint8List> _read(int index, int generation) async {
-    // Lets _fetch record this read before it can finish.
-    await null;
+  Future<void> _read(
+    int index,
+    int generation,
+    Completer<Uint8List> fetch,
+  ) async {
     try {
       final length = _blockLength(index);
       final bytes = await _remoteFile.readBytes(
@@ -403,13 +410,13 @@ class SftpVideoStream implements RemoteVideoSource {
         _arrivals.add((at: _busy.elapsed, bytes: length));
         if (_arrivals.length > _measuredBlocks) _arrivals.removeAt(0);
       }
-      return bytes;
+      if (!fetch.isCompleted) fetch.complete(bytes);
     } on Object catch (error) {
       _fail(error, generation);
-      rethrow;
+      if (!fetch.isCompleted) fetch.completeError(error);
     } finally {
       if (generation == _generation) {
-        unawaited(_fetching.remove(index));
+        _fetching.remove(index);
         if (_fetching.isEmpty) _busy.stop();
         _watchForStall();
       }

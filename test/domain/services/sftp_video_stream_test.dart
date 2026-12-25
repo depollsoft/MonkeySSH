@@ -406,6 +406,21 @@ void main() {
     await expectLater(fetch(uri: between), throwsA(isA<SocketException>()));
   });
 
+  test('a restart that fails does not stop the next one', () async {
+    await IOOverrides.runZoned(
+      () => expectLater(stream.restart(), throwsA(isA<SocketException>())),
+      serverSocketBind: (
+        address,
+        port, {
+        backlog = 0,
+        v6Only = false,
+        shared = false,
+      }) => throw const SocketException('No sockets left'),
+    );
+    await stream.restart();
+    expect((await fetch()).bytes, video);
+  });
+
   group('loading ahead', () {
     test('waits until the rest arrives in time, then goes on', () async {
       await stream.close();

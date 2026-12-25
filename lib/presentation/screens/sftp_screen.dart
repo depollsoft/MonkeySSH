@@ -4664,7 +4664,7 @@ class _RemoteVideoViewerScreen extends StatefulWidget {
     this.modifiedAt,
     this.mimeType,
     this.initialError,
-    this.controllerFactory = VideoPlayerController.networkUrl,
+    this.controllerFactory = _createController,
   });
 
   final String fileName;
@@ -4685,6 +4685,14 @@ class _RemoteVideoViewerScreen extends StatefulWidget {
   final String? mimeType;
   final String? initialError;
   final VideoPlayerController Function(Uri uri) controllerFactory;
+
+  /// The page pauses for the background itself: the plugin knows only what the
+  /// player did, not whether the user still wants the video to play.
+  static VideoPlayerController _createController(Uri uri) =>
+      VideoPlayerController.networkUrl(
+        uri,
+        videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+      );
 
   @override
   State<_RemoteVideoViewerScreen> createState() =>
@@ -4711,13 +4719,18 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
 
   /// Where a video that has to load again carries on.
   var _position = Duration.zero;
-  var _playing = false;
   var _restoring = false;
+
+  /// Whether the user wants the video to play. The player's own state says
+  /// less: Android's reports that it is not playing while it waits for data.
+  var _wantsPlay = false;
   var _tooLarge = false;
   var _loads = 0;
 
-  /// Playback is held until the rest of the video can keep up.
-  final _loadingAhead = ValueNotifier(false);
+  final _wait = ValueNotifier(VideoWait.none);
+
+  /// The app is in the background, where a video must not start to play.
+  var _hidden = false;
   Timer? _bufferingTimer;
   var _playsAnyway = false;
   var _waits = 0;
@@ -4730,6 +4743,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _wait.addListener(_handleWaitChanged);
     _error = widget.initialError;
     if (widget.initialSource case final source?) _adopt(source);
     if (_error == null) {
@@ -4745,7 +4759,29 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_checkServer());
+    final controller = _controller;
+    if (state == AppLifecycleState.paused) {
+      _hidden = true;
+      _cancelLoadAhead();
+      if (_restoring || controller == null) return;
+      // Something else, such as a phone call, may have stopped it already.
+      _wantsPlay &= controller.value.isPlaying || _wait.value != VideoWait.none;
+      unawaited(controller.pause());
+    } else if (state == AppLifecycleState.resumed) {
+      final wasHidden = _hidden;
+      _hidden = false;
+      unawaited(_checkServer());
+      if (!wasHidden || !_wantsPlay || _restoring || controller == null) return;
+      unawaited(
+        _wait.value == VideoWait.loadingAhead
+            ? _loadAhead()
+            : controller.play(),
+      );
+    }
+  }
+
+  void _handleWaitChanged() {
+    if (mounted && !_fullScreen) setState(() {});
   }
 
   void _adopt(RemoteVideoSource source) {
@@ -4766,7 +4802,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   /// connection or, with [restart], a lost server.
   Future<void> _load({bool restart = false}) async {
     final load = ++_loads;
-    _stopLoadingAhead();
+    _endWait();
     bool current() => mounted && load == _loads;
     final previous = _controller;
     _restoring = true;
@@ -4774,7 +4810,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
       _leaveFullScreen();
       setState(() => _controller = null);
       previous.removeListener(_handleVideoValueChanged);
-      unawaited(previous.dispose());
+      previous.dispose().ignore();
     }
     if (_connectionError != null || _error != null) {
       setState(() => _connectionError = _error = null);
@@ -4814,7 +4850,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
       if (!current()) return;
       if (_position > Duration.zero) await controller.seekTo(_position);
       if (!current()) return;
-      if (_playing) await controller.play();
+      if (_wantsPlay && !_hidden) await controller.play();
       if (!current()) return;
       _restoring = false;
       setState(() {});
@@ -4857,6 +4893,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     final failure = _source?.failure.value;
     if (failure == null || !mounted) return;
     setState(() => _connectionError = _openMessage(failure));
+    _endWait();
     _leaveFullScreenWhenStalled();
   }
 
@@ -4891,7 +4928,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     }
     if (!_restoring && value.isInitialized) {
       _position = value.position;
-      _playing = value.isPlaying || _loadingAhead.value;
+      if (value.isCompleted) _wantsPlay = false;
       _watchBuffering(value);
     }
     if (_fullScreen) _leaveFullScreenWhenStalled();
@@ -4901,15 +4938,24 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     }
   }
 
+  void _togglePlayback(VideoPlayerController controller) {
+    final wait = _wait.value;
+    final playing = controller.value.isPlaying || wait == VideoWait.buffering;
+    // Playing on during a hold means going on with what there is.
+    if (wait == VideoWait.loadingAhead) _playsAnyway = true;
+    _wantsPlay = !playing;
+    _endWait();
+    unawaited(playing ? controller.pause() : controller.play());
+  }
+
   /// A connection slower than the video would stop playback every few seconds.
-  /// Wait once instead, for no longer than the whole download would take.
+  /// Hold it once instead, for no longer than the whole download would take.
   void _watchBuffering(VideoPlayerValue value) {
-    if (value.isPlaying && _loadingAhead.value) {
-      // Play was pressed: go on with what there is.
-      _playsAnyway = true;
-      _stopLoadingAhead();
-    }
-    if (!value.isPlaying || !value.isBuffering || _playsAnyway) {
+    if (_hidden || _wait.value == VideoWait.loadingAhead) return;
+    final waits =
+        _wantsPlay && value.isBuffering && _source?.failure.value == null;
+    _wait.value = waits ? VideoWait.buffering : VideoWait.none;
+    if (!waits || _playsAnyway) {
       _bufferingTimer?.cancel();
       _bufferingTimer = null;
       return;
@@ -4929,40 +4975,49 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     if (_connectionError != null || duration <= Duration.zero) return;
     final from = position.inMicroseconds / duration.inMicroseconds;
     final remaining = duration - position;
-    if (source.keepsUp(from: from, remaining: remaining)) return;
     final wait = ++_waits;
-    bool current() => mounted && wait == _waits;
-    await controller.pause();
-    if (!current() || controller.value.isPlaying) return;
-    // Only now, so that pausing does not look like a press of Play.
-    _loadingAhead.value = _playing = true;
-    try {
-      await source.loadAhead(from: from, remaining: remaining);
-      if (!current()) return;
-      _loadingAhead.value = false;
-      await controller.play();
-    } on Object catch (error) {
-      if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
-      // A lost connection has its own message.
-      if (current()) _loadingAhead.value = false;
+    bool current() =>
+        mounted && wait == _waits && _wait.value == VideoWait.loadingAhead;
+    if (!source.keepsUp(from: from, remaining: remaining)) {
+      _wait.value = VideoWait.loadingAhead;
+      try {
+        await controller.pause();
+        if (!current()) return;
+        await source.loadAhead(from: from, remaining: remaining);
+      } on Object catch (error) {
+        if (error is! Exception && !isExpectedSshOperationError(error)) {
+          rethrow;
+        }
+        // A lost connection has its own message.
+        if (current()) _wait.value = VideoWait.none;
+        return;
+      }
     }
+    if (!current()) return;
+    _wait.value = VideoWait.none;
+    await controller.play();
   }
 
-  void _stopLoadingAhead() {
+  void _cancelLoadAhead() {
     _bufferingTimer?.cancel();
     _bufferingTimer = null;
     _waits++;
-    _loadingAhead.value = false;
+  }
+
+  void _endWait() {
+    _cancelLoadAhead();
+    _wait.value = VideoWait.none;
   }
 
   /// Playing on from another place starts the measurement over.
   Future<void> _seekTo(VideoPlayerController controller, Duration position) {
     _playsAnyway = false;
-    final resume = _loadingAhead.value;
-    _stopLoadingAhead();
+    final held = _wait.value == VideoWait.loadingAhead;
+    _endWait();
     _source?.stopLoadingAhead();
-    if (!resume) return controller.seekTo(position);
-    return controller.seekTo(position).then((_) => controller.play());
+    final seek = controller.seekTo(position);
+    if (held) unawaited(controller.play());
+    return seek;
   }
 
   Future<void> _handlePlayerError(String? description) async {
@@ -4985,8 +5040,9 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     await FullScreenVideoScreen.open(
       context,
       controller: controller,
+      wait: _wait,
+      onPlayPause: () => _togglePlayback(controller),
       onSeek: (position) => _seekTo(controller, position),
-      loadingAhead: _loadingAhead,
     );
     _fullScreen = false;
     if (mounted) {
@@ -4997,9 +5053,11 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   @override
   void dispose() {
     _disposed = true;
-    _stopLoadingAhead();
+    _wait.removeListener(_handleWaitChanged);
+    _cancelLoadAhead();
     WidgetsBinding.instance.removeObserver(this);
     final controller = _controller;
+    _controller = null;
     controller?.removeListener(_handleVideoValueChanged);
     // Where the platform cannot play video, this never completes.
     controller?.dispose().ignore();
@@ -5188,8 +5246,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
                   aspectRatio: videoValue.aspectRatio,
                   child: VideoWithBuffering(
                     controller: controller,
-                    loading: _connectionError == null,
-                    loadingAhead: _loadingAhead,
+                    wait: _wait,
                   ),
                 ),
               ),
@@ -5202,9 +5259,8 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
           ],
           VideoPlaybackControls(
             value: videoValue,
-            onPlayPause: () => unawaited(
-              videoValue.isPlaying ? controller.pause() : controller.play(),
-            ),
+            wait: _wait.value,
+            onPlayPause: () => _togglePlayback(controller),
             onSeek: (position) => _seekTo(controller, position),
             onToggleFullScreen: () => unawaited(_openFullScreen(controller)),
           ),

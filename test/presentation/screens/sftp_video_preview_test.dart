@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -24,6 +25,7 @@ class _Player extends ValueNotifier<VideoPlayerValue>
   final seeks = <Duration>[];
   bool disposed = false;
   bool hangsOnDispose = false;
+  bool failsToSeek = false;
 
   /// Holds seeks open while set.
   Completer<void>? holdSeek;
@@ -50,6 +52,7 @@ class _Player extends ValueNotifier<VideoPlayerValue>
   @override
   Future<void> seekTo(Duration position) async {
     seeks.add(position);
+    if (failsToSeek) throw PlatformException(code: 'seek');
     await holdSeek?.future;
     if (!disposed) value = value.copyWith(position: position);
   }
@@ -184,13 +187,33 @@ void main() {
     await tester.pump();
   }
 
+  Future<void> play(WidgetTester tester) async {
+    if (players.last.value.isPlaying) return;
+    await tester.tap(findTooltip('Play'));
+    await tester.pump();
+  }
+
+  void move(WidgetTester tester, List<AppLifecycleState> states) =>
+      states.forEach(tester.binding.handleAppLifecycleStateChanged);
+
+  const leave = [
+    AppLifecycleState.inactive,
+    AppLifecycleState.hidden,
+    AppLifecycleState.paused,
+  ];
+  const comeBack = [
+    AppLifecycleState.hidden,
+    AppLifecycleState.inactive,
+    AppLifecycleState.resumed,
+  ];
+
   testWidgets('a lost connection keeps the video and offers to go on', (
     tester,
   ) async {
     await pump(tester);
     final first = players.single;
     expect(first.uri, source.uri);
-    await first.play();
+    await play(tester);
     await first.seekTo(const Duration(seconds: 42));
     source.failure.value = SftpAbortError('SFTP channel closed');
     await tester.pump();
@@ -228,8 +251,7 @@ void main() {
   ) async {
     await pump(tester);
     final player = players.single;
-    await player.play();
-    await tester.pump();
+    await play(tester);
     await tester.tap(findTooltip('Full screen'));
     await tester.pumpAndSettle();
     source.failure.value = SftpAbortError('SFTP channel closed');
@@ -295,12 +317,106 @@ void main() {
     player.value = player.value.copyWith(isBuffering: true);
     await tester.pump();
     expect(spinner, findsNothing);
-    await player.play();
-    await tester.pump();
+    await play(tester);
     expect(spinner, findsOneWidget);
     player.value = player.value.copyWith(isBuffering: false);
     await tester.pump();
     expect(spinner, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  // ExoPlayer stops "playing" while it buffers, and says so on its own.
+  testWidgets('waits the same where the player pauses to buffer', (
+    tester,
+  ) async {
+    await pump(tester);
+    source.fast = false;
+    final player = players.single;
+    await play(tester);
+    player
+      ..value = player.value.copyWith(isBuffering: true)
+      ..value = player.value.copyWith(isPlaying: false);
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(findTooltip('Pause'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 1600));
+    expect(source.waits, hasLength(1));
+    expect(findTooltip('Play'), findsOneWidget);
+    player.value = player.value.copyWith(isBuffering: false);
+    source.waits.single.ready.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(player.value.isPlaying, isTrue);
+
+    // Pause during a wait means pause.
+    player
+      ..value = player.value.copyWith(isBuffering: true)
+      ..value = player.value.copyWith(isPlaying: false);
+    await tester.pump();
+    await tester.tap(findTooltip('Pause'));
+    await tester.pump(const Duration(seconds: 5));
+    expect(source.waits, hasLength(1));
+    expect(player.value.isPlaying, isFalse);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+
+    // Back in the app, a player that was buffering goes on.
+    await play(tester);
+    player
+      ..value = player.value.copyWith(isBuffering: true)
+      ..value = player.value.copyWith(isPlaying: false);
+    move(tester, leave);
+    await tester.pump(const Duration(seconds: 5));
+    expect(source.waits, hasLength(1));
+    move(tester, comeBack);
+    await tester.pump();
+    expect(player.value.isPlaying, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('only a video that played goes on after the background', (
+    tester,
+  ) async {
+    await pump(tester);
+    final player = players.single;
+    await play(tester);
+    move(tester, leave);
+    await tester.pump();
+    expect(player.value.isPlaying, isFalse);
+    move(tester, comeBack);
+    await tester.pump();
+    expect(player.value.isPlaying, isTrue);
+
+    // Paused by hand, then a glance at the notifications.
+    await tester.tap(findTooltip('Pause'));
+    move(tester, [AppLifecycleState.inactive, AppLifecycleState.resumed]);
+    await tester.pump();
+    expect(player.value.isPlaying, isFalse);
+
+    // Stopped by a phone call.
+    await play(tester);
+    await player.pause();
+    move(tester, [AppLifecycleState.inactive, AppLifecycleState.resumed]);
+    await tester.pump();
+    expect(player.value.isPlaying, isFalse);
+    move(tester, leave);
+    move(tester, comeBack);
+    await tester.pump();
+    expect(player.value.isPlaying, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a failed seek leaves the controls working', (tester) async {
+    await pump(tester);
+    final player = players.single..failsToSeek = true;
+    final slider = find.byType(Slider);
+    await tester.tapAt(tester.getCenter(slider));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(tester.widget<Slider>(slider).value, 0);
+    player.failsToSeek = false;
+    await tester.tapAt(tester.getCenter(slider));
+    await tester.pump();
+    expect(player.value.position, greaterThan(Duration.zero));
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -310,7 +426,7 @@ void main() {
     Future<_Player> stall(WidgetTester tester) async {
       final player = players.last;
       await player.seekTo(const Duration(seconds: 30));
-      await player.play();
+      await play(tester);
       player.value = player.value.copyWith(isBuffering: true);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 1600));
@@ -356,6 +472,36 @@ void main() {
       await tester.pump();
       expect(player.value.isPlaying, isFalse);
       await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('does not start to play in the background', (tester) async {
+      await pump(tester);
+      source.fast = false;
+      final player = await stall(tester);
+      move(tester, leave);
+      source.waits.single.ready.complete();
+      await tester.pump(const Duration(seconds: 1));
+      expect(player.value.isPlaying, isFalse);
+      source.fast = true;
+      move(tester, comeBack);
+      await tester.pump();
+      await tester.pump();
+      expect(player.value.isPlaying, isTrue);
+      expect(find.text(held), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('can close while it seeks', (tester) async {
+      await pump(tester);
+      source.fast = false;
+      final player = await stall(tester)
+        ..holdSeek = Completer<void>();
+      await tester.tapAt(tester.getCenter(find.byType(Slider)));
+      await tester.pumpWidget(const SizedBox.shrink());
+      player.holdSeek!.complete();
+      await tester.pump();
+      expect(player.disposed, isTrue);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('gives way to a lost connection and to a seek', (tester) async {
