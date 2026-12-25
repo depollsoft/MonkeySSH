@@ -1481,6 +1481,7 @@ jobs:
           test/domain/services/domain_services_bundle_6_test.dart
           test/domain/services/monkeymux_installer_service_test.dart
           test/domain/services/monkeymux_windows_cleanup_test.dart
+          test/domain/services/windows_port_watcher_command_test.dart
 
       - name: Build Windows
         shell: pwsh
