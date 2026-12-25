@@ -96,7 +96,7 @@ def main() -> int:
             command = [shutil.which(words[0]) or words[0], *words[1:]]
         else:
             script = tree.parent / 'command.sh'
-            script.write_text(words[0] + '\n', encoding='utf-8', newline='\n')
+            script.write_bytes(f'{words[0]}\n'.replace('\r\n', '\n').encode('utf-8'))
             command = [bash(), script.as_posix()]
         return subprocess.run(command, cwd=tree / folder.relative_to(root)).returncode
 
