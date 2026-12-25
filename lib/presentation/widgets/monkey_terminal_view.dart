@@ -3494,7 +3494,7 @@ class MonkeyRenderTerminal extends RenderBox
     _invalidateKittyPlaceholderCache();
     if (attached) _terminal.addListener(_onTerminalChange);
     _syncSelectableSelectionFromController();
-    _resizeTerminalIfNeeded();
+    _resizeTerminalIfNeeded(resizeTerminal: _resizeTerminalToViewport);
     markNeedsLayout();
   }
 

@@ -339,7 +339,6 @@ void registerMonkeyTerminalViewTouchScrollTests() {
               width: 300,
               height: 200,
               child: MonkeyTerminalView(
-                key: ObjectKey(terminal),
                 terminal,
                 resizeTerminalToViewport: false,
                 hardwareKeyboardOnly: true,
@@ -349,6 +348,8 @@ void registerMonkeyTerminalViewTouchScrollTests() {
           ),
         );
         await tester.pump();
+        // The view takes over the second terminal without resizing it.
+        expect((terminal.viewWidth, terminal.viewHeight), (40, 10));
         _renderAdaptiveScrollRows(terminal, 0);
         await tester.pump();
 
