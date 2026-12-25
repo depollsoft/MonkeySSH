@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:material_ui/material_ui.dart';
@@ -31,8 +32,12 @@ Future<void> launchAcpLink(String? href) async {
   if (uri == null || !_allowedLinkSchemes.contains(uri.scheme.toLowerCase())) {
     return;
   }
-  if (await canLaunchUrl(uri)) {
+  try {
+    // Without a canLaunchUrl check: Android package visibility can fail it
+    // even when an app can open the link.
     await launchUrl(uri, mode: LaunchMode.externalApplication);
+  } on PlatformException {
+    // No app on this device opens the link.
   }
 }
 
