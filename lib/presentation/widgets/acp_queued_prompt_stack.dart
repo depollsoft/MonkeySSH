@@ -781,12 +781,11 @@ class AcpQueuedPromptStack extends StatefulWidget {
   /// Creates a queued prompt stack.
   const AcpQueuedPromptStack({
     required this.entries,
+    required this.expanded,
+    required this.visibleLimit,
     super.key,
-    this.expanded,
-    this.initiallyExpanded = false,
     this.onExpandedChanged,
     this.headerFocusNode,
-    this.visibleLimit,
     this.onVisibleLimitChanged,
     this.revealEntryId,
     this.revealToken,
@@ -811,12 +810,8 @@ class AcpQueuedPromptStack extends StatefulWidget {
   /// Ordered queued user prompt entries in FIFO send order.
   final List<AcpUserPromptEntry> entries;
 
-  /// Controlled expansion state. When null, expansion is managed internally
-  /// starting from [initiallyExpanded].
-  final bool? expanded;
-
-  /// Whether an uncontrolled stack starts expanded.
-  final bool initiallyExpanded;
+  /// Whether the stack is expanded.
+  final bool expanded;
 
   /// Called when the user toggles expansion.
   final ValueChanged<bool>? onExpandedChanged;
@@ -825,10 +820,8 @@ class AcpQueuedPromptStack extends StatefulWidget {
   /// focus persists across grouped/virtualized projection switches.
   final FocusNode? headerFocusNode;
 
-  /// Controlled maximum number of queued prompts revealed before "Show more".
-  /// When null, pagination is managed internally starting at
-  /// [kAcpQueuedStackPageSize].
-  final int? visibleLimit;
+  /// Maximum number of queued prompts revealed before "Show more".
+  final int visibleLimit;
 
   /// Called when the user taps "Show more" with the new visible limit.
   final ValueChanged<int>? onVisibleLimitChanged;
@@ -903,21 +896,6 @@ class AcpQueuedPromptStack extends StatefulWidget {
 }
 
 class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
-  late bool _internalExpanded =
-      widget.initiallyExpanded ||
-      widget.revealToken != null ||
-      _hasEditingEntry(widget.entries, widget.editingMessageId);
-  int _internalVisibleLimit = kAcpQueuedStackPageSize;
-
-  bool get _isExpanded => widget.expanded ?? _internalExpanded;
-
-  static bool _hasEditingEntry(
-    List<AcpUserPromptEntry> entries,
-    String? editingMessageId,
-  ) =>
-      editingMessageId != null &&
-      entries.any((entry) => entry.localMessageId == editingMessageId);
-
   static int _pageLimitForIndex(int index) =>
       ((index ~/ kAcpQueuedStackPageSize) + 1) * kAcpQueuedStackPageSize;
 
@@ -944,55 +922,13 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
     return requiredLimit;
   }
 
-  int get _effectiveVisibleLimit {
-    final controlled = widget.visibleLimit;
-    if (controlled == null) return _internalVisibleLimit;
-    return math.max(controlled, _minimumVisibleLimitForTargets());
-  }
+  int get _effectiveVisibleLimit =>
+      math.max(widget.visibleLimit, _minimumVisibleLimitForTargets());
 
-  void _ensureTargetEntriesVisible() {
-    if (widget.visibleLimit != null) return;
-    final requiredLimit = _minimumVisibleLimitForTargets();
-    if (requiredLimit > _internalVisibleLimit) {
-      _internalVisibleLimit = requiredLimit;
-    }
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _ensureTargetEntriesVisible();
-  }
-
-  @override
-  void didUpdateWidget(covariant AcpQueuedPromptStack oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.revealToken != null &&
-        (widget.revealToken != oldWidget.revealToken ||
-            widget.revealEntryId != oldWidget.revealEntryId)) {
-      if (widget.expanded == null) _internalExpanded = true;
-      _ensureTargetEntriesVisible();
-    }
-    if (widget.editingMessageId != oldWidget.editingMessageId &&
-        _hasEditingEntry(widget.entries, widget.editingMessageId)) {
-      if (widget.expanded == null) _internalExpanded = true;
-      _ensureTargetEntriesVisible();
-    }
-  }
-
-  void _toggleExpanded() {
-    final next = !_isExpanded;
-    if (widget.expanded == null) {
-      setState(() => _internalExpanded = next);
-    }
-    widget.onExpandedChanged?.call(next);
-  }
+  void _toggleExpanded() => widget.onExpandedChanged?.call(!widget.expanded);
 
   void _showMore() {
     final next = _effectiveVisibleLimit + kAcpQueuedStackPageSize;
-    if (widget.visibleLimit == null) {
-      setState(() => _internalVisibleLimit = next);
-    }
     widget.onVisibleLimitChanged?.call(next);
   }
 
@@ -1022,7 +958,7 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
     final mono = AcpChatTypography.monoStyleOf(context);
     final count = widget.entries.length;
     final isMultiple = count >= 2;
-    final expanded = _isExpanded;
+    final expanded = widget.expanded;
     final leadEntry = _leadEntry();
     final anyEditing = widget.entries.any(_isEditing);
     final anySteering = widget.entries.any(_isSteering);

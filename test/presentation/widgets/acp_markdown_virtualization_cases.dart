@@ -12,7 +12,8 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
     test('keeps short Markdown as one unchanged segment', () {
       const source = 'A short **response**.';
 
-      final chunks = splitAcpMarkdownForVirtualization(source);
+      final chunks = splitAcpMarkdownForVirtualizationIncremental(source)
+          .chunks;
 
       expect(chunks, [source]);
     });
@@ -24,7 +25,8 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
             'Paragraph $index with enough text to exercise segmentation.',
       ).join('\n\n');
 
-      final chunks = splitAcpMarkdownForVirtualization(source);
+      final chunks = splitAcpMarkdownForVirtualizationIncremental(source)
+          .chunks;
 
       expect(chunks.length, greaterThan(1));
       expect(
@@ -43,10 +45,10 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       final source =
           'before\n\n![diagram](data:image/\npng;base64,$wrappedPayload)\n\nafter';
 
-      final chunks = splitAcpMarkdownForVirtualization(
+      final chunks = splitAcpMarkdownForVirtualizationIncremental(
         source,
         targetChars: 1024,
-      );
+      ).chunks;
 
       final imageChunks = chunks.where((chunk) => chunk.contains('![diagram]'));
       expect(imageChunks, hasLength(1));
@@ -125,7 +127,10 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       );
       expect(
         next.chunks,
-        splitAcpMarkdownForVirtualization(source, targetChars: 32),
+        splitAcpMarkdownForVirtualizationIncremental(
+          source,
+          targetChars: 32,
+        ).chunks,
       );
       expect(next.chunks.last, '[the\ndocs](a.md)');
       expect(next.sourceStarts.last, source.indexOf('[the'));
@@ -195,10 +200,10 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       test(
         'splits fenced line of ${payload.length} units at budget $budget',
         () {
-          final chunks = splitAcpMarkdownForVirtualization(
+          final chunks = splitAcpMarkdownForVirtualizationIncremental(
             '```dart\n$payload\n```${payload.contains('\n') ? '\n' : ''}',
             targetChars: budget,
-          );
+          ).chunks;
 
           expect(chunks.length, greaterThan(1));
           final recovered = StringBuffer();
@@ -224,7 +229,10 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       () {
         const source = '🙂🙂x';
         for (final chunks in [
-          splitAcpMarkdownForVirtualization(source, targetChars: 1),
+          splitAcpMarkdownForVirtualizationIncremental(
+            source,
+            targetChars: 1,
+          ).chunks,
           splitAcpPromptForVirtualization(source, targetChars: 1).chunks,
         ]) {
           expect(chunks, ['🙂', '🙂', 'x']);
@@ -235,7 +243,8 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
     test('splits one giant line without breaking surrogate pairs', () {
       final source = List.filled(10000, '🙂 word').join(' ');
 
-      final chunks = splitAcpMarkdownForVirtualization(source);
+      final chunks = splitAcpMarkdownForVirtualizationIncremental(source)
+          .chunks;
 
       expect(chunks.length, greaterThan(1));
       expect(chunks.join(), source);
@@ -268,14 +277,12 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
           previous: state,
           targetChars: budget,
         );
-        final expectedStarts = <int>[];
-        final expectedChunks = splitAcpMarkdownForVirtualization(
+        final expected = splitAcpMarkdownForVirtualizationIncremental(
           source,
           targetChars: budget,
-          sourceStarts: expectedStarts,
         );
-        expect(state.chunks, equals(expectedChunks));
-        expect(state.sourceStarts, equals(expectedStarts));
+        expect(state.chunks, equals(expected.chunks));
+        expect(state.sourceStarts, equals(expected.sourceStarts));
       }
 
       // Non-append edit must cleanly fall back to full splitting.
@@ -285,14 +292,12 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
         previous: state,
         targetChars: budget,
       );
-      final expectedFallbackStarts = <int>[];
-      final expectedFallbackChunks = splitAcpMarkdownForVirtualization(
+      final expectedFallback = splitAcpMarkdownForVirtualizationIncremental(
         replaced,
         targetChars: budget,
-        sourceStarts: expectedFallbackStarts,
       );
-      expect(fallback.chunks, equals(expectedFallbackChunks));
-      expect(fallback.sourceStarts, equals(expectedFallbackStarts));
+      expect(fallback.chunks, equals(expectedFallback.chunks));
+      expect(fallback.sourceStarts, equals(expectedFallback.sourceStarts));
     });
 
     test(
@@ -313,14 +318,12 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
           previous: first,
           targetChars: budget,
         );
-        final expectedStarts = <int>[];
-        final expectedChunks = splitAcpMarkdownForVirtualization(
+        final expected = splitAcpMarkdownForVirtualizationIncremental(
           full,
           targetChars: budget,
-          sourceStarts: expectedStarts,
         );
-        expect(second.chunks, equals(expectedChunks));
-        expect(second.sourceStarts, equals(expectedStarts));
+        expect(second.chunks, equals(expected.chunks));
+        expect(second.sourceStarts, equals(expected.sourceStarts));
       },
     );
 

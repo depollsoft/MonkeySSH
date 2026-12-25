@@ -94,8 +94,6 @@ class AcpTranscriptScrollTracker {
 /// Height of the pinned prompt summary that can cover the viewport top.
 const double kAcpThreadStickyPromptHeight = 44;
 
-const double _stickyPromptHeight = kAcpThreadStickyPromptHeight;
-
 /// Shortest viewport that shows the sticky prompt summary. A shorter one,
 /// such as a phone in landscape with its keyboard and find bar up, is left
 /// to the transcript, which the summary would mostly cover.
@@ -202,10 +200,6 @@ final class AcpThreadSearchFocus {
   /// Changes whenever the target should be scrolled into view.
   final int serial;
 }
-
-/// Room left above the unread divider after a jump, for the pinned prompt
-/// summary that can cover the top of the viewport.
-const double _unreadDividerTopInset = 44;
 
 /// Transcript width from which the unread divider's label is set larger,
 /// matching the chat's wide layout breakpoint.
@@ -402,8 +396,6 @@ class AcpMessageThread extends StatefulWidget {
     this.controller,
     this.padding = kAcpMessageThreadPadding,
     this.maxContentWidth,
-    this.shrinkWrap = false,
-    this.physics,
     this.footer,
     this.onStickyPromptTap,
     this.onSteerQueuedPrompt,
@@ -461,18 +453,11 @@ class AcpMessageThread extends StatefulWidget {
   /// Null fills the width.
   final double? maxContentWidth;
 
-  /// Whether the list shrink-wraps its content.
-  final bool shrinkWrap;
-
-  /// Optional scroll physics.
-  final ScrollPhysics? physics;
-
   /// The messages from before [entries] that can be loaded, if there are any.
-  /// A shrink-wrapped thread does not show them.
   final AcpThreadEarlierMessages? earlierMessages;
 
   /// The conversation around [entries], where its owner can load any part of
-  /// it. A shrink-wrapped thread does not use it.
+  /// it.
   final AcpThreadHistory? history;
 
   /// Optional live indicator shown inline with a final usage entry, or below
@@ -727,7 +712,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// While history is on screen above a tail shorter than the viewport, a
   /// taller or shorter dock changes neither, and the end would not be kept.
   void _requestBottomInsetCorrection() {
-    if (widget.shrinkWrap || !_controller.hasClients) return;
+    if (!_controller.hasClients) return;
     final position = _controller.position;
     if (position.hasPixels) position.correctBy(0);
   }
@@ -936,7 +921,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           focus.entryIndex,
           childKey: focus.childKey,
           groupedEntryId: focus.entryId,
-          topInset: _stickyPromptFits ? _stickyPromptHeight : 0,
+          topInset: _stickyPromptFits ? kAcpThreadStickyPromptHeight : 0,
           isCurrent: () => generation == _searchRevealGeneration,
         ).whenComplete(() {
           if (generation == _searchRevealGeneration) {
@@ -987,7 +972,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       // Leave room for the pinned prompt summary above the divider.
       await _scrollEntryIntoView(
         divider.entryIndex,
-        topInset: _unreadDividerTopInset,
+        topInset: kAcpThreadStickyPromptHeight,
       );
       if (!mounted || !MediaQuery.supportsAnnounceOf(context)) return;
       unawaited(
@@ -1061,26 +1046,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _hasInitializedAnchor = false;
       _anchorRunStartEntryIndex = 0;
       _forwardChildren = const [];
-      _earlierChildren.clear();
-      _earlierNextEntryIndex = 0;
-      _estimatedUnmaterializedEarlierChildren = 0;
-      _preAnchorFromRunCount = 0;
-      _rebuildForwardIndexes();
-      _rebuildEarlierIndexes();
-      _reportScrollAnchor();
-      return true;
-    }
-
-    if (widget.shrinkWrap) {
-      _hasInitializedAnchor = true;
-      _anchorRunStartEntryIndex = 0;
-      _forwardChildren = buildAcpThreadChildren(
-        widget.entries,
-        startEntryIndex: 0,
-        splitBeforeEntryIndex: nextSplit,
-        expandedActivities: _expandedActivities,
-        queuedStackExpanded: _queuedStackExpanded,
-      );
       _earlierChildren.clear();
       _earlierNextEntryIndex = 0;
       _estimatedUnmaterializedEarlierChildren = 0;
@@ -1547,7 +1512,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         !scrollToEntryOnCollapse &&
         _controller.hasClients) {
       final minTop = _stickyPromptIndex != null && _stickyPromptFits
-          ? _stickyPromptHeight
+          ? kAcpThreadStickyPromptHeight
           : 0.0;
       final box = _findMaterializedSliverChild(_earlierSliverKey, earlierIndex);
       if (box != null && box.attached) {
@@ -1592,7 +1557,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
               entryIndex,
               childKey: partChildKey,
               groupedEntryId: entry.queued ? entry.id : null,
-              topInset: _stickyPromptFits ? _stickyPromptHeight : 0,
+              topInset: _stickyPromptFits ? kAcpThreadStickyPromptHeight : 0,
             );
           }
           if (restoreFocus) {
@@ -1767,8 +1732,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   /// What stands below the last entry.
-  Widget? get _footer =>
-      !widget.shrinkWrap && (widget.history?.hasLater ?? false)
+  Widget? get _footer => widget.history?.hasLater ?? false
       ? _LoadingMessagesRow(
           widget.history!.waitsForConnection
               ? 'Later messages load once connected'
@@ -1946,17 +1910,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       }
     }
     final promptIsVisible =
-        firstVisibleIsTranscript &&
-        promptIndex == entryIndex &&
-        threadChild.entry is AcpUserPromptEntry &&
-        !(threadChild.entry as AcpUserPromptEntry).queued;
+        firstVisibleIsTranscript && promptIndex == entryIndex;
     final nextStickyIndex = promptIsVisible ? null : promptIndex;
-    final stickyVisible =
-        _stickyPromptFits &&
-        nextStickyIndex != null &&
-        nextStickyIndex >= 0 &&
-        nextStickyIndex < widget.entries.length &&
-        widget.entries[nextStickyIndex] is AcpUserPromptEntry;
+    final stickyVisible = _stickyPromptFits && nextStickyIndex != null;
     _setViewportContext(
       stickyPromptIndex: nextStickyIndex,
       firstEntryIndex: entryIndex,
@@ -1971,7 +1927,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _reportUnreadDividerPosition(
       _resolveUnreadDividerPosition(
         firstVisibleEntryIndex: entryIndex,
-        stickyHeight: stickyVisible ? _stickyPromptHeight : 0,
+        stickyHeight: stickyVisible ? kAcpThreadStickyPromptHeight : 0,
       ),
     );
     _reportLastVisibleEntry();
@@ -1985,7 +1941,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   void _reportVisibleRows() {
     final history = widget.history;
     if (history == null ||
-        widget.shrinkWrap ||
         _awaitingInitialTailJump ||
         !(history.hasEarlier || history.hasLater)) {
       return;
@@ -2375,8 +2330,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _fillUnderfilledTranscript(ScrollPosition position) {
-    if (widget.shrinkWrap ||
-        !_hasEarlierChildren ||
+    if (!_hasEarlierChildren ||
         !position.hasContentDimensions ||
         position.maxScrollExtent > 0.5 ||
         position.isScrollingNotifier.value) {
@@ -3120,16 +3074,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       case AcpUserPromptEntry():
         return AcpUserPromptView(
           entry: entry,
-          onSteer: widget.onSteerQueuedPrompt,
-          steerEnabled: widget.canSteerQueuedPrompt,
-          steering:
-              widget.steeringMessageId != null &&
-              widget.steeringMessageId == entry.localMessageId,
-          onEdit: widget.onEditQueuedPrompt,
-          onCancel: widget.onCancelQueuedPrompt,
-          editing:
-              widget.editingQueuedMessageId != null &&
-              widget.editingQueuedMessageId == entry.localMessageId,
           imageResolver: widget.imageResolver,
           onTapImage: widget.onTapImage,
           onOpenResource: widget.onOpenResource,
@@ -3443,16 +3387,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     } else if (entry is AcpUserPromptEntry && threadChild.userParts != null) {
       content = AcpUserPromptView(
         entry: entry,
-        onSteer: widget.onSteerQueuedPrompt,
-        steerEnabled: widget.canSteerQueuedPrompt,
-        steering:
-            widget.steeringMessageId != null &&
-            widget.steeringMessageId == entry.localMessageId,
-        onEdit: widget.onEditQueuedPrompt,
-        onCancel: widget.onCancelQueuedPrompt,
-        editing:
-            widget.editingQueuedMessageId != null &&
-            widget.editingQueuedMessageId == entry.localMessageId,
         parts: threadChild.userParts,
         segmentIndex: threadChild.userPartIndex,
         segmentCount: threadChild.userPartCount,
@@ -3669,9 +3603,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         ? stickyCandidate
         : null;
     _promptStops = _findPromptStops();
-    final hasEarlierSliver = !widget.shrinkWrap && _hasEarlierChildren;
-    final earlierMessages = widget.shrinkWrap ? null : widget.earlierMessages;
-    final history = widget.shrinkWrap ? null : widget.history;
+    final hasEarlierSliver = _hasEarlierChildren;
+    final earlierMessages = widget.earlierMessages;
+    final history = widget.history;
     final startRow = earlierMessages != null
         ? _EarlierMessagesRow(earlierMessages)
         : history != null && history.hasEarlier
@@ -3772,25 +3706,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                         );
                   return CustomScrollView(
                     controller: _controller,
-                    shrinkWrap: widget.shrinkWrap,
-                    center: widget.shrinkWrap ? null : _centerKey,
+                    center: _centerKey,
                     // The keyboard or a panel opening below the thread pushes
-                    // its newest lines up instead of covering them. A
-                    // shrink-wrapped thread's viewport grows with its content,
-                    // so it keeps the plain physics.
-                    physics: widget.shrinkWrap
-                        ? widget.physics
-                        : ViewportEndAnchoredScrollPhysics(
-                            parent: widget.physics,
-                            anchorsEnd: _anchorsViewportEnd,
-                            followsContentEnd: _followsContentEnd,
-                            takeBottomInsetDelta: _takeBottomInsetDelta,
-                            // The keyboard closing pulled the view back to the
-                            // content's end, moving the target down from the
-                            // top: the end is what to keep from then on.
-                            onStartDisplaced: () =>
-                                _setTargetAtViewportTop(false),
-                          ),
+                    // its newest lines up instead of covering them.
+                    physics: ViewportEndAnchoredScrollPhysics(
+                      anchorsEnd: _anchorsViewportEnd,
+                      followsContentEnd: _followsContentEnd,
+                      takeBottomInsetDelta: _takeBottomInsetDelta,
+                      // The keyboard closing pulled the view back to the
+                      // content's end, moving the target down from the
+                      // top: the end is what to keep from then on.
+                      onStartDisplaced: () => _setTargetAtViewportTop(false),
+                    ),
                     semanticChildCount: semanticChildCount,
                     slivers: [
                       if (startRow != null)
@@ -3841,7 +3768,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           ),
                         ),
                       SliverPadding(
-                        key: widget.shrinkWrap ? null : _centerKey,
+                        key: _centerKey,
                         padding: forwardPadding,
                         // An image that loads above the viewport keeps the
                         // reader's place instead of pushing the lines down.
@@ -3891,9 +3818,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 );
                 final height = constraints.maxHeight - inset;
                 final gutter = _gutter(constraints.maxWidth);
-                final gutterBand = widget.shrinkWrap
-                    ? null
-                    : VerticalBarRailSpaceScope.maybeOf(context);
+                final gutterBand = VerticalBarRailSpaceScope.maybeOf(context);
                 final hasRail =
                     widget.showsPromptRail && _scrolls && stopCount > 0;
                 final railInVerticalBar =
@@ -3929,19 +3854,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                         height >= kAcpThreadPromptNavigationMinHeight)
                       Positioned(
                         // Clear of the pinned prompt.
-                        top: _stickyPromptHeight,
+                        top: kAcpThreadStickyPromptHeight,
                         right: railInMargin
                             ? _promptRailMargin(context)
                             : acpScrollControlRightInset(gutter),
                         width: railInMargin
                             ? _marginPromptRailWidth
                             : kMinInteractiveDimension,
-                        height: height - _stickyPromptHeight,
+                        height: height - kAcpThreadStickyPromptHeight,
                         child: Center(
                           child: SizedBox(
                             height: AcpPromptRail.heightFor(
                               stopCount,
-                              height - _stickyPromptHeight - 8,
+                              height - kAcpThreadStickyPromptHeight - 8,
                             ),
                             child: railInMargin
                                 ? promptRail(
@@ -4129,7 +4054,7 @@ class _StickyUserPromptSummary extends StatelessWidget {
               onTap: onTap,
               child: SizedBox(
                 key: const ValueKey('acp-sticky-user-prompt'),
-                height: 44,
+                height: kAcpThreadStickyPromptHeight,
                 child: Padding(
                   // The cards' icon and text columns, so the header reads
                   // as one more row of the transcript below it.

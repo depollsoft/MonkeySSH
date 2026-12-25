@@ -300,21 +300,6 @@ final class AcpQueuedStackSegment {
   final bool isFirstSegmentOfItem;
   final bool isLastSegmentOfItem;
 
-  AcpQueuedStackSegment copyWith({
-    bool? paintBottom,
-    bool? isFirstSegmentOfItem,
-    bool? isLastSegmentOfItem,
-  }) => AcpQueuedStackSegment(
-    kind: kind,
-    groupEntries: groupEntries,
-    groupEntryIndices: groupEntryIndices,
-    itemIndex: itemIndex,
-    paintTop: paintTop,
-    paintBottom: paintBottom ?? this.paintBottom,
-    isFirstSegmentOfItem: isFirstSegmentOfItem ?? this.isFirstSegmentOfItem,
-    isLastSegmentOfItem: isLastSegmentOfItem ?? this.isLastSegmentOfItem,
-  );
-
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -520,10 +505,6 @@ final class AcpThreadChild {
         sourcePartIndex: userSourcePart,
         chunkIndex: userTextChunkIndex ?? 0,
       );
-    }
-    final userPart = userPartIndex;
-    if (userPart != null && userPart > 0) {
-      return '${entry.id}-user-part-$userPart';
     }
     return entry.id;
   }
