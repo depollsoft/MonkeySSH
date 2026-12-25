@@ -58,8 +58,8 @@ func TestReplaceFileWaitsForAnOpenFile(t *testing.T) {
 		return handle
 	}
 
-	handle := open()
-	time.AfterFunc(150*time.Millisecond, func() { _ = windows.CloseHandle(handle) })
+	released := open()
+	time.AfterFunc(150*time.Millisecond, func() { _ = windows.CloseHandle(released) })
 	if err := persistOrchestratorPolicy(dir, true, false); err != nil {
 		t.Fatalf("save the policy once the file is closed: %v", err)
 	}
@@ -68,8 +68,8 @@ func TestReplaceFileWaitsForAnOpenFile(t *testing.T) {
 	}
 
 	// A file that stays open is still an error, not a hang.
-	handle = open()
-	defer func() { _ = windows.CloseHandle(handle) }()
+	kept := open()
+	defer func() { _ = windows.CloseHandle(kept) }()
 	temp := filepath.Join(dir, "temp")
 	if err := os.WriteFile(temp, nil, 0o600); err != nil {
 		t.Fatal(err)
