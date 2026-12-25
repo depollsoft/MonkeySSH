@@ -2424,16 +2424,12 @@ class Terminal
     GraphicsManager manager,
     Map<String, String> args,
   ) {
-    final imageId = int.tryParse(args['i'] ?? '');
-    if (imageId != null && imageId > 0) {
+    final imageId = _resolveGraphicsImageId(manager, args);
+    if (imageId != null) {
       return 'i:$imageId';
     }
     final imageNumber = int.tryParse(args['I'] ?? '');
-    if (imageNumber != null && imageNumber > 0) {
-      final mappedId = manager.imageIdForNumber(imageNumber);
-      return mappedId == null ? 'I:$imageNumber' : 'i:$mappedId';
-    }
-    return null;
+    return imageNumber != null && imageNumber > 0 ? 'I:$imageNumber' : null;
   }
 
   int? _resolveGraphicsImageId(
@@ -2787,20 +2783,18 @@ class Terminal
       return null;
     }
 
-    // Store-only / virtual dedup BEFORE inflation as well: if the identical
-    // pre-inflate signature is already pending, skip re-inflating it.
-    if (anchor == null &&
-        imageId != null &&
-        imageNumberReservation == null &&
-        manager.hasPendingWithSignature(imageId, signature)) {
-      replaceOldImage(keepData: true);
+    void placePendingImage(int imageId) {
       if (!manager.hasPendingImage(imageId)) {
+        _rollbackGraphicsImageNumberReservation(
+          manager,
+          imageNumberReservation,
+        );
         _respondToGraphics(
           args,
           'ENOSPC: pending image memory limit exceeded',
           imageId: imageId,
         );
-        return null;
+        return;
       }
       final error = _placeStoredImageId(
         manager,
@@ -2812,6 +2806,16 @@ class Terminal
       );
       notifyListeners();
       _respondToGraphics(args, error, imageId: imageId);
+    }
+
+    // Store-only / virtual dedup BEFORE inflation as well: if the identical
+    // pre-inflate signature is already pending, skip re-inflating it.
+    if (anchor == null &&
+        imageId != null &&
+        imageNumberReservation == null &&
+        manager.hasPendingWithSignature(imageId, signature)) {
+      replaceOldImage(keepData: true);
+      placePendingImage(imageId);
       return null;
     }
 
@@ -2873,28 +2877,7 @@ class Terminal
         } else {
           replaceOldImage(keepData: true);
         }
-        if (!manager.hasPendingImage(imageId)) {
-          _rollbackGraphicsImageNumberReservation(
-            manager,
-            imageNumberReservation,
-          );
-          _respondToGraphics(
-            args,
-            'ENOSPC: pending image memory limit exceeded',
-            imageId: imageId,
-          );
-          return null;
-        }
-        final error = _placeStoredImageId(
-          manager,
-          imageId,
-          null,
-          args,
-          null,
-          clears: clears,
-        );
-        notifyListeners();
-        _respondToGraphics(args, error, imageId: imageId);
+        placePendingImage(imageId);
         return null;
       }
 
