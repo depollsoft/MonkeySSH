@@ -1767,28 +1767,24 @@ class TerminalToolbarDispatcher {
         return;
       }
     } else {
-      terminal.textInput(_legacyNavigationInput(legacySequence));
+      final modifier = _getModifierPrefix();
+      final isArrow = switch (key) {
+        TerminalKey.arrowUp ||
+        TerminalKey.arrowDown ||
+        TerminalKey.arrowLeft ||
+        TerminalKey.arrowRight => true,
+        _ => false,
+      };
+      terminal.textInput(
+        isArrow && modifier.isNotEmpty
+            ? '\x1b[1;$modifier${legacySequence[2]}'
+            : legacySequence,
+      );
     }
     onKeyPressed?.call();
     if (consumeOneShot) {
       _consumeOneShot();
     }
-  }
-
-  /// The xterm form of [sequence], such as `CSI A` or `CSI 5 ~`, for the armed
-  /// modifiers and the terminal's cursor-key mode.
-  String _legacyNavigationInput(String sequence) {
-    final modifier = _getModifierPrefix();
-    if (sequence.endsWith('~')) {
-      return modifier.isEmpty
-          ? sequence
-          : '${sequence.substring(0, sequence.length - 1)};$modifier~';
-    }
-    final cursorKey = sequence[sequence.length - 1];
-    if (modifier.isNotEmpty) {
-      return '\x1b[1;$modifier$cursorKey';
-    }
-    return terminal.cursorKeysMode ? '\x1bO$cursorKey' : sequence;
   }
 
   bool _shouldUseKittyKeyboardEncoding() =>
