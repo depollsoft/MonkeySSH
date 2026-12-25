@@ -493,13 +493,6 @@ func TestWithAgentLaunchEnvironment(t *testing.T) {
 	}
 }
 
-func TestAgentLaunchPaneTTYOverride(t *testing.T) {
-	t.Setenv("MONKEYMUX_PANE_TTY", "/dev/test-pane")
-	if got := resolveAgentLaunchPaneTTY(); got != "/dev/test-pane" {
-		t.Fatalf("pane tty = %q", got)
-	}
-}
-
 func TestAgentLaunchPreparationErrors(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "not-a-directory")

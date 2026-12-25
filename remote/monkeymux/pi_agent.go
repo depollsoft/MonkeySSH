@@ -12,9 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -1225,35 +1223,16 @@ func piEncodedSessionDirName(cwd string) string {
 	return "--" + replaced + "--"
 }
 
-// piSessionFileTimestampPattern matches Pi's session file name prefix
-// (an RFC3339 timestamp with ":" and "." replaced by "-").
-var piSessionFileTimestampPattern = regexp.MustCompile(
-	`^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z_`,
-)
-
+// piSessionCreatedAtFromFileName reads the time that starts Pi's session file
+// names, an ISO 8601 timestamp with ":" and "." replaced by "-".
 func piSessionCreatedAtFromFileName(name string) time.Time {
-	match := piSessionFileTimestampPattern.FindStringSubmatch(name)
-	if match == nil {
+	stamp, _, found := strings.Cut(name, "_")
+	millis := strings.LastIndexByte(stamp, '-')
+	if !found || millis < 0 {
 		return time.Time{}
 	}
-	fields := make([]int, 0, 7)
-	for _, group := range match[1:] {
-		value, err := strconv.Atoi(group)
-		if err != nil {
-			return time.Time{}
-		}
-		fields = append(fields, value)
-	}
-	return time.Date(
-		fields[0],
-		time.Month(fields[1]),
-		fields[2],
-		fields[3],
-		fields[4],
-		fields[5],
-		fields[6]*int(time.Millisecond),
-		time.UTC,
-	)
+	created, _ := time.Parse("2006-01-02T15-04-05.000Z", stamp[:millis]+"."+stamp[millis+1:])
+	return created
 }
 
 // annotatePiSessionOrigins resolves each entry's parentSession chain to its
