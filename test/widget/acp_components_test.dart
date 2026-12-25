@@ -1071,6 +1071,26 @@ void main() {}
           ),
           'Let me inspect lib/presentation/widgets/acp_thought.dart first.',
         );
+        // Lines without words, open fences and earlier prose.
+        expect(
+          acpThoughtSummary(
+            'First line\n\nThen this one\n\n---\n| - | - |\n> \n',
+            streaming: true,
+          ),
+          'Then this one',
+        );
+        expect(
+          acpThoughtSummary(
+            'Before\n~~~~\ncode\n~~~\n```\n~~~~\n# \n   ```sh\nls\n',
+            streaming: true,
+          ),
+          'Before',
+        );
+        expect(
+          acpThoughtSummary('```\nfirst\nlast\n\n```\n---\n', streaming: true),
+          'last',
+        );
+        expect(acpThoughtSummary('```\n---\n', streaming: true), isNull);
       });
     });
 

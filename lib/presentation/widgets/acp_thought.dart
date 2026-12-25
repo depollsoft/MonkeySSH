@@ -75,13 +75,13 @@ String? acpThoughtSummary(String markdown, {bool streaming = false}) {
   var fenceChar = '';
   var fenceLength = 0;
 
-  String? firstProse;
-  String? lastProse;
   String? firstCode;
-  String? lastCode;
+  final lines = <(String, bool)>[];
 
   for (final rawLine in LineSplitter.split(normalized)) {
-    final fenceMatch = _fencePattern.firstMatch(rawLine);
+    final fenceMatch = rawLine.contains('```') || rawLine.contains('~~~')
+        ? _fencePattern.firstMatch(rawLine)
+        : null;
     if (fenceMatch != null) {
       final marker = fenceMatch.group(1)!;
       final rest = fenceMatch.group(2)!;
@@ -100,28 +100,32 @@ String? acpThoughtSummary(String markdown, {bool streaming = false}) {
       }
     }
 
+    if (streaming) {
+      lines.add((rawLine, inFence));
+      continue;
+    }
     final cleaned = _cleanThoughtLine(rawLine, inCodeBlock: inFence);
     if (cleaned == null) continue;
-
-    if (!inFence) {
-      firstProse ??= cleaned;
-      lastProse = cleaned;
-      if (!streaming) {
-        return _capSummaryLength(firstProse);
-      }
-    } else {
-      firstCode ??= cleaned;
-      lastCode = cleaned;
-    }
+    if (!inFence) return _capSummaryLength(cleaned);
+    firstCode ??= cleaned;
   }
 
-  final candidate = streaming
-      ? (lastProse ?? lastCode)
-      : (firstProse ?? firstCode);
-  if (candidate == null) return null;
+  if (!streaming) {
+    return firstCode == null ? null : _capSummaryLength(firstCode);
+  }
 
-  final summary = streaming ? _selectStreamingSentence(candidate) : candidate;
-  return _capSummaryLength(summary);
+  // This runs for every piece of a thought that arrives, so clean lines from
+  // the end only until one is readable.
+  for (final code in const [false, true]) {
+    for (final (line, inCodeBlock) in lines.reversed) {
+      if (inCodeBlock != code) continue;
+      final cleaned = _cleanThoughtLine(line, inCodeBlock: code);
+      if (cleaned != null) {
+        return _capSummaryLength(_selectStreamingSentence(cleaned));
+      }
+    }
+  }
+  return null;
 }
 
 String _normalizeThoughtDataImages(String markdown) {
