@@ -636,45 +636,14 @@ class RemoteFileSelection {
   int get hashCode => Object.hash(remotePath, displayName, sizeBytes, mimeType);
 }
 
-/// Returns null when a remote file can be selected, or a short user-facing
-/// reason when it should remain visible but unavailable.
-typedef RemoteFileSelectionAvailability = String? Function(
-  RemoteFileSelection file,
-);
-
 /// Configures SFTP remote-file selection mode.
-///
-/// When [allowMultiple] is false, the picker behaves as single selection. When
-/// [allowMultiple] is true, [maxSelectionCount] can cap the number of selected
-/// files. Use [selectionAvailability] to keep files visible while explaining
-/// why a file is unavailable.
 @immutable
 class RemoteFilePickerConstraints {
   /// Creates [RemoteFilePickerConstraints].
-  const RemoteFilePickerConstraints({
-    this.allowMultiple = false,
-    this.maxSelectionCount,
-    this.selectionAvailability,
-  }) : assert(
-         maxSelectionCount == null || maxSelectionCount > 0,
-         'maxSelectionCount must be greater than zero when provided.',
-       ),
-       assert(
-         allowMultiple || maxSelectionCount == null || maxSelectionCount == 1,
-         'Single selection only supports a maximum count of 1.',
-       );
+  const RemoteFilePickerConstraints({this.allowMultiple = false});
 
   /// Whether the picker can keep more than one file selected at a time.
   final bool allowMultiple;
-
-  /// Maximum selected file count when [allowMultiple] is true.
-  final int? maxSelectionCount;
-
-  /// Optional availability check for each listed remote file.
-  ///
-  /// Return null to allow selection, or a short explanation to keep the file
-  /// visible but disabled.
-  final RemoteFileSelectionAvailability? selectionAvailability;
 }
 
 /// Toggles a remote file selection while preserving selection order.
@@ -698,48 +667,14 @@ List<RemoteFileSelection> toggleRemoteFileSelection({
   return nextSelection;
 }
 
-/// Describes why a remote file is unavailable for selection.
-String? resolveRemoteFileSelectionDisabledReason({
-  required RemoteFilePickerConstraints constraints,
-  required List<RemoteFileSelection> currentSelection,
-  required RemoteFileSelection candidate,
-}) {
-  final customReason = constraints.selectionAvailability?.call(candidate);
-  if (customReason != null) {
-    return customReason;
-  }
-
-  if (!constraints.allowMultiple) {
-    return null;
-  }
-
-  final maxSelectionCount = constraints.maxSelectionCount;
-  final isSelected = currentSelection.any(
-    (entry) => entry.remotePath == candidate.remotePath,
-  );
-  if (!isSelected &&
-      maxSelectionCount != null &&
-      currentSelection.length >= maxSelectionCount) {
-    return maxSelectionCount == 1
-        ? 'You can select up to 1 file.'
-        : 'You can select up to $maxSelectionCount files.';
-  }
-
-  return null;
-}
-
 /// Builds the spoken label for a remote-file selection row.
 String remoteFileSelectionSemanticsLabel({
   required bool isDirectory,
   required String fileName,
   required bool isSelected,
-  String? disabledReason,
 }) {
   if (isDirectory) {
     return 'Open folder $fileName';
-  }
-  if (disabledReason != null) {
-    return 'Unavailable remote file $fileName';
   }
   if (isSelected) {
     return 'Deselect remote file $fileName';
@@ -751,13 +686,9 @@ String remoteFileSelectionSemanticsLabel({
 String remoteFileSelectionSemanticsHint({
   required bool isDirectory,
   required bool isSelected,
-  String? disabledReason,
 }) {
   if (isDirectory) {
     return 'Opens this folder.';
-  }
-  if (disabledReason != null) {
-    return disabledReason;
   }
   if (isSelected) {
     return 'Removes this file from the current selection.';
@@ -770,13 +701,9 @@ String? remoteFileSelectionTooltip({
   required bool isDirectory,
   required String fileName,
   required bool isSelected,
-  String? disabledReason,
 }) {
   if (isDirectory) {
     return null;
-  }
-  if (disabledReason != null) {
-    return '$fileName is unavailable: $disabledReason';
   }
   return isSelected ? 'Deselect $fileName' : 'Select $fileName';
 }

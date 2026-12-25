@@ -211,48 +211,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       );
     });
 
-    test(
-      'describes disabled remote file selections from filters and limits',
-      () {
-        const alpha = RemoteFileSelection(
-          remotePath: '/home/demo/alpha.txt',
-          displayName: 'alpha.txt',
-        );
-        const beta = RemoteFileSelection(
-          remotePath: '/home/demo/beta.txt',
-          displayName: 'beta.txt',
-        );
-        const blocked = RemoteFileSelection(
-          remotePath: '/home/demo/blocked.png',
-          displayName: 'blocked.png',
-        );
-        final constraints = RemoteFilePickerConstraints(
-          allowMultiple: true,
-          maxSelectionCount: 1,
-          selectionAvailability: (file) => file.displayName.endsWith('.png')
-              ? 'Only text attachments are supported.'
-              : null,
-        );
-
-        expect(
-          resolveRemoteFileSelectionDisabledReason(
-            constraints: constraints,
-            currentSelection: const [alpha],
-            candidate: beta,
-          ),
-          'You can select up to 1 file.',
-        );
-        expect(
-          resolveRemoteFileSelectionDisabledReason(
-            constraints: constraints,
-            currentSelection: const [alpha],
-            candidate: blocked,
-          ),
-          'Only text attachments are supported.',
-        );
-      },
-    );
-
     test('builds selection semantics labels, hints, and touch tooltips', () {
       expect(
         remoteFileSelectionSemanticsLabel(
@@ -285,15 +243,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
           isSelected: true,
         ),
         'Deselect notes.txt',
-      );
-      expect(
-        remoteFileSelectionTooltip(
-          isDirectory: false,
-          fileName: 'blocked.png',
-          isSelected: false,
-          disabledReason: 'Only text attachments are supported.',
-        ),
-        'blocked.png is unavailable: Only text attachments are supported.',
       );
     });
 

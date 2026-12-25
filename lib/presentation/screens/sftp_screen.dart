@@ -1426,15 +1426,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   Future<void> _openFileFromRequestedPath(SftpName file) async {
     if (_isSelectionMode) {
-      _toggleRemoteFileSelection(file, announceDisabled: false);
-      if (!mounted) {
-        return;
-      }
+      _toggleRemoteFileSelection(file);
       _highlightFile(_currentPath, file.filename);
-      final disabledReason = _selectionDisabledReasonForFile(file);
-      if (disabledReason != null) {
-        _showMessage(disabledReason);
-      }
       return;
     }
 
@@ -1593,45 +1586,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
-  String? _selectionDisabledReasonForFile(SftpName file) {
-    final constraints = _activeSelectionConstraints;
-    if (constraints == null || file.attr.isDirectory) {
-      return null;
-    }
-    return resolveRemoteFileSelectionDisabledReason(
-      constraints: constraints,
-      currentSelection: _selectedFiles,
-      candidate: _remoteFileSelectionFor(file),
-    );
-  }
-
   String _selectionSummaryText() {
     final constraints = widget.selectionConstraints;
     if (constraints == null) {
       return '';
     }
     final selectedCount = _selectedFiles.length;
-    final maxSelectionCount = constraints.allowMultiple
-        ? constraints.maxSelectionCount
-        : 1;
     if (selectedCount == 0) {
-      if (!constraints.allowMultiple) {
-        return 'Choose 1 file to continue.';
-      }
-      if (maxSelectionCount == null) {
-        return 'Choose one or more files to continue.';
-      }
-      return maxSelectionCount == 1
-          ? 'Choose up to 1 file to continue.'
-          : 'Choose up to $maxSelectionCount files to continue.';
+      return constraints.allowMultiple
+          ? 'Choose one or more files to continue.'
+          : 'Choose 1 file to continue.';
     }
-
-    final noun = selectedCount == 1 ? 'file' : 'files';
-    if (maxSelectionCount == null) {
-      return '$selectedCount $noun selected';
+    if (!constraints.allowMultiple) {
+      return '$selectedCount of 1 file selected';
     }
-    final totalNoun = maxSelectionCount == 1 ? 'file' : 'files';
-    return '$selectedCount of $maxSelectionCount $totalNoun selected';
+    return '$selectedCount ${selectedCount == 1 ? 'file' : 'files'} selected';
   }
 
   void _showMessage(String message) {
@@ -1641,20 +1610,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  void _toggleRemoteFileSelection(
-    SftpName file, {
-    bool announceDisabled = true,
-  }) {
+  void _toggleRemoteFileSelection(SftpName file) {
     final constraints = _activeSelectionConstraints;
     if (constraints == null || file.attr.isDirectory) {
-      return;
-    }
-
-    final disabledReason = _selectionDisabledReasonForFile(file);
-    if (disabledReason != null) {
-      if (announceDisabled) {
-        _showMessage(disabledReason);
-      }
       return;
     }
 
@@ -2162,7 +2120,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             );
           }
           final file = visibleFiles[index];
-          final selectionDisabledReason = _selectionDisabledReasonForFile(file);
           final isSelected = _selectionActive && _isRemoteFileSelected(file);
           return _FileListTile(
             file: file,
@@ -2176,11 +2133,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             onShowOptions: _selectionActive
                 ? null
                 : () => _showFileOptions(file),
-            disabledReason: selectionDisabledReason,
             trailingIcon: !_selectionActive || file.attr.isDirectory
                 ? null
-                : selectionDisabledReason != null
-                ? Icons.block_outlined
                 : isSelected
                 ? Icons.check_circle
                 : Icons.radio_button_unchecked,
@@ -2189,7 +2143,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                     isDirectory: file.attr.isDirectory,
                     fileName: file.filename,
                     isSelected: isSelected,
-                    disabledReason: selectionDisabledReason,
                   )
                 : null,
             semanticsLabel: _selectionActive
@@ -2197,14 +2150,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                     isDirectory: file.attr.isDirectory,
                     fileName: file.filename,
                     isSelected: isSelected,
-                    disabledReason: selectionDisabledReason,
                   )
                 : null,
             semanticsHint: _selectionActive
                 ? remoteFileSelectionSemanticsHint(
                     isDirectory: file.attr.isDirectory,
                     isSelected: isSelected,
-                    disabledReason: selectionDisabledReason,
                   )
                 : null,
           );
@@ -4227,7 +4178,6 @@ class _FileListTile extends StatelessWidget {
     this.onLongPress,
     this.onShowOptions,
     this.isHighlighted = false,
-    this.disabledReason,
     this.trailingIcon,
     this.trailingTooltip,
     this.semanticsLabel,
@@ -4240,7 +4190,6 @@ class _FileListTile extends StatelessWidget {
   final VoidCallback? onLongPress;
   final VoidCallback? onShowOptions;
   final bool isHighlighted;
-  final String? disabledReason;
   final IconData? trailingIcon;
   final String? trailingTooltip;
   final String? semanticsLabel;
@@ -4250,7 +4199,6 @@ class _FileListTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDirectory = file.attr.isDirectory;
-    final isDisabled = disabledReason != null;
     final iconColor = isHighlighted
         ? theme.colorScheme.onPrimaryContainer
         : theme.colorScheme.onSurfaceVariant;
@@ -4266,29 +4214,6 @@ class _FileListTile extends StatelessWidget {
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
     );
-    final subtitle = isDirectory
-        ? null
-        : !isDisabled
-        ? sizeLabel
-        : Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (file.attr.size != null) sizeLabel,
-              Text(
-                disabledReason!,
-                style: FluttyTheme.monoStyle.copyWith(
-                  fontSize: 12,
-                  color: isHighlighted
-                      ? theme.colorScheme.onPrimaryContainer
-                      : theme.colorScheme.error,
-                ),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ],
-          );
-
     Widget? trailingIconWidget;
     if (trailingIcon != null) {
       trailingIconWidget = Icon(
@@ -4311,9 +4236,7 @@ class _FileListTile extends StatelessWidget {
           )
         : FluttyTheme.monoStyle.copyWith(
             fontSize: 14,
-            color: isDisabled
-                ? theme.colorScheme.onSurface.withAlpha(170)
-                : theme.colorScheme.onSurface,
+            color: theme.colorScheme.onSurface,
           );
     final matchColors = resolveSftpTintedAccentColors(
       theme,
@@ -4352,7 +4275,6 @@ class _FileListTile extends StatelessWidget {
           );
     final showInlineSize =
         !isDirectory &&
-        !isDisabled &&
         trailingIcon == null &&
         MediaQuery.sizeOf(context).width >= 360 &&
         MediaQuery.textScalerOf(context).scale(14) <= 18;
@@ -4372,7 +4294,7 @@ class _FileListTile extends StatelessWidget {
         color: iconColor,
       ),
       title: titleWidget,
-      subtitle: showInlineSize ? null : subtitle,
+      subtitle: showInlineSize || isDirectory ? null : sizeLabel,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
