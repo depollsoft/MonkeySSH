@@ -185,7 +185,7 @@ Map<String, dynamic>? decodeTruncatedJsonObject(String text) {
 }
 
 /// The most transcript metadata records kept between discoveries.
-const _transcriptMetadataCacheMaxEntries = 1024;
+const _transcriptMetadataCacheMaxEntries = 1536;
 const _sessionJsonMetadataMaxBytes = 64 * 1024;
 
 const _sessionDiscoveryCacheFreshTtl = Duration(seconds: 15);
@@ -1164,7 +1164,7 @@ class AgentSessionDiscoveryService {
   final Map<_AgentSessionDiscoveryScopeKey, Future<String>>
   _inFlightProfileEnvironments = {};
 
-  /// What discovery read from a Claude or Codex transcript, by remote
+  /// What discovery read from a Claude, Codex or Pi transcript, by remote
   /// identity and path, valid while the transcript keeps its mtime and size.
   /// A reopened picker and "load more" then read only what changed.
   final Map<
@@ -1859,9 +1859,13 @@ class AgentSessionDiscoveryService {
     final prefix = sourceProfile
         ? await _profileEnvironmentPrefix(session)
         : remoteFastPathPrefix;
-    final result = await _execPrefixed(session, '$prefix$command');
+    return _reportTimeout(await _execPrefixed(session, '$prefix$command'));
+  }
+
+  /// Returns the output of [result], telling the discovery run when it was
+  /// cut: the rows parsed from a cut listing are real, but more may exist.
+  String _reportTimeout(({String output, bool timedOut}) result) {
     if (result.timedOut) {
-      // The rows parsed from a cut listing are real, but more may exist.
       (Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?)
               ?.outputTimedOut =
           true;
@@ -1870,23 +1874,28 @@ class AgentSessionDiscoveryService {
   }
 
   /// Runs [command] as given, through the control channel when the backend
-  /// has one.
+  /// has one. [marked] adds the POSIX done marker.
   Future<({String output, bool timedOut})> _execPrefixed(
     SshSession session,
-    String command,
-  ) async {
+    String command, {
+    bool marked = true,
+  }) async {
+    final wireCommand = marked ? _markCommandDone(command) : command;
     final controlChannelBackend = _controlChannelCommandBackend(session);
     if (controlChannelBackend != null) {
       // A control command that runs out of time throws instead.
       final result = await controlChannelBackend.runClientCommand(
-        _markCommandDone(command),
+        wireCommand,
         priority: SshExecPriority.low,
       );
-      return (output: _stripDoneMarker(result.output), timedOut: false);
+      return (
+        output: marked ? _stripDoneMarker(result.output) : result.output,
+        timedOut: false,
+      );
     }
     return session.runQueuedExec(() async {
       final execSession = await openSshExec(
-        session.execute(_markCommandDone(command)),
+        session.execute(wireCommand),
         _execOutputTimeout,
       );
       var finished = false;
@@ -2005,49 +2014,16 @@ class AgentSessionDiscoveryService {
   /// it runs through a plain SSH exec channel or the MonkeyMux control channel.
   /// No POSIX profile prefix or done marker is added: the plain-exec reader
   /// returns on stream EOF and the control channel returns on process exit.
-  Future<String> _execWindowsPowerShell(SshSession session, String script) {
-    final command = buildWindowsPowerShellCommand(script);
-    final controlChannelBackend = _controlChannelCommandBackend(session);
-    if (controlChannelBackend != null) {
-      return controlChannelBackend
-          .runClientCommand(command, priority: SshExecPriority.low)
-          .then((result) => result.output);
-    }
-    final run = Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?;
-    return session.runQueuedExec(() async {
-      final execSession = await openSshExec(
-        session.execute(command),
-        _execOutputTimeout,
-      );
-      var finished = false;
-      try {
-        execSession.stderr.drain<void>().ignore();
-        final output = await _readStdoutUntilDoneMarker(
-          execSession,
-          onTimeout: () => run?.outputTimedOut = true,
-        );
-        finished = !(run?.outputTimedOut ?? false);
-        return output;
-      } finally {
-        if (finished) {
-          execSession.close();
-        } else {
-          unawaited(
-            closeAbandonedSshExec(execSession, grace: Duration.zero).then<void>(
-              (_) {},
-              onError: (Object _, StackTrace _) {
-                try {
-                  execSession.close();
-                } on Object {
-                  // Best-effort teardown on synthetic mocks or closed peers.
-                }
-              },
-            ),
-          );
-        }
-      }
-    }, priority: SshExecPriority.low);
-  }
+  Future<String> _execWindowsPowerShell(
+    SshSession session,
+    String script,
+  ) async => _reportTimeout(
+    await _execPrefixed(
+      session,
+      buildWindowsPowerShellCommand(script),
+      marked: false,
+    ),
+  );
 
   TerminalConnectionBackend? _controlChannelCommandBackend(SshSession session) {
     final terminalBackendService = _terminalBackendService;
