@@ -19,6 +19,10 @@ import '../helpers/terminal_graphics.dart';
 /// Registers tests from connection_preview_snippet_test.dart.
 void registerWidgetConnectionPreviewSnippetTests() {
   group('connection_preview_snippet', () {
+    const defaultThemes = TerminalThemeSettings(
+      lightThemeId: TerminalThemes.defaultLightThemeId,
+      darkThemeId: TerminalThemes.defaultDarkThemeId,
+    );
     Widget buildSnippet({
       String? preview = 'ready',
       String? sessionTitle,
@@ -105,10 +109,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         sessionTitle: 'Agent · native',
         nativeAcpPreviewSnapshot: preview,
@@ -275,10 +276,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
           connectionId: 1,
           state: SshConnectionState.connected,
           brightness: Brightness.dark,
-          themeSettings: const TerminalThemeSettings(
-            lightThemeId: TerminalThemes.defaultLightThemeId,
-            darkThemeId: TerminalThemes.defaultDarkThemeId,
-          ),
+          themeSettings: defaultThemes,
           availableThemes: TerminalThemes.all,
           sessionTitle: 'Implement onboarding',
           windowTitle: 'Designing app prompt',
@@ -296,10 +294,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: previewLines(17),
         workingDirectory: Uri.parse('file:///Users/depoll/Code/flutty'),
@@ -315,10 +310,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.light,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.defaultDarkTheme,
@@ -327,10 +319,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.defaultLightTheme,
@@ -345,10 +334,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.light,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.dracula,
@@ -358,10 +344,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.dracula,
@@ -483,10 +466,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         nativeAcpPreviewSnapshot: nativeSnapshot,
         terminalColorOverrides: overrides.snapshot(),
@@ -503,10 +483,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.defaultLightTheme,
@@ -685,10 +662,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
           connectionId: 4,
           state: SshConnectionState.connected,
           brightness: Brightness.dark,
-          themeSettings: const TerminalThemeSettings(
-            lightThemeId: TerminalThemes.defaultLightThemeId,
-            darkThemeId: TerminalThemes.defaultDarkThemeId,
-          ),
+          themeSettings: defaultThemes,
           availableThemes: TerminalThemes.all,
         );
         await tester.pumpWidget(
@@ -908,6 +882,33 @@ void registerWidgetConnectionPreviewSnippetTests() {
     });
 
     for (final textScale in [1.0, 1.5, 2.0]) {
+      Widget styledStack(
+        TerminalPreviewSnapshot preview, {
+        String title = 'Connection #1',
+        TerminalThemeData theme = TerminalThemes.defaultDarkTheme,
+      }) => MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(textScale)),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: SizedBox(
+            width: 360,
+            child: ConnectionPreviewStack(
+              entries: [
+                ConnectionPreviewStackEntry(
+                  title: title,
+                  body: preview.plainText,
+                  previewSnapshot: preview,
+                  terminalTheme: theme,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
       testWidgets(
         'styled preview fills its container vertically at scale $textScale',
         (tester) async {
@@ -928,30 +929,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
             );
           final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
 
-          await tester.pumpWidget(
-            MaterialApp(
-              builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(context)
-                    .copyWith(textScaler: TextScaler.linear(textScale)),
-                child: child!,
-              ),
-              home: Scaffold(
-                body: SizedBox(
-                  width: 360,
-                  child: ConnectionPreviewStack(
-                    entries: [
-                      ConnectionPreviewStackEntry(
-                        title: 'Connection #1',
-                        body: preview.plainText,
-                        previewSnapshot: preview,
-                        terminalTheme: TerminalThemes.defaultDarkTheme,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
+          await tester.pumpWidget(styledStack(preview));
 
           final styledPainter = find
               .descendant(
@@ -987,39 +965,17 @@ void registerWidgetConnectionPreviewSnippetTests() {
             ..resize(80, 24)
             ..write('git status --short\r\n M lib/foo.dart\r\n\$');
           final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
-          Widget buildStack(String title) => MaterialApp(
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: child!,
-            ),
-            home: Scaffold(
-              body: SizedBox(
-                width: 360,
-                child: ConnectionPreviewStack(
-                  entries: [
-                    ConnectionPreviewStackEntry(
-                      title: title,
-                      body: preview.plainText,
-                      previewSnapshot: preview,
-                      terminalTheme: TerminalThemes.defaultDarkTheme,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
 
-          await tester.pumpWidget(buildStack('Connection #1'));
+          await tester.pumpWidget(styledStack(preview));
           expect(fittingSearches, 1);
 
           // Same entry values: no measurement at all.
-          await tester.pumpWidget(buildStack('Connection #1'));
+          await tester.pumpWidget(styledStack(preview));
           expect(fittingSearches, 1);
 
           // Changed chrome but identical snapshot geometry: the card is
           // re-measured, yet the font fit comes from the cache.
-          await tester.pumpWidget(buildStack('Connection #2'));
+          await tester.pumpWidget(styledStack(preview, title: 'Connection #2'));
           expect(fittingSearches, 1);
         },
       );
@@ -1035,33 +991,13 @@ void registerWidgetConnectionPreviewSnippetTests() {
             ..resize(80, 24)
             ..write('git status --short\r\n M lib/foo.dart\r\n\$');
           final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
-          Widget buildStack(TerminalThemeData terminalTheme) => MaterialApp(
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: child!,
-            ),
-            home: Scaffold(
-              body: SizedBox(
-                width: 360,
-                child: ConnectionPreviewStack(
-                  entries: [
-                    ConnectionPreviewStackEntry(
-                      title: 'Connection #1',
-                      body: preview.plainText,
-                      previewSnapshot: preview,
-                      terminalTheme: terminalTheme,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
 
-          await tester.pumpWidget(buildStack(TerminalThemes.defaultLightTheme));
+          await tester.pumpWidget(
+            styledStack(preview, theme: TerminalThemes.defaultLightTheme),
+          );
           expect(fittingSearches, 1);
 
-          await tester.pumpWidget(buildStack(TerminalThemes.defaultDarkTheme));
+          await tester.pumpWidget(styledStack(preview));
           expect(fittingSearches, 1);
         },
       );
@@ -1085,30 +1021,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
             ..write(lines.join('\r\n'));
           final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
 
-          await tester.pumpWidget(
-            MaterialApp(
-              builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(context)
-                    .copyWith(textScaler: TextScaler.linear(textScale)),
-                child: child!,
-              ),
-              home: Scaffold(
-                body: SizedBox(
-                  width: 360,
-                  child: ConnectionPreviewStack(
-                    entries: [
-                      ConnectionPreviewStackEntry(
-                        title: 'Connection #1',
-                        body: preview.plainText,
-                        previewSnapshot: preview,
-                        terminalTheme: TerminalThemes.defaultDarkTheme,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
+          await tester.pumpWidget(styledStack(preview));
 
           final styledPainter = find.byWidgetPredicate(
             (widget) =>

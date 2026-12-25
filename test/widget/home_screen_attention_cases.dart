@@ -37,6 +37,7 @@ import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
+import '../helpers/acp_test_fakes.dart';
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
@@ -44,16 +45,10 @@ import '../support/fake_acp_session_manager.dart';
 
 const _workspace = 'mmux';
 
-class _Sessions extends ActiveSessionsNotifier {
-  _Sessions(this.sessions);
+class _Sessions extends TestActiveSessionsNotifier {
+  _Sessions(this.sessions) : super(sessions: sessions);
 
   final List<SshSession> sessions;
-
-  @override
-  Map<int, SshConnectionState> build() => {
-    for (final session in sessions)
-      session.connectionId: SshConnectionState.connected,
-  };
 
   @override
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
@@ -63,11 +58,6 @@ class _Sessions extends ActiveSessionsNotifier {
     for (final session in sessions)
       if (session.hostId == hostId) session.connectionId,
   ];
-
-  @override
-  SshSession? getSession(int connectionId) => sessions
-      .where((session) => session.connectionId == connectionId)
-      .firstOrNull;
 
   @override
   ActiveConnection? getActiveConnection(int connectionId) {
@@ -125,44 +115,24 @@ TmuxWindow _nativeWindow(String bridgeId, String providerId) => TmuxWindow(
   nativeAcpProviderId: providerId,
 );
 
-Host _host(int id, String label) => Host(
+Host _host(int id, String label) => testHost(
   id: id,
   label: label,
   hostname: '$label.example.com',
-  port: 22,
   username: 'dev',
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  autoForwardPorts: false,
-  autoConnectRequiresConfirmation: false,
   tmuxSessionName: _workspace,
   remoteMuxBackend: RemoteMuxBackend.monkeyMux.storageValue,
   sortOrder: id,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>
-    MonkeyMuxAcpBridgeMetadata(
-      id: 'bridge-b',
+    fakeAcpBridgeMetadata(
+      'bridge-b',
       providerId: 'builtin:claude-code',
       sessionId: 'remote-session',
       cwd: '/home/dev/api',
       provider: 'Claude Code',
-      commandHash: 'hash',
-      state: MonkeyMuxAcpProviderState.running,
-      clientCount: 0,
       pendingRequestCount: pending,
-      inFlightTurnCount: 0,
-      lastActivity: DateTime.now(),
-      startedAt: DateTime(2026),
-      nextSequence: 1,
     );
 
 /// Registers tests from home_screen_attention_test.dart.
@@ -609,56 +579,6 @@ void registerWidgetHomeScreenAttentionTests() {
       },
     );
 
-    for (final tab in ['Hosts', 'Connections']) {
-      testWidgets(
-        '$tab opens a request in its owning MonkeyMux workspace and window',
-        (tester) async {
-          await pumpHome(tester);
-          if (tab == 'Hosts') {
-            await tester.tap(find.text('Hosts'));
-            await tester.pump();
-          }
-          final waiting = fakeAcpSession(
-            key: fakeAcpKey(
-              hostId: 2,
-              providerId: 'builtin:claude-code',
-              bridgeId: 'bridge-b',
-            ),
-            title: 'Ship the fix',
-            pendingPermissions: [
-              AcpPendingPermission(
-                requestKey: 'r1',
-                sessionId: 'session-1',
-                toolCallId: 't1',
-                options: const [],
-                requestedAt: DateTime.now(),
-              ),
-            ],
-          );
-          manager.emit(AcpSessionManagerState(sessions: [waiting]));
-          await tester.pump();
-          await tester.pump();
-
-          expect(find.text('Ship the fix'), findsWidgets);
-          expect(find.text('permission'), findsWidgets);
-
-          await tester.tap(find.text('Ship the fix').first);
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 50));
-          final location = Uri.parse(opened.single);
-          expect(location.path, '/terminal/2');
-          expect(location.queryParameters, {
-            'connectionId': '9',
-            'tmuxSession': 'side',
-            'tmuxWindow': '1',
-            'p': waiting.key.providerId,
-            'b': 'bridge-b',
-            's': 'session-1',
-          });
-        },
-      );
-    }
-
     AcpSessionState decisions(List<String> keys) => fakeAcpSession(
       key: fakeAcpKey(
         hostId: 2,
@@ -684,6 +604,40 @@ void registerWidgetHomeScreenAttentionTests() {
           ),
       ],
     );
+
+    for (final tab in ['Hosts', 'Connections']) {
+      testWidgets(
+        '$tab opens a request in its owning MonkeyMux workspace and window',
+        (tester) async {
+          await pumpHome(tester);
+          if (tab == 'Hosts') {
+            await tester.tap(find.text('Hosts'));
+            await tester.pump();
+          }
+          final waiting = decisions(['r-a']);
+          manager.emit(AcpSessionManagerState(sessions: [waiting]));
+          await tester.pump();
+          await tester.pump();
+
+          expect(find.text('Fix build'), findsWidgets);
+          expect(find.text('permission'), findsWidgets);
+
+          await tester.tap(find.text('Fix build').first);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          final location = Uri.parse(opened.single);
+          expect(location.path, '/terminal/2');
+          expect(location.queryParameters, {
+            'connectionId': '9',
+            'tmuxSession': 'side',
+            'tmuxWindow': '1',
+            'p': waiting.key.providerId,
+            'b': 'bridge-b',
+            's': 'session-1',
+          });
+        },
+      );
+    }
 
     testWidgets(
       'enlarged Connections label and pending badge stay inside the bar',
@@ -1516,23 +1470,7 @@ void registerWidgetHomeScreenAttentionTests() {
       'arrows reach a waiting session and Return opens its terminal window',
       (tester) async {
         await pumpHome(tester);
-        final waiting = fakeAcpSession(
-          key: fakeAcpKey(
-            hostId: 2,
-            providerId: 'builtin:claude-code',
-            bridgeId: 'bridge-b',
-          ),
-          title: 'Ship the fix',
-          pendingPermissions: [
-            AcpPendingPermission(
-              requestKey: 'r1',
-              sessionId: 'session-1',
-              toolCallId: 't1',
-              options: const [],
-              requestedAt: DateTime.now(),
-            ),
-          ],
-        );
+        final waiting = decisions(['r-a']);
         manager.emit(AcpSessionManagerState(sessions: [waiting]));
         await tester.pump();
         await tester.pump();

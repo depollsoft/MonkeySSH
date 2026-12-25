@@ -18,6 +18,7 @@ import 'package:monkeyssh/presentation/providers/connection_attention_provider.d
 import 'package:monkeyssh/presentation/widgets/connections_waiting_section.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
 
 final _workspaceSession =
     SshSession(
@@ -32,18 +33,6 @@ final _workspaceSession =
       )
       ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
       ..remoteMuxSessionName = 'mmux';
-
-class _Sessions extends ActiveSessionsNotifier {
-  _Sessions(this.session);
-  final SshSession session;
-
-  @override
-  Map<int, SshConnectionState> build() => {20: SshConnectionState.connected};
-
-  @override
-  SshSession? getSession(int connectionId) =>
-      connectionId == 20 ? session : null;
-}
 
 WaitingOnYouItem _item({
   AttentionReason reason = AttentionReason.permission,
@@ -77,15 +66,18 @@ Widget _harness({
   overrides: [
     waitingOnYouProvider.overrideWithValue(WaitingOnYouSnapshot(items)),
     activeSessionsProvider.overrideWith(
-      () => _Sessions(
-        monkeyMux != null
-            ? _workspaceSession
-            : SshSession(
-                connectionId: 20,
-                hostId: 2,
-                client: MockSshClient(),
-                config: _workspaceSession.config,
-              ),
+      () => TestActiveSessionsNotifier(
+        sessions: [
+          if (monkeyMux != null)
+            _workspaceSession
+          else
+            SshSession(
+              connectionId: 20,
+              hostId: 2,
+              client: MockSshClient(),
+              config: _workspaceSession.config,
+            ),
+        ],
       ),
     ),
     if (monkeyMux != null)
