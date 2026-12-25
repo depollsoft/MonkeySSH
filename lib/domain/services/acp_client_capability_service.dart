@@ -342,9 +342,29 @@ final class AcpSftpRemoteFileSystem implements AcpRemoteFileSystem {
       if (existingMode != null) {
         await sftp.setStat(temporaryPath, SftpFileAttrs(mode: existingMode));
       }
-      // SFTP rename keeps the original file untouched if upload fails. Servers
-      // that decline replacing an existing destination fail safely instead.
-      await sftp.rename(temporaryPath, path);
+      // SFTP rename keeps the original file untouched if upload fails.
+      try {
+        await sftp.rename(temporaryPath, path);
+      } on SftpStatusError catch (error) {
+        if (error.code != SftpStatusCode.failure ||
+            existingMode?.type != SftpFileType.regularFile) {
+          rethrow;
+        }
+        // Without posix-rename the path must be free first.
+        final asidePath = '$temporaryPath.orig';
+        await sftp.rename(path, asidePath);
+        try {
+          await sftp.rename(temporaryPath, path);
+        } on Object {
+          await sftp.rename(asidePath, path);
+          rethrow;
+        }
+        try {
+          await sftp.remove(asidePath);
+        } on Object {
+          // The new file is in place; only the old copy is left over.
+        }
+      }
       if (existingMode != null) {
         await sftp.setStat(path, SftpFileAttrs(mode: existingMode));
       }

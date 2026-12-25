@@ -2108,6 +2108,40 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       );
       expect(sftp.appliedModes.last, executableSharedMode);
     });
+
+    test(
+      'SFTP writes replace a file on servers without posix-rename',
+      () async {
+        const regularFile = SftpFileMode.value((1 << 15) | 0x1A4);
+        final sftp = _NoReplaceSftp(regularFile);
+        final fileSystem = AcpSftpRemoteFileSystem(() async => sftp);
+        final bytes = Uint8List.fromList([1]);
+
+        await fileSystem.write('/workspace/script', bytes);
+        expect(sftp.files, {'/workspace/script': 'new'});
+
+        // The old file returns when the new one cannot take its place at all.
+        sftp
+          ..files['/workspace/script'] = 'old'
+          ..refusesNew = true;
+        await expectLater(
+          fileSystem.write('/workspace/script', bytes),
+          throwsA(isA<SftpStatusError>()),
+        );
+        expect(sftp.files, {'/workspace/script': 'old'});
+      },
+    );
+
+    test('SFTP writes never move a folder aside', () async {
+      final sftp = _NoReplaceSftp(const SftpFileMode.value((1 << 14) | 0x1ED));
+      await expectLater(
+        AcpSftpRemoteFileSystem(() async => sftp)
+            .write('/workspace/script', Uint8List.fromList([1])),
+        throwsA(isA<SftpStatusError>()),
+      );
+      expect(sftp.renames, 1);
+      expect(sftp.files, {'/workspace/script': 'old'});
+    });
   });
 }
 
@@ -2336,6 +2370,37 @@ final class _ModePreservingSftp implements SftpClient {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Renames only to a free name, as SFTP v3 does without posix-rename.
+final class _NoReplaceSftp extends _ModePreservingSftp {
+  _NoReplaceSftp(super._existingMode);
+
+  final files = <String, String>{'/workspace/script': 'old'};
+  bool refusesNew = false;
+  int renames = 0;
+
+  @override
+  Future<SftpFile> open(
+    String path, {
+    SftpFileOpenMode mode = SftpFileOpenMode.read,
+  }) {
+    files[path] = 'new';
+    return super.open(path, mode: mode);
+  }
+
+  @override
+  Future<void> rename(String oldPath, String newPath) async {
+    renames++;
+    if (files.containsKey(newPath) || (refusesNew && files[oldPath] == 'new')) {
+      // ignore: only_throw_errors
+      throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+    }
+    files[newPath] = files.remove(oldPath)!;
+  }
+
+  @override
+  Future<void> remove(String filename) async => files.remove(filename);
 }
 
 final class _ModePreservingFile implements SftpFile {
