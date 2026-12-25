@@ -497,6 +497,14 @@ class DeploymentContractsTest(unittest.TestCase):
         script = next(s for s in dispatch['steps'] if s.get('uses', '').startswith('actions/github-script@'))
         self.assertIn("commandBody !== '/deploy'", script['with']['script'])
 
+    def test_a_waiting_private_deploy_is_never_replaced(self):
+        for name in ['deploy-private.yml', 'preview-deploy.yml']:
+            with self.subTest(workflow=name):
+                self.assertEqual(
+                    self.workflows[name]['concurrency'],
+                    {'group': 'deploy-private', 'queue': 'max', 'cancel-in-progress': False},
+                )
+
     def test_platform_previews_start_on_same_event_and_use_same_version_function(self):
         for name in ['preview.yml', 'preview-ios.yml']:
             workflow = self.workflows[name]
