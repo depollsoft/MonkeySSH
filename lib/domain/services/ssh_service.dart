@@ -8896,6 +8896,25 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     _connectionCancellationTokens
         .putIfAbsent(hostId, () => <SshConnectionCancellationToken>{})
         .add(cancellationToken);
+    unawaited(
+      cancellationToken.cancelled.then((_) {
+        final pending = _connectionCancellationTokens[hostId];
+        if (!ref.mounted || !(pending?.contains(cancellationToken) ?? false)) {
+          return;
+        }
+        final attempt = _connectionAttempts[hostId];
+        if (attempt == null || attempt.cancelRequested) return;
+        _updateConnectionAttempt(
+          hostId,
+          ConnectionProgressUpdate(
+            state: attempt.state,
+            message: 'Cancelling connection…',
+          ),
+          owner: cancellationToken,
+          cancelRequested: true,
+        );
+      }),
+    );
 
     final SshConnectionResult result;
     try {

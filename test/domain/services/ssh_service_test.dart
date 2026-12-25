@@ -1030,9 +1030,12 @@ class _PipeSocket extends Stream<Uint8List> implements Socket {
 }
 
 class _CancellableConnectSshService extends SshService {
-  _CancellableConnectSshService({this.expectedAttempts = 1});
+  _CancellableConnectSshService({this.expectedAttempts = 1, this.settle});
 
   final int expectedAttempts;
+
+  /// Holds a cancelled attempt open until it completes.
+  final Completer<void>? settle;
   final Completer<void> connectStarted = Completer<void>();
   final Completer<void> allAttemptsStarted = Completer<void>();
   final List<SshConnectionCancellationToken> receivedTokens = [];
@@ -1062,6 +1065,7 @@ class _CancellableConnectSshService extends SshService {
       ),
     );
     await cancellationToken.cancelled;
+    await settle?.future;
     return const SshConnectionResult.userCancelled();
   }
 }
@@ -6386,6 +6390,46 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(notifier.getConnectionAttempt(42)?.cancelled, isTrue);
       expect(notifier.getConnectionAttempt(42)?.isCancelling, isFalse);
       expect(cancellableService.receivedToken?.isCancelled, isTrue);
+    });
+
+    test('a cancelled token shows as cancelling until it settles', () async {
+      final sshService = _CancellableConnectSshService(
+        settle: Completer<void>(),
+      );
+      final hostRepository = MockHostRepository();
+      when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
+      final localContainer = ProviderContainer(
+        overrides: [
+          sshServiceProvider.overrideWithValue(sshService),
+          hostRepositoryProvider.overrideWithValue(hostRepository),
+          portForwardRepositoryProvider.overrideWithValue(
+            _emptyPortForwardRepository(),
+          ),
+        ],
+      );
+      addTearDown(localContainer.dispose);
+      final notifier = localContainer.read(activeSessionsProvider.notifier);
+      final older = SshConnectionCancellationToken();
+      final newer = SshConnectionCancellationToken();
+
+      final pending = [
+        notifier.connect(42, forceNew: true, cancellationToken: older),
+        notifier.connect(42, forceNew: true, cancellationToken: newer),
+      ];
+      await pumpEventQueue();
+
+      older.cancel();
+      await pumpEventQueue();
+      expect(notifier.getConnectionAttempt(42)?.isCancelling, isFalse);
+
+      newer.cancel();
+      await pumpEventQueue();
+      expect(notifier.getConnectionAttempt(42)?.isCancelling, isTrue);
+
+      sshService.settle!.complete();
+      await Future.wait(pending);
+      expect(notifier.getConnectionAttempt(42)?.isCancelling, isFalse);
+      expect(notifier.getConnectionAttempt(42)?.cancelled, isTrue);
     });
 
     for (final demo in [false, true]) {
