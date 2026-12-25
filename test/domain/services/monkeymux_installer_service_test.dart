@@ -1884,10 +1884,10 @@ class _ShellHost {
     String homeName = r'''it's "my" $HOME `x` home''',
   }) async {
     final directory = await Directory.systemTemp.createTemp('monkeymux-probe-');
-    addTearDown(() => directory.delete(recursive: true));
     final home = '${directory.path}/$homeName';
     await Directory(home).create(recursive: true);
     final host = _ShellHost._(directory, home, system, shell, signed);
+    addTearDown(host._close);
     await host._script(
       '${directory.path}/bin/uname',
       '[ "\$1" = -s ] && echo ${system.os} || echo ${system.arch}',
@@ -1928,6 +1928,8 @@ class _ShellHost {
   final environment = <String, String>{};
   Future<String>? Function(String command)? answer;
   late final _InstallHarness harness;
+  final _running = <Future<ProcessResult>>[];
+  bool _closed = false;
 
   String get helper =>
       '$home/.monkeyssh/bin/monkeymux/${signed ? 'current' : '9.9.9'}/'
@@ -1949,28 +1951,38 @@ class _ShellHost {
     await Process.run('/bin/chmod', ['700', file.path]);
   }
 
+  /// Waits for the launcher refresh and cleanup, which outlive a connect and
+  /// write to [directory], before deleting it.
+  Future<void> _close() async {
+    _closed = true;
+    await Future.wait(_running);
+    await directory.delete(recursive: true);
+  }
+
   Future<String> run(String command) async {
-    final result = await Process.run(
-      shell,
-      [
-        '-c',
-        command.replaceAll(
-          '/usr/bin/codesign',
-          '${directory.path}/bin/codesign',
-        ),
-      ],
-      workingDirectory: directory.path,
-      environment: {
-        'HOME': home,
-        'PATH': '${directory.path}/bin:/usr/bin:/bin',
-        'RAN': _ran.path,
-        'SELECTION': 'missing',
-        ...environment,
-      },
-      includeParentEnvironment: false,
-    );
+    if (_closed) return '';
+    final process = _runInShell(command);
+    _running.add(process);
+    final result = await process;
     return result.stdout as String;
   }
+
+  Future<ProcessResult> _runInShell(String command) => Process.run(
+    shell,
+    [
+      '-c',
+      command.replaceAll('/usr/bin/codesign', '${directory.path}/bin/codesign'),
+    ],
+    workingDirectory: directory.path,
+    environment: {
+      'HOME': home,
+      'PATH': '${directory.path}/bin:/usr/bin:/bin',
+      'RAN': _ran.path,
+      'SELECTION': 'missing',
+      ...environment,
+    },
+    includeParentEnvironment: false,
+  );
 
   Future<MonkeyMuxInstallation> connect() =>
       harness.installer.ensureInstalled(harness.session);
