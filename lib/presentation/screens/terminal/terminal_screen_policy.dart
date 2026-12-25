@@ -2697,6 +2697,23 @@ class _TerminalPathSoftLine {
       _isSingleTokenTerminalContinuationFragment(text);
 }
 
+/// How far down the lines continue one another from a first line.
+///
+/// Whether a line continues depends on the text of all lines above it in the
+/// group. That text is kept once for each first line, and only while the group
+/// may still grow.
+class _TerminalPathLineGroup {
+  _TerminalPathLineGroup(_TerminalPathSoftLine first)
+    : end = first.end,
+      text = first.text;
+
+  /// The last row known to belong to the group.
+  int end;
+
+  /// The joined text through row [end], or null once the group is complete.
+  String? text;
+}
+
 /// The rows of one wrapped file-path or URL group, and every row that was read
 /// to find it.
 typedef TerminalPathSnapshotRowRange = ({
@@ -2744,48 +2761,46 @@ class TerminalPathRowRangeScan {
 
   final _softLines = <int, _TerminalPathSoftLine>{};
 
-  /// The joined text of the lines from one row through another, or null if the
-  /// last of them does not continue the others. The text of a group follows
-  /// from its first and last line, so those two rows are the key.
-  final _joinedLines = <int, String?>{};
+  /// The groups that start at the lines seen so far, keyed by first row.
+  final _groups = <int, _TerminalPathLineGroup>{};
 
-  /// Joins [next] to [accumulatedText], the text of the group that starts at
-  /// row [groupStart] and ends just above [next], or returns null if [next]
-  /// does not continue that group.
-  String? _joinNextLine(
-    int groupStart,
-    String accumulatedText,
+  /// Whether [next] continues the group that starts at [first]. The lines in
+  /// between must have been found to continue it.
+  bool _continuesGroup(
+    _TerminalPathSoftLine first,
     _TerminalPathSoftLine next,
-  ) => _joinedLines.putIfAbsent(
-    groupStart * lineCount + next.start,
-    () =>
-        isTerminalPathContinuationAcrossLines(
-          previousLineText: accumulatedText,
-          nextLineText: next.text,
-        )
-        ? _joinTerminalPathContinuationLines(accumulatedText, next.text)
-        : null,
-  );
-
-  ({int groupStartIndex, String accumulatedText}) _resolveWindowGroup(
-    List<_TerminalPathSoftLine> window,
   ) {
+    final group = _groups[first.start] ??= _TerminalPathLineGroup(first);
+    if (next.start <= group.end) {
+      return true;
+    }
+    final text = group.text;
+    if (text == null) {
+      return false;
+    }
+    assert(next.start == group.end + 1, 'Lines must be checked in order');
+    if (!isTerminalPathContinuationAcrossLines(
+      previousLineText: text,
+      nextLineText: next.text,
+    )) {
+      group.text = null;
+      return false;
+    }
+    group
+      ..text = _joinTerminalPathContinuationLines(text, next.text)
+      ..end = next.end;
+    return true;
+  }
+
+  /// The index in [window] of the first line of the last line's group.
+  int _groupStartIndexIn(List<_TerminalPathSoftLine> window) {
     var groupStartIndex = 0;
-    var accumulatedText = window[0].text;
     for (var i = 1; i < window.length; i++) {
-      final joined = _joinNextLine(
-        window[groupStartIndex].start,
-        accumulatedText,
-        window[i],
-      );
-      if (joined != null) {
-        accumulatedText = joined;
-      } else {
+      if (!_continuesGroup(window[groupStartIndex], window[i])) {
         groupStartIndex = i;
-        accumulatedText = window[i].text;
       }
     }
-    return (groupStartIndex: groupStartIndex, accumulatedText: accumulatedText);
+    return groupStartIndex;
   }
 
   /// Resolves the group containing [row].
@@ -2852,7 +2867,7 @@ class TerminalPathRowRangeScan {
         }
 
         final previous = softLineAt(cursor.start - 1);
-        if (_joinNextLine(previous.start, previous.text, cursor) != null ||
+        if (_continuesGroup(previous, cursor) ||
             (previous.isSingleTokenFragment && previous.canBeContinuation)) {
           backwardLines.add(previous);
           continue;
@@ -2865,7 +2880,7 @@ class TerminalPathRowRangeScan {
     final hitBackwardCap = extendBackwardTo(_maxTerminalPathContinuationLines);
 
     var window = backwardLines.reversed.toList(growable: false);
-    var (:groupStartIndex, :accumulatedText) = _resolveWindowGroup(window);
+    var groupStartIndex = _groupStartIndexIn(window);
 
     if (hitBackwardCap) {
       // Even if the initial 128-line window reset [groupStartIndex] onto a later
@@ -2879,7 +2894,7 @@ class TerminalPathRowRangeScan {
       extendBackwardTo(backwardLines.length + extraLinesNeeded);
       if (backwardLines.length > window.length) {
         window = backwardLines.reversed.toList(growable: false);
-        (:groupStartIndex, :accumulatedText) = _resolveWindowGroup(window);
+        groupStartIndex = _groupStartIndexIn(window);
         if (window.length - groupStartIndex >
             _maxTerminalPathContinuationLines) {
           return (
@@ -2892,24 +2907,22 @@ class TerminalPathRowRangeScan {
       }
     }
 
-    final startRow = window[groupStartIndex].start;
+    final firstLine = window[groupStartIndex];
 
     var groupLineCount = window.length - groupStartIndex;
     var endRow = currentLine.end;
     while (groupLineCount < _maxTerminalPathContinuationLines &&
         endRow + 1 < lineCount) {
       final nextLine = softLineAt(endRow + 1);
-      final joined = _joinNextLine(startRow, accumulatedText, nextLine);
-      if (joined == null) {
+      if (!_continuesGroup(firstLine, nextLine)) {
         break;
       }
-      accumulatedText = joined;
       endRow = nextLine.end;
       groupLineCount++;
     }
 
     return (
-      startRow: startRow,
+      startRow: firstLine.start,
       endRow: endRow,
       signatureStartRow: signatureStartRow,
       signatureEndRow: signatureEndRow,
