@@ -4,7 +4,7 @@ import 'package:test/test.dart';
 import 'package:xterm/xterm.dart';
 
 @GenerateNiceMocks([MockSpec<EscapeHandler>()])
-import 'parser_test.mocks.dart';
+import 'parser_cases.mocks.dart';
 
 void registerEscapeParserTests() {
   group('EscapeParser', () {
