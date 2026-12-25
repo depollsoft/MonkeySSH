@@ -6,6 +6,7 @@ import '../data/repositories/repositories_cases.dart';
 import '../domain/commands/save_host_command_cases.dart';
 import '../domain/services/auth_service_cases.dart';
 import '../domain/services/port_forward_browser_service_cases.dart';
+import '../domain/services/ssh_identity_cache_cases.dart';
 import '../main_bundled_licenses_cases.dart';
 import 'native_project_configuration_cases.dart';
 import 'secret_encryption_service_cases.dart';
@@ -21,6 +22,7 @@ void main() {
   registerHelpersLiveSshTerminalHelpersTests();
   registerMainBundledLicensesTests();
   registerUnitAuthServiceTests();
+  registerSshIdentityCacheTests();
   registerUnitDomainServicesPortForwardBrowserServiceTests();
   registerUnitNativeProjectConfigurationTests();
   registerUnitSecretEncryptionServiceTests();

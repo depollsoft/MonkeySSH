@@ -43,10 +43,12 @@ import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/openssh_key_generator.dart';
 import 'package:monkeyssh/domain/services/port_forward_browser_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
+import 'package:monkeyssh/domain/services/ssh_identity_cache.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/terminal_command_mark_tracker.dart';
@@ -170,6 +172,8 @@ class _AuthenticationFixture {
     required List<int> keyBytes,
     InteractiveAuthPromptHandler? promptHandler,
     HostRepository? hostRepository,
+    SshIdentityCache? identityCache,
+    int connections = 1,
   }) async {
     final fixture = _AuthenticationFixture();
     final db = AppDatabase.forTesting(NativeDatabase.memory());
@@ -181,10 +185,13 @@ class _AuthenticationFixture {
       hostname: hostname,
       hostKeyBytes: hostKeyBytes,
     );
-    final sockets = [_FakeHostKeySocket(hostKeyBytes)];
+    final sockets = [
+      for (var i = 0; i < connections; i++) _FakeHostKeySocket(hostKeyBytes),
+    ];
     var socketIndex = 0;
     when(fixture.client.close).thenAnswer((_) async {});
     fixture.service = SshService(
+      identityCache: identityCache,
       hostRepository: hostRepository,
       knownHostsRepository: knownHostsRepository,
       interactiveAuthPromptHandler: promptHandler,
@@ -9447,6 +9454,53 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         await result.closeAll();
       },
     );
+
+    test('reconnects without deriving a protected key again', () async {
+      final parsedKeys = <(String, String?)>[];
+      final fixture = await _AuthenticationFixture.create(
+        hostname: 'destination',
+        keyBytes: [1, 2, 3],
+        connections: 3,
+        identityCache: SshIdentityCache(
+          parse: (keys) {
+            parsedKeys.addAll(keys);
+            return parseOpenSshPrivateKeys(keys);
+          },
+        ),
+      );
+      final key = SshKey(
+        id: 1,
+        name: 'test',
+        keyType: 'ssh-ed25519',
+        publicKey: '',
+        privateKey: sshEd25519EncryptedPrivateKey,
+        passphrase: sshKeyFixturePassphrase,
+        createdAt: DateTime(2026),
+      );
+      final selected = SshConnectionConfig(
+        hostname: 'destination',
+        port: 22,
+        username: 'test',
+        privateKey: key.privateKey,
+        passphrase: key.passphrase,
+      );
+      final automatic = SshConnectionConfig(
+        hostname: 'destination',
+        port: 22,
+        username: 'test',
+        identityKeys: [key],
+      );
+
+      final identities = <SSHKeyPair>{};
+      for (final config in [selected, selected, automatic]) {
+        final result = await fixture.service.connect(config);
+        expect(result.success, isTrue);
+        identities.add(fixture.capturedIdentities!.single);
+        await result.closeAll();
+      }
+      expect(identities, hasLength(1));
+      expect(parsedKeys, hasLength(1));
+    });
 
     test('parses shared auto identities once for host and jump host', () async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());

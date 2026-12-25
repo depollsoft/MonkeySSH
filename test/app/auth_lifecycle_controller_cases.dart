@@ -14,6 +14,7 @@ import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_identity_cache.dart';
 
 import '../helpers/mocks.dart';
 
@@ -148,6 +149,9 @@ void registerAuthLifecycleControllerTests() {
 
         await hostRepository.getById(hostId);
         await keyRepository.getById(keyId);
+        final identityCache = container.read(sshIdentityCacheProvider);
+        await identityCache.load([('key-secret', 'passphrase-secret')]);
+        expect(identityCache.debugLength, 1);
         expect(hostRepository.debugDecryptionCacheSize, 1);
         expect(keyRepository.debugDecryptionCacheSize, 2);
 
@@ -159,6 +163,7 @@ void registerAuthLifecycleControllerTests() {
         expect(container.read(authStateProvider), AuthState.locked);
         expect(hostRepository.debugDecryptionCacheSize, 0);
         expect(keyRepository.debugDecryptionCacheSize, 0);
+        expect(identityCache.debugLength, 0);
       });
     });
   });
