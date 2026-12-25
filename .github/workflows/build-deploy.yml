@@ -100,11 +100,6 @@ on:
         type: boolean
         default: false
         description: 'Whether to run the macOS build job'
-      build-android-unsigned-aab:
-        required: false
-        type: boolean
-        default: false
-        description: 'Whether to build an unsigned Android release bundle artifact'
       build-android-apk:
         required: false
         type: boolean
@@ -115,26 +110,6 @@ on:
         type: string
         default: ''
         description: 'Optional Flutter Android target platform override, e.g. android-arm64 for fast non-deploy preview builds'
-      build-ios-unsigned-ipa:
-        required: false
-        type: boolean
-        default: false
-        description: 'Whether to package an unsigned iOS IPA artifact'
-      run-android-deploy:
-        required: false
-        type: boolean
-        default: true
-        description: 'Whether to upload Android artifacts to Play when deploy-android-to != none'
-      run-ios-deploy:
-        required: false
-        type: boolean
-        default: true
-        description: 'Whether to upload iOS artifacts to App Store Connect when deploy-ios-to != none'
-      run-macos-deploy:
-        required: false
-        type: boolean
-        default: true
-        description: 'Whether to upload macOS artifacts to App Store Connect when deploy-macos-to != none'
       android-reuse-run-id:
         required: false
         type: string
@@ -145,11 +120,6 @@ on:
         type: string
         default: ''
         description: 'Artifact name for a reusable Android AAB'
-      android-reuse-apk-artifact-name:
-        required: false
-        type: string
-        default: ''
-        description: 'Artifact name for a reusable Android APK'
       android-reuse-aab-is-unsigned:
         required: false
         type: boolean
@@ -244,18 +214,12 @@ on:
       FIREBASE_SERVICE_ACCOUNT_JSON:
         required: false
     outputs:
-      apk-artifact-id:
-        description: 'Artifact ID of the uploaded APK'
-        value: ${{ jobs.build-android.outputs.apk-artifact-id }}
       android-source-sha:
         description: 'Git SHA used for Android build checkout'
         value: ${{ jobs.build-android.outputs.source-sha }}
       ios-source-sha:
         description: 'Git SHA used for iOS build checkout'
         value: ${{ jobs.build-ios.outputs.source-sha }}
-      macos-source-sha:
-        description: 'Git SHA used for macOS build checkout'
-        value: ${{ jobs.build-macos.outputs.source-sha }}
       android-deploy-status:
         description: 'Final Android deploy status summary for preview deploy comments'
         value: ${{ jobs.deploy-status-summary.outputs.android-deploy-status }}
@@ -536,8 +500,7 @@ jobs:
       FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
       SOURCE_SHA: ${{ inputs.android-reuse-source-sha || needs.monkeymux-assets.outputs.android-source-sha || inputs.source-ref || github.sha }}
     outputs:
-      store-uploaded: ${{ inputs.run-android-deploy && (inputs.deploy-android-to == 'internal' || inputs.deploy-android-to == 'production') && steps.android-deploy.outcome == 'success' }}
-      apk-artifact-id: ${{ steps.upload-apk.outputs.artifact-id }}
+      store-uploaded: ${{ (inputs.deploy-android-to == 'internal' || inputs.deploy-android-to == 'production') && steps.android-deploy.outcome == 'success' }}
       source-sha: ${{ inputs.android-reuse-source-sha || needs.monkeymux-assets.outputs.android-source-sha || inputs.source-ref || github.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -702,26 +665,18 @@ jobs:
       # Exactly one package build applies. Play deploys sign an AAB through
       # key.properties; Firebase App Distribution serves APKs to testers
       # without a linked Play account, so it gets a release-signed universal
-      # APK; non-deploy builds produce an unsigned release or a debug AAB.
+      # APK; non-deploy builds produce an unsigned release AAB.
       - name: Build Android package
-        if: >-
-          (inputs.android-reuse-aab-artifact-name == '' &&
-           (inputs.deploy-android-to != 'none' || inputs.build-android-unsigned-aab)) ||
-          (inputs.build-android-apk && inputs.deploy-android-to == 'none' && !inputs.build-android-unsigned-aab)
+        if: inputs.android-reuse-aab-artifact-name == ''
         env:
           ANDROID_TARGET_PLATFORM: ${{ inputs.android-target-platform }}
           DEPLOY_ANDROID_TO: ${{ inputs.deploy-android-to }}
-          UNSIGNED_AAB: ${{ inputs.build-android-unsigned-aab }}
         run: |
           case "$DEPLOY_ANDROID_TO" in
             firebase) ANDROID_FLAGS=(apk --release) ;;
             none)
-              if [ "$UNSIGNED_AAB" = 'true' ]; then
-                export FLUTTY_ALLOW_UNSIGNED_RELEASE=true
-                ANDROID_FLAGS=(appbundle --release --no-tree-shake-icons)
-              else
-                ANDROID_FLAGS=(appbundle --debug --no-tree-shake-icons)
-              fi
+              export FLUTTY_ALLOW_UNSIGNED_RELEASE=true
+              ANDROID_FLAGS=(appbundle --release --no-tree-shake-icons)
               ;;
             *) ANDROID_FLAGS=(appbundle --release) ;;
           esac
@@ -755,14 +710,10 @@ jobs:
         if: inputs.build-android-apk && inputs.deploy-android-to == 'none'
         run: |
           set -euo pipefail
-          if [ "${{ inputs.build-android-unsigned-aab }}" = "true" ]; then
-            PREVIEW_AAB_PATH="$RUNNER_TEMP/app-${{ inputs.flavor }}-release-preview-signed.aab"
-            bash scripts/android_signing.sh jarsign \
-              "build/app/outputs/bundle/${{ inputs.flavor }}Release/app-${{ inputs.flavor }}-release.aab" \
-              "$PREVIEW_AAB_PATH" debug
-          else
-            PREVIEW_AAB_PATH="build/app/outputs/bundle/${{ inputs.flavor }}Debug/app-${{ inputs.flavor }}-debug.aab"
-          fi
+          PREVIEW_AAB_PATH="$RUNNER_TEMP/app-${{ inputs.flavor }}-release-preview-signed.aab"
+          bash scripts/android_signing.sh jarsign \
+            "build/app/outputs/bundle/${{ inputs.flavor }}Release/app-${{ inputs.flavor }}-release.aab" \
+            "$PREVIEW_AAB_PATH" debug
           bash scripts/android_signing.sh universal-apk "$PREVIEW_AAB_PATH" \
             "build/app/outputs/flutter-apk/android-apk-${BUILD_FLAVOR}-${BUILD_NAME}-${BUILD_NUMBER}.apk" debug
 
@@ -774,15 +725,6 @@ jobs:
           run-id: ${{ inputs.android-reuse-run-id }}
           name: ${{ inputs.android-reuse-aab-artifact-name }}
           path: build/app/outputs/bundle/${{ inputs.flavor }}Release
-
-      - name: Download reusable APK artifact
-        if: inputs.android-reuse-apk-artifact-name != ''
-        uses: actions/download-artifact@v8.0.2
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.android-reuse-run-id }}
-          name: ${{ inputs.android-reuse-apk-artifact-name }}
-          path: build/app/outputs/flutter-apk
 
       - name: Sign reusable unsigned AAB
         if: inputs.deploy-android-to != 'none' && inputs.android-reuse-aab-artifact-name != '' && inputs.android-reuse-aab-is-unsigned
@@ -818,7 +760,7 @@ jobs:
 
           retention-days: 7
       - name: Upload unsigned AAB artifact
-        if: inputs.build-android-unsigned-aab && inputs.android-reuse-aab-artifact-name == '' && inputs.deploy-android-to == 'none'
+        if: inputs.android-reuse-aab-artifact-name == '' && inputs.deploy-android-to == 'none'
         uses: actions/upload-artifact@v7.0.2
         with:
           compression-level: 0
@@ -827,7 +769,6 @@ jobs:
 
           retention-days: 7
       - name: Upload APK artifact
-        id: upload-apk
         if: inputs.build-android-apk && inputs.deploy-android-to == 'none'
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -845,7 +786,7 @@ jobs:
 
       - name: Start Android GitHub deployment
         id: start-android-deployment
-        if: inputs.deploy-android-to != 'none' && inputs.run-android-deploy
+        if: inputs.deploy-android-to != 'none'
         continue-on-error: true
         uses: $/.github/actions/deployment-status
         with:
@@ -858,7 +799,7 @@ jobs:
           environment-url: ${{ inputs.deploy-android-to == 'production' && 'https://play.google.com/store/apps/details?id=xyz.depollsoft.monkeyssh' || '' }}
 
       - name: Validate Play Store service account
-        if: inputs.deploy-android-to != 'none' && inputs.deploy-android-to != 'firebase' && inputs.run-android-deploy
+        if: inputs.deploy-android-to != 'none' && inputs.deploy-android-to != 'firebase'
         env:
           PLAY_STORE_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT_JSON }}
         run: |
@@ -868,7 +809,7 @@ jobs:
           fi
 
       - name: Validate Firebase App Distribution credentials
-        if: inputs.deploy-android-to == 'firebase' && inputs.run-android-deploy
+        if: inputs.deploy-android-to == 'firebase'
         env:
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
         run: |
@@ -878,34 +819,33 @@ jobs:
           fi
 
       - name: Setup Ruby for Play deployment
-        if: inputs.deploy-android-to != 'none' && inputs.run-android-deploy
+        if: inputs.deploy-android-to != 'none'
         uses: ruby/setup-ruby@v1.345.0
         with:
           ruby-version: '3.3'
           bundler-cache: true
 
       - name: Download published store assets
-        if: inputs.deploy-android-to != 'none' && inputs.run-android-deploy && inputs.sync-metadata
+        if: inputs.deploy-android-to != 'none' && inputs.sync-metadata
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x scripts/store_assets.sh
           scripts/store_assets.sh download
 
       - name: Refresh Play Store icon metadata
-        if: inputs.deploy-android-to != 'none' && inputs.run-android-deploy && inputs.sync-metadata
+        if: inputs.deploy-android-to != 'none' && inputs.sync-metadata
         run: |
           python -m pip install --quiet Pillow
           python scripts/sync_play_store_icons.py
 
       - name: Validate Play Store metadata
-        if: inputs.deploy-android-to != 'none' && inputs.run-android-deploy && inputs.sync-metadata
+        if: inputs.deploy-android-to != 'none' && inputs.sync-metadata
         run: |
           python3 scripts/validate_play_store_metadata.py ${{ inputs.flavor }}
 
       - name: Run Fastlane
         id: android-deploy
-        if: inputs.deploy-android-to != 'none' && inputs.run-android-deploy
+        if: inputs.deploy-android-to != 'none'
         env:
           PLAY_STORE_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT_JSON }}
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
@@ -942,7 +882,7 @@ jobs:
           fi
 
       - name: Finish Android GitHub deployment
-        if: always() && inputs.deploy-android-to != 'none' && inputs.run-android-deploy && steps.start-android-deployment.outputs['deployment-id'] != ''
+        if: always() && inputs.deploy-android-to != 'none' && steps.start-android-deployment.outputs['deployment-id'] != ''
         continue-on-error: true
         uses: $/.github/actions/deployment-status
         with:
@@ -985,7 +925,7 @@ jobs:
       SOURCE_SHA: ${{ inputs.ios-reuse-source-sha || needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
     outputs:
       deployment-id: ${{ steps.start-ios-deployment.outputs.deployment-id }}
-      store-uploaded: ${{ inputs.run-ios-deploy && (inputs.deploy-ios-to == 'testflight' || inputs.deploy-ios-to == 'appstore') && steps.ios-deploy.outcome == 'success' }}
+      store-uploaded: ${{ (inputs.deploy-ios-to == 'testflight' || inputs.deploy-ios-to == 'appstore') && steps.ios-deploy.outcome == 'success' }}
       source-sha: ${{ inputs.ios-reuse-source-sha || needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -1107,7 +1047,6 @@ jobs:
           phase: build
           platform: ios
           compilation-limit-kib: 3145728
-          workspace-limit-kib: 2097152
           compilation-key: ${{ steps.apple-cache.outputs.compilation-key }}
           compilation-hit: ${{ steps.apple-cache.outputs.compilation-hit }}
           workspace-key: ${{ steps.apple-cache.outputs.workspace-key }}
@@ -1123,7 +1062,7 @@ jobs:
           retention-days: 3
 
       - name: Package unsigned IPA
-        if: inputs.build-ios-unsigned-ipa && inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none'
+        if: inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none'
         run: |
           APP_PATH=$(find build/ios/iphoneos -maxdepth 1 -name '*.app' -type d -print -quit)
           if [ -z "$APP_PATH" ]; then
@@ -1200,7 +1139,7 @@ jobs:
         run: python3 scripts/fetch_pr_commits.py
 
       - name: Validate Firebase App Distribution credentials
-        if: inputs.deploy-ios-to == 'firebase' && inputs.run-ios-deploy
+        if: inputs.deploy-ios-to == 'firebase'
         env:
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
         run: |
@@ -1211,7 +1150,7 @@ jobs:
 
       - name: Start iOS GitHub deployment
         id: start-ios-deployment
-        if: inputs.deploy-ios-to != 'none' && inputs.run-ios-deploy
+        if: inputs.deploy-ios-to != 'none'
         continue-on-error: true
         uses: $/.github/actions/deployment-status
         with:
@@ -1223,11 +1162,10 @@ jobs:
           production-environment: ${{ inputs.deploy-ios-to == 'appstore' }}
 
       - name: Download published store assets
-        if: inputs.deploy-ios-to != 'none' && inputs.run-ios-deploy && inputs.sync-metadata
+        if: inputs.deploy-ios-to != 'none' && inputs.sync-metadata
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x scripts/store_assets.sh
           scripts/store_assets.sh download
 
       - name: Archive, sign & deploy via Fastlane
@@ -1300,32 +1238,28 @@ jobs:
             REUSED_IPA_PATH="$SIGNED_IPA_PATH"
           fi
 
-          if [ "${{ inputs.run-ios-deploy }}" = "true" ]; then
-            if [ "${{ inputs.deploy-ios-to }}" = "firebase" ]; then
-              bundle exec fastlane firebase scheme:"$SCHEME" ipa_path:"$REUSED_IPA_PATH"
-            elif [ "${{ inputs.deploy-ios-to }}" = "testflight" ]; then
-              bundle exec fastlane beta scheme:"$SCHEME" skip_metadata:"$SKIP_META" ipa_path:"$REUSED_IPA_PATH"
-            elif [ "${{ inputs.deploy-ios-to }}" = "appstore" ]; then
-              APP_STORE_VERSION_OUTPUT="$RUNNER_TEMP/app-store-release-version"
-              bundle exec ruby ../scripts/resolve_next_app_store_patch_version.rb \
-                "$FLUTTY_BUILD_NAME" \
-                xyz.depollsoft.monkeyssh \
-                "$APP_STORE_VERSION_OUTPUT" \
-                "$FLUTTY_BUILD_NAME" \
-                prepare
-              PREPARED_VERSION="$(cat "$APP_STORE_VERSION_OUTPUT")"
-              if [ "$PREPARED_VERSION" != "$FLUTTY_BUILD_NAME" ]; then
-                echo "::error title=App Store version mismatch::Prepared $PREPARED_VERSION but built $FLUTTY_BUILD_NAME."
-                exit 1
-              fi
-              bundle exec fastlane release scheme:"$SCHEME" skip_metadata:"$SKIP_META" ipa_path:"$REUSED_IPA_PATH"
+          if [ "${{ inputs.deploy-ios-to }}" = "firebase" ]; then
+            bundle exec fastlane firebase scheme:"$SCHEME" ipa_path:"$REUSED_IPA_PATH"
+          elif [ "${{ inputs.deploy-ios-to }}" = "testflight" ]; then
+            bundle exec fastlane beta scheme:"$SCHEME" skip_metadata:"$SKIP_META" ipa_path:"$REUSED_IPA_PATH"
+          elif [ "${{ inputs.deploy-ios-to }}" = "appstore" ]; then
+            APP_STORE_VERSION_OUTPUT="$RUNNER_TEMP/app-store-release-version"
+            bundle exec ruby ../scripts/resolve_next_app_store_patch_version.rb \
+              "$FLUTTY_BUILD_NAME" \
+              xyz.depollsoft.monkeyssh \
+              "$APP_STORE_VERSION_OUTPUT" \
+              "$FLUTTY_BUILD_NAME" \
+              prepare
+            PREPARED_VERSION="$(cat "$APP_STORE_VERSION_OUTPUT")"
+            if [ "$PREPARED_VERSION" != "$FLUTTY_BUILD_NAME" ]; then
+              echo "::error title=App Store version mismatch::Prepared $PREPARED_VERSION but built $FLUTTY_BUILD_NAME."
+              exit 1
             fi
-          elif [ -z "$REUSED_IPA_PATH" ]; then
-            bundle exec fastlane build_ipa scheme:"$SCHEME"
+            bundle exec fastlane release scheme:"$SCHEME" skip_metadata:"$SKIP_META" ipa_path:"$REUSED_IPA_PATH"
           fi
 
       - name: Upload TestFlight follow-up metadata
-        if: inputs.deploy-ios-to == 'testflight' && inputs.run-ios-deploy
+        if: inputs.deploy-ios-to == 'testflight'
         uses: actions/upload-artifact@v7.0.2
         with:
           compression-level: 0
@@ -1335,7 +1269,7 @@ jobs:
           retention-days: 7
 
       - name: Finish iOS GitHub deployment
-        if: always() && inputs.deploy-ios-to != 'none' && inputs.run-ios-deploy && steps.start-ios-deployment.outputs['deployment-id'] != ''
+        if: always() && inputs.deploy-ios-to != 'none' && steps.start-ios-deployment.outputs['deployment-id'] != ''
         continue-on-error: true
         uses: $/.github/actions/deployment-status
         with:
@@ -1380,7 +1314,7 @@ jobs:
 
           retention-days: 7
       - name: Upload unsigned IPA artifact
-        if: inputs.build-ios-unsigned-ipa && inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none'
+        if: inputs.ios-reuse-ipa-artifact-name == '' && inputs.deploy-ios-to == 'none'
         uses: actions/upload-artifact@v7.0.2
         with:
           path: build/ios/ipa/ios-unsigned-${{ inputs.flavor }}-${{ inputs.build-name }}-${{ inputs.build-number }}-${{ env.SOURCE_SHA }}.ipa
@@ -1390,7 +1324,7 @@ jobs:
   finish-testflight:
     name: Finish TestFlight Distribution
     needs: build-ios
-    if: ${{ !cancelled() && inputs.build-ios && inputs.deploy-ios-to == 'testflight' && inputs.run-ios-deploy && needs.build-ios.outputs.store-uploaded == 'true' }}
+    if: ${{ !cancelled() && inputs.build-ios && inputs.deploy-ios-to == 'testflight' && needs.build-ios.outputs.store-uploaded == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -1452,12 +1386,10 @@ jobs:
       FLUTTY_PR_TITLE: ${{ inputs.pr-title }}
       FLUTTY_DIAGNOSTICS_ENABLED: ${{ inputs.enable-diagnostics || inputs.pr-number != '' }}
       FLUTTY_FIREBASE_ENABLED: 'false'
-      FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
       SOURCE_SHA: ${{ needs.monkeymux-assets.outputs.macos-source-sha || inputs.source-ref || github.sha }}
     outputs:
       deployment-id: ${{ steps.start-macos-deployment.outputs.deployment-id }}
-      store-uploaded: ${{ inputs.run-macos-deploy && (inputs.deploy-macos-to == 'testflight' || inputs.deploy-macos-to == 'appstore') && steps.macos-deploy.outcome == 'success' }}
-      source-sha: ${{ needs.monkeymux-assets.outputs.macos-source-sha || inputs.source-ref || github.sha }}
+      store-uploaded: ${{ (inputs.deploy-macos-to == 'testflight' || inputs.deploy-macos-to == 'appstore') && steps.macos-deploy.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1492,25 +1424,13 @@ jobs:
           phase: swiftpm
           restore-swiftpm: true
 
-      - name: Restore Apple build caches
-        id: apple-cache
-        background: true
-        uses: $/.github/actions/apple-cache-restore
-        with:
-          phase: build
-          platform: macos
-          configuration: release-arm64
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          dependency-fingerprint: ${{ hashFiles('pubspec.lock', 'macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
-          restore-build: ${{ inputs.deploy-macos-to == 'none' }}
-
       - uses: $/.github/actions/flutter-setup
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: macos-arm64 macos-x64
 
       - name: Wait for caches
-        wait: [spm-cache, apple-cache]
+        wait: [spm-cache]
 
       - uses: ruby/setup-ruby@v1.345.0
         if: inputs.deploy-macos-to != 'none'
@@ -1521,20 +1441,12 @@ jobs:
       - name: Build or configure macOS
         id: macos-build
         shell: bash
-        env:
-          DEPLOY_MACOS_TO: ${{ inputs.deploy-macos-to }}
+        # Fastlane archives below. Generate Xcode config without compiling the
+        # application twice.
         run: |
-          EXTRA_FLAGS=()
-          if [ "$DEPLOY_MACOS_TO" = "none" ]; then
-            EXTRA_FLAGS+=(--no-tree-shake-icons --verbose)
-          else
-            # Fastlane archives deploy builds below. Generate Xcode config
-            # without compiling the application twice.
-            EXTRA_FLAGS+=(--config-only)
-          fi
           flutter build macos \
             --release \
-            "${EXTRA_FLAGS[@]}" \
+            --config-only \
             --build-name="$BUILD_NAME" \
             --build-number="$BUILD_NUMBER" \
             --dart-define=FLUTTY_PR_NUMBER="$FLUTTY_PR_NUMBER" \
@@ -1542,19 +1454,6 @@ jobs:
             --dart-define=FLUTTY_DIAGNOSTICS_ENABLED="$FLUTTY_DIAGNOSTICS_ENABLED" \
             --dart-define=FLUTTY_FIREBASE_ENABLED="$FLUTTY_FIREBASE_ENABLED" \
             2>&1 | tee "$RUNNER_TEMP/macos-build.log"
-
-      - name: Save Apple build caches
-        if: inputs.deploy-macos-to == 'none' && steps.apple-cache.outcome == 'success'
-        uses: $/.github/actions/apple-cache-save
-        with:
-          phase: build
-          platform: macos
-          compilation-limit-kib: 5242880
-          workspace-limit-kib: 2097152
-          compilation-key: ${{ steps.apple-cache.outputs.compilation-key }}
-          compilation-hit: ${{ steps.apple-cache.outputs.compilation-hit }}
-          workspace-key: ${{ steps.apple-cache.outputs.workspace-key }}
-          workspace-hit: ${{ steps.apple-cache.outputs.workspace-hit }}
 
       - name: Upload macOS build diagnostics
         if: failure() && steps.macos-build.outcome != 'skipped'
@@ -1575,7 +1474,7 @@ jobs:
 
       - name: Start macOS GitHub deployment
         id: start-macos-deployment
-        if: inputs.deploy-macos-to != 'none' && inputs.run-macos-deploy
+        if: inputs.deploy-macos-to != 'none'
         continue-on-error: true
         uses: $/.github/actions/deployment-status
         with:
@@ -1586,11 +1485,10 @@ jobs:
           production-environment: ${{ inputs.deploy-macos-to == 'appstore' }}
 
       - name: Download published store assets
-        if: inputs.deploy-macos-to == 'appstore' && inputs.run-macos-deploy && inputs.sync-metadata
+        if: inputs.deploy-macos-to == 'appstore' && inputs.sync-metadata
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x scripts/store_assets.sh
           scripts/store_assets.sh download
 
       - name: Archive, sign & deploy macOS via Fastlane
@@ -1617,31 +1515,27 @@ jobs:
           cd macos
           SCHEME="${{ inputs.flavor == 'private' && 'Private' || 'Production' }}"
           SKIP_META=${{ inputs.sync-metadata && 'false' || 'true' }}
-          if [ "${{ inputs.run-macos-deploy }}" = "true" ]; then
-            if [ "${{ inputs.deploy-macos-to }}" = "testflight" ]; then
-              bundle exec fastlane beta scheme:"$SCHEME"
-            elif [ "${{ inputs.deploy-macos-to }}" = "appstore" ]; then
-              APP_STORE_VERSION_OUTPUT="$RUNNER_TEMP/macos-app-store-release-version"
-              bundle exec ruby ../scripts/resolve_next_app_store_patch_version.rb \
-                "$FLUTTY_BUILD_NAME" \
-                xyz.depollsoft.monkeyssh \
-                "$APP_STORE_VERSION_OUTPUT" \
-                "$FLUTTY_BUILD_NAME" \
-                prepare \
-                MAC_OS
-              PREPARED_VERSION="$(cat "$APP_STORE_VERSION_OUTPUT")"
-              if [ "$PREPARED_VERSION" != "$FLUTTY_BUILD_NAME" ]; then
-                echo "::error title=Mac App Store version mismatch::Prepared $PREPARED_VERSION but built $FLUTTY_BUILD_NAME."
-                exit 1
-              fi
-              bundle exec fastlane release scheme:"$SCHEME" skip_metadata:"$SKIP_META"
+          if [ "${{ inputs.deploy-macos-to }}" = "testflight" ]; then
+            bundle exec fastlane beta scheme:"$SCHEME"
+          elif [ "${{ inputs.deploy-macos-to }}" = "appstore" ]; then
+            APP_STORE_VERSION_OUTPUT="$RUNNER_TEMP/macos-app-store-release-version"
+            bundle exec ruby ../scripts/resolve_next_app_store_patch_version.rb \
+              "$FLUTTY_BUILD_NAME" \
+              xyz.depollsoft.monkeyssh \
+              "$APP_STORE_VERSION_OUTPUT" \
+              "$FLUTTY_BUILD_NAME" \
+              prepare \
+              MAC_OS
+            PREPARED_VERSION="$(cat "$APP_STORE_VERSION_OUTPUT")"
+            if [ "$PREPARED_VERSION" != "$FLUTTY_BUILD_NAME" ]; then
+              echo "::error title=Mac App Store version mismatch::Prepared $PREPARED_VERSION but built $FLUTTY_BUILD_NAME."
+              exit 1
             fi
-          else
-            bundle exec fastlane build_pkg scheme:"$SCHEME"
+            bundle exec fastlane release scheme:"$SCHEME" skip_metadata:"$SKIP_META"
           fi
 
       - name: Upload macOS TestFlight follow-up metadata
-        if: inputs.deploy-macos-to == 'testflight' && inputs.run-macos-deploy
+        if: inputs.deploy-macos-to == 'testflight'
         uses: actions/upload-artifact@v7.0.2
         with:
           compression-level: 0
@@ -1651,7 +1545,7 @@ jobs:
           retention-days: 7
 
       - name: Finish macOS GitHub deployment
-        if: always() && inputs.deploy-macos-to != 'none' && inputs.run-macos-deploy && steps.start-macos-deployment.outputs['deployment-id'] != ''
+        if: always() && inputs.deploy-macos-to != 'none' && steps.start-macos-deployment.outputs['deployment-id'] != ''
         continue-on-error: true
         uses: $/.github/actions/deployment-status
         with:
@@ -1692,7 +1586,7 @@ jobs:
   finish-macos-testflight:
     name: Finish macOS TestFlight Distribution
     needs: build-macos
-    if: ${{ !cancelled() && inputs.build-macos && inputs.deploy-macos-to == 'testflight' && inputs.run-macos-deploy && needs.build-macos.outputs.store-uploaded == 'true' }}
+    if: ${{ !cancelled() && inputs.build-macos && inputs.deploy-macos-to == 'testflight' && needs.build-macos.outputs.store-uploaded == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -1750,96 +1644,81 @@ jobs:
           BUILD_ANDROID_ENABLED: ${{ inputs.build-android }}
           BUILD_IOS_ENABLED: ${{ inputs.build-ios }}
           BUILD_MACOS_ENABLED: ${{ inputs.build-macos }}
-          RUN_ANDROID_DEPLOY: ${{ inputs.run-android-deploy }}
-          RUN_IOS_DEPLOY: ${{ inputs.run-ios-deploy }}
-          RUN_MACOS_DEPLOY: ${{ inputs.run-macos-deploy }}
           ANDROID_TARGET: ${{ inputs.deploy-android-to }}
           IOS_TARGET: ${{ inputs.deploy-ios-to }}
           MACOS_TARGET: ${{ inputs.deploy-macos-to }}
           ANDROID_RESULT: ${{ needs.build-android.result }}
-          IOS_RESULT: ${{ inputs.deploy-ios-to == 'testflight' && inputs.run-ios-deploy && needs.build-ios.result == 'success' && needs.finish-testflight.result || needs.build-ios.result }}
-          MACOS_RESULT: ${{ inputs.deploy-macos-to == 'testflight' && inputs.run-macos-deploy && needs.build-macos.result == 'success' && needs.finish-macos-testflight.result || needs.build-macos.result }}
+          IOS_RESULT: ${{ inputs.deploy-ios-to == 'testflight' && needs.build-ios.result == 'success' && needs.finish-testflight.result || needs.build-ios.result }}
+          MACOS_RESULT: ${{ inputs.deploy-macos-to == 'testflight' && needs.build-macos.result == 'success' && needs.finish-macos-testflight.result || needs.build-macos.result }}
         run: |
           android_status=''
           if [ "$BUILD_ANDROID_ENABLED" = 'true' ] && [ "$ANDROID_TARGET" != 'none' ]; then
-            if [ "$RUN_ANDROID_DEPLOY" != 'true' ]; then
-              android_status='⏭️ Android deploy skipped (run-android-deploy=false)'
-            else
-              case "$ANDROID_RESULT" in
-                success)
-                  if [ "$ANDROID_TARGET" = 'production' ]; then
-                    android_status='✅ Deployed to Play production'
-                  elif [ "$ANDROID_TARGET" = 'firebase' ]; then
-                    android_status='✅ Distributed via Firebase App Distribution'
-                  else
-                    android_status='✅ Deployed to Play internal'
-                  fi
-                  ;;
-                cancelled)
-                  android_status='⛔ Android deploy cancelled'
-                  ;;
-                skipped)
-                  android_status='⏭️ Android deploy skipped'
-                  ;;
-                *)
-                  android_status='❌ Android deploy failed'
-                  ;;
-              esac
-            fi
+            case "$ANDROID_RESULT" in
+              success)
+                if [ "$ANDROID_TARGET" = 'production' ]; then
+                  android_status='✅ Deployed to Play production'
+                elif [ "$ANDROID_TARGET" = 'firebase' ]; then
+                  android_status='✅ Distributed via Firebase App Distribution'
+                else
+                  android_status='✅ Deployed to Play internal'
+                fi
+                ;;
+              cancelled)
+                android_status='⛔ Android deploy cancelled'
+                ;;
+              skipped)
+                android_status='⏭️ Android deploy skipped'
+                ;;
+              *)
+                android_status='❌ Android deploy failed'
+                ;;
+            esac
           fi
 
           ios_status=''
           if [ "$BUILD_IOS_ENABLED" = 'true' ] && [ "$IOS_TARGET" != 'none' ]; then
-            if [ "$RUN_IOS_DEPLOY" != 'true' ]; then
-              ios_status='⏭️ iOS deploy skipped (run-ios-deploy=false)'
-            else
-              case "$IOS_RESULT" in
-                success)
-                  if [ "$IOS_TARGET" = 'appstore' ]; then
-                    ios_status='✅ Uploaded to App Store Connect'
-                  elif [ "$IOS_TARGET" = 'firebase' ]; then
-                    ios_status='✅ Distributed via Firebase App Distribution'
-                  else
-                    ios_status='✅ Uploaded to TestFlight'
-                  fi
-                  ;;
-                cancelled)
-                  ios_status='⛔ iOS deploy cancelled'
-                  ;;
-                skipped)
-                  ios_status='⏭️ iOS deploy skipped'
-                  ;;
-                *)
-                  ios_status='❌ iOS deploy failed'
-                  ;;
-              esac
-            fi
+            case "$IOS_RESULT" in
+              success)
+                if [ "$IOS_TARGET" = 'appstore' ]; then
+                  ios_status='✅ Uploaded to App Store Connect'
+                elif [ "$IOS_TARGET" = 'firebase' ]; then
+                  ios_status='✅ Distributed via Firebase App Distribution'
+                else
+                  ios_status='✅ Uploaded to TestFlight'
+                fi
+                ;;
+              cancelled)
+                ios_status='⛔ iOS deploy cancelled'
+                ;;
+              skipped)
+                ios_status='⏭️ iOS deploy skipped'
+                ;;
+              *)
+                ios_status='❌ iOS deploy failed'
+                ;;
+            esac
           fi
 
           macos_status=''
           if [ "$BUILD_MACOS_ENABLED" = 'true' ] && [ "$MACOS_TARGET" != 'none' ]; then
-            if [ "$RUN_MACOS_DEPLOY" != 'true' ]; then
-              macos_status='⏭️ macOS deploy skipped (run-macos-deploy=false)'
-            else
-              case "$MACOS_RESULT" in
-                success)
-                  if [ "$MACOS_TARGET" = 'appstore' ]; then
-                    macos_status='✅ Uploaded to Mac App Store Connect'
-                  else
-                    macos_status='✅ Uploaded to macOS TestFlight'
-                  fi
-                  ;;
-                cancelled)
-                  macos_status='⛔ macOS deploy cancelled'
-                  ;;
-                skipped)
-                  macos_status='⏭️ macOS deploy skipped'
-                  ;;
-                *)
-                  macos_status='❌ macOS deploy failed'
-                  ;;
-              esac
-            fi
+            case "$MACOS_RESULT" in
+              success)
+                if [ "$MACOS_TARGET" = 'appstore' ]; then
+                  macos_status='✅ Uploaded to Mac App Store Connect'
+                else
+                  macos_status='✅ Uploaded to macOS TestFlight'
+                fi
+                ;;
+              cancelled)
+                macos_status='⛔ macOS deploy cancelled'
+                ;;
+              skipped)
+                macos_status='⏭️ macOS deploy skipped'
+                ;;
+              *)
+                macos_status='❌ macOS deploy failed'
+                ;;
+            esac
           fi
 
           echo "android-deploy-status=$android_status" >> "$GITHUB_OUTPUT"

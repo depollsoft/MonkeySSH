@@ -174,7 +174,6 @@ jobs:
             > Build triggered by ${{ github.event.pull_request.head.sha }}
             <!-- preview-build-source-sha:${{ github.event.pull_request.head.sha }} -->
             <!-- preview-build-name:${{ needs.compute-version.outputs.build-name }} -->
-            <!-- preview-build-codename:${{ needs.compute-version.outputs.build-codename }} -->
             <!-- preview-build-number:${{ needs.compute-version.outputs.build-number }} -->
             <!-- preview-build-run-id:${{ github.run_id }} -->
 
@@ -215,7 +214,6 @@ jobs:
       build-ios: false
       build-android: true
       android-runner: ubicloud-standard-8
-      build-android-unsigned-aab: true
       android-target-platform: android-arm64
     secrets:
       FIREBASE_ANDROID_PRIVATE_GOOGLE_SERVICES_JSON: ${{ secrets.FIREBASE_ANDROID_PRIVATE_GOOGLE_SERVICES_JSON }}
@@ -319,6 +317,5 @@ jobs:
             > Build triggered by ${{ github.event.pull_request.head.sha }}
             <!-- preview-build-source-sha:${{ github.event.pull_request.head.sha }} -->
             <!-- preview-build-name:${{ needs.compute-version.outputs.build-name }} -->
-            <!-- preview-build-codename:${{ needs.compute-version.outputs.build-codename }} -->
             <!-- preview-build-number:${{ needs.compute-version.outputs.build-number }} -->
             <!-- preview-build-run-id:${{ github.run_id }} -->

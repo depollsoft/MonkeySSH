@@ -28,10 +28,6 @@ inputs:
     description: Optional URL for the deployed environment.
     required: false
     default: ''
-  log-url:
-    description: Optional URL for deployment logs.
-    required: false
-    default: ''
   transient-environment:
     description: Whether this deployment is for a temporary environment.
     required: false
@@ -40,10 +36,6 @@ inputs:
     description: Whether this deployment is for a production environment.
     required: false
     default: 'false'
-  auto-inactive:
-    description: Whether successful deployments should mark prior deployments inactive.
-    required: false
-    default: 'true'
 
 outputs:
   deployment-id:
@@ -64,10 +56,8 @@ runs:
         DEPLOYMENT_STATE: ${{ inputs.state }}
         DEPLOYMENT_DESCRIPTION: ${{ inputs.description }}
         DEPLOYMENT_ENVIRONMENT_URL: ${{ inputs.environment-url }}
-        DEPLOYMENT_LOG_URL: ${{ inputs.log-url }}
         DEPLOYMENT_TRANSIENT_ENVIRONMENT: ${{ inputs.transient-environment }}
         DEPLOYMENT_PRODUCTION_ENVIRONMENT: ${{ inputs.production-environment }}
-        DEPLOYMENT_AUTO_INACTIVE: ${{ inputs.auto-inactive }}
       with:
         script: |
           const owner = context.repo.owner;
@@ -87,33 +77,12 @@ runs:
           const ref = read('DEPLOYMENT_REF');
           const deploymentIdInput = read('DEPLOYMENT_ID');
           const environmentUrl = read('DEPLOYMENT_ENVIRONMENT_URL');
-          const logUrl =
-            read('DEPLOYMENT_LOG_URL') ||
-            `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+          const logUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
           const description = shorten(read('DEPLOYMENT_DESCRIPTION'));
-          const stateAliases = new Map([
-            ['cancelled', 'failure'],
-            ['canceled', 'failure'],
-            ['skipped', 'inactive'],
-          ]);
-          const allowedStates = new Set([
-            'error',
-            'failure',
-            'inactive',
-            'in_progress',
-            'pending',
-            'queued',
-            'success',
-          ]);
-          const requestedState = read('DEPLOYMENT_STATE');
-          const state = stateAliases.get(requestedState) || requestedState;
+          const state = read('DEPLOYMENT_STATE');
 
           if (!environment) {
             core.setFailed('deployment environment is required');
-            return;
-          }
-          if (!allowedStates.has(state)) {
-            core.setFailed(`unsupported deployment state: ${requestedState}`);
             return;
           }
 
@@ -123,7 +92,7 @@ runs:
               repo,
               deployment_id: Number(deploymentId),
               state,
-              auto_inactive: state === 'success' && parseBoolean(read('DEPLOYMENT_AUTO_INACTIVE')),
+              auto_inactive: state === 'success',
               log_url: logUrl,
             };
 

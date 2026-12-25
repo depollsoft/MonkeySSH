@@ -36,7 +36,7 @@ on:
 
 permissions:
   contents: read
-  actions: write
+  actions: read
 
 concurrency:
   group: publish-store-assets
@@ -88,7 +88,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x scripts/store_assets.sh
           scripts/store_assets.sh download
 
       - name: Install media validation dependencies
@@ -116,7 +115,6 @@ jobs:
 
       - name: Package store-assets artifact archive
         run: |
-          chmod +x scripts/store_assets.sh
           scripts/store_assets.sh package \
             --output "$RUNNER_TEMP/store-assets.tar.gz" \
             --require-screenshots
@@ -196,7 +194,7 @@ jobs:
     if: needs.publish.outputs.sync == 'true'
     permissions:
       contents: read
-      actions: write
+      actions: read
       deployments: write
     uses: ./.github/workflows/sync-metadata.yml
     with:

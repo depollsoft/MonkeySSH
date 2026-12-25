@@ -220,7 +220,6 @@ class DeploymentContractsTest(unittest.TestCase):
         jobs = self.workflows['deploy-private.yml']['jobs']
         for platform, artifact in [('android', 'aab'), ('ios', 'ipa')]:
             producer = jobs[f'build-{platform}']['with']
-            self.assertTrue(producer[f'build-{platform}-unsigned-{artifact}'])
             self.assertNotIn(f'{platform}-reuse-run-id', producer)
             consumers = [jobs[f'distribute-{platform}-{channel}'] for channel in ['store', 'firebase']]
             for consumer in consumers:
