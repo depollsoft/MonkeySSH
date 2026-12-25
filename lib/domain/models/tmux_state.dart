@@ -1501,11 +1501,14 @@ String? agentSessionIdFromLaunchCommand(
   required AgentLaunchTool tool,
 }) => agentDescriptorFor(tool).resume.extractSessionId(value);
 
+final _windowsPathRoot = RegExp(r'^(?:[A-Za-z]:[\\/]|\\\\)');
+final _windowsSeparator = RegExp(r'[\\/]');
+
 String? _windowContextLabelFromPath(String? value) {
   final trimmed = value?.trim();
   if (trimmed == null || trimmed.isEmpty) return null;
   final parts = trimmed
-      .split('/')
+      .split(_windowsPathRoot.hasMatch(trimmed) ? _windowsSeparator : '/')
       .where((part) => part.isNotEmpty && part != '.' && part != '~')
       .toList(growable: false);
   if (parts.isEmpty) return null;
