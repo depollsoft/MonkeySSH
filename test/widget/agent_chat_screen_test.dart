@@ -7035,7 +7035,7 @@ void main() {
       expect(chatOffersLatest(tester), isFalse);
     });
 
-    testWidgets('opens a subagent that only its earlier part has', (
+    testWidgets('opens a subagent with its earlier part and what it does now', (
       tester,
     ) async {
       start(
@@ -7049,16 +7049,37 @@ void main() {
       await tester.tap(find.text('Scout').first);
       await tester.pumpAndSettle();
       expect(find.byType(AcpSubagentWindow), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byType(AcpSubagentWindow),
-          matching: find.textContaining(
-            'Found it long ago',
-            findRichText: true,
-          ),
-        ),
-        findsWidgets,
+      Finder said(String text) => find.descendant(
+        of: find.byType(AcpSubagentWindow),
+        matching: find.textContaining(text, findRichText: true),
       );
+      expect(said('Found it long ago'), findsWidgets);
+
+      // The newest messages, which the chat does not show now, get the rest.
+      FakeHistoryHost.apply(
+        live,
+        host.addSubagentAnswer(title: 'Scout', answer: 'Found another'),
+      );
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            FakeHistoryHost.session(live.snapshot()).copyWith(
+              childStates: {
+                'Scout': (
+                  title: 'Scout',
+                  description: null,
+                  status: 'running',
+                  canCancel: false,
+                  stopping: false,
+                ),
+              },
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(said('Found it long ago'), findsWidgets);
+      expect(said('Found another'), findsWidgets);
     });
 
     testWidgets('waits for its connection', (tester) async {

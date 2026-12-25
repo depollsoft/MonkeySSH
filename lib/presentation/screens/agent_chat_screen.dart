@@ -3887,18 +3887,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
   }
 
-  /// Whether the live timeline has the subagent, and not only what the thread
-  /// shows of the earlier history.
-  bool _isLiveSubagent(String launchId) {
-    final session = _lastSession;
-    return session == null ||
-        identical(_lastEntries, _lastLiveEntries) ||
-        acpSessionSubagents(
-          session,
-          _lastLiveEntries ?? const [],
-        ).any((agent) => agent.launchToolCallId == launchId);
-  }
-
   void _openSubagent(
     ui.AcpSubagentTranscriptEntry agent, {
     AcpThreadSearchFocus? focus,
@@ -3950,7 +3938,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         fallbackAgentLabel: selected.agentLabel,
         fallbackAgentProviderId: selected.agentProviderId,
         fallbackModelLabel: selected.modelLabel,
-        earlierAgent: _isLiveSubagent(selectedId) ? null : selected,
+        withHistory: _history.subagent(selectedId),
         initiallyFollowTail: windowFocus == null,
         buildThread: (conversation, followTail, setFollowing) => _withChatZoom(
           AcpTerminalOutputScope(

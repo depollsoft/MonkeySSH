@@ -175,7 +175,11 @@ class AcpChatHistory extends ChangeNotifier {
   /// What a chat of [session] shows now.
   AcpChatHistoryView view(AcpSessionState session) {
     if (!identical(session, _session)) _follow(session);
-    if ((_index == null || _indexIsOld) && _hasMore) unawaited(_loadIndex());
+    // Pages can outlast the need for them, and only the index tells whether
+    // they are still of this conversation.
+    if ((_index == null || _indexIsOld) && (_hasMore || _pages.isNotEmpty)) {
+      unawaited(_loadIndex());
+    }
     return _view ??= _compose(session);
   }
 
@@ -775,45 +779,26 @@ class AcpChatHistory extends ChangeNotifier {
         opened: _openedTarget(rows),
       );
     }
-    final entries = List.of(_paged);
+    var entries = _paged;
     if (_joined) {
       final start = math.max(
         0,
         live.entries.indexWhere((entry) => entry.order == _liveFrom),
       );
-      for (final entry in _dropped.followedBy(live.entries.skip(start))) {
-        final identity = _identityOf(entry);
-        final place = identity == null ? null : _pagedPlaces[identity];
-        if (place == null) {
-          entries.add(entry);
-        } else if (entry is! domain.AcpToolCallEntry || entry.title != null) {
-          // What came since the page did belongs where the entry began.
-          entries[place] = entry;
-        }
-      }
+      entries = _goneOn(
+        _paged,
+        _pagedPlaces,
+        _dropped.followedBy(live.entries.skip(start)),
+      );
     }
-    final timeline = domain.AcpTimeline(
-      entries: _atStart ? entries : _withOwnersHere(entries),
-      queuedPrompts: _joined ? live.queuedPrompts : const [],
-      overflowed: live.overflowed,
-      source: live.source,
-      cursors: live.cursors,
-      userMessageAliases: live.userMessageAliases,
-      childLabels: {
-        for (final page in _pages) ...page.timeline.childLabels,
-        ...live.childLabels,
-      },
-      childRuntimes: {
-        for (final page in _pages) ...page.timeline.childRuntimes,
-        ...live.childRuntimes,
-      },
-      terminals: {
-        for (final page in _pages) ...page.timeline.terminals,
-        ...live.terminals,
-      },
-      legacyPlanUpdateSequence: live.legacyPlanUpdateSequence,
+    final shown = session.copyWith(
+      timeline: _timelineOf(
+        _pages,
+        _atStart ? entries : _withOwnersHere(entries),
+        live: live,
+        queuedPrompts: _joined ? live.queuedPrompts : const [],
+      ),
     );
-    final shown = session.copyWith(timeline: timeline);
     final rows = _joined
         ? mapAcpSessionTimeline(shown)
         : mapAcpSessionHistory(shown);
@@ -837,6 +822,93 @@ class AcpChatHistory extends ChangeNotifier {
       canLoad: canLoad,
       opened: _openedTarget(rows),
     );
+  }
+
+  /// The entries of pages, [paged], with what came [since].
+  static List<domain.AcpTimelineEntry> _goneOn(
+    List<domain.AcpTimelineEntry> paged,
+    Map<Object, int> places,
+    Iterable<domain.AcpTimelineEntry> since,
+  ) {
+    final entries = List.of(paged);
+    for (final entry in since) {
+      final identity = _identityOf(entry);
+      final place = identity == null ? null : places[identity];
+      if (place == null) {
+        entries.add(entry);
+      } else if (entry is! domain.AcpToolCallEntry || entry.title != null) {
+        // What came since the page did belongs where the entry began.
+        entries[place] = entry;
+      }
+    }
+    return entries;
+  }
+
+  /// A timeline of [entries], which are from [pages] and from [live].
+  static domain.AcpTimeline _timelineOf(
+    List<AcpHistoryPage> pages,
+    List<domain.AcpTimelineEntry> entries, {
+    required domain.AcpTimeline live,
+    Iterable<domain.AcpMessageEntry> queuedPrompts = const [],
+  }) => domain.AcpTimeline(
+    entries: entries,
+    queuedPrompts: queuedPrompts,
+    overflowed: live.overflowed,
+    source: live.source,
+    cursors: live.cursors,
+    userMessageAliases: live.userMessageAliases,
+    childLabels: {
+      for (final page in pages) ...page.timeline.childLabels,
+      ...live.childLabels,
+    },
+    childRuntimes: {
+      for (final page in pages) ...page.timeline.childRuntimes,
+      ...live.childRuntimes,
+    },
+    terminals: {
+      for (final page in pages) ...page.timeline.terminals,
+      ...live.terminals,
+    },
+    legacyPlanUpdateSequence: live.legacyPlanUpdateSequence,
+  );
+
+  /// Follows the subagent [launchId], if the pages have something of it: with
+  /// what they have now and what the live timeline has got since, whether or
+  /// not the two meet. The live timeline alone can have only the end of its
+  /// work, or none.
+  AcpSubagentTranscriptEntry? Function(AcpSessionState session)? subagent(
+    String launchId,
+  ) {
+    final isHere = _paged.any(
+      (entry) =>
+          _ownerOf(entry) == launchId ||
+          switch (entry) {
+            domain.AcpToolCallEntry(:final toolCallId) =>
+              toolCallId == launchId,
+            domain.AcpActivityRecord(kind: 'child', :final id) =>
+              domain.acpChildGroup(id) == launchId,
+            _ => false,
+          },
+    );
+    if (!isHere) return null;
+    final pages = List.of(_pages);
+    final (paged, places, dropped) = (_paged, _pagedPlaces, List.of(_dropped));
+    return (session) {
+      final live = session.timeline;
+      final rows = mapAcpSessionTimeline(
+        session.copyWith(
+          timeline: _timelineOf(
+            pages,
+            _goneOn(paged, places, dropped.followedBy(live.entries)),
+            live: live,
+          ),
+        ),
+      );
+      for (final agent in acpSubagents(rows)) {
+        if (agent.launchToolCallId == launchId) return agent;
+      }
+      return null;
+    };
   }
 
   /// Leaves out of [entries] what a page has of a subagent that started on one

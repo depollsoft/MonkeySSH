@@ -108,14 +108,20 @@ class FakeHistoryHost {
     addSubagentAnswer(title: title, answer: answer);
   }
 
-  /// Has the subagent called [title] say [answer].
-  void addSubagentAnswer({required String title, required String answer}) =>
-      _updates.add({
-        _childSession: title,
-        'sessionUpdate': 'agent_message_chunk',
-        'messageId': '$title-$answer',
-        'content': {'type': 'text', 'text': answer},
-      });
+  /// Has the subagent called [title] say [answer], and returns the update.
+  List<Map<String, Object?>> addSubagentAnswer({
+    required String title,
+    required String answer,
+  }) {
+    final update = {
+      _childSession: title,
+      'sessionUpdate': 'agent_message_chunk',
+      'messageId': '$title-$answer',
+      'content': {'type': 'text', 'text': answer},
+    };
+    _updates.add(update);
+    return [update];
+  }
 
   /// Names, in an update, the subagent that sent it.
   static const _childSession = '_child';

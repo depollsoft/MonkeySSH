@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_session_keys.dart';
+import '../../domain/models/acp_session_state.dart' show AcpSessionState;
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/acp_session_manager.dart';
 import '../models/acp_subagent_presentation.dart';
@@ -27,7 +28,7 @@ class AcpSubagentWindow extends ConsumerStatefulWidget {
     this.fallbackAgentLabel,
     this.fallbackAgentProviderId,
     this.fallbackModelLabel,
-    this.earlierAgent,
+    this.withHistory,
     super.key,
   });
 
@@ -49,9 +50,10 @@ class AcpSubagentWindow extends ConsumerStatefulWidget {
   /// Fallback model label if history is trimmed while the window is open.
   final String? fallbackModelLabel;
 
-  /// The subagent as the chat's earlier history has it, for one that is not in
-  /// the part of the conversation that is kept up to date.
-  final AcpSubagentTranscriptEntry? earlierAgent;
+  /// Finds the subagent in the chat's earlier history and in what came since,
+  /// for one that has a part in that history.
+  final AcpSubagentTranscriptEntry? Function(AcpSessionState session)?
+  withHistory;
 
   /// Whether to open at the latest output.
   final bool initiallyFollowTail;
@@ -84,13 +86,13 @@ class _AcpSubagentWindowState extends ConsumerState<AcpSubagentWindow> {
         (state) => state.asData?.value.byKeyValue(widget.sessionKey.value),
       ),
     );
-    final agent =
-        widget.earlierAgent ??
-        (session == null
-            ? null
-            : acpSessionSubagents(session, _mapper.map(session))
-                  .where((a) => a.launchToolCallId == widget.launchId)
-                  .firstOrNull);
+    final agent = session == null
+        ? null
+        : widget.withHistory?.call(session) ??
+              acpSessionSubagents(
+                session,
+                _mapper.map(session),
+              ).where((a) => a.launchToolCallId == widget.launchId).firstOrNull;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final appBarSurface =

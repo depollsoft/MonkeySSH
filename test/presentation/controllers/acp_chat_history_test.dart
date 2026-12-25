@@ -113,6 +113,27 @@ void main() {
     expect(host.pageRequests, isEmpty);
   });
 
+  test('gives up pages of a conversation that is here whole anew', () async {
+    start();
+    view();
+    await settle();
+    await open(5);
+    expect(history.isDetached, isTrue);
+    final asked = host.pageRequests.length;
+    host.replace(turns: 3);
+    live = host.live(turns: 3);
+    session = FakeHistoryHost.session(
+      live.snapshot(),
+      earlierMessages: AcpEarlierMessages.none,
+    );
+    view();
+    await settle();
+    expect(rowsOf(view()), turns(0, 3));
+    expect(dotsOf(view()), allPrompts(3));
+    expect(history.isDetached, isFalse);
+    expect(host.pageRequests, hasLength(asked));
+  });
+
   test('scrolling back goes on to the first message', () async {
     start();
     view();
