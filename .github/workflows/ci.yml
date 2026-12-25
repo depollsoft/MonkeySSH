@@ -342,7 +342,7 @@ jobs:
           retention-days: 1
 
   # Warm GitHub's Actions cache on push to main for ubuntu-latest Flutter jobs
-  # (check + 10 test shards): seeds flutter-linux, flutter-pub-linux, and
+  # (check + 16 test shards): seeds flutter-linux, flutter-pub-linux, and
   # monkeymux-assets-v1-Linux-* when missing so PR and merge_group shards hit
   # 100% on refs/heads/main without cold SDK downloads or serial asset builds.
   warm-linux-flutter:
@@ -543,7 +543,7 @@ jobs:
         run: for test in test/scripts/*_test.rb; do ruby "$test"; done
 
   test:
-    name: Test (Shard ${{ matrix.shard-index }}/10)
+    name: Test (Shard ${{ matrix.shard-index }}/16)
     needs: [changes, monkeymux-assets]
     if: >-
       !cancelled() &&
@@ -555,10 +555,10 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      # All ten 4-vCPU runners use the same checked-in timing snapshot.
+      # All sixteen 4-vCPU runners use the same checked-in timing snapshot.
       # New suites fall back to the structural estimate in ci_test_shard.py.
       matrix:
-        shard-index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard-index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -572,7 +572,7 @@ jobs:
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           contains(github.event.pull_request.body, '[benchmark-writeback]') &&
-          contains(fromJSON('[1,3,5,7,9]'), matrix.shard-index)
+          contains(fromJSON('[1,3,5,7,9,11,13,15]'), matrix.shard-index)
         run: |
           sudo sysctl -w vm.dirty_background_ratio=50 vm.dirty_ratio=80 \
             vm.dirty_expire_centisecs=60000 vm.dirty_writeback_centisecs=60000
@@ -609,7 +609,7 @@ jobs:
         # package:test defaults to numberOfProcessors ~/ 2; use all 4 vCPUs.
         run: |
           set -o pipefail
-          python3 scripts/ci_test_shard.py --total-shards 10 --shard-index ${{ matrix.shard-index }} --run -- \
+          python3 scripts/ci_test_shard.py --total-shards 16 --shard-index ${{ matrix.shard-index }} --run -- \
             flutter test --no-pub -j 4 2>&1 | tee "$RUNNER_TEMP/flutter-test.log"
 
       - name: Upload failed test diagnostics

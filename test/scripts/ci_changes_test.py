@@ -834,7 +834,7 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request'", tuning['if'])
         self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', tuning['if'])
         self.assertIn("contains(github.event.pull_request.body, '[benchmark-writeback]')", tuning['if'])
-        self.assertIn("contains(fromJSON('[1,3,5,7,9]'), matrix.shard-index)", tuning['if'])
+        self.assertIn("contains(fromJSON('[1,3,5,7,9,11,13,15]'), matrix.shard-index)", tuning['if'])
         setup = next(s for s in steps if s.get('uses') == '$/.github/actions/flutter-setup')
         self.assertLess(steps.index(tuning), steps.index(setup))
 
@@ -910,10 +910,10 @@ class WorkflowContractsTest(unittest.TestCase):
     def test_shards_use_the_whole_runner_and_no_build_artifacts_are_uploaded(self):
         jobs = self.workflows['ci.yml']['jobs']
         self.assertEqual(jobs['test']['runs-on'], 'ubuntu-latest')
-        self.assertEqual(jobs['test']['strategy']['matrix']['shard-index'], list(range(10)))
-        self.assertIn('Shard ${{ matrix.shard-index }}/10', jobs['test']['name'])
+        self.assertEqual(jobs['test']['strategy']['matrix']['shard-index'], list(range(16)))
+        self.assertIn('Shard ${{ matrix.shard-index }}/16', jobs['test']['name'])
         shard = next(s for s in jobs['test']['steps'] if s.get('name') == 'Run tests')
-        self.assertIn('scripts/ci_test_shard.py --total-shards 10', shard['run'])
+        self.assertIn('scripts/ci_test_shard.py --total-shards 16', shard['run'])
         self.assertIn('flutter test --no-pub -j 4', shard['run'])
         # Lightweight gates and Flutter analyze/test run on free ubuntu-latest;
         # heavy Android/Linux builds stay on Ubicloud for 8-core compute + free
@@ -1741,8 +1741,8 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
 
         timings = json.loads((ROOT / 'scripts/ci_test_timings.json').read_text())
         self.assertTrue(timings)
-        shards_a = sharder.partition_shards(discovered, 10, test_root, ROOT, timings=timings)
-        shards_b = sharder.partition_shards(discovered[::-1], 10, test_root, ROOT, timings=timings)
+        shards_a = sharder.partition_shards(discovered, 16, test_root, ROOT, timings=timings)
+        shards_b = sharder.partition_shards(discovered[::-1], 16, test_root, ROOT, timings=timings)
         self.assertEqual(shards_a, shards_b)
 
         seen = []
