@@ -80,7 +80,8 @@ class SSHTransport {
   /// The socket to read and write data to.
   final SSHSocket socket;
 
-  /// Whether the transport acts as a server.
+  /// Whether the transport acts as a server. A server must offer only the
+  /// `none` compression: it never starts the delayed `zlib@openssh.com` one.
   final bool isServer;
 
   /// Whether the transport acts as a client. This is equal to `!isServer`.

@@ -6438,12 +6438,12 @@ void registerTerminalScreenTests({
       bool appShortcuts = false,
       SystemVerticalBar? verticalBar,
       ThemeData? theme,
-    }) async {
-      const tmuxSessionName = 'work';
-      const windows = <TmuxWindow>[
+      List<TmuxWindow> windows = const [
         TmuxWindow(index: 0, name: 'shell', isActive: true),
         TmuxWindow(index: 1, name: 'agent', isActive: false),
-      ];
+      ],
+    }) async {
+      const tmuxSessionName = 'work';
 
       // Attached TUIs enable focus reporting before the screen starts.
       if (simulateAttachedTuiSignals) {
@@ -23300,6 +23300,44 @@ void registerTerminalScreenTests({
               clientImageSignatures: any(named: 'clientImageSignatures'),
             ),
           );
+          await tester.pump(const Duration(seconds: 3));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('⌘N follows the badges after a window was closed', (
+          tester,
+        ) async {
+          final tmuxService = _MockTmuxService();
+          await pumpTmuxScreen(
+            tester,
+            tmuxService,
+            appShortcuts: true,
+            windows: const [
+              TmuxWindow(index: 1, name: 'shell', isActive: true),
+              TmuxWindow(index: 3, name: 'agent', isActive: false),
+              TmuxWindow(index: 4, name: 'logs', isActive: false),
+            ],
+          );
+          stubSelect(tmuxService, 3);
+
+          // Window 2 is gone, though the list has a second row.
+          await pressChord(tester, [
+            LogicalKeyboardKey.metaLeft,
+          ], LogicalKeyboardKey.digit2);
+          verifyNever(
+            () => tmuxService.selectWindow(
+              session,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+            ),
+          );
+
+          await pressChord(tester, [
+            LogicalKeyboardKey.metaLeft,
+          ], LogicalKeyboardKey.digit3);
+          verifySelected(tmuxService, 3);
           await tester.pump(const Duration(seconds: 3));
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
