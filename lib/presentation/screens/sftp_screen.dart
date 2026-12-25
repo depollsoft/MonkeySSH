@@ -2329,6 +2329,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
     }
 
+    // A link that is still being looked up must not change the folder now.
+    _entryTap++;
     _clearHighlightedFile();
     final previewKind = resolveSftpPreviewKind(
       isDirectory: file.attr.isDirectory,
@@ -2657,19 +2659,19 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final source = joinRemotePath(directory, from);
     final target = joinRemotePath(directory, to);
     final onlyCaseDiffers = from.toLowerCase() == to.toLowerCase();
-    if (!onlyCaseDiffers && await _remoteEntryExists(sftp, target)) {
-      return false;
-    }
+    // A host that ignores case finds the item itself under its new spelling, so
+    // the folder's listing has to tell. The rename alone would not do: servers
+    // let it replace a link that points nowhere.
+    final taken = onlyCaseDiffers
+        ? (await sftp.listdir(directory)).any((entry) => entry.filename == to)
+        : await _remoteEntryExists(sftp, target);
+    if (taken) return false;
     try {
       await sftp.renameNoReplace(source, target);
       return true;
     } on SftpStatusError {
       if (!onlyCaseDiffers) rethrow;
     }
-    // A host that ignores case refuses because the new spelling finds the item
-    // itself. Its listing shows whether another item has that name.
-    final entries = await sftp.listdir(directory);
-    if (entries.any((entry) => entry.filename == to)) return false;
     // Moved aside, the item no longer takes its own new name.
     final suffix = math.Random().nextInt(1 << 32).toRadixString(16);
     final asideName = 'renaming-$suffix';

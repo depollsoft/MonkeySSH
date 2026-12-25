@@ -2358,8 +2358,6 @@ void main() {
         tester,
       ) async {
         final sftp = await _pumpCrashlyticsBrowser(tester);
-        when(() => sftp.renameNoReplace(any(), any()))
-            .thenThrow(SftpStatusError(SftpStatusCode.failure, 'exists'));
         // It appeared after the folder was listed.
         when(() => sftp.listdir('/home/demo')).thenAnswer(
           (_) async => [_fileEntry('notes.txt'), _fileEntry('Notes.txt')],
@@ -2369,6 +2367,7 @@ void main() {
 
         expect(find.text('"Notes.txt" already exists here'), findsOneWidget);
         verifyNever(() => sftp.rename(any(), any()));
+        verifyNever(() => sftp.renameNoReplace(any(), any()));
       });
 
       testWidgets('rejects a path', (tester) async {
@@ -2448,6 +2447,27 @@ void main() {
 
       expect(find.text('in-second.txt'), findsOneWidget);
       verifyNever(() => sftp.listdir('/home/demo/first'));
+    });
+
+    testWidgets('a tapped link does not change the folder under a menu', (
+      tester,
+    ) async {
+      final sftp = await _pumpCrashlyticsBrowser(
+        tester,
+        entries: [_linkEntry('folder'), _fileEntry('notes.txt')],
+      );
+      final lookup = Completer<SftpFileAttrs>();
+      when(() => sftp.stat('/home/demo/folder'))
+          .thenAnswer((_) => lookup.future);
+
+      await tester.tap(find.text('folder'));
+      await tester.longPress(find.text('notes.txt'));
+      await tester.pumpAndSettle();
+      lookup.complete(_directoryAttrs());
+      await tester.pumpAndSettle();
+
+      expect(find.text('Rename'), findsOneWidget);
+      verifyNever(() => sftp.listdir('/home/demo/folder'));
     });
 
     testWidgets(
