@@ -249,7 +249,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   void didUpdateWidget(covariant HomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.initialTab != widget.initialTab ||
-        oldWidget.navigationId != widget.navigationId) {
+        widget.navigationId != null &&
+            oldWidget.navigationId != widget.navigationId) {
       _selectedIndex = widget.initialTab.index;
     }
   }

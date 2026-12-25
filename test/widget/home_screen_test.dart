@@ -693,6 +693,14 @@ void main() {
     await settle();
     expect(selectedTab(), HomeScreenTab.connections);
 
+    // Going home without naming a tab keeps the one the user switched to.
+    router.go(buildHomeTabLocation('hosts'));
+    await settle();
+    await tapTab('Keys');
+    router.go('/');
+    await settle();
+    expect(selectedTab(), HomeScreenTab.keys);
+
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
