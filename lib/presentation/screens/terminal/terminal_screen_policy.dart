@@ -1412,13 +1412,20 @@ bool terminalTextLooksLikeSensitiveInputPrompt(
     return false;
   }
 
-  return _terminalSensitivePromptPattern.hasMatch(normalizedLine);
+  return _terminalSensitivePromptPattern.hasMatch(
+    normalizedLine.replaceFirst(_echoedMaskPattern, ''),
+  );
 }
+
+/// The characters programs echo in place of a typed secret.
+const _maskCodePoints = {0x2A, 0x2022, 0x25CF}; // * • ●
+
+final _echoedMaskPattern = RegExp(r'(?:\*+|•+|●+)$');
 
 /// Cheap gate before [terminalSensitivePromptTextBeforeCursor]: the prompt
 /// pattern needs a trailing `:`/`：`, so the wrapped-prefix walk and the
-/// regexes are skipped when the cursor row's last visible character is
-/// something else. Returns true when the row is blank before the cursor (the
+/// regexes are skipped when the cursor row's last visible character, apart from
+/// echoed mask characters, is something else. Returns true when the row is blank before the cursor (the
 /// colon may sit on an earlier wrapped row) or the cursor is inside a wide cell.
 bool terminalCursorMayFollowSensitivePrompt(Terminal terminal) {
   final buffer = terminal.buffer;
@@ -1430,7 +1437,9 @@ bool terminalCursorMayFollowSensitivePrompt(Terminal terminal) {
   final cursorX = buffer.cursorX.clamp(0, buffer.viewWidth);
   for (var column = cursorX - 1; column >= 0; column--) {
     final codePoint = line.getCodePoint(column);
-    if (codePoint == 0 || _isWhitespaceCodePoint(codePoint)) {
+    if (codePoint == 0 ||
+        _isWhitespaceCodePoint(codePoint) ||
+        _maskCodePoints.contains(codePoint)) {
       continue;
     }
     if (line.getWidth(column) == 2 && column + 1 == cursorX) {
