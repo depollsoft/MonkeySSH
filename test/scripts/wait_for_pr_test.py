@@ -128,10 +128,10 @@ class LogTest(unittest.TestCase):
         self.assertEqual(excerpt[-1], '##[error]1 failed')
         self.assertLess(len(excerpt), 15)
 
-    def test_excerpt_ends_at_the_first_error(self):
-        lines = [f'line {i}' for i in range(9)] + ['##[error]exit code 1', 'cleanup']
+    def test_excerpt_ends_at_the_last_error(self):
+        lines = [f'line {i}' for i in range(9)] + ['##[error]early', 'line 9', '##[error]exit code 1', 'cleanup']
         log = '\n'.join(f'2026-01-01T00:00:00.0000000Z {line}' for line in lines)
-        self.assertEqual(wait_for_pr.log_excerpt(log, 3), 'line 7\nline 8\n##[error]exit code 1')
+        self.assertEqual(wait_for_pr.log_excerpt(log, 3), '##[error]early\nline 9\n##[error]exit code 1')
 
 
 if __name__ == '__main__':

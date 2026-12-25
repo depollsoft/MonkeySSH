@@ -146,13 +146,14 @@ def job_log(repo: str, job_id: int) -> str:
 
 
 def log_excerpt(log: str, tail: int = 25) -> str:
-    """Return each failed test a job logged, then the lines before its first error."""
+    """Return each failed test a job logged, then the lines before its last error."""
     text = [re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ', '', line) for line in log.splitlines()]
     text = [re.sub(r'\x1b\[[0-9;]*m', '', line).removeprefix('##[group]') for line in text]
     # Without passed tests and stack frames, which bury everything else.
     text = [line for line in text
-            if line.strip() and line != '##[endgroup]' and not re.match(r'\s*(✅|#\d+ )', line)]
-    end = next((i for i, line in enumerate(text) if line.startswith('##[error]')), len(text) - 1)
+            if line.strip() and line != '##[endgroup]' and not re.match(r'\s*(✅|#\d+ |<asynchronous suspension>)', line)]
+    errors = [i for i, line in enumerate(text) if line.startswith('##[error]')]
+    end = errors[-1] if errors else len(text) - 1
     failures = [i for i, line in enumerate(text[:end]) if re.match(r'\s*(❌|--- FAIL)', line)]
     shown = {k for i in failures[:5] for k in range(i, min(i + 10, end))}
     shown |= set(range(max(0, end - tail + 1), end + 1))
