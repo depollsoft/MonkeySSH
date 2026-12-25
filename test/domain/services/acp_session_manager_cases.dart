@@ -856,6 +856,9 @@ class _FakeConnector
   /// The same by session, for a bridge of several chats.
   Map<String, int>? replayedBytesOf;
 
+  /// Runs as an attached client asks for the status, ahead of the answer.
+  void Function()? onReadStatus;
+
   /// The turns each new connection's hello says are in flight.
   int? handshakeInFlightTurnCount;
   final Map<String, int> lastDeliveredSequences = <String, int>{};
@@ -1024,7 +1027,10 @@ class _FakeConnector
     final handshakeInFlight = handshakeInFlightTurnCount;
     return AcpBridgeSession(
       client: client,
-      readStatus: () => bridgeStatus(hostId, bridgeId),
+      readStatus: () {
+        onReadStatus?.call();
+        return bridgeStatus(hostId, bridgeId);
+      },
       deliveredWholeConversation: (_) => deliveredWholeConversation,
       leftEarlierMessages: (_) => leftEarlierMessages,
       pagesHistory: () => answerHistory != null,
@@ -1118,9 +1124,11 @@ void registerDomainServicesAcpSessionManagerTests() {
       AcpTelemetrySink telemetry = const NoopAcpTelemetrySink(),
       Duration abandonedLoadQuietLimit = const Duration(seconds: 15),
       Duration catchUpStep = const Duration(seconds: 2),
+      Duration streamCoalesceInterval = const Duration(milliseconds: 16),
     }) {
       final built = AcpSessionManager(
         connector: custom,
+        streamCoalesceInterval: streamCoalesceInterval,
         abandonedLoadQuietLimit: abandonedLoadQuietLimit,
         catchUpStep: catchUpStep,
         recentSessions: recentSessions,
@@ -3364,6 +3372,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         Future<(_FakeConnector, AcpSessionManager)> join(
           void Function(_FakeAcpServer server) meanwhile, {
           void Function(_FakeAcpServer server)? tail,
+          void Function(_FakeAcpServer server)? last,
           bool whole = false,
         }) async {
           final connector = bridge()
@@ -3375,7 +3384,13 @@ void registerDomainServicesAcpSessionManagerTests() {
             tail?.call(server);
             await replay(server);
           };
-          final manager = buildManagerWith(connector);
+          final manager = buildManagerWith(
+            connector,
+            // What comes [last] waits until something asks for it.
+            streamCoalesceInterval: last == null
+                ? const Duration(milliseconds: 16)
+                : const Duration(minutes: 1),
+          );
           await open(manager);
           expect(textsOf(stateOf(manager)), ['The end, attach 1']);
           expect(stateOf(manager).status, AcpConnectionStatus.ready);
@@ -3387,7 +3402,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(asked(connector), isEmpty);
           meanwhile(connector.servers['bridge']!);
           await _pump();
-          connector.bridgeStatusInFlightTurnCount = 0;
+          connector
+            ..bridgeStatusInFlightTurnCount = 0
+            ..onReadStatus = () {
+              connector.onReadStatus = null;
+              last?.call(connector.servers['bridge']!);
+            };
           await _waitUntil(
             () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
           );
@@ -3458,6 +3478,29 @@ void registerDomainServicesAcpSessionManagerTests() {
             expect(textsOf(stateOf(manager)), ['All of it']);
           });
         }
+
+        test('does not show twice what a load it joined replays just before '
+            'it ends', () async {
+          final (connector, manager) = await join(
+            (server) => server.pushUpdate(session, said(' goes on')),
+            last: (server) => server
+              ..pushUpdate(session, said('Hello', by: 'user'))
+              ..pushUpdate(session, said('The end, attach 1')),
+          );
+          expect(asked(connector).last, 'session/load');
+          expect(textsOf(stateOf(manager)), ['All of it']);
+        });
+
+        test('shows what comes just before the turn ends', () async {
+          final (connector, manager) = await join(
+            (server) => server.pushUpdate(session, said(' goes on')),
+            last: (server) => server.pushUpdate(session, said(' and ends')),
+          );
+          expect(asked(connector), ['session/resume']);
+          expect(textsOf(stateOf(manager)), [
+            'The end, attach 1 goes on and ends',
+          ]);
+        });
 
         test('opens without the end when that takes too long', () async {
           final connector = bridge()
