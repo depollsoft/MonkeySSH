@@ -90,6 +90,85 @@ void registerTerminalPathVerifierTests() {
       );
     }
 
+    test('a file written after its path was printed can be opened', () {
+      fakeAsync((async) {
+        final sshClient = _MockSshClient();
+        final sftp = _MockSftpClient();
+        final session = SshSession(
+          connectionId: 7,
+          hostId: 1,
+          client: sshClient,
+          config: const SshConnectionConfig(
+            hostname: 'terminal.example.com',
+            port: 22,
+            username: 'root',
+          ),
+        );
+        final files = {'/project/src/docs'};
+        when(sshClient.sftp).thenAnswer((_) async => sftp);
+        when(() => sftp.stat(any())).thenAnswer((invocation) async {
+          if (files.contains(invocation.positionalArguments.single)) {
+            return SftpFileAttrs();
+          }
+          // ignore: only_throw_errors
+          throw SftpStatusError(SftpStatusCode.noSuchFile, 'missing');
+        });
+        var changes = 0;
+        final verifier = TerminalPathVerifier(
+          currentScope: () => '1:7:/project',
+          workingDirectory: () => '/project',
+          activeSession: () => session,
+          isMounted: () => true,
+          onCacheChanged: () => changes++,
+          showMessage: (_) {},
+          now: () => DateTime(2026).add(async.elapsed),
+        );
+        void repaint() {
+          verifier
+            ..primeTerminalFilePathVerification('src/docs/plan.md')
+            ..primeTerminalFilePathVerification('src/docs/notes.md');
+          async.elapse(const Duration(milliseconds: 100));
+        }
+
+        String? tap(String path, {bool exact = false}) {
+          String? resolved;
+          verifier
+              .resolveVerifiedTerminalFilePath(path, exact: exact)
+              .then((value) => resolved = value);
+          async.flushMicrotasks();
+          return resolved;
+        }
+
+        repaint();
+        expect(tap('src/docs/plan.md'), '/project/src/docs');
+        expect(tap('src/docs/plan.md', exact: true), isNull);
+        expect(changes, 1);
+
+        files.addAll([
+          '/project/src/docs/plan.md',
+          '/project/src/docs/notes.md',
+        ]);
+        expect(
+          tap('src/docs/plan.md', exact: true),
+          '/project/src/docs/plan.md',
+        );
+        expect(tap('src/docs/plan.md'), '/project/src/docs/plan.md');
+
+        // The link grows by itself, but not by probing on every repaint.
+        clearInteractions(sftp);
+        repaint();
+        verifyNever(() => sftp.stat(any()));
+        async.elapse(const Duration(seconds: 30));
+        repaint();
+        expect(
+          verifier.interactiveTerminalFilePathCandidate('src/docs/notes.md'),
+          'src/docs/notes.md',
+        );
+        expect(changes, 2);
+        verifier.disposeTerminalPathVerificationSftp();
+      });
+    });
+
     test('path cache evicts oldest stores and retains reinserted paths', () {
       fakeAsync((async) {
         final sshClient = _MockSshClient();

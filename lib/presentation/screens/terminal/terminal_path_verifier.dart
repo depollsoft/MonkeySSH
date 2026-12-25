@@ -12,10 +12,15 @@ const _maxVerifiedTerminalPathCacheEntries = 128;
 const _terminalPathVerificationTimeout = Duration(seconds: 5);
 const _terminalPathVerificationChannelBackoff = Duration(seconds: 10);
 const _terminalPathVerificationBatchDelay = Duration(milliseconds: 50);
+
+/// How long a missing path stays missing. Agents name a file before they write
+/// it, so a background check looks again after this.
+const _missingTerminalPathLifetime = Duration(seconds: 30);
 typedef _VerifiedTerminalPath = ({
   String terminalPath,
   String resolvedPath,
   bool exists,
+  DateTime checkedAt,
 });
 
 /// Verifies terminal paths with bounded caches, serialized batches and backoff.
@@ -61,7 +66,8 @@ class TerminalPathVerifier {
 
   /// `stat` results keyed by resolved remote path, so paths sharing a
   /// directory prefix probe it once and a shrunken link is a hit on tap.
-  final Map<String, bool> _resolvedPathExists = <String, bool>{};
+  final Map<String, ({bool exists, DateTime checkedAt})> _resolvedPathExists =
+      {};
 
   /// Memo of the pure ambiguity analysis behind
   /// [shouldActivateTerminalFilePath]; it runs per path per row refresh while
@@ -108,10 +114,11 @@ class TerminalPathVerifier {
     terminalPath: terminalPath,
     resolvedPath: resolvedPath,
     exists: true,
+    checkedAt: now(),
   ));
 
   /// Remembers that no substring of the path at [cacheKey] exists remotely, so
-  /// the link is dropped and the dead path is not repeatedly re-probed.
+  /// the link is dropped and the dead path is not probed again on every repaint.
   void _cacheNonexistentTerminalPath(
     String cacheKey, {
     required String terminalPath,
@@ -119,7 +126,30 @@ class TerminalPathVerifier {
     terminalPath: terminalPath,
     resolvedPath: '',
     exists: false,
+    checkedAt: now(),
   ));
+
+  bool _isMissingResultExpired(DateTime checkedAt) =>
+      now().difference(checkedAt) >= _missingTerminalPathLifetime;
+
+  /// The cached result for [terminalPath], or null when it has to be checked.
+  ///
+  /// A result that found only part of the path, or nothing, expires. With
+  /// [recheckMissing] it never counts.
+  _VerifiedTerminalPath? _currentVerifiedTerminalPath(
+    String cacheKey,
+    String terminalPath, {
+    required bool recheckMissing,
+  }) {
+    final cached = _verifiedTerminalPathCache[cacheKey];
+    if (cached == null ||
+        cached.exists && cached.terminalPath == terminalPath) {
+      return cached;
+    }
+    return recheckMissing || _isMissingResultExpired(cached.checkedAt)
+        ? null
+        : cached;
+  }
 
   void _storeVerifiedTerminalPath(
     String cacheKey,
@@ -382,7 +412,12 @@ class TerminalPathVerifier {
 
     syncVerifiedTerminalPathCacheScope();
     final cacheKey = _terminalPathCacheKey(terminalPath);
-    if (_verifiedTerminalPathCache.containsKey(cacheKey) ||
+    if (_currentVerifiedTerminalPath(
+              cacheKey,
+              terminalPath,
+              recheckMissing: false,
+            ) !=
+            null ||
         _activeTerminalPathVerificationKey == cacheKey ||
         _pendingTerminalPathVerifications.containsKey(cacheKey)) {
       return;
@@ -476,20 +511,22 @@ class TerminalPathVerifier {
         final entry = _pendingTerminalPathVerifications.entries.first;
         _pendingTerminalPathVerifications.remove(entry.key);
         _activeTerminalPathVerificationKey = entry.key;
-        if (_verifiedTerminalPathCache.containsKey(entry.key)) {
-          continue;
-        }
+        final previous = _verifiedTerminalPathCache[entry.key];
         try {
           await _resolveVerifiedTerminalFilePathWithSftp(
             sftp,
             entry.value,
             showErrors: false,
+            recheckMissing: false,
             scope: scope,
             workingDirectory: workingDirectory,
           );
           // A positive or negative result was cached: refresh underlines so an
           // optimistic link shrinks to (or drops below) the verified extent.
-          cacheChanged = true;
+          if (_verifiedTerminalPathCache[entry.key]?.resolvedPath !=
+              previous?.resolvedPath) {
+            cacheChanged = true;
+          }
         } on TimeoutException {
           rethrow;
         } on SftpStatusError {
@@ -543,6 +580,7 @@ class TerminalPathVerifier {
     SftpClient sftp,
     String terminalPath, {
     required bool showErrors,
+    required bool recheckMissing,
     required String scope,
     required String? workingDirectory,
     bool exact = false,
@@ -558,7 +596,11 @@ class TerminalPathVerifier {
     final cacheKey = exact
         ? '$scope:exact:$terminalPath'
         : '$scope:$terminalPath';
-    final cachedPath = _verifiedTerminalPathCache[cacheKey];
+    final cachedPath = _currentVerifiedTerminalPath(
+      cacheKey,
+      terminalPath,
+      recheckMissing: recheckMissing,
+    );
     if (cachedPath != null) {
       return cachedPath.exists ? cachedPath.resolvedPath : null;
     }
@@ -586,11 +628,13 @@ class TerminalPathVerifier {
         continue;
       }
 
-      final knownToExist = _resolvedPathExists[resolvedPath];
-      if (knownToExist == false) {
-        continue;
-      }
-      if (knownToExist == null) {
+      final known = _resolvedPathExists[resolvedPath];
+      if (known?.exists != true) {
+        if (known != null &&
+            !recheckMissing &&
+            !_isMissingResultExpired(known.checkedAt)) {
+          continue;
+        }
         try {
           await _resolveTerminalPathVerificationSftpOperation(
             sftp,
@@ -600,13 +644,19 @@ class TerminalPathVerifier {
         } on SftpStatusError catch (error) {
           if (!ownsScope()) return null;
           if (error.code == SftpStatusCode.noSuchFile) {
-            _storeBounded(_resolvedPathExists, resolvedPath, false);
+            _storeBounded(_resolvedPathExists, resolvedPath, (
+              exists: false,
+              checkedAt: now(),
+            ));
             continue;
           }
           rethrow;
         }
         if (!ownsScope()) return null;
-        _storeBounded(_resolvedPathExists, resolvedPath, true);
+        _storeBounded(_resolvedPathExists, resolvedPath, (
+          exists: true,
+          checkedAt: now(),
+        ));
       }
 
       _cacheVerifiedTerminalPath(
@@ -635,6 +685,7 @@ class TerminalPathVerifier {
   }
 
   /// Resolves a tapped path immediately, bypassing background channel backoff.
+  /// A path that was missing before is looked up again.
   ///
   /// [exact] preserves explicit hyperlink destinations without trying alternate
   /// parses or parent directories. The caller reports failures in that mode.
@@ -646,7 +697,11 @@ class TerminalPathVerifier {
     final cacheKey = exact
         ? '${_currentTerminalPathCacheScope()}:exact:$terminalPath'
         : _terminalPathCacheKey(terminalPath);
-    final cachedPath = _verifiedTerminalPathCache[cacheKey];
+    final cachedPath = _currentVerifiedTerminalPath(
+      cacheKey,
+      terminalPath,
+      recheckMissing: true,
+    );
     if (cachedPath != null) {
       return cachedPath.exists ? cachedPath.resolvedPath : null;
     }
@@ -674,6 +729,7 @@ class TerminalPathVerifier {
         sftp,
         terminalPath,
         showErrors: !exact,
+        recheckMissing: true,
         scope: scope,
         workingDirectory: workingDirectory,
         exact: exact,
