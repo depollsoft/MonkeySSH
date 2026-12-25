@@ -109,6 +109,7 @@ class _SideChatManager extends FakeAcpSessionManager {
     : super(sessions: [source], isProUnlocked: true);
 
   bool sideClosed = false;
+  bool rejectProviders = false;
   final agent = FakeAcpTransport(
     sessionIdPrefix: 'side-',
     autoReplyPrompt: true,
@@ -130,6 +131,7 @@ class _SideChatManager extends FakeAcpSessionManager {
   AcpSideChat createSideChat(AcpSessionKey key) => AcpSideChat(
     currentSource: () => state.byKeyValue(key.value),
     onClose: () => sideClosed = true,
+    applyProviders: (_) async => rejectProviders ? 1 : 0,
     connect: (_) async => AcpClient(AcpJsonRpcConnection(transport: agent)),
   );
 }
@@ -5838,33 +5840,40 @@ void main() {
       expect(manager.sentPrompts, isEmpty);
     });
 
-    testWidgets(
-      'a failed side launch leaves the draft and main chat untouched',
-      (tester) async {
-        final manager = _SideChatManager(fakeAcpSession())
-          ..agent.failInitialize = true;
-        await tester.pumpWidget(sideChatScreen(manager));
-        await tester.pumpAndSettle();
-        await tester.enterText(draft(), '/wtf What failed?');
-        await tester.pump();
-        await tester.tap(findTooltip('Ask in side chat'));
-        await tester.pump();
-        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-        await tester.pumpAndSettle();
-        expect(
-          find.textContaining('Couldn’t finish this side chat'),
-          findsOneWidget,
-        );
-        await tester.tap(findTooltip('Close side chat'));
-        await tester.pumpAndSettle();
-        expect(
-          tester.widget<TextField>(draft()).controller!.text,
-          '/wtf What failed?',
-        );
-        expect(manager.sentPrompts, isEmpty);
-        expect(manager.agent.methods, ['initialize']);
-      },
-    );
+    for (final providerFailure in [false, true]) {
+      testWidgets(
+        'a failed side launch keeps the draft and explains the failure (provider settings: $providerFailure)',
+        (tester) async {
+          final manager = _SideChatManager(fakeAcpSession())
+            ..rejectProviders = providerFailure
+            ..agent.failInitialize = !providerFailure;
+          await tester.pumpWidget(sideChatScreen(manager));
+          await tester.pumpAndSettle();
+          await tester.enterText(draft(), '/wtf What failed?');
+          await tester.pump();
+          await tester.tap(findTooltip('Ask in side chat'));
+          await tester.pump();
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pumpAndSettle();
+          expect(
+            find.textContaining(
+              providerFailure
+                  ? 'Check Model providers'
+                  : 'Couldn’t finish this side chat',
+            ),
+            findsOneWidget,
+          );
+          await tester.tap(findTooltip('Close side chat'));
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<TextField>(draft()).controller!.text,
+            '/wtf What failed?',
+          );
+          expect(manager.sentPrompts, isEmpty);
+          expect(manager.agent.methods, ['initialize']);
+        },
+      );
+    }
 
     testWidgets('an upgrade never stops the parent or consumes the question', (
       tester,

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../domain/services/acp_model_provider_store.dart';
 import '../../domain/services/acp_side_chat.dart';
 import '../../domain/services/user_engagement.dart';
 import 'acp_markdown.dart';
@@ -56,7 +57,7 @@ class _SideChatSheetState extends State<_SideChatSheet> {
   final _scroll = ScrollController();
   final _turns = <({String question, ValueNotifier<String> answer})>[];
   bool _busy = false;
-  bool _failed = false;
+  String? _failure;
   bool _scrollScheduled = false;
 
   @override
@@ -89,7 +90,7 @@ class _SideChatSheetState extends State<_SideChatSheet> {
 
   Future<void> _ask(String text) async {
     final question = text.trim();
-    if (question.isEmpty || _busy || _failed) return;
+    if (question.isEmpty || _busy || _failure != null) return;
     final answer = ValueNotifier('');
     setState(() {
       _busy = true;
@@ -104,8 +105,10 @@ class _SideChatSheetState extends State<_SideChatSheet> {
         _follow();
       });
       widget.onAnswered();
+    } on AcpModelProviderException {
+      _failure = 'Couldn’t apply the saved settings. Check Model providers in the main chat before trying again.';
     } on Object {
-      _failed = true;
+      _failure = 'Couldn’t finish this side chat. Close it and try again.';
     } finally {
       if (mounted) {
         setState(() => _busy = false);
@@ -133,7 +136,7 @@ class _SideChatSheetState extends State<_SideChatSheet> {
           heightFactor: compact ? 1 : 0.82,
           child: Column(
             children: [
-              if (!compact || _failed)
+              if (!compact || _failure != null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 6, 6, 6),
                   child: Row(
@@ -207,16 +210,13 @@ class _SideChatSheetState extends State<_SideChatSheet> {
                             semanticsLabel: 'Answering side question',
                           ),
                         ),
-                      if (_failed)
-                        Text(
-                          'Couldn’t finish this side chat. Close it and try again.',
-                          style: TextStyle(color: colors.error),
-                        ),
+                      if (_failure case final message?)
+                        Text(message, style: TextStyle(color: colors.error)),
                     ],
                   ),
                 ),
               ),
-              if (!_failed)
+              if (_failure == null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
                   child: TextField(

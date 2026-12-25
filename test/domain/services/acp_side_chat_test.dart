@@ -148,7 +148,7 @@ void main() {
       final chat = manager.createSideChat(key);
       await expectLater(
         chat.ask('Why?', (_) {}),
-        throwsA(isA<AcpProtocolException>()),
+        throwsA(isA<AcpModelProviderException>()),
       );
       expect(connector.side.methods, ['initialize']);
       expect(connector.side.closed, isTrue);
@@ -513,7 +513,7 @@ void main() {
       );
       await expectLater(
         chat.ask('Why?', (_) {}),
-        throwsA(isA<AcpProtocolException>()),
+        throwsA(isA<AcpModelProviderException>()),
       );
       expect(agent.methods, ['initialize']);
       expect(agent.closed, isTrue);

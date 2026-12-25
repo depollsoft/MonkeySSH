@@ -13,6 +13,7 @@ import '../models/acp_tool_meta.dart';
 import '../models/acp_updates.dart';
 import 'acp_client.dart';
 import 'acp_json_rpc_connection.dart';
+import 'acp_model_provider_store.dart';
 
 /// A conversation scoped to one side sheet. The separate client keeps its
 /// session setup, cancellations, permissions and updates off the main bridge.
@@ -65,8 +66,8 @@ final class AcpSideChat {
     await client.initialize(capabilities: const AcpClientCapabilities());
     if (_cancelled) throw const AcpConnectionClosedException();
     if ((await applyProviders?.call(client) ?? 0) != 0) {
-      throw const AcpProtocolException(
-        'Could not apply model provider settings',
+      throw const AcpModelProviderException(
+        'Could not apply model provider settings.',
       );
     }
     if (_cancelled) throw const AcpConnectionClosedException();
