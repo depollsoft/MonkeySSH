@@ -1111,6 +1111,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
             remotePath: any(named: 'remotePath'),
             stream: any(named: 'stream'),
             applyPrivateMode: any(named: 'applyPrivateMode'),
+            expectNew: true,
           ),
         ).thenAnswer((invocation) async {
           final stream =
@@ -1167,6 +1168,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
                   '/home/demo/.cache/monkeyssh/uploads/'
                   'acp-1783814400000-id123-My-secret-id-.txt',
               stream: any(named: 'stream'),
+              expectNew: true,
             ),
           ).called(1);
           verifyNever(() => sftp.remove(any()));
@@ -1214,6 +1216,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
                 'acp-1783814400000-win1-clip.mp4',
             stream: any(named: 'stream'),
             applyPrivateMode: false,
+            expectNew: true,
           ),
         ).called(1);
       });
@@ -1327,6 +1330,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
             remotePath: any(named: 'remotePath'),
             stream: any(named: 'stream'),
             applyPrivateMode: any(named: 'applyPrivateMode'),
+            expectNew: true,
           ),
         ).thenThrow(StateError('write failed'));
         final uploader = SftpAcpAttachmentUploader(

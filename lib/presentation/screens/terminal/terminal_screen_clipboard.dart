@@ -1442,6 +1442,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
           remotePath: remotePath,
           bytes: imageBytes,
           applyPrivateMode: uploadTarget.applyPrivateFileMode,
+          expectNew: true,
           onProgress: (uploadedBytes) => _updatePasteUpload(
             uploadGeneration,
             (current) => current.copyWith(uploadedBytes: uploadedBytes),
@@ -1571,6 +1572,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
             remotePath: remotePath,
             stream: resolvePickedTerminalUploadReadStream(file),
             applyPrivateMode: uploadTarget.applyPrivateFileMode,
+            expectNew: true,
             onProgress: (uploadedBytes) => _updatePasteUpload(
               uploadGeneration,
               (current) => current.copyWith(
