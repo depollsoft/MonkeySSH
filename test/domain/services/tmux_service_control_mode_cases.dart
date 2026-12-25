@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
@@ -14,6 +15,7 @@ import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/shell_quoting.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 
@@ -2776,6 +2778,50 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           );
         },
       );
+
+      test('a line on stderr does not stop the periodic refresh', () async {
+        final client = _MockSshClient();
+        final session = _buildSession(client, connectionId: 75);
+        var now = DateTime(2026);
+        final service = TmuxService(
+          now: () => now,
+          isAppForeground: () => true,
+        );
+        final stdoutController = StreamController<Uint8List>();
+        final controlSession = _buildInteractiveExecSession(
+          stdoutController: stdoutController,
+          stderr: 'a notice from the server\n',
+          onWrite: (_) =>
+              stdoutController.add(_utf8Bytes('%begin 2 1 1\n%end 2 1 1\n')),
+        );
+        _queueExec(client, [
+          _buildOpenExecSession(stdout: 'zsh\n/usr/bin/tmux\n${_doneMarker()}'),
+          controlSession,
+        ]);
+        final level = UserEngagementMonitor.instance.level;
+        final events = <TmuxWindowChangeEvent>[];
+        await withClock(Clock(() => now), () async {
+          final subscription = service
+              .watchWindowChanges(session, 'main')
+              .listen(events.add);
+          addTearDown(() async {
+            level.value = UserEngagement.interacting;
+            await subscription.cancel();
+            await service.clearCache(75);
+            await stdoutController.close();
+          });
+          await untilCalled(() => controlSession.write(any()));
+          await pumpEventQueue();
+          expect(events, isEmpty);
+
+          // A change of level runs a check that is due without waiting for it.
+          now = now.add(const Duration(seconds: 10));
+          level.value = UserEngagement.watching;
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        });
+
+        expect(events, [isA<TmuxWindowReloadEvent>()]);
+      });
 
       test('control replies are not shifted by the attach block', () async {
         // Before the flags field was read, the attach block completed the

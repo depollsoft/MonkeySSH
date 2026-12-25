@@ -4603,7 +4603,6 @@ class _TmuxWindowChangeObserver {
       'stderr_line',
       fields: {'connectionId': session.connectionId, 'charCount': line.length},
     );
-    _scheduleRestart();
   }
 
   void _emitEvent(TmuxWindowChangeEvent event) {
