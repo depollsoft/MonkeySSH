@@ -90,10 +90,11 @@ while($true){
       if($__flId){$__flOwner=[System.Diagnostics.Process]::GetProcessById($__flId)}
     }catch{}
     if(-not $__flOwner){break}
-    # Holding the handle keeps Windows from reusing the process id.
-    try{$null=$__flOwner.Handle}catch{}
+    # Holding the handle keeps Windows from reusing the process id. These are
+    # method calls because a property that fails reads as $null, not an error.
+    try{$null=$__flOwner.get_Handle()}catch{break}
   }
-  if($__flOwner.HasExited){break}
+  try{if($__flOwner.get_HasExited()){break}}catch{break}
   try{
     if($__flEnded){
       if($__flEnded.Wait(500)){break}
