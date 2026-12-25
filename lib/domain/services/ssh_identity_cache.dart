@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:math';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -50,23 +48,22 @@ class SshIdentityCache {
   /// an empty list at its position.
   Future<List<List<SSHKeyPair>>> load(List<(String, String?)> keys) {
     final loaded = <(String, String?), Future<List<SSHKeyPair>>>{};
-    final slow = <(String, String?)>[];
-    final fast = <(String, String?)>[];
+    final uncached = <(String, String?)>[];
     for (final key in keys.toSet()) {
       final cached = _entries.remove(key);
       if (cached != null) {
         loaded[key] = _entries[key] = cached;
       } else {
-        ((key.$2?.isEmpty ?? true) ? fast : slow).add(key);
+        uncached.add(key);
       }
     }
 
-    void parse(List<(String, String?)> batch, {required bool keep}) {
-      final parsed = _parse(batch);
-      for (final (index, key) in batch.indexed) {
+    if (uncached.isNotEmpty) {
+      final parsed = _parse(uncached);
+      for (final (index, key) in uncached.indexed) {
         final identities = parsed.then((results) => results[index]);
         loaded[key] = identities;
-        if (!keep) continue;
+        if (key.$2?.isEmpty ?? true) continue;
         _entries[key] = identities;
         identities.then<void>(
           (_) {},
@@ -75,16 +72,6 @@ class SshIdentityCache {
           },
         );
       }
-    }
-
-    if (fast.isNotEmpty) parse(fast, keep: false);
-    // Each derivation keeps one core busy, so spread them over half the cores
-    // and leave the rest to the interface.
-    final workers = min(slow.length, max(1, Platform.numberOfProcessors ~/ 2));
-    for (var worker = 0; worker < workers; worker++) {
-      parse([
-        for (var i = worker; i < slow.length; i += workers) slow[i],
-      ], keep: true);
     }
     while (_entries.length > maxEntries) {
       _entries.remove(_entries.keys.first);
