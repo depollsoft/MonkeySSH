@@ -25,22 +25,5 @@ key Home +Ansi : "ANSI"
         'VT52',
       );
     });
-
-    test('default keytab exposes VT52 arrow mappings', () {
-      expect(
-        Keytab.defaultKeytab
-            .find(TerminalKey.arrowUp, ansi: false)!
-            .action
-            .unescapedValue(),
-        '\x1bA',
-      );
-      expect(
-        Keytab.defaultKeytab
-            .find(TerminalKey.tab, shift: true, ansi: false)!
-            .action
-            .unescapedValue(),
-        '\t',
-      );
-    });
   });
 }

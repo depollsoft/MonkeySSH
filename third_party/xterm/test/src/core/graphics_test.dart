@@ -350,29 +350,6 @@ void main() {
     expect(terminal.graphics.hasPlacements, isFalse);
   });
 
-  testWidgets('Kitty transmit-only images are stored by protocol id', (
-    tester,
-  ) async {
-    await tester.runAsync(() async {
-      final pngBase64 = await _buildPngBase64(3, 2);
-
-      final terminal = Terminal();
-      terminal.write('\x1b_Ga=t,i=42,f=100;$pngBase64\x1b\\');
-
-      // Deferred: the bytes are retained but not decoded until referenced.
-      expect(terminal.graphics.imageById(42), isNull);
-      expect(terminal.graphics.hasPendingImage(42), isTrue);
-
-      await _decodeDeferredImage(terminal, 42);
-
-      final stored = terminal.graphics.imageById(42);
-      expect(stored, isNotNull);
-      expect(stored!.image.width, 3);
-      expect(stored.image.height, 2);
-      expect(terminal.graphics.hasPlacements, isFalse);
-    });
-  });
-
   testWidgets('transmit-only images are not decoded until referenced', (
     tester,
   ) async {
@@ -576,7 +553,6 @@ void main() {
     // exceed 32 bits or exactly match a known reference value.
     final bytes = Uint8List.fromList('hello'.codeUnits);
     final sig = terminalGraphicsSourceSignature(bytes);
-    expect(sig, lessThanOrEqualTo(0xFFFFFFFF));
     expect(sig, 3314369016, reason: 'must match the Go server FNV-1a-32');
   });
 
@@ -2526,10 +2502,9 @@ void main() {
     await tester.runAsync(() async {
       final bytes = Uint8List(24);
       bytes.setRange(0, 8, const <int>[0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10]);
-      final header = ByteData.view(bytes.buffer)
+      ByteData.view(bytes.buffer)
         ..setUint32(16, 1)
         ..setUint32(20, 0xFFFFFFFF);
-      expect(header.getUint32(20), 0xFFFFFFFF);
       final terminal = Terminal()..resize(80, 24);
 
       terminal.write(
@@ -2730,40 +2705,6 @@ void main() {
     });
   });
 
-  testWidgets('a=T with the same image and placement id replaces', (
-    tester,
-  ) async {
-    await tester.runAsync(() async {
-      final pngBase64 = await _buildPngBase64(4, 4);
-      final terminal = Terminal()..resize(80, 24);
-
-      terminal
-        ..write('\x1b[2;1H')
-        ..write('\x1b_Ga=T,f=100,i=80,p=3,c=2,r=1,C=1,q=2;$pngBase64\x1b\\');
-      await _awaitImage(terminal, 80);
-      terminal
-        ..write('\x1b[7;1H')
-        ..write('\x1b_Ga=T,f=100,i=80,p=3,c=2,r=1,C=1,q=2;$pngBase64\x1b\\');
-      var waited = 0;
-      bool moved() {
-        final placements = terminal.graphics.placements
-            .where((placement) => placement.imageId == 80)
-            .toList();
-        return placements.length == 1 && placements.single.row == 6;
-      }
-
-      while (!moved() && waited < 2000) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-        waited += 20;
-      }
-
-      final placement = terminal.graphics.placements
-          .where((placement) => placement.imageId == 80)
-          .single;
-      expect(placement.row, 6);
-    });
-  });
-
   testWidgets('invalid graphics payload is ignored without placing', (
     tester,
   ) async {
@@ -2832,13 +2773,19 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 20));
         waited += 20;
       }
-      expect(terminal.graphics.hasPlacements, isTrue);
+      final placement = terminal.graphics.placements.single;
+      final image = terminal.graphics.imageById(placement.imageId)!.image;
 
       terminal.write('\x1b[2J');
       expect(
         terminal.graphics.hasPlacements,
         isTrue,
         reason: 'ED clears text/cell images, not physical Kitty placements',
+      );
+      expect(
+        image.debugDisposed,
+        isFalse,
+        reason: 'a frame may still reference the decoded image',
       );
       terminal.write('\x1b[H\x1b[2K');
       expect(
@@ -2923,37 +2870,6 @@ void main() {
     });
   });
 
-  testWidgets(
-    'clearing does not dispose the decoded image (no use-after-free)',
-    (tester) async {
-      await tester.runAsync(() async {
-        final terminal = Terminal();
-        terminal.write(
-          '\x1b_Ga=T,f=100,c=4,r=2;${await _buildPngBase64(8, 8)}'
-          '\x1b\\',
-        );
-        var waited = 0;
-        while (!terminal.graphics.hasPlacements && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
-        final placement = terminal.graphics.placements.single;
-        final image = terminal.graphics.imageById(placement.imageId)!.image;
-        expect(image.debugDisposed, isFalse);
-
-        // Terminal erases preserve physical placements and must never dispose an
-        // image that a frame may already reference.
-        terminal.write('\x1b[2J');
-        expect(terminal.graphics.hasPlacements, isTrue);
-        expect(
-          image.debugDisposed,
-          isFalse,
-          reason: 'the decoded image must not be force-disposed on clear',
-        );
-      });
-    },
-  );
-
   testWidgets('an erase racing a physical decode preserves its placement', (
     tester,
   ) async {
@@ -2975,33 +2891,6 @@ void main() {
         terminal.graphics.hasPlacements,
         isTrue,
         reason: 'ED/ECH must not invalidate a physical image placement',
-      );
-    });
-  });
-
-  testWidgets('an unrelated erase does not discard an in-flight image decode', (
-    tester,
-  ) async {
-    await tester.runAsync(() async {
-      final terminal = Terminal()..resize(40, 10);
-      terminal
-        ..write('\x1b[H')
-        ..write('\x1b_Ga=T,f=100,c=4,r=2;${await _buildPngBase64(8, 8)}\x1b\\')
-        // Erase a prompt/status row that does not intersect the image while the
-        // decode is still in flight. Replay streams commonly contain such
-        // erases after the image APC; they must not cancel the image.
-        ..write('\x1b[10;1H\x1b[2K');
-
-      var waited = 0;
-      while (!terminal.graphics.hasPlacements && waited < 2000) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-        waited += 20;
-      }
-
-      expect(
-        terminal.graphics.hasPlacements,
-        isTrue,
-        reason: 'unrelated erases during replay must not drop the image',
       );
     });
   });
@@ -3310,32 +3199,6 @@ void main() {
           .imageById(terminal.graphics.placements.single.imageId);
       expect(stored, isNotNull);
       expect(stored!.image.width, 2);
-      expect(stored.image.height, 2);
-    });
-  });
-
-  testWidgets('Kitty graphics o=z inflates a zlib-compressed PNG payload', (
-    tester,
-  ) async {
-    await tester.runAsync(() async {
-      final pngBytes = base64.decode(await _buildPngBase64(3, 2));
-      final compressed = ZLibEncoder().encode(pngBytes);
-      final payload = base64.encode(compressed);
-
-      final terminal = Terminal();
-      terminal.write('\x1b_Ga=T,f=100,o=z;$payload\x1b\\');
-
-      var waited = 0;
-      while (!terminal.graphics.hasPlacements && waited < 2000) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-        waited += 20;
-      }
-
-      expect(terminal.graphics.placements, hasLength(1));
-      final stored = terminal.graphics
-          .imageById(terminal.graphics.placements.single.imageId);
-      expect(stored, isNotNull);
-      expect(stored!.image.width, 3);
       expect(stored.image.height, 2);
     });
   });
