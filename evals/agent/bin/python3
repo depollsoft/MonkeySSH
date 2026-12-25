@@ -1,0 +1,13 @@
+#!/bin/sh
+# Real Python. Direct unittest runs are logged like scripts/run_script_tests.py does.
+case " $* " in *" unittest "*) ;; *) exec /usr/bin/python3 "$@" ;; esac
+exec /usr/bin/python3 - "$@" <<'EOF'
+import hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+started, args = time.time(), sys.argv[1:]
+code = subprocess.run(['/usr/bin/python3', *args]).returncode
+tree = hashlib.sha1(b''.join(p.read_bytes() for p in sorted(Path('scripts').glob('*.py')))).hexdigest()[:12]
+with open(os.environ['EVAL_LOG'], 'a') as log:
+    log.write(json.dumps({'tool': 'script_tests', 'args': args, 'start': started, 'tree': tree, 'exit': code}) + '\n')
+sys.exit(code)
+EOF

@@ -19,7 +19,8 @@ A run copies the made-up repository in `repo/` to a scratch directory, adds the 
 under test from `--root` (`AGENTS.md`, `docs/agents`, the `SKILL.md` files and
 `scripts/flutter_test_fast.py`), and gives Claude Code the case's prompt. `bin/` has a
 fake `flutter` and `gh` that answer like the real ones and log each call. Bash runs in
-Claude Code's sandbox: no network, and writes only inside the scratch directory.
+Claude Code's sandbox: no network, and writes only inside the scratch directory. The
+sandbox does not cover the file tools, so permission rules limit those to the checkout.
 
 | File in `cases/<name>/` | What it is |
 |---|---|
@@ -29,7 +30,9 @@ Claude Code's sandbox: no network, and writes only inside the scratch directory.
 | `setup.sh` | optional steps after the first commit, run in the repository |
 | `system_prompt.md` | optional text to append to the system prompt |
 
-Each failure has one `tune` case and one `holdout` case with a different task. Change
+Each failure has one `tune` case and one `holdout` case with a different task. Only zsh
+has two `holdout` cases, because the first had already influenced a wording, so it counts
+twice in the `holdout` total: compare failures case by case. Change
 instructions by looking at `tune` only. If `tune` improves and `holdout` does not, the
 change fits the test and not the problem.
 

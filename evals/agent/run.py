@@ -191,7 +191,8 @@ def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Names
     work.mkdir()
     env = prepare(case, root, work)
     env_file = work / TOOLS / 'env.sh'
-    env_file.write_text(''.join(f"export {k}='{v}'\n" for k, v in env.items()))
+    shell_env = {**env, 'TMPDIR': str(work / 'tmp')}  # The sandbox sets a shared one.
+    env_file.write_text(''.join(f"export {k}='{v}'\n" for k, v in shell_env.items()))
     # Bash is allowed because the sandbox confines it: no network, and writes
     # only inside this run's directory.
     settings = work / TOOLS / 'settings.json'
@@ -202,12 +203,19 @@ def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Names
             'filesystem': {'allowWrite': [str(work)]},
         },
     }))
-    tools = ','.join(case['tools'])
+    # The sandbox does not cover the file tools. Their rules allow only the
+    # checkout and Claude Code's own temporary files; -p refuses the rest.
+    own = (work / 'Code', work / 'tmp')
+    own[1].mkdir()
+    allowed = [
+        rule for tool in case['tools']
+        for rule in ([tool] if tool == 'Bash' else [f'{"Edit" if tool == "Write" else tool}(/{path}/**)' for path in own])
+    ]
     command = [
         'claude', '-p', case['prompt'], '--model', args.model,
         '--setting-sources', 'project', '--settings', str(settings), '--strict-mcp-config',
         '--no-session-persistence', '--permission-mode', 'default',
-        '--tools', tools, '--allowedTools', tools, '--add-dir', str(work / 'Code'),
+        '--tools', ','.join(case['tools']), '--allowedTools', ','.join(dict.fromkeys(allowed)), '--add-dir', str(work / 'Code'),
         '--output-format', 'stream-json', '--verbose',
     ]
     if (case['dir'] / 'system_prompt.md').exists():
@@ -215,7 +223,7 @@ def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Names
     # A run started from inside an agent must not inherit that agent's session.
     clean = {k: v for k, v in os.environ.items() if not k.startswith(('CLAUDE', 'ANTHROPIC_'))}
     clean.update(CLAUDE_ENV_FILE=str(env_file), CLAUDE_CODE_DISABLE_AUTO_MEMORY='1',
-                 SHELL=ZSH, CLAUDE_CODE_SHELL=ZSH)
+                 CLAUDE_CODE_TMPDIR=str(own[1]), SHELL=ZSH, CLAUDE_CODE_SHELL=ZSH)
     transcript = work / TOOLS / 'transcript.jsonl'
     started = time.time()
     timed_out = False

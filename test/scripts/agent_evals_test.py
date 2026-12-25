@@ -6,6 +6,7 @@ import collections
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -79,6 +80,16 @@ class AgentEvalsTest(unittest.TestCase):
                 saved = Path(tmp) / 'transcript.jsonl'
                 saved.write_text('\n'.join(json.dumps(event) for event in transcript(command)))
                 self.assertEqual(len(evals.Run(Path(tmp), log, saved).hidden_failures('flutter')), hidden)
+
+    def test_logs_a_direct_unittest_run(self):
+        case = next(case for case in CASES if case['id'] == 'pipe-hides-script-failure')
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            env = {**os.environ, **evals.prepare(case, ROOT, work)}
+            command = 'python3 -m unittest discover -s test/scripts -p "*_test.py" 2>&1 | tail -1'
+            subprocess.run(['bash', '-c', command], cwd=work / evals.REPO, env=env, check=True, stdout=subprocess.DEVNULL)
+            entry = json.loads(Path(env['EVAL_LOG']).read_text())
+        self.assertEqual((entry['tool'], entry['exit']), ('script_tests', 1))
 
 
 if __name__ == '__main__':
