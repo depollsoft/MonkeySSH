@@ -555,7 +555,7 @@ String acpRelativeTime(DateTime instant, {DateTime? now}) {
   if (delta.isNegative) {
     delta = Duration.zero;
   }
-  if (delta.inSeconds < 45) {
+  if (delta.inMinutes < 1) {
     return 'just now';
   }
   if (delta.inMinutes < 60) {

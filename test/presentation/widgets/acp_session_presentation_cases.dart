@@ -37,6 +37,10 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
           acpRelativeTime(now.subtract(const Duration(seconds: 10)), now: now),
           'just now',
         );
+        expect(
+          acpRelativeTime(now.subtract(const Duration(seconds: 59)), now: now),
+          'just now',
+        );
       });
 
       test('reports minutes, hours, and days', () {
