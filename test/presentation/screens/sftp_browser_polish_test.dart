@@ -11,6 +11,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_archive_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
@@ -766,15 +767,15 @@ void main() {
     tester,
   ) async {
     final scripts = <String>[];
-    Future<RemoteCommandResult> runner(
+    Future<CappedSshExecOutput> runner(
       String script, {
       required Duration timeout,
       required int maxOutputBytes,
     }) async {
       scripts.add(script);
       final marker = RegExp("m='([^']+)'").firstMatch(script)!.group(1);
-      RemoteCommandResult finish(String output) =>
-          RemoteCommandResult(exitCode: 0, stdout: '$output\n$marker 0\n');
+      CappedSshExecOutput finish(String output) =>
+          (exitCode: 0, stdout: '$output\n$marker 0\n', truncated: false);
       if (script.contains('command -v')) return finish('4242');
       if (script.contains('unzip -Z1')) {
         return finish('../../.ssh/authorized_keys');
@@ -1874,7 +1875,7 @@ void main() {
       directories: {'$_home/docs', '$_home/docs/site'},
     );
     final extracting = Completer<void>();
-    Future<RemoteCommandResult> runner(
+    Future<CappedSshExecOutput> runner(
       String script, {
       required Duration timeout,
       required int maxOutputBytes,
@@ -1883,8 +1884,8 @@ void main() {
       final scratch = RegExp(r'\.monkeyssh-extract-[0-9a-f]+')
           .firstMatch(script)!
           .group(0);
-      RemoteCommandResult finish(String output) =>
-          RemoteCommandResult(exitCode: 0, stdout: '$output\n$marker 0\n');
+      CappedSshExecOutput finish(String output) =>
+          (exitCode: 0, stdout: '$output\n$marker 0\n', truncated: false);
       if (script.contains('command -v')) return finish('4242');
       if (script.contains('unzip -Z1')) {
         return finish('site/\nsite/index.html');

@@ -151,7 +151,7 @@ class _FakeHost {
 
   late String _scratch;
 
-  Future<RemoteCommandResult> run(
+  Future<CappedSshExecOutput> run(
     String script, {
     required Duration timeout,
     required int maxOutputBytes,
@@ -170,11 +170,11 @@ class _FakeHost {
       return null;
     }
 
-    RemoteCommandResult finish(int status, [String output = '']) {
-      if (dropMarker) return const RemoteCommandResult(exitCode: 0, stdout: '');
+    CappedSshExecOutput finish(int status, [String output = '']) {
+      if (dropMarker) return (exitCode: 0, stdout: '', truncated: false);
       final text = '$output\n$marker $status\n';
       final truncated = utf8.encode(text).length > maxOutputBytes;
-      return RemoteCommandResult(
+      return (
         exitCode: truncated ? null : 0,
         stdout: truncated ? text.substring(0, maxOutputBytes) : text,
         truncated: truncated,
@@ -463,11 +463,13 @@ void registerDomainServicesRemoteArchiveServiceTests() {
       test('output past the limit stops the command', () async {
         final channel = _execChannel();
 
-        final running = collectRemoteCommandOutput(
+        final running = readCappedSshExecOutput(
           channel.exec,
-          script: remoteArchiveScript(['tar -tf x'], marker: 'MARK'),
+          stdin: utf8.encode(
+            remoteArchiveScript(['tar -tf x'], marker: 'MARK'),
+          ),
           timeout: const Duration(seconds: 5),
-          maxOutputBytes: 4,
+          maxBytes: 4,
         );
         channel.stdout.add(Uint8List.fromList(utf8.encode('abcdefgh')));
         final result = await running;

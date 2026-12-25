@@ -15,6 +15,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/remote_archive_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 
 bool _has(String tool) =>
     Process.runSync('/bin/sh', ['-c', 'command -v $tool']).exitCode == 0;
@@ -33,7 +34,7 @@ class _LocalHost {
   void Function(String script)? beforeScript;
 
   /// Replaces a script's output, to play a listing that hides a link.
-  RemoteCommandResult? Function(String script)? fakeResult;
+  CappedSshExecOutput? Function(String script)? fakeResult;
 
   /// Extra environment for every script, as a login shell might export.
   Map<String, String> environment = const {};
@@ -44,7 +45,7 @@ class _LocalHost {
     }
   }
 
-  Future<RemoteCommandResult> run(
+  Future<CappedSshExecOutput> run(
     String script, {
     required Duration timeout,
     required int maxOutputBytes,
@@ -72,9 +73,10 @@ class _LocalHost {
     );
     await stderr;
     final exitCode = await process.exitCode.timeout(timeout);
-    return RemoteCommandResult(
+    return (
       exitCode: exitCode,
       stdout: utf8.decode(stdout.takeBytes(), allowMalformed: true),
+      truncated: false,
     );
   }
 }
@@ -209,7 +211,7 @@ void main() {
       final listing = script.contains('tar -tvf')
           ? '-rw-r--r-- me/me 0 2026-10-01 12:00 docs'
           : 'docs';
-      return RemoteCommandResult(exitCode: 0, stdout: '$listing\n$marker 0\n');
+      return (exitCode: 0, stdout: '$listing\n$marker 0\n', truncated: false);
     };
 
     await expectLater(
@@ -329,10 +331,7 @@ void main() {
         final listing = script.contains('tar -tvf')
             ? '-rw-r--r-- me/me 0 2026-10-01 12:00 docs'
             : 'docs';
-        return RemoteCommandResult(
-          exitCode: 0,
-          stdout: '$listing\n$marker 0\n',
-        );
+        return (exitCode: 0, stdout: '$listing\n$marker 0\n', truncated: false);
       };
 
       try {

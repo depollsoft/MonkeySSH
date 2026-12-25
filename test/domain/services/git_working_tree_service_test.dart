@@ -60,11 +60,12 @@ GitCommandRunner _localRunner({
     }
     bytes.add(chunk);
   }
-  await process.exitCode.timeout(timeout);
+  final exitCode = await process.exitCode.timeout(timeout);
   await stderr;
-  return GitCommandOutput(
+  return (
     stdout: const Utf8Decoder(allowMalformed: true).convert(bytes.takeBytes()),
     truncated: truncated,
+    exitCode: exitCode,
   );
 };
 
@@ -523,7 +524,7 @@ void main() {
     });
   });
 
-  group('collectCappedSshExecOutput', () {
+  group('readCappedSshExecOutput', () {
     late MockSessionWithChannel exec;
     late StreamController<Uint8List> stdout;
     late Completer<void> done;
@@ -552,7 +553,7 @@ void main() {
     });
 
     test('returns all output and closes the channel normally', () async {
-      final result = collectCappedSshExecOutput(
+      final result = readCappedSshExecOutput(
         exec,
         stdin: utf8.encode('echo hi\n'),
         maxBytes: 64,
@@ -574,7 +575,7 @@ void main() {
     });
 
     test('stops at the cap and destroys the channel', () async {
-      final result = collectCappedSshExecOutput(
+      final result = readCappedSshExecOutput(
         exec,
         maxBytes: 5,
         timeout: const Duration(seconds: 5),
@@ -588,7 +589,7 @@ void main() {
 
     test('times out and destroys the channel', () async {
       await expectLater(
-        collectCappedSshExecOutput(
+        readCappedSshExecOutput(
           exec,
           maxBytes: 5,
           timeout: const Duration(milliseconds: 10),

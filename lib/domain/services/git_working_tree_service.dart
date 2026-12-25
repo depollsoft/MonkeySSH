@@ -26,7 +26,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/git_working_tree.dart';
@@ -69,22 +68,10 @@ const int kGitHunkPromptMaxLines = 200;
 /// Most hunk characters quoted into an "ask the agent" prompt.
 const int kGitHunkPromptMaxChars = 12 * 1024;
 
-/// Capped stdout of one host command.
-class GitCommandOutput {
-  /// Creates command output.
-  const GitCommandOutput({required this.stdout, required this.truncated});
-
-  /// Decoded stdout, possibly cut off at the byte cap.
-  final String stdout;
-
-  /// Whether stdout hit the byte cap.
-  final bool truncated;
-}
-
 /// Runs [script] with `/bin/sh` on the host and returns at most [maxBytes]
 /// of stdout. The script must reach `/bin/sh` on stdin, behind
 /// [kGitHostCommandLine], never on the login shell's command line.
-typedef GitCommandRunner = Future<GitCommandOutput> Function(
+typedef GitCommandRunner = Future<CappedSshExecOutput> Function(
   String script, {
   required int maxBytes,
   required Duration timeout,
@@ -260,7 +247,7 @@ class GitWorkingTreeService {
     return parsed;
   }
 
-  Future<GitCommandOutput> _runOrTimeout(
+  Future<CappedSshExecOutput> _runOrTimeout(
     String script, {
     required int maxBytes,
     GitCommandRunner? run,
@@ -291,7 +278,7 @@ GitCommandRunner _sshRunner(SshSession session, SshExecPriority priority) =>
             timeout,
           );
           final remaining = timeout - elapsed.elapsed;
-          return collectCappedSshExecOutput(
+          return readCappedSshExecOutput(
             exec,
             stdin: utf8.encode(script),
             maxBytes: maxBytes,
@@ -337,27 +324,6 @@ String _randomMarker() {
     (_) => random.nextInt(16).toRadixString(16),
   ).join();
   return '__MSSH_GIT_${suffix}__';
-}
-
-/// Writes [stdin] to [exec] and closes it, then reads at most [maxBytes] of
-/// [exec]'s stdout, discarding stderr.
-///
-/// Once the cap is reached the channel is destroyed rather than drained, so a
-/// huge diff stops streaming instead of tying up the connection. Throws
-/// [TimeoutException] when the command does not finish within [timeout].
-Future<GitCommandOutput> collectCappedSshExecOutput(
-  SSHSession exec, {
-  required int maxBytes,
-  required Duration timeout,
-  List<int>? stdin,
-}) async {
-  final result = await readCappedSshExecOutput(
-    exec,
-    maxBytes: maxBytes,
-    timeout: timeout,
-    stdin: stdin,
-  );
-  return GitCommandOutput(stdout: result.stdout, truncated: result.truncated);
 }
 
 /// Quotes a host directory for a POSIX shell, expanding a leading `~` to
@@ -1072,7 +1038,7 @@ const _appReviewDemoRepositoryRoot = '/home/reviewer/work/monkeyssh-demo';
 class _AppReviewDemoGitWorkingTreeService extends GitWorkingTreeService {
   _AppReviewDemoGitWorkingTreeService() : super(_unsupported);
 
-  static Future<GitCommandOutput> _unsupported(
+  static Future<CappedSshExecOutput> _unsupported(
     String script, {
     required int maxBytes,
     required Duration timeout,

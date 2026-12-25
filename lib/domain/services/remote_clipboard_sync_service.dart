@@ -11,10 +11,7 @@ import 'shell_quoting.dart' show remoteSystemPathPrefix;
 /// Unlike OSC 52, these commands talk to clipboard utilities on the remote
 /// host itself, allowing the app to mirror clipboard changes between the
 /// client device and the remote machine when common clipboard tools exist.
-class RemoteClipboardSyncService {
-  /// Creates a new [RemoteClipboardSyncService].
-  const RemoteClipboardSyncService();
-
+abstract final class RemoteClipboardSyncService {
   /// Marker emitted when the remote host does not expose a supported clipboard.
   static const unsupportedMarker = '__FLUTTY_REMOTE_CLIPBOARD_UNSUPPORTED__';
 

@@ -87,29 +87,9 @@ String remoteArchiveStem(String fileName, RemoteArchiveKind kind) {
   return fileName;
 }
 
-/// Output of a script run on the host.
-@immutable
-class RemoteCommandResult {
-  /// Creates a result.
-  const RemoteCommandResult({
-    required this.exitCode,
-    required this.stdout,
-    this.truncated = false,
-  });
-
-  /// Exit status, or null when the server did not report one.
-  final int? exitCode;
-
-  /// Standard output, at most the requested number of bytes.
-  final String stdout;
-
-  /// Whether output stopped at the byte limit; the command was then stopped.
-  final bool truncated;
-}
-
 /// Runs a POSIX `sh` [script] on the host and collects at most
 /// [maxOutputBytes] of its standard output.
-typedef RemoteCommandRunner = Future<RemoteCommandResult> Function(
+typedef RemoteCommandRunner = Future<CappedSshExecOutput> Function(
   String script, {
   required Duration timeout,
   required int maxOutputBytes,
@@ -127,36 +107,13 @@ RemoteCommandRunner sshRemoteCommandRunner(SshSession session) =>
             session.execute(kArchiveHostCommandLine),
             _execOpenTimeout,
           );
-          return collectRemoteCommandOutput(
+          return readCappedSshExecOutput(
             exec,
-            script: script,
+            stdin: utf8.encode(script),
             timeout: timeout,
-            maxOutputBytes: maxOutputBytes,
+            maxBytes: maxOutputBytes,
           );
         });
-
-/// Writes [script] to [exec]'s stdin, then reads at most [maxOutputBytes] of
-/// stdout and discards stderr. Reaching the limit or [timeout] destroys the
-/// channel instead of draining it.
-@visibleForTesting
-Future<RemoteCommandResult> collectRemoteCommandOutput(
-  SSHSession exec, {
-  required String script,
-  required Duration timeout,
-  required int maxOutputBytes,
-}) async {
-  final result = await readCappedSshExecOutput(
-    exec,
-    stdin: utf8.encode(script),
-    timeout: timeout,
-    maxBytes: maxOutputBytes,
-  );
-  return RemoteCommandResult(
-    exitCode: result.exitCode,
-    stdout: result.stdout,
-    truncated: result.truncated,
-  );
-}
 
 /// Builds the script sent to `/bin/sh`: the login PATH, then [lines], as one
 /// `{ }` group that reads `/dev/null`, so `/bin/sh` parses it all before
@@ -186,7 +143,7 @@ String remoteArchiveScript(List<String> lines, {required String marker}) => [
 /// is missing.
 @visibleForTesting
 ({String output, int status})? parseRemoteArchiveOutput(
-  RemoteCommandResult result,
+  CappedSshExecOutput result,
   String marker,
 ) {
   if (result.truncated) return null;
