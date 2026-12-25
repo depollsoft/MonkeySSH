@@ -14,7 +14,7 @@
 #   --fix             Apply dart format changes instead of check-only
 #   --analyze         Run daemon-backed dart analyze (--fatal-warnings --fatal-infos)
 #   --test            Run targeted tests (or full suite with --all)
-#   --race            Run Go race detector tests (go test -race ./...) in remote/monkeymux
+#   --race            Run Go race detector tests in remote/monkeymux
 #   --android-debug   Build single-ABI Android private debug APK (--no-pub)
 #   --ios-debug       Build unsigned iOS private debug app (--no-pub)
 #   -h, --help        Show this help message
@@ -337,7 +337,7 @@ run_tests() {
       fi
       go vet ./...
       if [[ "$do_race" == false ]]; then
-        go test ./...
+        python3 "$REPO_ROOT/scripts/go_test_parallel.py"
       fi
     )
     ran_any=true
@@ -408,10 +408,7 @@ run_tests() {
 
 run_go_race() {
   echo "Running Go race detector tests in remote/monkeymux..."
-  (
-    cd "$REPO_ROOT/remote/monkeymux"
-    go test -race ./...
-  )
+  python3 "$REPO_ROOT/scripts/go_test_parallel.py" --race
 }
 
 run_android_debug() {

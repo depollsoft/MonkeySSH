@@ -71,7 +71,23 @@ func TestMain(m *testing.M) {
 	// The resume tests must not depend on whether the suite runs as root.
 	nativeProgramResumeElevated = programResumeElevated
 	programResumeElevated = func() bool { return false }
-	os.Exit(m.Run())
+	os.Exit(runWithEmptyHome(m))
+}
+
+// runWithEmptyHome keeps the developer's own files, such as
+// ~/.agents/monkeymux.md, from changing what the tests see.
+func runWithEmptyHome(m *testing.M) int {
+	home, err := os.MkdirTemp("", "monkeymux-test-home-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(home)
+	for _, name := range []string{"HOME", "USERPROFILE"} {
+		if err := os.Setenv(name, home); err != nil {
+			panic(err)
+		}
+	}
+	return m.Run()
 }
 
 func TestAgentLaunchCommandRewriting(t *testing.T) {
