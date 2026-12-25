@@ -1313,9 +1313,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     maxSize: _maxTerminalPathCacheCharacters,
   );
 
-  /// The row that the text before the cursor was last read from, when its
-  /// line was too long to read from the start.
-  BufferLine? _terminalCommandCutLine;
+  /// Where the text before the cursor was last read from, when its line was
+  /// long.
+  CellAnchor? _terminalCommandStartAnchor;
 
   late final ProviderSubscription<bool> _sharedClipboardSubscription;
   late final ProviderSubscription<bool> _sharedClipboardLocalReadSubscription;
@@ -15126,6 +15126,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxSidebarDragOffset.dispose();
     _pinchPreviewNotifier.dispose();
     _inlineUnderlinesNotifier.dispose();
+    _terminalCommandStartAnchor?.dispose();
     _liveOutputAutoScrollNotifier.dispose();
     // Provider notifications must wait until the widget tree finishes unmounting.
     // The owner check preserves any replacement terminal's override.

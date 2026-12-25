@@ -11304,6 +11304,59 @@ void registerTerminalScreenTests({
         );
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+      for (final (name, extraRows, resize) in [
+        ('while the line grows past what is read', 0, false),
+        ('while the line grows past what is read by a row more', 1, false),
+        ('when the screen turns after a short line', -100, true),
+        ('when the screen turns after a long line', 500, true),
+      ]) {
+        testWidgets('completes $name', (tester) async {
+          final completionService = _TestShellCompletionService(
+            cachedSuggestions: const <ShellCompletionSuggestion>[],
+          );
+          await pumpScreen(tester, shellCompletionService: completionService);
+          addTearDown(tester.view.reset);
+          Future<void> type(String text) async {
+            for (final character in text.split('')) {
+              session.terminal!.textInput(character);
+              await tester.pump();
+              session.terminal!.write(character);
+              await tester.pump();
+            }
+          }
+
+          // The prompt ends two columns before the edge, so typing moves the
+          // cursor to the next row.
+          const prompt = r'dev@host:~$ ';
+          final terminal = session.terminal!;
+          final columns = terminal.viewWidth;
+          final rows = 2 * resolveTerminalCommandScanRows(columns) + extraRows;
+          final cells = rows * columns - prompt.length - 2;
+          terminal.write('${'{"a":1}, ' * (cells ~/ 9)}${' ' * (cells % 9)}');
+          await tester.pump();
+          terminal.write(prompt);
+          await tester.pump();
+          expect(terminal.buffer.cursorX, columns - 2);
+
+          await type('cat ');
+          if (resize) {
+            final size = tester.view.physicalSize;
+            tester.view.physicalSize = Size(size.height, size.width);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 250));
+            expect(terminal.viewWidth, isNot(columns));
+          }
+          await type('abc');
+          await tester.pump(const Duration(milliseconds: 250));
+          await tester.pump();
+
+          expect(
+            completionService.completeInvocations.last.commandLine,
+            'cat abc',
+          );
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
+
       testWidgets(
         'accepting a completion sends one Backspace per replaced character',
         (tester) async {

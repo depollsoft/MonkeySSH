@@ -375,7 +375,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         endRow,
       ),
       snapshot: snapshot,
-    ), size: columnOffsets.length * buffer.viewWidth);
+    ), size: max(builder.length, columnOffsets.length * buffer.viewWidth));
     return snapshot;
   }
 
@@ -1163,26 +1163,11 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       return null;
     }
 
-    // The prompt can follow output that did not end its line, and that line
-    // can fill the scrollback. Read only the end of one that long, from a row
-    // that stays the same while the cursor moves: completions recognize the
-    // prompt by the text before the typed command.
-    final maxRows = resolveTerminalLineScanRows(buffer.viewWidth);
-    var startRow = row;
-    while (startRow > 0 && buffer.lines[startRow].isWrapped) {
-      final distance = row - startRow;
-      if (distance >= maxRows ~/ 2 &&
-          identical(buffer.lines[startRow], _terminalCommandCutLine)) {
-        break;
-      }
-      if (distance >= maxRows * 2) {
-        startRow = row - maxRows;
-        _terminalCommandCutLine = buffer.lines[startRow];
-        break;
-      }
-      startRow--;
-    }
-
+    final maxRows = resolveTerminalCommandScanRows(buffer.viewWidth);
+    final (row: startRow, column: startColumn) = _resolveTerminalCommandStart(
+      row,
+      maxRows,
+    );
     var endRow = row;
     while (endRow + 1 < buffer.height &&
         endRow - row < maxRows &&
@@ -1193,6 +1178,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     final builder = StringBuffer();
     final cursorColumn = buffer.cursorX.clamp(0, buffer.viewWidth);
     var cursorOffset = 0;
+    var skipped = 0;
     for (var lineIndex = startRow; lineIndex <= endRow; lineIndex++) {
       final lineSnapshot = _buildTerminalLineSnapshot(
         buffer.lines[lineIndex],
@@ -1200,6 +1186,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         preserveTrailingPadding: lineIndex < endRow,
         preserveOffset: lineIndex == row ? cursorColumn : 0,
       );
+      if (lineIndex == startRow) {
+        skipped = lineSnapshot.columnOffsets[startColumn];
+      }
       if (lineIndex == row) {
         cursorOffset =
             builder.length + lineSnapshot.columnOffsets[cursorColumn];
@@ -1207,7 +1196,50 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       builder.write(lineSnapshot.text);
     }
 
-    return (text: builder.toString(), cursorOffset: cursorOffset);
+    return (
+      text: builder.toString().substring(skipped),
+      cursorOffset: cursorOffset - skipped,
+    );
+  }
+
+  /// Resolves where to start reading the line that the cursor in [cursorRow]
+  /// is on.
+  ///
+  /// The prompt can follow output that did not end its line, and that line can
+  /// fill the scrollback. Only the end of one that long is read. Completions
+  /// recognize the prompt by all the text before the typed command, so the
+  /// start must not move while someone types or turns the screen: it is held by
+  /// an anchor, which follows its cell when the lines wrap anew. That can put
+  /// it in the middle of a row.
+  ({int row, int column}) _resolveTerminalCommandStart(
+    int cursorRow,
+    int maxRows,
+  ) {
+    final buffer = _terminal.buffer;
+    final anchor = _terminalCommandStartAnchor;
+    var row = cursorRow;
+    var isLineStart = false;
+    while (cursorRow - row <= maxRows * 3) {
+      final line = buffer.lines[row];
+      if (cursorRow - row >= maxRows ~/ 2 && identical(line, anchor?.line)) {
+        return (row: row, column: min(anchor!.x, buffer.viewWidth));
+      }
+      isLineStart = row == 0 || !line.isWrapped;
+      if (isLineStart) {
+        break;
+      }
+      row--;
+    }
+
+    if (!isLineStart || cursorRow - row > maxRows * 2) {
+      row = cursorRow - maxRows;
+    }
+    // A nearer line start stays within reach while a command is typed.
+    if (cursorRow - row >= maxRows) {
+      anchor?.dispose();
+      _terminalCommandStartAnchor = buffer.createAnchor(0, row);
+    }
+    return (row: row, column: 0);
   }
 
   String? _terminalTextBeforeCursor() {

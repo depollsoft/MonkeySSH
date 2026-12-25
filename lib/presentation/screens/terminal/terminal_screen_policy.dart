@@ -2674,10 +2674,14 @@ const maxTerminalPathContinuationLines = 128;
 /// and longer than the links that programs print.
 const _maxTerminalLineScanCharacters = 16 * 1024;
 
-/// Rows of [viewWidth] columns that hold [_maxTerminalLineScanCharacters].
+/// Rows of [viewWidth] columns to read for the command at the cursor.
+int resolveTerminalCommandScanRows(int viewWidth) =>
+    (_maxTerminalLineScanCharacters / viewWidth).ceil();
+
+/// Rows of [viewWidth] columns to read on either side of a tapped link.
 int resolveTerminalLineScanRows(int viewWidth) => max(
   maxTerminalPathContinuationLines,
-  (_maxTerminalLineScanCharacters / viewWidth).ceil(),
+  resolveTerminalCommandScanRows(viewWidth),
 );
 
 /// Resolves which rows to read for the paths or links between [firstRow] and
@@ -3128,8 +3132,8 @@ const _maxTerminalFilePathLength = 1024;
   int? maxLength,
 }) {
   bool isSeparator(int offset) => switch (text.codeUnitAt(offset)) {
-    0x20 || 0x09 || 0x0A || 0x0D || 0x22 || 0x27 || 0x3C || 0x3E => true,
-    _ => false,
+    0x22 || 0x27 || 0x3C || 0x3E => true,
+    final codeUnit => _isWhitespaceCodePoint(codeUnit),
   };
 
   final length = text.length;

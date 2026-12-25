@@ -3177,6 +3177,29 @@ void registerTerminalScreenSelectionTests() {
         expect(linkAt(nested + 5, nested - 4, text.length), isNull);
         expect(linkAt(nested - 2, 0, nested), isNull);
       });
+
+      test('finds paths and links between other kinds of spaces', () {
+        // The patterns end a path and a link at any of these.
+        for (final space in ['\u00a0', '\u2003', '\u202f', '\u3000', '\t']) {
+          final paths = detectTerminalFilePathMatches(
+            normalizeTerminalFilePathDetectionText(
+              'left${space}lib/main.dart${space}right',
+            ),
+            cutStart: true,
+            cutEnd: true,
+          );
+          expect(paths.map((match) => match.path), ['lib/main.dart']);
+          final (
+            :links,
+            originalToNormalizedOffsets: _,
+          ) = detectTerminalLinkMatches(
+            'left${space}https://example.com/a${space}right',
+            cutStart: true,
+            cutEnd: true,
+          );
+          expect(links.single.uri.toString(), 'https://example.com/a');
+        }
+      });
     });
 
     group('TerminalScanCache', () {
