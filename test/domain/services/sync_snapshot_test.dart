@@ -136,7 +136,7 @@ void main() {
   test('oversized libraries fail with an actionable size error', () async {
     final cipher = SyncCipher(SecretKeyData.random(length: 32));
     await expectLater(
-      cipher.seal('test', {
+      cipher.sealMessage('test', {
         'one': SyncRecord(const {'a': 1}, {'notes': 'x' * SyncCipher.maxBytes}),
       }),
       throwsA(isA<SyncSizeLimitExceeded>()),
@@ -197,24 +197,32 @@ void main() {
       final cipher = SyncCipher(key);
       final copy = SyncCipher(key);
       const records = {'one': initial};
-      final first = await cipher.seal('r1', records);
-      final second = await cipher.seal('r1', records);
+      final first = await cipher.sealMessage('r1', records);
+      final second = await cipher.sealMessage('r1', records);
       expect(first, isNot(equals(second)));
       expect(latin1.decode(first), isNot(contains('alpha')));
-      expect((await copy.open('r1', first))['one']!.value, initial.value);
+      expect(
+        SyncCipher.decodeLibrary(
+          await copy.openMessage('r1', first),
+        )['one']!.value,
+        initial.value,
+      );
       final authError = throwsA(isA<SecretBoxAuthenticationError>());
-      await expectLater(copy.open('r2', first), authError);
+      await expectLater(copy.openMessage('r2', first), authError);
       await expectLater(
-        SyncCipher(SecretKeyData.random(length: 32)).open('r1', first),
+        SyncCipher(SecretKeyData.random(length: 32)).openMessage('r1', first),
         authError,
       );
       for (final index in [0, 13, first.length - 1]) {
         final corrupt = Uint8List.fromList(first);
         corrupt[index] ^= 1;
-        await expectLater(copy.open('r1', corrupt), authError);
+        await expectLater(copy.openMessage('r1', corrupt), authError);
       }
 
-      await expectLater(copy.open('r1', Uint8List(27)), throwsFormatException);
+      await expectLater(
+        copy.openMessage('r1', Uint8List(27)),
+        throwsFormatException,
+      );
     },
   );
 }

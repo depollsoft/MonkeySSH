@@ -29,16 +29,9 @@ class TransferIntentService {
         return null;
       }
       _pruneRecentLivePayloads();
-      final lastLiveDelivery = _recentLivePayloads[normalizedPayload];
-      if (lastLiveDelivery == null) {
-        return normalizedPayload;
-      }
-      if (DateTime.now().difference(lastLiveDelivery) <=
-          _duplicateDeliveryWindow) {
-        return null;
-      }
-      _recentLivePayloads.remove(normalizedPayload);
-      return normalizedPayload;
+      return _recentLivePayloads.containsKey(normalizedPayload)
+          ? null
+          : normalizedPayload;
     } on PlatformException {
       return null;
     } on MissingPluginException {
