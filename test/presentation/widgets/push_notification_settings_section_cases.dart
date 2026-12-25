@@ -21,7 +21,7 @@ import 'package:monkeyssh/presentation/widgets/adaptive_button_row.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
 import '../../helpers/permission_channel_test_helper.dart';
-import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier;
+import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier, testHost;
 import '../../helpers/view_size.dart';
 import '../../support/settings_import_test_helpers.dart' show FakeAuthService;
 
@@ -77,25 +77,10 @@ class _FakeController extends PushNotificationController {
   }
 }
 
-Host _host(int id, String label) => Host(
-  id: id,
-  label: label,
-  hostname: '$label.example.com',
-  port: 22,
-  username: 'root',
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
+const _enabledState = PushNotificationState(
+  available: true,
+  loaded: true,
+  enabled: true,
 );
 
 Future<_FakeController> _pump(
@@ -128,7 +113,10 @@ Future<_FakeController> _pump(
         pushNotificationsAvailableProvider.overrideWithValue(available),
         pushNotificationControllerProvider.overrideWith(() => controller),
         allHostsProvider.overrideWith(
-          (ref) => Stream.value([_host(1, 'build-box'), _host(2, 'gpu-rig')]),
+          (ref) => Stream.value([
+            testHost(label: 'build-box'),
+            testHost(id: 2, label: 'gpu-rig'),
+          ]),
         ),
       ],
       child: MaterialApp(
@@ -745,11 +733,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       final controller = await _pump(
         tester,
         available: true,
-        state: const PushNotificationState(
-          available: true,
-          loaded: true,
-          enabled: true,
-        ),
+        state: _enabledState,
       );
       controller.testOutcome = PushTestOutcome.noConnectedHost;
       await tester.tap(find.byKey(const ValueKey('push-settings-test')));
@@ -768,11 +752,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       final controller = await _pump(
         tester,
         available: true,
-        state: const PushNotificationState(
-          available: true,
-          loaded: true,
-          enabled: true,
-        ),
+        state: _enabledState,
       );
       controller.testGate = Completer<void>();
       final tile = find.byKey(const ValueKey('push-settings-test'));
@@ -789,15 +769,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
     testWidgets(
       'test feedback stays on screen and hides its destination on lock',
       (tester) async {
-        await _pump(
-          tester,
-          available: true,
-          state: const PushNotificationState(
-            available: true,
-            loaded: true,
-            enabled: true,
-          ),
-        );
+        await _pump(tester, available: true, state: _enabledState);
         final tile = find.byKey(const ValueKey('push-settings-test'));
         await tester.tap(tile);
         await tester.pumpAndSettle();
@@ -820,11 +792,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       final controller = await _pump(
         tester,
         available: true,
-        state: const PushNotificationState(
-          available: true,
-          loaded: true,
-          enabled: true,
-        ),
+        state: _enabledState,
       );
       controller.testGate = Completer<void>();
       final tile = find.byKey(const ValueKey('push-settings-test'));
@@ -847,11 +815,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       final controller = await _pump(
         tester,
         available: true,
-        state: const PushNotificationState(
-          available: true,
-          loaded: true,
-          enabled: true,
-        ),
+        state: _enabledState,
       );
       controller.testOutcome = PushTestOutcome.registrationRejected;
       final tile = find.byKey(const ValueKey('push-settings-test'));
@@ -871,11 +835,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
         final controller = await _pump(
           tester,
           available: true,
-          state: const PushNotificationState(
-            available: true,
-            loaded: true,
-            enabled: true,
-          ),
+          state: _enabledState,
         );
         final tile = find.byKey(const ValueKey('push-settings-test'));
         await tester.tap(tile);
@@ -899,15 +859,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
 
     testWidgets('targets are large enough and labelled', (tester) async {
       final semantics = tester.ensureSemantics();
-      await _pump(
-        tester,
-        available: true,
-        state: const PushNotificationState(
-          available: true,
-          loaded: true,
-          enabled: true,
-        ),
-      );
+      await _pump(tester, available: true, state: _enabledState);
       await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
       await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
       await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));

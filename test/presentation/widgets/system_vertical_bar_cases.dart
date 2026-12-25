@@ -53,14 +53,13 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
     // [route] when 'open' is tapped.
     Widget pushes({
       required List<Widget> actions,
+      String title = 'Agent',
       SystemVerticalBar? bar = _bar,
       bool disableAnimations = false,
       PageRoute<void> Function(WidgetBuilder builder)? route,
     }) {
       Widget page(BuildContext context) => Scaffold(
-        appBar: VerticalBarAppBar(
-          AppBar(title: const Text('Agent'), actions: actions),
-        ),
+        appBar: VerticalBarAppBar(AppBar(title: Text(title), actions: actions)),
         body: const SizedBox.expand(),
       );
       return withBar(
@@ -325,32 +324,16 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
       );
 
       Widget screen({SystemVerticalBar? bar = _bar, VoidCallback? onSave}) =>
-          withBar(
+          pushes(
+            title: 'Edit Host',
             bar: bar,
-            Builder(
-              builder: (context) => TextButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (context) => Scaffold(
-                      appBar: VerticalBarAppBar(
-                        AppBar(
-                          title: const Text('Edit Host'),
-                          actions: [
-                            IconButton(
-                              icon: const Icon(Icons.star_border),
-                              tooltip: 'Favorite',
-                              onPressed: onSave,
-                            ),
-                          ],
-                        ),
-                      ),
-                      body: const SizedBox.expand(),
-                    ),
-                  ),
-                ),
-                child: const Text('open'),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.star_border),
+                tooltip: 'Favorite',
+                onPressed: onSave,
               ),
-            ),
+            ],
           );
 
       testWidgets('moves Back and the actions into the vertical bar', (
@@ -649,33 +632,20 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
           itemColumn: Rect.fromLTRB(396, 264, 440, 644),
         );
         await tester.pumpWidget(
-          withBar(
+          pushes(
+            title: 'Editor',
             bar: shortBar,
-            Builder(
-              builder: (context) => TextButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    fullscreenDialog: true,
-                    builder: (context) => Scaffold(
-                      appBar: VerticalBarAppBar(
-                        AppBar(
-                          title: const Text('Editor'),
-                          actions: [
-                            IconButton(
-                              icon: const Icon(Icons.save_outlined),
-                              tooltip: 'Save',
-                              onPressed: () {},
-                            ),
-                          ],
-                        ),
-                      ),
-                      body: const SizedBox.expand(),
-                    ),
-                  ),
-                ),
-                child: const Text('open'),
-              ),
+            route: (builder) => MaterialPageRoute<void>(
+              fullscreenDialog: true,
+              builder: builder,
             ),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.save_outlined),
+                tooltip: 'Save',
+                onPressed: () {},
+              ),
+            ],
           ),
         );
         await tester.tap(find.text('open'));
@@ -704,33 +674,20 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         );
         var saved = 0;
         await tester.pumpWidget(
-          withBar(
+          pushes(
+            title: 'Editor',
             bar: shortBar,
-            Builder(
-              builder: (context) => TextButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    fullscreenDialog: true,
-                    builder: (context) => Scaffold(
-                      appBar: VerticalBarAppBar(
-                        AppBar(
-                          title: const Text('Editor'),
-                          actions: [
-                            IconButton(
-                              icon: const Icon(Icons.save_outlined),
-                              tooltip: 'Save',
-                              onPressed: () => saved += 1,
-                            ),
-                          ],
-                        ),
-                      ),
-                      body: const SizedBox.expand(),
-                    ),
-                  ),
-                ),
-                child: const Text('open'),
-              ),
+            route: (builder) => MaterialPageRoute<void>(
+              fullscreenDialog: true,
+              builder: builder,
             ),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.save_outlined),
+                tooltip: 'Save',
+                onPressed: () => saved += 1,
+              ),
+            ],
           ),
         );
         await tester.tap(find.text('open'));

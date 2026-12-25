@@ -23,28 +23,10 @@ void main() {
     diffs: diffs,
   );
 
-  AcpToolCallEntry makeEntry({
-    String id = 'entry-1',
-    String title = 'Run tool',
-    AcpToolKind kind = AcpToolKind.other,
-    AcpToolStatus status = AcpToolStatus.completed,
-    String? rawInput,
-    String? name,
-    List<AcpToolLocation> locations = const [],
-    List<AcpDiff> diffs = const [],
-  }) => AcpToolCallEntry(
-    id: id,
-    toolCall: makeCall(
-      id: id,
-      title: title,
-      kind: kind,
-      status: status,
-      rawInput: rawInput,
-      name: name,
-      locations: locations,
-      diffs: diffs,
-    ),
-  );
+  AcpToolGroupSummary summarize(List<AcpToolCall> calls) =>
+      acpSummarizeToolCallGroup([
+        for (final call in calls) AcpToolCallEntry(id: call.id, toolCall: call),
+      ]);
 
   group('acpToolCallCompactTarget', () {
     test('prefers first non-empty location with optional line number', () {
@@ -304,35 +286,35 @@ void main() {
         AcpToolKind.other: '2 tool calls',
       };
       for (final entry in expected.entries) {
-        final summary = acpSummarizeToolCallGroup([
-          makeEntry(id: '1', kind: entry.key),
-          makeEntry(id: '2', kind: entry.key),
+        final summary = summarize([
+          makeCall(id: '1', kind: entry.key),
+          makeCall(id: '2', kind: entry.key),
         ]);
         expect(summary.headline, entry.value);
       }
     });
 
     test('deduplicates short target paths and caps homogeneous detail', () {
-      final summary = acpSummarizeToolCallGroup([
-        makeEntry(
+      final summary = summarize([
+        makeCall(
           id: '1',
           title: 'Read lib/a/foo.dart',
           kind: AcpToolKind.read,
           locations: const [AcpToolLocation(path: 'lib/a/foo.dart', line: 10)],
         ),
-        makeEntry(
+        makeCall(
           id: '2',
           title: 'Read lib/a/foo.dart',
           kind: AcpToolKind.read,
           locations: const [AcpToolLocation(path: 'lib/a/foo.dart', line: 20)],
         ),
-        makeEntry(
+        makeCall(
           id: '3',
           title: 'Read lib/b/bar.dart',
           kind: AcpToolKind.read,
           locations: const [AcpToolLocation(path: 'lib/b/bar.dart')],
         ),
-        makeEntry(
+        makeCall(
           id: '4',
           title: 'Edit baz.dart',
           kind: AcpToolKind.read,
@@ -342,21 +324,21 @@ void main() {
       expect(summary.headline, '4 reads');
       expect(summary.detail, 'foo.dart, bar.dart, +1');
 
-      final runningSummary = acpSummarizeToolCallGroup([
-        makeEntry(
+      final runningSummary = summarize([
+        makeCall(
           id: '1',
           title: 'Read lib/a/foo.dart',
           kind: AcpToolKind.read,
           locations: const [AcpToolLocation(path: 'lib/a/foo.dart')],
         ),
-        makeEntry(
+        makeCall(
           id: '2',
           title: 'Read lib/b/bar.dart',
           kind: AcpToolKind.read,
           status: AcpToolStatus.running,
           locations: const [AcpToolLocation(path: 'lib/b/bar.dart')],
         ),
-        makeEntry(
+        makeCall(
           id: '3',
           title: 'Read lib/a/foo.dart',
           kind: AcpToolKind.read,
@@ -377,18 +359,18 @@ void main() {
     });
 
     test('formats mixed groups sorted by count, ties by enum index', () {
-      final summary = acpSummarizeToolCallGroup([
-        makeEntry(id: '1', kind: AcpToolKind.read),
-        makeEntry(id: '2', kind: AcpToolKind.read),
-        makeEntry(id: '3', kind: AcpToolKind.read),
-        makeEntry(
+      final summary = summarize([
+        makeCall(id: '1', kind: AcpToolKind.read),
+        makeCall(id: '2', kind: AcpToolKind.read),
+        makeCall(id: '3', kind: AcpToolKind.read),
+        makeCall(
           id: '4',
           kind: AcpToolKind.edit,
           diffs: const [
             AcpDiff(path: 'a.dart', unifiedDiff: '@@ -1,1 +1,2 @@\n-a\n+b\n+c'),
           ],
         ),
-        makeEntry(
+        makeCall(
           id: '5',
           kind: AcpToolKind.edit,
           status: AcpToolStatus.failed,
@@ -396,8 +378,8 @@ void main() {
             AcpDiff(path: 'b.dart', unifiedDiff: '@@ -1,1 +1,1 @@\n-x\n+y'),
           ],
         ),
-        makeEntry(id: '6', kind: AcpToolKind.execute),
-        makeEntry(id: '7', kind: AcpToolKind.search),
+        makeCall(id: '6', kind: AcpToolKind.execute),
+        makeCall(id: '7', kind: AcpToolKind.search),
       ]);
       expect(summary.headline, '7 tools');
       expect(summary.detail, '3 read, 2 edit, 1 search, …');
@@ -412,13 +394,13 @@ void main() {
     });
 
     test('tracks pending and cancelled status semantics', () {
-      final pending = acpSummarizeToolCallGroup([
-        makeEntry(
+      final pending = summarize([
+        makeCall(
           id: '1',
           kind: AcpToolKind.execute,
           status: AcpToolStatus.pending,
         ),
-        makeEntry(
+        makeCall(
           id: '2',
           kind: AcpToolKind.execute,
           status: AcpToolStatus.pending,
@@ -431,13 +413,13 @@ void main() {
       expect(pending.additionalActiveCount, 1);
       expect(pending.semanticsLabel, '2 commands, 0 of 2 complete');
 
-      final cancelled = acpSummarizeToolCallGroup([
-        makeEntry(
+      final cancelled = summarize([
+        makeCall(
           id: '1',
           kind: AcpToolKind.execute,
           status: AcpToolStatus.cancelled,
         ),
-        makeEntry(
+        makeCall(
           id: '2',
           kind: AcpToolKind.execute,
           status: AcpToolStatus.cancelled,

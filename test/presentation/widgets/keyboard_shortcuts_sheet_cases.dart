@@ -10,6 +10,10 @@ import '../../helpers/view_size.dart';
 /// The numbered windows row; a word joiner keeps the range on one line.
 const _numberedLabel = 'Go to window numbered 0–\u20609';
 
+const _settingsTileApp = MaterialApp(
+  home: Scaffold(body: Column(children: [KeyboardShortcutsSettingsTile()])),
+);
+
 /// Registers tests from keyboard_shortcuts_sheet_test.dart.
 void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
   group('keyboard_shortcuts_sheet', () {
@@ -53,13 +57,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
     });
 
     testWidgets('settings row opens the shortcuts sheet', (tester) async {
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: Scaffold(
-            body: Column(children: [KeyboardShortcutsSettingsTile()]),
-          ),
-        ),
-      );
+      await tester.pumpWidget(_settingsTileApp);
 
       expect(find.text('Keyboard shortcuts'), findsOneWidget);
       await tester.tap(find.text('Keyboard shortcuts'));
@@ -77,13 +75,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
     testWidgets('settings row is hidden where there are no shortcuts', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: Scaffold(
-            body: Column(children: [KeyboardShortcutsSettingsTile()]),
-          ),
-        ),
-      );
+      await tester.pumpWidget(_settingsTileApp);
 
       expect(find.text('Keyboard shortcuts'), findsNothing);
     }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
@@ -145,13 +137,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
     testWidgets(
       'settings row icon matches the platform modifier',
       (tester) async {
-        await tester.pumpWidget(
-          const MaterialApp(
-            home: Scaffold(
-              body: Column(children: [KeyboardShortcutsSettingsTile()]),
-            ),
-          ),
-        );
+        await tester.pumpWidget(_settingsTileApp);
 
         final isAndroid = defaultTargetPlatform == TargetPlatform.android;
         expect(

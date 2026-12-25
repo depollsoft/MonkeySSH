@@ -5,10 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/bounded_image_decode.dart';
 
-/// A 2x2 PNG.
-final _pngBytes = base64Decode(
-  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII=',
-);
+import '../../helpers/test_png.dart';
+
+final _pngBytes = buildTestPng(2, 2);
 
 void main() {
   group('boundedImageDecodeSize', () {

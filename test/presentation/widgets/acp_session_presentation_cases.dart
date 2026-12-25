@@ -8,6 +8,19 @@ import 'package:monkeyssh/presentation/widgets/acp_session_presentation.dart';
 
 import '../../support/fake_acp_session_manager.dart';
 
+const _halfDonePlan = [
+  AcpPlanEntry(
+    content: 'done',
+    priority: AcpPlanPriority.high,
+    status: AcpPlanStatus.completed,
+  ),
+  AcpPlanEntry(
+    content: 'next',
+    priority: AcpPlanPriority.medium,
+    status: AcpPlanStatus.inProgress,
+  ),
+];
+
 /// Registers tests from acp_session_presentation_test.dart.
 void registerPresentationWidgetsAcpSessionPresentationTests() {
   group('acp_session_presentation', () {
@@ -91,18 +104,7 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
         final display = acpSessionActivityDisplay(
           fakeAcpSession(
             promptStatus: AcpPromptStatus.streaming,
-            plan: const [
-              AcpPlanEntry(
-                content: 'done',
-                priority: AcpPlanPriority.high,
-                status: AcpPlanStatus.completed,
-              ),
-              AcpPlanEntry(
-                content: 'next',
-                priority: AcpPlanPriority.medium,
-                status: AcpPlanStatus.inProgress,
-              ),
-            ],
+            plan: _halfDonePlan,
           ),
         );
 
@@ -253,18 +255,7 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
           acpSessionActivityDisplay(
             fakeAcpSession(
               promptStatus: AcpPromptStatus.streaming,
-              plan: const [
-                AcpPlanEntry(
-                  content: 'done',
-                  priority: AcpPlanPriority.high,
-                  status: AcpPlanStatus.completed,
-                ),
-                AcpPlanEntry(
-                  content: 'next',
-                  priority: AcpPlanPriority.medium,
-                  status: AcpPlanStatus.inProgress,
-                ),
-              ],
+              plan: _halfDonePlan,
             ),
           ),
         );

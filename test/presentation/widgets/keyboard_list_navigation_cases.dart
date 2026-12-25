@@ -63,16 +63,25 @@ Widget _app(Widget body) => MaterialApp(
   home: Scaffold(body: body),
 );
 
+Future<_ListHarness> _pumpList(
+  WidgetTester tester,
+  int count, {
+  VoidCallback? onEscape,
+}) async {
+  final harness = _ListHarness(count);
+  addTearDown(harness.dispose);
+  await tester.pumpWidget(_app(harness.list(onEscape: onEscape)));
+  await tester.pump();
+  return harness;
+}
+
 /// Registers tests from keyboard_list_navigation_test.dart.
 void registerPresentationWidgetsKeyboardListNavigationTests() {
   group('keyboard_list_navigation', () {
     testWidgets('arrows move between rows and skip trailing buttons', (
       tester,
     ) async {
-      final harness = _ListHarness(3);
-      addTearDown(harness.dispose);
-      await tester.pumpWidget(_app(harness.list()));
-      await tester.pump();
+      final harness = await _pumpList(tester, 3);
 
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(harness.rows[0].hasPrimaryFocus, isTrue);
@@ -131,20 +140,14 @@ void registerPresentationWidgetsKeyboardListNavigationTests() {
     testWidgets('Up from the list itself starts at the last row', (
       tester,
     ) async {
-      final harness = _ListHarness(3);
-      addTearDown(harness.dispose);
-      await tester.pumpWidget(_app(harness.list()));
-      await tester.pump();
+      final harness = await _pumpList(tester, 3);
 
       await _key(tester, LogicalKeyboardKey.arrowUp);
       expect(harness.rows[2].hasPrimaryFocus, isTrue);
     });
 
     testWidgets('Return activates the row as a keyboard flow', (tester) async {
-      final harness = _ListHarness(2);
-      addTearDown(harness.dispose);
-      await tester.pumpWidget(_app(harness.list()));
-      await tester.pump();
+      final harness = await _pumpList(tester, 2);
 
       await _key(tester, LogicalKeyboardKey.arrowDown);
       await _key(tester, LogicalKeyboardKey.arrowDown);
@@ -155,11 +158,8 @@ void registerPresentationWidgetsKeyboardListNavigationTests() {
     });
 
     testWidgets('Esc runs onEscape', (tester) async {
-      final harness = _ListHarness(2);
-      addTearDown(harness.dispose);
       var escapes = 0;
-      await tester.pumpWidget(_app(harness.list(onEscape: () => escapes++)));
-      await tester.pump();
+      await _pumpList(tester, 2, onEscape: () => escapes++);
 
       await _key(tester, LogicalKeyboardKey.arrowDown);
       await _key(tester, LogicalKeyboardKey.escape);
@@ -170,10 +170,7 @@ void registerPresentationWidgetsKeyboardListNavigationTests() {
     testWidgets('Esc without onEscape leaves the row on a page', (
       tester,
     ) async {
-      final harness = _ListHarness(2);
-      addTearDown(harness.dispose);
-      await tester.pumpWidget(_app(harness.list()));
-      await tester.pump();
+      final harness = await _pumpList(tester, 2);
 
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(harness.rows[0].hasPrimaryFocus, isTrue);
@@ -218,10 +215,7 @@ void registerPresentationWidgetsKeyboardListNavigationTests() {
     testWidgets('draws a focus ring only while the keyboard drives focus', (
       tester,
     ) async {
-      final harness = _ListHarness(2);
-      addTearDown(harness.dispose);
-      await tester.pumpWidget(_app(harness.list()));
-      await tester.pump();
+      await _pumpList(tester, 2);
       final navigation = find.byType(KeyboardListNavigation);
       final ring = paints
         ..rrect(color: _ringColor, style: PaintingStyle.stroke, strokeWidth: 2);

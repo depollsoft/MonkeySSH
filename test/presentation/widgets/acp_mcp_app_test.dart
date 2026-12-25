@@ -255,60 +255,31 @@ void main() {
           find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
         );
         expect((inlineContainer.decoration! as BoxDecoration).border, isNull);
-        expect(
-          tester
-              .getSize(
-                find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
-              )
-              .height,
-          kMcpUiInlineDefaultHeight,
-        );
+        double inlineHeight() => tester
+            .getSize(
+              find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
+            )
+            .height;
+        Future<void> requestHeight(int height) async {
+          await harness.sendFromGuest(<String, Object?>{
+            'jsonrpc': '2.0',
+            'method': 'ui/notifications/size-changed',
+            'params': <String, Object?>{'height': height},
+          });
+          await tester.pump();
+        }
+
+        expect(inlineHeight(), kMcpUiInlineDefaultHeight);
 
         // Verify size-changed clamping (160..480 px).
-        await harness.sendFromGuest(const <String, Object?>{
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/size-changed',
-          'params': <String, Object?>{'height': 90},
-        });
-        await tester.pump();
-        expect(
-          tester
-              .getSize(
-                find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
-              )
-              .height,
-          kMcpUiInlineMinHeight,
-        );
+        await requestHeight(90);
+        expect(inlineHeight(), kMcpUiInlineMinHeight);
 
-        await harness.sendFromGuest(const <String, Object?>{
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/size-changed',
-          'params': <String, Object?>{'height': 340},
-        });
-        await tester.pump();
-        expect(
-          tester
-              .getSize(
-                find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
-              )
-              .height,
-          340,
-        );
+        await requestHeight(340);
+        expect(inlineHeight(), 340);
 
-        await harness.sendFromGuest(const <String, Object?>{
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/size-changed',
-          'params': <String, Object?>{'height': 1200},
-        });
-        await tester.pump();
-        expect(
-          tester
-              .getSize(
-                find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
-              )
-              .height,
-          kMcpUiInlineMaxHeight,
-        );
+        await requestHeight(1200);
+        expect(inlineHeight(), kMcpUiInlineMaxHeight);
         // Clamped inline height surfaces a subtle expand-to-fullscreen cue.
         expect(find.text('Expand full view'), findsOneWidget);
         expect(
