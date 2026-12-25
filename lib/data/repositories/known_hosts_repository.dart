@@ -26,11 +26,9 @@ class KnownHostsRepository {
     required String keyType,
     required String fingerprint,
     required String encodedHostKey,
-    required bool resetFirstSeen,
   }) async {
     final now = DateTime.now();
     final unixSeconds = now.millisecondsSinceEpoch ~/ 1000;
-    final shouldResetFirstSeen = resetFirstSeen ? 1 : 0;
     await _db.customStatement(
       '''
       INSERT INTO known_hosts (
@@ -46,10 +44,7 @@ class KnownHostsRepository {
         key_type = excluded.key_type,
         fingerprint = excluded.fingerprint,
         host_key = excluded.host_key,
-        first_seen = CASE
-          WHEN ? = 1 THEN excluded.first_seen
-          ELSE known_hosts.first_seen
-        END,
+        first_seen = excluded.first_seen,
         last_seen = excluded.last_seen
       ''',
       <Object?>[
@@ -60,7 +55,6 @@ class KnownHostsRepository {
         encodedHostKey,
         unixSeconds,
         unixSeconds,
-        shouldResetFirstSeen,
       ],
     );
   }

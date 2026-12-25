@@ -38,7 +38,6 @@ class VerifiedHostKey {
          hostKeyBytes: hostKeyBytes,
        ),
        fingerprint = formatSshHostKeyFingerprint(hostKeyBytes),
-       md5Fingerprint = formatLegacySshHostKeyFingerprint(hostKeyBytes),
        encodedHostKey = base64.encode(hostKeyBytes);
 
   /// The host name being verified.
@@ -58,9 +57,6 @@ class VerifiedHostKey {
 
   /// The SHA-256 fingerprint shown to the user and persisted.
   final String fingerprint;
-
-  /// The legacy MD5 fingerprint accepted for imported entries.
-  final String md5Fingerprint;
 
   /// The base64-encoded raw host key persisted in the database.
   final String encodedHostKey;
@@ -109,11 +105,9 @@ class PendingHostTrustUpdate {
   PendingHostTrustUpdate._({
     required VerifiedHostKey presentedHostKey,
     required _TrustedHostUpdateMode mode,
-    bool resetFirstSeen = false,
     bool persistBeforeAuthentication = false,
   }) : _presentedHostKey = presentedHostKey,
        _mode = mode,
-       _resetFirstSeen = resetFirstSeen,
        _persistBeforeAuthentication = persistBeforeAuthentication;
 
   /// Creates an update that refreshes the stored host key metadata.
@@ -126,24 +120,20 @@ class PendingHostTrustUpdate {
   /// Creates an update that stores or replaces the trusted host key.
   factory PendingHostTrustUpdate.upsert(
     VerifiedHostKey presentedHostKey, {
-    required bool resetFirstSeen,
     required bool persistBeforeAuthentication,
   }) => PendingHostTrustUpdate._(
     presentedHostKey: presentedHostKey,
     mode: _TrustedHostUpdateMode.upsert,
-    resetFirstSeen: resetFirstSeen,
     persistBeforeAuthentication: persistBeforeAuthentication,
   );
 
   final VerifiedHostKey _presentedHostKey;
   final _TrustedHostUpdateMode _mode;
-  final bool _resetFirstSeen;
   final bool _persistBeforeAuthentication;
 
   /// Persists a newly accepted TOFU trust decision immediately.
   Future<void> persistTrustDecision(KnownHostsRepository repository) async {
-    if (_mode != _TrustedHostUpdateMode.upsert ||
-        !_persistBeforeAuthentication) {
+    if (!_persistBeforeAuthentication) {
       return;
     }
     await _upsertPresentedHost(repository);
@@ -164,8 +154,7 @@ class PendingHostTrustUpdate {
       return;
     }
 
-    if (_mode != _TrustedHostUpdateMode.upsert ||
-        _persistBeforeAuthentication) {
+    if (_persistBeforeAuthentication) {
       return;
     }
     await _upsertPresentedHost(repository);
@@ -178,7 +167,6 @@ class PendingHostTrustUpdate {
         keyType: _presentedHostKey.trustedKeyType,
         fingerprint: _presentedHostKey.fingerprint,
         encodedHostKey: _presentedHostKey.encodedHostKey,
-        resetFirstSeen: _resetFirstSeen,
       );
 }
 
@@ -224,7 +212,6 @@ class HostKeyVerificationService {
       await _promptUnknownHost(presentedHostKey);
       return PendingHostTrustUpdate.upsert(
         presentedHostKey,
-        resetFirstSeen: true,
         persistBeforeAuthentication: true,
       );
     }
@@ -236,7 +223,6 @@ class HostKeyVerificationService {
     await _promptChangedHost(presentedHostKey, existingKnownHost);
     return PendingHostTrustUpdate.upsert(
       presentedHostKey,
-      resetFirstSeen: true,
       persistBeforeAuthentication: false,
     );
   }

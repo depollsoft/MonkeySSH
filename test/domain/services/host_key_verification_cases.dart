@@ -123,7 +123,6 @@ void registerDomainServicesHostKeyVerificationTests() {
             keyType: originalHostKey.keyType,
             fingerprint: originalHostKey.fingerprint,
             encodedHostKey: originalHostKey.encodedHostKey,
-            resetFirstSeen: true,
           );
           final service = HostKeyVerificationService(
             knownHostsRepository: repository,
@@ -169,7 +168,6 @@ void registerDomainServicesHostKeyVerificationTests() {
               keyType: originalHostKey.keyType,
               fingerprint: originalHostKey.fingerprint,
               encodedHostKey: originalHostKey.encodedHostKey,
-              resetFirstSeen: true,
             );
             final service = HostKeyVerificationService(
               knownHostsRepository: repository,
@@ -214,7 +212,6 @@ void registerDomainServicesHostKeyVerificationTests() {
               keyType: originalHostKey.keyType,
               fingerprint: originalHostKey.fingerprint,
               encodedHostKey: originalHostKey.encodedHostKey,
-              resetFirstSeen: true,
             );
             final service = HostKeyVerificationService(
               knownHostsRepository: repository,
@@ -264,7 +261,6 @@ void registerDomainServicesHostKeyVerificationTests() {
             keyType: trustedHostKey.keyType,
             fingerprint: trustedHostKey.fingerprint,
             encodedHostKey: trustedHostKey.encodedHostKey,
-            resetFirstSeen: true,
           );
 
           var prompted = false;
@@ -304,7 +300,6 @@ void registerDomainServicesHostKeyVerificationTests() {
               keyType: storedHostKey.keyType,
               fingerprint: storedHostKey.fingerprint,
               encodedHostKey: storedHostKey.encodedHostKey,
-              resetFirstSeen: true,
             );
 
             var prompted = false;

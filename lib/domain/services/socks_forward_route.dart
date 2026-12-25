@@ -64,22 +64,14 @@ SocksForwardRoute? findSocksForwardRoute(
 /// Result of starting a SOCKS forward for the in-app browser.
 @immutable
 class SocksForwardStartResult {
-  const SocksForwardStartResult._({
-    this.route,
-    this.errorMessage,
-    this.startedOnConnectionId,
-  });
-
   /// A result for a forward running at [route]; [startedOnConnectionId] is
   /// set when this call started it.
-  @visibleForTesting
   const SocksForwardStartResult.running(
     SocksForwardRoute this.route, {
     this.startedOnConnectionId,
   }) : errorMessage = null;
 
   /// A result for a forward that did not start, because of [errorMessage].
-  @visibleForTesting
   const SocksForwardStartResult.failed(String this.errorMessage)
     : route = null,
       startedOnConnectionId = null;
@@ -100,12 +92,11 @@ class SocksForwardStartResult {
 ///
 /// Reuses a forward that is already running. Otherwise it starts on the
 /// preferred or newest connected session for the host, connecting first when
-/// [connectIfNeeded] is set and no session is connected.
+/// no session is connected.
 Future<SocksForwardStartResult> startSocksForwardRoute(
   ActiveSessionsNotifier sessions,
   PortForward portForward, {
   int? preferredConnectionId,
-  bool connectIfNeeded = true,
   PortForwardLookup? readCurrent,
 }) async {
   SocksForwardRoute? findRoute() => findSocksForwardRoute(
@@ -116,7 +107,7 @@ Future<SocksForwardStartResult> startSocksForwardRoute(
 
   final existing = findRoute();
   if (existing != null) {
-    return SocksForwardStartResult._(route: existing);
+    return SocksForwardStartResult.running(existing);
   }
 
   var preferred = preferredConnectionId;
@@ -127,16 +118,10 @@ Future<SocksForwardStartResult> startSocksForwardRoute(
             sessions.getState(connectionId) == SshConnectionState.connected,
       );
   if (!hasConnectedSession) {
-    if (!connectIfNeeded) {
-      return const SocksForwardStartResult._(
-        errorMessage: 'Connect to the host to start this forward.',
-      );
-    }
     final result = await sessions.connect(portForward.hostId);
     if (!result.success || result.connectionId == null) {
-      return SocksForwardStartResult._(
-        errorMessage:
-            result.error ?? 'Could not connect to start the SOCKS forward.',
+      return SocksForwardStartResult.failed(
+        result.error ?? 'Could not connect to start the SOCKS forward.',
       );
     }
     preferred = result.connectionId;
@@ -150,25 +135,23 @@ Future<SocksForwardStartResult> startSocksForwardRoute(
   );
   final route = findRoute();
   if (route != null) {
-    return SocksForwardStartResult._(
-      route: route,
+    return SocksForwardStartResult.running(
+      route,
       startedOnConnectionId:
           activation.status == PortForwardActivationStatus.started
           ? activation.connectionId
           : null,
     );
   }
-  return SocksForwardStartResult._(
-    errorMessage: switch (activation.status) {
-      PortForwardActivationStatus.noConnectedSession =>
-        'Connect to the host to start this forward.',
-      PortForwardActivationStatus.superseded => 'This forward was deleted.',
-      PortForwardActivationStatus.started ||
-      PortForwardActivationStatus.alreadyActive ||
-      PortForwardActivationStatus.failed =>
-        'Could not start "${portForward.name}". Check its local port.',
-    },
-  );
+  return SocksForwardStartResult.failed(switch (activation.status) {
+    PortForwardActivationStatus.noConnectedSession =>
+      'Connect to the host to start this forward.',
+    PortForwardActivationStatus.superseded => 'This forward was deleted.',
+    PortForwardActivationStatus.started ||
+    PortForwardActivationStatus.alreadyActive ||
+    PortForwardActivationStatus.failed =>
+      'Could not start "${portForward.name}". Check its local port.',
+  });
 }
 
 /// Live view of where one SOCKS forward runs, for the in-app browser.
@@ -211,7 +194,6 @@ class SessionSocksForwardRouteSource extends ChangeNotifier
     required ActiveSessionsNotifier sessions,
     required this.portForward,
     this.readCurrent,
-    this.probeTimeout = const Duration(seconds: 1),
   }) : _sessions = sessions;
 
   /// Checks saved routes before a browser restarts a listener.
@@ -219,9 +201,6 @@ class SessionSocksForwardRouteSource extends ChangeNotifier
 
   /// The SOCKS forward this source tracks.
   final PortForward portForward;
-
-  /// How long [probe] waits for the listener to accept.
-  final Duration probeTimeout;
 
   final ActiveSessionsNotifier _sessions;
   final Map<int, StreamSubscription<void>> _subscriptions = {};
@@ -287,7 +266,7 @@ class SessionSocksForwardRouteSource extends ChangeNotifier
         refresh();
         final replaced = _findRoute();
         if (replaced != null) {
-          return SocksForwardStartResult._(route: replaced);
+          return SocksForwardStartResult.running(replaced);
         }
       }
     }
@@ -297,11 +276,7 @@ class SessionSocksForwardRouteSource extends ChangeNotifier
       readCurrent: readCurrent,
     );
     refresh();
-    return result.route == null && result.errorMessage == null
-        ? const SocksForwardStartResult._(
-            errorMessage: 'Could not start the SOCKS forward.',
-          )
-        : result;
+    return result;
   }
 
   SocksForwardRoute? _findRoute() => findSocksForwardRoute(
@@ -320,7 +295,7 @@ class SessionSocksForwardRouteSource extends ChangeNotifier
       final socket = await Socket.connect(
         InternetAddress.loopbackIPv4,
         port,
-        timeout: probeTimeout,
+        timeout: const Duration(seconds: 1),
       );
       socket.destroy();
       return true;

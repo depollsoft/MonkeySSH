@@ -2437,12 +2437,10 @@ class SshService {
   Future<SshConnectionResult> connect(
     SshConnectionConfig config, {
     ConnectionProgressCallback? onProgress,
-    bool isJumpHost = false,
     SshConnectionCancellationToken? cancellationToken,
   }) => _connect(
     config,
     onProgress: onProgress,
-    isJumpHost: isJumpHost,
     cancellationToken: cancellationToken,
   );
 

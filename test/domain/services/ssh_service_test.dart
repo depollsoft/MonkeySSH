@@ -9744,7 +9744,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         keyType: trustedHostKey.trustedKeyType,
         fingerprint: trustedHostKey.fingerprint,
         encodedHostKey: trustedHostKey.encodedHostKey,
-        resetFirstSeen: true,
       );
       final sockets = [_FakeHostKeySocket(hostKeyBytes)];
       final client = MockSshClient();
@@ -11000,7 +10999,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         keyType: originalHostKey.trustedKeyType,
         fingerprint: originalHostKey.fingerprint,
         encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
       );
       final sockets = [
         _FakeHostKeySocket(changedHostKeyBytes),
@@ -11093,7 +11091,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           keyType: originalHostKey.trustedKeyType,
           fingerprint: originalHostKey.fingerprint,
           encodedHostKey: originalHostKey.encodedHostKey,
-          resetFirstSeen: true,
         );
         final socket = _FakeHostKeySocket(changedHostKeyBytes);
         final client = MockSshClient();
@@ -11187,7 +11184,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         keyType: originalHostKey.trustedKeyType,
         fingerprint: originalHostKey.fingerprint,
         encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
       );
       final sockets = [
         _FakeHostKeySocket(changedHostKeyBytes),
@@ -11282,7 +11278,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         keyType: originalHostKey.trustedKeyType,
         fingerprint: originalHostKey.fingerprint,
         encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
       );
       final socket = _FakeHostKeySocket(changedHostKeyBytes);
       final client = MockSshClient();
@@ -11371,7 +11366,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         keyType: originalHostKey.trustedKeyType,
         fingerprint: originalHostKey.fingerprint,
         encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
       );
       final socket = _FakeHostKeySocket(originalHostKey.hostKeyBytes);
       final client = MockSshClient();
@@ -11747,7 +11741,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           keyType: hostKey.trustedKeyType,
           fingerprint: hostKey.fingerprint,
           encodedHostKey: hostKey.encodedHostKey,
-          resetFirstSeen: true,
         );
       }
 
@@ -11898,7 +11891,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           keyType: originalHostKey.trustedKeyType,
           fingerprint: originalHostKey.fingerprint,
           encodedHostKey: originalHostKey.encodedHostKey,
-          resetFirstSeen: true,
         );
 
         final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
@@ -13360,7 +13352,6 @@ Future<void> _seedTrustedHost(
     keyType: trusted.trustedKeyType,
     fingerprint: trusted.fingerprint,
     encodedHostKey: trusted.encodedHostKey,
-    resetFirstSeen: true,
   );
 }
 

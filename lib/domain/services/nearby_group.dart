@@ -130,10 +130,9 @@ class NearbyGroup {
     void Function()? onPreview,
     void Function(Object)? onPreviewFailure,
     int schemaVersion = 1,
-    Duration proofTimeout = const Duration(seconds: 4),
   }) async {
     final input = ChunkedStreamReader<int>(socket);
-    var timer = Timer(proofTimeout, socket.destroy);
+    var timer = Timer(const Duration(seconds: 4), socket.destroy);
     void check() {
       if (!timer.isActive) throw TimeoutException('Sync timed out');
       if (!active()) throw StateError('Sync stopped');

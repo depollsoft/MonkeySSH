@@ -140,8 +140,15 @@ class AuthService {
   }
 
   /// Check if device has biometric hardware.
-  Future<bool> isBiometricHardwareSupported() async =>
-      _isBiometricHardwareSupported();
+  Future<bool> isBiometricHardwareSupported() async {
+    try {
+      return await _localAuth.canCheckBiometrics;
+    } on PlatformException {
+      return false;
+    } on LocalAuthException {
+      return false;
+    }
+  }
 
   /// Check if biometrics are enrolled and ready to use.
   Future<bool> isBiometricAvailable() async {
@@ -164,16 +171,6 @@ class AuthService {
       isBiometricHardwareSupported: biometricHardwareSupported,
       enrolledBiometrics: enrolledBiometrics,
     );
-  }
-
-  Future<bool> _isBiometricHardwareSupported() async {
-    try {
-      return await _localAuth.canCheckBiometrics;
-    } on PlatformException {
-      return false;
-    } on LocalAuthException {
-      return false;
-    }
   }
 
   /// Get available biometric types.
