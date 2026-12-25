@@ -537,15 +537,15 @@ func TestFormatHandoffModelListTruncates(t *testing.T) {
 		{id: "m2", name: "m2"},
 		{id: "m3", name: "Model 3", groupName: "Provider"},
 	}
-	got := formatHandoffModelList(models, 2)
+	got := formatHandoffOptionList(models, "", 2)
 	want := "m1 (Model 1), m2, ... (+1 more)"
 	if got != want {
-		t.Fatalf("formatHandoffModelList = %q, want %q", got, want)
+		t.Fatalf("formatHandoffOptionList = %q, want %q", got, want)
 	}
-	gotAll := formatHandoffModelList(models, 10)
+	gotAll := formatHandoffOptionList(models, "", 10)
 	wantAll := "m1 (Model 1), m2, m3 (Provider · Model 3)"
 	if gotAll != wantAll {
-		t.Fatalf("formatHandoffModelList all = %q, want %q", gotAll, wantAll)
+		t.Fatalf("formatHandoffOptionList all = %q, want %q", gotAll, wantAll)
 	}
 }
 

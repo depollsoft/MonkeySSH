@@ -287,8 +287,7 @@ func parseHandoffTurnOptions(
 	}
 	if timeoutSecondsRaw != nil {
 		v := *timeoutSecondsRaw
-		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v ||
-			v < handoffMinTimeoutSeconds || v > handoffMaxTimeoutSeconds {
+		if math.Trunc(v) != v || v < handoffMinTimeoutSeconds || v > handoffMaxTimeoutSeconds {
 			return handoffTurnOptions{}, fmt.Sprintf("`timeout_seconds` must be an integer between %d and %d.",
 				handoffMinTimeoutSeconds, handoffMaxTimeoutSeconds)
 		}
@@ -419,9 +418,6 @@ func parseHandoffSessionOptions(raw json.RawMessage) handoffSessionOptions {
 }
 
 func parseHandoffConfigOptions(options []json.RawMessage) []handoffConfigOption {
-	if len(options) == 0 {
-		return nil
-	}
 	var out []handoffConfigOption
 	for _, raw := range options {
 		var opt struct {
@@ -549,7 +545,7 @@ func resolveHandoffSelectOption(
 		default:
 			return "", fmt.Sprintf("%s %q matches more than one %s %s: %s. Pass the exact id.",
 				capitalizeHandoffLabel(kindSingular), handoffClip(wanted, handoffMaxModelLabelClip),
-				label, kindSingular, formatHandoffModelList(matches, handoffMaxListedModels)), true
+				label, kindSingular, formatHandoffOptionList(matches, "", handoffMaxListedModels)), true
 		}
 	}
 
@@ -607,7 +603,7 @@ func resolveHandoffSelectOption(
 
 	return "", fmt.Sprintf("%s does not have %s %q. Available %s: %s.",
 		label, kindSingular, handoffClip(wanted, handoffMaxModelLabelClip),
-		kindPlural, formatHandoffModelList(options, handoffMaxListedModels))
+		kindPlural, formatHandoffOptionList(options, "", handoffMaxListedModels))
 }
 
 func capitalizeHandoffLabel(s string) string {
@@ -642,10 +638,6 @@ func normalizeHandoffModelKey(s string) string {
 		lastSep = false
 	}
 	return strings.TrimSuffix(b.String(), "-")
-}
-
-func formatHandoffModelList(models []handoffModelOption, limit int) string {
-	return formatHandoffOptionList(models, "", limit)
 }
 
 func formatHandoffOptionList(models []handoffModelOption, currentID string, limit int) string {
@@ -828,10 +820,6 @@ func (s *handoffBridgeState) waitObservedUpdate(
 	if ok, val := checkLocked(); ok {
 		s.mu.Unlock()
 		return val, true, nil
-	}
-	if handoffModelUpdateWait <= 0 {
-		s.mu.Unlock()
-		return nil, false, ctx.Err()
 	}
 	timer := time.NewTimer(handoffModelUpdateWait)
 	defer timer.Stop()
@@ -1395,9 +1383,6 @@ func formatHandoffConfigOptionSummary(opt handoffConfigOption) string {
 func (s *handoffBridgeState) recordKnownOptionsLocked(agentID string, opts handoffSessionOptions) {
 	if !opts.hasAny() {
 		return
-	}
-	if s.knownOptions == nil {
-		s.knownOptions = map[string]handoffSessionOptions{}
 	}
 	s.knownOptions[agentID] = opts.clone()
 }

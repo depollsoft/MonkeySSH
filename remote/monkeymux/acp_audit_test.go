@@ -298,7 +298,7 @@ func TestAcpAuditProviderCommandMatchesPlatform(t *testing.T) {
 	for _, shell := range []string{"cmd.exe", "powershell.exe", "pwsh.exe"} {
 		t.Run(shell, func(t *testing.T) {
 			t.Setenv("ComSpec", shell)
-			got := newAcpProviderCommand("echo hello")
+			got := newRunCommand("echo hello")
 			want := newRunCommand("echo hello")
 			if got.Path != want.Path || !reflect.DeepEqual(got.Args, want.Args) ||
 				!reflect.DeepEqual(got.SysProcAttr, want.SysProcAttr) {

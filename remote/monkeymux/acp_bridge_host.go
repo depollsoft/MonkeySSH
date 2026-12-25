@@ -199,12 +199,10 @@ func (t *acpHostTurn) trim() {
 func (t *acpHostTurn) observe(kind string, data json.RawMessage) {
 	switch kind {
 	case "tool_call":
-		if toolID := acpUpdateToolCallID(data); toolID != "" {
-			t.recordToolStart(toolID)
-		}
+		t.recordToolStart(acpUpdateToolCallID(data))
 		t.rotate()
 	case "tool_call_update":
-		if toolID := acpUpdateToolCallID(data); toolID != "" && t.recordToolStart(toolID) {
+		if t.recordToolStart(acpUpdateToolCallID(data)) {
 			t.rotate()
 		}
 	case "agent_message_chunk":
@@ -262,14 +260,6 @@ func (t *acpHostTurn) observeWholeMessage(data json.RawMessage) {
 		for _, block := range blocks {
 			if block.Type != "text" || block.Text == "" {
 				continue
-			}
-			remaining := acpHostMessageMaxBytes - assembled.Len()
-			if remaining <= 0 {
-				break
-			}
-			if len(block.Text) > remaining {
-				assembled.WriteString(block.Text[:remaining])
-				break
 			}
 			assembled.WriteString(block.Text)
 		}
@@ -548,17 +538,7 @@ func (b *acpBridge) hostPromptWhen(
 	text string,
 	beforeSend func() bool,
 ) (acpHostTurnResult, error) {
-	return b.hostPromptInternal(ctx, sessionID, text, beforeSend, nil)
-}
-
-func (b *acpBridge) hostPromptInternal(
-	ctx context.Context,
-	sessionID string,
-	text string,
-	beforeSend func() bool,
-	afterSend func(),
-) (acpHostTurnResult, error) {
-	return b.hostPromptWithDispatchContext(ctx, ctx, sessionID, text, beforeSend, afterSend)
+	return b.hostPromptWithDispatchContext(ctx, ctx, sessionID, text, beforeSend, nil)
 }
 
 func (b *acpBridge) hostPromptWithDispatchContext(
@@ -569,9 +549,6 @@ func (b *acpBridge) hostPromptWithDispatchContext(
 	beforeSend func() bool,
 	afterSend func(),
 ) (acpHostTurnResult, error) {
-	if dispatchCtx == nil {
-		dispatchCtx = turnCtx
-	}
 	releaseSlot, err := b.acquireHostPromptSlot(dispatchCtx, sessionID, beforeSend)
 	if err != nil {
 		return acpHostTurnResult{}, err
@@ -713,20 +690,6 @@ func (b *acpBridge) hostAwaitIdle(ctx context.Context, idle <-chan acpStateUpdat
 	}
 }
 
-// notifyClients sends every attached client a frame outside the replay
-// sequence.
-func (b *acpBridge) notifyClients(data json.RawMessage) {
-	b.mu.Lock()
-	clients := make([]*acpBridgeClient, 0, len(b.clients))
-	for _, client := range b.clients {
-		clients = append(clients, client)
-	}
-	b.mu.Unlock()
-	for _, client := range clients {
-		b.enqueueDirectOutput(client, data)
-	}
-}
-
 const acpInteractionToolCallPrefix = "interaction_"
 
 func acpJSONString(raw json.RawMessage) string {
@@ -756,25 +719,24 @@ func acpJSONIdentifier(raw json.RawMessage) string {
 	return ""
 }
 
-func acpToolCallObjectID(raw json.RawMessage) (id string, isObject bool, malformed bool) {
+func acpToolCallObjectID(raw json.RawMessage) (id string, malformed bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return "", false, false
+		return "", false
 	}
 	if trimmed[0] != '{' {
-		return "", false, true
+		return "", true
 	}
 	var toolCall struct {
 		ToolCallID json.RawMessage `json:"toolCallId"`
 	}
 	if json.Unmarshal(trimmed, &toolCall) != nil {
-		return "", false, true
+		return "", true
 	}
-	return acpJSONIdentifier(toolCall.ToolCallID), true, false
+	return acpJSONIdentifier(toolCall.ToolCallID), false
 }
 
 type acpPermissionIdentifiers struct {
-	canonicalID    string
 	conflicting    bool
 	anyInteraction bool
 }
@@ -787,45 +749,29 @@ func parseAcpPermissionIdentifiers(requestParams json.RawMessage) acpPermissionI
 	if json.Unmarshal(requestParams, &params) != nil {
 		return acpPermissionIdentifiers{conflicting: true}
 	}
-	v1ID, hasV1ToolCall, v1Malformed := acpToolCallObjectID(params.ToolCall)
+	v1ID, v1Malformed := acpToolCallObjectID(params.ToolCall)
 	if v1Malformed {
 		return acpPermissionIdentifiers{conflicting: true}
 	}
 
-	var subjectType, nestedID, flatID string
-	hasSubject := false
+	var nestedID, flatID string
 	trimmedSubject := bytes.TrimSpace(params.Subject)
 	if len(trimmedSubject) > 0 && string(trimmedSubject) != "null" {
 		if trimmedSubject[0] != '{' {
 			return acpPermissionIdentifiers{conflicting: true}
 		}
 		var subject struct {
-			Type       json.RawMessage `json:"type"`
 			ToolCallID json.RawMessage `json:"toolCallId"`
 			ToolCall   json.RawMessage `json:"toolCall"`
 		}
 		if json.Unmarshal(trimmedSubject, &subject) != nil {
 			return acpPermissionIdentifiers{conflicting: true}
 		}
-		hasSubject = true
-		subjectType = acpJSONString(subject.Type)
 		flatID = acpJSONIdentifier(subject.ToolCallID)
 		var nestedMalformed bool
-		nestedID, _, nestedMalformed = acpToolCallObjectID(subject.ToolCall)
+		nestedID, nestedMalformed = acpToolCallObjectID(subject.ToolCall)
 		if nestedMalformed {
 			return acpPermissionIdentifiers{conflicting: true}
-		}
-	}
-
-	canonicalID := ""
-	if hasV1ToolCall {
-		canonicalID = v1ID
-	} else if hasSubject {
-		switch subjectType {
-		case "tool_call":
-			canonicalID = nestedID
-		case "command":
-			canonicalID = flatID
 		}
 	}
 
@@ -837,19 +783,9 @@ func parseAcpPermissionIdentifiers(requestParams json.RawMessage) acpPermissionI
 		strings.HasPrefix(flatID, acpInteractionToolCallPrefix)
 
 	return acpPermissionIdentifiers{
-		canonicalID:    canonicalID,
 		conflicting:    conflicting,
 		anyInteraction: anyInteraction,
 	}
-}
-
-// acpPermissionToolCallID extracts the toolCallId from a
-// session/request_permission params object strictly aligned with Flutter:
-// v1 (params.toolCall.toolCallId) and ACP v2 decoded by subject.type
-// ("tool_call" -> params.subject.toolCall.toolCallId,
-// "command" -> params.subject.toolCallId).
-func acpPermissionToolCallID(requestParams json.RawMessage) string {
-	return parseAcpPermissionIdentifiers(requestParams).canonicalID
 }
 
 // acpIsInteractionPermission reports whether a permission request is an
@@ -929,11 +865,6 @@ func (b *acpBridge) hostPublishRaw(data json.RawMessage) bool {
 	running := b.state == "running"
 	b.mu.Unlock()
 	return running && b.publish("output", data, "", nil)
-}
-
-// hostPublishUpdate publishes a live session/update for sessionID.
-func (b *acpBridge) hostPublishUpdate(sessionID string, update map[string]any) bool {
-	return b.hostPublishUpdateContext(context.Background(), sessionID, update)
 }
 
 // hostPublishUpdateContext publishes a live session/update for sessionID,
@@ -1025,9 +956,6 @@ func (b *acpBridge) hostPublishLive(data json.RawMessage) bool {
 // acpHostLoadWait so timed-out handoff turns do not stall waiting for an active
 // parent history load.
 func (b *acpBridge) hostPublishLiveContext(ctx context.Context, data json.RawMessage) bool {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	deadline := time.Now().Add(acpHostLoadWait)
 	for {
 		b.mu.Lock()

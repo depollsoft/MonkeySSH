@@ -256,14 +256,6 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 	)
 }
 
-func (b *acpBridge) forgetBackgroundWorkLocked() {
-	b.background.reset()
-}
-
-func (b *acpBridge) primedBackgroundWorkLocked(now time.Time) (acpWireMessage, bool) {
-	return b.backgroundWorkSnapshotFrameLocked(now, false)
-}
-
 func (b *acpBridge) backgroundWorkSnapshotFrameLocked(now time.Time, includeEmpty bool) (acpWireMessage, bool) {
 	commands, watches := b.background.snapshot(now)
 	if !includeEmpty && len(commands) == 0 && len(watches) == 0 {
@@ -1139,7 +1131,7 @@ func (v *acpBackgroundToolView) backgroundCommand() (acpBackgroundCommandFacts, 
 	if !v.isCommand() || v.isDisqualifiedCommand() {
 		return acpBackgroundCommandFacts{}, false
 	}
-	if _, isWatch := v.watch(); isWatch {
+	if len(v.watches()) > 0 {
 		return acpBackgroundCommandFacts{}, false
 	}
 	mode := strings.ToLower(strings.TrimSpace(acpMapString(v.input, "mode")))
@@ -1194,14 +1186,6 @@ func (v *acpBackgroundToolView) watches() []acpBackgroundWatchFacts {
 		return []acpBackgroundWatchFacts{w}
 	}
 	return nil
-}
-
-func (v *acpBackgroundToolView) watch() (acpBackgroundWatchFacts, bool) {
-	items := v.watches()
-	if len(items) == 0 {
-		return acpBackgroundWatchFacts{}, false
-	}
-	return items[0], true
 }
 
 func (v *acpBackgroundToolView) monitorWatch() (acpBackgroundWatchFacts, bool) {
@@ -1894,7 +1878,7 @@ func acpSlimInputMap(input map[string]any) map[string]any {
 		"delaySeconds", "delay_seconds", "DurationSeconds", "durationSeconds",
 		"reason", "prompt", "Prompt",
 		"cron", "CronExpression", "cronExpression", "recurring", "durable",
-		"IsDaemon", "isDaemon", "TimerCondition", "timerCondition",
+		"IsDaemon", "isDaemon",
 		"workflow_name", "workflowName", "Description", "ScriptPath",
 		"Action", "action", "name", "n", "mentions_only", "mentionsOnly",
 	} {
@@ -2069,9 +2053,6 @@ func acpParseExpiresIn(text string) time.Duration {
 }
 
 func acpMapString(m map[string]any, key string) string {
-	if m == nil {
-		return ""
-	}
 	s, _ := m[key].(string)
 	return s
 }
@@ -2103,17 +2084,11 @@ func acpFirstIdentifier(m map[string]any, keys ...string) string {
 }
 
 func acpMapBool(m map[string]any, key string) bool {
-	if m == nil {
-		return false
-	}
 	b, _ := m[key].(bool)
 	return b
 }
 
 func acpFirstInt64(m map[string]any, keys ...string) int64 {
-	if m == nil {
-		return 0
-	}
 	for _, key := range keys {
 		if f, ok := m[key].(float64); ok && f > 0 {
 			return int64(f + 0.5)

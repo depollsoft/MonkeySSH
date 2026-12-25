@@ -36,10 +36,9 @@ const (
 	acpReplayMaxBytes           = 40 * 1024 * 1024
 	acpAckedReplayKeepBytes     = 4 * 1024 * 1024
 	acpAdaptiveReplayMaxBytes   = 1 * 1024 * 1024
-	// Tiny streaming deltas used to hit a 1,024-event cap long before the
-	// memory budget, making ordinary sessions unreplayable after an app restart.
 	// Charge every event for its payload plus estimated object overhead so the
-	// byte budget remains the effective, bounded retention limit.
+	// byte budget is the effective limit. Tiny streaming deltas would
+	// otherwise reach a cap on their number first.
 	acpReplayMaxEvents        = acpReplayMaxBytes / acpReplayEventOverheadBytes
 	acpPendingReplayMaxEvents = 256
 	acpPendingReplayMaxBytes  = acpReplayMaxBytes
@@ -1452,25 +1451,19 @@ type acpProviderPreflightError struct {
 }
 
 func (e *acpProviderPreflightError) Error() string {
-	if e == nil || e.err == nil {
-		return ""
-	}
 	return e.err.Error()
 }
 
 func (e *acpProviderPreflightError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
 	return e.err
 }
 
 func validateAcpProviderEnvironment(ctx context.Context, providerID string) error {
-	descriptor, ok := agentDescriptorForProvider(providerID)
-	if !ok || descriptor.acpPreflight == nil {
+	preflight := agentRegistry[nativeAgentToolForProvider(providerID)].acpPreflight
+	if preflight == nil {
 		return nil
 	}
-	return descriptor.acpPreflight(ctx)
+	return preflight(ctx)
 }
 
 // preflightAcpReplacement runs the provider's checks before a window is given
@@ -1484,11 +1477,6 @@ func preflightAcpReplacement(ctx context.Context, providerID string) error {
 		return err
 	}
 	return errors.New("unable to start ACP provider")
-}
-
-// newAcpProviderCommand uses ordinary pipes to preserve NDJSON framing.
-func newAcpProviderCommand(command string) *exec.Cmd {
-	return newRunCommand(command)
 }
 
 func newAcpBridge(
@@ -1509,7 +1497,7 @@ func newAcpBridgeContext(ctx context.Context, id, providerID, provider, command,
 	if err := validateAcpProviderEnvironment(ctx, providerID); err != nil {
 		return nil, err
 	}
-	cmd := newAcpProviderCommand(command)
+	cmd := newRunCommand(command)
 	cmd.Dir = expandedCwd
 	cmdEnv := withForwardedAgentSocket(withoutEnvironmentKeys(os.Environ(), retiredSessionEnvVar))
 	cmdEnv, customInstructionsViaEnv := withAcpBridgeCustomInstructionsEnv(providerID, expandedCwd, cmdEnv)
@@ -1675,9 +1663,9 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 // queued for it. It runs on the reader of the provider's output, without b.mu.
 //
 // A load replays a whole conversation as fast as the agent can write, tens of
-// thousands of frames that can exceed the retained replay. A client that fell
-// behind used to be detached, and by the time it was back the bridge no longer
-// had the output it missed, so it had to load again, with the same result.
+// thousands of frames that can exceed the retained replay. A client detached
+// for falling behind could not resume, because by the time it is back the
+// bridge no longer has the output it missed.
 //
 // Only session/update frames wait. A request or a response the bridge has read
 // goes out at once, into the part of the queue kept free for it. A client that
@@ -1811,7 +1799,7 @@ func (b *acpBridge) waitForProvider() {
 	b.loadClients = nil
 	b.push.clearActiveTurnsLocked()
 	b.forgetSubagentsLocked()
-	b.forgetBackgroundWorkLocked()
+	b.background.reset()
 	b.releaseAllPendingReplayLocked()
 	b.mu.Unlock()
 	b.publish("state", nil, "exited", &exitCode)
@@ -2274,17 +2262,6 @@ func marshalAcpChildMonkeySSHMeta(m acpChildMonkeySSHMeta) json.RawMessage {
 		return nil
 	}
 	return raw
-}
-
-// acpChildRetainedMeta retains only bounded MonkeySSH child metadata
-// (per-child Ask override, agent identity, and model) so reattaching clients
-// and history loads preserve them.
-func acpChildRetainedMeta(raw json.RawMessage) json.RawMessage {
-	m, ok := parseAcpChildMonkeySSHMeta(raw)
-	if !ok {
-		return nil
-	}
-	return marshalAcpChildMonkeySSHMeta(m)
 }
 
 func clearAcpChildRetainedMetaModel(raw json.RawMessage) json.RawMessage {
@@ -4149,7 +4126,7 @@ func (b *acpBridge) handleAttach(
 		}
 	}
 	if b.state == "running" && client.backgroundWork {
-		if bgFrame, ok := b.primedBackgroundWorkLocked(now); ok {
+		if bgFrame, ok := b.backgroundWorkSnapshotFrameLocked(now, false); ok {
 			primed = append(primed, bgFrame)
 		}
 	}
@@ -4839,9 +4816,6 @@ func (b *acpBridge) trimAckedReplayLocked() {
 			minAck = client.ackedSequence
 		}
 	}
-	if minAck == 0 {
-		return
-	}
 	evicted := false
 	for b.replayBytes > keepBytes && len(b.replay) > 1 {
 		head := b.replay[0]
@@ -4989,24 +4963,10 @@ func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 }
 
 func (b *acpBridge) hasKnownSessionLocked(sessionID string) bool {
-	if sessionID == "" {
-		return true
-	}
-	if b.sessionID == sessionID {
-		return true
-	}
-	if b.sessionSetups != nil && b.sessionSetups[sessionID] != nil {
-		return true
-	}
-	if b.sessionTitles != nil && b.sessionTitles[sessionID] != "" {
-		return true
-	}
-	if b.sessionOptions != nil {
-		if _, ok := b.sessionOptions[sessionID]; ok {
-			return true
-		}
-	}
-	return b.sessionID == "" && len(b.sessionSetups) == 0 && len(b.sessionTitles) == 0
+	_, hasOptions := b.sessionOptions[sessionID]
+	return b.sessionID == sessionID || hasOptions ||
+		b.sessionSetups[sessionID] != nil || b.sessionTitles[sessionID] != "" ||
+		b.sessionID == "" && len(b.sessionSetups) == 0 && len(b.sessionTitles) == 0
 }
 
 func (b *acpBridge) busyReasonLocked(now time.Time) string {

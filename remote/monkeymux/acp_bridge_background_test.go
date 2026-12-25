@@ -138,7 +138,7 @@ func TestAcpBackgroundWorkTracksCommandsMonitorsSchedulesAndPrimesAttach(t *test
 
 	// Provider exit forgets everything.
 	bridge.mu.Lock()
-	bridge.forgetBackgroundWorkLocked()
+	bridge.background.reset()
 	cmds, watches = bridge.background.snapshot(now)
 	bridge.mu.Unlock()
 	if len(cmds) != 0 || len(watches) != 0 {
